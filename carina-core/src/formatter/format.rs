@@ -1636,7 +1636,7 @@ mod tests {
         );
         assert_eq!(original.requires.len(), reparsed.requires.len());
         for (a, b) in original.requires.iter().zip(&reparsed.requires) {
-            assert_eq!(a.condition, b.condition);
+            crate::assert_differ_eq!(a.condition, b.condition);
             assert_eq!(a.error_message, b.error_message);
         }
         let names = "arguments { require:Int required:Int requirements:Int }";
@@ -1693,7 +1693,7 @@ mod tests {
             "arguments {\n  n: Int\n  require (n == 3), 'x'\n}\n"
         );
         let parsed = crate::parser::parse(&formatted, &context).unwrap();
-        assert_eq!(parsed.requires[0].condition, original.requires[0].condition);
+        crate::assert_differ_eq!(parsed.requires[0].condition, original.requires[0].condition);
         assert_eq!(
             format(&formatted, &FormatConfig::default()).unwrap(),
             formatted

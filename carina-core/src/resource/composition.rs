@@ -60,7 +60,7 @@ use super::{
 /// already knows how to look up. A future PR can lift this to
 /// `Forwarded(NodeId, AttrPath)` once a name → `NodeId` index is
 /// available at expansion time.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 enum LiveCompositionAttributeValue<
     P: ValueKind = NoPlaceholder,
     B: BindingAddress = AbsoluteBindingAddress,
@@ -74,6 +74,26 @@ enum LiveCompositionAttributeValue<
     Handle(ResolvedResourceId),
 }
 
+impl<P: ValueKind, B: BindingAddress> crate::resource::DifferEq
+    for LiveCompositionAttributeValue<P, B>
+{
+    fn differ_eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Forwarded(left_0), Self::Forwarded(right_0)) => left_0 == right_0,
+            (Self::Derived(left_0), Self::Derived(right_0)) => {
+                crate::resource::DifferEq::differ_eq(left_0, right_0)
+            }
+            (Self::Handle(left_0), Self::Handle(right_0)) => left_0 == right_0,
+            (Self::Forwarded(_left_0), Self::Derived(_right_0)) => false,
+            (Self::Forwarded(_left_0), Self::Handle(_right_0)) => false,
+            (Self::Derived(_left_0), Self::Forwarded(_right_0)) => false,
+            (Self::Derived(_left_0), Self::Handle(_right_0)) => false,
+            (Self::Handle(_left_0), Self::Forwarded(_right_0)) => false,
+            (Self::Handle(_left_0), Self::Derived(_right_0)) => false,
+        }
+    }
+}
+
 /// One module output together with its declared boundary type.
 ///
 /// Keeping the optional annotation in the same entry as the classified value
@@ -83,7 +103,7 @@ enum LiveCompositionAttributeValue<
 /// conversion. Compositions are never persisted in state files; saved-plan
 /// execution has already passed validation and therefore does not need this
 /// metadata.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct LiveCompositionAttribute<
     P: ValueKind = NoPlaceholder,
     B: BindingAddress = AbsoluteBindingAddress,
@@ -95,6 +115,24 @@ pub struct LiveCompositionAttribute<
     /// scope; retaining the provenance prevents an expanded caller value from
     /// being checked again and blamed on the output declaration.
     source_argument: Option<String>,
+}
+
+impl<P: ValueKind, B: BindingAddress> crate::resource::DifferEq for LiveCompositionAttribute<P, B> {
+    fn differ_eq(&self, other: &Self) -> bool {
+        let Self {
+            value: left_value,
+            declared_type: left_declared_type,
+            source_argument: left_source_argument,
+        } = self;
+        let Self {
+            value: right_value,
+            declared_type: right_declared_type,
+            source_argument: right_source_argument,
+        } = other;
+        crate::resource::DifferEq::differ_eq(left_value, right_value)
+            && left_declared_type == right_declared_type
+            && left_source_argument == right_source_argument
+    }
 }
 
 pub type AuthoredLiveCompositionAttribute =
@@ -304,7 +342,7 @@ impl<P: ValueKind> LiveCompositionAttribute<P, AbsoluteBindingAddress> {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(bound(serialize = "P: PlanValueKind", deserialize = "P: PlanValueKind"))]
 enum SavedCompositionAttributeValue<P: PlanValueKind = SnapshotLeaf> {
     Forwarded(AccessPath),
@@ -315,7 +353,7 @@ enum SavedCompositionAttributeValue<P: PlanValueKind = SnapshotLeaf> {
 ///
 /// Declaration and parser provenance are deliberately absent: a saved plan
 /// carries only the forwarded/derived execution value.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(bound(serialize = "P: PlanValueKind", deserialize = "P: PlanValueKind"))]
 #[serde(transparent)]
 pub struct SavedCompositionAttribute<P: PlanValueKind = SnapshotLeaf> {
@@ -384,13 +422,28 @@ impl<P: PlanValueKind> SavedCompositionAttribute<P> {
 /// every live construction site must supply both pieces of metadata. Saved
 /// plans keep the historical value-only shape and deserialize into the
 /// explicitly metadata-free state.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct LiveCompositionArgument<
     P: ValueKind = NoPlaceholder,
     B: BindingAddress = AbsoluteBindingAddress,
 > {
     operand: StructuralOperand<P, B>,
     metadata: LiveCompositionArgumentMetadata,
+}
+
+impl<P: ValueKind, B: BindingAddress> crate::resource::DifferEq for LiveCompositionArgument<P, B> {
+    fn differ_eq(&self, other: &Self) -> bool {
+        let Self {
+            operand: left_operand,
+            metadata: left_metadata,
+        } = self;
+        let Self {
+            operand: right_operand,
+            metadata: right_metadata,
+        } = other;
+        crate::resource::DifferEq::differ_eq(left_operand, right_operand)
+            && left_metadata == right_metadata
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -581,7 +634,7 @@ impl<P: ValueKind> LiveCompositionArgument<P, AbsoluteBindingAddress> {
 ///     signature.arguments.insert("value".to_string(), argument);
 /// }
 /// ```
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(bound(serialize = "P: PlanValueKind", deserialize = "P: PlanValueKind"))]
 #[serde(transparent)]
 pub struct SavedCompositionArgument<P: PlanValueKind = SnapshotLeaf> {
@@ -647,7 +700,7 @@ impl ModuleConstraintId {
 
 /// A module constraint whose referenced arguments were not fully known at
 /// expansion time.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct PendingModuleConstraint<
     P: ValueKind = NoPlaceholder,
     B: BindingAddress = AbsoluteBindingAddress,
@@ -655,6 +708,24 @@ pub struct PendingModuleConstraint<
     id: ModuleConstraintId,
     pub expression: ValidateExpr<P, B>,
     message: ModuleConstraintMessage,
+}
+
+impl<P: ValueKind, B: BindingAddress> crate::resource::DifferEq for PendingModuleConstraint<P, B> {
+    fn differ_eq(&self, other: &Self) -> bool {
+        let Self {
+            id: left_id,
+            expression: left_expression,
+            message: left_message,
+        } = self;
+        let Self {
+            id: right_id,
+            expression: right_expression,
+            message: right_message,
+        } = other;
+        left_id == right_id
+            && crate::resource::DifferEq::differ_eq(left_expression, right_expression)
+            && left_message == right_message
+    }
 }
 
 /// Require messages retain authored literal proof; validation messages are
@@ -801,7 +872,7 @@ impl<P: ValueKind, B: BindingAddress> PendingModuleConstraint<P, B> {
 /// with one populated half. See the rescoped design note
 /// (`notes/specs/2026-05-25-composition-graph-node-design.md`, PR
 /// #3301) for the rationale.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct LiveCompositionSignature<
     P: ValueKind = NoPlaceholder,
     B: BindingAddress = AbsoluteBindingAddress,
@@ -819,13 +890,34 @@ pub struct LiveCompositionSignature<
     pub pending_constraints: Vec<PendingModuleConstraint<P, B>>,
 }
 
+impl<P: ValueKind, B: BindingAddress> crate::resource::DifferEq for LiveCompositionSignature<P, B> {
+    fn differ_eq(&self, other: &Self) -> bool {
+        let Self {
+            arguments: left_arguments,
+            attributes: left_attributes,
+            pending_constraints: left_pending_constraints,
+        } = self;
+        let Self {
+            arguments: right_arguments,
+            attributes: right_attributes,
+            pending_constraints: right_pending_constraints,
+        } = other;
+        crate::resource::DifferEq::differ_eq(left_arguments, right_arguments)
+            && crate::resource::DifferEq::differ_eq(left_attributes, right_attributes)
+            && crate::resource::DifferEq::differ_eq(
+                left_pending_constraints,
+                right_pending_constraints,
+            )
+    }
+}
+
 pub type AuthoredLiveCompositionSignature =
     LiveCompositionSignature<ParserPlaceholder, RelativeBindingName>;
 pub type ExpandedLiveCompositionSignature =
     LiveCompositionSignature<NoPlaceholder, AbsoluteBindingAddress>;
 
 /// Value-only function boundary persisted in a saved plan.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(bound(serialize = "P: PlanValueKind", deserialize = "P: PlanValueKind"))]
 pub struct SavedCompositionSignature<P: PlanValueKind = SnapshotLeaf> {
     pub arguments: IndexMap<String, SavedCompositionArgument<P>>,
@@ -1574,21 +1666,43 @@ pub struct LiveComposition<P: ValueKind = NoPlaceholder, B: BindingAddress = Abs
     pub declaration: crate::parser::DeclarationProvenance,
 }
 
-pub type AuthoredLiveComposition = LiveComposition<ParserPlaceholder, RelativeBindingName>;
-pub type ExpandedLiveComposition = LiveComposition<NoPlaceholder, AbsoluteBindingAddress>;
-
-impl<P: ValueKind + PartialEq, B: BindingAddress> PartialEq for LiveComposition<P, B> {
-    fn eq(&self, other: &Self) -> bool {
-        self.id == other.id
-            && self.signature == other.signature
-            && self.binding == other.binding
-            && self.dependency_bindings == other.dependency_bindings
-            && self.module_name == other.module_name
-            && self.instance == other.instance
-            && self.call_path == other.call_path
-            && self.quoted_string_attrs == other.quoted_string_attrs
+impl<P: ValueKind, B: BindingAddress> crate::resource::DifferEq for LiveComposition<P, B> {
+    fn differ_eq(&self, other: &Self) -> bool {
+        let Self {
+            id: left_id,
+            signature: left_signature,
+            binding: left_binding,
+            dependency_bindings: left_dependency_bindings,
+            module_name: left_module_name,
+            instance: left_instance,
+            call_path: left_call_path,
+            quoted_string_attrs: left_quoted_string_attrs,
+            declaration: _left_declaration,
+        } = self;
+        let Self {
+            id: right_id,
+            signature: right_signature,
+            binding: right_binding,
+            dependency_bindings: right_dependency_bindings,
+            module_name: right_module_name,
+            instance: right_instance,
+            call_path: right_call_path,
+            quoted_string_attrs: right_quoted_string_attrs,
+            declaration: _right_declaration,
+        } = other;
+        left_id == right_id
+            && crate::resource::DifferEq::differ_eq(left_signature, right_signature)
+            && left_binding == right_binding
+            && left_dependency_bindings == right_dependency_bindings
+            && left_module_name == right_module_name
+            && left_instance == right_instance
+            && left_call_path == right_call_path
+            && left_quoted_string_attrs == right_quoted_string_attrs
     }
 }
+
+pub type AuthoredLiveComposition = LiveComposition<ParserPlaceholder, RelativeBindingName>;
+pub type ExpandedLiveComposition = LiveComposition<NoPlaceholder, AbsoluteBindingAddress>;
 
 impl<P: ValueKind, B: BindingAddress> LiveComposition<P, B> {
     /// The composition's id wrapped as an [`EphemeralId`](super::EphemeralId).
@@ -1970,7 +2084,7 @@ impl<P: PlanValueKind> LiveComposition<P, AbsoluteBindingAddress> {
 }
 
 /// Value-only composition persisted in a saved plan.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(bound(serialize = "P: PlanValueKind", deserialize = "P: PlanValueKind"))]
 pub struct SavedComposition<P: PlanValueKind = SnapshotLeaf> {
     pub id: ResolvedResourceId,
@@ -2269,7 +2383,7 @@ mod tests {
         let mut right = left.clone();
         right.call_path = call_path("second.crn", "second");
 
-        assert_ne!(left, right);
+        crate::assert_differ_ne!(left, right);
         assert_eq!(
             left.call_path()
                 .immediate()
@@ -2280,10 +2394,10 @@ mod tests {
         );
 
         right.call_path = call_path("first.crn", "different display");
-        assert_eq!(left, right);
+        crate::assert_differ_eq!(left, right);
 
         right.binding = Some(RootScope::new().resolve("different".into()));
-        assert_ne!(left, right);
+        crate::assert_differ_ne!(left, right);
     }
 
     #[test]
@@ -2429,7 +2543,7 @@ mod tests {
             None,
         );
         assert_eq!(attr.forwarded_path(), None);
-        assert_eq!(attr.value().unwrap(), v);
+        crate::assert_differ_eq!(attr.value().unwrap(), v);
     }
 
     #[test]
@@ -2445,7 +2559,7 @@ mod tests {
             None,
         );
         assert_eq!(attr.forwarded_path(), None);
-        assert_eq!(attr.value().unwrap(), v);
+        crate::assert_differ_eq!(attr.value().unwrap(), v);
     }
 
     #[test]
@@ -2459,7 +2573,7 @@ mod tests {
             None,
         );
         let v = attr.value().unwrap();
-        assert_eq!(
+        crate::assert_differ_eq!(
             v,
             Value::Deferred(DeferredValue::ResourceRef { path: path.clone() }),
         );
@@ -2472,7 +2586,7 @@ mod tests {
             crate::resource::PublicValue::admit(inner.clone()).unwrap(),
             None,
         );
-        assert_eq!(attr.value().unwrap(), inner);
+        crate::assert_differ_eq!(attr.value().unwrap(), inner);
     }
 
     /// Round-trip: a `Value` → `LiveCompositionAttribute` → `Value` is
@@ -2493,7 +2607,7 @@ mod tests {
                 crate::resource::PublicValue::admit(original.clone()).unwrap(),
                 None,
             );
-            assert_eq!(lifted.value().unwrap(), original);
+            crate::assert_differ_eq!(lifted.value().unwrap(), original);
         }
     }
 
@@ -2533,7 +2647,7 @@ mod tests {
         let json = serde_json::to_value(&saved).expect("serialize saved attribute");
         let decoded: SavedCompositionAttribute =
             serde_json::from_value(json).expect("deserialize saved attribute");
-        assert_eq!(decoded.to_value(), (value).to_snapshot());
+        crate::assert_differ_eq!(decoded.to_value(), (value).to_snapshot());
     }
 
     #[test]
@@ -2578,7 +2692,7 @@ mod tests {
 
         let decoded: SavedCompositionArgument =
             serde_json::from_value(saved_json).expect("deserialize composition argument");
-        assert_eq!(decoded.value(), &value.to_snapshot());
+        crate::assert_differ_eq!(decoded.value(), &value.to_snapshot());
     }
 
     #[test]
@@ -2638,7 +2752,7 @@ mod tests {
         );
         let restored = crate::value::rehydrate_saved_composition_secrets(&saved, &evaluated)
             .expect("matching bound secrets must rehydrate before live conversion");
-        assert_eq!(
+        crate::assert_differ_eq!(
             restored.signature.pending_constraints,
             evaluated.signature.pending_constraints
         );

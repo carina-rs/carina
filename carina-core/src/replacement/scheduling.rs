@@ -466,7 +466,7 @@ mod tests {
             let Effect::Create(resource) = &scheduled.effects()[0] else {
                 panic!("the admitted create must retain its authored resource");
             };
-            assert_eq!(resource.get_attr("name"), target.get_attr("name"));
+            crate::assert_differ_eq!(resource.get_attr("name"), target.get_attr("name"));
         }
     }
 

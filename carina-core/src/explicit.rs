@@ -5205,7 +5205,7 @@ mod tests {
             let original = ExplicitFieldsViewNode::new(&authored, None);
             let view = ExplicitFieldsViewNode::new(&authored, Some(&pending));
             assert_eq!(view.to_stored().explicit, authored);
-            assert_eq!(
+            crate::assert_differ_eq!(
                 pending_removal_view_diff(&desired, &current, &current, &view),
                 pending_removal_view_diff(&desired, &current, &current, &original),
             );
@@ -6594,7 +6594,7 @@ mod tests {
         fields.insert("any".into(), Value::Concrete(ConcreteValue::Int(1)));
         let value = Value::Concrete(ConcreteValue::Map(fields));
         let result = project(value.clone(), &ExplicitFields::Unrecorded);
-        assert_eq!(result, value);
+        crate::assert_differ_eq!(result, value);
     }
 
     #[test]
@@ -6618,7 +6618,7 @@ mod tests {
         fields.insert("any".into(), Value::Concrete(ConcreteValue::Int(1)));
         let value = Value::Concrete(ConcreteValue::Map(fields));
         let result = project(value.clone(), &ExplicitFields::Leaf);
-        assert_eq!(result, value);
+        crate::assert_differ_eq!(result, value);
     }
 
     #[test]
@@ -6632,7 +6632,7 @@ mod tests {
         };
         let once = project(value, &explicit);
         let twice = project(once.clone(), &explicit);
-        assert_eq!(once, twice);
+        crate::assert_differ_eq!(once, twice);
     }
 
     #[test]
@@ -6817,7 +6817,7 @@ mod tests {
             empty_defs_for_schema_walks(),
             &crate::differ::exact_comparison_context_for_tests(),
         );
-        assert_eq!(projected.value, expected.to_snapshot());
+        crate::assert_differ_eq!(projected.value, expected.to_snapshot());
         let ProjectedAuthoring::Struct { children } = projected.authoring else {
             panic!("expected struct authoring");
         };
@@ -6860,7 +6860,7 @@ mod tests {
                 empty_defs_for_schema_walks(),
                 &crate::differ::exact_comparison_context_for_tests(),
             );
-            assert_eq!(projected.value, desired);
+            crate::assert_differ_eq!(projected.value, desired);
             let ProjectedAuthoring::LegacyList { element } = projected.authoring else {
                 panic!("fallback must use a single legacy union");
             };
@@ -6889,7 +6889,7 @@ mod tests {
             elements: vec![ExplicitFields::Unrecorded, ExplicitFields::Unrecorded],
         };
 
-        assert_eq!(
+        crate::assert_differ_eq!(
             project_against_stored(current.clone(), current.clone(), desired, &explicit),
             current
         );
@@ -6945,7 +6945,7 @@ mod tests {
             empty_defs_for_schema_walks(),
             &crate::differ::exact_comparison_context_for_tests(),
         );
-        assert_eq!(projected.value, current);
+        crate::assert_differ_eq!(projected.value, current);
         let ProjectedAuthoring::AlignedList { elements } = projected.authoring else {
             panic!("expressions must preserve stored element alignment");
         };
@@ -7033,7 +7033,7 @@ mod tests {
                 empty_defs_for_schema_walks(),
                 &crate::differ::exact_comparison_context_for_tests(),
             );
-            assert_eq!(projected.value, expected);
+            crate::assert_differ_eq!(projected.value, expected);
             let ProjectedAuthoring::AlignedList { elements } = projected.authoring else {
                 panic!("expected aligned list")
             };
@@ -7096,7 +7096,7 @@ mod tests {
             elements: vec![element.clone(), element],
         };
 
-        assert_eq!(
+        crate::assert_differ_eq!(
             project_against_stored(current.clone(), current.clone(), desired, &explicit),
             current
         );
@@ -7122,7 +7122,7 @@ mod tests {
             }),
         };
 
-        assert_eq!(
+        crate::assert_differ_eq!(
             project_against_stored(current.clone(), stored, current.clone(), &explicit),
             current
         );
@@ -7168,7 +7168,7 @@ mod tests {
             empty_defs_for_schema_walks(),
             &crate::differ::exact_comparison_context_for_tests(),
         );
-        assert_eq!(projected.value, current.to_snapshot());
+        crate::assert_differ_eq!(projected.value, current.to_snapshot());
         let ProjectedAuthoring::Struct { children } = projected.authoring else {
             panic!("expected struct authoring")
         };
@@ -7212,7 +7212,7 @@ mod tests {
                 empty_defs_for_schema_walks(),
                 &crate::differ::exact_comparison_context_for_tests(),
             );
-            assert_eq!(projected.value, (expected).to_snapshot());
+            crate::assert_differ_eq!(projected.value, (expected).to_snapshot());
 
             let ProjectedAuthoring::LegacyList { element } = projected.authoring else {
                 panic!("unaligned ListElements must use legacy-list authoring");
@@ -7246,7 +7246,7 @@ mod tests {
             empty_defs_for_schema_walks(),
             &crate::differ::exact_comparison_context_for_tests(),
         );
-        assert_eq!(
+        crate::assert_differ_eq!(
             projected.value,
             (Value::Concrete(ConcreteValue::List(vec![
                 union_projection_item("duplicate", false),
@@ -7297,7 +7297,7 @@ mod tests {
         };
         let desired = Value::Concrete(ConcreteValue::List(vec![authored.clone()]));
 
-        assert_eq!(
+        crate::assert_differ_eq!(
             project_against_stored(current.clone(), stored, desired, &explicit),
             Value::Concrete(ConcreteValue::List(vec![authored]))
         );
@@ -7305,7 +7305,7 @@ mod tests {
         let legacy = ExplicitFields::List {
             element: Box::new(authored_keyed_value()),
         };
-        assert_eq!(project(current.clone(), &legacy), current);
+        crate::assert_differ_eq!(project(current.clone(), &legacy), current);
 
         let pending =
             PendingRemovals::try_new([vec!["value".to_string(), "value".to_string()]]).unwrap();
@@ -7326,7 +7326,7 @@ mod tests {
             &crate::differ::exact_comparison_context_for_tests(),
         )
         .project_attributes(attributes.clone());
-        assert_eq!(
+        crate::assert_differ_eq!(
             crate::test_support::available_value(projected.attributes().get("value").unwrap()),
             current
         );
@@ -7374,7 +7374,7 @@ mod tests {
             ],
         };
 
-        assert_eq!(
+        crate::assert_differ_eq!(
             project_against_stored(current.clone(), current, desired, &explicit),
             Value::Concrete(ConcreteValue::List(vec![
                 item("first", false),
@@ -7455,7 +7455,7 @@ mod tests {
                 .into_attributes()
             })
             .unwrap();
-        assert_eq!(
+        crate::assert_differ_eq!(
             projected.get("items"),
             Some(&SnapshotValue::Concrete(ConcreteValue::List(vec![
                 authored
@@ -7494,7 +7494,7 @@ mod tests {
             elements: vec![ExplicitFields::Unrecorded],
         };
 
-        assert_eq!(
+        crate::assert_differ_eq!(
             project_conservatively_against_stored(current.clone(), current, &explicit),
             Value::Concrete(ConcreteValue::List(vec![item]))
         );
@@ -7513,7 +7513,7 @@ mod tests {
             elements: vec![ExplicitFields::Unrecorded],
         };
 
-        assert_eq!(
+        crate::assert_differ_eq!(
             project_against_stored(current.clone(), current, desired, &explicit),
             Value::Concrete(ConcreteValue::List(vec![current_item])),
             "an unresolved desired element cannot prove that the paired current element is server-added"
@@ -7559,7 +7559,7 @@ mod tests {
         let Value::Concrete(ConcreteValue::Map(settings)) = &root["settings"] else {
             panic!("expected settings map");
         };
-        assert_eq!(
+        crate::assert_differ_eq!(
             settings["attributes"],
             Value::Concrete(ConcreteValue::List(vec![authored]))
         );
@@ -7584,7 +7584,7 @@ mod tests {
         };
         let desired = Value::Concrete(ConcreteValue::List(Vec::new()));
 
-        assert_eq!(
+        crate::assert_differ_eq!(
             project_against_stored(current, stored, desired, &explicit),
             Value::Concrete(ConcreteValue::List(vec![duplicate]))
         );
@@ -7607,7 +7607,7 @@ mod tests {
         };
         let desired = Value::Concrete(ConcreteValue::List(vec![authored.clone()]));
 
-        assert_eq!(
+        crate::assert_differ_eq!(
             project_against_stored(current, stored, desired, &explicit),
             Value::Concrete(ConcreteValue::List(vec![authored, out_of_band]))
         );
@@ -7621,7 +7621,7 @@ mod tests {
             children: HashMap::new(),
         };
         let result = project(value.clone(), &explicit);
-        assert_eq!(result, value);
+        crate::assert_differ_eq!(result, value);
     }
 
     #[test]
@@ -7645,7 +7645,7 @@ mod tests {
     fn project_attributes_passes_through_when_explicit_is_leaf() {
         let attrs = HashMap::from([("a".to_string(), Value::Concrete(ConcreteValue::Int(1)))]);
         let result = project_attributes(attrs.clone(), &ExplicitFields::Leaf);
-        assert_eq!(result, attrs);
+        crate::assert_differ_eq!(result, attrs);
     }
 
     #[test]
@@ -7664,7 +7664,7 @@ mod tests {
             ),
         ]);
         let result = project_attributes(attrs.clone(), &ExplicitFields::Unrecorded);
-        assert_eq!(result, attrs);
+        crate::assert_differ_eq!(result, attrs);
     }
 
     #[test]

@@ -1952,9 +1952,10 @@ impl Provider for MockProvider {
                     .await?
                 {
                     Some(mut attributes) => {
-                        if attributes.remove("require_existing_match")
-                            == Some(Value::Concrete(ConcreteValue::Bool(true)))
-                        {
+                        if matches!(
+                            attributes.remove("require_existing_match"),
+                            Some(Value::Concrete(ConcreteValue::Bool(true)))
+                        ) {
                             let state_guard = self.lock_state_file()?;
                             let states = state_guard.load_states_for_operation()?;
                             let found = name_regex.as_deref().is_some_and(|input| {
@@ -1984,9 +1985,10 @@ impl Provider for MockProvider {
                         {
                             attributes.insert("names".to_owned(), names.clone());
                         }
-                        if attributes.remove("names_from_name_regex")
-                            == Some(Value::Concrete(ConcreteValue::Bool(true)))
-                            && let Some(input) = &name_regex
+                        if matches!(
+                            attributes.remove("names_from_name_regex"),
+                            Some(Value::Concrete(ConcreteValue::Bool(true)))
+                        ) && let Some(input) = &name_regex
                         {
                             attributes.insert(
                                 "names".to_owned(),
@@ -2455,7 +2457,7 @@ mod tests {
             .await
             .unwrap()
             .into_state();
-        assert_eq!(
+        carina_core::assert_differ_eq!(
             old_state.attributes["identifier"],
             string_value("a-id").to_snapshot()
         );
@@ -2470,7 +2472,7 @@ mod tests {
             .await
             .unwrap()
             .into_state();
-        assert_eq!(
+        carina_core::assert_differ_eq!(
             new_state.attributes["identifier"],
             string_value("a-v2-id").to_snapshot(),
             "even a reader without the control must observe the persisted create output"
@@ -2487,7 +2489,7 @@ mod tests {
             .await
             .unwrap()
             .into_state();
-        assert_eq!(
+        carina_core::assert_differ_eq!(
             zone_state.attributes["id"],
             string_value("zone-id").to_snapshot()
         );
@@ -2507,7 +2509,7 @@ mod tests {
                 ),
             ]),
         );
-        assert_eq!(attributes["public_result"], string_value("visible-output"));
+        carina_core::assert_differ_eq!(attributes["public_result"], string_value("visible-output"));
         assert!(matches!(
             attributes["token"],
             Value::Deferred(carina_core::resource::DeferredValue::Secret(_))
@@ -2581,7 +2583,7 @@ mod tests {
                 },
             );
             let result = provider.read_data_source(&ready).await.unwrap();
-            assert_eq!(
+            carina_core::assert_differ_eq!(
                 result.attributes["names"],
                 Value::Concrete(ConcreteValue::List(vec![string_value(expected)])),
                 "{identity} with name_regex={input}"
@@ -2700,7 +2702,7 @@ mod tests {
         .await
         .unwrap();
         let result = provider.read_data_source(&ready("q", "2")).await.unwrap();
-        assert_eq!(
+        carina_core::assert_differ_eq!(
             result.attributes["names"],
             Value::Concrete(ConcreteValue::List(vec![string_value("new")]))
         );
@@ -3010,7 +3012,7 @@ mod tests {
             .await
             .unwrap()
             .into_state();
-        assert_eq!(
+        carina_core::assert_differ_eq!(
             observed.attributes["comment"],
             string_value("first").to_snapshot()
         );
@@ -3044,7 +3046,7 @@ mod tests {
             .await
             .unwrap()
             .into_state();
-        assert_eq!(
+        carina_core::assert_differ_eq!(
             observed.attributes["comment"],
             string_value("second").to_snapshot()
         );
@@ -3258,7 +3260,7 @@ mod tests {
             error.kind(),
             carina_core::provider::ProviderErrorKind::Internal
         );
-        assert_eq!(preserved, pending);
+        assert_eq!(preserved, pending.clone().into_provider_record_for_test());
         assert_eq!(
             provider.lock_state_file().unwrap().load().unwrap().states,
             before
@@ -3700,11 +3702,11 @@ mod tests {
             .block_on(provider.read(&id, &identifier, ReadRequest))
             .expect("fresh mock v3 state should reload")
             .into_state();
-        assert_eq!(state.attributes.get("comment"), Some(&plain.to_snapshot()));
+        carina_core::assert_differ_eq!(state.attributes.get("comment"), Some(&plain.to_snapshot()));
         assert!(matches!(
             state.attributes.get("tags"),
             Some(Value::Concrete(ConcreteValue::Map(values)))
-                if values.get("nested") == Some(&plain.to_snapshot())
+                if carina_core::resource::DifferEq::differ_eq(&(values.get("nested")), &(Some(&plain.to_snapshot())))
         ));
     }
 
@@ -3852,7 +3854,7 @@ mod tests {
             .block_on(provider.read(&id, &identifier, ReadRequest))
             .expect("new mock state should reload")
             .into_state();
-        assert_eq!(
+        carina_core::assert_differ_eq!(
             state.attributes.get("payload"),
             Some(&payload.to_snapshot())
         );
@@ -3908,7 +3910,7 @@ mod tests {
                 .into_state()
         });
 
-        assert_eq!(read.attributes.get("mode"), Some(&canonical));
+        carina_core::assert_differ_eq!(read.attributes.get("mode"), Some(&canonical));
     }
 
     #[test]
@@ -4423,7 +4425,7 @@ mod tests {
                 Value::Concrete(ConcreteValue::String("a".into())),
                 Value::Concrete(ConcreteValue::String("b".into())),
             ]));
-        assert_eq!(state.attributes["generated_strings"], expected);
+        carina_core::assert_differ_eq!(state.attributes["generated_strings"], expected);
     }
 }
 

@@ -67,6 +67,58 @@ pub enum ProviderConfigValue<
     Unjudged,
 }
 
+impl<P: ValueKind, B: BindingAddress> crate::resource::DifferEq for ProviderConfigValue<P, B> {
+    fn differ_eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Resolved(left_0), Self::Resolved(right_0)) => {
+                crate::resource::DifferEq::differ_eq(left_0, right_0)
+            }
+            (Self::Authored(left_0), Self::Authored(right_0)) => left_0 == right_0,
+            (Self::Saved(left_0), Self::Saved(right_0)) => left_0 == right_0,
+            (Self::Unjudged, Self::Unjudged) => true,
+            (Self::Resolved(_left_0), Self::Authored(_right_0)) => false,
+            (Self::Resolved(_left_0), Self::Saved(_right_0)) => false,
+            (Self::Resolved(_left_0), Self::Unjudged) => false,
+            (Self::Authored(_left_0), Self::Resolved(_right_0)) => false,
+            (Self::Authored(_left_0), Self::Saved(_right_0)) => false,
+            (Self::Authored(_left_0), Self::Unjudged) => false,
+            (Self::Saved(_left_0), Self::Resolved(_right_0)) => false,
+            (Self::Saved(_left_0), Self::Authored(_right_0)) => false,
+            (Self::Saved(_left_0), Self::Unjudged) => false,
+            (Self::Unjudged, Self::Resolved(_right_0)) => false,
+            (Self::Unjudged, Self::Authored(_right_0)) => false,
+            (Self::Unjudged, Self::Saved(_right_0)) => false,
+        }
+    }
+}
+
+impl<P: ValueKind + Eq, B: BindingAddress> crate::resource::SameContent
+    for ProviderConfigValue<P, B>
+{
+    fn same_content(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Resolved(left_0), Self::Resolved(right_0)) => {
+                crate::resource::SameContent::same_content(left_0, right_0)
+            }
+            (Self::Authored(left_0), Self::Authored(right_0)) => left_0 == right_0,
+            (Self::Saved(left_0), Self::Saved(right_0)) => left_0 == right_0,
+            (Self::Unjudged, Self::Unjudged) => true,
+            (Self::Resolved(_left_0), Self::Authored(_right_0)) => false,
+            (Self::Resolved(_left_0), Self::Saved(_right_0)) => false,
+            (Self::Resolved(_left_0), Self::Unjudged) => false,
+            (Self::Authored(_left_0), Self::Resolved(_right_0)) => false,
+            (Self::Authored(_left_0), Self::Saved(_right_0)) => false,
+            (Self::Authored(_left_0), Self::Unjudged) => false,
+            (Self::Saved(_left_0), Self::Resolved(_right_0)) => false,
+            (Self::Saved(_left_0), Self::Authored(_right_0)) => false,
+            (Self::Saved(_left_0), Self::Unjudged) => false,
+            (Self::Unjudged, Self::Resolved(_right_0)) => false,
+            (Self::Unjudged, Self::Authored(_right_0)) => false,
+            (Self::Unjudged, Self::Saved(_right_0)) => false,
+        }
+    }
+}
+
 /// A recipe or saved marker has not produced an executable configuration value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[error("provider configuration source has not been resolved")]
@@ -80,6 +132,41 @@ pub struct ResolvedProviderConfigValue<
 > {
     content: ResolvedContent<P, B>,
 }
+
+impl<P: ValueKind, B: BindingAddress> crate::resource::DifferEq
+    for ResolvedProviderConfigValue<P, B>
+{
+    fn differ_eq(&self, other: &Self) -> bool {
+        let Self { content: left } = self;
+        let Self { content: right } = other;
+        match (left, right) {
+            (ResolvedContent::Public(left), ResolvedContent::Public(right)) => {
+                crate::resource::DifferEq::differ_eq(left, right)
+            }
+            (ResolvedContent::Secret(left), ResolvedContent::Secret(right)) => {
+                crate::resource::DifferEq::differ_eq(left, right)
+            }
+            (ResolvedContent::Public(_left), ResolvedContent::Secret(_right)) => false,
+            (ResolvedContent::Secret(_left), ResolvedContent::Public(_right)) => false,
+        }
+    }
+}
+
+impl<P: ValueKind + Eq, B: BindingAddress> crate::resource::SameContent
+    for ResolvedProviderConfigValue<P, B>
+{
+    fn same_content(&self, other: &Self) -> bool {
+        let Self { content: a } = self;
+        let Self { content: b } = other;
+        match (a, b) {
+            (ResolvedContent::Public(a), ResolvedContent::Public(b)) => a.same_content(b),
+            (ResolvedContent::Secret(a), ResolvedContent::Secret(b)) => a.same_content(b),
+            (ResolvedContent::Public(_a), ResolvedContent::Secret(_b)) => false,
+            (ResolvedContent::Secret(_a), ResolvedContent::Public(_b)) => false,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 enum ResolvedContent<P: ValueKind, B: BindingAddress> {
     Public(PublicValue<P, B>),
@@ -183,16 +270,7 @@ impl<P: ValueKind, B: BindingAddress> std::ops::Deref for ResolvedProviderConfig
         self.as_value()
     }
 }
-impl<P: ValueKind, B: BindingAddress> PartialEq for ResolvedProviderConfigValue<P, B> {
-    fn eq(&self, other: &Self) -> bool {
-        match (&self.content, &other.content) {
-            (ResolvedContent::Public(a), ResolvedContent::Public(b)) => a == b,
-            (ResolvedContent::Secret(a), ResolvedContent::Secret(b)) => a == b,
-            (ResolvedContent::Public(_), ResolvedContent::Secret(_))
-            | (ResolvedContent::Secret(_), ResolvedContent::Public(_)) => false,
-        }
-    }
-}
+
 impl<P: ValueKind, B: BindingAddress> ProviderConfigValue<P, B> {
     pub fn public(value: PublicValue<P, B>) -> Self {
         Self::Resolved(ResolvedProviderConfigValue::public(value))
@@ -349,21 +427,7 @@ impl<P: ValueKind, B: BindingAddress> TryFrom<Value<P, B>> for ProviderConfigVal
         PublicValue::admit(value).map(Self::public)
     }
 }
-impl<P: ValueKind, B: BindingAddress> PartialEq for ProviderConfigValue<P, B> {
-    fn eq(&self, other: &Self) -> bool {
-        match (self, other) {
-            (Self::Resolved(a), Self::Resolved(b)) => a == b,
-            (Self::Authored(a), Self::Authored(b)) => a == b,
-            (Self::Saved(a), Self::Saved(b)) => a == b,
-            (Self::Unjudged, Self::Unjudged) => true,
-            (Self::Unjudged, Self::Resolved(_) | Self::Authored(_) | Self::Saved(_))
-            | (Self::Resolved(_) | Self::Authored(_) | Self::Saved(_), Self::Unjudged) => false,
-            (Self::Resolved(_), Self::Authored(_) | Self::Saved(_))
-            | (Self::Authored(_), Self::Resolved(_) | Self::Saved(_))
-            | (Self::Saved(_), Self::Resolved(_) | Self::Authored(_)) => false,
-        }
-    }
-}
+
 impl<P: ValueKind + serde::Serialize, B: BindingAddress + serde::Serialize> serde::Serialize
     for ResolvedProviderConfigValue<P, B>
 {
@@ -435,14 +499,6 @@ impl<P: ValueKind> ProviderConfigValue<P> {
         map: &mut impl FnMut(&AbsoluteBindingAddress) -> AbsoluteBindingAddress,
     ) {
         *self = self.clone().map_bindings(&mut |binding| map(&binding));
-    }
-}
-impl<P: ValueKind, B: BindingAddress> PartialEq<Value<P, B>> for ProviderConfigValue<P, B> {
-    fn eq(&self, other: &Value<P, B>) -> bool {
-        match self {
-            Self::Resolved(value) => value.as_value() == other,
-            Self::Authored(_) | Self::Saved(_) | Self::Unjudged => false,
-        }
     }
 }
 

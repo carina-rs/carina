@@ -58,7 +58,7 @@ fn snapshot_ordinary_sibling_remains_available() {
         .unwrap()
         .to_value_at("state.name")
         .unwrap();
-    assert_eq!(
+    carina_core::assert_differ_eq!(
         ordinary,
         Value::Concrete(ConcreteValue::String("ordinary".into()))
     );
@@ -120,7 +120,7 @@ fn validated_export_decode_returns_evaluable_values() {
         })
         .unwrap();
     let decoded: Value = admitted["export"].clone();
-    assert_eq!(decoded, value);
+    carina_core::assert_differ_eq!(decoded, value);
 }
 
 #[test]
@@ -232,7 +232,7 @@ fn resolve_historical_field(field: &str) -> Result<Value, carina_core::resolver:
 
 #[test]
 fn snapshot_binding_selects_ordinary_attribute_with_hashed_sibling() {
-    assert_eq!(
+    carina_core::assert_differ_eq!(
         resolve_historical_field("name").unwrap(),
         Value::Concrete(ConcreteValue::String("ordinary".into()))
     );
@@ -429,7 +429,7 @@ fn snapshot_saved_plan_loop_expansion_uses_checked_conversion() {
     )
     .unwrap();
     assert_eq!(children.len(), 1);
-    assert_eq!(
+    carina_core::assert_differ_eq!(
         children[0].get_attr("name"),
         Some(&Value::Concrete(ConcreteValue::String("one".into())))
     );

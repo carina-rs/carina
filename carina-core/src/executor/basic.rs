@@ -28,7 +28,7 @@ use crate::replacement::ScheduledBasicEffect;
 use crate::resolver::resolve_ref_value;
 #[cfg(test)]
 use crate::resource::Resource;
-use crate::resource::unchanged::UnchangedSnapshot;
+use crate::resource::SameContent;
 use crate::resource::{
     AbsoluteBindingAddress, ApplyTimeUnknown, ConcreteValue, Current, DataSource, DeferredValue,
     DiagnosticPath, DiagnosticScope, ReferencePath, ResourceId, SnapshotState as State, Value,
@@ -1028,7 +1028,7 @@ pub(super) async fn prepare_basic_request<S: Clone>(
 }
 
 fn resolution_preserved_value(source: Option<&Value>, resolved: &Value) -> bool {
-    source.map(UnchangedSnapshot::value) == Some(UnchangedSnapshot::value(resolved))
+    source.same_content(&Some(resolved))
 }
 
 async fn prepare_update_request_for_dispatch<S: Clone>(
@@ -1588,7 +1588,7 @@ mod process_basic_result_tests {
             Applied::WaitSnapshot(_state) => panic!("unexpected wait snapshot"),
         };
         assert_eq!(applied.identifier, state.identifier);
-        assert_eq!(applied.attributes, state.attributes);
+        crate::assert_differ_eq!(applied.attributes, state.attributes);
         let marker = applied
             .partial_read
             .as_ref()
@@ -1722,7 +1722,7 @@ mod process_basic_result_tests {
             value: Box::new(Value::root_resource_ref("source", "optional_unset", vec![])),
             default: Box::new(fallback.clone()),
         });
-        assert_eq!(
+        crate::assert_differ_eq!(
             crate::validation::deferred_types::with_session_for_test(
                 &crate::parser::LoadedProviderContext::empty_for_test(),
                 |session| crate::resolver::resolve_ref_value_status(&expression, bindings, session)
@@ -2496,7 +2496,7 @@ mod final_prefix_input_tests {
                 let (ready, _) = resolve_resource(Ok(CheckInput::PlanNormalized { resolved: target.into(), authored: source.into() }), &context)
                     .await.expect("the canonical name is the provider input; the authored prefix is host metadata");
                 assert!(!ready.attributes.contains_key("name_prefix"));
-                assert_eq!(ready.attributes["name"], Value::Concrete(crate::resource::ConcreteValue::String("example-generated".into())));
+                crate::assert_differ_eq!(ready.attributes["name"], Value::Concrete(crate::resource::ConcreteValue::String("example-generated".into())));
             }).await;
     }
 }

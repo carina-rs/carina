@@ -1,5 +1,6 @@
 //! Type-aware comparison logic for diffing resource attributes.
 
+use crate::resource::DifferEq;
 use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap};
@@ -535,7 +536,7 @@ impl<R: ReferenceEquality> ComparisonContext<'_, R> {
                 }
             }
         }
-        if old == new {
+        if old.differ_eq(&new) {
             return;
         }
         let mut changes = rendered.borrow_mut();
@@ -1077,7 +1078,7 @@ fn type_aware_equal_on_path<'a, R: ReferenceEquality>(
         None => {
             // Even without type info, use type_aware_maps_equal / type_aware_lists_equal
             // for Maps/Lists so that nested Secret values are compared via their hashes.
-            // semantically_equal uses PartialEq which doesn't handle Secret↔hash comparison.
+            // semantically_equal uses DifferEq which doesn't handle Secret↔hash comparison.
             match (a, b) {
                 (
                     Value::Concrete(ConcreteValue::Map(ma)),
@@ -1654,7 +1655,7 @@ pub(crate) fn should_patch_attr<R: ReferenceEquality>(
     // ordinary string in place of a sensitive desired spelling.
     context.validate_secret_operands(from_value, cmp.to, attr_type, defs);
 
-    if from_value == cmp.to {
+    if from_value.differ_eq(cmp.to) {
         // A raw no-change needs no saved merge, but still crosses typed
         // equality so sensitive Reference strings are rejected.
         return !type_aware_equal(from_value, cmp.to, attr_type, defs, context);

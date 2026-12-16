@@ -425,7 +425,7 @@ fn module_argument_source_location_is_not_value_data() {
         },
     ));
 
-    assert_eq!(located, same_operand_other_line);
+    crate::assert_differ_eq!(located, same_operand_other_line);
     let placeholder_hash = |value: &ParserValue| {
         let ParserValue::Deferred(ParserDeferredValue::Placeholder(placeholder)) = value else {
             unreachable!("fixture is a parser placeholder")
@@ -476,7 +476,7 @@ fn empty_interpolation_source_location_is_not_value_data_or_hash_material() {
     let first = located_at("first.crn", 17, 3, 6);
     let second = located_at("second.crn", 23, 9, 12);
 
-    assert_eq!(first, second);
+    crate::assert_differ_eq!(first, second);
     let encoded = serde_json::to_string(&first).expect("serialize parser placeholder");
     assert!(
         !encoded.contains("first.crn") && !encoded.contains("17"),
@@ -540,7 +540,7 @@ fn function_call_source_location_is_not_value_data() {
     };
     let located = call_at(17);
 
-    assert_eq!(located, call_at(23));
+    crate::assert_differ_eq!(located, call_at(23));
     let encoded = serde_json::to_string(&located).expect("serialize deferred call");
     assert!(
         !encoded.contains("source_line") && !encoded.contains("17"),
@@ -621,7 +621,7 @@ fn deferred_access_serde_round_trips() {
     let json = serde_json::to_string(&original).expect("serialize deferred access");
     let decoded: Value = serde_json::from_str(&json).expect("deserialize deferred access");
 
-    assert_eq!(decoded, original);
+    crate::assert_differ_eq!(decoded, original);
 }
 
 #[test]
@@ -639,7 +639,7 @@ fn canonicalizing_an_access_rebuilds_after_interpolation_collapses() {
     .expect("the interpolation is deferred until canonicalization");
     let original = value.clone();
 
-    assert_eq!(
+    crate::assert_differ_eq!(
         value.canonicalize(),
         original,
         "a base that canonicalizes to an invalid concrete shape must retain the sealed original, \
@@ -781,7 +781,7 @@ fn value_serde_round_trip() {
     for value in values {
         let json = serde_json::to_string(&value).unwrap();
         let deserialized: Value = serde_json::from_str(&json).unwrap();
-        assert_eq!(value, deserialized, "Round-trip failed for {:?}", value);
+        crate::assert_differ_eq!(value, deserialized, "Round-trip failed for {:?}", value);
     }
 }
 
@@ -841,7 +841,7 @@ fn instantiating_pending_resource_refreshes_token() {
     let instance = template.instantiate();
 
     assert_ne!(template.id, instance.id);
-    assert_eq!(template.attributes, instance.attributes);
+    crate::assert_differ_eq!(template.attributes, instance.attributes);
 }
 
 #[test]
@@ -1008,7 +1008,7 @@ fn resolved_resource_serde_round_trips_as_resource() {
     );
     let json = serde_json::to_string(&resolved).unwrap();
     let decoded = serde_json::from_str::<SavedResolvedResource>(&json).unwrap();
-    assert_eq!(decoded, SavedResolvedResource::from(resolved));
+    crate::assert_differ_eq!(decoded, SavedResolvedResource::from(resolved));
     assert_eq!(decoded.id.identity_str(), Some("logs"));
 }
 
@@ -1077,7 +1077,7 @@ fn resolved_data_source_serde_round_trips_as_data_source() {
     );
     let json = serde_json::to_string(&resolved).unwrap();
     let decoded = serde_json::from_str::<SavedResolvedDataSource>(&json).unwrap();
-    assert_eq!(decoded, SavedResolvedDataSource::from(resolved));
+    crate::assert_differ_eq!(decoded, SavedResolvedDataSource::from(resolved));
     assert_eq!(decoded.id.identity_str(), Some("ubuntu"));
 }
 
@@ -1145,7 +1145,7 @@ fn state_serde_round_trip() {
 
     let json = serde_json::to_string(&state).unwrap();
     let deserialized: State = serde_json::from_str(&json).unwrap();
-    assert_eq!(state, deserialized);
+    crate::assert_differ_eq!(state, deserialized);
 }
 
 #[test]
@@ -1639,7 +1639,7 @@ fn merge_with_saved_non_map() {
         None,
         crate::schema::empty_defs_for_schema_walks(),
     );
-    assert_eq!(
+    crate::assert_differ_eq!(
         merged,
         Value::Concrete(ConcreteValue::String("hello".into()))
     );
@@ -1653,7 +1653,7 @@ fn merge_with_saved_non_map() {
         None,
         crate::schema::empty_defs_for_schema_walks(),
     );
-    assert_eq!(merged, Value::Concrete(ConcreteValue::Int(42)));
+    crate::assert_differ_eq!(merged, Value::Concrete(ConcreteValue::Int(42)));
 }
 
 #[test]
@@ -1675,7 +1675,7 @@ fn merge_with_saved_does_not_reinject_authored_removed_key() {
         crate::schema::empty_defs_for_schema_walks(),
     );
 
-    assert_eq!(merged, Value::Concrete(ConcreteValue::Map(IndexMap::new())));
+    crate::assert_differ_eq!(merged, Value::Concrete(ConcreteValue::Map(IndexMap::new())));
 }
 
 #[test]
@@ -1697,7 +1697,7 @@ fn merge_with_saved_reinjects_unauthored_saved_key() {
         crate::schema::empty_defs_for_schema_walks(),
     );
 
-    assert_eq!(merged, saved);
+    crate::assert_differ_eq!(merged, saved);
 }
 
 #[test]
@@ -1722,7 +1722,7 @@ fn merge_with_saved_reinjects_saved_key_with_unrecorded_child() {
         crate::schema::empty_defs_for_schema_walks(),
     );
 
-    assert_eq!(merged, saved);
+    crate::assert_differ_eq!(merged, saved);
 }
 
 #[test]
@@ -1741,7 +1741,7 @@ fn merge_with_saved_unrecorded_reinjects_all_saved_keys() {
         crate::schema::empty_defs_for_schema_walks(),
     );
 
-    assert_eq!(merged, saved);
+    crate::assert_differ_eq!(merged, saved);
 }
 
 #[test]
@@ -1876,7 +1876,7 @@ fn merge_with_saved_applies_authoring_recursively_to_maps_and_lists() {
             )])),
         ),
     ])));
-    assert_eq!(merged, expected);
+    crate::assert_differ_eq!(merged, expected);
 }
 
 #[test]
@@ -1927,7 +1927,7 @@ fn merge_with_saved_does_not_apply_union_authoring_to_individual_list_elements()
         crate::schema::empty_defs_for_schema_walks(),
     );
 
-    assert_eq!(merged, saved);
+    crate::assert_differ_eq!(merged, saved);
 }
 
 #[test]
@@ -1977,7 +1977,7 @@ fn merge_with_saved_list_elements_drops_only_paired_authored_field_in_both_paths
         );
         desired[1] = rule(443, Some("provider-default"));
 
-        assert_eq!(
+        crate::assert_differ_eq!(
             merged,
             Value::Concrete(ConcreteValue::List(desired)),
             "stored list length {stored_len} must use its paired authoring record"
@@ -2077,7 +2077,7 @@ fn merge_with_saved_requires_raw_projected_corroboration_in_both_pairing_paths()
         else {
             panic!("expected first merged map");
         };
-        assert_eq!(
+        crate::assert_differ_eq!(
             first.get("desc"),
             Some(&Value::Concrete(ConcreteValue::String(
                 String::new().into()
@@ -2754,7 +2754,7 @@ fn merge_with_saved_malformed_list_elements_length_uses_conservative_full_merge(
         crate::schema::empty_defs_for_schema_walks(),
     );
 
-    assert_eq!(merged, saved);
+    crate::assert_differ_eq!(merged, saved);
 }
 
 #[test]
@@ -3166,11 +3166,11 @@ fn attrs_to_hashmap_clones_values() {
     );
     attrs.insert("count".to_string(), Value::Concrete(ConcreteValue::Int(5)));
     let resolved = attrs_to_hashmap(&attrs);
-    assert_eq!(
+    crate::assert_differ_eq!(
         resolved.get("name"),
         Some(&Value::Concrete(ConcreteValue::String("test".into())))
     );
-    assert_eq!(
+    crate::assert_differ_eq!(
         resolved.get("count"),
         Some(&Value::Concrete(ConcreteValue::Int(5)))
     );
@@ -3539,7 +3539,7 @@ fn resource_ref_serde_roundtrip() {
     let value = Value::root_resource_ref("vpc", "id", vec![]);
     let json = serde_json::to_string(&value).unwrap();
     let deserialized: Value = serde_json::from_str(&json).unwrap();
-    assert_eq!(value, deserialized);
+    crate::assert_differ_eq!(value, deserialized);
 }
 
 #[test]
@@ -3552,7 +3552,7 @@ fn coalesce_serde_roundtrip_preserves_both_operands() {
     });
     let json = serde_json::to_string(&value).unwrap();
     let deserialized: Value = serde_json::from_str(&json).unwrap();
-    assert_eq!(value, deserialized);
+    crate::assert_differ_eq!(value, deserialized);
 }
 
 #[test]
@@ -3560,7 +3560,7 @@ fn resource_ref_serde_with_field_path() {
     let value = Value::root_resource_ref("web", "network", vec!["vpc_id".to_string()]);
     let json = serde_json::to_string(&value).unwrap();
     let deserialized: Value = serde_json::from_str(&json).unwrap();
-    assert_eq!(value, deserialized);
+    crate::assert_differ_eq!(value, deserialized);
 }
 
 #[test]
@@ -3748,7 +3748,7 @@ fn canonicalize_leaves_simple_values_alone() {
         Value::Concrete(ConcreteValue::Bool(true)),
         Value::root_resource_ref("vpc", "id", vec![]),
     ] {
-        assert_eq!(v.clone().canonicalize(), v);
+        crate::assert_differ_eq!(v.clone().canonicalize(), v);
     }
 }
 
@@ -3758,7 +3758,7 @@ fn canonicalize_collapses_all_literal_interpolation_to_string() {
         InterpolationPart::Literal("foo".into()),
         InterpolationPart::Literal("bar".into()),
     ]));
-    assert_eq!(
+    crate::assert_differ_eq!(
         v.canonicalize(),
         Value::Concrete(ConcreteValue::String("foobar".into()))
     );
@@ -3769,7 +3769,7 @@ fn canonicalize_collapses_single_literal_interpolation_to_string() {
     let v = Value::Deferred(DeferredValue::Interpolation(vec![
         InterpolationPart::Literal("foo".into()),
     ]));
-    assert_eq!(
+    crate::assert_differ_eq!(
         v.canonicalize(),
         Value::Concrete(ConcreteValue::String("foo".into()))
     );
@@ -3794,7 +3794,7 @@ fn canonicalize_unwraps_single_scalar_expr_interpolation() {
         let v = Value::Deferred(DeferredValue::Interpolation(vec![InterpolationPart::Expr(
             inner,
         )]));
-        assert_eq!(
+        crate::assert_differ_eq!(
             v.canonicalize(),
             Value::Concrete(ConcreteValue::String(expected.into())),
             "case {} failed",
@@ -3812,7 +3812,7 @@ fn canonicalize_merges_adjacent_literals() {
         InterpolationPart::Literal("c".into()),
         InterpolationPart::Literal("d".into()),
     ]));
-    assert_eq!(
+    crate::assert_differ_eq!(
         v.canonicalize(),
         Value::Deferred(DeferredValue::Interpolation(vec![
             InterpolationPart::Literal("ab".into()),
@@ -3830,7 +3830,7 @@ fn canonicalize_folds_simple_expr_into_literal_then_merges() {
         InterpolationPart::Expr(Value::Concrete(ConcreteValue::String("foo".into()))),
         InterpolationPart::Literal("-suffix".into()),
     ]));
-    assert_eq!(
+    crate::assert_differ_eq!(
         v.canonicalize(),
         Value::Concrete(ConcreteValue::String("prefix-foo-suffix".into()))
     );
@@ -3843,7 +3843,7 @@ fn canonicalize_keeps_resource_ref_expr_in_interpolation() {
         InterpolationPart::Expr(Value::root_resource_ref("vpc", "id", vec![])),
     ];
     let v = Value::Deferred(DeferredValue::Interpolation(parts.clone()));
-    assert_eq!(
+    crate::assert_differ_eq!(
         v.canonicalize(),
         Value::Deferred(DeferredValue::Interpolation(parts))
     );
@@ -3862,7 +3862,7 @@ fn canonicalize_recurses_into_list_and_map() {
             ])),
         )]))),
     ]));
-    assert_eq!(
+    crate::assert_differ_eq!(
         v.canonicalize(),
         Value::Concrete(ConcreteValue::List(vec![
             Value::Concrete(ConcreteValue::String("foo".into())),
@@ -3887,7 +3887,7 @@ fn canonicalize_recurses_into_function_call_args() {
         ],
         source_line: (0).into(),
     });
-    assert_eq!(
+    crate::assert_differ_eq!(
         v.canonicalize(),
         Value::Deferred(DeferredValue::FunctionCall {
             name: crate::builtins::BuiltinFunction::upper,
@@ -3908,7 +3908,7 @@ fn canonicalize_recurses_into_secret() {
             DeferredValue::Interpolation(vec![InterpolationPart::Literal("hidden".into())]),
         )),
     ));
-    assert_eq!(
+    crate::assert_differ_eq!(
         v.canonicalize(),
         Value::Deferred(DeferredValue::Secret(
             crate::resource::SecretPayload::from_observation(Value::Concrete(
@@ -3928,7 +3928,7 @@ fn canonicalize_collapses_nested_interpolation() {
             InterpolationPart::Literal("foo".into()),
         ])),
     )]));
-    assert_eq!(
+    crate::assert_differ_eq!(
         v.canonicalize(),
         Value::Concrete(ConcreteValue::String("foo".into()))
     );
@@ -3986,7 +3986,7 @@ fn canonicalize_is_idempotent() {
     for v in inputs {
         let once = v.clone().canonicalize();
         let twice = once.clone().canonicalize();
-        assert_eq!(once, twice, "canonicalize must be idempotent for {:?}", v);
+        crate::assert_differ_eq!(once, twice, "canonicalize must be idempotent for {:?}", v);
     }
 }
 
@@ -4005,8 +4005,9 @@ fn unknown_never_equals_unknown() {
     let b = Value::Deferred(DeferredValue::Unknown(ApplyTimeUnknown::PendingReRead(
         crate::resource::PendingReRead::not_found(),
     )));
-    assert_ne!(
-        a, b,
+    crate::assert_differ_ne!(
+        a,
+        b,
         "two `Value::Deferred(DeferredValue::Unknown)`s must never compare equal"
     );
 }
@@ -4017,13 +4018,13 @@ fn unknown_never_equals_concrete() {
         crate::resource::PendingReRead::not_found(),
     )));
     let b = Value::Concrete(ConcreteValue::String("anything".into()));
-    assert_ne!(a, b);
-    assert_ne!(b, a);
+    crate::assert_differ_ne!(a, b);
+    crate::assert_differ_ne!(b, a);
 }
 
 #[test]
 fn unknown_for_variants_never_equal() {
-    assert_ne!(
+    crate::assert_differ_ne!(
         Value::Deferred(DeferredValue::Unknown(ApplyTimeUnknown::PendingReRead(
             crate::resource::PendingReRead::not_found()
         ))),
@@ -4031,7 +4032,7 @@ fn unknown_for_variants_never_equal() {
             crate::resource::PendingReRead::not_found()
         )))
     );
-    assert_ne!(
+    crate::assert_differ_ne!(
         Value::Deferred(DeferredValue::Unknown(ApplyTimeUnknown::PendingReRead(
             crate::resource::PendingReRead::not_found()
         ))),
@@ -4115,7 +4116,7 @@ fn deserializing_reference_rooted_access_canonicalizes_the_reference() {
     });
 
     let decoded: Value = serde_json::from_value(encoded).expect("valid deferred access encoding");
-    assert_eq!(
+    crate::assert_differ_eq!(
         decoded,
         Value::root_resource_ref("roles[0]", "identifier", vec![]),
         "deserialization must enter through the same canonical constructor"
@@ -4366,7 +4367,7 @@ mod navigate_value_path_tests {
         // root = { k = "v" }, path = _.k  → "v"
         let root = map(&[("k", s("v"))]);
         let path = AccessPath::root("o", "k");
-        assert_eq!(navigate_value_path(&root, &path), Some(s("v")));
+        crate::assert_differ_eq!(navigate_value_path(&root, &path), Some(s("v")));
     }
 
     #[test]
@@ -4375,7 +4376,7 @@ mod navigate_value_path_tests {
         // path = _.resource_record.name  → "n1"
         let root = map(&[("resource_record", map(&[("name", s("n1"))]))]);
         let path = AccessPath::root_with_fields("opt", "resource_record", vec!["name".into()]);
-        assert_eq!(navigate_value_path(&root, &path), Some(s("n1")));
+        crate::assert_differ_eq!(navigate_value_path(&root, &path), Some(s("n1")));
     }
 
     #[test]
@@ -4391,7 +4392,7 @@ mod navigate_value_path_tests {
             vec![],
             vec![Subscript::Int { index: 1 }],
         );
-        assert_eq!(navigate_value_path(&root, &path), Some(s("b")));
+        crate::assert_differ_eq!(navigate_value_path(&root, &path), Some(s("b")));
     }
 
     #[test]
@@ -4404,14 +4405,14 @@ mod navigate_value_path_tests {
             vec![],
             vec![Subscript::Str { key: "Name".into() }],
         );
-        assert_eq!(navigate_value_path(&root, &path), Some(s("x")));
+        crate::assert_differ_eq!(navigate_value_path(&root, &path), Some(s("x")));
     }
 
     #[test]
     fn missing_field_is_none() {
         let root = map(&[("k", s("v"))]);
         let path = AccessPath::root("o", "absent");
-        assert_eq!(navigate_value_path(&root, &path), None);
+        crate::assert_differ_eq!(navigate_value_path(&root, &path), None);
     }
 
     #[test]
@@ -4420,7 +4421,7 @@ mod navigate_value_path_tests {
         // Site B "not a resource" guard's correct domain).
         let root = s("scalar");
         let path = AccessPath::root("o", "k");
-        assert_eq!(navigate_value_path(&root, &path), None);
+        crate::assert_differ_eq!(navigate_value_path(&root, &path), None);
     }
 
     #[test]
@@ -4432,7 +4433,7 @@ mod navigate_value_path_tests {
             vec![],
             vec![Subscript::Int { index: 5 }],
         );
-        assert_eq!(navigate_value_path(&root, &path), None);
+        crate::assert_differ_eq!(navigate_value_path(&root, &path), None);
     }
 
     #[test]
@@ -4445,7 +4446,7 @@ mod navigate_value_path_tests {
         )]);
         let path = AccessPath::root_with_fields("o", "nested", vec!["name".into()]);
 
-        assert_eq!(navigate_value_path(&root, &path), None);
+        crate::assert_differ_eq!(navigate_value_path(&root, &path), None);
     }
 
     #[test]
@@ -4459,7 +4460,7 @@ mod navigate_value_path_tests {
             )),
         )]);
         let path = AccessPath::root("o", "tok");
-        assert_eq!(
+        crate::assert_differ_eq!(
             navigate_value_path(&root, &path),
             Some(Value::Deferred(DeferredValue::Secret(
                 crate::resource::SecretPayload::from_observation(s("s"))
@@ -4508,7 +4509,7 @@ fn provider_normalization_boundary_strips_then_restores_host_dependencies() {
         resource.dependencies.depends_on.diagnostic_references(),
         ["explicit_source"]
     );
-    assert_eq!(
+    crate::assert_differ_eq!(
         resource.attributes.get("normalized"),
         Some(&Value::Concrete(ConcreteValue::Bool(true)))
     );

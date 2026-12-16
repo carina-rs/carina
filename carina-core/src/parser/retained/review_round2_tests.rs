@@ -104,6 +104,6 @@ fn conversion_syntax_equality_ignores_child_and_judgement_metadata() {
         let left = left.parser_binding_metadata.syntax().expressions();
         let mut right = right.parser_binding_metadata.syntax().expressions().clone();
         right.report = left.report.clone();
-        assert_eq!(left, &right, "{source}");
+        crate::assert_differ_eq!(left, &right, "{source}");
     }
 }

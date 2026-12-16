@@ -55,7 +55,7 @@ use super::{
 /// use carina_core::resource::DataSource;
 /// let _: DataSource = serde_json::from_str("{}").unwrap();
 /// ```
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(bound(
     serialize = "S: Serialize, P: ValueKind + Serialize, B: BindingAddress + Serialize, D: Serialize, Directives<B, P>: Serialize",
     deserialize = "S: Deserialize<'de>, P: ValueKind + Deserialize<'de>, B: BindingAddress + Deserialize<'de>, D: Deserialize<'de>, Directives<B, P>: Deserialize<'de>"
@@ -92,6 +92,118 @@ pub struct DataSource<
     /// Parser-owned declaration provenance; absent on programmatic/state nodes.
     #[serde(skip)]
     pub declaration: crate::parser::DeclarationProvenance,
+}
+
+impl<S: PartialEq, B: BindingAddress, D: PartialEq> crate::resource::DifferEq
+    for DataSource<S, crate::resource::NoPlaceholder, B, D>
+{
+    fn differ_eq(&self, other: &Self) -> bool {
+        let Self {
+            id: left_id,
+            attributes: left_attributes,
+            authored_slots: left_authored_slots,
+            directives: left_directives,
+            binding: left_binding,
+            dependencies: left_dependencies,
+            module_source: left_module_source,
+            quoted_string_attrs: left_quoted_string_attrs,
+            declaration: left_declaration,
+        } = self;
+        let Self {
+            id: right_id,
+            attributes: right_attributes,
+            authored_slots: right_authored_slots,
+            directives: right_directives,
+            binding: right_binding,
+            dependencies: right_dependencies,
+            module_source: right_module_source,
+            quoted_string_attrs: right_quoted_string_attrs,
+            declaration: right_declaration,
+        } = other;
+        left_id == right_id
+            && crate::resource::DifferEq::differ_eq(left_attributes, right_attributes)
+            && left_authored_slots == right_authored_slots
+            && left_directives == right_directives
+            && left_binding == right_binding
+            && left_dependencies == right_dependencies
+            && left_module_source == right_module_source
+            && left_quoted_string_attrs == right_quoted_string_attrs
+            && left_declaration == right_declaration
+    }
+}
+impl<S: PartialEq, B: BindingAddress, D: PartialEq> crate::resource::DifferEq
+    for DataSource<S, crate::resource::SnapshotLeaf<crate::resource::NoPlaceholder>, B, D>
+{
+    fn differ_eq(&self, other: &Self) -> bool {
+        let Self {
+            id: left_id,
+            attributes: left_attributes,
+            authored_slots: left_authored_slots,
+            directives: left_directives,
+            binding: left_binding,
+            dependencies: left_dependencies,
+            module_source: left_module_source,
+            quoted_string_attrs: left_quoted_string_attrs,
+            declaration: left_declaration,
+        } = self;
+        let Self {
+            id: right_id,
+            attributes: right_attributes,
+            authored_slots: right_authored_slots,
+            directives: right_directives,
+            binding: right_binding,
+            dependencies: right_dependencies,
+            module_source: right_module_source,
+            quoted_string_attrs: right_quoted_string_attrs,
+            declaration: right_declaration,
+        } = other;
+        left_id == right_id
+            && crate::resource::DifferEq::differ_eq(left_attributes, right_attributes)
+            && left_authored_slots == right_authored_slots
+            && left_directives == right_directives
+            && left_binding == right_binding
+            && left_dependencies == right_dependencies
+            && left_module_source == right_module_source
+            && left_quoted_string_attrs == right_quoted_string_attrs
+            && left_declaration == right_declaration
+    }
+}
+impl<S: PartialEq, B: BindingAddress, D: PartialEq> crate::resource::DifferEq
+    for DataSource<S, crate::resource::ParserPlaceholder, B, D>
+{
+    fn differ_eq(&self, other: &Self) -> bool {
+        let Self {
+            id: left_id,
+            attributes: left_attributes,
+            authored_slots: left_authored_slots,
+            directives: left_directives,
+            binding: left_binding,
+            dependencies: left_dependencies,
+            module_source: left_module_source,
+            quoted_string_attrs: left_quoted_string_attrs,
+            declaration: left_declaration,
+        } = self;
+        let Self {
+            id: right_id,
+            attributes: right_attributes,
+            authored_slots: right_authored_slots,
+            directives: right_directives,
+            binding: right_binding,
+            dependencies: right_dependencies,
+            module_source: right_module_source,
+            quoted_string_attrs: right_quoted_string_attrs,
+            declaration: right_declaration,
+        } = other;
+        left_id == right_id
+            && crate::resource::DifferEq::differ_eq(left_attributes, right_attributes)
+            && left_authored_slots == right_authored_slots
+            && crate::resource::DifferEq::differ_eq(left_directives, right_directives)
+            && left_binding == right_binding
+            && left_dependencies == right_dependencies
+            && left_module_source == right_module_source
+            && left_quoted_string_attrs == right_quoted_string_attrs
+            && left_declaration == right_declaration
+    }
 }
 
 /// Persisted data-source representation used by saved plans.
@@ -438,7 +550,7 @@ impl<S, P: ValueKind, B: BindingAddress, D> DataSource<S, P, B, D> {
 /// let resource = DataSource::pending("test");
 /// let _: ResolvedDataSource = resource.into();
 /// ```
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(bound(
     serialize = "S: Serialize + Clone, P: ValueKind + Serialize, Directives<AbsoluteBindingAddress, P>: Serialize",
     deserialize = "S: Deserialize<'de>, P: ValueKind + Deserialize<'de>, Directives<AbsoluteBindingAddress, P>: Deserialize<'de>"
@@ -454,7 +566,31 @@ pub struct ResolvedDataSource<S = ModuleSource, P: ValueKind = NoPlaceholder> {
     value_dependency_reads: ResolvedDependencyReads,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+impl<S: PartialEq, P: ValueKind> crate::resource::DifferEq for ResolvedDataSource<S, P>
+where
+    DataSource<S, P, AbsoluteBindingAddress, ()>: crate::resource::DifferEq,
+{
+    fn differ_eq(&self, other: &Self) -> bool {
+        let Self {
+            resource: left_resource,
+            value_dependencies: left_value_dependencies,
+            explicit_dependencies: left_explicit_dependencies,
+            value_dependency_reads: left_value_dependency_reads,
+        } = self;
+        let Self {
+            resource: right_resource,
+            value_dependencies: right_value_dependencies,
+            explicit_dependencies: right_explicit_dependencies,
+            value_dependency_reads: right_value_dependency_reads,
+        } = other;
+        crate::resource::DifferEq::differ_eq(left_resource, right_resource)
+            && left_value_dependencies == right_value_dependencies
+            && left_explicit_dependencies == right_explicit_dependencies
+            && left_value_dependency_reads == right_value_dependency_reads
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(bound(
     serialize = "S: Serialize, P: ValueKind + Serialize, Directives<AbsoluteBindingAddress, P>: Serialize",
     deserialize = "S: Deserialize<'de>, P: ValueKind + Deserialize<'de>, Directives<AbsoluteBindingAddress, P>: Deserialize<'de>"

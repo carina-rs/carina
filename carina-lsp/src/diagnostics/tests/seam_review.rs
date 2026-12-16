@@ -157,7 +157,7 @@ fn semantic_projection_analysis_failure_keeps_main_silence() {
     assert!(semantic.is_none());
     let authored = carina_core::parser::AnalysisTree::try_from_file(&authored).unwrap();
     match select_resource_projection(owner, semantic.as_ref(), &authored).0 {
-        ResourceProjection::Matched(projection) => assert_eq!(
+        ResourceProjection::Matched(projection) => carina_core::assert_differ_eq!(
             projection.values()["input"],
             carina_core::resource::Value::Concrete(carina_core::resource::ConcreteValue::String(
                 "authored".into()

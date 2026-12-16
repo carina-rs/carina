@@ -247,7 +247,7 @@ async fn normalization_error_stops_later_stages() {
         resources[0].get_attr("tags").is_none(),
         "host default-tag merging must not run after a normalizer error"
     );
-    assert_eq!(
+    crate::assert_differ_eq!(
         resources[0].get_attr("peer"),
         Some(&peer_ref),
         "an in-process normalizer error must leave untouched attributes intact"
@@ -292,8 +292,9 @@ async fn invalid_default_tag_fails_normalization_without_mutating_resources() {
     let leaf =
         "cannot serialize at WASM provider boundary: unresolved enum identifier test.Mode.invalid";
     assert_eq!(rendered.matches(leaf).count(), 1, "{rendered}");
-    assert_eq!(
-        resources, original,
+    crate::assert_differ_eq!(
+        resources,
+        original,
         "default-tag validation must finish before any resource is mutated"
     );
 }
@@ -321,7 +322,7 @@ async fn unresolved_enum_default_tag_fails_before_mutating_resources() {
     let leaf =
         "cannot serialize at WASM provider boundary: unresolved enum identifier test.Mode.allow";
     assert_eq!(rendered.matches(leaf).count(), 1, "{rendered}");
-    assert_eq!(resources, original);
+    crate::assert_differ_eq!(resources, original);
 }
 
 fn order_schema() -> SchemaRegistry {
@@ -462,7 +463,7 @@ async fn desired_normalization_runs_stages_in_order() {
         )],
         "canonicalization must run before normalize_desired"
     );
-    assert_eq!(
+    crate::assert_differ_eq!(
         normalized.as_resource().get_attr("tags"),
         Some(&Value::Concrete(ConcreteValue::Map(IndexMap::from([
             ("Explicit".to_string(), string_value("resource")),
@@ -470,7 +471,7 @@ async fn desired_normalization_runs_stages_in_order() {
         ])))),
         "host default-tag merging must run after normalize_desired"
     );
-    assert_eq!(
+    crate::assert_differ_eq!(
         normalized.as_resource().get_attr("mode"),
         Some(&Value::Concrete(ConcreteValue::CanonicalEnum(
             crate::resource::CanonicalEnumValue::new_for_test(
@@ -634,7 +635,7 @@ async fn desired_normalization_merges_non_empty_provider_default_tags() {
     .await
     .unwrap();
 
-    assert_eq!(
+    crate::assert_differ_eq!(
         normalized.as_resource().get_attr("tags"),
         Some(&Value::Concrete(ConcreteValue::Map(IndexMap::from([(
             "ManagedBy".to_string(),
@@ -666,7 +667,7 @@ async fn desired_normalization_merges_default_tags_into_ref_bearing_tags() {
     .await
     .unwrap();
 
-    assert_eq!(
+    crate::assert_differ_eq!(
         normalized.as_resource().get_attr("tags"),
         Some(&Value::Concrete(ConcreteValue::Map(IndexMap::from([
             ("Name".to_string(), string_value("example")),
@@ -722,7 +723,7 @@ async fn desired_normalization_resolves_enum_alias_nested_with_resource_ref() {
             if canonical.identity().to_string() == "test.thing.Mode"
                 && canonical.api_value() == "friendly"
     ));
-    assert_eq!(settings.get("peer"), Some(&peer_ref));
+    crate::assert_differ_eq!(settings.get("peer"), Some(&peer_ref));
 }
 
 #[tokio::test]
@@ -771,7 +772,7 @@ async fn desired_normalization_scopes_default_tags_to_provider_instance() {
             other => panic!("expected concrete tags map, got {other:?}"),
         })
         .collect();
-    assert_eq!(
+    crate::assert_differ_eq!(
         actual_tags,
         vec![
             IndexMap::from([("Inst".to_string(), string_value("default"))]),
@@ -915,7 +916,7 @@ async fn apply_desired_normalization_passes_deferred_values_to_in_process_normal
     .await
     .unwrap();
 
-    assert_eq!(
+    crate::assert_differ_eq!(
         normalized.as_resource().get_attr("role_arn"),
         Some(&deferred),
         "in-process normalization must preserve deferred resource refs"
@@ -926,7 +927,7 @@ async fn apply_desired_normalization_passes_deferred_values_to_in_process_normal
             ApplyTimeUnknown::PendingReRead(_)
         )))
     ));
-    assert_eq!(
+    crate::assert_differ_eq!(
         normalized.as_resource().get_attr("observed_full_resource"),
         Some(&Value::Concrete(ConcreteValue::Bool(true)))
     );
@@ -1006,19 +1007,19 @@ async fn desired_normalization_slice_canonicalizes_and_runs_stages_on_full_resou
         calls.lock().unwrap().clone(),
         vec!["normalize_desired".to_string()]
     );
-    assert_eq!(
+    crate::assert_differ_eq!(
         resources[0].get_attr("subjects"),
         Some(&Value::Concrete(ConcreteValue::StringList(vec![
             "one".into()
         ]))),
         "slice wrapper must canonicalize before running provider stages"
     );
-    assert_eq!(
+    crate::assert_differ_eq!(
         resources[0].get_attr("ref_subjects"),
         Some(&ref_interpolation),
         "the in-process normalizer must retain the ref-bearing interpolation"
     );
-    assert_eq!(
+    crate::assert_differ_eq!(
         resources[0].get_attr("tags"),
         Some(&Value::Concrete(ConcreteValue::Map(IndexMap::from([(
             "ManagedBy".to_string(),
@@ -1055,7 +1056,7 @@ async fn apply_desired_normalization_is_idempotent() {
     .await
     .unwrap();
 
-    assert_eq!(first.as_resource(), second.as_resource());
+    crate::assert_differ_eq!(first.as_resource(), second.as_resource());
 }
 
 #[tokio::test]

@@ -102,11 +102,11 @@ fn fixture_attributes_round_trip_through_value_codec() {
                     continue;
                 };
 
-                // The two `Value`s must be `PartialEq`-equal. This is
+                // The two `Value`s must compare equal with `DifferEq`. This is
                 // the load-bearing assertion: a Phase-5 codec change
                 // that re-shapes the JSON layer would surface here as
                 // `value_pass1 != value_pass2`.
-                if value_pass1 != value_pass2 {
+                if !carina_core::resource::DifferEq::differ_eq(&(value_pass1), &(value_pass2)) {
                     failures.push(format!(
                         "{} attr `{}` ({}): codec round-trip not idempotent\n  \
                          pass1: {value_pass1:?}\n  pass2: {value_pass2:?}",
@@ -188,7 +188,7 @@ fn current_state_root_and_nested_hashes_round_trip_byte_for_byte() {
     let Value::Concrete(ConcreteValue::Map(fields)) = nested else {
         unreachable!()
     };
-    assert_eq!(
+    carina_core::assert_differ_eq!(
         fields["plain"]
             .to_value_at("state.nested_secret.plain")
             .unwrap(),

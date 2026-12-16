@@ -33,7 +33,7 @@ fn issue4398_arguments_members_parse() {
             ["before", "after"]
         );
         assert_eq!(file.requires.len(), 2);
-        assert_eq!(file.requires[0].condition, file.requires[1].condition);
+        crate::assert_differ_eq!(file.requires[0].condition, file.requires[1].condition);
     }
     let file = parse(
         "arguments { require: Int required: Int requirements: Int }",
@@ -130,7 +130,7 @@ fn issue4398_directory_requires_are_not_declarations() {
         );
         assert_eq!(parsed.parsed().requires.len(), 4);
         for require in &parsed.parsed().requires {
-            assert_eq!(require.condition, parsed.parsed().requires[0].condition);
+            crate::assert_differ_eq!(require.condition, parsed.parsed().requires[0].condition);
         }
     }
 }
@@ -542,7 +542,7 @@ fn min_exact_numeric_dsl() {
         i64::MAX - 1,
     );
     let parsed = parse_and_resolve("let x = min(9007199254740993, 9007199254740992.0)").unwrap();
-    assert_eq!(
+    crate::assert_differ_eq!(
         parsed.variables.get("x").map(|value| value.as_value()),
         Some(&Value::Concrete(ConcreteValue::Float(crate::finite(
             9_007_199_254_740_992.0
@@ -589,7 +589,7 @@ fn integer_arithmetic_obeys_precedence_parentheses_and_left_associativity() {
     else {
         panic!("deferred coalesce should retain its folded arithmetic default");
     };
-    assert_eq!(**default, Value::Concrete(ConcreteValue::Int(5)));
+    crate::assert_differ_eq!(**default, Value::Concrete(ConcreteValue::Int(5)));
 }
 
 #[test]
@@ -612,7 +612,7 @@ fn integer_arithmetic_lexing_preserves_signed_literals_and_comments() {
         );
         let interpolated = parse_and_resolve(&format!("let value = \"${{{expression}}}\""))
             .unwrap_or_else(|error| panic!("interpolation {expression:?} failed: {error}"));
-        assert_eq!(
+        crate::assert_differ_eq!(
             interpolated
                 .variables
                 .get("value")
@@ -706,11 +706,11 @@ fn integer_arithmetic_converts_to_string_only_at_interpolation_boundary() {
     )
     .expect("arithmetic should be valid in and outside interpolation");
 
-    assert_eq!(
+    crate::assert_differ_eq!(
         parsed.variables.get("plain").map(|value| value.as_value()),
         Some(&Value::Concrete(ConcreteValue::Int(2)))
     );
-    assert_eq!(
+    crate::assert_differ_eq!(
         parsed.variables.get("text").map(|value| value.as_value()),
         Some(&Value::Concrete(ConcreteValue::String("minutes=2".into())))
     );
@@ -763,7 +763,7 @@ fn integer_arithmetic_accepts_typed_function_and_module_operands() {
         "#,
     )
     .expect("a typed Int function parameter is a valid arithmetic operand");
-    assert_eq!(
+    crate::assert_differ_eq!(
         function
             .variables
             .get("result")
@@ -1006,7 +1006,7 @@ fn value_if_expressions_are_integer_operands_in_every_position() {
     ] {
         let parsed = parse_and_resolve(&format!("let c = true\nlet x = {expression}"))
             .unwrap_or_else(|error| panic!("let operand {expression:?} failed: {error}"));
-        assert_eq!(
+        crate::assert_differ_eq!(
             parsed.variables.get("x").map(|value| value.as_value()),
             Some(&Value::Concrete(ConcreteValue::Int(2))),
             "let operand: {expression}",
@@ -1016,7 +1016,7 @@ fn value_if_expressions_are_integer_operands_in_every_position() {
             "let c = true\nmock.test.Thing {{ n = {expression} }}"
         ))
         .unwrap_or_else(|error| panic!("attribute operand {expression:?} failed: {error}"));
-        assert_eq!(
+        crate::assert_differ_eq!(
             parsed.resources[0].get_attr("n"),
             Some(&Value::Concrete(ConcreteValue::Int(2))),
             "attribute operand: {expression}",
@@ -1176,7 +1176,7 @@ fn integer_arithmetic_in_a_for_body_resolves_after_its_deferred_iterable() {
         },
     )
     .expect("deferred loop expands");
-    assert_eq!(
+    crate::assert_differ_eq!(
         parsed
             .resources
             .iter()
@@ -1266,7 +1266,7 @@ fn deferred_for_projection_evaluates_nested_env_from_the_caller_snapshot() {
                             .is_some_and(|name| name.as_str() == binding)
                     })
                     .expect("expanded child");
-                assert_eq!(
+                crate::assert_differ_eq!(
                     child.get_attr("name"),
                     Some(&ExpandedValue::Concrete(ExpandedConcreteValue::String(
                         (*name).into()
@@ -1307,7 +1307,7 @@ fn loop_directive_projection_evaluates_env_from_the_caller_snapshot() {
                 evaluation,
             )
             .expect("both preview and expansion use the caller's snapshot");
-            assert_eq!(
+            crate::assert_differ_eq!(
                 resolved,
                 ExpandedValue::Concrete(ExpandedConcreteValue::String("captured".into())),
             );
@@ -1752,7 +1752,7 @@ fn iter_all_resources_yields_direct_then_deferred() {
         panic!("expected a direct managed resource, got {:?}", items[0]);
     };
     assert!(matches!(items[0].context(), ResourceContext::Direct));
-    assert_eq!(
+    crate::assert_differ_eq!(
         resource.attributes.get("name"),
         Some(&ExpandedValue::Concrete(ExpandedConcreteValue::String(
             "direct".into()
@@ -1897,11 +1897,11 @@ fn parse_resource_with_namespaced_type() {
         resource.id.identity_str().expect("resolved identity"),
         "my_bucket"
     ); // binding name becomes the resource ID
-    assert_eq!(
+    crate::assert_differ_eq!(
         resource.get_attr("name"),
         Some(&Value::Concrete(ConcreteValue::String("my-bucket".into())))
     );
-    assert_eq!(
+    crate::assert_differ_eq!(
         resource.get_attr("region"),
         Some(&Value::Concrete(ConcreteValue::enum_identifier(
             "aws.Region.ap_northeast_1".to_string()
@@ -2011,7 +2011,7 @@ fn parse_allows_underscore_prefixed_map_entries_inside_resource_attributes() {
     else {
         panic!("tags must parse as a concrete map");
     };
-    assert_eq!(
+    crate::assert_differ_eq!(
         tags.get("_x"),
         Some(&Value::Concrete(ConcreteValue::String("y".into())))
     );
@@ -2023,7 +2023,7 @@ fn parse_allows_underscore_prefixed_map_entries_inside_resource_attributes() {
     let Value::Concrete(ConcreteValue::Map(settings)) = &settings[0] else {
         panic!("settings block must contain a concrete map");
     };
-    assert_eq!(
+    crate::assert_differ_eq!(
         settings.get("_nested"),
         Some(&Value::Concrete(ConcreteValue::String("z".into())))
     );
@@ -2080,7 +2080,7 @@ fn parse_variable_and_resource() {
     )
     .unwrap();
     assert_eq!(result.resources.len(), 1);
-    assert_eq!(
+    crate::assert_differ_eq!(
         result.resources[0].get_attr("region"),
         Some(&Value::Concrete(ConcreteValue::enum_identifier(
             "aws.Region.ap_northeast_1".to_string()
@@ -2120,11 +2120,11 @@ fn parse_full_example() {
     .unwrap();
     assert_eq!(result.providers.len(), 1);
     assert_eq!(result.resources.len(), 2);
-    assert_eq!(
+    crate::assert_differ_eq!(
         result.resources[0].get_attr("versioning"),
         Some(&Value::Concrete(ConcreteValue::Bool(true)))
     );
-    assert_eq!(
+    crate::assert_differ_eq!(
         result.resources[0].get_attr("expiration_days"),
         Some(&Value::Concrete(ConcreteValue::Int(90)))
     );
@@ -2144,7 +2144,7 @@ fn function_call_is_parsed() {
     )
     .unwrap();
     assert_eq!(result.resources.len(), 1);
-    assert_eq!(
+    crate::assert_differ_eq!(
         result.resources[0].get_attr("name"),
         Some(&Value::Deferred(DeferredValue::FunctionCall {
             name: crate::builtins::BuiltinFunction::env,
@@ -2270,7 +2270,7 @@ fn parse_resource_reference() {
 
     // Before resolution, the attribute should be a ResourceRef
     let policy = &result.resources[1];
-    assert_eq!(
+    crate::assert_differ_eq!(
         policy.get_attr("bucket"),
         Some(&Value::resource_ref(
             "bucket".to_string(),
@@ -2300,11 +2300,11 @@ fn parse_and_resolve_resource_reference() {
 
     // After resolution, the attribute should be the actual value
     let policy = &result.resources[1];
-    assert_eq!(
+    crate::assert_differ_eq!(
         policy.get_attr("bucket"),
         Some(&Value::Concrete(ConcreteValue::String("my-bucket".into())))
     );
-    assert_eq!(
+    crate::assert_differ_eq!(
         policy.get_attr("bucket_region"),
         Some(&Value::Concrete(ConcreteValue::enum_identifier(
             "aws.Region.ap_northeast_1".to_string()
@@ -2377,7 +2377,7 @@ fn parse_bare_identifier_becomes_enum_identifier() {
         &ProviderContext::new(crate::EnvironmentSnapshot::empty()),
     )
     .unwrap();
-    assert_eq!(
+    crate::assert_differ_eq!(
         result.resources[0].get_attr("instance_tenancy"),
         Some(&Value::Concrete(ConcreteValue::enum_identifier(
             "dedicated".to_string()
@@ -2400,7 +2400,7 @@ fn resource_reference_preserves_namespaced_id() {
         &ProviderContext::new(crate::EnvironmentSnapshot::empty()),
     )
     .unwrap();
-    assert_eq!(
+    crate::assert_differ_eq!(
         result.resources[0].get_attr("region"),
         Some(&Value::Concrete(ConcreteValue::enum_identifier(
             "aws.Region.ap_northeast_1".to_string()
@@ -2434,11 +2434,11 @@ fn fully_qualified_shape_keeps_bound_value_head_semantics_in_every_value_positio
     .expect("a PascalCase path segment must not override a bound value head");
 
     let expected = Value::Concrete(ConcreteValue::String("10.0.0.0/16".into()));
-    assert_eq!(
+    crate::assert_differ_eq!(
         parsed.variables.get("direct").map(|value| value.as_value()),
         Some(&expected)
     );
-    assert_eq!(
+    crate::assert_differ_eq!(
         parsed
             .variables
             .get("interpolated")
@@ -2448,9 +2448,9 @@ fn fully_qualified_shape_keeps_bound_value_head_semantics_in_every_value_positio
     assert!(matches!(
         parsed.variables.get("called").map(|value| value.as_value()),
         Some(Value::Deferred(DeferredValue::FunctionCall { args, .. }))
-            if args.len() == 1 && args[0].walker_value() == &expected
+            if args.len() == 1 && crate::resource::DifferEq::differ_eq(&(args[0].walker_value()), &(&expected))
     ));
-    assert_eq!(
+    crate::assert_differ_eq!(
         parsed
             .export_params
             .iter()
@@ -2459,7 +2459,7 @@ fn fully_qualified_shape_keeps_bound_value_head_semantics_in_every_value_positio
             .and_then(BoundaryExpression::value),
         Some(&expected),
     );
-    assert_eq!(parsed.resources[0].get_attr("name"), Some(&expected),);
+    crate::assert_differ_eq!(parsed.resources[0].get_attr("name"), Some(&expected),);
 }
 
 #[test]
@@ -2492,11 +2492,11 @@ fn fully_qualified_shape_keeps_bound_structural_head_semantics_in_every_value_po
             "vpcs".to_string(),
             vec!["Main".to_string(), "id".to_string()],
         );
-        assert_eq!(
+        crate::assert_differ_eq!(
             parsed.variables.get("direct").map(|value| value.as_value()),
             Some(&expected)
         );
-        assert_eq!(
+        crate::assert_differ_eq!(
             parsed
                 .variables
                 .get("interpolated")
@@ -2508,9 +2508,9 @@ fn fully_qualified_shape_keeps_bound_structural_head_semantics_in_every_value_po
         assert!(matches!(
             parsed.variables.get("called").map(|value| value.as_value()),
             Some(Value::Deferred(DeferredValue::FunctionCall { args, .. }))
-                if args.len() == 1 && args[0].walker_value() == &expected
+                if args.len() == 1 && crate::resource::DifferEq::differ_eq(&(args[0].walker_value()), &(&expected))
         ));
-        assert_eq!(
+        crate::assert_differ_eq!(
             parsed
                 .export_params
                 .iter()
@@ -2519,7 +2519,7 @@ fn fully_qualified_shape_keeps_bound_structural_head_semantics_in_every_value_po
                 .and_then(BoundaryExpression::value),
             Some(&expected),
         );
-        assert_eq!(
+        crate::assert_differ_eq!(
             parsed
                 .resources
                 .iter()
@@ -2545,7 +2545,7 @@ fn namespaced_id_with_digit_segment() {
         &ProviderContext::new(crate::EnvironmentSnapshot::empty()),
     )
     .unwrap();
-    assert_eq!(
+    crate::assert_differ_eq!(
         result.resources[0].get_attr("type"),
         Some(&Value::Concrete(ConcreteValue::enum_identifier(
             "awscc.ec2.vpn_gateway.Type.ipsec.1".to_string()
@@ -2578,7 +2578,7 @@ fn namespaced_id_with_numeric_tail() {
     let Value::Concrete(ConcreteValue::Map(map)) = policy else {
         panic!("expected map, got {:?}", policy);
     };
-    assert_eq!(
+    crate::assert_differ_eq!(
         map.get("version"),
         Some(&Value::Concrete(ConcreteValue::enum_identifier(
             "aws.iam.PolicyDocument.Version.2012_10_17".to_string()
@@ -2602,7 +2602,7 @@ fn namespaced_id_numeric_tail_preserves_pure_digits() {
         &ProviderContext::new(crate::EnvironmentSnapshot::empty()),
     )
     .unwrap();
-    assert_eq!(
+    crate::assert_differ_eq!(
         result.resources[0].get_attr("kind"),
         Some(&Value::Concrete(ConcreteValue::enum_identifier(
             "Type.1".to_string()
@@ -2659,11 +2659,11 @@ fn parse_nested_blocks_terraform_style() {
 
         // Check first ingress rule
         if let Value::Concrete(ConcreteValue::Map(rule)) = &items[0] {
-            assert_eq!(
+            crate::assert_differ_eq!(
                 rule.get("protocol"),
                 Some(&Value::Concrete(ConcreteValue::String("tcp".into())))
             );
-            assert_eq!(
+            crate::assert_differ_eq!(
                 rule.get("from_port"),
                 Some(&Value::Concrete(ConcreteValue::Int(80)))
             );
@@ -2710,11 +2710,11 @@ fn parse_list_syntax() {
         assert_eq!(items.len(), 2);
 
         if let Value::Concrete(ConcreteValue::Map(route)) = &items[0] {
-            assert_eq!(
+            crate::assert_differ_eq!(
                 route.get("destination"),
                 Some(&Value::Concrete(ConcreteValue::String("0.0.0.0/0".into())))
             );
-            assert_eq!(
+            crate::assert_differ_eq!(
                 route.get("gateway"),
                 Some(&Value::Concrete(ConcreteValue::String("my-igw".into())))
             );
@@ -2758,7 +2758,7 @@ fn parse_directory_module() {
 
     assert_eq!(result.arguments[1].name, "enable_https");
     assert_eq!(result.arguments[1].static_type, known(TypeExpr::Bool));
-    assert_eq!(
+    crate::assert_differ_eq!(
         result.arguments[1]
             .default
             .as_ref()
@@ -2777,7 +2777,7 @@ fn parse_directory_module() {
     // Check resource has argument reference (lexically scoped)
     assert_eq!(result.resources.len(), 1);
     let sg = &result.resources[0];
-    assert_eq!(
+    crate::assert_differ_eq!(
         sg.get_attr("vpc_id"),
         Some(&Value::Deferred(DeferredValue::Placeholder(
             ParserPlaceholder::ModuleArgument {
@@ -3600,7 +3600,7 @@ fn parse_float_literal() {
         &ProviderContext::new(crate::EnvironmentSnapshot::empty()),
     )
     .unwrap();
-    assert_eq!(
+    crate::assert_differ_eq!(
         result.resources[0].get_attr("weight"),
         Some(&Value::Concrete(ConcreteValue::Float(crate::finite(2.5))))
     );
@@ -3620,7 +3620,7 @@ fn parse_negative_float_literal() {
         &ProviderContext::new(crate::EnvironmentSnapshot::empty()),
     )
     .unwrap();
-    assert_eq!(
+    crate::assert_differ_eq!(
         result.resources[0].get_attr("offset"),
         Some(&Value::Concrete(ConcreteValue::Float(crate::finite(-0.5))))
     );
@@ -3673,7 +3673,7 @@ fn parse_backend_block() {
     assert!(result.backend.is_some());
     let backend = result.backend.unwrap();
     assert_eq!(backend.backend_type, "s3");
-    assert_eq!(
+    crate::assert_differ_eq!(
         backend
             .attributes
             .get("bucket")
@@ -3682,13 +3682,13 @@ fn parse_backend_block() {
             "my-carina-state".into()
         )))
     );
-    assert_eq!(
+    crate::assert_differ_eq!(
         backend.attributes.get("key").map(|value| value.as_value()),
         Some(&Value::Concrete(ConcreteValue::String(
             "infra/prod/carina.crnstate".into()
         )))
     );
-    assert_eq!(
+    crate::assert_differ_eq!(
         backend
             .attributes
             .get("region")
@@ -3697,14 +3697,14 @@ fn parse_backend_block() {
             "ap-northeast-1".into()
         )))
     );
-    assert_eq!(
+    crate::assert_differ_eq!(
         backend
             .attributes
             .get("encrypt")
             .map(|value| value.as_value()),
         Some(&Value::Concrete(ConcreteValue::Bool(true)))
     );
-    assert_eq!(
+    crate::assert_differ_eq!(
         backend
             .attributes
             .get("auto_create")
@@ -3750,7 +3750,7 @@ fn parse_backend_block_with_resources() {
     assert!(result.backend.is_some());
     let backend = result.backend.unwrap();
     assert_eq!(backend.backend_type, "s3");
-    assert_eq!(
+    crate::assert_differ_eq!(
         backend
             .attributes
             .get("bucket")
@@ -4283,7 +4283,7 @@ fn parse_block_syntax_inside_map() {
     let role = &result.resources[0];
     let doc = role.get_attr("assume_role_policy_document").unwrap();
     if let Value::Concrete(ConcreteValue::Map(map)) = doc {
-        assert_eq!(
+        crate::assert_differ_eq!(
             map.get("version"),
             Some(&Value::Concrete(ConcreteValue::String("2012-10-17".into())))
         );
@@ -4292,11 +4292,11 @@ fn parse_block_syntax_inside_map() {
         if let Value::Concrete(ConcreteValue::List(stmts)) = statement {
             assert_eq!(stmts.len(), 1);
             if let Value::Concrete(ConcreteValue::Map(stmt)) = &stmts[0] {
-                assert_eq!(
+                crate::assert_differ_eq!(
                     stmt.get("effect"),
                     Some(&Value::Concrete(ConcreteValue::String("Allow".into())))
                 );
-                assert_eq!(
+                crate::assert_differ_eq!(
                     stmt.get("action"),
                     Some(&Value::Concrete(ConcreteValue::String(
                         "sts:AssumeRole".into()
@@ -4415,7 +4415,7 @@ fn parse_deeply_nested_blocks() {
             if let Value::Concrete(ConcreteValue::List(inner_items)) = inner {
                 assert_eq!(inner_items.len(), 1);
                 if let Value::Concrete(ConcreteValue::Map(inner_map)) = &inner_items[0] {
-                    assert_eq!(
+                    crate::assert_differ_eq!(
                         inner_map.get("leaf"),
                         Some(&Value::Concrete(ConcreteValue::String("value".into())))
                     );
@@ -4460,7 +4460,7 @@ fn parse_nested_block_in_map() {
         if let Value::Concrete(ConcreteValue::List(items)) = statement {
             assert_eq!(items.len(), 1);
             if let Value::Concrete(ConcreteValue::Map(s)) = &items[0] {
-                assert_eq!(
+                crate::assert_differ_eq!(
                     s.get("effect"),
                     Some(&Value::Concrete(ConcreteValue::String("Allow".into())))
                 );
@@ -4511,7 +4511,7 @@ fn pipe_operator_desugars_to_function_call() {
     )
     .unwrap();
     // "hello" |> upper() desugars to upper("hello")
-    assert_eq!(
+    crate::assert_differ_eq!(
         result.variables.get("x").map(|value| value.as_value()),
         Some(&Value::Deferred(DeferredValue::FunctionCall {
             name: crate::builtins::BuiltinFunction::upper,
@@ -4538,7 +4538,7 @@ fn pipe_operator_in_attribute_desugars() {
     )
     .unwrap();
     assert_eq!(result.resources.len(), 1);
-    assert_eq!(
+    crate::assert_differ_eq!(
         result.resources[0].get_attr("name"),
         Some(&Value::Deferred(DeferredValue::FunctionCall {
             name: crate::builtins::BuiltinFunction::lower,
@@ -4566,7 +4566,7 @@ fn join_function_call_parsed() {
     .unwrap();
     assert_eq!(result.resources.len(), 1);
     // At parse time, function calls remain as FunctionCall values
-    assert_eq!(
+    crate::assert_differ_eq!(
         result.resources[0].get_attr("name"),
         Some(&Value::Deferred(DeferredValue::FunctionCall {
             name: crate::builtins::BuiltinFunction::join,
@@ -4601,7 +4601,7 @@ fn pipe_with_join_parsed() {
     .unwrap();
     assert_eq!(result.resources.len(), 1);
     // ["a", "b", "c"] |> join("-") desugars to join("-", ["a", "b", "c"])
-    assert_eq!(
+    crate::assert_differ_eq!(
         result.resources[0].get_attr("name"),
         Some(&Value::Deferred(DeferredValue::FunctionCall {
             name: crate::builtins::BuiltinFunction::join,
@@ -4635,7 +4635,7 @@ fn join_with_multiple_pipes() {
     .unwrap();
     // Pipe chaining: ["a", "b"] |> join("-") |> upper()
     // => upper(join("-", ["a", "b"]))
-    assert_eq!(
+    crate::assert_differ_eq!(
         result.variables.get("x").map(|value| value.as_value()),
         Some(&Value::Deferred(DeferredValue::FunctionCall {
             name: crate::builtins::BuiltinFunction::upper,
@@ -4696,7 +4696,7 @@ fn join_resolved_during_resource_ref_resolution() {
         &crate::parser::ProviderContext::new(crate::EnvironmentSnapshot::empty()),
     )
     .unwrap();
-    assert_eq!(
+    crate::assert_differ_eq!(
         result.resources[0].get_attr("name"),
         Some(&Value::Concrete(ConcreteValue::String(
             "my-bucket-name".into()
@@ -4721,7 +4721,7 @@ fn pipe_join_resolved_during_resource_ref_resolution() {
         &crate::parser::ProviderContext::new(crate::EnvironmentSnapshot::empty()),
     )
     .unwrap();
-    assert_eq!(
+    crate::assert_differ_eq!(
         result.resources[0].get_attr("name"),
         Some(&Value::Concrete(ConcreteValue::String("my-bucket".into())))
     );
@@ -4771,7 +4771,7 @@ fn partial_application_join_with_pipe() {
         &crate::parser::ProviderContext::new(crate::EnvironmentSnapshot::empty()),
     )
     .unwrap();
-    assert_eq!(
+    crate::assert_differ_eq!(
         result.resources[0].get_attr("name"),
         Some(&Value::Concrete(ConcreteValue::String("a,b".into())))
     );
@@ -4789,7 +4789,7 @@ fn partial_application_closure_direct_call() {
         &ProviderContext::new(crate::EnvironmentSnapshot::empty()),
     )
     .unwrap();
-    assert_eq!(
+    crate::assert_differ_eq!(
         result.variables.get("x").map(|value| value.as_value()),
         Some(&Value::Concrete(ConcreteValue::String("a,b".into())))
     );
@@ -4813,7 +4813,7 @@ fn partial_application_chained_pipes() {
         &crate::parser::ProviderContext::new(crate::EnvironmentSnapshot::empty()),
     )
     .unwrap();
-    assert_eq!(
+    crate::assert_differ_eq!(
         result.resources[0].get_attr("name"),
         Some(&Value::Concrete(ConcreteValue::String("A,B".into())))
     );
@@ -4831,7 +4831,7 @@ fn partial_application_closure_pipe() {
         &ProviderContext::new(crate::EnvironmentSnapshot::empty()),
     )
     .unwrap();
-    assert_eq!(
+    crate::assert_differ_eq!(
         result.variables.get("x").map(|value| value.as_value()),
         Some(&Value::Concrete(ConcreteValue::String("a,b".into())))
     );
@@ -4863,7 +4863,7 @@ fn partial_application_replace() {
         &ProviderContext::new(crate::EnvironmentSnapshot::empty()),
     )
     .unwrap();
-    assert_eq!(
+    crate::assert_differ_eq!(
         result.variables.get("x").map(|value| value.as_value()),
         Some(&Value::Concrete(ConcreteValue::String(
             "hello_world".into()
@@ -4889,7 +4889,7 @@ fn partial_application_in_resource_attribute() {
         &crate::parser::ProviderContext::new(crate::EnvironmentSnapshot::empty()),
     )
     .unwrap();
-    assert_eq!(
+    crate::assert_differ_eq!(
         parsed.resources[0].get_attr("name"),
         Some(&Value::Concrete(ConcreteValue::String("my-bucket".into())))
     );
@@ -4914,7 +4914,7 @@ fn partial_application_closure_in_resource_attribute() {
         &crate::parser::ProviderContext::new(crate::EnvironmentSnapshot::empty()),
     )
     .unwrap();
-    assert_eq!(
+    crate::assert_differ_eq!(
         parsed.resources[0].get_attr("name"),
         Some(&Value::Concrete(ConcreteValue::String("my-bucket".into())))
     );
@@ -4939,7 +4939,7 @@ fn partial_application_closure_direct_call_in_resource_attribute() {
         &crate::parser::ProviderContext::new(crate::EnvironmentSnapshot::empty()),
     )
     .unwrap();
-    assert_eq!(
+    crate::assert_differ_eq!(
         parsed.resources[0].get_attr("name"),
         Some(&Value::Concrete(ConcreteValue::String("my-bucket".into())))
     );
@@ -4969,7 +4969,7 @@ fn forward_reference_parsed_as_resource_ref() {
 
     let subnet = &result.resources[0];
     // Forward reference vpc.vpc_id should be a ResourceRef, not a plain String
-    assert_eq!(
+    crate::assert_differ_eq!(
         subnet.get_attr("vpc_id"),
         Some(&Value::resource_ref(
             "vpc".to_string(),
@@ -5056,7 +5056,7 @@ fn forward_reference_in_nested_value() {
     // Check nested reference in list > map
     if let Some(Value::Concrete(ConcreteValue::List(items))) = subnet.get_attr("tags") {
         if let Some(Value::Concrete(ConcreteValue::Map(map))) = items.first() {
-            assert_eq!(
+            crate::assert_differ_eq!(
                 map.get("vpc_ref"),
                 Some(&Value::resource_ref(
                     "vpc".to_string(),
@@ -5094,7 +5094,7 @@ fn forward_reference_chained_three_parts() {
     )
     .unwrap();
     let subnet = &result.resources[0];
-    assert_eq!(
+    crate::assert_differ_eq!(
         subnet.get_attr("vpc_id"),
         Some(&Value::resource_ref(
             "vpc".to_string(),
@@ -5126,7 +5126,7 @@ fn forward_reference_chained_four_parts() {
     )
     .unwrap();
     let subnet = &result.resources[0];
-    assert_eq!(
+    crate::assert_differ_eq!(
         subnet.get_attr("vpc_id"),
         Some(&Value::resource_ref(
             "vpc".to_string(),
@@ -5282,7 +5282,7 @@ fn parse_slash_slash_comment_inline() {
     )
     .unwrap();
     assert_eq!(result.resources.len(), 1);
-    assert_eq!(
+    crate::assert_differ_eq!(
         result.resources[0].get_attr("cidr_block"),
         Some(&Value::Concrete(ConcreteValue::String(
             "10.0.0.0/16".into()
@@ -5307,7 +5307,7 @@ fn parse_mixed_comment_styles() {
     )
     .unwrap();
     assert_eq!(result.resources.len(), 1);
-    assert_eq!(
+    crate::assert_differ_eq!(
         result.resources[0].get_attr("cidr_block"),
         Some(&Value::Concrete(ConcreteValue::String(
             "10.0.0.0/16".into()
@@ -5389,7 +5389,7 @@ fn parse_block_comment_inline() {
     )
     .unwrap();
     assert_eq!(result.resources.len(), 1);
-    assert_eq!(
+    crate::assert_differ_eq!(
         result.resources[0].get_attr("cidr_block"),
         Some(&Value::Concrete(ConcreteValue::String(
             "10.0.0.0/16".into()
@@ -5510,7 +5510,7 @@ fn finalize_provider_configs_promotes_resolved_default_tags() {
         "finalize must drain unresolved_attributes; got: {:?}",
         pc.unresolved_attributes
     );
-    assert_eq!(
+    crate::assert_differ_eq!(
         pc.default_tags.get("region").map(|value| value.as_value()),
         Some(&Value::Concrete(ConcreteValue::String(
             "ap-northeast-1".into()
@@ -5518,7 +5518,7 @@ fn finalize_provider_configs_promotes_resolved_default_tags() {
         "resolved default_tags must contain the literal map's entries; got: {:?}",
         pc.default_tags
     );
-    assert_eq!(
+    crate::assert_differ_eq!(
         pc.default_tags.get("env").map(|value| value.as_value()),
         Some(&Value::Concrete(ConcreteValue::String("dev".into()))),
     );
@@ -5551,13 +5551,13 @@ fn finalize_provider_configs_resolves_resource_ref_default_tags() {
         "finalize must drain unresolved_attributes; got: {:?}",
         pc.unresolved_attributes
     );
-    assert_eq!(
+    crate::assert_differ_eq!(
         pc.default_tags.get("Project").map(|value| value.as_value()),
         Some(&Value::Concrete(ConcreteValue::String("carina-rs".into()))),
         "ResourceRef default_tags must resolve to the referenced map; got: {:?}",
         pc.default_tags
     );
-    assert_eq!(
+    crate::assert_differ_eq!(
         pc.default_tags.get("Env").map(|value| value.as_value()),
         Some(&Value::Concrete(ConcreteValue::String("dev".into()))),
     );
@@ -5679,7 +5679,7 @@ fn resolve_provider_attributes_with_remote_substitutes_upstream_refs() {
     else {
         panic!("expected Map for assume_role post-resolve, got: {assume_role:?}");
     };
-    assert_eq!(
+    crate::assert_differ_eq!(
         m.get("role_arn"),
         Some(&crate::resource::ExpandedValue::Concrete(
             crate::resource::ExpandedConcreteValue::String(
@@ -5688,7 +5688,7 @@ fn resolve_provider_attributes_with_remote_substitutes_upstream_refs() {
         )),
         "role_arn must be substituted from remote_bindings; got: {m:?}",
     );
-    assert_eq!(
+    crate::assert_differ_eq!(
         m.get("session_name"),
         Some(&crate::resource::ExpandedValue::Concrete(
             crate::resource::ExpandedConcreteValue::String("downstream".into()),
@@ -5824,7 +5824,7 @@ fn resolve_provider_attributes_with_remote_uses_sibling_user_functions() {
         },
     )
     .expect("provider attributes should use the merged user-function scope");
-    assert_eq!(
+    crate::assert_differ_eq!(
         resolved.as_provider_configs()[0]
             .attributes
             .get("region")
@@ -5984,7 +5984,7 @@ fn saved_plan_provider_configs_accept_fully_resolved_attributes() {
     let resolved = ResolvedProviderConfigs::try_from(saved)
         .expect("literal saved-plan config must be accepted");
 
-    assert_eq!(
+    crate::assert_differ_eq!(
         resolved
             .iter()
             .next()
@@ -6038,21 +6038,21 @@ fn parse_provider_block_with_default_tags() {
     // default_tags should be extracted from attributes
     assert!(!result.providers[0].attributes.contains_key("default_tags"));
     assert_eq!(result.providers[0].default_tags.len(), 3);
-    assert_eq!(
+    crate::assert_differ_eq!(
         result.providers[0]
             .default_tags
             .get("Environment")
             .map(|value| value.as_value()),
         Some(&Value::Concrete(ConcreteValue::String("production".into())))
     );
-    assert_eq!(
+    crate::assert_differ_eq!(
         result.providers[0]
             .default_tags
             .get("Team")
             .map(|value| value.as_value()),
         Some(&Value::Concrete(ConcreteValue::String("platform".into())))
     );
-    assert_eq!(
+    crate::assert_differ_eq!(
         result.providers[0]
             .default_tags
             .get("ManagedBy")
@@ -6563,7 +6563,7 @@ fn parse_let_binding_module_call() {
     let call = &result.module_calls[0];
     assert_eq!(call.module_name, "web_tier");
     assert_eq!(call.binding_name.as_deref(), Some("web"));
-    assert_eq!(
+    crate::assert_differ_eq!(
         call.argument("vpc").and_then(ModuleArgument::value),
         Some(&Value::Concrete(ConcreteValue::String("vpc-123".into())))
     );
@@ -6639,7 +6639,7 @@ fn parse_module_call_binding_enables_resource_ref() {
     )
     .unwrap();
     let sg = &result.resources[0];
-    assert_eq!(
+    crate::assert_differ_eq!(
         sg.get_attr("group_name"),
         Some(&Value::resource_ref(
             "web".to_string(),
@@ -6664,7 +6664,7 @@ fn parse_string_interpolation_simple() {
     )
     .unwrap();
     let vpc = &result.resources[0];
-    assert_eq!(
+    crate::assert_differ_eq!(
         vpc.get_attr("name"),
         Some(&Value::Concrete(ConcreteValue::String("vpc-prod".into())))
     );
@@ -6686,7 +6686,7 @@ fn parse_string_interpolation_multiple_exprs() {
     )
     .unwrap();
     let vpc = &result.resources[0];
-    assert_eq!(
+    crate::assert_differ_eq!(
         vpc.get_attr("name"),
         Some(&Value::Concrete(ConcreteValue::String(
             "vpc-prod-us-east-1".into()
@@ -6711,7 +6711,7 @@ fn parse_string_interpolation_with_resource_ref() {
     )
     .unwrap();
     let subnet = &result.resources[1];
-    assert_eq!(
+    crate::assert_differ_eq!(
         subnet.get_attr("name"),
         Some(&Value::Deferred(DeferredValue::Interpolation(vec![
             InterpolationPart::Literal("subnet-".into()),
@@ -6739,7 +6739,7 @@ fn parse_string_no_interpolation() {
     )
     .unwrap();
     let vpc = &result.resources[0];
-    assert_eq!(
+    crate::assert_differ_eq!(
         vpc.get_attr("name"),
         Some(&Value::Concrete(ConcreteValue::String("my-vpc".into())))
     );
@@ -6760,7 +6760,7 @@ fn parse_string_dollar_without_brace() {
     )
     .unwrap();
     let vpc = &result.resources[0];
-    assert_eq!(
+    crate::assert_differ_eq!(
         vpc.get_attr("name"),
         Some(&Value::Concrete(ConcreteValue::String("price$100".into())))
     );
@@ -6781,7 +6781,7 @@ fn parse_string_escaped_interpolation() {
     )
     .unwrap();
     let vpc = &result.resources[0];
-    assert_eq!(
+    crate::assert_differ_eq!(
         vpc.get_attr("name"),
         Some(&Value::Concrete(ConcreteValue::String(
             "literal${expr}".into()
@@ -6933,12 +6933,12 @@ fn parse_interpolation_expression_uses_ordinary_whitespace_rules() {
     )
     .expect("comments between interpolation expression tokens must parse");
 
-    assert_eq!(
+    crate::assert_differ_eq!(
         spaced.variables.get("value").map(|value| value.as_value()),
         compact.variables.get("value").map(|value| value.as_value()),
         "whitespace inside an interpolation expression must not change its value"
     );
-    assert_eq!(
+    crate::assert_differ_eq!(
         commented
             .variables
             .get("value")
@@ -6961,7 +6961,7 @@ fn parse_interpolation_expression_allows_spaced_operators_and_arguments() {
     )
     .expect("compact operator expression inside interpolation must parse");
 
-    assert_eq!(
+    crate::assert_differ_eq!(
         spaced.variables.get("value").map(|value| value.as_value()),
         compact.variables.get("value").map(|value| value.as_value())
     );
@@ -6994,7 +6994,7 @@ fn parse_interpolation_allows_normal_trivia_at_non_empty_edges() {
             &ProviderContext::new(crate::EnvironmentSnapshot::empty()),
         )
         .unwrap_or_else(|error| panic!("{description} must parse: {error}"));
-        assert_eq!(
+        crate::assert_differ_eq!(
             parsed.variables.get("value").map(|value| value.as_value()),
             compact.variables.get("value").map(|value| value.as_value()),
             "{description} must not change the interpolation value"
@@ -7015,7 +7015,7 @@ fn parse_interpolation_allows_newlines_inside_expression() {
     )
     .expect("compact interpolation must parse");
 
-    assert_eq!(
+    crate::assert_differ_eq!(
         multiline
             .variables
             .get("value")
@@ -7033,7 +7033,7 @@ fn parse_interpolation_allows_newlines_inside_expression() {
         &ProviderContext::new(crate::EnvironmentSnapshot::empty()),
     )
     .expect("compact nested-brace interpolation must parse");
-    assert_eq!(
+    crate::assert_differ_eq!(
         multiline_nested_brace
             .variables
             .get("value")
@@ -7084,7 +7084,7 @@ fn parse_interpolation_line_comment_consumes_closing_syntax_to_newline() {
     )
     .expect("compact interpolation must parse");
 
-    assert_eq!(
+    crate::assert_differ_eq!(
         commented
             .variables
             .get("value")
@@ -7106,7 +7106,7 @@ fn parse_heredoc_inside_multiline_interpolation() {
     )
     .expect("compact equivalent must parse");
 
-    assert_eq!(
+    crate::assert_differ_eq!(
         heredoc.variables.get("value").map(|value| value.as_value()),
         compact.variables.get("value").map(|value| value.as_value())
     );
@@ -7135,7 +7135,7 @@ fn parse_heredoc_backslash_does_not_escape_interpolation() {
     )
     .expect("a backslash before `${name}` must not suppress heredoc interpolation");
 
-    assert_eq!(
+    crate::assert_differ_eq!(
         parsed.variables.get("value").map(|value| value.as_value()),
         Some(&Value::Concrete(ConcreteValue::String("\\value".into())))
     );
@@ -7192,7 +7192,7 @@ fn parse_string_interpolation_with_bool() {
     )
     .unwrap();
     let vpc = &result.resources[0];
-    assert_eq!(
+    crate::assert_differ_eq!(
         vpc.get_attr("name"),
         Some(&Value::Concrete(ConcreteValue::String(
             "enabled-true".into()
@@ -7214,7 +7214,7 @@ fn parse_string_interpolation_with_number() {
     )
     .unwrap();
     let vpc = &result.resources[0];
-    assert_eq!(
+    crate::assert_differ_eq!(
         vpc.get_attr("name"),
         Some(&Value::Concrete(ConcreteValue::String("port-8080".into())))
     );
@@ -7236,7 +7236,7 @@ fn parse_string_interpolation_only_expr() {
     )
     .unwrap();
     let vpc = &result.resources[0];
-    assert_eq!(
+    crate::assert_differ_eq!(
         vpc.get_attr("tag"),
         Some(&Value::Concrete(ConcreteValue::String("prod".into())))
     );
@@ -7263,11 +7263,11 @@ fn parse_local_let_binding_in_resource_block() {
     assert!(!subnet.attributes.contains_key("name"));
 
     // The local binding value should be resolved in subsequent attributes
-    assert_eq!(
+    crate::assert_differ_eq!(
         subnet.get_attr("tag_name"),
         Some(&Value::Concrete(ConcreteValue::String("my-subnet".into())))
     );
-    assert_eq!(
+    crate::assert_differ_eq!(
         subnet.get_attr("cidr_block"),
         Some(&Value::Concrete(ConcreteValue::String(
             "10.0.1.0/24".into()
@@ -7294,7 +7294,7 @@ fn parse_local_let_binding_with_interpolation() {
     let subnet = &result.resources[0];
 
     // Local binding should resolve outer scope variable in interpolation.
-    assert_eq!(
+    crate::assert_differ_eq!(
         subnet.get_attr("tag_name"),
         Some(&Value::Concrete(ConcreteValue::String("app-prod".into())))
     );
@@ -7319,7 +7319,7 @@ fn parse_local_let_binding_chain() {
     let subnet = &result.resources[0];
 
     // Chained local bindings should resolve correctly.
-    assert_eq!(
+    crate::assert_differ_eq!(
         subnet.get_attr("tag_name"),
         Some(&Value::Concrete(ConcreteValue::String("app-subnet".into())))
     );
@@ -7347,7 +7347,7 @@ fn parse_local_let_binding_with_function_call() {
     let subnet = &result.resources[0];
 
     // Local binding used inside function call
-    assert_eq!(
+    crate::assert_differ_eq!(
         subnet.get_attr("tag_name"),
         Some(&Value::Deferred(DeferredValue::FunctionCall {
             name: crate::builtins::BuiltinFunction::upper,
@@ -7380,7 +7380,7 @@ fn parse_local_let_binding_in_anonymous_resource() {
 
     // Local let binding should work in anonymous resources too
     assert!(!subnet.attributes.contains_key("name"));
-    assert_eq!(
+    crate::assert_differ_eq!(
         subnet.get_attr("tag_name"),
         Some(&Value::Concrete(ConcreteValue::String("my-subnet".into())))
     );
@@ -7408,7 +7408,7 @@ fn parse_local_let_binding_in_nested_block() {
     // Local binding should be visible in nested blocks
     if let Some(Value::Concrete(ConcreteValue::List(tags_list))) = subnet.get_attr("tags") {
         if let Some(Value::Concrete(ConcreteValue::Map(tags))) = tags_list.first() {
-            assert_eq!(
+            crate::assert_differ_eq!(
                 tags.get("Name"),
                 Some(&Value::Concrete(ConcreteValue::String("prod".into())))
             );
@@ -7455,13 +7455,13 @@ fn parse_for_expression_over_list() {
     );
 
     // Each resource should have the loop variable substituted
-    assert_eq!(
+    crate::assert_differ_eq!(
         result.resources[0].get_attr("availability_zone"),
         Some(&Value::Concrete(ConcreteValue::String(
             "ap-northeast-1a".into()
         )))
     );
-    assert_eq!(
+    crate::assert_differ_eq!(
         result.resources[1].get_attr("availability_zone"),
         Some(&Value::Concrete(ConcreteValue::String(
             "ap-northeast-1c".into()
@@ -7506,7 +7506,7 @@ fn parse_for_expression_with_index() {
     if let Some(Value::Deferred(DeferredValue::FunctionCall { args, .. })) =
         result.resources[0].get_attr("cidr_block")
     {
-        assert_eq!(
+        crate::assert_differ_eq!(
             args[2].walker_value(),
             &Value::Concrete(ConcreteValue::Int(0))
         );
@@ -7517,7 +7517,7 @@ fn parse_for_expression_with_index() {
     if let Some(Value::Deferred(DeferredValue::FunctionCall { args, .. })) =
         result.resources[1].get_attr("cidr_block")
     {
-        assert_eq!(
+        crate::assert_differ_eq!(
             args[2].walker_value(),
             &Value::Concrete(ConcreteValue::Int(1))
         );
@@ -7625,7 +7625,7 @@ fn parse_for_expression_with_local_binding() {
         result.resources[0].get_attr("cidr_block")
     {
         assert_eq!(name, "cidr_subnet");
-        assert_eq!(
+        crate::assert_differ_eq!(
             args[2].walker_value(),
             &Value::Concrete(ConcreteValue::Int(0))
         );
@@ -7680,7 +7680,7 @@ fn parse_for_expression_with_module_call() {
         .iter()
         .find(|c| c.binding_name.as_deref() == Some("webs.prod"))
         .unwrap();
-    assert_eq!(
+    crate::assert_differ_eq!(
         prod_call
             .argument("vpc_cidr")
             .and_then(ModuleArgument::value),
@@ -7694,7 +7694,7 @@ fn parse_for_expression_with_module_call() {
         .iter()
         .find(|c| c.binding_name.as_deref() == Some("webs.staging"))
         .unwrap();
-    assert_eq!(
+    crate::assert_differ_eq!(
         staging_call
             .argument("vpc_cidr")
             .and_then(ModuleArgument::value),
@@ -7733,7 +7733,7 @@ fn parse_for_expression_with_module_call_over_list() {
         Some("webs['10.1.0.0/16']")
     );
 
-    assert_eq!(
+    crate::assert_differ_eq!(
         result.module_calls[0]
             .argument("vpc_cidr")
             .and_then(ModuleArgument::value),
@@ -7741,7 +7741,7 @@ fn parse_for_expression_with_module_call_over_list() {
             "10.0.0.0/16".into()
         )))
     );
-    assert_eq!(
+    crate::assert_differ_eq!(
         result.module_calls[1]
             .argument("vpc_cidr")
             .and_then(ModuleArgument::value),
@@ -8179,7 +8179,7 @@ fn parse_import_block() {
             assert_eq!(to.provider, "awscc");
             assert_eq!(to.resource_type, "ec2.Vpc");
             assert_eq!(to.name_str(), "main-vpc");
-            assert_eq!(
+            crate::assert_differ_eq!(
                 id,
                 &Value::Concrete(ConcreteValue::String("vpc-0abc123def456".into()))
             );
@@ -8557,11 +8557,11 @@ fn parse_for_expression_with_keys_function_call() {
             .expect("resolved identity"),
         "resources.Name"
     );
-    assert_eq!(
+    crate::assert_differ_eq!(
         result.resources[0].get_attr("name"),
         Some(&Value::Concrete(ConcreteValue::String("Env".into())))
     );
-    assert_eq!(
+    crate::assert_differ_eq!(
         result.resources[1].get_attr("name"),
         Some(&Value::Concrete(ConcreteValue::String("Name".into())))
     );
@@ -8589,13 +8589,13 @@ fn parse_for_expression_with_values_function_call() {
     .unwrap();
     // values() returns values sorted by key: prod, staging
     assert_eq!(result.resources.len(), 2);
-    assert_eq!(
+    crate::assert_differ_eq!(
         result.resources[0].get_attr("cidr_block"),
         Some(&Value::Concrete(ConcreteValue::String(
             "10.0.0.0/16".into()
         )))
     );
-    assert_eq!(
+    crate::assert_differ_eq!(
         result.resources[1].get_attr("cidr_block"),
         Some(&Value::Concrete(ConcreteValue::String(
             "10.1.0.0/16".into()
@@ -8621,13 +8621,13 @@ fn parse_for_expression_with_concat_function_call() {
     assert_eq!(result.resources.len(), 2);
     // concat(items, base_list) => base_list ++ items
     // So concat(["10.0.0.0/16"], ["10.1.0.0/16"]) => ["10.1.0.0/16", "10.0.0.0/16"]
-    assert_eq!(
+    crate::assert_differ_eq!(
         result.resources[0].get_attr("cidr_block"),
         Some(&Value::Concrete(ConcreteValue::String(
             "10.1.0.0/16".into()
         )))
     );
-    assert_eq!(
+    crate::assert_differ_eq!(
         result.resources[1].get_attr("cidr_block"),
         Some(&Value::Concrete(ConcreteValue::String(
             "10.0.0.0/16".into()
@@ -8706,7 +8706,7 @@ fn parse_if_true_condition_includes_resource() {
             .expect("resolved identity"),
         "alarm"
     );
-    assert_eq!(
+    crate::assert_differ_eq!(
         result.resources[0].get_attr("alarm_name"),
         Some(&Value::Concrete(ConcreteValue::String("cpu-high".into())))
     );
@@ -8750,7 +8750,7 @@ fn parse_if_else_true_uses_if_branch() {
     )
     .unwrap();
     assert_eq!(result.resources.len(), 1);
-    assert_eq!(
+    crate::assert_differ_eq!(
         result.resources[0].get_attr("cidr_block"),
         Some(&Value::Concrete(ConcreteValue::String(
             "10.0.0.0/16".into()
@@ -8778,7 +8778,7 @@ fn parse_if_else_false_uses_else_branch() {
     )
     .unwrap();
     assert_eq!(result.resources.len(), 1);
-    assert_eq!(
+    crate::assert_differ_eq!(
         result.resources[0].get_attr("cidr_block"),
         Some(&Value::Concrete(ConcreteValue::String(
             "172.16.0.0/16".into()
@@ -8821,7 +8821,7 @@ fn parse_if_else_value_expression() {
         &ProviderContext::new(crate::EnvironmentSnapshot::empty()),
     )
     .unwrap();
-    assert_eq!(
+    crate::assert_differ_eq!(
         result2.resources[0].get_attr("instance_type"),
         Some(&Value::Concrete(ConcreteValue::String("m5.xlarge".into())))
     );
@@ -8846,7 +8846,7 @@ fn parse_if_else_value_expression_false_branch() {
         &ProviderContext::new(crate::EnvironmentSnapshot::empty()),
     )
     .unwrap();
-    assert_eq!(
+    crate::assert_differ_eq!(
         result.resources[0].get_attr("instance_type"),
         Some(&Value::Concrete(ConcreteValue::String("t3.micro".into())))
     );
@@ -9059,7 +9059,7 @@ fn parse_if_static_pure_function_with_handle_argument_keeps_head_behavior() {
     )
     .expect("is_static_value-accepted handle arguments must remain valid in root conditions");
 
-    assert_eq!(
+    crate::assert_differ_eq!(
         parsed.variables.get("choice").map(|value| value.as_value()),
         Some(&Value::Concrete(ConcreteValue::String("yes".into())))
     );
@@ -9465,7 +9465,7 @@ fn parse_if_with_local_binding() {
     )
     .unwrap();
     assert_eq!(result.resources.len(), 1);
-    assert_eq!(
+    crate::assert_differ_eq!(
         result.resources[0].get_attr("alarm_name"),
         Some(&Value::Concrete(ConcreteValue::String("cpu-high".into())))
     );
@@ -9487,7 +9487,7 @@ fn parse_if_else_value_expr_in_attribute_true() {
     )
     .unwrap();
     assert_eq!(result.resources.len(), 1);
-    assert_eq!(
+    crate::assert_differ_eq!(
         result.resources[0].get_attr("cidr_block"),
         Some(&Value::Concrete(ConcreteValue::String(
             "10.0.0.0/16".into()
@@ -9511,7 +9511,7 @@ fn parse_if_else_value_expr_in_attribute_false() {
     )
     .unwrap();
     assert_eq!(result.resources.len(), 1);
-    assert_eq!(
+    crate::assert_differ_eq!(
         result.resources[0].get_attr("cidr_block"),
         Some(&Value::Concrete(ConcreteValue::String(
             "172.16.0.0/16".into()
@@ -9856,13 +9856,13 @@ fn parse_top_level_for_expression() {
     assert_eq!(result.resources.len(), 2);
 
     // Each resource should have the loop variable substituted
-    assert_eq!(
+    crate::assert_differ_eq!(
         result.resources[0].get_attr("availability_zone"),
         Some(&Value::Concrete(ConcreteValue::String(
             "ap-northeast-1a".into()
         )))
     );
-    assert_eq!(
+    crate::assert_differ_eq!(
         result.resources[1].get_attr("availability_zone"),
         Some(&Value::Concrete(ConcreteValue::String(
             "ap-northeast-1c".into()
@@ -9887,7 +9887,7 @@ fn parse_top_level_if_expression() {
     )
     .unwrap();
     assert_eq!(result.resources.len(), 1);
-    assert_eq!(
+    crate::assert_differ_eq!(
         result.resources[0].get_attr("alarm_name"),
         Some(&Value::Concrete(ConcreteValue::String("cpu-high".into())))
     );
@@ -10115,7 +10115,7 @@ fn parse_arguments_block_form_description_and_default() {
     assert_eq!(result.arguments.len(), 1);
     assert_eq!(result.arguments[0].name, "port");
     assert_eq!(result.arguments[0].static_type, known(TypeExpr::Int));
-    assert_eq!(
+    crate::assert_differ_eq!(
         result.arguments[0]
             .default
             .as_ref()
@@ -10155,7 +10155,7 @@ fn parse_arguments_mixed_simple_and_block_form() {
     // Simple form (unchanged)
     assert_eq!(result.arguments[0].name, "enable_https");
     assert_eq!(result.arguments[0].static_type, known(TypeExpr::Bool));
-    assert_eq!(
+    crate::assert_differ_eq!(
         result.arguments[0]
             .default
             .as_ref()
@@ -10181,7 +10181,7 @@ fn parse_arguments_mixed_simple_and_block_form() {
     // Block form with description and default
     assert_eq!(result.arguments[2].name, "port");
     assert_eq!(result.arguments[2].static_type, known(TypeExpr::Int));
-    assert_eq!(
+    crate::assert_differ_eq!(
         result.arguments[2]
             .default
             .as_ref()
@@ -10424,7 +10424,7 @@ fn parse_arguments_block_form_default_only() {
     .unwrap();
     assert_eq!(result.arguments.len(), 1);
     assert_eq!(result.arguments[0].name, "port");
-    assert_eq!(
+    crate::assert_differ_eq!(
         result.arguments[0]
             .default
             .as_ref()
@@ -10476,7 +10476,7 @@ fn parse_arguments_block_form_string_default_not_confused_with_description() {
         result.arguments[0].description.as_deref(),
         Some("Name of the resource")
     );
-    assert_eq!(
+    crate::assert_differ_eq!(
         result.arguments[0]
             .default
             .as_ref()
@@ -10509,7 +10509,7 @@ fn parse_arguments_block_form_validation_block() {
     let arg = &result.arguments[0];
     assert_eq!(arg.name, "port");
     assert_eq!(arg.static_type, known(TypeExpr::Int));
-    assert_eq!(
+    crate::assert_differ_eq!(
         arg.default.as_ref().map(|value| value.as_value()),
         Some(Value::Concrete(ConcreteValue::Int(8080))).as_ref()
     );
@@ -10526,17 +10526,17 @@ fn parse_arguments_block_form_validation_block() {
         ValidateExpr::And(left, right) => {
             match left.as_ref() {
                 ValidateExpr::Compare { lhs, op, rhs } => {
-                    assert_eq!(*lhs, Box::new(ValidateExpr::Var("port".to_string())));
+                    crate::assert_differ_eq!(*lhs, Box::new(ValidateExpr::Var("port".to_string())));
                     assert_eq!(*op, CompareOp::Gte);
-                    assert_eq!(*rhs, Box::new(ValidateExpr::Int(1)));
+                    crate::assert_differ_eq!(*rhs, Box::new(ValidateExpr::Int(1)));
                 }
                 other => panic!("Expected Compare, got {:?}", other),
             }
             match right.as_ref() {
                 ValidateExpr::Compare { lhs, op, rhs } => {
-                    assert_eq!(*lhs, Box::new(ValidateExpr::Var("port".to_string())));
+                    crate::assert_differ_eq!(*lhs, Box::new(ValidateExpr::Var("port".to_string())));
                     assert_eq!(*op, CompareOp::Lte);
-                    assert_eq!(*rhs, Box::new(ValidateExpr::Int(65535)));
+                    crate::assert_differ_eq!(*rhs, Box::new(ValidateExpr::Int(65535)));
                 }
                 other => panic!("Expected Compare, got {:?}", other),
             }
@@ -10570,7 +10570,7 @@ fn parse_require_and_argument_validation_integer_arithmetic() {
         panic!("argument validation must retain its comparison");
     };
     assert_eq!(*op, CompareOp::Eq);
-    assert_eq!(**rhs, ValidateExpr::Int(0));
+    crate::assert_differ_eq!(**rhs, ValidateExpr::Int(0));
     assert!(matches!(
         lhs.as_ref(),
         ValidateExpr::IntegerArithmetic {
@@ -10583,7 +10583,7 @@ fn parse_require_and_argument_validation_integer_arithmetic() {
         panic!("require must retain its comparison");
     };
     assert_eq!(*op, CompareOp::Gte);
-    assert_eq!(**rhs, ValidateExpr::Int(1));
+    crate::assert_differ_eq!(**rhs, ValidateExpr::Int(1));
     assert!(matches!(
         lhs.as_ref(),
         ValidateExpr::IntegerArithmetic {
@@ -10793,7 +10793,7 @@ fn join_with_resolved_args_still_works() {
 
     let result = parse_and_resolve(input).unwrap();
     let resource = &result.resources[0];
-    assert_eq!(
+    crate::assert_differ_eq!(
         resource.get_attr("name"),
         Some(&Value::Concrete(ConcreteValue::String("a-b-c".into()))),
     );
@@ -10819,7 +10819,7 @@ fn user_fn_simple_call() {
     )
     .unwrap();
     assert_eq!(result.resources.len(), 1);
-    assert_eq!(
+    crate::assert_differ_eq!(
         result.resources[0].get_attr("name"),
         Some(&Value::Concrete(ConcreteValue::String(
             "hello world".into()
@@ -10848,13 +10848,13 @@ fn user_fn_with_default_param() {
         &ProviderContext::new(crate::EnvironmentSnapshot::empty()),
     )
     .unwrap();
-    assert_eq!(
+    crate::assert_differ_eq!(
         result.resources[0].get_attr("name"),
         Some(&Value::Concrete(ConcreteValue::String(
             "prod-default".into()
         ))),
     );
-    assert_eq!(
+    crate::assert_differ_eq!(
         result.resources[1].get_attr("name"),
         Some(&Value::Concrete(ConcreteValue::String("prod-web".into()))),
     );
@@ -10878,7 +10878,7 @@ fn user_fn_with_local_let() {
         &ProviderContext::new(crate::EnvironmentSnapshot::empty()),
     )
     .unwrap();
-    assert_eq!(
+    crate::assert_differ_eq!(
         result.resources[0].get_attr("name"),
         Some(&Value::Concrete(ConcreteValue::String(
             "prod-subnet-a".into()
@@ -10903,7 +10903,7 @@ fn user_fn_calling_builtin() {
         &ProviderContext::new(crate::EnvironmentSnapshot::empty()),
     )
     .unwrap();
-    assert_eq!(
+    crate::assert_differ_eq!(
         result.resources[0].get_attr("name"),
         Some(&Value::Concrete(ConcreteValue::String("HELLO".into()))),
     );
@@ -10930,7 +10930,7 @@ fn user_fn_calling_another_fn() {
         &ProviderContext::new(crate::EnvironmentSnapshot::empty()),
     )
     .unwrap();
-    assert_eq!(
+    crate::assert_differ_eq!(
         result.resources[0].get_attr("name"),
         Some(&Value::Concrete(ConcreteValue::String(
             "prod-app-web".into()
@@ -11091,7 +11091,7 @@ fn user_fn_no_params() {
         &ProviderContext::new(crate::EnvironmentSnapshot::empty()),
     )
     .unwrap();
-    assert_eq!(
+    crate::assert_differ_eq!(
         result.resources[0].get_attr("name"),
         Some(&Value::Concrete(ConcreteValue::String("hello".into()))),
     );
@@ -11162,7 +11162,7 @@ fn user_fn_with_pipe_operator() {
         &ProviderContext::new(crate::EnvironmentSnapshot::empty()),
     )
     .unwrap();
-    assert_eq!(
+    crate::assert_differ_eq!(
         result.resources[0].get_attr("name"),
         Some(&Value::Concrete(ConcreteValue::String(
             "hello-world".into()
@@ -11190,7 +11190,7 @@ fn user_fn_with_string_interpolation() {
     )
     .unwrap();
     let name = result.resources[0].get_attr("name").unwrap();
-    assert_eq!(
+    crate::assert_differ_eq!(
         name,
         &Value::Concrete(ConcreteValue::String("hello world-suffix".into()))
     );
@@ -11213,7 +11213,7 @@ fn user_fn_interpolation_substitutes_param_inside_string() {
         &ProviderContext::new(crate::EnvironmentSnapshot::empty()),
     )
     .unwrap();
-    assert_eq!(
+    crate::assert_differ_eq!(
         result.resources[0].get_attr("name"),
         Some(&Value::Concrete(ConcreteValue::String(
             "myapp-prod-bucket".into()
@@ -11239,7 +11239,7 @@ fn user_fn_interpolation_substitutes_local_inside_string() {
         &ProviderContext::new(crate::EnvironmentSnapshot::empty()),
     )
     .unwrap();
-    assert_eq!(
+    crate::assert_differ_eq!(
         result.resources[0].get_attr("name"),
         Some(&Value::Concrete(ConcreteValue::String(
             "myapp-prod-bucket".into()
@@ -11265,7 +11265,7 @@ fn user_fn_typed_param_string() {
     )
     .unwrap();
     assert_eq!(result.resources.len(), 1);
-    assert_eq!(
+    crate::assert_differ_eq!(
         result.resources[0].get_attr("name"),
         Some(&Value::Concrete(ConcreteValue::String(
             "hello world".into()
@@ -11424,7 +11424,7 @@ fn user_fn_typed_param_with_default() {
         &ProviderContext::new(crate::EnvironmentSnapshot::empty()),
     )
     .unwrap();
-    assert_eq!(
+    crate::assert_differ_eq!(
         result.resources[0].get_attr("name"),
         Some(&Value::Concrete(ConcreteValue::String(
             "prod-default".into()
@@ -11449,7 +11449,7 @@ fn user_fn_mixed_typed_and_untyped() {
         &ProviderContext::new(crate::EnvironmentSnapshot::empty()),
     )
     .unwrap();
-    assert_eq!(
+    crate::assert_differ_eq!(
         result.resources[0].get_attr("name"),
         Some(&Value::Concrete(ConcreteValue::String("prod-web".into()))),
     );
@@ -12887,7 +12887,7 @@ fn parse_decrypt_uses_config_decryptor() {
     resolve_resource_refs_with_config(&mut parsed, &config).unwrap();
     assert_eq!(parsed.resources.len(), 1); // allow: direct — fixture test inspection
     let secret_val = parsed.resources[0].get_attr("secret").unwrap();
-    assert_eq!(
+    crate::assert_differ_eq!(
         *secret_val,
         Value::Deferred(DeferredValue::Secret(
             crate::resource::SecretPayload::from_observation(Value::Concrete(
@@ -13731,7 +13731,7 @@ fn test_parse_require_with_len_function() {
                 matches!(lhs.as_ref(), ValidateExpr::FunctionCall { name, .. } if name == "len")
             );
             assert_eq!(*op, CompareOp::Gte);
-            assert_eq!(**rhs, ValidateExpr::Int(2));
+            crate::assert_differ_eq!(**rhs, ValidateExpr::Int(2));
         }
         other => panic!("Expected Compare expression, got {:?}", other),
     }
@@ -13755,7 +13755,7 @@ fn test_parse_require_with_null() {
         ValidateExpr::Compare { lhs, op, rhs } => {
             assert!(matches!(lhs.as_ref(), ValidateExpr::Var(name) if name == "cert_arn"));
             assert_eq!(*op, CompareOp::Ne);
-            assert_eq!(**rhs, ValidateExpr::Null);
+            crate::assert_differ_eq!(**rhs, ValidateExpr::Null);
         }
         other => panic!("Expected Compare expression, got {:?}", other),
     }
@@ -13849,7 +13849,7 @@ fn test_compose_operator_followed_by_pipe_consumes_closure() {
     )
     .unwrap();
 
-    assert_eq!(
+    crate::assert_differ_eq!(
         result
             .variables
             .get("result")
@@ -13880,7 +13880,7 @@ fn test_compose_operator_with_pipe() {
         &ProviderContext::new(crate::EnvironmentSnapshot::empty()),
     )
     .unwrap();
-    assert_eq!(
+    crate::assert_differ_eq!(
         result
             .variables
             .get("names")
@@ -13902,7 +13902,7 @@ fn test_compose_operator_two_step_chain() {
         &ProviderContext::new(crate::EnvironmentSnapshot::empty()),
     )
     .unwrap();
-    assert_eq!(
+    crate::assert_differ_eq!(
         result
             .variables
             .get("result")
@@ -13963,7 +13963,7 @@ fn test_compose_operator_precedence_with_pipe() {
         &ProviderContext::new(crate::EnvironmentSnapshot::empty()),
     )
     .unwrap();
-    assert_eq!(
+    crate::assert_differ_eq!(
         result
             .variables
             .get("result")
@@ -14012,7 +14012,7 @@ fn parse_single_quoted_string_literal() {
     )
     .unwrap();
     let vpc = &result.resources[0];
-    assert_eq!(
+    crate::assert_differ_eq!(
         vpc.get_attr("name"),
         Some(&Value::Concrete(ConcreteValue::String("my-vpc".into())))
     );
@@ -14035,7 +14035,7 @@ fn parse_single_quoted_string_no_interpolation() {
     .unwrap();
     let vpc = &result.resources[0];
     // Should be a plain string, not interpolated
-    assert_eq!(
+    crate::assert_differ_eq!(
         vpc.get_attr("name"),
         Some(&Value::Concrete(ConcreteValue::String("vpc-${env}".into())))
     );
@@ -14395,7 +14395,7 @@ fn parse_single_quoted_string_escape_sequences() {
     )
     .unwrap();
     let vpc = &result.resources[0];
-    assert_eq!(
+    crate::assert_differ_eq!(
         vpc.get_attr("name"),
         Some(&Value::Concrete(ConcreteValue::String(
             "it's a test".into()
@@ -14416,7 +14416,7 @@ fn test_compose_three_functions_execution() {
         &ProviderContext::new(crate::EnvironmentSnapshot::empty()),
     )
     .unwrap();
-    assert_eq!(
+    crate::assert_differ_eq!(
         result
             .variables
             .get("result")
@@ -14448,7 +14448,7 @@ EOT
     )
     .unwrap();
     let resource = &result.resources[0];
-    assert_eq!(
+    crate::assert_differ_eq!(
         resource.get_attr("policy"),
         Some(&Value::Concrete(ConcreteValue::String(
             "{\n  \"Version\": \"2012-10-17\"\n}".into()
@@ -14466,7 +14466,7 @@ fn parse_heredoc_indented() {
     )
     .unwrap();
     let resource = &result.resources[0];
-    assert_eq!(
+    crate::assert_differ_eq!(
         resource.get_attr("policy"),
         Some(&Value::Concrete(ConcreteValue::String(
             "line1\nline2\nline3".into()
@@ -14483,7 +14483,7 @@ fn parse_heredoc_empty() {
     )
     .unwrap();
     let resource = &result.resources[0];
-    assert_eq!(
+    crate::assert_differ_eq!(
         resource.get_attr("policy"),
         Some(&Value::Concrete(ConcreteValue::String("".into())))
     );
@@ -14501,7 +14501,7 @@ EOF
         &ProviderContext::new(crate::EnvironmentSnapshot::empty()),
     )
     .unwrap();
-    assert_eq!(
+    crate::assert_differ_eq!(
         result.variables.get("doc").map(|value| value.as_value()),
         Some(&Value::Concrete(ConcreteValue::String(
             "hello world".into()
@@ -14525,13 +14525,13 @@ fn quoted_string_as_map_key() {
     if let Some(Value::Concrete(ConcreteValue::Map(map))) =
         result.variables.get("m").map(|value| value.as_value())
     {
-        assert_eq!(
+        crate::assert_differ_eq!(
             map.get("token.actions.githubusercontent.com:aud"),
             Some(&Value::Concrete(ConcreteValue::String(
                 "sts.amazonaws.com".into()
             )))
         );
-        assert_eq!(
+        crate::assert_differ_eq!(
             map.get("aws:SourceIp"),
             Some(&Value::Concrete(ConcreteValue::String("10.0.0.0/8".into())))
         );
@@ -14577,7 +14577,7 @@ fn quoted_string_as_attribute_key_in_block() {
         && let Some(Value::Concrete(ConcreteValue::Map(string_equals))) =
             condition.get("string_equals")
     {
-        assert_eq!(
+        crate::assert_differ_eq!(
             string_equals.get("token.actions.githubusercontent.com:aud"),
             Some(&Value::Concrete(ConcreteValue::String(
                 "sts.amazonaws.com".into()
@@ -14693,7 +14693,7 @@ exports {
 }
 "#
     );
-    assert_eq!(original.export_params, reparsed.export_params);
+    crate::assert_differ_eq!(original.export_params, reparsed.export_params);
 }
 
 #[test]
@@ -14730,7 +14730,7 @@ awscc.ec2.Subnet {
     };
     assert_eq!(path.binding(), "vpc");
     assert_eq!(path.attribute(), "missing_attr");
-    assert_eq!(
+    crate::assert_differ_eq!(
         default.as_ref(),
         &Value::Concrete(ConcreteValue::String("10.0.1.0/24".into())),
     );
@@ -14777,7 +14777,7 @@ mock.test.resource {
         Value::Deferred(DeferredValue::ResourceRef { path })
             if path.binding() == "producer" && path.attribute() == "parent"
     ));
-    assert_eq!(
+    crate::assert_differ_eq!(
         default.as_ref(),
         &Value::Concrete(ConcreteValue::String("default".into())),
     );
@@ -14818,7 +14818,7 @@ fn coalesced_resource_ref_for_iterable_is_deferred_as_a_complete_expression() {
         Value::Deferred(DeferredValue::ResourceRef { path })
             if path.binding() == "orgs" && path.attribute() == "accounts"
     ));
-    assert_eq!(
+    crate::assert_differ_eq!(
         default.as_ref(),
         &Value::Concrete(ConcreteValue::List(Vec::new())),
     );
@@ -15143,7 +15143,7 @@ awscc.ec2.Vpc {
     )
     .unwrap();
     let cidr = parsed.resources[0].get_attr("cidr_block");
-    assert_eq!(
+    crate::assert_differ_eq!(
         cidr,
         Some(&Value::Concrete(ConcreteValue::String(
             "10.1.0.0/16".into()
@@ -15284,7 +15284,7 @@ fn expand_deferred_for_with_remote_bindings() {
     let r0 = &parsed.resources[0];
     assert_eq!(r0.id.resource_type, "sso.Assignment");
     let target_id_0 = r0.get_attr("target_id");
-    assert_eq!(
+    crate::assert_differ_eq!(
         target_id_0,
         Some(&ExpandedValue::Concrete(ExpandedConcreteValue::String(
             "111111111111".into()
@@ -15294,7 +15294,7 @@ fn expand_deferred_for_with_remote_bindings() {
 
     let r1 = &parsed.resources[1];
     let target_id_1 = r1.get_attr("target_id");
-    assert_eq!(
+    crate::assert_differ_eq!(
         target_id_1,
         Some(&ExpandedValue::Concrete(ExpandedConcreteValue::String(
             "222222222222".into()
@@ -15424,14 +15424,14 @@ fn expand_deferred_for_map_binding_substitutes_key_and_value() {
         }
     }
     let prod = by_name.get("prod").expect("prod entry");
-    assert_eq!(
+    crate::assert_differ_eq!(
         prod.get_attr("target_id"),
         Some(&ExpandedValue::Concrete(ExpandedConcreteValue::String(
             "111111111111".into()
         )))
     );
     let dev = by_name.get("dev").expect("dev entry");
-    assert_eq!(
+    crate::assert_differ_eq!(
         dev.get_attr("target_id"),
         Some(&ExpandedValue::Concrete(ExpandedConcreteValue::String(
             "222222222222".into()
@@ -15493,24 +15493,24 @@ fn expand_deferred_for_indexed_binding_substitutes_index_and_value() {
     .unwrap();
 
     assert_eq!(parsed.resources.len(), 2); // allow: direct — fixture test inspection
-    assert_eq!(
+    crate::assert_differ_eq!(
         parsed.resources[0].get_attr("target_id"),
         Some(&ExpandedValue::Concrete(ExpandedConcreteValue::String(
             "111111111111".into()
         )))
     );
-    assert_eq!(
+    crate::assert_differ_eq!(
         parsed.resources[0].get_attr("position"),
         Some(&ExpandedValue::Concrete(ExpandedConcreteValue::Int(0))),
         "index should be 0, not the item value"
     );
-    assert_eq!(
+    crate::assert_differ_eq!(
         parsed.resources[1].get_attr("target_id"),
         Some(&ExpandedValue::Concrete(ExpandedConcreteValue::String(
             "222222222222".into()
         )))
     );
-    assert_eq!(
+    crate::assert_differ_eq!(
         parsed.resources[1].get_attr("position"),
         Some(&ExpandedValue::Concrete(ExpandedConcreteValue::Int(1)))
     );
@@ -17031,7 +17031,7 @@ fn parse_directory_files_folds_coalesce_after_later_let_resolves() {
         .find(|(path, _)| path == &std::path::PathBuf::from("consumer.crn"))
         .expect("consumer file parsed");
 
-    assert_eq!(
+    crate::assert_differ_eq!(
         consumer
             .1
             .parsed()
@@ -17081,7 +17081,7 @@ fn parse_directory_files_resolves_sibling_let_in_coalesce_default() {
         value.as_ref(),
         Value::Deferred(DeferredValue::ResourceRef { .. })
     ));
-    assert_eq!(
+    crate::assert_differ_eq!(
         default.as_ref(),
         &Value::Concrete(ConcreteValue::String("resolved".into())),
     );
@@ -17101,7 +17101,7 @@ fn assert_directory_let_chain_resolves(hops: usize) {
         .find(|(path, _)| path == &std::path::PathBuf::from(format!("{final_name}.crn")))
         .expect("final chain file parsed");
 
-    assert_eq!(
+    crate::assert_differ_eq!(
         final_file
             .1
             .parsed()
@@ -17363,7 +17363,7 @@ fn parse_directory_files_does_not_treat_dotted_string_literal_as_let_reference()
         .find(|(path, _)| path == &std::path::PathBuf::from("a.crn"))
         .expect("a.crn parsed");
 
-    assert_eq!(
+    crate::assert_differ_eq!(
         a_file
             .1
             .parsed()
@@ -17486,7 +17486,7 @@ fn parse_directory_preserves_module_arg_dotted_string_literal() {
         .find(|r| r.id.resource_type == "r.record")
         .expect("expanded module resource present");
 
-    assert_eq!(
+    crate::assert_differ_eq!(
         record.attributes.get("domain_name"),
         Some(&ExpandedValue::Concrete(ExpandedConcreteValue::String(
             "publish.example.com".into()
@@ -17529,7 +17529,7 @@ fn parse_directory_preserves_direct_attr_dotted_string_literal() {
         .find(|r| r.id.resource_type == "r.target")
         .expect("target resource present");
 
-    assert_eq!(
+    crate::assert_differ_eq!(
         target.attributes.get("x"),
         Some(&Value::Concrete(ConcreteValue::String(
             "publish.example.com".into()
@@ -17577,7 +17577,7 @@ fn parse_directory_preserves_export_param_dotted_string_literal() {
         .find(|export| export.name == "domain")
         .expect("domain export present");
 
-    assert_eq!(
+    crate::assert_differ_eq!(
         export.value.as_ref().and_then(BoundaryExpression::value),
         Some(&Value::Concrete(ConcreteValue::String(
             "publish.example.com".into()
@@ -17613,7 +17613,7 @@ fn parse_preserves_data_source_attr_dotted_string_literal() {
         .find(|r| r.id.resource_type == "r.lookup")
         .expect("data source present");
 
-    assert_eq!(
+    crate::assert_differ_eq!(
         data_source.attributes.get("x"),
         Some(&Value::Concrete(ConcreteValue::String(
             "publish.example.com".into()
@@ -17649,7 +17649,7 @@ fn parse_preserves_attribute_param_default_dotted_string_literal() {
         .find(|attr| attr.name == "domain")
         .expect("domain attribute param present");
 
-    assert_eq!(
+    crate::assert_differ_eq!(
         attr.value.as_ref().and_then(BoundaryExpression::value),
         Some(&Value::Concrete(ConcreteValue::String(
             "publish.example.com".into()
@@ -17997,7 +17997,7 @@ fn parse_directory_folds_coalesce_after_sibling_function_resolves() {
         .find_map(|resource| resource.attributes.get("created_at"))
         .expect("created_at exists");
 
-    assert_eq!(
+    crate::assert_differ_eq!(
         value,
         &Value::Concrete(ConcreteValue::String("2026-05-05".into())),
         "a concrete function result must win over the coalesce default",
@@ -18038,7 +18038,7 @@ fn parse_directory_resolves_sibling_function_in_coalesce_default() {
     let Some(Value::Deferred(DeferredValue::Coalesce { default, .. })) = selected else {
         panic!("unresolved left should retain coalesce, got {selected:?}")
     };
-    assert_eq!(
+    crate::assert_differ_eq!(
         default.as_ref(),
         &Value::Concrete(ConcreteValue::String("resolved".into())),
     );
@@ -18362,8 +18362,8 @@ arguments {
     )
     .unwrap();
     let arg = &parsed.arguments[0];
-    assert_eq!(
-        arg.default.as_ref().unwrap(),
+    crate::assert_differ_eq!(
+        (arg.default.as_ref().unwrap()).as_value(),
         &Value::Concrete(ConcreteValue::String("prod".into()))
     );
 }
@@ -19997,7 +19997,7 @@ fn postfix_index_on_static_function_result_evaluates_during_parse_resolution() {
     let parsed = parse_and_resolve(r#"let selected = split(":", "a:b:c")[1]"#)
         .expect("static split result must be indexed eagerly");
 
-    assert_eq!(
+    crate::assert_differ_eq!(
         parsed
             .variables
             .get("selected")
@@ -20082,7 +20082,7 @@ fn postfix_index_on_let_bound_known_list_evaluates_immediately() {
     )
     .expect("known let-bound lists must be indexed eagerly");
 
-    assert_eq!(
+    crate::assert_differ_eq!(
         parsed
             .variables
             .get("selected")
@@ -20251,7 +20251,7 @@ fn postfix_access_preserves_deferred_map_for_binding_as_resource_address() {
 
     let direct = resource_attribute(&parsed, "test.Consumer", "direct");
     let grouped = resource_attribute(&parsed, "test.Consumer", "grouped");
-    assert_eq!(grouped, direct);
+    crate::assert_differ_eq!(grouped, direct);
     assert_resource_reference_shape(&direct, "roles.k", "name");
 }
 
@@ -20272,7 +20272,7 @@ fn postfix_access_preserves_module_call_binding_field_access() {
 
     let direct = resource_attribute(&parsed, "test.Consumer", "direct");
     let grouped = resource_attribute(&parsed, "test.Consumer", "grouped");
-    assert_eq!(grouped, direct);
+    crate::assert_differ_eq!(grouped, direct);
     assert_resource_reference_shape(&direct, "child", "output");
 }
 
@@ -20292,7 +20292,7 @@ fn postfix_access_preserves_indexed_resource_binding_address() {
 
     let direct = resource_attribute(&parsed, "test.Consumer", "direct");
     let grouped = resource_attribute(&parsed, "test.Consumer", "grouped");
-    assert_eq!(grouped, direct);
+    crate::assert_differ_eq!(grouped, direct);
     assert_resource_reference_shape(&direct, "res[0]", "name");
 }
 
@@ -20330,7 +20330,7 @@ mock.test.Consumer { name = authored_name }"#,
         .iter()
         .find(|resource| resource.id.resource_type == "test.Consumer")
         .expect("consumer");
-    assert_eq!(
+    crate::assert_differ_eq!(
         consumer.get_attr("name"),
         Some(&Value::Concrete(ConcreteValue::String(
             "runtime-value".into()
@@ -21079,7 +21079,7 @@ fn forward_value_binding_remains_a_value() {
         &ProviderContext::new(crate::EnvironmentSnapshot::empty()),
     )
     .expect("a forward value binding remains valid");
-    assert_eq!(
+    crate::assert_differ_eq!(
         resource_attribute(&parsed, "test.Consumer", "name"),
         Value::Concrete(ConcreteValue::String("value".into())),
     );
@@ -21246,7 +21246,7 @@ fn postfix_access_reference_roots_are_canonical_reference_paths() {
     )
     .expect("parenthesized and aliased reference roots must parse canonically");
 
-    assert_eq!(
+    crate::assert_differ_eq!(
         parsed.variables.get("r0").map(|value| value.as_value()),
         Some(&Value::Deferred(DeferredValue::BindingRef {
             binding: "roles[0]".into(),
@@ -21261,12 +21261,12 @@ fn postfix_access_reference_roots_are_canonical_reference_paths() {
         .expect("consumer");
     let attr = |name: &str| consumer.get_attr(name).expect(name);
 
-    assert_eq!(attr("role_alias"), attr("role_direct"));
-    assert_eq!(attr("role_grouped"), attr("role_direct"));
-    assert_eq!(attr("roles_grouped"), attr("role_direct"));
-    assert_eq!(attr("resource_grouped"), attr("resource_direct"));
-    assert_eq!(attr("upstream_grouped"), attr("upstream_direct"));
-    assert_eq!(attr("wait_grouped"), attr("wait_direct"));
+    crate::assert_differ_eq!(attr("role_alias"), attr("role_direct"));
+    crate::assert_differ_eq!(attr("role_grouped"), attr("role_direct"));
+    crate::assert_differ_eq!(attr("roles_grouped"), attr("role_direct"));
+    crate::assert_differ_eq!(attr("resource_grouped"), attr("resource_direct"));
+    crate::assert_differ_eq!(attr("upstream_grouped"), attr("upstream_direct"));
+    crate::assert_differ_eq!(attr("wait_grouped"), attr("wait_direct"));
 
     for name in [
         "role_alias",
@@ -21329,8 +21329,8 @@ fn postfix_access_preserves_sibling_deferred_for_binding_as_resource_address() {
             .and_then(BoundaryExpression::value)
             .unwrap()
     };
-    assert_eq!(value("role_grouped"), value("role_name"));
-    assert_eq!(value("role_alias"), value("role_name"));
+    crate::assert_differ_eq!(value("role_grouped"), value("role_name"));
+    crate::assert_differ_eq!(value("role_alias"), value("role_name"));
     assert_resource_reference_shape(value("role_name"), "roles[0]", "name");
 }
 
@@ -21405,7 +21405,7 @@ fn sibling_structural_alias_field_access_uses_the_canonical_resource() {
     )
     .expect("a sibling structural alias remains typed through the fixed point");
     let value = resource_attribute(&parsed, "test.Consumer", "name");
-    assert_eq!(
+    crate::assert_differ_eq!(
         value,
         Value::Concrete(ConcreteValue::String("source".into())),
         "directory resolution should follow the alias to q.name",
@@ -21566,7 +21566,7 @@ mod loop_var_field_access_matrix {
     #[test]
     fn one_level_field_on_indexed_binding_resolves() {
         // Was: parse error "'o' is not a resource…" (Site B).
-        assert_eq!(
+        crate::assert_differ_eq!(
             first_name(r#"for (_, o) in [{ k = "v1" }] { aws.ec2.Subnet { name = o.k } }"#),
             Value::Concrete(ConcreteValue::String("v1".into()))
         );
@@ -21576,7 +21576,7 @@ mod loop_var_field_access_matrix {
     fn two_level_field_resolves_the_registry_shape() {
         // Was: unresolved ResourceRef{binding:o,…} (Site A). This is
         // the carina#3132 real registry `opt.resource_record.name`.
-        assert_eq!(
+        crate::assert_differ_eq!(
             first_name(
                 r#"for (_, o) in [{ rr = { name = "n1" } }] { aws.ec2.Subnet { name = o.rr.name } }"#
             ),
@@ -21586,7 +21586,7 @@ mod loop_var_field_access_matrix {
 
     #[test]
     fn one_level_field_on_simple_binding_resolves() {
-        assert_eq!(
+        crate::assert_differ_eq!(
             first_name(r#"for o in [{ k = "v9" }] { aws.ec2.Subnet { name = o.k } }"#),
             Value::Concrete(ConcreteValue::String("v9".into()))
         );
@@ -21609,7 +21609,7 @@ mod loop_var_field_access_matrix {
 
     #[test]
     fn bare_loop_var_still_resolves_no_regression() {
-        assert_eq!(
+        crate::assert_differ_eq!(
             first_name(r#"for (_, az) in ["a", "b"] { aws.ec2.Subnet { name = az } }"#),
             Value::Concrete(ConcreteValue::String("a".into()))
         );
@@ -21690,7 +21690,7 @@ mod loop_var_field_access_matrix {
         .unwrap();
 
         assert_eq!(p.deferred_for_expressions().len(), 0, "loop expanded");
-        assert_eq!(
+        crate::assert_differ_eq!(
             p.resources.first().expect("one resource").get_attr("name"),
             Some(&ExpandedValue::Concrete(ExpandedConcreteValue::String(
                 "resolved".into()
@@ -21816,13 +21816,13 @@ mod loop_var_field_access_matrix {
                 .and_then(|resource| resource.get_attr("name"))
                 .cloned()
         };
-        assert_eq!(
+        crate::assert_differ_eq!(
             resolved("list_children[0]"),
             Some(ExpandedValue::Concrete(ExpandedConcreteValue::String(
                 "from-list".into()
             )))
         );
-        assert_eq!(
+        crate::assert_differ_eq!(
             resolved("map_children[0]"),
             Some(ExpandedValue::Concrete(ExpandedConcreteValue::String(
                 "from-map".into()
@@ -22762,7 +22762,7 @@ fn loop_dot_function_bodies_select_keyed_children() {
                     failures.push(format!("{}, {route}: binding {:?}, attribute {:?}, segments {:?}; expected children.a / name / []", case.label, path.binding(), path.attribute(), path.segments()));
                 }
                 if row != "1-6" {
-                    assert_eq!(
+                    crate::assert_differ_eq!(
                         resource_name(parsed),
                         subscript_names[route],
                         "{}, {route}: r.name must match the subscript spelling",
@@ -22818,7 +22818,7 @@ fn assert_fn_body_shadow_value(row: &str, expected: &str) {
                 .iter()
                 .find(|r| r.binding.as_ref().is_some_and(|name| name.as_str() == "r"))
                 .unwrap();
-            assert_eq!(
+            crate::assert_differ_eq!(
                 resource.attributes["name"],
                 Value::Concrete(ConcreteValue::String(expected.into())),
                 "{}, {route}",

@@ -5,6 +5,7 @@
 //! is shaped to grow (`NotEquals`, `And`, `Or`, comparisons, `In`)
 //! without breaking call sites.
 
+use crate::resource::DifferEq;
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Deserializer, Serialize};
@@ -374,12 +375,6 @@ impl<B: BindingAddress> WaitRhs<B> {
     }
 }
 
-impl<B: BindingAddress> PartialEq<Value<NoPlaceholder, B>> for WaitRhs<B> {
-    fn eq(&self, other: &Value<NoPlaceholder, B>) -> bool {
-        self.to_value() == *other
-    }
-}
-
 impl<B: BindingAddress> TryFrom<Value<NoPlaceholder, B>> for WaitRhs<B> {
     type Error = WaitPredicateError;
 
@@ -533,7 +528,7 @@ fn wait_values_equal<B: BindingAddress>(
             Value::Concrete(ConcreteValue::CanonicalEnum(observed)),
             Value::Concrete(ConcreteValue::String(expected)),
         ) => observed.api_value() == expected.expose_plaintext(),
-        _ => observed == expected,
+        _ => observed.differ_eq(expected),
     }
 }
 
@@ -714,7 +709,7 @@ mod tests {
             let wire = serde_json::json!({"kind":"equals","attr":{"segments":["identifier"]},"value":{"String":source}});
             let predicate: WaitPredicate = serde_json::from_value(wire.clone()).unwrap();
             let expected = &source[1..source.len() - 1];
-            assert_eq!(
+            crate::assert_differ_eq!(
                 &predicate.value(),
                 &Value::Concrete(ConcreteValue::String(expected.into()))
             );

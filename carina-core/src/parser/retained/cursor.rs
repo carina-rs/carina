@@ -6,8 +6,8 @@ use super::{
     AuthoredExpr, AuthoredSlotKind, ConditionSnapshot, ExprKind, ExpressionInstance,
     ExpressionLocation, ExpressionReport, JudgedExpr, MissingEvidence, Projection,
 };
+use crate::resource::SameContent;
 use crate::resource::knowledge::{Apply, Knowledge, PlanResolved};
-use crate::resource::unchanged::UnchangedSnapshot;
 use crate::resource::{
     BindingAddress, ParserPlaceholder, PlaceholderKind, RelativeBindingName, Value,
 };
@@ -1338,8 +1338,7 @@ impl<B: BindingAddress> JudgedSlot<B> {
     /// a new syntax or binding environment.
     pub(crate) fn materialized(&self, value: &Value<ParserPlaceholder, B>) -> Self {
         let mut slot = self.clone();
-        if slot.projection().map(UnchangedSnapshot::value) != Some(UnchangedSnapshot::value(value))
-        {
+        if !slot.projection().same_content(&Some(value)) {
             slot.projection = Projection::Value(value.clone());
             slot.generation = ProjectionGeneration::fresh();
         }
@@ -1778,8 +1777,7 @@ impl<B: BindingAddress> AuthoredSlots<B> {
         for (name, value) in attributes {
             let authored = Self::authored_name(&self.slots, &self.aliases, name);
             if let Some(slot) = self.slots.get_mut(authored)
-                && slot.projection().map(UnchangedSnapshot::value)
-                    != Some(UnchangedSnapshot::value(value))
+                && !slot.projection().same_content(&Some(value))
             {
                 slot.replace_projection(value.clone());
             }

@@ -3949,7 +3949,7 @@ mod tests {
         let encoded = try_core_to_protocol_persisted_value(&value)
             .expect("persisted positions may carry a redacted secret");
         assert_eq!(encoded, protocol::PersistedValue::RedactedSecret(digest));
-        assert_eq!(
+        crate::assert_differ_eq!(
             protocol_to_core_persisted_value(&encoded).expect("persisted secret must decode"),
             value
         );
@@ -5471,7 +5471,7 @@ mod tests {
 
         let wire = try_update_patch_to_protocol(&patch).expect("patch must encode");
         let decoded = protocol_update_patch_to_core(&wire).expect("patch must decode");
-        assert_eq!(decoded.ops, patch.ops);
+        crate::assert_differ_eq!(decoded.ops, patch.ops);
     }
 }
 

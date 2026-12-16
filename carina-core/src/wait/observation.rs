@@ -154,7 +154,7 @@ mod tests {
             panic!("expected primary watched attr");
         };
         assert_eq!(attr, &status);
-        assert_eq!(value, last_attrs.get("status").unwrap());
+        crate::assert_differ_eq!(value, last_attrs.get("status").unwrap());
     }
 
     #[test]
@@ -178,7 +178,7 @@ mod tests {
             panic!("expected nested watched attr");
         };
         assert_eq!(attr, &renewal_status);
-        assert_eq!(value, &leaf);
+        crate::assert_differ_eq!(value, &leaf);
     }
 
     #[test]

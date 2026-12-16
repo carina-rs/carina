@@ -22,6 +22,7 @@ use crate::eval_value::{
 };
 use crate::parser::ParseErrorLeaf;
 use crate::provider_source::ProviderSource;
+use crate::resource::SameContent;
 use crate::resource::{
     AbsoluteBindingAddress, BindingAddress, ConcreteValue, DataSource, DeferredValue, Directives,
     ForLoopElement, FunctionArgument, GraphNode, LeafNode, LeftoverPlaceholderContext,
@@ -267,7 +268,7 @@ impl<B: BindingAddress> DeferredForTarget<B> {
 /// The inner resource is private so its identity and binding can only be
 /// refreshed from the owning target. Read access sees the materialized
 /// resource. Its display type is a cache derived from the immutable id fields.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct DeferredForTemplateResource<
     S = ModuleSource,
     P: ValueKind = LoopSlot,
@@ -276,6 +277,25 @@ pub struct DeferredForTemplateResource<
 > {
     resource: Resource<S, P, B, D>,
     display_type: String,
+}
+
+impl<S: PartialEq, P: ValueKind, B: BindingAddress, D: PartialEq> crate::resource::DifferEq
+    for DeferredForTemplateResource<S, P, B, D>
+where
+    Resource<S, P, B, D>: crate::resource::DifferEq,
+{
+    fn differ_eq(&self, other: &Self) -> bool {
+        let Self {
+            resource: left_resource,
+            display_type: left_display_type,
+        } = self;
+        let Self {
+            resource: right_resource,
+            display_type: right_display_type,
+        } = other;
+        crate::resource::DifferEq::differ_eq(left_resource, right_resource)
+            && left_display_type == right_display_type
+    }
 }
 
 impl<S, P: ValueKind, B: BindingAddress, D> DeferredForTemplateResource<S, P, B, D> {
@@ -583,48 +603,41 @@ pub struct DeferredForExpression<
     deferred_effect_id: ResolvedResourceId,
 }
 
-// Authored slot metadata is excluded from resource value equality.
-impl<S: PartialEq, P: ValueKind, T: ValueKind, B: BindingAddress, D: PartialEq> PartialEq
-    for DeferredForExpression<S, P, T, B, D>
+impl<S: PartialEq, P: ValueKind, T: ValueKind, B: BindingAddress, D: PartialEq>
+    crate::resource::DifferEq for DeferredForExpression<S, P, T, B, D>
+where
+    DeferredForTemplateResource<S, T, B, D>: crate::resource::DifferEq,
 {
-    fn eq(&self, other: &Self) -> bool {
+    fn differ_eq(&self, other: &Self) -> bool {
         let Self {
-            location,
-            header,
-            target,
-            iterable,
-            binding,
-            template_resource,
-            deferred_effect_id,
+            location: left_location,
+            header: left_header,
+            target: left_target,
+            iterable: left_iterable,
+            binding: left_binding,
+            template_resource: left_template_resource,
+            deferred_effect_id: left_deferred_effect_id,
         } = self;
         let Self {
-            location: other_location,
-            header: other_header,
-            target: other_target,
-            iterable: other_iterable,
-            binding: other_binding,
-            template_resource: other_resource,
-            deferred_effect_id: other_effect_id,
+            location: right_location,
+            header: right_header,
+            target: right_target,
+            iterable: right_iterable,
+            binding: right_binding,
+            template_resource: right_template_resource,
+            deferred_effect_id: right_deferred_effect_id,
         } = other;
-        (
-            location,
-            header,
-            target,
-            iterable,
-            binding,
-            template_resource,
-            deferred_effect_id,
-        ) == (
-            other_location,
-            other_header,
-            other_target,
-            other_iterable,
-            other_binding,
-            other_resource,
-            other_effect_id,
-        )
+        left_location == right_location
+            && left_header == right_header
+            && left_target == right_target
+            && crate::resource::DifferEq::differ_eq(left_iterable, right_iterable)
+            && left_binding == right_binding
+            && crate::resource::DifferEq::differ_eq(left_template_resource, right_template_resource)
+            && left_deferred_effect_id == right_deferred_effect_id
     }
 }
+
+// Authored slot metadata is excluded from resource value equality.
 
 impl<S, P: ValueKind, T: ValueKind, D> DeferredForExpression<S, P, T, AbsoluteBindingAddress, D> {
     /// Whether a resolved address is a managed member this bound template can
@@ -2739,7 +2752,7 @@ impl<B: BindingAddress> ValidationBlock<ParserPlaceholder, B> {
 /// ```compile_fail,E0308
 /// let _: carina_core::parser::ValidateExpr = carina_core::parser::ValidateExpr::Float(f64::NAN);
 /// ```
-#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub enum ValidateExpr<P: ValueKind = NoPlaceholder, B: BindingAddress = AbsoluteBindingAddress> {
     /// Boolean literal
     Bool(bool),
@@ -2800,6 +2813,195 @@ pub enum ValidateExpr<P: ValueKind = NoPlaceholder, B: BindingAddress = Absolute
     },
     /// Null literal
     Null,
+}
+
+impl<P: ValueKind, B: BindingAddress> crate::resource::DifferEq for ValidateExpr<P, B> {
+    fn differ_eq(&self, other: &Self) -> bool {
+        let variant = |value: &Self| match value {
+            Self::Bool(_kind_0) => 0,
+            Self::Int(_kind_0) => 1,
+            Self::Float(_kind_0) => 2,
+            Self::Duration(_kind_0) => 3,
+            Self::String(_kind_0) => 4,
+            Self::Var(_kind_0) => 5,
+            Self::Access {
+                argument: _kind_argument,
+                path: _kind_path,
+            } => 6,
+            Self::BoundArgument {
+                argument: _kind_argument,
+                operand: _kind_operand,
+                value: _kind_value,
+            } => 7,
+            Self::IntegerArithmetic {
+                lhs: _kind_lhs,
+                op: _kind_op,
+                rhs: _kind_rhs,
+                operator_span: _kind_operator_span,
+            } => 8,
+            Self::Compare {
+                lhs: _kind_lhs,
+                op: _kind_op,
+                rhs: _kind_rhs,
+            } => 9,
+            Self::And(_kind_0, _kind_1) => 10,
+            Self::Or(_kind_0, _kind_1) => 11,
+            Self::Not(_kind_0) => 12,
+            Self::FunctionCall {
+                name: _kind_name,
+                args: _kind_args,
+            } => 13,
+            Self::Null => 14,
+        };
+        if variant(self) != variant(other) {
+            return false;
+        }
+        match self {
+            Self::Bool(left_0) => {
+                let Self::Bool(right_0) = other else {
+                    unreachable!("matching variants")
+                };
+                left_0 == right_0
+            }
+            Self::Int(left_0) => {
+                let Self::Int(right_0) = other else {
+                    unreachable!("matching variants")
+                };
+                left_0 == right_0
+            }
+            Self::Float(left_0) => {
+                let Self::Float(right_0) = other else {
+                    unreachable!("matching variants")
+                };
+                left_0 == right_0
+            }
+            Self::Duration(left_0) => {
+                let Self::Duration(right_0) = other else {
+                    unreachable!("matching variants")
+                };
+                left_0 == right_0
+            }
+            Self::String(left_0) => {
+                let Self::String(right_0) = other else {
+                    unreachable!("matching variants")
+                };
+                left_0 == right_0
+            }
+            Self::Var(left_0) => {
+                let Self::Var(right_0) = other else {
+                    unreachable!("matching variants")
+                };
+                left_0 == right_0
+            }
+            Self::Access {
+                argument: left_argument,
+                path: left_path,
+            } => {
+                let Self::Access {
+                    argument: right_argument,
+                    path: right_path,
+                } = other
+                else {
+                    unreachable!("matching variants")
+                };
+                left_argument == right_argument && left_path == right_path
+            }
+            Self::BoundArgument {
+                argument: left_argument,
+                operand: left_operand,
+                value: left_value,
+            } => {
+                let Self::BoundArgument {
+                    argument: right_argument,
+                    operand: right_operand,
+                    value: right_value,
+                } = other
+                else {
+                    unreachable!("matching variants")
+                };
+                left_argument == right_argument
+                    && left_operand == right_operand
+                    && crate::resource::DifferEq::differ_eq(left_value, right_value)
+            }
+            Self::IntegerArithmetic {
+                lhs: left_lhs,
+                op: left_op,
+                rhs: left_rhs,
+                operator_span: left_operator_span,
+            } => {
+                let Self::IntegerArithmetic {
+                    lhs: right_lhs,
+                    op: right_op,
+                    rhs: right_rhs,
+                    operator_span: right_operator_span,
+                } = other
+                else {
+                    unreachable!("matching variants")
+                };
+                crate::resource::DifferEq::differ_eq(left_lhs, right_lhs)
+                    && left_op == right_op
+                    && crate::resource::DifferEq::differ_eq(left_rhs, right_rhs)
+                    && left_operator_span == right_operator_span
+            }
+            Self::Compare {
+                lhs: left_lhs,
+                op: left_op,
+                rhs: left_rhs,
+            } => {
+                let Self::Compare {
+                    lhs: right_lhs,
+                    op: right_op,
+                    rhs: right_rhs,
+                } = other
+                else {
+                    unreachable!("matching variants")
+                };
+                crate::resource::DifferEq::differ_eq(left_lhs, right_lhs)
+                    && left_op == right_op
+                    && crate::resource::DifferEq::differ_eq(left_rhs, right_rhs)
+            }
+            Self::And(left_0, left_1) => {
+                let Self::And(right_0, right_1) = other else {
+                    unreachable!("matching variants")
+                };
+                crate::resource::DifferEq::differ_eq(left_0, right_0)
+                    && crate::resource::DifferEq::differ_eq(left_1, right_1)
+            }
+            Self::Or(left_0, left_1) => {
+                let Self::Or(right_0, right_1) = other else {
+                    unreachable!("matching variants")
+                };
+                crate::resource::DifferEq::differ_eq(left_0, right_0)
+                    && crate::resource::DifferEq::differ_eq(left_1, right_1)
+            }
+            Self::Not(left_0) => {
+                let Self::Not(right_0) = other else {
+                    unreachable!("matching variants")
+                };
+                crate::resource::DifferEq::differ_eq(left_0, right_0)
+            }
+            Self::FunctionCall {
+                name: left_name,
+                args: left_args,
+            } => {
+                let Self::FunctionCall {
+                    name: right_name,
+                    args: right_args,
+                } = other
+                else {
+                    unreachable!("matching variants")
+                };
+                left_name == right_name
+                    && crate::resource::DifferEq::differ_eq(left_args, right_args)
+            }
+            Self::Null => {
+                let Self::Null = other else {
+                    unreachable!("matching variants")
+                };
+                true
+            }
+        }
+    }
 }
 
 impl<B: BindingAddress> ValidateExpr<ParserPlaceholder, B> {
@@ -3093,13 +3295,26 @@ impl<B: BindingAddress> RequireBlock<ParserPlaceholder, B> {
 
 /// A module or state boundary preserves the distinction between values and
 /// resource capabilities until expansion or state-boundary validation.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub enum BoundaryExpression<
     P: ValueKind = ParserPlaceholder,
     B: BindingAddress = RelativeBindingName,
 > {
     Value(crate::resource::PublicValue<P, B>),
     Handle(UnexpandedResourceHandle<B>),
+}
+
+impl<P: ValueKind, B: BindingAddress> crate::resource::DifferEq for BoundaryExpression<P, B> {
+    fn differ_eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Value(left_0), Self::Value(right_0)) => {
+                crate::resource::DifferEq::differ_eq(left_0, right_0)
+            }
+            (Self::Handle(left_0), Self::Handle(right_0)) => left_0 == right_0,
+            (Self::Value(_left_0), Self::Handle(_right_0)) => false,
+            (Self::Handle(_left_0), Self::Value(_right_0)) => false,
+        }
+    }
 }
 
 impl<P: ValueKind, B: BindingAddress> BoundaryExpression<P, B> {
@@ -3316,6 +3531,26 @@ pub struct ParsedExportParam<
     source: DeclarationSource,
 }
 
+impl<P: ValueKind, B: BindingAddress> crate::resource::DifferEq for ParsedExportParam<P, B> {
+    fn differ_eq(&self, other: &Self) -> bool {
+        let Self {
+            name: left_name,
+            static_type: left_static_type,
+            value: left_value,
+            source: _left_source,
+        } = self;
+        let Self {
+            name: right_name,
+            static_type: right_static_type,
+            value: right_value,
+            source: _right_source,
+        } = other;
+        left_name == right_name
+            && left_static_type == right_static_type
+            && crate::resource::DifferEq::differ_eq(left_value, right_value)
+    }
+}
+
 impl<P: ValueKind, B: BindingAddress> ParsedExportParam<P, B> {
     pub(crate) fn with_name_location(mut self, location: super::DeclarationLocation) -> Self {
         self.source.name_location = location;
@@ -3381,24 +3616,6 @@ impl<P: ValueKind, B: BindingAddress> ParsedExportParam<P, B> {
 
     pub fn source_file(&self) -> &std::path::Path {
         &self.source.file
-    }
-}
-
-impl<P: ValueKind + PartialEq, B: BindingAddress> PartialEq for ParsedExportParam<P, B> {
-    fn eq(&self, other: &Self) -> bool {
-        let Self {
-            name,
-            static_type,
-            value,
-            source: _,
-        } = self;
-        let Self {
-            name: other_name,
-            static_type: other_static_type,
-            value: other_value,
-            source: _,
-        } = other;
-        name == other_name && static_type == other_static_type && value == other_value
     }
 }
 
@@ -3809,7 +4026,7 @@ impl MovedAddresses {
 }
 
 /// State manipulation block (import, removed, moved)
-#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub enum StateBlock<P: ValueKind = NoPlaceholder, B: BindingAddress = AbsoluteBindingAddress> {
     /// Import existing infrastructure into Carina management
     Import {
@@ -3967,11 +4184,26 @@ impl<B: BindingAddress> UserFunction<B> {
 }
 
 /// Module call (instantiation)
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct ModuleArgument<P: ValueKind = ParserPlaceholder, B: BindingAddress = RelativeBindingName>
 {
     operand: StructuralOperand<P, B>,
     pub(crate) value_origin: crate::resource::ArgumentValueOrigin,
+}
+
+impl<P: ValueKind + Eq, B: BindingAddress> crate::resource::SameContent for ModuleArgument<P, B> {
+    fn same_content(&self, other: &Self) -> bool {
+        let Self {
+            operand: left_operand,
+            value_origin: left_value_origin,
+        } = self;
+        let Self {
+            operand: right_operand,
+            value_origin: right_value_origin,
+        } = other;
+        crate::resource::SameContent::same_content(left_operand, right_operand)
+            && left_value_origin == right_value_origin
+    }
 }
 
 impl<P: ValueKind, B: BindingAddress> ModuleArgument<P, B> {
@@ -4351,7 +4583,7 @@ pub struct PendingValueSlot {
     pub path: AttributePath,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub(crate) enum BareBindingSource<B: BindingAddress = RelativeBindingName> {
     Value {
         value: Arc<crate::resource::PublicValue<ParserPlaceholder, B>>,
@@ -4360,7 +4592,7 @@ pub(crate) enum BareBindingSource<B: BindingAddress = RelativeBindingName> {
     Structural(UnexpandedStructuralHandle<B>),
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub(crate) struct ParsedBareBindingUse<B: BindingAddress = RelativeBindingName> {
     pub(crate) authored: BareBindingUse,
     pub(crate) source: BareBindingSource<B>,
@@ -4368,7 +4600,7 @@ pub(crate) struct ParsedBareBindingUse<B: BindingAddress = RelativeBindingName> 
 }
 
 /// Opaque parsed-file side data for bare binding provenance and pending sinks.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct ParsedBindingUses<B: BindingAddress = RelativeBindingName> {
     records: Vec<ParsedBareBindingUse<B>>,
     record_indices_by_owner: HashMap<BindingUseOwnerKey, Vec<usize>>,
@@ -5524,7 +5756,7 @@ impl UnexpandedCompositionAttribute<AbsoluteBindingAddress> {
 /// This type is public only because [`File`] is publicly constructible. Its
 /// contents stay crate-private so evaluator-only handles cannot escape into the
 /// runtime [`Value`] model.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct ParserBindingMetadata<B: BindingAddress = RelativeBindingName> {
     pub(crate) syntax: Box<super::SyntaxInventory<B>>,
     pub(crate) directive_findings: Vec<super::Located<crate::validation::ResourceDirectiveFinding>>,
@@ -5539,7 +5771,7 @@ pub struct ParserBindingMetadata<B: BindingAddress = RelativeBindingName> {
 
 /// Only lexical seed data participates in the directory fixed point.
 /// Pending checks belong to the final pass's file, never to a seed snapshot.
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct ParserSeedMetadata {
     structural_handles:
         IndexMap<RelativeBindingName, UnexpandedStructuralHandle<RelativeBindingName>>,
@@ -5547,6 +5779,27 @@ pub(crate) struct ParserSeedMetadata {
         IndexMap<RelativeBindingName, UnexpandedStructuralHandle<RelativeBindingName>>,
     value_structural_handles:
         IndexMap<RelativeBindingName, UnexpandedStructuralHandleMetadata<RelativeBindingName>>,
+}
+
+impl crate::resource::SameContent for ParserSeedMetadata {
+    fn same_content(&self, other: &Self) -> bool {
+        let Self {
+            structural_handles: left_structural_handles,
+            structural_aliases: left_structural_aliases,
+            value_structural_handles: left_value_structural_handles,
+        } = self;
+        let Self {
+            structural_handles: right_structural_handles,
+            structural_aliases: right_structural_aliases,
+            value_structural_handles: right_value_structural_handles,
+        } = other;
+        left_structural_handles == right_structural_handles
+            && left_structural_aliases == right_structural_aliases
+            && crate::resource::SameContent::same_content(
+                left_value_structural_handles,
+                right_value_structural_handles,
+            )
+    }
 }
 
 pub(crate) trait BindingSeedMetadata {
@@ -5644,7 +5897,7 @@ impl<B: BindingAddress> Default for ParserBindingMetadata<B> {
 /// parameter annotation needs provider schemas before it can be checked.
 /// Kept parser-only so the computed result can drive structural parsing (for
 /// example a `for` iterable) without silently dropping the later type check.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub(crate) struct PendingFunctionTypeCheck<B: BindingAddress = RelativeBindingName> {
     pub(crate) location: super::DeclarationLocation,
     pub(crate) evaluation: super::evaluation::EvaluationSite,
@@ -5653,6 +5906,36 @@ pub(crate) struct PendingFunctionTypeCheck<B: BindingAddress = RelativeBindingNa
     pub(crate) source_line: usize,
     pub(crate) source_column: Option<usize>,
     pub(crate) source_file: Option<PathBuf>,
+}
+
+impl<B: BindingAddress> crate::resource::SameContent for PendingFunctionTypeCheck<B> {
+    fn same_content(&self, other: &Self) -> bool {
+        let Self {
+            location: left_location,
+            evaluation: left_evaluation,
+            function_name: left_function_name,
+            arguments: left_arguments,
+            source_line: left_source_line,
+            source_column: left_source_column,
+            source_file: left_source_file,
+        } = self;
+        let Self {
+            location: right_location,
+            evaluation: right_evaluation,
+            function_name: right_function_name,
+            arguments: right_arguments,
+            source_line: right_source_line,
+            source_column: right_source_column,
+            source_file: right_source_file,
+        } = other;
+        left_location == right_location
+            && left_evaluation == right_evaluation
+            && left_function_name == right_function_name
+            && crate::resource::SameContent::same_content(left_arguments, right_arguments)
+            && left_source_line == right_source_line
+            && left_source_column == right_source_column
+            && left_source_file == right_source_file
+    }
 }
 
 impl<B: BindingAddress> ParserBindingMetadata<B> {
@@ -5707,7 +5990,11 @@ impl<B: BindingAddress> ParserBindingMetadata<B> {
         {
             return;
         }
-        if !self.pending_function_type_checks.contains(&check) {
+        if !self
+            .pending_function_type_checks
+            .iter()
+            .any(|c| c.same_content(&check))
+        {
             self.pending_function_type_checks.push(check);
         }
     }
@@ -6032,7 +6319,7 @@ impl ProviderLoadingConfig {
 }
 
 /// Provider configuration
-#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(bound(
     serialize = "P: ValueKind + serde::Serialize, B: serde::Serialize, V: serde::Serialize",
     deserialize = "P: ValueKind + serde::Deserialize<'de>, B: serde::Deserialize<'de>, V: serde::Deserialize<'de>"
@@ -6079,6 +6366,82 @@ pub struct ProviderConfig<
     /// (default) instance.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub binding: Option<String>,
+}
+
+impl<P: ValueKind, B: BindingAddress, V: crate::resource::DifferEq> crate::resource::DifferEq
+    for ProviderConfig<P, B, V>
+{
+    fn differ_eq(&self, other: &Self) -> bool {
+        let Self {
+            name: left_name,
+            attributes: left_attributes,
+            default_tags: left_default_tags,
+            source: left_source,
+            version: left_version,
+            revision: left_revision,
+            unresolved_attributes: left_unresolved_attributes,
+            binding: left_binding,
+        } = self;
+        let Self {
+            name: right_name,
+            attributes: right_attributes,
+            default_tags: right_default_tags,
+            source: right_source,
+            version: right_version,
+            revision: right_revision,
+            unresolved_attributes: right_unresolved_attributes,
+            binding: right_binding,
+        } = other;
+        left_name == right_name
+            && crate::resource::DifferEq::differ_eq(left_attributes, right_attributes)
+            && crate::resource::DifferEq::differ_eq(left_default_tags, right_default_tags)
+            && left_source == right_source
+            && left_version == right_version
+            && left_revision == right_revision
+            && crate::resource::DifferEq::differ_eq(
+                left_unresolved_attributes,
+                right_unresolved_attributes,
+            )
+            && left_binding == right_binding
+    }
+}
+
+impl<P: ValueKind + Eq, B: BindingAddress, V: crate::resource::SameContent>
+    crate::resource::SameContent for ProviderConfig<P, B, V>
+{
+    fn same_content(&self, other: &Self) -> bool {
+        let Self {
+            name: left_name,
+            attributes: left_attributes,
+            default_tags: left_default_tags,
+            source: left_source,
+            version: left_version,
+            revision: left_revision,
+            unresolved_attributes: left_unresolved_attributes,
+            binding: left_binding,
+        } = self;
+        let Self {
+            name: right_name,
+            attributes: right_attributes,
+            default_tags: right_default_tags,
+            source: right_source,
+            version: right_version,
+            revision: right_revision,
+            unresolved_attributes: right_unresolved_attributes,
+            binding: right_binding,
+        } = other;
+        left_name == right_name
+            && crate::resource::SameContent::same_content(left_attributes, right_attributes)
+            && crate::resource::SameContent::same_content(left_default_tags, right_default_tags)
+            && left_source == right_source
+            && left_version == right_version
+            && left_revision == right_revision
+            && crate::resource::SameContent::same_content(
+                left_unresolved_attributes,
+                right_unresolved_attributes,
+            )
+            && left_binding == right_binding
+    }
 }
 
 impl<P: ValueKind, B: BindingAddress> ProviderConfig<P, B> {
@@ -6369,14 +6732,6 @@ pub struct InferredExportParam<
     pub static_type: ExportStaticType,
     pub value: Option<crate::resource::PublicValue<P, B>>,
     pub(crate) source: DeclarationSource,
-}
-
-impl<P: ValueKind + PartialEq, B: BindingAddress> PartialEq for InferredExportParam<P, B> {
-    fn eq(&self, other: &Self) -> bool {
-        self.name == other.name
-            && self.static_type == other.static_type
-            && self.value == other.value
-    }
 }
 
 impl<P: ValueKind, B: BindingAddress> InferredExportParam<P, B> {
@@ -10204,8 +10559,8 @@ mod substitute_placeholder_tests {
             })
             .unwrap();
 
-        assert_eq!(argument.value(), Some(&string("value")));
-        assert_eq!(argument.access_base(), Some(&string("access")));
+        crate::assert_differ_eq!(argument.value(), Some(&string("value")));
+        crate::assert_differ_eq!(argument.access_base(), Some(&string("access")));
     }
 
     #[test]
@@ -10436,7 +10791,7 @@ mod substitute_placeholder_tests {
                 )
             })
             .collect::<Vec<_>>();
-        assert_eq!(actual, expected);
+        crate::assert_differ_eq!(actual, expected);
     }
 
     fn paired_list(items: &[&str]) -> crate::parser::ParsedValue {
@@ -10616,7 +10971,7 @@ mod substitute_placeholder_tests {
         )
         .expect("the loop slot must be consumed while the child is materialized");
 
-        assert_eq!(
+        crate::assert_differ_eq!(
             children[0].get_attr("name"),
             Some(&Value::Concrete(ConcreteValue::String("alpha".into())))
         );
@@ -10918,7 +11273,7 @@ mod substitute_placeholder_tests {
             .expect("deserialize deferred for expression");
         assert_eq!(decoded.file(), None);
         assert_eq!(decoded.line(), 42);
-        assert_eq!(decoded.iterable, deferred.iterable);
+        crate::assert_differ_eq!(decoded.iterable, deferred.iterable);
     }
 
     #[test]
@@ -11040,7 +11395,7 @@ mod substitute_placeholder_tests {
         assert_eq!(wire["file"], "modules/child/main.crn");
         assert_eq!(wire["line"], 17);
         assert!(!wire.to_string().contains("/project"));
-        assert_eq!(
+        crate::assert_differ_eq!(
             serde_json::from_value::<SavedDeferredForExpression>(wire).unwrap(),
             saved
         );
@@ -11170,8 +11525,9 @@ mod substitute_placeholder_tests {
         let mut right = left.clone();
         right.resource.binding = Some(absolute_binding("different-derived-binding"));
 
-        assert_ne!(
-            left, right,
+        crate::assert_differ_ne!(
+            left,
+            right,
             "wrapper equality must delegate to the complete Resource value",
         );
     }
@@ -11665,7 +12021,7 @@ mod substitute_placeholder_tests {
             &Value::Concrete(ConcreteValue::String("acct-1".into())),
         )
         .unwrap();
-        assert_eq!(v, Value::Concrete(ConcreteValue::String("acct-1".into())));
+        crate::assert_differ_eq!(v, Value::Concrete(ConcreteValue::String("acct-1".into())));
     }
 
     fn for_value_field(name: &str) -> LoopValue {
@@ -11693,7 +12049,7 @@ mod substitute_placeholder_tests {
         )])));
 
         let value = substitute_placeholder(value, None, None, &item).expect("substitute coalesce");
-        assert_eq!(
+        crate::assert_differ_eq!(
             value,
             Value::Concrete(ConcreteValue::String("present".into())),
         );
@@ -11710,7 +12066,7 @@ mod substitute_placeholder_tests {
         let item = Value::Concrete(ConcreteValue::Map(IndexMap::new()));
 
         let value = substitute_placeholder(value, None, None, &item).expect("substitute coalesce");
-        assert_eq!(
+        crate::assert_differ_eq!(
             value,
             Value::Concrete(ConcreteValue::String("fallback".into())),
         );
@@ -11739,7 +12095,7 @@ mod substitute_placeholder_tests {
             left.as_ref(),
             Value::Deferred(DeferredValue::ResourceRef { .. })
         ));
-        assert_eq!(
+        crate::assert_differ_eq!(
             default.as_ref(),
             &Value::Concrete(ConcreteValue::String("fallback".into())),
         );
@@ -11775,7 +12131,7 @@ mod substitute_placeholder_tests {
             &Value::Concrete(ConcreteValue::String("ignored".into())),
         )
         .unwrap();
-        assert_eq!(v, Value::Concrete(ConcreteValue::String("east".into())));
+        crate::assert_differ_eq!(v, Value::Concrete(ConcreteValue::String("east".into())));
     }
 
     #[test]
@@ -11788,7 +12144,7 @@ mod substitute_placeholder_tests {
             &Value::Concrete(ConcreteValue::String("ignored".into())),
         )
         .unwrap();
-        assert_eq!(v, Value::Concrete(ConcreteValue::Int(7)));
+        crate::assert_differ_eq!(v, Value::Concrete(ConcreteValue::Int(7)));
     }
 
     #[test]
@@ -11838,17 +12194,26 @@ mod substitute_placeholder_tests {
         .unwrap();
         match &v {
             Value::Concrete(ConcreteValue::List(items)) => {
-                assert_eq!(items[0], Value::Concrete(ConcreteValue::String("X".into())));
+                crate::assert_differ_eq!(
+                    items[0],
+                    Value::Concrete(ConcreteValue::String("X".into()))
+                );
                 match &items[1] {
                     Value::Concrete(ConcreteValue::Map(m)) => {
-                        assert_eq!(m["k"], Value::Concrete(ConcreteValue::String("X".into())));
+                        crate::assert_differ_eq!(
+                            m["k"],
+                            Value::Concrete(ConcreteValue::String("X".into()))
+                        );
                     }
                     other => panic!("expected Map, got {:?}", other),
                 }
                 match &items[2] {
                     Value::Deferred(DeferredValue::Interpolation(parts)) => match &parts[0] {
                         InterpolationPart::Expr(inner) => {
-                            assert_eq!(*inner, Value::Concrete(ConcreteValue::String("X".into())));
+                            crate::assert_differ_eq!(
+                                *inner,
+                                Value::Concrete(ConcreteValue::String("X".into()))
+                            );
                         }
                         _ => panic!("expected Expr part"),
                     },
@@ -11871,7 +12236,7 @@ mod substitute_placeholder_tests {
             &Value::Concrete(ConcreteValue::String("X".into())),
         )
         .unwrap();
-        assert_eq!(
+        crate::assert_differ_eq!(
             v,
             Value::Concrete(ConcreteValue::String("(known after upstream apply)".into()))
         );

@@ -186,7 +186,7 @@ async fn saved_plan_unknown_role_arn_is_checked_before_schedule_dispatch() {
             if fits {
                 result.unwrap();
                 assert_eq!(creates.len(), 2);
-                assert_eq!(creates[1].get_attr("target"), Some(&literal));
+                carina_core::assert_differ_eq!(creates[1].get_attr("target"), Some(&literal));
             } else {
                 assert_eq!(
                     creates.len(),

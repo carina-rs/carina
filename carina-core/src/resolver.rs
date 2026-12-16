@@ -817,7 +817,7 @@ impl<'a> RuntimeContext<'a> {
 
 /// Three-state result used by null/missing coalescing. A missing value is not
 /// interchangeable with a value whose producing snapshot is still incomplete.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub enum ValueResolution<
     P: PlaceholderKind = NoPlaceholder,
     B: BindingAddress = AbsoluteBindingAddress,
@@ -825,6 +825,26 @@ pub enum ValueResolution<
     Present(Value<P, B>),
     Absent(crate::resource::knowledge::AbsenceWitness<B>),
     Unknown(Value<P, B>),
+}
+
+impl<P: PlaceholderKind, B: BindingAddress> crate::resource::DifferEq for ValueResolution<P, B> {
+    fn differ_eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Present(left_0), Self::Present(right_0)) => {
+                crate::resource::DifferEq::differ_eq(left_0, right_0)
+            }
+            (Self::Absent(left_0), Self::Absent(right_0)) => left_0 == right_0,
+            (Self::Unknown(left_0), Self::Unknown(right_0)) => {
+                crate::resource::DifferEq::differ_eq(left_0, right_0)
+            }
+            (Self::Present(_left_0), Self::Absent(_right_0)) => false,
+            (Self::Present(_left_0), Self::Unknown(_right_0)) => false,
+            (Self::Absent(_left_0), Self::Present(_right_0)) => false,
+            (Self::Absent(_left_0), Self::Unknown(_right_0)) => false,
+            (Self::Unknown(_left_0), Self::Present(_right_0)) => false,
+            (Self::Unknown(_left_0), Self::Absent(_right_0)) => false,
+        }
+    }
 }
 
 /// The single plan-time reference decision. Consumers supply expression
@@ -2179,7 +2199,7 @@ mod tests {
             &crate::parser::LoadedProviderContext::empty_for_test(),
             |session| {
                 crate::resource::knowledge::with_classification_budget(32, || {
-                    assert_eq!(
+                    crate::assert_differ_eq!(
                         resolve_ref_value_status(&reference, &bindings, session).unwrap(),
                         ValueResolution::Present(Value::Concrete(ConcreteValue::Int(7)))
                     );
@@ -2238,7 +2258,7 @@ mod tests {
             ),
         ]);
 
-        assert_eq!(
+        crate::assert_differ_eq!(
             crate::validation::deferred_types::with_session_for_test(
                 &crate::parser::LoadedProviderContext::empty_for_test(),
                 |session| resolve_ref_value(&expression, &bindings, session)
@@ -2272,7 +2292,7 @@ mod tests {
             "source",
             vec![("value", Value::Concrete(ConcreteValue::Int(0)))],
         )]);
-        assert_eq!(
+        crate::assert_differ_eq!(
             crate::validation::deferred_types::with_session_for_test(
                 &crate::parser::LoadedProviderContext::empty_for_test(),
                 |session| resolve_ref_value(&divide_by_deferred_zero, &zero, session)
@@ -2291,7 +2311,7 @@ mod tests {
             "source",
             vec![("value", Value::Concrete(ConcreteValue::Int(i64::MIN)))],
         )]);
-        assert_eq!(
+        crate::assert_differ_eq!(
             crate::validation::deferred_types::with_session_for_test(
                 &crate::parser::LoadedProviderContext::empty_for_test(),
                 |session| resolve_ref_value(&overflow, &minimum, session)
@@ -2402,7 +2422,7 @@ mod tests {
             HashMap::from([("accounts".to_string(), accounts.clone())]),
             BindingValueSource::Upstream,
         );
-        assert_eq!(
+        crate::assert_differ_eq!(
             crate::validation::deferred_types::with_session_for_test(
                 &crate::parser::LoadedProviderContext::empty_for_test(),
                 |session| resolve_ref_value_status(&expression, &present, session)
@@ -2412,7 +2432,7 @@ mod tests {
 
         let mut absent = ResolvedBindings::default();
         absent.set("up", HashMap::new(), BindingValueSource::Upstream);
-        assert_eq!(
+        crate::assert_differ_eq!(
             crate::validation::deferred_types::with_session_for_test(
                 &crate::parser::LoadedProviderContext::empty_for_test(),
                 |session| resolve_ref_value_status(&expression, &absent, session)
@@ -2427,7 +2447,7 @@ mod tests {
             BindingValueSource::Upstream,
             BindingCompleteness::Incomplete,
         );
-        assert_eq!(
+        crate::assert_differ_eq!(
             crate::validation::deferred_types::with_session_for_test(
                 &crate::parser::LoadedProviderContext::empty_for_test(),
                 |session| resolve_ref_value_status(&expression, &unknown, session)
@@ -2500,11 +2520,11 @@ mod tests {
         crate::validation::deferred_types::with_session_for_test(
             &crate::parser::LoadedProviderContext::empty_for_test(),
             |session| {
-                assert_eq!(
+                crate::assert_differ_eq!(
                     resolve_ref_value(&reference, &bindings, session),
                     Err(expected.clone()),
                 );
-                assert_eq!(
+                crate::assert_differ_eq!(
                     resolve_value_for_plan(&reference, &bindings, session),
                     Err(expected.clone()),
                     "import IDs must propagate the error instead of stamping a placeholder",
@@ -2539,7 +2559,7 @@ mod tests {
             BindingCompleteness::Incomplete,
         );
         for bindings in [local, incomplete, ResolvedBindings::default()] {
-            assert_eq!(
+            crate::assert_differ_eq!(
                 crate::validation::deferred_types::with_session_for_test(
                     &crate::parser::LoadedProviderContext::empty_for_test(),
                     |session| resolve_ref_value(&reference, &bindings, session),
@@ -2574,7 +2594,7 @@ mod tests {
             coalesce(map, default),
             coalesce(reference.clone(), reference.clone()),
         ] {
-            assert_eq!(
+            crate::assert_differ_eq!(
                 crate::validation::deferred_types::with_session_for_test(
                     &crate::parser::LoadedProviderContext::empty_for_test(),
                     |session| resolve_ref_value(&expression, &bindings, session),
@@ -2612,7 +2632,7 @@ mod tests {
                 saved,
             ),
         ] {
-            assert_eq!(
+            crate::assert_differ_eq!(
                 crate::validation::deferred_types::with_session_for_test(
                     &crate::parser::LoadedProviderContext::empty_for_test(),
                     |session| resolve_ref_value(&expression, &bindings, session),
@@ -2629,7 +2649,7 @@ mod tests {
         let iterables = bindings.project_iterable_bindings();
         let reference = Value::root_resource_ref("up", "names", Vec::new());
         let context = crate::parser::ProviderContext::new(crate::EnvironmentSnapshot::empty());
-        assert_eq!(
+        crate::assert_differ_eq!(
             iterables.resolve_value(&reference, &context),
             Err(ResolutionError::MissingUpstreamExport {
                 binding: "up".into(),
@@ -2637,7 +2657,7 @@ mod tests {
             }),
         );
         let fallback = Value::Concrete(ConcreteValue::List(Vec::new()));
-        assert_eq!(
+        crate::assert_differ_eq!(
             iterables.resolve_value(&coalesce(reference, fallback.clone()), &context),
             Ok(ValueResolution::Present(fallback)),
         );
@@ -2683,7 +2703,7 @@ mod tests {
                 BindingCompleteness::Complete,
             );
             for expression in [&left_grouped, &right_grouped] {
-                assert_eq!(
+                crate::assert_differ_eq!(
                     crate::validation::deferred_types::with_session_for_test(
                         &crate::parser::LoadedProviderContext::empty_for_test(),
                         |session| resolve_ref_value_status(expression, &bindings, session)
@@ -2798,7 +2818,7 @@ mod tests {
             BindingCompleteness::Complete,
         );
 
-        assert_eq!(
+        crate::assert_differ_eq!(
             crate::validation::deferred_types::with_session_for_test(
                 &crate::parser::LoadedProviderContext::empty_for_test(),
                 |session| resolve_ref_value_status(&expression, &bindings, session)
@@ -2877,7 +2897,7 @@ mod tests {
             Value::root_resource_ref("up", "name", vec![]),
             Value::Concrete(ConcreteValue::String("fallback".into())),
         );
-        assert_eq!(
+        crate::assert_differ_eq!(
             crate::validation::deferred_types::with_session_for_test(
                 &crate::parser::LoadedProviderContext::empty_for_test(),
                 |session| resolve_ref_value_status(&changed, &bindings, session)
@@ -2889,7 +2909,7 @@ mod tests {
         );
 
         let removed_default = Value::Concrete(ConcreteValue::String("removed-default".into()));
-        assert_eq!(
+        crate::assert_differ_eq!(
             crate::validation::deferred_types::with_session_for_test(
                 &crate::parser::LoadedProviderContext::empty_for_test(),
                 |session| resolve_ref_value_status(
@@ -2909,7 +2929,7 @@ mod tests {
             Value::root_resource_ref("up", "accounts", vec![]),
             Value::Concrete(ConcreteValue::List(Vec::new())),
         );
-        assert_eq!(
+        crate::assert_differ_eq!(
             crate::validation::deferred_types::with_session_for_test(
                 &crate::parser::LoadedProviderContext::empty_for_test(),
                 |session| resolve_ref_value_status(&provisional, &bindings, session)
@@ -2926,7 +2946,7 @@ mod tests {
             Value::root_resource_ref("up", "missing_output", vec![]),
             Value::Concrete(ConcreteValue::String("fallback".into())),
         );
-        assert_eq!(
+        crate::assert_differ_eq!(
             crate::validation::deferred_types::with_session_for_test(
                 &crate::parser::LoadedProviderContext::empty_for_test(),
                 |session| resolve_ref_value_status(&missing_refreshable, &bindings, session)
@@ -2935,7 +2955,7 @@ mod tests {
             "a missing provider-populated value may still appear during refresh",
         );
 
-        assert_eq!(
+        crate::assert_differ_eq!(
             crate::validation::deferred_types::with_session_for_test(
                 &crate::parser::LoadedProviderContext::empty_for_test(),
                 |session| resolve_ref_value_status(
@@ -2953,7 +2973,7 @@ mod tests {
             "an unchanged attribute remains definitive during an update",
         );
         let missing_default = Value::Concrete(ConcreteValue::String("fallback".into()));
-        assert_eq!(
+        crate::assert_differ_eq!(
             crate::validation::deferred_types::with_session_for_test(
                 &crate::parser::LoadedProviderContext::empty_for_test(),
                 |session| resolve_ref_value_status(
@@ -3030,7 +3050,7 @@ mod tests {
             fallback.clone(),
         );
 
-        assert_eq!(
+        crate::assert_differ_eq!(
             crate::validation::deferred_types::with_session_for_test(
                 &crate::parser::LoadedProviderContext::empty_for_test(),
                 |session| resolve_ref_value_status(&expression, &bindings, session)
@@ -3060,7 +3080,7 @@ mod tests {
             default.clone(),
         );
 
-        assert_eq!(
+        crate::assert_differ_eq!(
             crate::validation::deferred_types::with_session_for_test(
                 &crate::parser::LoadedProviderContext::empty_for_test(),
                 |session| resolve_ref_value_status(&expression, &bindings, session)
@@ -3174,7 +3194,7 @@ mod tests {
             binding: absolute_binding("vpc"),
         });
 
-        assert_eq!(
+        crate::assert_differ_eq!(
             crate::validation::deferred_types::with_session_for_test(
                 &crate::parser::LoadedProviderContext::empty_for_test(),
                 |session| resolve_ref_value(&reference, &bindings, session)
@@ -3239,7 +3259,7 @@ mod tests {
             |session| resolve_ref_value(&ref_value, &bindings, session),
         )
         .unwrap();
-        assert_eq!(
+        crate::assert_differ_eq!(
             resolved,
             Value::Concrete(ConcreteValue::String("alpha".into()))
         );
@@ -3293,7 +3313,7 @@ mod tests {
             |session| resolve_ref_value(&ref_value, &bindings, session),
         )
         .unwrap();
-        assert_eq!(
+        crate::assert_differ_eq!(
             resolved,
             Value::Concrete(ConcreteValue::String("alpha".into()))
         );
@@ -3333,7 +3353,7 @@ mod tests {
             |session| resolve_ref_value(&ref_value, &bindings, session),
         )
         .unwrap();
-        assert_eq!(resolved, Value::Concrete(ConcreteValue::String("1".into())));
+        crate::assert_differ_eq!(resolved, Value::Concrete(ConcreteValue::String("1".into())));
     }
 
     #[test]
@@ -3361,7 +3381,7 @@ mod tests {
             |session| resolve_ref_value(&ref_value, &bindings, session),
         )
         .unwrap();
-        assert_eq!(resolved, ref_value);
+        crate::assert_differ_eq!(resolved, ref_value);
     }
 
     #[test]
@@ -3381,7 +3401,7 @@ mod tests {
             |session| resolve_ref_value(&ref_value, &bindings, session),
         )
         .unwrap();
-        assert_eq!(
+        crate::assert_differ_eq!(
             resolved,
             Value::Concrete(ConcreteValue::String("vpc-123".into()))
         );
@@ -3407,7 +3427,7 @@ mod tests {
             |session| resolve_ref_value(&list, &bindings, session),
         )
         .unwrap();
-        assert_eq!(
+        crate::assert_differ_eq!(
             resolved,
             Value::Concrete(ConcreteValue::List(vec![
                 Value::Concrete(ConcreteValue::String("static".into())),
@@ -3441,7 +3461,7 @@ mod tests {
         )
         .unwrap();
         if let Value::Concrete(ConcreteValue::Map(m)) = resolved {
-            assert_eq!(
+            crate::assert_differ_eq!(
                 m.get("subnet_id"),
                 Some(&Value::Concrete(ConcreteValue::String("subnet-789".into())))
             );
@@ -3462,7 +3482,7 @@ mod tests {
             |session| resolve_ref_value(&ref_value, &bindings, session),
         )
         .unwrap();
-        assert_eq!(resolved, ref_value);
+        crate::assert_differ_eq!(resolved, ref_value);
     }
 
     #[test]
@@ -3489,7 +3509,7 @@ mod tests {
             |session| resolve_ref_value(&interp, &bindings, session),
         )
         .unwrap();
-        assert_eq!(
+        crate::assert_differ_eq!(
             resolved,
             Value::Concrete(ConcreteValue::String("subnet-vpc-123".into()))
         );
@@ -3536,7 +3556,7 @@ mod tests {
             |session| resolve_ref_value(&interp, &bindings, session),
         )
         .unwrap();
-        assert_eq!(
+        crate::assert_differ_eq!(
             resolved,
             Value::Concrete(ConcreteValue::String("port-8080-enabled-true".into()))
         );
@@ -3600,7 +3620,7 @@ mod tests {
         .unwrap();
 
         // The subnet's vpc_id should be resolved from state
-        assert_eq!(
+        crate::assert_differ_eq!(
             resources[1].get_attr("vpc_id"),
             Some(&Value::Concrete(ConcreteValue::String("vpc-abc".into())))
         );
@@ -3632,7 +3652,7 @@ mod tests {
             |session| resolve_ref_value(&func, &bindings, session),
         )
         .unwrap();
-        assert_eq!(
+        crate::assert_differ_eq!(
             resolved,
             Value::Concrete(ConcreteValue::String("a-b-c".into()))
         );
@@ -3670,7 +3690,7 @@ mod tests {
             |session| resolve_ref_value(&func, &bindings, session),
         )
         .unwrap();
-        assert_eq!(
+        crate::assert_differ_eq!(
             resolved,
             Value::Concrete(ConcreteValue::String("prefix-vpc-123".into()))
         );
@@ -3710,7 +3730,7 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(
+        crate::assert_differ_eq!(
             crate::validation::deferred_types::with_session_for_test(
                 &crate::parser::LoadedProviderContext::empty_for_test(),
                 |session| resolve_ref_value(&value, &bindings, session)
@@ -3843,16 +3863,16 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(postfix_access, resource_path);
+        crate::assert_differ_eq!(postfix_access, resource_path);
 
-        assert_eq!(
+        crate::assert_differ_eq!(
             crate::validation::deferred_types::with_session_for_test(
                 &crate::parser::LoadedProviderContext::empty_for_test(),
                 |session| resolve_ref_value(&resource_path, &bindings, session)
             ),
             Ok(resource_path.clone())
         );
-        assert_eq!(
+        crate::assert_differ_eq!(
             crate::validation::deferred_types::with_session_for_test(
                 &crate::parser::LoadedProviderContext::empty_for_test(),
                 |session| resolve_ref_value(&postfix_access, &bindings, session)
@@ -3894,19 +3914,19 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(postfix_access, resource_path);
+        crate::assert_differ_eq!(postfix_access, resource_path);
 
         let expected = Err(ResolutionError::Message(
             "res.tags['missing']: key not found; available keys: 'present'".to_string(),
         ));
-        assert_eq!(
+        crate::assert_differ_eq!(
             crate::validation::deferred_types::with_session_for_test(
                 &crate::parser::LoadedProviderContext::empty_for_test(),
                 |session| resolve_ref_value(&resource_path, &bindings, session)
             ),
             expected
         );
-        assert_eq!(
+        crate::assert_differ_eq!(
             crate::validation::deferred_types::with_session_for_test(
                 &crate::parser::LoadedProviderContext::empty_for_test(),
                 |session| resolve_ref_value(&postfix_access, &bindings, session)
@@ -3940,17 +3960,17 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(postfix_access, resource_path);
+        crate::assert_differ_eq!(postfix_access, resource_path);
 
         let expected = Ok(Value::Concrete(ConcreteValue::String("b".into())));
-        assert_eq!(
+        crate::assert_differ_eq!(
             crate::validation::deferred_types::with_session_for_test(
                 &crate::parser::LoadedProviderContext::empty_for_test(),
                 |session| resolve_ref_value(&resource_path, &bindings, session)
             ),
             expected
         );
-        assert_eq!(
+        crate::assert_differ_eq!(
             crate::validation::deferred_types::with_session_for_test(
                 &crate::parser::LoadedProviderContext::empty_for_test(),
                 |session| resolve_ref_value(&postfix_access, &bindings, session)
@@ -4055,7 +4075,7 @@ mod tests {
             |session| resolve_ref_value(&ref_value, &bindings, session),
         )
         .unwrap();
-        assert_eq!(
+        crate::assert_differ_eq!(
             resolved,
             Value::Concrete(ConcreteValue::String("vpc-123".into()))
         );
@@ -4090,7 +4110,7 @@ mod tests {
             |session| resolve_ref_value(&ref_value, &bindings, session),
         )
         .unwrap();
-        assert_eq!(
+        crate::assert_differ_eq!(
             resolved,
             Value::Concrete(ConcreteValue::String("vpc-456".into()))
         );
@@ -4120,7 +4140,7 @@ mod tests {
             |session| resolve_ref_value(&ref_value, &bindings, session),
         )
         .unwrap();
-        assert_eq!(resolved, ref_value);
+        crate::assert_differ_eq!(resolved, ref_value);
     }
 
     #[test]
@@ -4286,7 +4306,7 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(
+        crate::assert_differ_eq!(
             resources[0].get_attr("vpc_id"),
             Some(&Value::Concrete(ConcreteValue::String("vpc-123".into())))
         );
@@ -4342,7 +4362,7 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(
+        crate::assert_differ_eq!(
             resources[0].get_attr("principal_arn"),
             Some(&Value::Concrete(ConcreteValue::String(
                 "222222222222".into()
@@ -4537,7 +4557,7 @@ mod tests {
             &[],
         )
         .unwrap();
-        assert_eq!(
+        crate::assert_differ_eq!(
             resources[0].get_attr("az"),
             Some(&Value::Concrete(ConcreteValue::String("aza".into())))
         );
@@ -4866,7 +4886,7 @@ mod tests {
             |session| resolve_ref_value(&ref_value, &bindings, session),
         )
         .unwrap();
-        assert_eq!(
+        crate::assert_differ_eq!(
             resolved,
             Value::Concrete(ConcreteValue::String(
                 "arn:aws:acm:us-east-1:1:certificate/abc".into()
@@ -4899,8 +4919,9 @@ mod tests {
             |session| resolve_ref_value(&ref_value, &bindings, session),
         )
         .unwrap();
-        assert_eq!(
-            resolved, ref_value,
+        crate::assert_differ_eq!(
+            resolved,
+            ref_value,
             "no alias when target absent → ref stays intact (existing PlanError surfaces it)"
         );
     }
@@ -4967,7 +4988,7 @@ mod tests {
                 resolve_ref_value(&value, &bindings, session)
             })
             .unwrap();
-        assert_eq!(
+        crate::assert_differ_eq!(
             resolved,
             Value::Concrete(ConcreteValue::String("VISIBLE".into()))
         );

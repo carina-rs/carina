@@ -24,7 +24,7 @@ mod tests {
             ])),
         ];
         let result = evaluate_builtin("join", &args).unwrap();
-        assert_eq!(
+        crate::assert_differ_eq!(
             result,
             Value::Concrete(ConcreteValue::String("a-b-c".into()))
         );
@@ -40,7 +40,7 @@ mod tests {
             ])),
         ];
         let result = evaluate_builtin("join", &args).unwrap();
-        assert_eq!(result, Value::Concrete(ConcreteValue::String("ab".into())));
+        crate::assert_differ_eq!(result, Value::Concrete(ConcreteValue::String("ab".into())));
     }
 
     #[test]
@@ -50,7 +50,7 @@ mod tests {
             Value::Concrete(ConcreteValue::List(vec![])),
         ];
         let result = evaluate_builtin("join", &args).unwrap();
-        assert_eq!(result, Value::Concrete(ConcreteValue::String("".into())));
+        crate::assert_differ_eq!(result, Value::Concrete(ConcreteValue::String("".into())));
     }
 
     #[test]
@@ -62,7 +62,7 @@ mod tests {
             )])),
         ];
         let result = evaluate_builtin("join", &args).unwrap();
-        assert_eq!(
+        crate::assert_differ_eq!(
             result,
             Value::Concrete(ConcreteValue::String("only".into()))
         );
@@ -79,7 +79,7 @@ mod tests {
             ])),
         ];
         let result = evaluate_builtin("join", &args).unwrap();
-        assert_eq!(
+        crate::assert_differ_eq!(
             result,
             Value::Concrete(ConcreteValue::String("hello, 42, true".into()))
         );

@@ -550,7 +550,7 @@ mod tests {
         let sorted =
             sort_resources_by_dependencies(&[consumer, first.clone(), second.clone()]).unwrap();
 
-        assert_eq!(
+        crate::assert_differ_eq!(
             sorted,
             vec![
                 first,
@@ -575,7 +575,7 @@ mod tests {
 
         let sorted = sort_resources_by_dependencies(&[alpha.clone(), beta.clone()]).unwrap();
 
-        assert_eq!(sorted, vec![alpha, beta]);
+        crate::assert_differ_eq!(sorted, vec![alpha, beta]);
     }
 
     #[test]

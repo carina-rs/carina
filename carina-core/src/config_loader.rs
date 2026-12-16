@@ -2,6 +2,7 @@
 
 use crate::parser::ParseErrorLeaf;
 use crate::paths::{CanonicalPath, DisplayPath, ResolvedPath};
+use crate::resource::SameContent;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -2313,7 +2314,7 @@ pub(crate) fn merge_parsed_file<E, B: BindingAddress>(
 /// `parse_with_seeded_bindings` with an empty seed list is a no-op in
 /// `seed_bindings`, so single-file callers (parser tests, the
 /// `parse(input, config)` wrapper) pay zero overhead.
-#[derive(Clone, PartialEq)]
+#[derive(Clone)]
 struct DirectorySeedState {
     variables: IndexMap<
         String,
@@ -2323,6 +2324,21 @@ struct DirectorySeedState {
         >,
     >,
     metadata: crate::parser::ParserSeedMetadata,
+}
+
+impl crate::resource::SameContent for DirectorySeedState {
+    fn same_content(&self, other: &Self) -> bool {
+        let Self {
+            variables: left_variables,
+            metadata: left_metadata,
+        } = self;
+        let Self {
+            variables: right_variables,
+            metadata: right_metadata,
+        } = other;
+        crate::resource::SameContent::same_content(left_variables, right_variables)
+            && crate::resource::SameContent::same_content(left_metadata, right_metadata)
+    }
 }
 
 #[derive(Debug)]
@@ -2559,7 +2575,7 @@ pub(crate) fn parse_directory_files_located_from_root(
         parser::reject_cyclic_let_bindings_in_variables(&bindings_next.variables, &structural)
             .map_err(LocatedParseError::directory_wide)?;
 
-        if bindings_next == bindings_current {
+        if bindings_next.same_content(&bindings_current) {
             converged = true;
             break;
         }
@@ -2912,7 +2928,7 @@ mod tests {
             )
             .unwrap();
             assert_eq!(result.source_files.len(), 1);
-            assert_eq!(
+            crate::assert_differ_eq!(
                 result
                     .parsed
                     .parsed()
@@ -4678,7 +4694,7 @@ awscc.ec2.SecurityGroup {
             .and_then(|resource| resource.attributes().get("mode").cloned())
             .expect("target.mode");
 
-        assert_eq!(
+        crate::assert_differ_eq!(
             mode,
             Value::Concrete(crate::resource::ConcreteValue::String("INVALID".into()))
         );

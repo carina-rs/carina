@@ -277,7 +277,7 @@ impl ProviderAttributeBindingPhase for AbsoluteBindingAddress {
 /// [`TryFrom`](std::convert::TryFrom) conversion of a deserialized
 /// [`SavedProviderConfigs`], or the collection-owned implicit fallback returned
 /// only when no block of the requested provider kind is declared.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct ResolvedProviderConfig {
     config: ExecutableProviderConfig,
 }
@@ -395,7 +395,7 @@ impl ProviderConfiguration for ResolvedProviderConfig {
 /// let raw = Vec::<ProviderConfig>::new();
 /// let _: ResolvedProviderConfigs = raw.into();
 /// ```
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct ResolvedProviderConfigs {
     configs: Vec<ResolvedProviderConfig>,
     provider_configs: Vec<RuntimeProviderConfig>,
@@ -497,7 +497,7 @@ impl PlanProviderConfigurations for ResolvedProviderConfigs {
 ///     merge_default_tags(config, resources, schemas).unwrap();
 /// }
 /// ```
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct ReadOnlyProviderConfig {
     name: String,
     attributes: super::ConfigurationAttributes<super::ResolvedProviderConfigValue>,
@@ -547,7 +547,7 @@ impl ProviderConfiguration for ReadOnlyProviderConfig {
 ///     let _ = configs.as_provider_configs();
 /// }
 /// ```
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct ReadOnlyProviderConfigs {
     configs: Vec<ReadOnlyProviderConfig>,
 }
@@ -575,7 +575,7 @@ impl ProviderConfigurations for ReadOnlyProviderConfigs {
 /// Values can be created only from already-resolved configs or by
 /// deserialization; converting them back to [`ResolvedProviderConfigs`]
 /// revalidates every construction-time attribute.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(transparent)]
 #[serde(bound(
     serialize = "P: crate::resource::PlanValueKind",
@@ -982,7 +982,7 @@ mod saved_provider_config_secret_tests {
         );
         let saved = snapshot_configs(&SavedProviderConfigs(vec![config.clone()]));
         let restored = saved.rehydrate_secrets(&saved).unwrap();
-        assert_eq!(restored.as_provider_configs(), &[config]);
+        crate::assert_differ_eq!(restored.as_provider_configs(), [config].as_slice());
     }
 }
 
@@ -3990,7 +3990,7 @@ let consumer = mock.test.resource { name = q.name[0] }
         )
         .expect("resolution keeps validation-owned paths deferred");
 
-        assert_eq!(
+        crate::assert_differ_eq!(
             parsed.resources[1].get_attr("name"),
             Some(&authored),
             "resolving the known base attribute must not erase its postfix path",
@@ -4247,7 +4247,7 @@ mod seed_precedence_tests {
 
         match bad_seed.kind() {
             SeedKind::Value { value, .. } => {
-                assert_eq!(
+                crate::assert_differ_eq!(
                     value,
                     &Value::Concrete(ConcreteValue::String("literal".into())),
                     "Value seed must carry the actual literal"

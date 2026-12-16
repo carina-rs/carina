@@ -1,5 +1,6 @@
 //! The one owner of authored-secret projection onto observations.
 use super::*;
+use crate::resource::SameContent;
 use std::collections::BTreeMap;
 
 #[derive(Clone, PartialEq)]
@@ -461,7 +462,10 @@ impl ProtectedObservation {
     /// Different recorded and refreshed views retain their own snapshots.
     pub(super) fn share_snapshot_with(&mut self, previous: &Self) -> bool {
         if self.state.id != previous.state.id
-            || self.state.attributes != previous.state.attributes
+            || !self
+                .state
+                .attributes
+                .same_content(&previous.state.attributes)
             || self.protection != previous.protection
         {
             return false;

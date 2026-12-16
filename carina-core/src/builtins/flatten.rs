@@ -95,7 +95,7 @@ mod tests {
             ])),
         ]))];
         let result = evaluate_builtin("flatten", &args).unwrap();
-        assert_eq!(
+        crate::assert_differ_eq!(
             result,
             Value::Concrete(ConcreteValue::List(vec![
                 Value::Concrete(ConcreteValue::Int(1)),
@@ -118,7 +118,7 @@ mod tests {
             )])),
         ]))];
         let result = evaluate_builtin("flatten", &args).unwrap();
-        assert_eq!(
+        crate::assert_differ_eq!(
             result,
             Value::Concrete(ConcreteValue::List(vec![
                 Value::Concrete(ConcreteValue::String("a".into())),
@@ -141,7 +141,7 @@ mod tests {
             )])),
         ]))];
         let result = evaluate_builtin("flatten", &args).unwrap();
-        assert_eq!(
+        crate::assert_differ_eq!(
             result,
             Value::Concrete(ConcreteValue::List(vec![
                 Value::Concrete(ConcreteValue::Int(1)),
@@ -156,7 +156,7 @@ mod tests {
     fn flatten_empty_list() {
         let args = vec![Value::Concrete(ConcreteValue::List(vec![]))];
         let result = evaluate_builtin("flatten", &args).unwrap();
-        assert_eq!(result, Value::Concrete(ConcreteValue::List(vec![])));
+        crate::assert_differ_eq!(result, Value::Concrete(ConcreteValue::List(vec![])));
     }
 
     #[test]
@@ -167,7 +167,7 @@ mod tests {
             Value::Concrete(ConcreteValue::Int(3)),
         ]))];
         let result = evaluate_builtin("flatten", &args).unwrap();
-        assert_eq!(
+        crate::assert_differ_eq!(
             result,
             Value::Concrete(ConcreteValue::List(vec![
                 Value::Concrete(ConcreteValue::Int(1)),
@@ -190,7 +190,7 @@ mod tests {
             ]),
         )]))];
         let result = evaluate_builtin("flatten", &args).unwrap();
-        assert_eq!(
+        crate::assert_differ_eq!(
             result,
             Value::Concrete(ConcreteValue::List(vec![
                 Value::Concrete(ConcreteValue::Int(1)),
@@ -214,7 +214,7 @@ mod tests {
             )])),
         ]))];
         let result = evaluate_builtin("flatten", &args).unwrap();
-        assert_eq!(
+        crate::assert_differ_eq!(
             result,
             Value::Concrete(ConcreteValue::List(vec![
                 Value::Concrete(ConcreteValue::Int(1)),

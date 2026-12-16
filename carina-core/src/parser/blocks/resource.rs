@@ -920,7 +920,7 @@ mod tests {
                         panic!("lost nested attribute {key}: {source}: {fields:?}")
                     });
                 }
-                assert_eq!(value, &Value::Concrete(ConcreteValue::Bool(true)));
+                crate::assert_differ_eq!(value, &Value::Concrete(ConcreteValue::Bool(true)));
             }
         }
     }
@@ -943,7 +943,7 @@ mod tests {
         let mut lifecycle_count = 0;
         resource.directives.clone().map_expressions(|expression| {
             lifecycle_count += 1;
-            assert_eq!(
+            crate::assert_differ_eq!(
                 expression.value(),
                 &Value::Concrete(ConcreteValue::Bool(true))
             );
@@ -995,7 +995,7 @@ mod tests {
             let mut lifecycle_count = 0;
             child.directives.clone().map_expressions(|expression| {
                 lifecycle_count += 1;
-                assert_eq!(
+                crate::assert_differ_eq!(
                     expression.value(),
                     &Value::Concrete(ConcreteValue::Bool(true))
                 );
@@ -1048,7 +1048,10 @@ mod tests {
             directives
                 .clone()
                 .map_expressions(|expression| values.push(expression.value().clone()));
-            assert_eq!(values, [Value::Concrete(ConcreteValue::Bool(true))]);
+            crate::assert_differ_eq!(
+                (values).as_slice(),
+                ([Value::Concrete(ConcreteValue::Bool(true))]).as_slice()
+            );
             let location = findings[0].location();
             assert_eq!(location.file().path(), Path::new("resources.crn"));
             assert_eq!(

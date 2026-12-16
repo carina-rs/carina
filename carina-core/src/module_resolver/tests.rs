@@ -88,7 +88,7 @@ fn share_fn_crosscheck_sibling_module_instances() {
                 })
                 .and_then(|composition| composition.signature.attributes.get("output"))
                 .and_then(crate::resource::LiveCompositionAttribute::value);
-            assert_eq!(
+            crate::assert_differ_eq!(
                 output,
                 Some(ExpandedValue::Concrete(ExpandedConcreteValue::String(
                     expected.into()
@@ -722,11 +722,11 @@ let disabled = choice { flag = false }
             .and_then(crate::resource::LiveCompositionAttribute::value)
             .unwrap_or_else(|| panic!("missing `{binding}.value`"))
     };
-    assert_eq!(
+    crate::assert_differ_eq!(
         value("enabled"),
         ExpandedValue::Concrete(ExpandedConcreteValue::String("yes".into()))
     );
-    assert_eq!(
+    crate::assert_differ_eq!(
         value("disabled"),
         ExpandedValue::Concrete(ExpandedConcreteValue::String("no".into()))
     );
@@ -770,20 +770,20 @@ let decremented = choice { flag = false  n = 10 }
             .unwrap_or_else(|| panic!("missing `{binding}.{attribute}`"))
     };
 
-    assert_eq!(
+    crate::assert_differ_eq!(
         value("incremented", "value"),
         ExpandedValue::Concrete(ExpandedConcreteValue::Int(11))
     );
-    assert_eq!(
+    crate::assert_differ_eq!(
         value("decremented", "value"),
         ExpandedValue::Concrete(ExpandedConcreteValue::Int(9))
     );
-    assert_eq!(
+    crate::assert_differ_eq!(
         value("incremented", "operand_value"),
         ExpandedValue::Concrete(ExpandedConcreteValue::Int(11)),
         "a ModuleIf nested in an arithmetic operand must be selected",
     );
-    assert_eq!(
+    crate::assert_differ_eq!(
         value("decremented", "operand_value"),
         ExpandedValue::Concrete(ExpandedConcreteValue::Int(9)),
         "the false ModuleIf operand must be selected before arithmetic folds",
@@ -832,7 +832,7 @@ let disabled = choice { flag = false }
     };
 
     let enabled = deferred("enabled.seed");
-    assert_eq!(
+    crate::assert_differ_eq!(
         enabled.template_resource().attributes().get("name"),
         Some(&ExpandedValue::Concrete(ExpandedConcreteValue::String(
             "seed".into()
@@ -970,25 +970,25 @@ let disabled = choice { flag = false }
             .and_then(|resource| resource.get_attr("value"))
             .cloned()
     };
-    assert_eq!(
+    crate::assert_differ_eq!(
         attribute("enabled.selected"),
         Some(ExpandedValue::Concrete(ExpandedConcreteValue::String(
             "then".into()
         )))
     );
-    assert_eq!(
+    crate::assert_differ_eq!(
         attribute("disabled.selected"),
         Some(ExpandedValue::Concrete(ExpandedConcreteValue::String(
             "else".into()
         )))
     );
-    assert_eq!(
+    crate::assert_differ_eq!(
         attribute("enabled.optional"),
         Some(ExpandedValue::Concrete(ExpandedConcreteValue::String(
             "present".into()
         )))
     );
-    assert_eq!(attribute("disabled.optional"), None);
+    crate::assert_differ_eq!(attribute("disabled.optional"), None);
     assert!(parsed.deferred_module_ifs.is_empty());
 }
 
@@ -1042,11 +1042,11 @@ let disabled = choice { flag = false }
             .and_then(crate::resource::LiveCompositionAttribute::value)
             .unwrap_or_else(|| panic!("missing `{binding}.{name}`"))
     };
-    assert_eq!(
+    crate::assert_differ_eq!(
         output("enabled", "by_function"),
         ExpandedValue::Concrete(ExpandedConcreteValue::String("yes".into()))
     );
-    assert_eq!(
+    crate::assert_differ_eq!(
         output("disabled", "by_function"),
         ExpandedValue::Concrete(ExpandedConcreteValue::String("no".into()))
     );
@@ -1057,7 +1057,7 @@ let disabled = choice { flag = false }
     let ExpandedValue::Concrete(ExpandedConcreteValue::Map(entry)) = &items[0] else {
         panic!("nested output item was not a map")
     };
-    assert_eq!(
+    crate::assert_differ_eq!(
         entry.get("selected"),
         Some(&ExpandedValue::Concrete(ExpandedConcreteValue::String(
             "yes".into()
@@ -1074,11 +1074,11 @@ let disabled = choice { flag = false }
             .cloned()
             .unwrap_or_else(|| panic!("missing `{binding}.{name}`"))
     };
-    assert_eq!(
+    crate::assert_differ_eq!(
         resource_value("enabled.carrier", "selected"),
         ExpandedValue::Concrete(ExpandedConcreteValue::String("resource-yes".into()))
     );
-    assert_eq!(
+    crate::assert_differ_eq!(
         resource_value("disabled.carrier", "selected"),
         ExpandedValue::Concrete(ExpandedConcreteValue::String("resource-no".into()))
     );
@@ -1090,7 +1090,7 @@ let disabled = choice { flag = false }
     let ExpandedValue::Concrete(ExpandedConcreteValue::Map(entry)) = &items[0] else {
         panic!("nested resource attribute item was not a map")
     };
-    assert_eq!(
+    crate::assert_differ_eq!(
         entry.get("selected"),
         Some(&ExpandedValue::Concrete(ExpandedConcreteValue::String(
             "nested-no".into()
@@ -1151,11 +1151,11 @@ let disabled = outer { flag = false }
             .and_then(crate::resource::LiveCompositionAttribute::value)
             .unwrap_or_else(|| panic!("missing `{binding}.value`"))
     };
-    assert_eq!(
+    crate::assert_differ_eq!(
         nested_value("enabled.forwarded"),
         ExpandedValue::Concrete(ExpandedConcreteValue::String("yes".into()))
     );
-    assert_eq!(
+    crate::assert_differ_eq!(
         nested_value("disabled.forwarded"),
         ExpandedValue::Concrete(ExpandedConcreteValue::String("no".into()))
     );
@@ -1282,7 +1282,7 @@ let off = middle { other = false }
             resource.binding.as_ref().map(|binding| binding.as_str()) == Some("off.mm.a")
         })
         .expect("selected inner resource");
-    assert_eq!(
+    crate::assert_differ_eq!(
         selected.get_attr("name"),
         Some(&ExpandedValue::Concrete(ExpandedConcreteValue::String(
             "else".into()
@@ -1406,13 +1406,13 @@ let disabled = chooser { flag = false }
             .and_then(|resource| resource.get_attr("value"))
             .cloned()
     };
-    assert_eq!(
+    crate::assert_differ_eq!(
         value("enabled.selected.item"),
         Some(ExpandedValue::Concrete(ExpandedConcreteValue::String(
             "then".into()
         )))
     );
-    assert_eq!(
+    crate::assert_differ_eq!(
         value("disabled.selected.item"),
         Some(ExpandedValue::Concrete(ExpandedConcreteValue::String(
             "else".into()
@@ -1480,7 +1480,7 @@ fn absolute_nested_imports_share_the_registered_module_location() {
             resource.binding.as_ref().map(|binding| binding.as_str()),
             Some("instance.child.item")
         );
-        assert_eq!(
+        crate::assert_differ_eq!(
             resource.get_attr("value"),
             Some(&ExpandedValue::Concrete(ExpandedConcreteValue::String(
                 "nested".into()
@@ -1527,10 +1527,12 @@ let second = alias { label = "second" }
     assert_eq!(expanded.resources.len(), 2);
     for label in ["first", "second"] {
         let resource = expanded.resources.iter().find(|resource| {
-            resource.get_attr("value")
-                == Some(&ExpandedValue::Concrete(ExpandedConcreteValue::String(
+            crate::resource::DifferEq::differ_eq(
+                &(resource.get_attr("value")),
+                &(Some(&ExpandedValue::Concrete(ExpandedConcreteValue::String(
                     label.into(),
-                )))
+                )))),
+            )
         });
         assert!(resource.is_some(), "missing nested resource for {label}");
     }
@@ -1945,7 +1947,7 @@ let on = choice { flag = true }
         .iter_all_resources()
         .find(|resource| resource.binding() == Some("off.b"))
         .expect("false instance consumer");
-    assert_eq!(
+    crate::assert_differ_eq!(
         off.attributes().get("comment").cloned(),
         Some(ExpandedValue::Concrete(ExpandedConcreteValue::String(
             "none".into()
@@ -1973,7 +1975,7 @@ let on = choice { flag = true }
         .and_then(|composition| composition.signature.attributes.get("n"))
         .and_then(crate::resource::LiveCompositionAttribute::value)
         .expect("false instance output");
-    assert_eq!(
+    crate::assert_differ_eq!(
         off_output,
         ExpandedValue::Concrete(ExpandedConcreteValue::String("none".into()))
     );
@@ -2611,7 +2613,7 @@ fn test_substitute_arguments() {
     });
     let result = substitute_arguments(&value, &inputs).expect("substitution");
 
-    assert_eq!(
+    crate::assert_differ_eq!(
         result,
         Value::Concrete(ConcreteValue::String("vpc-123".into()))
     );
@@ -2636,8 +2638,8 @@ fn test_substitute_arguments_nested() {
     match result {
         Value::Concrete(ConcreteValue::List(items)) => {
             assert_eq!(items.len(), 2);
-            assert_eq!(items[0], Value::Concrete(ConcreteValue::Int(8080)));
-            assert_eq!(items[1], Value::Concrete(ConcreteValue::Int(443)));
+            crate::assert_differ_eq!(items[0], Value::Concrete(ConcreteValue::Int(8080)));
+            crate::assert_differ_eq!(items[1], Value::Concrete(ConcreteValue::Int(443)));
         }
         _ => panic!("Expected list"),
     }
@@ -2681,12 +2683,12 @@ fn substitute_arguments_enters_secret_and_selects_module_if() {
     let Value::Concrete(ConcreteValue::List(items)) = inner.expose_plaintext() else {
         panic!("secret list was not preserved")
     };
-    assert_eq!(
+    crate::assert_differ_eq!(
         items[0],
         Value::Concrete(ConcreteValue::String("substituted".into())),
         "early intrinsic wrappers must not block ordinary module argument substitution",
     );
-    assert_eq!(
+    crate::assert_differ_eq!(
         items[1],
         Value::Concrete(ConcreteValue::String("yes".into())),
         "a ModuleIf nested inside Secret still has to be selected",
@@ -2709,7 +2711,7 @@ fn module_argument_substitution_folds_and_checks_integer_arithmetic() {
     )
     .expect("typed module argument is a structurally valid parser-stage operand");
 
-    assert_eq!(
+    crate::assert_differ_eq!(
         substitute_arguments(
             &value,
             &HashMap::from([(
@@ -2757,7 +2759,7 @@ fn test_substitute_arguments_recurses_into_residual_coalesce() {
         Value::Deferred(DeferredValue::ResourceRef { path })
             if path.binding() == "up" && path.attribute() == "accounts"
     ));
-    assert_eq!(
+    crate::assert_differ_eq!(
         default.as_ref(),
         &Value::Concrete(ConcreteValue::List(vec![Value::Concrete(
             ConcreteValue::String("default".into()),
@@ -2958,7 +2960,7 @@ fn test_expand_module_call() {
                 sg.id.identity_str().expect("resolved identity"),
                 "my_instance.sg"
             );
-            assert_eq!(
+            crate::assert_differ_eq!(
                 sg.get_attr("vpc_id"),
                 Some(&ExpandedValue::Concrete(ExpandedConcreteValue::String(
                     "vpc-456".into()
@@ -3335,7 +3337,7 @@ fn test_multiple_module_instances_no_collision() {
             );
 
             // Intra-module ResourceRef must point to the dot-path binding
-            assert_eq!(
+            crate::assert_differ_eq!(
                 expanded_a[1].get_attr("vpc_id"),
                 Some(&expanded_resource_ref(
                     "prod.vpc".to_string(),
@@ -3344,7 +3346,7 @@ fn test_multiple_module_instances_no_collision() {
                 )),
                 "Instance A subnet should reference prod.vpc, not bare vpc"
             );
-            assert_eq!(
+            crate::assert_differ_eq!(
                 expanded_b[1].get_attr("vpc_id"),
                 Some(&expanded_resource_ref(
                     "staging.vpc".to_string(),
@@ -3482,7 +3484,7 @@ fn test_expand_module_call_creates_composition() {
             );
             // The security_group attribute should be a rewritten ResourceRef
             // pointing to the dot-path binding (web.sg)
-            assert_eq!(
+            crate::assert_differ_eq!(
                 composition_res
                     .signature
                     .attributes
@@ -3838,7 +3840,7 @@ fn test_expand_module_call_preserves_arguments_on_composition_signature() {
 
             // The composition's signature.arguments must contain BOTH values
             // passed at the call site, keyed by argument name.
-            assert_eq!(
+            crate::assert_differ_eq!(
                 composition
                     .signature
                     .arguments
@@ -3849,7 +3851,7 @@ fn test_expand_module_call_preserves_arguments_on_composition_signature() {
                 ))),
                 "region argument must be recorded on the composition signature",
             );
-            assert_eq!(
+            crate::assert_differ_eq!(
                 composition
                     .signature
                     .arguments
@@ -3874,7 +3876,7 @@ fn test_expand_module_call_preserves_arguments_on_composition_signature() {
             assert_eq!(keys, vec!["region", "instance_count"]);
 
             // The attribute half remains populated as before.
-            assert_eq!(
+            crate::assert_differ_eq!(
                 composition
                     .signature
                     .attributes
@@ -4365,7 +4367,7 @@ thing { name = 'after-edit' }
         nested.binding.as_ref().map(|binding| binding.as_str()),
         Some(format!("{state_prefix}.nested").as_str())
     );
-    assert_eq!(
+    crate::assert_differ_eq!(
         nested
             .signature
             .arguments
@@ -4872,7 +4874,7 @@ fn test_module_dot_path_bindings_and_refs() {
             );
 
             // Intra-module ResourceRef should use dot notation
-            assert_eq!(
+            crate::assert_differ_eq!(
                 expanded[1].get_attr("vpc_id"),
                 Some(&expanded_resource_ref(
                     "prod.vpc".to_string(),
@@ -4987,8 +4989,8 @@ fn test_expand_module_call_propagates_and_prefixes_wait_bindings() {
                 vec!["prod.subnet"]
             );
             // RHS value and surface text are not binding names — unchanged.
-            assert_eq!(
-                wb.until_predicate.rhs,
+            crate::assert_differ_eq!(
+                wb.until_predicate.rhs.to_value(),
                 crate::resource::ExpandedValue::Concrete(
                     crate::resource::ExpandedConcreteValue::String("available".into())
                 )
@@ -5003,7 +5005,7 @@ fn test_expand_module_call_propagates_and_prefixes_wait_bindings() {
                 .iter()
                 .find(|r| r.id.resource_type == "cloudfront.Distribution")
                 .expect("distribution resource present");
-            assert_eq!(
+            crate::assert_differ_eq!(
                 dist.get_attr("acm_certificate_arn"),
                 Some(&expanded_resource_ref(
                     "prod.cert_issued".to_string(),
@@ -5046,7 +5048,7 @@ fn test_module_composition_dot_path_refs() {
                 .expect("Virtual resource should exist");
 
             // The security_group attribute should reference dot-notation binding
-            assert_eq!(
+            crate::assert_differ_eq!(
                 composition_res
                     .signature
                     .attributes
@@ -5083,7 +5085,7 @@ fn test_substitute_arguments_interpolation() {
     let result = substitute_arguments(&value, &inputs).expect("substitution");
 
     // After substitution, the ResourceRef should be replaced with the argument value
-    assert_eq!(
+    crate::assert_differ_eq!(
         result,
         Value::Deferred(DeferredValue::Interpolation(vec![
             InterpolationPart::Literal("prefix-".into()),
@@ -5163,7 +5165,7 @@ fn test_substitute_arguments_function_call() {
     });
     let result = substitute_arguments(&value, &inputs).expect("substitution");
 
-    assert_eq!(
+    crate::assert_differ_eq!(
         result,
         Value::Deferred(DeferredValue::FunctionCall {
             name: crate::builtins::BuiltinFunction::cidr_subnet,
@@ -5213,7 +5215,7 @@ fn test_substitute_arguments_unavailable_builtin_call() {
     else {
         panic!("substitution must preserve Unavailable: {substituted:?}");
     };
-    assert_eq!(
+    crate::assert_differ_eq!(
         args[0].value(),
         Some(&Value::Concrete(ConcreteValue::String("resolved".into())))
     );
@@ -5344,13 +5346,13 @@ fn test_expand_module_call_with_interpolation() {
             let vpc = &expanded[0];
 
             // Simple argument substitution should work
-            assert_eq!(
+            crate::assert_differ_eq!(
                 vpc.get_attr("cidr_block"),
                 Some(&ExpandedValue::Concrete(ExpandedConcreteValue::String(
                     "10.0.0.0/16".into()
                 )))
             );
-            assert_eq!(
+            crate::assert_differ_eq!(
                 vpc.get_attr("env"),
                 Some(&ExpandedValue::Concrete(ExpandedConcreteValue::String(
                     "dev".into()
@@ -5362,7 +5364,7 @@ fn test_expand_module_call_with_interpolation() {
             // diff, plan rendering) see the resolved value. Without the post-
             // substitution canonicalize, this would stay as
             // `Interpolation([Literal("test-"), Expr(String("dev"))])` (#2815, #2817).
-            assert_eq!(
+            crate::assert_differ_eq!(
                 vpc.get_attr("name"),
                 Some(&ExpandedValue::Concrete(ExpandedConcreteValue::String(
                     "test-dev".into()
@@ -5461,7 +5463,7 @@ mock.test.Consumer {
         .iter()
         .find(|resource| resource.id.resource_type == "test.Consumer")
         .expect("expanded inner consumer");
-    assert_eq!(
+    crate::assert_differ_eq!(
         consumer.get_attr("values"),
         Some(&ExpandedValue::Concrete(ExpandedConcreteValue::List(vec![
             ExpandedValue::Concrete(ExpandedConcreteValue::String("forwarded".into()),)
@@ -5673,7 +5675,7 @@ fn expand_module_call_with_cidr_function_argument(cidr: Value) -> ExpandedValue 
 #[test]
 fn test_expand_module_call_with_function_call_argument() {
     // Expansion evaluates pure calls once every substituted operand is known.
-    assert_eq!(
+    crate::assert_differ_eq!(
         expand_module_call_with_cidr_function_argument(Value::Concrete(ConcreteValue::String(
             "10.0.0.0/16".into(),
         ))),
@@ -5685,7 +5687,7 @@ fn test_expand_module_call_with_function_call_argument() {
 fn test_expand_module_call_with_unresolved_function_call_argument_stays_deferred() {
     // An unresolved caller reference must keep the function deferred, without
     // treating that caller binding as a module-local name.
-    assert_eq!(
+    crate::assert_differ_eq!(
         expand_module_call_with_cidr_function_argument(Value::resource_ref(
             "network",
             "cidr_block",
@@ -6302,7 +6304,7 @@ let root = outer { outer_port = producer.port }
                 nested.call_path().root().id,
                 nested.call_path().immediate().id,
             );
-            assert_eq!(
+            crate::assert_differ_eq!(
                 nested
                     .signature
                     .arguments
@@ -7464,7 +7466,7 @@ m {
         panic!("patterns should be a List, got {patterns:?}");
     };
     assert_eq!(items.len(), 1);
-    assert_eq!(
+    crate::assert_differ_eq!(
         items[0],
         ExpandedValue::Concrete(ExpandedConcreteValue::String(
             "repo:carina-rs/infra:*".into()
@@ -7501,7 +7503,7 @@ m {
 "#,
     );
 
-    assert_eq!(
+    crate::assert_differ_eq!(
         role_attr(&parsed, "role_name"),
         &ExpandedValue::Concrete(ExpandedConcreteValue::String(
             "repo:carina-rs/infra:*".into()
@@ -7536,7 +7538,7 @@ m {
 "#,
     );
 
-    assert_eq!(
+    crate::assert_differ_eq!(
         role_attr(&parsed, "role_name"),
         &ExpandedValue::Concrete(ExpandedConcreteValue::String("p".into())),
         "bare-identifier default `secondary = primary` must resolve to caller's `primary`"
@@ -7595,19 +7597,19 @@ let child = selector {
             resource.binding.as_ref().map(|binding| binding.as_str()) == Some("child.selected")
         })
         .expect("expanded selected resource");
-    assert_eq!(
+    crate::assert_differ_eq!(
         selected.get_attr("name"),
         Some(&ExpandedValue::Concrete(ExpandedConcreteValue::String(
             "b".into()
         )))
     );
-    assert_eq!(
+    crate::assert_differ_eq!(
         selected.get_attr("bracket_value"),
         Some(&ExpandedValue::Concrete(ExpandedConcreteValue::String(
             "value".into()
         )))
     );
-    assert_eq!(
+    crate::assert_differ_eq!(
         selected.get_attr("field_value"),
         Some(&ExpandedValue::Concrete(ExpandedConcreteValue::String(
             "value".into()
@@ -7762,7 +7764,7 @@ let child = selector { vpc = source }
             resource.binding.as_ref().map(|binding| binding.as_str()) == Some("child.selected")
         })
         .expect("expanded consumer");
-    assert_eq!(
+    crate::assert_differ_eq!(
         selected.get_attr("parent"),
         Some(&expanded_resource_ref("source", "identifier", vec![])),
     );
@@ -7972,7 +7974,7 @@ m {}
 "#,
     );
 
-    assert_eq!(
+    crate::assert_differ_eq!(
         role_attr(&parsed, "role_name"),
         &ExpandedValue::Concrete(ExpandedConcreteValue::String("X-X!".into())),
         "transitive default chain `a → b → c` must collapse to a flat string"
@@ -8018,7 +8020,7 @@ m {
     let ExpandedValue::Concrete(ExpandedConcreteValue::Map(tag_map)) = tags else {
         panic!("tags should be Map, got {tags:?}");
     };
-    assert_eq!(
+    crate::assert_differ_eq!(
         tag_map.get("region"),
         Some(&ExpandedValue::Concrete(ExpandedConcreteValue::String(
             "ap-northeast-1-tag".into()
@@ -8055,7 +8057,7 @@ m {
 "#,
     );
 
-    assert_eq!(
+    crate::assert_differ_eq!(
         role_attr(&parsed, "role_name"),
         &ExpandedValue::Concrete(ExpandedConcreteValue::String("hello".into())),
     );
@@ -8063,7 +8065,7 @@ m {
     let ExpandedValue::Concrete(ExpandedConcreteValue::Map(policy_map)) = policy else {
         panic!("policy should be Map, got {policy:?}");
     };
-    assert_eq!(
+    crate::assert_differ_eq!(
         policy_map.get("y_value"),
         Some(&ExpandedValue::Concrete(ExpandedConcreteValue::Int(42)))
     );
@@ -8103,7 +8105,7 @@ m {}
 "#,
     );
 
-    assert_eq!(
+    crate::assert_differ_eq!(
         role_attr(&parsed, "role_name"),
         &ExpandedValue::Concrete(ExpandedConcreteValue::String("L".into())),
         "forward-ref default `prefix = later` resolves to `later`'s value `'L'` \
@@ -9866,16 +9868,17 @@ let second = for item in source.second {
         .iter()
         .map(|deferred| deferred.template_resource().attributes().get("comment"))
         .collect::<Vec<_>>();
-    assert_eq!(
-        comments,
-        [
+    crate::assert_differ_eq!(
+        (comments).as_slice(),
+        ([
             Some(&ExpandedValue::Concrete(ExpandedConcreteValue::String(
                 "first".into()
             ))),
             Some(&ExpandedValue::Concrete(ExpandedConcreteValue::String(
                 "second".into()
             ))),
-        ],
+        ])
+        .as_slice(),
         "finalization must derive order and templates from the typed list alone"
     );
 }
@@ -10065,7 +10068,7 @@ let registry_publish = registry {
         "module arguments must not be mistaken for intra-module resources: {:?}",
         consumer.dependencies.value_bindings,
     );
-    assert_eq!(
+    crate::assert_differ_eq!(
         consumer.attributes.get("description"),
         Some(&ExpandedValue::Concrete(ExpandedConcreteValue::String(
             "module-target:caller-label".into(),
@@ -10091,7 +10094,7 @@ let registry_publish = registry {
         BTreeSet::from(["registry_publish.target".to_string()]),
         "module data-source dependency must be populated and prefixed"
     );
-    assert_eq!(
+    crate::assert_differ_eq!(
         roles.attributes.get("name_regex"),
         Some(&ExpandedValue::Concrete(ExpandedConcreteValue::String(
             "^module-target$".into(),
@@ -11983,7 +11986,7 @@ fn assert_nested_module_chain_validates(depth: usize) {
         .unwrap();
         assert_eq!(graph.resources.len(), 1);
         assert_eq!(graph.compositions.len(), depth);
-        assert_eq!(
+        crate::assert_differ_eq!(
             graph.resources[0].attributes["comment"],
             ExpandedValue::Concrete(ExpandedConcreteValue::String("a".into()))
         );

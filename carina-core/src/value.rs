@@ -1,6 +1,7 @@
 //! Value conversion and formatting utilities
 
 use crate::resource::DiagnosticScope;
+use crate::resource::DifferEq;
 use crate::resource::InsideSecret;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -1481,9 +1482,17 @@ impl std::fmt::Display for RenderedKey {
 
 /// A value retained for indentation-aware rendering without exposing the raw
 /// [`Value`] to display frontends.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct PrettyValue {
     value: SnapshotValue,
+}
+
+impl crate::resource::DifferEq for PrettyValue {
+    fn differ_eq(&self, other: &Self) -> bool {
+        let Self { value: left_value } = self;
+        let Self { value: right_value } = other;
+        crate::resource::DifferEq::differ_eq(left_value, right_value)
+    }
 }
 
 impl PrettyValue {
@@ -4103,7 +4112,7 @@ pub fn verify_historical_state_secrets(
         // That is historical evidence, not provider plaintext to rehydrate.
         // Keep genuinely provider-returned redacted values strict: only an
         // exact match with the saved placeholder represents no drift.
-        if actual.attributes.get(key) == Some(saved_value) {
+        if actual.attributes.get(key).differ_eq(&Some(saved_value)) {
             continue;
         }
         let result = rehydrate_secret_entry(
@@ -5110,10 +5119,23 @@ pub(crate) enum DesiredValueSource {
 /// `Absent` is distinct from an empty value so every state container walker
 /// must decide whether to remove its key. Desired-value canonicalization never
 /// produces `Absent`; authored empty objects remain available to providers.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub enum CanonicalState<H: ValueKind = crate::resource::NoPlaceholder> {
     Present(Value<H>),
     Absent,
+}
+
+impl<H: ValueKind> crate::resource::DifferEq for CanonicalState<H> {
+    fn differ_eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Present(left_0), Self::Present(right_0)) => {
+                crate::resource::DifferEq::differ_eq(left_0, right_0)
+            }
+            (Self::Absent, Self::Absent) => true,
+            (Self::Present(_left_0), Self::Absent) => false,
+            (Self::Absent, Self::Present(_right_0)) => false,
+        }
+    }
 }
 
 impl<H: ValueKind> CanonicalState<H> {
@@ -7075,7 +7097,7 @@ mod tests {
                 panic!("redacted update");
             };
             assert!(contains_redacted_secret(&from.attributes["settings"]));
-            assert_eq!(from.attributes["ordinary"], public.to_snapshot());
+            crate::assert_differ_eq!(from.attributes["ordinary"], public.to_snapshot());
         }
     }
 
@@ -7131,8 +7153,8 @@ mod tests {
             keys.iter()
                 .all(|key| contains_redacted_secret(key.retained_value()))
         );
-        assert_eq!(keys[2].retained_value(), &existing_hash);
-        assert_eq!(
+        crate::assert_differ_eq!(keys[2].retained_value(), &existing_hash);
+        crate::assert_differ_eq!(
             keys[1].retained_value().get("public"),
             Some(&public.to_snapshot())
         );
@@ -7296,8 +7318,9 @@ mod tests {
             .collect::<HashMap<_, _>>();
         let before = attributes.clone();
         canonicalize_snapshot_attribute_map_with_schema(&mut attributes, schema.as_schema());
-        assert_eq!(
-            attributes, before,
+        crate::assert_differ_eq!(
+            attributes,
+            before,
             "collection membership must survive state canonicalization"
         );
         let current = crate::resource::SnapshotState::existing(desired.id.clone(), attributes);
@@ -7378,8 +7401,9 @@ mod tests {
             crate::schema::FieldAncestry::WRITABLE,
         )
         .unwrap();
-        assert_eq!(
-            canonical, snapshot,
+        crate::assert_differ_eq!(
+            canonical,
+            snapshot,
             "colliding state keys must both be preserved"
         );
     }
@@ -7426,8 +7450,8 @@ mod tests {
             .expect("a newly opaque ordinary field needs no secret verification");
         assert!(verified.drifted_attributes().is_empty());
         let state = verified.into_verified_state().unwrap();
-        assert_eq!(state.attributes["ordinary"], ordinary);
-        assert_eq!(state.attributes["password"], plaintext.to_snapshot());
+        crate::assert_differ_eq!(state.attributes["ordinary"], ordinary);
+        crate::assert_differ_eq!(state.attributes["password"], plaintext.to_snapshot());
     }
 
     #[test]
@@ -7597,7 +7621,7 @@ mod tests {
         .map(|(key, value)| (key, value.to_snapshot()))
         .collect::<IndexMap<_, _>>();
 
-        assert_eq!(
+        crate::assert_differ_eq!(
             schema
                 .effective_attribute("archive_policy")
                 .expect("archive_policy attribute")
@@ -7615,8 +7639,9 @@ mod tests {
 
         let canonical_once = attributes.clone();
         canonicalize_snapshot_attribute_map_with_schema(&mut attributes, schema.as_schema());
-        assert_eq!(
-            attributes, canonical_once,
+        crate::assert_differ_eq!(
+            attributes,
+            canonical_once,
             "state canonicalization must be idempotent"
         );
     }
@@ -7751,7 +7776,7 @@ mod tests {
         );
 
         canonicalize_snapshot_attribute_map_with_schema(&mut attributes, schema.as_schema());
-        assert_eq!(attributes, canonical_once);
+        crate::assert_differ_eq!(attributes, canonical_once);
     }
 
     #[test]
@@ -7811,14 +7836,14 @@ mod tests {
         .collect::<IndexMap<_, _>>();
 
         let empty = Value::Concrete(ConcreteValue::Map(IndexMap::new()));
-        assert_eq!(
+        crate::assert_differ_eq!(
             schema
                 .effective_attribute("optional_config")
                 .expect("optional_config attribute")
                 .canonicalize_state(empty.clone()),
             CanonicalState::Absent,
         );
-        assert_eq!(
+        crate::assert_differ_eq!(
             schema
                 .effective_attribute("marker")
                 .expect("marker attribute")
@@ -7898,7 +7923,7 @@ mod tests {
 
         canonicalize_snapshot_attribute_map_with_schema(&mut attributes, schema.as_schema());
 
-        assert_eq!(attributes["rule"], original.to_snapshot());
+        crate::assert_differ_eq!(attributes["rule"], original.to_snapshot());
     }
 
     fn redacted_secret(material: &str) -> SnapshotValue {
@@ -7954,7 +7979,7 @@ mod tests {
             .expect("plain marker-shaped string is persistable");
 
         assert_eq!(persisted.as_json(), &serde_json::json!(marker));
-        assert_eq!(persisted.decode(), Some((plain).to_snapshot()));
+        crate::assert_differ_eq!(persisted.decode(), Some((plain).to_snapshot()));
     }
 
     #[test]
@@ -8073,7 +8098,7 @@ mod tests {
             persisted.decoded_json(),
             serde_json::json!({"$secret": "ordinary"})
         );
-        assert_eq!(persisted.decode(), Some((user_map).to_snapshot()));
+        crate::assert_differ_eq!(persisted.decode(), Some((user_map).to_snapshot()));
     }
 
     #[test]
@@ -8099,7 +8124,7 @@ mod tests {
         let persisted = PersistedExportValue::encode(&plain).expect("plain export is persistable");
 
         assert_eq!(persisted.as_json(), &serde_json::json!(marker));
-        assert_eq!(persisted.decode().unwrap(), Some(plain));
+        crate::assert_differ_eq!(persisted.decode().unwrap(), Some(plain));
         assert!(
             serde_json::from_value::<PersistedExportValue>(serde_json::json!({
                 "$secret": RedactedSecretHash::generate(b"forbidden-export").encoded_digest(),
@@ -8137,7 +8162,7 @@ mod tests {
                 Value::Concrete(ConcreteValue::String("after".into())),
             ])),
         )])));
-        assert_eq!(resource, Some(expected.to_snapshot()));
+        crate::assert_differ_eq!(resource, Some(expected.to_snapshot()));
     }
 
     #[test]
@@ -8451,7 +8476,7 @@ mod tests {
     #[test]
     fn test_json_to_dsl_value_string() {
         let j = serde_json::json!("hello");
-        assert_eq!(
+        crate::assert_differ_eq!(
             json_to_dsl_value(&j).unwrap(),
             Some(Value::Concrete(ConcreteValue::String("hello".into())))
         );
@@ -8570,7 +8595,7 @@ mod tests {
     #[test]
     fn test_json_to_dsl_value_int() {
         let j = serde_json::json!(42);
-        assert_eq!(
+        crate::assert_differ_eq!(
             json_to_dsl_value(&j).unwrap(),
             Some(Value::Concrete(ConcreteValue::Int(42)))
         );
@@ -8579,7 +8604,7 @@ mod tests {
     #[test]
     fn test_json_to_dsl_value_float() {
         let j = serde_json::json!(1.5);
-        assert_eq!(
+        crate::assert_differ_eq!(
             json_to_dsl_value(&j).unwrap(),
             Some(Value::Concrete(ConcreteValue::Float(crate::finite(1.5))))
         );
@@ -8588,7 +8613,7 @@ mod tests {
     #[test]
     fn test_json_to_dsl_value_bool() {
         let j = serde_json::json!(true);
-        assert_eq!(
+        crate::assert_differ_eq!(
             json_to_dsl_value(&j).unwrap(),
             Some(Value::Concrete(ConcreteValue::Bool(true)))
         );
@@ -8597,7 +8622,7 @@ mod tests {
     #[test]
     fn test_json_to_dsl_value_array() {
         let j = serde_json::json!([1, 2]);
-        assert_eq!(
+        crate::assert_differ_eq!(
             json_to_dsl_value(&j).unwrap(),
             Some(Value::Concrete(ConcreteValue::List(vec![
                 Value::Concrete(ConcreteValue::Int(1)),
@@ -8609,13 +8634,13 @@ mod tests {
     #[test]
     fn test_json_to_dsl_value_null() {
         let j = serde_json::Value::Null;
-        assert_eq!(json_to_dsl_value(&j).unwrap(), None);
+        crate::assert_differ_eq!(json_to_dsl_value(&j).unwrap(), None);
     }
 
     #[test]
     fn test_json_to_dsl_value_null_in_array() {
         let j = serde_json::json!([1, null, 2]);
-        assert_eq!(
+        crate::assert_differ_eq!(
             json_to_dsl_value(&j).unwrap(),
             Some(Value::Concrete(ConcreteValue::List(vec![
                 Value::Concrete(ConcreteValue::Int(1)),
@@ -8630,9 +8655,9 @@ mod tests {
         let result = json_to_dsl_value(&j).unwrap().unwrap();
         if let Value::Concrete(ConcreteValue::Map(map)) = result {
             assert_eq!(map.len(), 2);
-            assert_eq!(map.get("a"), Some(&Value::Concrete(ConcreteValue::Int(1))));
-            assert_eq!(map.get("b"), None);
-            assert_eq!(
+            crate::assert_differ_eq!(map.get("a"), Some(&Value::Concrete(ConcreteValue::Int(1))));
+            crate::assert_differ_eq!(map.get("b"), None);
+            crate::assert_differ_eq!(
                 map.get("c"),
                 Some(&Value::Concrete(ConcreteValue::String("hello".into())))
             );
@@ -8650,7 +8675,7 @@ mod tests {
         ]));
         let json = value_to_json(&original).unwrap();
         let back = json_to_dsl_value(&json).unwrap().unwrap();
-        assert_eq!(back, original);
+        crate::assert_differ_eq!(back, original);
     }
 
     #[test]
@@ -8765,7 +8790,7 @@ mod tests {
             } else {
                 assert!(rendered.contains("truncated,"));
             }
-            assert_eq!(value, original);
+            crate::assert_differ_eq!(value, original);
         }
     }
 
@@ -8867,7 +8892,7 @@ mod tests {
         let json =
             PersistedValue::encode_desired_value(&value, None).expect("user map is persistable");
 
-        assert_eq!(json.decode(), Some((value).to_snapshot()));
+        crate::assert_differ_eq!(json.decode(), Some((value).to_snapshot()));
     }
 
     #[test]
@@ -8905,7 +8930,7 @@ mod tests {
                 "$$y": "two dollars",
             })
         );
-        assert_eq!(json.decode(), Some((value).to_snapshot()));
+        crate::assert_differ_eq!(json.decode(), Some((value).to_snapshot()));
     }
 
     #[test]
@@ -8962,7 +8987,7 @@ mod tests {
         ));
         let json = PersistedValue::encode_desired_value(&v, None).unwrap();
 
-        assert_eq!(json.decode(), Some((v).to_snapshot()));
+        crate::assert_differ_eq!(json.decode(), Some((v).to_snapshot()));
         assert!(matches!(
             json_to_dsl_value(json.as_json()).unwrap(),
             Some(Value::Concrete(ConcreteValue::Map(map))) if map.contains_key("$enum")
@@ -9144,12 +9169,12 @@ mod tests {
             alias_target["hosted_zone_id"].clone()
         };
 
-        assert_eq!(
+        crate::assert_differ_eq!(
             canonicalize("Z05136711ZXUHBDOA8D5O"),
             Value::Concrete(ConcreteValue::String("Z05136711ZXUHBDOA8D5O".into())),
             "a non-member literal must remain on the String arm"
         );
-        assert_eq!(
+        crate::assert_differ_eq!(
             canonicalize("Z2FDTNDATAQYW2"),
             Value::Concrete(ConcreteValue::String("Z2FDTNDATAQYW2".into())),
             "a quoted literal must stay on the String arm even when it is an Enum member"
@@ -9251,7 +9276,7 @@ mod tests {
                 dynamic_enum.clone(),
             ]),
         ] {
-            assert_eq!(
+            crate::assert_differ_eq!(
                 canonicalize_desired_with_type(
                     literal.clone(),
                     &union,
@@ -9384,7 +9409,7 @@ mod tests {
     #[test]
     fn state_union_preserves_unrecognized_enum_string() {
         let bogus = Value::Concrete(ConcreteValue::String("Bogus".into()));
-        assert_eq!(
+        crate::assert_differ_eq!(
             canonicalize_state_with_type(
                 bogus.clone(),
                 &status_union(),
@@ -9422,7 +9447,7 @@ mod tests {
         )
         .expect_err("a provider-output shape mismatch at an enum-bearing type must fail closed");
 
-        assert_eq!(
+        crate::assert_differ_eq!(
             canonicalize_state_with_type(
                 value.clone(),
                 &attr_type,
@@ -9519,7 +9544,7 @@ mod tests {
         .expect_err("an invalid provider-output enum map key must fail closed");
         assert!(error.to_string().contains("Bogus"), "{error}");
 
-        assert_eq!(
+        crate::assert_differ_eq!(
             canonicalize_state_with_type(
                 value.clone(),
                 &attr_type,
@@ -9581,7 +9606,7 @@ mod tests {
             crate::schema::empty_defs_for_schema_walks(),
         );
 
-        assert_eq!(canonical, original);
+        crate::assert_differ_eq!(canonical, original);
     }
 
     #[test]
@@ -9615,7 +9640,7 @@ mod tests {
                 AttributeType::list(open_enum.clone()),
             ]),
         ] {
-            assert_eq!(
+            crate::assert_differ_eq!(
                 canonicalize_state_with_type(
                     value.clone(),
                     &union,
@@ -9655,7 +9680,7 @@ mod tests {
             AttributeType::union(vec![enum_struct.clone(), string_struct.clone()]),
             AttributeType::union(vec![string_struct.clone(), enum_struct.clone()]),
         ] {
-            assert_eq!(
+            crate::assert_differ_eq!(
                 canonicalize_state_with_type(
                     value.clone(),
                     &union,
@@ -9691,7 +9716,7 @@ mod tests {
         }
 
         let value = Value::Concrete(ConcreteValue::String("x".into()));
-        assert_eq!(
+        crate::assert_differ_eq!(
             canonicalize_state_with_type(
                 value.clone(),
                 &nested,
@@ -10203,7 +10228,7 @@ mod tests {
             )
             .expect("static expression must evaluate");
 
-            assert_eq!(deferred_result, static_result);
+            crate::assert_differ_eq!(deferred_result, static_result);
         }
     }
 
@@ -11116,7 +11141,7 @@ mod tests {
             ),
             "a secret wrapper must produce one placeholder: {redacted:?}",
         );
-        assert_eq!(
+        crate::assert_differ_eq!(
             rehydrate_redacted_secrets(&redacted, &candidate)
                 .expect("matching canonical template hash"),
             candidate,
@@ -11359,7 +11384,7 @@ mod tests {
             .with_attribute("settings", secret_tree);
         let saved = redact_secrets_in_resource_reusing_persisted_hashes(&resource, &persisted)
             .expect("saved-plan redaction succeeds");
-        assert_eq!(saved.attributes.get("settings"), Some(&expected_redacted));
+        crate::assert_differ_eq!(saved.attributes.get("settings"), Some(&expected_redacted));
 
         let inventory =
             crate::provider::PersistedAttributes::from_saved_plan_attributes(&saved.attributes);
@@ -11375,7 +11400,7 @@ mod tests {
         let state = make_state(vec![("settings", plaintext_tree.clone())]);
         let redacted_state = redact_secrets_in_state_using_persisted(&state, &inventory)
             .expect("historical provider state redaction succeeds");
-        assert_eq!(
+        crate::assert_differ_eq!(
             redacted_state.attributes.get("settings"),
             Some(&expected_redacted),
             "persisted secret tags must classify plaintext below escaped keys",
@@ -11433,12 +11458,12 @@ mod tests {
         else {
             panic!("expected redacted settings map")
         };
-        assert_eq!(
+        crate::assert_differ_eq!(
             settings.get("secret"),
             Some(&reusable_secret),
             "an effect-side secret must reuse the planned resource's digest",
         );
-        assert_eq!(
+        crate::assert_differ_eq!(
             settings.get("reference"),
             Some(&reference.to_snapshot()),
             "a planned secret must not turn an effect-side ResourceRef into a placeholder",
@@ -11456,7 +11481,7 @@ mod tests {
 
         let rehydrated = rehydrate_resource_secrets(&redacted, &evaluated)
             .expect("embedded digest verification must be independent of resource identity");
-        assert_eq!(rehydrated, evaluated);
+        crate::assert_differ_eq!(rehydrated, evaluated);
     }
 
     #[test]
@@ -11470,7 +11495,7 @@ mod tests {
 
         let rehydrated = rehydrate_redacted_secrets(&redacted, &evaluated)
             .expect("embedded digest verification needs no external context");
-        assert_eq!(rehydrated, evaluated);
+        crate::assert_differ_eq!(rehydrated, evaluated);
     }
 
     #[test]
@@ -11524,7 +11549,7 @@ mod tests {
         let Effect::Update { from, .. } = &redacted.effects()[0] else {
             panic!("expected update")
         };
-        assert_eq!(
+        crate::assert_differ_eq!(
             from.as_ref(),
             &canonical_from.to_snapshot(),
             "saved-plan redaction must preserve the live plan's canonical Update.from",
@@ -11560,7 +11585,7 @@ mod tests {
 
         let rehydrated = rehydrate_redacted_secrets(&redacted, &evaluated)
             .expect("unchanged decrypted secret rehydrates");
-        assert_eq!(rehydrated, evaluated);
+        crate::assert_differ_eq!(rehydrated, evaluated);
     }
 
     #[test]
@@ -11630,7 +11655,7 @@ mod tests {
             values.get("password"),
             Some(Value::Deferred(DeferredValue::Secret(_)))
         ));
-        assert_eq!(
+        crate::assert_differ_eq!(
             values.get("ordinary"),
             Some(&Value::Concrete(ConcreteValue::String(
                 "saved-value".into()
@@ -11708,7 +11733,7 @@ mod tests {
             )),
         ));
 
-        assert_eq!(
+        crate::assert_differ_eq!(
             project_binding_secret_shape(&plaintext, &shape),
             Value::Deferred(DeferredValue::Secret(
                 crate::resource::SecretPayload::from_observation(plaintext)
@@ -11732,7 +11757,7 @@ mod tests {
             )),
         ]));
 
-        assert_eq!(
+        crate::assert_differ_eq!(
             SecretProtection::for_output(&shape).mask(&plaintext),
             Value::Concrete(ConcreteValue::List(vec![
                 Value::Concrete(ConcreteValue::String("public".into())),
@@ -11778,13 +11803,13 @@ mod tests {
         let Value::Concrete(ConcreteValue::Map(values)) = masked else {
             panic!("fail-closed masking must preserve the map container");
         };
-        assert_eq!(
+        crate::assert_differ_eq!(
             values["selected"],
             Value::Deferred(DeferredValue::Secret(
                 crate::resource::SecretPayload::from_observation(public)
             )),
         );
-        assert_eq!(values["sibling"], plain);
+        crate::assert_differ_eq!(values["sibling"], plain);
     }
 
     #[test]
@@ -11803,7 +11828,7 @@ mod tests {
             )),
         )])));
 
-        assert_eq!(project_binding_secret_shape(&plaintext, &shape), plaintext,);
+        crate::assert_differ_eq!(project_binding_secret_shape(&plaintext, &shape), plaintext,);
     }
 
     #[test]
@@ -11818,7 +11843,7 @@ mod tests {
             ))),
         });
 
-        assert_eq!(
+        crate::assert_differ_eq!(
             union_secret_shapes_after_resolution(&applied, &authored),
             applied,
             "the apply-time branch selection is authoritative for a deferred authored node",
@@ -11846,7 +11871,7 @@ mod tests {
             ("sibling".to_string(), plain),
         ])));
 
-        assert_eq!(
+        crate::assert_differ_eq!(
             union_secret_shapes_after_resolution(&applied, &authored),
             applied,
         );
@@ -11870,7 +11895,7 @@ mod tests {
             Value::Concrete(ConcreteValue::String("plain".into())),
         ]));
 
-        assert_eq!(
+        crate::assert_differ_eq!(
             union_secret_shapes_after_resolution(&applied, &authored),
             applied,
         );
@@ -11917,12 +11942,12 @@ mod tests {
         let Value::Concrete(ConcreteValue::Map(values)) = merged else {
             panic!("merged value must remain a map");
         };
-        assert_eq!(values["selected"], selected_secret);
+        crate::assert_differ_eq!(values["selected"], selected_secret);
         assert!(matches!(
             values["explicit"],
             Value::Deferred(DeferredValue::Secret(_))
         ));
-        assert_eq!(values["sibling"], plain);
+        crate::assert_differ_eq!(values["sibling"], plain);
     }
 
     #[test]
@@ -11952,13 +11977,13 @@ mod tests {
         let Value::Concrete(ConcreteValue::Map(values)) = merged else {
             panic!("merged value must remain a map");
         };
-        assert_eq!(
+        crate::assert_differ_eq!(
             values["unresolved"],
             Value::Deferred(DeferredValue::Secret(
                 crate::resource::SecretPayload::from_observation(unresolved)
             )),
         );
-        assert_eq!(values["sibling"], plain);
+        crate::assert_differ_eq!(values["sibling"], plain);
     }
 
     #[test]
@@ -12031,7 +12056,7 @@ mod tests {
     fn test_redact_secrets_in_value_preserves_non_secret() {
         let v = Value::Concrete(ConcreteValue::String("not-a-secret".into()));
         let redacted = redact_secrets_in_value(&v).unwrap();
-        assert_eq!(redacted, (v).to_snapshot());
+        crate::assert_differ_eq!(redacted, (v).to_snapshot());
     }
 
     #[test]
@@ -12980,7 +13005,7 @@ mod tests {
         let v = Value::Concrete(ConcreteValue::String("repo:foo:*".into()));
         let canon =
             canonicalize_state_with_type(v, &t, crate::schema::empty_defs_for_schema_walks());
-        assert_eq!(
+        crate::assert_differ_eq!(
             canon,
             Value::Concrete(ConcreteValue::StringList(vec!["repo:foo:*".into()]))
         );
@@ -12994,7 +13019,7 @@ mod tests {
         )]));
         let canon =
             canonicalize_state_with_type(v, &t, crate::schema::empty_defs_for_schema_walks());
-        assert_eq!(
+        crate::assert_differ_eq!(
             canon,
             Value::Concrete(ConcreteValue::StringList(vec!["repo:foo:*".into()]))
         );
@@ -13010,7 +13035,7 @@ mod tests {
         ]));
         let canon =
             canonicalize_state_with_type(v, &t, crate::schema::empty_defs_for_schema_walks());
-        assert_eq!(
+        crate::assert_differ_eq!(
             canon,
             Value::Concrete(ConcreteValue::StringList(vec![
                 "a".into(),
@@ -13029,7 +13054,7 @@ mod tests {
             &t,
             crate::schema::empty_defs_for_schema_walks(),
         );
-        assert_eq!(canon, v);
+        crate::assert_differ_eq!(canon, v);
     }
 
     #[test]
@@ -13040,7 +13065,7 @@ mod tests {
             &AttributeType::string(),
             crate::schema::empty_defs_for_schema_walks(),
         );
-        assert_eq!(canon, v);
+        crate::assert_differ_eq!(canon, v);
     }
 
     #[test]
@@ -13080,7 +13105,7 @@ mod tests {
             &t,
             crate::schema::empty_defs_for_schema_walks(),
         );
-        assert_eq!(canon, v);
+        crate::assert_differ_eq!(canon, v);
     }
 
     #[test]
@@ -13102,7 +13127,7 @@ mod tests {
             canonicalize_state_with_type(v, &t, crate::schema::empty_defs_for_schema_walks());
         match canon {
             Value::Concrete(ConcreteValue::Map(m)) => {
-                assert_eq!(
+                crate::assert_differ_eq!(
                     m.get("action"),
                     Some(&Value::Concrete(ConcreteValue::StringList(vec![
                         "s3:GetObject".into()
@@ -13166,7 +13191,7 @@ mod tests {
             panic!("expected first statement map, got {statements:?}");
         };
 
-        assert_eq!(
+        crate::assert_differ_eq!(
             statement.get("action"),
             Some(&Value::Concrete(ConcreteValue::StringList(vec![
                 "sts:AssumeRole".into()
@@ -13209,7 +13234,7 @@ mod tests {
                     RejectEnumResolutionErrors,
                 )
                 .unwrap();
-                assert_eq!(canonical, value);
+                crate::assert_differ_eq!(canonical, value);
                 assert_eq!(render_value(&canonical).plain(), n.to_string());
             }
         }
@@ -13238,7 +13263,7 @@ mod tests {
             canonicalize_state_with_type(v, &t, crate::schema::empty_defs_for_schema_walks());
         match canon {
             Value::Concrete(ConcreteValue::Map(m)) => {
-                assert_eq!(
+                crate::assert_differ_eq!(
                     m.get("action"),
                     Some(&Value::Concrete(ConcreteValue::StringList(vec![
                         "s3:GetObject".into()
@@ -13270,7 +13295,7 @@ mod tests {
                 .is_err(),
             "provider-side metadata names are not host value-map keys"
         );
-        assert_eq!(
+        crate::assert_differ_eq!(
             canonicalize_state_with_type(
                 value.clone(),
                 &t,
@@ -13316,7 +13341,7 @@ mod tests {
             canonicalize_state_with_type(v, &t, crate::schema::empty_defs_for_schema_walks());
         match canon {
             Value::Concrete(ConcreteValue::Map(m)) => {
-                assert_eq!(
+                crate::assert_differ_eq!(
                     m.get("service"),
                     Some(&Value::Concrete(ConcreteValue::StringList(vec![
                         "cloudfront.amazonaws.com".into()
@@ -13342,7 +13367,7 @@ mod tests {
             canonicalize_state_with_type(v, &t, crate::schema::empty_defs_for_schema_walks());
         match canon {
             Value::Concrete(ConcreteValue::Map(m)) => {
-                assert_eq!(
+                crate::assert_differ_eq!(
                     m.get("service"),
                     Some(&Value::Concrete(ConcreteValue::StringList(vec![
                         "cloudfront.amazonaws.com".into()
@@ -13383,7 +13408,7 @@ mod tests {
         let Value::Concrete(ConcreteValue::Map(map)) = canon else {
             panic!("expected Map");
         };
-        assert_eq!(
+        crate::assert_differ_eq!(
             map.get("service"),
             Some(&Value::Concrete(ConcreteValue::StringList(vec![
                 "cloudfront.amazonaws.com".into()
@@ -13425,7 +13450,7 @@ mod tests {
         let Value::Concrete(ConcreteValue::Map(map)) = canon else {
             panic!("expected Map");
         };
-        assert_eq!(
+        crate::assert_differ_eq!(
             map.get("service"),
             Some(&Value::Concrete(ConcreteValue::StringList(vec![
                 "cloudfront.amazonaws.com".into()
@@ -13449,7 +13474,7 @@ mod tests {
             .canonicalize_state(value)
             .into_present()
             .expect("string fixture must remain present");
-        assert_eq!(
+        crate::assert_differ_eq!(
             canon,
             Value::Concrete(ConcreteValue::StringList(vec!["x".into()]))
         );
@@ -13472,7 +13497,7 @@ mod tests {
         };
         let value = Value::Concrete(ConcreteValue::String("x".into()));
 
-        assert_eq!(
+        crate::assert_differ_eq!(
             schema
                 .canonicalize_state(value.clone())
                 .into_present()
@@ -13534,7 +13559,7 @@ mod tests {
         )]));
 
         assert!(schema.validate(&value).is_ok());
-        assert_eq!(
+        crate::assert_differ_eq!(
             schema
                 .canonicalize_state(value)
                 .into_present()
@@ -13590,11 +13615,11 @@ mod tests {
                 ConcreteValue::String("cloudfront.amazonaws.com".into()),
             )])),
         ] {
-            assert_eq!(
+            crate::assert_differ_eq!(
                 canonicalize_state_with_type(value.clone(), &attr_type, &defs),
                 expected
             );
-            assert_eq!(
+            crate::assert_differ_eq!(
                 canonicalize_desired_with_type(
                     value.clone(),
                     &attr_type,
@@ -13604,7 +13629,7 @@ mod tests {
                 .unwrap(),
                 expected
             );
-            assert_eq!(
+            crate::assert_differ_eq!(
                 canonicalize_desired_with_type(
                     value,
                     &attr_type,
@@ -13617,7 +13642,7 @@ mod tests {
         }
 
         let sentinel = redacted_secret(&"deadbeef".repeat(8));
-        assert_eq!(
+        crate::assert_differ_eq!(
             canonicalize_snapshot_with_type(
                 sentinel.clone(),
                 &attr_type,
@@ -13640,7 +13665,7 @@ mod tests {
             &t,
             crate::schema::empty_defs_for_schema_walks(),
         );
-        assert_eq!(canon, v);
+        crate::assert_differ_eq!(canon, v);
     }
 
     /// A Union with no member whose shape matches the value → identity
@@ -13654,7 +13679,7 @@ mod tests {
             &t,
             crate::schema::empty_defs_for_schema_walks(),
         );
-        assert_eq!(canon, v);
+        crate::assert_differ_eq!(canon, v);
     }
 
     #[test]
@@ -13670,7 +13695,7 @@ mod tests {
             canonicalize_state_with_type(v, &t, crate::schema::empty_defs_for_schema_walks());
         match canon {
             Value::Concrete(ConcreteValue::Map(m)) => {
-                assert_eq!(
+                crate::assert_differ_eq!(
                     m.get("token.actions.githubusercontent.com:sub"),
                     Some(&Value::Concrete(ConcreteValue::StringList(vec![
                         "repo:foo:*".into()
@@ -13687,7 +13712,7 @@ mod tests {
         let v = Value::Concrete(ConcreteValue::String("x".into()));
         let canon =
             canonicalize_state_with_type(v, &t, crate::schema::empty_defs_for_schema_walks());
-        assert_eq!(
+        crate::assert_differ_eq!(
             canon,
             Value::Concrete(ConcreteValue::StringList(vec!["x".into()]))
         );
@@ -13705,7 +13730,7 @@ mod tests {
             canonicalize_state_with_type(v, &t, crate::schema::empty_defs_for_schema_walks());
         match canon {
             Value::Deferred(DeferredValue::Secret(inner)) => {
-                assert_eq!(
+                crate::assert_differ_eq!(
                     inner.expose_plaintext().clone(),
                     Value::Concrete(ConcreteValue::StringList(vec!["s".into()]))
                 );
@@ -13832,13 +13857,13 @@ mod tests {
     #[test]
     fn canonicalize_partial_eq_distinguishes_list_and_string_list() {
         // `Value::Concrete(ConcreteValue::List([String("x")]))` and `Value::Concrete(ConcreteValue::StringList(vec!["x"]))`
-        // are *not* equal under PartialEq — the type system carries the
+        // are *not* equal under DifferEq — the type system carries the
         // canonical-form invariant. Producers must canonicalize first.
         let a = Value::Concrete(ConcreteValue::List(vec![Value::Concrete(
             ConcreteValue::String("x".into()),
         )]));
         let b = Value::Concrete(ConcreteValue::StringList(vec!["x".into()]));
-        assert_ne!(a, b);
+        crate::assert_differ_ne!(a, b);
     }
 
     // ---- canonicalize_resources_with_schemas tests (#2481, #2511) ----
@@ -13888,7 +13913,7 @@ mod tests {
             Value::Concrete(ConcreteValue::String("repo:foo:*".into())),
         )])];
         canonicalize_resources_with_schemas(&mut resources, &registry).unwrap();
-        assert_eq!(
+        crate::assert_differ_eq!(
             resources[0].attributes.get("subject"),
             Some(&Value::Concrete(ConcreteValue::StringList(vec![
                 "repo:foo:*".into()
@@ -13906,7 +13931,7 @@ mod tests {
             )])),
         )])];
         canonicalize_resources_with_schemas(&mut resources, &registry).unwrap();
-        assert_eq!(
+        crate::assert_differ_eq!(
             resources[0].attributes.get("subject"),
             Some(&Value::Concrete(ConcreteValue::StringList(vec![
                 "repo:foo:*".into()
@@ -13923,7 +13948,7 @@ mod tests {
             Value::Concrete(ConcreteValue::String("x".into())),
         )])];
         canonicalize_resources_with_schemas(&mut resources, &registry).unwrap();
-        assert_eq!(
+        crate::assert_differ_eq!(
             resources[0].attributes.get("subject"),
             Some(&Value::Concrete(ConcreteValue::String("x".into())))
         );
@@ -13942,7 +13967,7 @@ mod tests {
             ("name", Value::Concrete(ConcreteValue::String("p1".into()))),
         ])];
         canonicalize_resources_with_schemas(&mut resources, &registry).unwrap();
-        assert_eq!(
+        crate::assert_differ_eq!(
             resources[0].attributes.get("name"),
             Some(&Value::Concrete(ConcreteValue::String("p1".into())))
         );
@@ -13966,7 +13991,7 @@ mod tests {
         )])];
         canonicalize_resources_with_schemas(&mut a, &registry).unwrap();
         canonicalize_resources_with_schemas(&mut b, &registry).unwrap();
-        assert_eq!(a[0].attributes, b[0].attributes);
+        crate::assert_differ_eq!(a[0].attributes, b[0].attributes);
     }
 
     // ---- canonicalize_data_sources_with_schemas tests (carina#3181, #3740) ----
@@ -14010,7 +14035,7 @@ mod tests {
 
         canonicalize_data_sources_with_schemas(&mut data_sources, &registry).unwrap();
 
-        assert_eq!(
+        crate::assert_differ_eq!(
             data_sources[0].attributes["subject"],
             Value::Concrete(ConcreteValue::StringList(vec!["repo:foo:*".into()])),
             "carina#3740: data-source attributes must use the shared structural walk"
@@ -14064,7 +14089,7 @@ mod tests {
             }
             crate::resource::Current::MissingIdentifier(state) => state.state(),
         };
-        assert_eq!(
+        crate::assert_differ_eq!(
             state.attributes.get("subject"),
             Some(
                 &(Value::Concrete(ConcreteValue::StringList(vec!["repo:foo:*".into()])))
@@ -14096,7 +14121,7 @@ mod tests {
             }
             crate::resource::Current::MissingIdentifier(state) => state.state(),
         };
-        assert_eq!(
+        crate::assert_differ_eq!(
             state.attributes.get("subject"),
             Some(
                 &(Value::Concrete(ConcreteValue::StringList(vec!["repo:foo:*".into()])))
@@ -14132,8 +14157,9 @@ mod tests {
             }
             crate::resource::Current::MissingIdentifier(state) => state.state(),
         };
-        assert_eq!(
-            state.attributes["subject"], secret_hash,
+        crate::assert_differ_eq!(
+            state.attributes["subject"],
+            secret_hash,
             "carina#3740: a current-state secret hash is an opaque scalar sentinel, never a list"
         );
     }
@@ -14159,7 +14185,7 @@ mod tests {
             }
             crate::resource::Current::MissingIdentifier(state) => state.state(),
         };
-        assert_eq!(
+        crate::assert_differ_eq!(
             state.attributes.get("subject"),
             Some(&(Value::Concrete(ConcreteValue::String("x".into()))).to_snapshot())
         );
@@ -14200,7 +14226,7 @@ mod tests {
             }
             crate::resource::Current::MissingIdentifier(state) => state.state(),
         };
-        assert_eq!(
+        crate::assert_differ_eq!(
             resources[0]
                 .attributes
                 .get("subject")
@@ -14367,12 +14393,12 @@ mod tests {
             );
             Value::Concrete(ConcreteValue::Map(m))
         };
-        assert_eq!(resources[0].attributes.get("principal"), Some(&expected));
-        assert_eq!(
+        crate::assert_differ_eq!(resources[0].attributes.get("principal"), Some(&expected));
+        crate::assert_differ_eq!(
             state.attributes.get("principal"),
             Some(&(expected).to_snapshot())
         );
-        assert_eq!(
+        crate::assert_differ_eq!(
             resources[0]
                 .attributes
                 .get("principal")
@@ -14832,8 +14858,8 @@ mod tests {
             panic!("expected deferred create")
         };
         let output = &payload.template;
-        assert_eq!(output.as_ref(), &template.clone().into_compiled());
-        assert_eq!(output.attributes().get("identifier"), Some(&display_only),);
+        crate::assert_differ_eq!(output.as_ref(), &template.clone().into_compiled());
+        crate::assert_differ_eq!(output.attributes().get("identifier"), Some(&display_only),);
     }
 
     fn replacement_plan_with_previous_attributes(
@@ -14892,7 +14918,7 @@ mod tests {
 
         let redacted = redact_secrets_in_plan(&plan).expect("plan redaction succeeds");
 
-        assert_eq!(redacted.replace_display, expected);
+        crate::assert_differ_eq!(redacted.replace_display, expected);
     }
 
     #[test]
@@ -14976,7 +15002,7 @@ mod tests {
             assert!(!saved.replacement_inputs.old_instances.is_empty());
             for old in &saved.replacement_inputs.old_instances {
                 assert!(contains_redacted_secret(&old.attributes["settings"]));
-                assert_eq!(old.attributes["ordinary"], public.to_snapshot());
+                crate::assert_differ_eq!(old.attributes["ordinary"], public.to_snapshot());
             }
             assert!(contains_redacted_secret(
                 &saved.replace_display[0].previous_attributes["settings"]

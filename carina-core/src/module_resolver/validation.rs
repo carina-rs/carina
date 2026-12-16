@@ -1,5 +1,6 @@
 //! Expression evaluator for module `validation` and `require` blocks.
 
+use crate::resource::DifferEq;
 use std::cmp::Ordering;
 use std::collections::{BTreeSet, HashMap};
 use std::fmt;
@@ -250,7 +251,7 @@ impl<'a, P: PlaceholderKind, B: BindingAddress> ModuleConstraints<'a, P, B> {
 
 /// One authored module constraint together with its evaluation at the current
 /// resolution boundary.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct EvaluatedModuleConstraint<
     P: PlaceholderKind = NoPlaceholder,
     B: BindingAddress = AbsoluteBindingAddress,
@@ -1212,7 +1213,11 @@ fn compare_values<P: PlaceholderKind, B: BindingAddress>(
             Value::Concrete(ConcreteValue::StringList(_)),
         )
         | (Value::Concrete(ConcreteValue::Map(_)), Value::Concrete(ConcreteValue::Map(_))) => {
-            compare_equality(left, op, right, "collections")
+            match op {
+                CompareOp::Eq => Ok(left.differ_eq(right)),
+                CompareOp::Ne => Ok(!left.differ_eq(right)),
+                _ => Err("collections only support == and != comparisons".into()),
+            }
         }
         _ => Err(format!(
             "cannot compare {} with {}",

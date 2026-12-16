@@ -1,5 +1,6 @@
 //! Validation utilities for resources and modules
 
+use crate::resource::SameContent;
 use crate::resource::{DiagnosticPath, DiagnosticScope, InsideSecret, SecretDiagnosticError};
 pub use crate::schema::value_validation::{
     SymbolicDiagnosticCoverage, SymbolicFinding, SymbolicFindingOrigin,
@@ -6262,7 +6263,7 @@ where
                 value: source,
                 declared_type,
             } => {
-                if source.as_ref().as_value() != value {
+                if !source.as_ref().as_value().same_content(value) {
                     return None;
                 }
                 let RefType::Typed(source) = bindings.ref_type(source_path) else { return None; };
@@ -10857,7 +10858,7 @@ pub fn merge_module_call_findings(
 /// display snapshot from being passed to the post-apply writeback boundary.
 /// The checked upstream snapshot travels with the proof, so post-apply
 /// resolution cannot omit it or substitute a separately loaded snapshot.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct ExportsCheckedPreApply<
     E,
     P: PlaceholderKind = crate::resource::NoPlaceholder,

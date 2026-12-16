@@ -43,7 +43,7 @@ mod tests {
             ])),
         ];
         let result = evaluate_builtin("concat", &args).unwrap();
-        assert_eq!(
+        crate::assert_differ_eq!(
             result,
             Value::Concrete(ConcreteValue::List(vec![
                 Value::Concrete(ConcreteValue::Int(1)),
@@ -67,7 +67,7 @@ mod tests {
             ])),
         ];
         let result = evaluate_builtin("concat", &args).unwrap();
-        assert_eq!(
+        crate::assert_differ_eq!(
             result,
             Value::Concrete(ConcreteValue::List(vec![
                 Value::Concrete(ConcreteValue::String("a".into())),
@@ -90,7 +90,7 @@ mod tests {
             ])),
         ];
         let result = evaluate_builtin("concat", &args).unwrap();
-        assert_eq!(
+        crate::assert_differ_eq!(
             result,
             Value::Concrete(ConcreteValue::List(vec![
                 Value::Concrete(ConcreteValue::Int(1)),
@@ -111,7 +111,7 @@ mod tests {
             ])),
         ];
         let result = evaluate_builtin("concat", &args).unwrap();
-        assert_eq!(
+        crate::assert_differ_eq!(
             result,
             Value::Concrete(ConcreteValue::List(vec![
                 Value::Concrete(ConcreteValue::Int(1)),
@@ -131,7 +131,7 @@ mod tests {
             Value::Concrete(ConcreteValue::List(vec![])),
         ];
         let result = evaluate_builtin("concat", &args).unwrap();
-        assert_eq!(
+        crate::assert_differ_eq!(
             result,
             Value::Concrete(ConcreteValue::List(vec![
                 Value::Concrete(ConcreteValue::Int(1)),
@@ -147,7 +147,7 @@ mod tests {
             Value::Concrete(ConcreteValue::List(vec![])),
         ];
         let result = evaluate_builtin("concat", &args).unwrap();
-        assert_eq!(result, Value::Concrete(ConcreteValue::List(vec![])));
+        crate::assert_differ_eq!(result, Value::Concrete(ConcreteValue::List(vec![])));
     }
 
     #[test]

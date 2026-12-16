@@ -67,7 +67,7 @@ use crate::provider::{
     merge_default_tags,
 };
 use crate::provider_text::{TextState, Unbound};
-use crate::resource::unchanged::UnchangedSnapshot;
+use crate::resource::SameContent;
 use crate::resource::{
     ConcreteValue, DeferredValue, ModuleSource, Resource, ResourceId, State,
     UnexpandedDependencyFields, Value, value_contains_unknown,
@@ -81,7 +81,7 @@ use crate::schema::SchemaRegistry;
 /// snapshots at the wiring boundary, and provider normalizers are rejected if
 /// they introduce one again. Consequently every schema-known map behind this
 /// wrapper uses canonical attribute names.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct NormalizedResource<S = ModuleSource, D = UnexpandedDependencyFields>(
     Resource<S, crate::resource::NoPlaceholder, crate::resource::AbsoluteBindingAddress, D>,
 );
@@ -302,8 +302,7 @@ impl<'a> SecretRestoration<'a> {
         // A transformed/reordered result carries no correspondence. Compare
         // complete plaintext once, never again at each recursive child.
         let changed = source.values().any(crate::value::contains_secret)
-            && UnchangedSnapshot::attributes(&plaintext_attributes(source))
-                != UnchangedSnapshot::attributes(&plaintext_attributes(target));
+            && !plaintext_attributes(source).same_content(&plaintext_attributes(target));
         if changed {
             Self::Changed(target)
         } else {
@@ -734,18 +733,18 @@ mod correspondence_tests {
             "unchanged Unknown name must stay bare, never Secret: {:?}",
             target["name"],
         );
-        assert_eq!(target["comment"], source["comment"], "public sibling");
+        crate::assert_differ_eq!(target["comment"], source["comment"], "public sibling");
         let Value::Concrete(ConcreteValue::Map(tags)) = &target["tags"] else {
             panic!("tags container must stay public: {:?}", target["tags"]);
         };
-        assert_eq!(
+        crate::assert_differ_eq!(
             tags["Purpose"],
             Value::Concrete(ConcreteValue::String("p".into())),
         );
         assert!(matches!(
             &tags["SecretTag"],
             Value::Deferred(DeferredValue::Secret(payload))
-                if payload.expose_plaintext() == &Value::Concrete(ConcreteValue::String("issue-4745-secret-plaintext".into()))
+                if crate::resource::DifferEq::differ_eq(&(payload.expose_plaintext()), &(&Value::Concrete(ConcreteValue::String("issue-4745-secret-plaintext".into()))))
         ));
     }
 
@@ -795,8 +794,8 @@ mod correspondence_tests {
             &items[0],
             Value::Deferred(DeferredValue::Unknown(ApplyTimeUnknown::PendingPrefixName(actual))) if actual == &pending
         ));
-        assert_eq!(items[1], public, "public list sibling");
-        assert_eq!(items[2], secret, "only the secret list leaf is restored");
+        crate::assert_differ_eq!(items[1], public, "public list sibling");
+        crate::assert_differ_eq!(items[2], secret, "only the secret list leaf is restored");
     }
 
     #[test]
@@ -832,9 +831,10 @@ mod correspondence_tests {
             &tags["Pending"],
             Value::Deferred(DeferredValue::Unknown(ApplyTimeUnknown::PendingPrefixName(actual))) if actual == &pending
         ));
-        assert_eq!(tags["Purpose"], public, "public map sibling");
-        assert_eq!(
-            tags["SecretTag"], secret,
+        crate::assert_differ_eq!(tags["Purpose"], public, "public map sibling");
+        crate::assert_differ_eq!(
+            tags["SecretTag"],
+            secret,
             "only the secret map leaf is restored"
         );
     }
@@ -862,7 +862,7 @@ mod correspondence_tests {
             let mut restored = RestoredSecrets::default();
             restored.restore_attributes(&sources, &mut targets);
             let work = SECRET_RESTORATION_WORK.replace(None).unwrap();
-            assert_eq!(targets, sources, "annotations must be restored exactly");
+            crate::assert_differ_eq!(targets, sources, "annotations must be restored exactly");
             assert!(
                 work <= (DEPTH + 3) * 4,
                 "{container}: {work} plaintext node visits for depth {DEPTH}"
@@ -891,7 +891,7 @@ mod correspondence_tests {
             target["objects"],
             Value::Deferred(DeferredValue::Secret(_))
         ));
-        assert_eq!(
+        crate::assert_differ_eq!(
             unwrap_secret(&source["objects"]),
             unwrap_secret(&target["objects"])
         );

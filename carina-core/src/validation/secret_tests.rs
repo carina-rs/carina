@@ -420,7 +420,7 @@ fn secret_origin_4275_intrinsic_can_be_shadowed_by_an_ordinary_closure() {
             "let secret = replace(\"-\", \"_\")\nlet value = {expression}\n"
         ))
         .unwrap();
-        assert_eq!(
+        crate::assert_differ_eq!(
             parsed.variables["value"].as_value(),
             crate::resource::PublicValue::admit(AuthoredValue::Concrete(
                 crate::resource::ConcreteValue::String("private_a".into())

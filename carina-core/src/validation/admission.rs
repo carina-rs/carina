@@ -551,7 +551,7 @@ impl<K: AssignmentKind> Destination<K> {
 ///     Candidate::validation_classified(value, None, provider, proof);
 /// }
 /// ```
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct Candidate<P: PlaceholderKind = NoPlaceholder, B: BindingAddress = AbsoluteBindingAddress>
 {
     value: Value<P, B>,
@@ -935,11 +935,7 @@ impl<K: DestinationKind, P: PlaceholderKind, B: BindingAddress> std::fmt::Debug
             .finish()
     }
 }
-impl<K: DestinationKind, P: PlaceholderKind, B: BindingAddress> PartialEq for PlacedValue<K, P, B> {
-    fn eq(&self, other: &Self) -> bool {
-        self.inner.destination == other.inner.destination && self.inner.value == other.inner.value
-    }
-}
+
 impl<K: DestinationKind, P: PlaceholderKind, B: BindingAddress> PlacedValue<K, P, B> {
     fn admitted(
         destination: &Destination<K>,
@@ -964,7 +960,7 @@ impl<K: DestinationKind, P: PlaceholderKind, B: BindingAddress> PlacedValue<K, P
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct PendingAdmission<
     K: AssignmentKind,
     P: PlaceholderKind = NoPlaceholder,
@@ -973,14 +969,14 @@ pub struct PendingAdmission<
     destination: Destination<K>,
     inner: Box<PendingCandidate<K, P, B>>,
 }
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 struct PendingCandidate<K: AssignmentKind, P: PlaceholderKind, B: BindingAddress> {
     findings: crate::schema::ValueValidationFindings,
     candidate: Candidate<P, B>,
     assignment: AssignmentVerdict<K>,
     sites: Vec<PendingSite<B>>,
 }
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub enum Admission<
     K: AssignmentKind,
     P: PlaceholderKind = NoPlaceholder,

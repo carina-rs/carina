@@ -399,7 +399,7 @@ let selected_read = if enabled { read mock.test.Lookup { name = 'then read' } } 
             ..
         }
     ));
-    assert_eq!(unlocated.compositions, expanded.compositions);
+    carina_core::assert_differ_eq!(unlocated.compositions, expanded.compositions);
     Ok(())
 }
 
@@ -512,8 +512,8 @@ fn declaration_provenance_is_semantically_neutral_and_not_serialized()
         .into_iter()
         .map(|(_, file)| file.into_inner())
         .collect();
-    assert_eq!(parsed[0].resources, parsed[1].resources);
-    assert_eq!(parsed[0].data_sources, parsed[1].data_sources);
+    carina_core::assert_differ_eq!(parsed[0].resources, parsed[1].resources);
+    carina_core::assert_differ_eq!(parsed[0].data_sources, parsed[1].data_sources);
     let mut hashes = Vec::new();
     for file in &parsed {
         let mut hasher = DefaultHasher::new();

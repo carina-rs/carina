@@ -500,7 +500,7 @@ fn single_reference_integer_interpolation_checks_resolved_string_constraints() {
             crate::resolver::resolve_ref_value_with_config(&authored, &bindings, session)
         })
         .unwrap();
-        assert_eq!(
+        crate::assert_differ_eq!(
             resolved,
             RuntimeValue::Concrete(RuntimeConcreteValue::String(port.to_string().into()))
         );
@@ -835,7 +835,7 @@ fn authored_expression_judgement_does_not_evaluate_lazy_or_secret_values() {
             "{:?}",
             report.inference_findings()
         );
-        assert_eq!(
+        crate::assert_differ_eq!(
             parsed.variables["result"].as_value(),
             crate::resource::PublicValue::admit(Value::Concrete(ConcreteValue::String(
                 "present".into()
@@ -3892,7 +3892,7 @@ fn postfix_and_path_access_report_the_same_unknown_struct_field() {
                     .expect("reference access canonicalizes")
             });
 
-    assert_eq!(postfix_value, path_value);
+    crate::assert_differ_eq!(postfix_value, path_value);
 
     let (path_parsed, schemas) =
         postfix_access_validation_fixture(path_value, PatternAttributeType::string());
@@ -3927,7 +3927,7 @@ fn parenthesized_for_address_reports_the_same_unknown_field_as_direct_path() {
         .iter()
         .find(|resource| resource.id.resource_type == "test.Consumer")
         .expect("consumer");
-    assert_eq!(consumer.get_attr("direct"), consumer.get_attr("grouped"));
+    crate::assert_differ_eq!(consumer.get_attr("direct"), consumer.get_attr("grouped"));
 
     let mut schemas = SchemaRegistry::new();
     schemas.insert(
@@ -8570,7 +8570,7 @@ fn pre_apply_export_check_retains_expression_for_post_apply_resolution() {
             )
         })
         .expect("pre-apply export check");
-    assert_eq!(
+    crate::assert_differ_eq!(
         pre_apply.display_values()[0]
             .value
             .as_ref()
@@ -8593,7 +8593,7 @@ fn pre_apply_export_check_retains_expression_for_post_apply_resolution() {
             )
         })
         .expect("post-apply export resolution");
-    assert_eq!(
+    crate::assert_differ_eq!(
         post_apply.as_slice()[0]
             .value
             .as_ref()
@@ -8707,7 +8707,7 @@ fn post_apply_export_resolution_retains_checked_upstreams_and_refreshes_locals()
         .expect("post-apply export resolution");
         assert_eq!(resolved.as_slice().len(), exports.len());
         for (param, expected) in resolved.iter().zip(["new-local", "k-1", "k-1-new-local"]) {
-            assert_eq!(
+            crate::assert_differ_eq!(
                 param.value.as_ref().map(|value| value.as_value()),
                 Some(&string(expected))
             );

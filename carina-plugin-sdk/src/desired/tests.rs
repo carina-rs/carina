@@ -148,7 +148,7 @@ fn assert_structure(left: &Value, right: &Value) {
                 assert_structure(value, &right[key]);
             }
         }
-        _ => assert_eq!(left, right),
+        _ => carina_core::assert_differ_eq!(left, right),
     }
 }
 

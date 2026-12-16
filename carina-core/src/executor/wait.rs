@@ -1456,7 +1456,7 @@ mod tests {
         let WaitOutcome::Satisfied { state } = result else {
             panic!("expected satisfied wait, got {result:?}");
         };
-        assert_eq!(
+        crate::assert_differ_eq!(
             state.attributes.get("status"),
             Some(&Value::Concrete(ConcreteValue::String("ISSUED".into())))
         );
@@ -1517,7 +1517,7 @@ mod tests {
         };
         assert_eq!(elapsed, Duration::from_millis(10));
         assert_eq!(provider.read_count(), 6);
-        assert_eq!(
+        crate::assert_differ_eq!(
             last_attrs.get("status"),
             Some(&Value::Concrete(ConcreteValue::String(
                 "PENDING_VALIDATION".into()

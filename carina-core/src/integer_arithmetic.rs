@@ -244,6 +244,27 @@ pub struct ValidatedIntegerExpr<
     operator_span: IntegerOperatorSpan,
 }
 
+impl<P: ValueKind, B: BindingAddress> crate::resource::DifferEq for ValidatedIntegerExpr<P, B> {
+    fn differ_eq(&self, other: &Self) -> bool {
+        let Self {
+            lhs: left_lhs,
+            op: left_op,
+            rhs: left_rhs,
+            operator_span: left_operator_span,
+        } = self;
+        let Self {
+            lhs: right_lhs,
+            op: right_op,
+            rhs: right_rhs,
+            operator_span: right_operator_span,
+        } = other;
+        crate::resource::DifferEq::differ_eq(left_lhs, right_lhs)
+            && left_op == right_op
+            && crate::resource::DifferEq::differ_eq(left_rhs, right_rhs)
+            && left_operator_span == right_operator_span
+    }
+}
+
 impl<P: ValueKind, B: BindingAddress> ValidatedIntegerExpr<P, B> {
     pub fn new(
         lhs: Value<P, B>,
@@ -618,24 +639,6 @@ impl crate::resource::InsideSecret for IntegerExpressionError {
     }
 }
 
-impl<P: ValueKind, B: BindingAddress> PartialEq for ValidatedIntegerExpr<P, B> {
-    fn eq(&self, other: &Self) -> bool {
-        let Self {
-            lhs: a,
-            op: ao,
-            rhs: ar,
-            operator_span: asp,
-        } = self;
-        let Self {
-            lhs: b,
-            op: bo,
-            rhs: br,
-            operator_span: bsp,
-        } = other;
-        a == b && ao == bo && ar == br && asp == bsp
-    }
-}
-
 #[cfg(feature = "test-utils")]
 impl<P: ValueShape, B: BindingAddress> ValidatedIntegerExpr<P, B> {
     pub(crate) fn visit_storage<'a>(&'a self, mut visit: impl FnMut(&'a Value<P, B>)) {
@@ -817,7 +820,7 @@ mod tests {
             Value::Deferred(DeferredValue::ResourceRef {
                 path: AccessPath::new("source", "seconds"),
             });
-        assert_eq!(
+        crate::assert_differ_eq!(
             evaluate_integer_values(
                 reference,
                 IntegerOp::Divide,

@@ -117,7 +117,7 @@ fn resolution_preserves_values_and_locations() {
     let tree = AnalysisTree::try_from_file(&parsed).unwrap();
     crate::validation::deferred_types::with_session_for_test(&config, |session| {
         let resolved = resolve_resource_refs_from_analysis(&tree, session).unwrap();
-        assert_eq!(
+        crate::assert_differ_eq!(
             resolved.resources[0].attributes["name"],
             crate::resource::Value::Concrete(crate::resource::ConcreteValue::String(
                 "ready".into()
@@ -155,7 +155,7 @@ fn type_resolution_preserves_parameter_types() {
         assert_eq!(resolved.arguments[0].static_type, TypeExpr::String);
         assert_eq!(resolved.arguments[1].name, "count");
         assert_eq!(resolved.arguments[1].static_type, TypeExpr::Int);
-        assert_eq!(
+        crate::assert_differ_eq!(
             resolved.arguments[1]
                 .default
                 .as_ref()

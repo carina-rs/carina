@@ -116,7 +116,7 @@ impl ReplacementLineage {
 }
 
 /// Unadmitted intent. Changing a request never grants create-first permission.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReplacementRequest<T> {
     /// Desired target, still an unchosen template for deferred replacements.
     pub template: T,
@@ -125,6 +125,27 @@ pub struct ReplacementRequest<T> {
     required_by: Option<Dependents>,
     #[serde(skip)]
     stage: ReplacementStage,
+}
+
+impl<T: crate::resource::DifferEq> crate::resource::DifferEq for ReplacementRequest<T> {
+    fn differ_eq(&self, other: &Self) -> bool {
+        let Self {
+            template: left_template,
+            deletes: left_deletes,
+            required_by: left_required_by,
+            stage: left_stage,
+        } = self;
+        let Self {
+            template: right_template,
+            deletes: right_deletes,
+            required_by: right_required_by,
+            stage: right_stage,
+        } = other;
+        crate::resource::DifferEq::differ_eq(left_template, right_template)
+            && crate::resource::DifferEq::differ_eq(left_deletes, right_deletes)
+            && left_required_by == right_required_by
+            && left_stage == right_stage
+    }
 }
 
 /// A continuation retains the request already issued to the provider.
@@ -209,7 +230,7 @@ enum Admitted<T> {
 ///     (create, delete)
 /// }
 /// ```
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct CheckedReplacement<T> {
     admitted: Admitted<T>,
     old_instances: NonEmptyDeletes,
@@ -554,12 +575,12 @@ pub struct AdmittedReplacementEffects<
 /// Historical generation snapshots survive independently of display rows.
 /// Historical values are keyed by the entire provider generation, never by
 /// the desired target or by the current row's address alone.
-#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub(crate) struct ReplacementInputs {
     pub(crate) old_instances: Vec<OldInstanceSnapshot>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct OldInstanceSnapshot {
     pub(crate) instance: DeletedInstanceKey,
     pub(crate) attributes: BTreeMap<String, SnapshotValue>,
@@ -1434,7 +1455,7 @@ mod tests {
                     serde_json::json!({"String":"stable"})
                 }
             );
-            assert_eq!(target.get_attr("comment"), Some(&string("other-fixed")));
+            crate::assert_differ_eq!(target.get_attr("comment"), Some(&string("other-fixed")));
         }
     }
 
@@ -1578,7 +1599,7 @@ mod tests {
         let schemas = registry(UniqueNameSpec::Attribute("name".into()));
         let checked = resolve_replacement(fixture(false), &schemas).unwrap();
         assert!(!checked.is_create_first());
-        assert_eq!(checked.target().get_attr("name"), Some(&string("stable")));
+        crate::assert_differ_eq!(checked.target().get_attr("name"), Some(&string("stable")));
         for prefix in [false, true] {
             let request = fixture(true).map_target(|target| {
                 let mut resource = target.as_resource().clone();
@@ -1611,13 +1632,13 @@ mod tests {
             resolve_replacement(request, &registry(UniqueNameSpec::Attribute("name".into())))
                 .unwrap();
         assert!(checked.is_create_first());
-        assert_eq!(checked.target(), &target);
+        crate::assert_differ_eq!(checked.target(), &target);
         let checked = resolve_replacement(
             checked.into_request(),
             &registry(UniqueNameSpec::Attribute("name".into())),
         )
         .unwrap();
-        assert_eq!(checked.target(), &target);
+        crate::assert_differ_eq!(checked.target(), &target);
     }
 
     fn issue_4418_consumer(identity: &str, dependencies: &[ResolvedResourceId]) -> Effect {
@@ -1725,7 +1746,7 @@ mod tests {
                         one.clone().into_scheduling(),
                         many.clone().into_scheduling()
                     );
-                    assert_eq!(
+                    crate::assert_differ_eq!(
                         one.into_effects(Default::default()),
                         many.into_effects(Default::default())
                     );
@@ -2054,8 +2075,8 @@ mod tests {
         let Effect::DeferredReplace(payload) = &restored.effects()[0] else {
             panic!("expected deferred replacement");
         };
-        assert_eq!(payload.deletes[0].previous_attributes, current.attributes);
-        assert_eq!(
+        crate::assert_differ_eq!(payload.deletes[0].previous_attributes, current.attributes);
+        crate::assert_differ_eq!(
             payload.deletes[1].previous_attributes,
             deposed_guide.attributes
         );
@@ -2165,15 +2186,15 @@ mod tests {
             plan.prepare_replacements(&schemas).unwrap();
             let admitted = plan.admit_replacement_effects(&schemas).unwrap();
             assert_eq!(admitted.writeback()[0].old_instances().len(), 2);
-            assert_eq!(admitted.writeback()[0].old_instances()[1], deposed);
-            assert_eq!(admitted.effects()[2], deposed.to_delete_effect());
+            crate::assert_differ_eq!(admitted.writeback()[0].old_instances()[1], deposed);
+            crate::assert_differ_eq!(admitted.effects()[2], deposed.to_delete_effect());
             let graph = admitted.dependency_analysis(std::iter::empty()).unwrap();
             assert!(graph.deps_of(2).unwrap().contains(&3));
             let wire: crate::plan::UnresolvedSavedPlan =
                 serde_json::from_value(serde_json::to_value(plan.to_snapshot()).unwrap()).unwrap();
             let loaded = wire.resolve_with_schemas(&schemas).unwrap();
             let loaded = loaded.admit_replacement_effects(&schemas).unwrap();
-            assert_eq!(loaded.writeback()[0].old_instances()[1], deposed);
+            crate::assert_differ_eq!(loaded.writeback()[0].old_instances()[1], deposed);
             assert_eq!(
                 loaded.effects()[3].resource_id(),
                 admitted.effects()[3].resource_id()
@@ -2367,19 +2388,19 @@ mod tests {
             }
             let admitted = admitted.unwrap();
             let replacement = &admitted.writeback()[0];
-            assert_eq!(
+            crate::assert_differ_eq!(
                 replacement.old_instances()[0].previous_attributes["name"],
                 string("current-B")
             );
-            assert_eq!(
+            crate::assert_differ_eq!(
                 replacement.old_instances()[1].previous_attributes["name"],
                 string("stable")
             );
             let readmitted = admitted
                 .with_materialized(Vec::new(), Vec::new(), &schemas)
                 .unwrap();
-            assert_eq!(readmitted.effects(), admitted.effects());
-            assert_eq!(
+            crate::assert_differ_eq!(readmitted.effects(), admitted.effects());
+            crate::assert_differ_eq!(
                 readmitted.writeback()[0].old_instances(),
                 replacement.old_instances()
             );
@@ -2401,7 +2422,7 @@ mod tests {
         deposed.identifier = crate::effect::fixture_applied_identifier("deposed-A");
         deposed.previous_attributes = BTreeMap::from([("name".into(), string("stable"))]);
         let checked = resolve_replacement(request, &schemas).unwrap();
-        assert_eq!(checked.target().get_attr("name"), Some(&string("stable")));
+        crate::assert_differ_eq!(checked.target().get_attr("name"), Some(&string("stable")));
         let mut plan = crate::plan::Plan::new();
         plan.add_replacement(crate::plan::ReplacementGroup {
             replacement: checked,
@@ -2533,11 +2554,11 @@ mod tests {
         )
         .unwrap();
         assert!(redacted.contains_redacted_secret_placeholders());
-        assert_eq!(
+        crate::assert_differ_eq!(
             redacted.replacement_inputs.old_instances[0].attributes,
             current_guide.attributes
         );
-        assert_eq!(
+        crate::assert_differ_eq!(
             redacted.replacement_inputs.old_instances[1].attributes,
             deposed_guide.attributes
         );
@@ -2552,11 +2573,11 @@ mod tests {
             &HashMap::from([(id, current.clone())]),
         )
         .unwrap();
-        assert_eq!(
+        crate::assert_differ_eq!(
             restored.replacement_inputs.old_instances[0].attributes,
             current.attributes
         );
-        assert_eq!(
+        crate::assert_differ_eq!(
             restored.replacement_inputs.old_instances[1].attributes,
             deposed_guide.attributes
         );
@@ -2594,7 +2615,10 @@ mod tests {
                             admitted.target().resolved_id(),
                             admitted.old_instances()[0].id
                         );
-                        assert_eq!(admitted.target().get_attr("name"), Some(&string("stable")));
+                        crate::assert_differ_eq!(
+                            admitted.target().get_attr("name"),
+                            Some(&string("stable"))
+                        );
                     }
                 }
             }
@@ -2702,9 +2726,9 @@ mod tests {
         let Effect::Create(target) = &effects[0] else {
             unreachable!()
         };
-        assert_eq!(target, request.target());
+        crate::assert_differ_eq!(target, request.target());
         assert!(scheduling.is_create_first(&target.id));
-        assert_eq!(target.get_attr("name"), Some(&string("authored-new")));
+        crate::assert_differ_eq!(target.get_attr("name"), Some(&string("authored-new")));
     }
 
     #[test]
@@ -2916,8 +2940,8 @@ mod tests {
         let Effect::Create(prepared) = &admitted.effects()[0] else {
             unreachable!()
         };
-        assert_ne!(prepared.get_attr("name"), request.target().get_attr("name"));
-        assert_eq!(prepared.get_attr("name"), changed.target().get_attr("name"));
+        crate::assert_differ_ne!(prepared.get_attr("name"), request.target().get_attr("name"));
+        crate::assert_differ_eq!(prepared.get_attr("name"), changed.target().get_attr("name"));
 
         let checked =
             resolve_replacement(changed, &registry(UniqueNameSpec::Attribute("name".into())))
@@ -3265,8 +3289,8 @@ mod tests {
             let checked = resolve_replacement(request, &schemas).unwrap();
             let expected = checked.target().clone();
             let checked = resolve_replacement(checked.into_request(), &schemas).unwrap();
-            assert_eq!(checked.target(), &expected);
-            assert_eq!(checked.target().get_attr("name"), Some(&string("stable")));
+            crate::assert_differ_eq!(checked.target(), &expected);
+            crate::assert_differ_eq!(checked.target().get_attr("name"), Some(&string("stable")));
             let mut plan = crate::plan::Plan::new();
             plan.add_replacement(crate::plan::ReplacementGroup {
                 replacement: checked,
@@ -3283,7 +3307,7 @@ mod tests {
             let Effect::Create(target) = &prepared.effects()[0] else {
                 panic!("expected create");
             };
-            assert_eq!(target.get_attr("name"), Some(&string("stable")));
+            crate::assert_differ_eq!(target.get_attr("name"), Some(&string("stable")));
         }
     }
 
@@ -3336,7 +3360,7 @@ mod tests {
                 request.target().id.clone(),
                 persisted_identified_create(request.target()),
             )]));
-            assert_eq!(admitted.effects()[0], effects[0]);
+            crate::assert_differ_eq!(admitted.effects()[0], effects[0]);
             assert_eq!(admitted.writeback()[0].old_instances().len(), 1);
             let graph = admitted.dependency_analysis(std::iter::empty()).unwrap();
             assert!(graph.deps_of(delete).unwrap().contains(&0));
@@ -3383,7 +3407,7 @@ mod tests {
         let Effect::ResumeCreate { resource, .. } = &admitted.effects()[0] else {
             panic!("admission must retain the continuation");
         };
-        assert_eq!(
+        crate::assert_differ_eq!(
             resource.get_attr("name"),
             Some(&string("already-issued-name"))
         );
@@ -3393,7 +3417,7 @@ mod tests {
         }
         plan.prepare_replacements(&schemas).unwrap();
         let readmitted = plan.admit_replacement_effects(&schemas).unwrap();
-        assert_eq!(readmitted.effects()[0], admitted.effects()[0]);
+        crate::assert_differ_eq!(readmitted.effects()[0], admitted.effects()[0]);
     }
 
     #[test]

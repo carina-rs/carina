@@ -32,6 +32,7 @@ mod reference_visit;
 mod secret_diagnostic;
 mod secret_payload;
 pub(crate) mod unchanged;
+pub mod value_eq;
 pub use public_value::{PublicValue, SecretInPublicPosition};
 pub(crate) use reference_visit::ScopedResourceOrigin;
 pub use reference_visit::{
@@ -42,6 +43,7 @@ pub use secret_diagnostic::{
 };
 pub(crate) use secret_payload::SealedSecretReadResult;
 pub use secret_payload::{CollectionPayload, ProviderEnvSecret, SecretPayload, SecretReadResult};
+pub use value_eq::{DifferEq, SameContent};
 
 use std::borrow::Borrow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -879,7 +881,7 @@ impl Borrow<ResourceId> for ResolvedResourceId {
 /// let resource: &ResolvedResource = unimplemented!();
 /// let _ = &resource.as_inner().dependencies.value_bindings;
 /// ```
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(bound(
     serialize = "S: Serialize + Clone, P: ValueKind + Serialize, Directives<AbsoluteBindingAddress, P>: Serialize",
     deserialize = "S: Deserialize<'de>, P: ValueKind + Deserialize<'de>, Directives<AbsoluteBindingAddress, P>: Deserialize<'de>"
@@ -897,7 +899,39 @@ pub struct ResolvedResource<S = ModuleSource, P: ValueKind = NoPlaceholder> {
     value_dependency_reads: ResolvedDependencyReads,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+impl<S: PartialEq, P: ValueKind> crate::resource::DifferEq for ResolvedResource<S, P>
+where
+    Resource<S, P, AbsoluteBindingAddress, ()>: crate::resource::DifferEq,
+{
+    fn differ_eq(&self, other: &Self) -> bool {
+        let Self {
+            resource: left_resource,
+            value_dependencies: left_value_dependencies,
+            explicit_dependencies: left_explicit_dependencies,
+            persisted_value_destroy_dependencies: left_persisted_value_destroy_dependencies,
+            persisted_explicit_destroy_dependencies: left_persisted_explicit_destroy_dependencies,
+            value_dependency_reads: left_value_dependency_reads,
+        } = self;
+        let Self {
+            resource: right_resource,
+            value_dependencies: right_value_dependencies,
+            explicit_dependencies: right_explicit_dependencies,
+            persisted_value_destroy_dependencies: right_persisted_value_destroy_dependencies,
+            persisted_explicit_destroy_dependencies: right_persisted_explicit_destroy_dependencies,
+            value_dependency_reads: right_value_dependency_reads,
+        } = other;
+        crate::resource::DifferEq::differ_eq(left_resource, right_resource)
+            && left_value_dependencies == right_value_dependencies
+            && left_explicit_dependencies == right_explicit_dependencies
+            && left_persisted_value_destroy_dependencies
+                == right_persisted_value_destroy_dependencies
+            && left_persisted_explicit_destroy_dependencies
+                == right_persisted_explicit_destroy_dependencies
+            && left_value_dependency_reads == right_value_dependency_reads
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(bound(
     serialize = "S: Serialize, P: ValueKind + Serialize, Directives<AbsoluteBindingAddress, P>: Serialize",
     deserialize = "S: Deserialize<'de>, P: ValueKind + Deserialize<'de>, Directives<AbsoluteBindingAddress, P>: Deserialize<'de>"
@@ -928,7 +962,7 @@ struct ResolvedResourceWire<S, P: ValueKind> {
 
 /// Saved-plan resource whose identity and dependencies are resolved but whose
 /// authored `ignore_changes` paths still await fingerprint-checked schemas.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(bound(
     serialize = "S: Serialize, P: ValueKind + Serialize, Directives<AbsoluteBindingAddress, P>: Serialize",
     deserialize = "S: Deserialize<'de>, P: ValueKind + Deserialize<'de>, Directives<AbsoluteBindingAddress, P>: Deserialize<'de>"
@@ -2495,7 +2529,7 @@ pub enum AccessMissPolicy {
 /// Result of applying one path segment. The distinction lets reference
 /// resolution preserve the original `ResourceRef` when navigation itself is
 /// undecidable, without guessing from the returned `Value` shape.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub(crate) enum ValuePathSegmentResult<
     P: ValueKind = NoPlaceholder,
     B: BindingAddress = AbsoluteBindingAddress,
@@ -3190,6 +3224,229 @@ pub(crate) enum StructuralOperand<
     },
 }
 
+impl<P: ValueKind + Eq, B: BindingAddress> crate::resource::SameContent
+    for StructuralOperand<P, B>
+{
+    fn same_content(&self, other: &Self) -> bool {
+        match (self, other) {
+            (
+                Self::Value {
+                    value: left_value,
+                    access_base: left_access_base,
+                },
+                Self::Value {
+                    value: right_value,
+                    access_base: right_access_base,
+                },
+            ) => {
+                crate::resource::SameContent::same_content(left_value, right_value)
+                    && crate::resource::SameContent::same_content(
+                        left_access_base,
+                        right_access_base,
+                    )
+            }
+            (
+                Self::Handle {
+                    handle: left_handle,
+                    access_base: left_access_base,
+                },
+                Self::Handle {
+                    handle: right_handle,
+                    access_base: right_access_base,
+                },
+            ) => {
+                left_handle == right_handle
+                    && crate::resource::SameContent::same_content(
+                        left_access_base,
+                        right_access_base,
+                    )
+            }
+            (
+                Self::Parameter {
+                    name: left_name,
+                    access_base: left_access_base,
+                },
+                Self::Parameter {
+                    name: right_name,
+                    access_base: right_access_base,
+                },
+            ) => {
+                left_name == right_name
+                    && crate::resource::SameContent::same_content(
+                        left_access_base,
+                        right_access_base,
+                    )
+            }
+            (
+                Self::Value {
+                    value: _left_value,
+                    access_base: _left_access_base,
+                },
+                Self::Handle {
+                    handle: _right_handle,
+                    access_base: _right_access_base,
+                },
+            ) => false,
+            (
+                Self::Value {
+                    value: _left_value,
+                    access_base: _left_access_base,
+                },
+                Self::Parameter {
+                    name: _right_name,
+                    access_base: _right_access_base,
+                },
+            ) => false,
+            (
+                Self::Handle {
+                    handle: _left_handle,
+                    access_base: _left_access_base,
+                },
+                Self::Value {
+                    value: _right_value,
+                    access_base: _right_access_base,
+                },
+            ) => false,
+            (
+                Self::Handle {
+                    handle: _left_handle,
+                    access_base: _left_access_base,
+                },
+                Self::Parameter {
+                    name: _right_name,
+                    access_base: _right_access_base,
+                },
+            ) => false,
+            (
+                Self::Parameter {
+                    name: _left_name,
+                    access_base: _left_access_base,
+                },
+                Self::Value {
+                    value: _right_value,
+                    access_base: _right_access_base,
+                },
+            ) => false,
+            (
+                Self::Parameter {
+                    name: _left_name,
+                    access_base: _left_access_base,
+                },
+                Self::Handle {
+                    handle: _right_handle,
+                    access_base: _right_access_base,
+                },
+            ) => false,
+        }
+    }
+}
+
+impl<P: ValueKind, B: BindingAddress> crate::resource::DifferEq for StructuralOperand<P, B> {
+    fn differ_eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (
+                Self::Value {
+                    value: left_value,
+                    access_base: left_access_base,
+                },
+                Self::Value {
+                    value: right_value,
+                    access_base: right_access_base,
+                },
+            ) => {
+                crate::resource::DifferEq::differ_eq(left_value, right_value)
+                    && crate::resource::DifferEq::differ_eq(left_access_base, right_access_base)
+            }
+            (
+                Self::Handle {
+                    handle: left_handle,
+                    access_base: left_access_base,
+                },
+                Self::Handle {
+                    handle: right_handle,
+                    access_base: right_access_base,
+                },
+            ) => {
+                left_handle == right_handle
+                    && crate::resource::DifferEq::differ_eq(left_access_base, right_access_base)
+            }
+            (
+                Self::Parameter {
+                    name: left_name,
+                    access_base: left_access_base,
+                },
+                Self::Parameter {
+                    name: right_name,
+                    access_base: right_access_base,
+                },
+            ) => {
+                left_name == right_name
+                    && crate::resource::DifferEq::differ_eq(left_access_base, right_access_base)
+            }
+            (
+                Self::Value {
+                    value: _left_value,
+                    access_base: _left_access_base,
+                },
+                Self::Handle {
+                    handle: _right_handle,
+                    access_base: _right_access_base,
+                },
+            ) => false,
+            (
+                Self::Value {
+                    value: _left_value,
+                    access_base: _left_access_base,
+                },
+                Self::Parameter {
+                    name: _right_name,
+                    access_base: _right_access_base,
+                },
+            ) => false,
+            (
+                Self::Handle {
+                    handle: _left_handle,
+                    access_base: _left_access_base,
+                },
+                Self::Value {
+                    value: _right_value,
+                    access_base: _right_access_base,
+                },
+            ) => false,
+            (
+                Self::Handle {
+                    handle: _left_handle,
+                    access_base: _left_access_base,
+                },
+                Self::Parameter {
+                    name: _right_name,
+                    access_base: _right_access_base,
+                },
+            ) => false,
+            (
+                Self::Parameter {
+                    name: _left_name,
+                    access_base: _left_access_base,
+                },
+                Self::Value {
+                    value: _right_value,
+                    access_base: _right_access_base,
+                },
+            ) => false,
+            (
+                Self::Parameter {
+                    name: _left_name,
+                    access_base: _left_access_base,
+                },
+                Self::Handle {
+                    handle: _right_handle,
+                    access_base: _right_access_base,
+                },
+            ) => false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum StructuralOperandRef<
     'a,
@@ -3411,6 +3668,30 @@ pub struct FunctionArgument<
     B: BindingAddress = AbsoluteBindingAddress,
 > {
     operand: StructuralOperand<P, B>,
+}
+
+impl<P: ValueKind + Eq, B: BindingAddress> crate::resource::SameContent for FunctionArgument<P, B> {
+    fn same_content(&self, other: &Self) -> bool {
+        let Self {
+            operand: left_operand,
+        } = self;
+        let Self {
+            operand: right_operand,
+        } = other;
+        crate::resource::SameContent::same_content(left_operand, right_operand)
+    }
+}
+
+impl<P: ValueKind, B: BindingAddress> crate::resource::DifferEq for FunctionArgument<P, B> {
+    fn differ_eq(&self, other: &Self) -> bool {
+        let Self {
+            operand: left_operand,
+        } = self;
+        let Self {
+            operand: right_operand,
+        } = other;
+        crate::resource::DifferEq::differ_eq(left_operand, right_operand)
+    }
 }
 
 impl<P: ValueKind, B: BindingAddress> FunctionArgument<P, B> {
@@ -5940,13 +6221,8 @@ pub trait ValueKind: ValueShape + PartialEq + fmt::Display + serde::Serialize {
         base: Value<Self, B>,
     ) -> Result<Value<Self, B>, ValueAccessError>;
     /// Lifecycle settings follow the same authored-to-expanded phase as values.
-    type DirectiveBool<B: BindingAddress>: Clone + fmt::Debug + PartialEq + Default + Send + Sync;
-    type DirectivePreventDestroy<B: BindingAddress>: Clone
-        + fmt::Debug
-        + PartialEq
-        + Default
-        + Send
-        + Sync;
+    type DirectiveBool<B: BindingAddress>: Clone + fmt::Debug + Default + Send + Sync;
+    type DirectivePreventDestroy<B: BindingAddress>: Clone + fmt::Debug + Default + Send + Sync;
 
     fn rebind_directives<B: BindingAddress, C: BindingAddress>(
         directives: Directives<B, Self>,
@@ -6688,6 +6964,19 @@ pub enum InterpolationPart<
     Expr(Value<P, B>),
 }
 
+impl<P: ValueKind, B: BindingAddress> crate::resource::DifferEq for InterpolationPart<P, B> {
+    fn differ_eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Literal(left_0), Self::Literal(right_0)) => left_0 == right_0,
+            (Self::Expr(left_0), Self::Expr(right_0)) => {
+                crate::resource::DifferEq::differ_eq(left_0, right_0)
+            }
+            (Self::Literal(_left_0), Self::Expr(_right_0)) => false,
+            (Self::Expr(_left_0), Self::Literal(_right_0)) => false,
+        }
+    }
+}
+
 pub type AuthoredDeferredValue = DeferredValue<ParserPlaceholder, RelativeBindingName>;
 pub type ExpandedDeferredValue = DeferredValue<NoPlaceholder, AbsoluteBindingAddress>;
 pub type AuthoredInterpolationPart = InterpolationPart<ParserPlaceholder, RelativeBindingName>;
@@ -6986,144 +7275,6 @@ impl<P: ValueKind, B: BindingAddress> DeferredValue<P, B> {
             ),
             DeferredValue::Unknown(reason) => DeferredValue::Unknown(reason),
             DeferredValue::Placeholder(placeholder) => DeferredValue::Placeholder(placeholder),
-        }
-    }
-}
-
-/// `PartialEq` for `Value` is hand-rolled (not derived) to enforce one
-/// invariant the differ depends on: runtime **`Value::Unknown` is never equal
-/// to anything**, including another `Value::Unknown` with the same
-/// reason. An unresolved value is, by definition, unknown — two
-/// independently-unresolved attributes are not the "same value", so a
-/// derived `PartialEq` would silently suppress real diffs in
-/// `merge_lists_hashed` and `semantically_equal`. The parser-only module
-/// argument token is the sole exception: fixed-point directory parsing must
-/// be able to recognize the same lexical placeholder across passes, and it is
-/// always substituted before values reach the differ. See RFC #2371.
-impl<P: ValueKind + PartialEq, B: BindingAddress> PartialEq for Value<P, B> {
-    fn eq(&self, other: &Self) -> bool {
-        if let (Value::Deferred(left), Value::Deferred(right)) = (self, other)
-            && let (Some((left_name, left_args)), Some((right_name, right_args))) = (
-                left.as_function_call_parts(),
-                right.as_function_call_parts(),
-            )
-        {
-            return left_name == right_name && left_args == right_args;
-        }
-
-        match (self, other) {
-            (
-                Value::Deferred(DeferredValue::Placeholder(a)),
-                Value::Deferred(DeferredValue::Placeholder(b)),
-            ) if a.parser_token_eq(b) => true,
-            // Constraint: Unknown is never equal to anything.
-            (Value::Deferred(DeferredValue::Unknown(_)), _)
-            | (_, Value::Deferred(DeferredValue::Unknown(_)))
-            | (Value::Deferred(DeferredValue::Placeholder(_)), _)
-            | (_, Value::Deferred(DeferredValue::Placeholder(_))) => false,
-            (
-                Value::Concrete(ConcreteValue::String(a)),
-                Value::Concrete(ConcreteValue::String(b)),
-            ) => a == b,
-            // Generic value-tree equality keeps same-text compatibility
-            // between `EnumIdentifier` and `String`. Enum-sensitive consumers
-            // (schema-aware differ paths, rendering, alias resolution) match
-            // the variants directly and must not infer enum semantics from a
-            // String's text. This equality never strips a namespace or applies
-            // an alias. See carina#2986 Phase 5.
-            (
-                Value::Concrete(ConcreteValue::EnumIdentifier(a)),
-                Value::Concrete(ConcreteValue::EnumIdentifier(b)),
-            ) => a == b,
-            (
-                Value::Concrete(ConcreteValue::EnumIdentifier(a)),
-                Value::Concrete(ConcreteValue::String(b)),
-            ) => a.as_str() == b,
-            (
-                Value::Concrete(ConcreteValue::String(a)),
-                Value::Concrete(ConcreteValue::EnumIdentifier(b)),
-            ) => a == b.as_str(),
-            (
-                Value::Concrete(ConcreteValue::CanonicalEnum(a)),
-                Value::Concrete(ConcreteValue::CanonicalEnum(b)),
-            ) => a == b,
-            (Value::Concrete(ConcreteValue::Int(a)), Value::Concrete(ConcreteValue::Int(b))) => {
-                a == b
-            }
-            (
-                Value::Concrete(ConcreteValue::Float(a)),
-                Value::Concrete(ConcreteValue::Float(b)),
-            ) => a == b,
-            (Value::Concrete(ConcreteValue::Bool(a)), Value::Concrete(ConcreteValue::Bool(b))) => {
-                a == b
-            }
-            (
-                Value::Concrete(ConcreteValue::Duration(a)),
-                Value::Concrete(ConcreteValue::Duration(b)),
-            ) => a == b,
-            (Value::Concrete(ConcreteValue::List(a)), Value::Concrete(ConcreteValue::List(b))) => {
-                a == b
-            }
-            (
-                Value::Concrete(ConcreteValue::StringList(a)),
-                Value::Concrete(ConcreteValue::StringList(b)),
-            ) => a == b,
-            (Value::Concrete(ConcreteValue::Map(a)), Value::Concrete(ConcreteValue::Map(b))) => {
-                a == b
-            }
-            (
-                Value::Deferred(DeferredValue::ResourceRef { path: a }),
-                Value::Deferred(DeferredValue::ResourceRef { path: b }),
-            ) => a == b,
-            (
-                Value::Deferred(DeferredValue::BindingRef { binding: a }),
-                Value::Deferred(DeferredValue::BindingRef { binding: b }),
-            ) => a == b,
-            (
-                Value::Deferred(DeferredValue::Coalesce {
-                    value: av,
-                    default: ad,
-                }),
-                Value::Deferred(DeferredValue::Coalesce {
-                    value: bv,
-                    default: bd,
-                }),
-            ) => av == bv && ad == bd,
-            (
-                Value::Deferred(DeferredValue::ModuleIf(a)),
-                Value::Deferred(DeferredValue::ModuleIf(b)),
-            ) => a == b,
-            (
-                Value::Deferred(DeferredValue::IntegerArithmetic(a)),
-                Value::Deferred(DeferredValue::IntegerArithmetic(b)),
-            ) => a == b,
-            (
-                Value::Deferred(DeferredValue::Interpolation(a)),
-                Value::Deferred(DeferredValue::Interpolation(b)),
-            ) => a == b,
-            (
-                Value::Deferred(DeferredValue::ResolvedFunctionCall {
-                    function: af,
-                    args: aa,
-                    source_line: al,
-                    functions: _,
-                }),
-                Value::Deferred(DeferredValue::ResolvedFunctionCall {
-                    function: bf,
-                    args: ba,
-                    source_line: bl,
-                    functions: _,
-                }),
-            ) => af.name == bf.name && aa == ba && al == bl,
-            (
-                Value::Deferred(DeferredValue::Access(a)),
-                Value::Deferred(DeferredValue::Access(b)),
-            ) => a.base() == b.base() && a.step() == b.step(),
-            (
-                Value::Deferred(DeferredValue::Secret(a)),
-                Value::Deferred(DeferredValue::Secret(b)),
-            ) => a == b,
-            _ => false,
         }
     }
 }
@@ -7670,7 +7821,7 @@ impl<P: ValueKind, B: BindingAddress> Value<P, B> {
     /// Semantic equality: for Lists, compares as multisets (order-insensitive);
     /// for Maps, compares values recursively with semantic equality;
     /// for single-element List([Map]) vs Map, treats them as equivalent (bare struct);
-    /// for all other variants, falls back to PartialEq.
+    /// for all other variants, uses [`DifferEq`].
     pub fn semantically_equal(&self, other: &Value<P, B>) -> bool {
         comparison_work::visit();
         match (self, other) {
@@ -7680,7 +7831,7 @@ impl<P: ValueKind, B: BindingAddress> Value<P, B> {
             (Value::Concrete(ConcreteValue::Map(a)), Value::Concrete(ConcreteValue::Map(b))) => {
                 maps_semantically_equal(a, b)
             }
-            _ => self == other,
+            _ => self.differ_eq(other),
         }
     }
 
@@ -7811,7 +7962,7 @@ impl<P: ValueKind, B: BindingAddress> Value<P, B> {
                 // already separates `Unknown` from concrete variants;
                 // here we add the reason discriminant + payload so two
                 // structurally-identical `Unknown`s produce the same
-                // hash. Note: `PartialEq for Value` still returns
+                // hash. Note: `DifferEq for Value` still returns
                 // `false` between any two `Unknown`s (RFC #2371) — the
                 // `a == b ⇒ hash(a) == hash(b)` precondition only
                 // matters between concrete values.
@@ -8095,6 +8246,94 @@ pub struct Directives<B: BindingAddress = AbsoluteBindingAddress, P: ValueKind =
     /// routing land in Phase 3.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_instance: Option<String>,
+}
+
+impl<B: BindingAddress> crate::resource::DifferEq for Directives<B, ParserPlaceholder> {
+    fn differ_eq(&self, other: &Self) -> bool {
+        let Self {
+            force_delete: left_force_delete,
+            create_before_destroy: left_create_before_destroy,
+            prevent_destroy: left_prevent_destroy,
+            depends_on_diagnostic_sources: left_depends_on_diagnostic_sources,
+            ignore_changes: left_ignore_changes,
+            provider_instance: left_provider_instance,
+        } = self;
+        let Self {
+            force_delete: right_force_delete,
+            create_before_destroy: right_create_before_destroy,
+            prevent_destroy: right_prevent_destroy,
+            depends_on_diagnostic_sources: right_depends_on_diagnostic_sources,
+            ignore_changes: right_ignore_changes,
+            provider_instance: right_provider_instance,
+        } = other;
+        crate::resource::DifferEq::differ_eq(left_force_delete, right_force_delete)
+            && crate::resource::DifferEq::differ_eq(
+                left_create_before_destroy,
+                right_create_before_destroy,
+            )
+            && crate::resource::DifferEq::differ_eq(left_prevent_destroy, right_prevent_destroy)
+            && left_depends_on_diagnostic_sources == right_depends_on_diagnostic_sources
+            && left_ignore_changes == right_ignore_changes
+            && left_provider_instance == right_provider_instance
+    }
+}
+impl<B: BindingAddress> crate::resource::DifferEq for Directives<B, LoopSlot> {
+    fn differ_eq(&self, other: &Self) -> bool {
+        let Self {
+            force_delete: left_force_delete,
+            create_before_destroy: left_create_before_destroy,
+            prevent_destroy: left_prevent_destroy,
+            depends_on_diagnostic_sources: left_depends_on_diagnostic_sources,
+            ignore_changes: left_ignore_changes,
+            provider_instance: left_provider_instance,
+        } = self;
+        let Self {
+            force_delete: right_force_delete,
+            create_before_destroy: right_create_before_destroy,
+            prevent_destroy: right_prevent_destroy,
+            depends_on_diagnostic_sources: right_depends_on_diagnostic_sources,
+            ignore_changes: right_ignore_changes,
+            provider_instance: right_provider_instance,
+        } = other;
+        crate::resource::DifferEq::differ_eq(left_force_delete, right_force_delete)
+            && crate::resource::DifferEq::differ_eq(
+                left_create_before_destroy,
+                right_create_before_destroy,
+            )
+            && crate::resource::DifferEq::differ_eq(left_prevent_destroy, right_prevent_destroy)
+            && left_depends_on_diagnostic_sources == right_depends_on_diagnostic_sources
+            && left_ignore_changes == right_ignore_changes
+            && left_provider_instance == right_provider_instance
+    }
+}
+impl<B: BindingAddress> crate::resource::DifferEq for Directives<B, SnapshotLeaf<LoopSlot>> {
+    fn differ_eq(&self, other: &Self) -> bool {
+        let Self {
+            force_delete: left_force_delete,
+            create_before_destroy: left_create_before_destroy,
+            prevent_destroy: left_prevent_destroy,
+            depends_on_diagnostic_sources: left_depends_on_diagnostic_sources,
+            ignore_changes: left_ignore_changes,
+            provider_instance: left_provider_instance,
+        } = self;
+        let Self {
+            force_delete: right_force_delete,
+            create_before_destroy: right_create_before_destroy,
+            prevent_destroy: right_prevent_destroy,
+            depends_on_diagnostic_sources: right_depends_on_diagnostic_sources,
+            ignore_changes: right_ignore_changes,
+            provider_instance: right_provider_instance,
+        } = other;
+        crate::resource::DifferEq::differ_eq(left_force_delete, right_force_delete)
+            && crate::resource::DifferEq::differ_eq(
+                left_create_before_destroy,
+                right_create_before_destroy,
+            )
+            && crate::resource::DifferEq::differ_eq(left_prevent_destroy, right_prevent_destroy)
+            && left_depends_on_diagnostic_sources == right_depends_on_diagnostic_sources
+            && left_ignore_changes == right_ignore_changes
+            && left_provider_instance == right_provider_instance
+    }
 }
 
 /// Authored settings carry expressions, so consumers cannot read them as
@@ -8908,7 +9147,7 @@ impl DefaultTagKeys {
 /// use carina_core::resource::Resource;
 /// let _: Resource = serde_json::from_str("{}").unwrap();
 /// ```
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(bound(
     serialize = "S: Serialize, P: ValueKind + Serialize, B: BindingAddress + Serialize, D: Serialize, Directives<B, P>: Serialize",
     deserialize = "S: Deserialize<'de>, P: ValueKind + Deserialize<'de>, B: BindingAddress + Deserialize<'de>, D: Deserialize<'de>, Directives<B, P>: Deserialize<'de>"
@@ -8990,6 +9229,252 @@ pub struct Resource<
     /// Parser-owned declaration provenance; absent on programmatic/state nodes.
     #[serde(skip)]
     pub declaration: crate::parser::DeclarationProvenance,
+}
+
+impl<S: PartialEq, B: BindingAddress, D: PartialEq> crate::resource::DifferEq
+    for Resource<S, crate::resource::NoPlaceholder, B, D>
+{
+    fn differ_eq(&self, other: &Self) -> bool {
+        let Self {
+            id: left_id,
+            attributes: left_attributes,
+            authored_slots: left_authored_slots,
+            directives: left_directives,
+            resolved_ignore_changes: left_resolved_ignore_changes,
+            prefixes: left_prefixes,
+            binding: left_binding,
+            dependencies: left_dependencies,
+            module_source: left_module_source,
+            default_tag_keys: left_default_tag_keys,
+            loop_provenance: left_loop_provenance,
+            quoted_string_attrs: left_quoted_string_attrs,
+            declaration: left_declaration,
+        } = self;
+        let Self {
+            id: right_id,
+            attributes: right_attributes,
+            authored_slots: right_authored_slots,
+            directives: right_directives,
+            resolved_ignore_changes: right_resolved_ignore_changes,
+            prefixes: right_prefixes,
+            binding: right_binding,
+            dependencies: right_dependencies,
+            module_source: right_module_source,
+            default_tag_keys: right_default_tag_keys,
+            loop_provenance: right_loop_provenance,
+            quoted_string_attrs: right_quoted_string_attrs,
+            declaration: right_declaration,
+        } = other;
+        left_id == right_id
+            && crate::resource::DifferEq::differ_eq(left_attributes, right_attributes)
+            && left_authored_slots == right_authored_slots
+            && left_directives == right_directives
+            && left_resolved_ignore_changes == right_resolved_ignore_changes
+            && left_prefixes == right_prefixes
+            && left_binding == right_binding
+            && left_dependencies == right_dependencies
+            && left_module_source == right_module_source
+            && left_default_tag_keys == right_default_tag_keys
+            && left_loop_provenance == right_loop_provenance
+            && left_quoted_string_attrs == right_quoted_string_attrs
+            && left_declaration == right_declaration
+    }
+}
+impl<S: PartialEq, B: BindingAddress, D: PartialEq> crate::resource::DifferEq
+    for Resource<S, crate::resource::SnapshotLeaf<crate::resource::NoPlaceholder>, B, D>
+{
+    fn differ_eq(&self, other: &Self) -> bool {
+        let Self {
+            id: left_id,
+            attributes: left_attributes,
+            authored_slots: left_authored_slots,
+            directives: left_directives,
+            resolved_ignore_changes: left_resolved_ignore_changes,
+            prefixes: left_prefixes,
+            binding: left_binding,
+            dependencies: left_dependencies,
+            module_source: left_module_source,
+            default_tag_keys: left_default_tag_keys,
+            loop_provenance: left_loop_provenance,
+            quoted_string_attrs: left_quoted_string_attrs,
+            declaration: left_declaration,
+        } = self;
+        let Self {
+            id: right_id,
+            attributes: right_attributes,
+            authored_slots: right_authored_slots,
+            directives: right_directives,
+            resolved_ignore_changes: right_resolved_ignore_changes,
+            prefixes: right_prefixes,
+            binding: right_binding,
+            dependencies: right_dependencies,
+            module_source: right_module_source,
+            default_tag_keys: right_default_tag_keys,
+            loop_provenance: right_loop_provenance,
+            quoted_string_attrs: right_quoted_string_attrs,
+            declaration: right_declaration,
+        } = other;
+        left_id == right_id
+            && crate::resource::DifferEq::differ_eq(left_attributes, right_attributes)
+            && left_authored_slots == right_authored_slots
+            && left_directives == right_directives
+            && left_resolved_ignore_changes == right_resolved_ignore_changes
+            && left_prefixes == right_prefixes
+            && left_binding == right_binding
+            && left_dependencies == right_dependencies
+            && left_module_source == right_module_source
+            && left_default_tag_keys == right_default_tag_keys
+            && left_loop_provenance == right_loop_provenance
+            && left_quoted_string_attrs == right_quoted_string_attrs
+            && left_declaration == right_declaration
+    }
+}
+impl<S: PartialEq, B: BindingAddress, D: PartialEq> crate::resource::DifferEq
+    for Resource<S, crate::resource::ParserPlaceholder, B, D>
+{
+    fn differ_eq(&self, other: &Self) -> bool {
+        let Self {
+            id: left_id,
+            attributes: left_attributes,
+            authored_slots: left_authored_slots,
+            directives: left_directives,
+            resolved_ignore_changes: left_resolved_ignore_changes,
+            prefixes: left_prefixes,
+            binding: left_binding,
+            dependencies: left_dependencies,
+            module_source: left_module_source,
+            default_tag_keys: left_default_tag_keys,
+            loop_provenance: left_loop_provenance,
+            quoted_string_attrs: left_quoted_string_attrs,
+            declaration: left_declaration,
+        } = self;
+        let Self {
+            id: right_id,
+            attributes: right_attributes,
+            authored_slots: right_authored_slots,
+            directives: right_directives,
+            resolved_ignore_changes: right_resolved_ignore_changes,
+            prefixes: right_prefixes,
+            binding: right_binding,
+            dependencies: right_dependencies,
+            module_source: right_module_source,
+            default_tag_keys: right_default_tag_keys,
+            loop_provenance: right_loop_provenance,
+            quoted_string_attrs: right_quoted_string_attrs,
+            declaration: right_declaration,
+        } = other;
+        left_id == right_id
+            && crate::resource::DifferEq::differ_eq(left_attributes, right_attributes)
+            && left_authored_slots == right_authored_slots
+            && crate::resource::DifferEq::differ_eq(left_directives, right_directives)
+            && left_resolved_ignore_changes == right_resolved_ignore_changes
+            && left_prefixes == right_prefixes
+            && left_binding == right_binding
+            && left_dependencies == right_dependencies
+            && left_module_source == right_module_source
+            && left_default_tag_keys == right_default_tag_keys
+            && left_loop_provenance == right_loop_provenance
+            && left_quoted_string_attrs == right_quoted_string_attrs
+            && left_declaration == right_declaration
+    }
+}
+impl<S: PartialEq, B: BindingAddress, D: PartialEq> crate::resource::DifferEq
+    for Resource<S, crate::resource::LoopSlot, B, D>
+{
+    fn differ_eq(&self, other: &Self) -> bool {
+        let Self {
+            id: left_id,
+            attributes: left_attributes,
+            authored_slots: left_authored_slots,
+            directives: left_directives,
+            resolved_ignore_changes: left_resolved_ignore_changes,
+            prefixes: left_prefixes,
+            binding: left_binding,
+            dependencies: left_dependencies,
+            module_source: left_module_source,
+            default_tag_keys: left_default_tag_keys,
+            loop_provenance: left_loop_provenance,
+            quoted_string_attrs: left_quoted_string_attrs,
+            declaration: left_declaration,
+        } = self;
+        let Self {
+            id: right_id,
+            attributes: right_attributes,
+            authored_slots: right_authored_slots,
+            directives: right_directives,
+            resolved_ignore_changes: right_resolved_ignore_changes,
+            prefixes: right_prefixes,
+            binding: right_binding,
+            dependencies: right_dependencies,
+            module_source: right_module_source,
+            default_tag_keys: right_default_tag_keys,
+            loop_provenance: right_loop_provenance,
+            quoted_string_attrs: right_quoted_string_attrs,
+            declaration: right_declaration,
+        } = other;
+        left_id == right_id
+            && crate::resource::DifferEq::differ_eq(left_attributes, right_attributes)
+            && left_authored_slots == right_authored_slots
+            && crate::resource::DifferEq::differ_eq(left_directives, right_directives)
+            && left_resolved_ignore_changes == right_resolved_ignore_changes
+            && left_prefixes == right_prefixes
+            && left_binding == right_binding
+            && left_dependencies == right_dependencies
+            && left_module_source == right_module_source
+            && left_default_tag_keys == right_default_tag_keys
+            && left_loop_provenance == right_loop_provenance
+            && left_quoted_string_attrs == right_quoted_string_attrs
+            && left_declaration == right_declaration
+    }
+}
+impl<S: PartialEq, B: BindingAddress, D: PartialEq> crate::resource::DifferEq
+    for Resource<S, crate::resource::SnapshotLeaf<crate::resource::LoopSlot>, B, D>
+{
+    fn differ_eq(&self, other: &Self) -> bool {
+        let Self {
+            id: left_id,
+            attributes: left_attributes,
+            authored_slots: left_authored_slots,
+            directives: left_directives,
+            resolved_ignore_changes: left_resolved_ignore_changes,
+            prefixes: left_prefixes,
+            binding: left_binding,
+            dependencies: left_dependencies,
+            module_source: left_module_source,
+            default_tag_keys: left_default_tag_keys,
+            loop_provenance: left_loop_provenance,
+            quoted_string_attrs: left_quoted_string_attrs,
+            declaration: left_declaration,
+        } = self;
+        let Self {
+            id: right_id,
+            attributes: right_attributes,
+            authored_slots: right_authored_slots,
+            directives: right_directives,
+            resolved_ignore_changes: right_resolved_ignore_changes,
+            prefixes: right_prefixes,
+            binding: right_binding,
+            dependencies: right_dependencies,
+            module_source: right_module_source,
+            default_tag_keys: right_default_tag_keys,
+            loop_provenance: right_loop_provenance,
+            quoted_string_attrs: right_quoted_string_attrs,
+            declaration: right_declaration,
+        } = other;
+        left_id == right_id
+            && crate::resource::DifferEq::differ_eq(left_attributes, right_attributes)
+            && left_authored_slots == right_authored_slots
+            && crate::resource::DifferEq::differ_eq(left_directives, right_directives)
+            && left_resolved_ignore_changes == right_resolved_ignore_changes
+            && left_prefixes == right_prefixes
+            && left_binding == right_binding
+            && left_dependencies == right_dependencies
+            && left_module_source == right_module_source
+            && left_default_tag_keys == right_default_tag_keys
+            && left_loop_provenance == right_loop_provenance
+            && left_quoted_string_attrs == right_quoted_string_attrs
+            && left_declaration == right_declaration
+    }
 }
 
 /// Persisted resource representation used by saved plans.
@@ -10634,10 +11119,25 @@ impl PartialReadMarker {
 /// The fields stay private so production callers cannot pair one state's
 /// attributes with another resource's identifier. [`Current::from_state`] is
 /// the only production path that can mint this type.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct PresentResourceState {
     state: SnapshotState,
     identifier: AppliedIdentifier,
+}
+
+impl crate::resource::DifferEq for PresentResourceState {
+    fn differ_eq(&self, other: &Self) -> bool {
+        let Self {
+            state: left_state,
+            identifier: left_identifier,
+        } = self;
+        let Self {
+            state: right_state,
+            identifier: right_identifier,
+        } = other;
+        crate::resource::DifferEq::differ_eq(left_state, right_state)
+            && left_identifier == right_identifier
+    }
 }
 
 impl PresentResourceState {
@@ -10658,8 +11158,16 @@ impl PresentResourceState {
 ///
 /// The field is private so callers outside `carina-core` must classify raw
 /// provider state through [`Current::from_state`].
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct AbsentState(SnapshotState);
+
+impl crate::resource::DifferEq for AbsentState {
+    fn differ_eq(&self, other: &Self) -> bool {
+        let Self(left_0) = self;
+        let Self(right_0) = other;
+        crate::resource::DifferEq::differ_eq(left_0, right_0)
+    }
+}
 
 impl AbsentState {
     pub fn state(&self) -> &SnapshotState {
@@ -10675,8 +11183,16 @@ impl AbsentState {
 ///
 /// The field is private so callers outside `carina-core` must classify raw
 /// provider state through [`Current::from_state`].
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct UnidentifiedState(SnapshotState);
+
+impl crate::resource::DifferEq for UnidentifiedState {
+    fn differ_eq(&self, other: &Self) -> bool {
+        let Self(left_0) = self;
+        let Self(right_0) = other;
+        crate::resource::DifferEq::differ_eq(left_0, right_0)
+    }
+}
 
 impl UnidentifiedState {
     pub fn state(&self) -> &SnapshotState {
@@ -10738,13 +11254,60 @@ impl UnidentifiedState {
 ///     current.rebind_for_move(authority);
 /// }
 /// ```
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub enum Current {
     Absent(AbsentState),
     Present(PresentResourceState),
     CreateInFlight(InFlightCreate),
     CreateOutcomeUnknown(UnknownCreateOutcome),
     MissingIdentifier(UnidentifiedState),
+}
+
+impl crate::resource::DifferEq for Current {
+    fn differ_eq(&self, other: &Self) -> bool {
+        let variant = |value: &Self| match value {
+            Self::Absent(_kind_0) => 0,
+            Self::Present(_kind_0) => 1,
+            Self::CreateInFlight(_kind_0) => 2,
+            Self::CreateOutcomeUnknown(_kind_0) => 3,
+            Self::MissingIdentifier(_kind_0) => 4,
+        };
+        if variant(self) != variant(other) {
+            return false;
+        }
+        match self {
+            Self::Absent(left_0) => {
+                let Self::Absent(right_0) = other else {
+                    unreachable!("matching variants")
+                };
+                crate::resource::DifferEq::differ_eq(left_0, right_0)
+            }
+            Self::Present(left_0) => {
+                let Self::Present(right_0) = other else {
+                    unreachable!("matching variants")
+                };
+                crate::resource::DifferEq::differ_eq(left_0, right_0)
+            }
+            Self::CreateInFlight(left_0) => {
+                let Self::CreateInFlight(right_0) = other else {
+                    unreachable!("matching variants")
+                };
+                crate::resource::DifferEq::differ_eq(left_0, right_0)
+            }
+            Self::CreateOutcomeUnknown(left_0) => {
+                let Self::CreateOutcomeUnknown(right_0) = other else {
+                    unreachable!("matching variants")
+                };
+                left_0 == right_0
+            }
+            Self::MissingIdentifier(left_0) => {
+                let Self::MissingIdentifier(right_0) = other else {
+                    unreachable!("matching variants")
+                };
+                crate::resource::DifferEq::differ_eq(left_0, right_0)
+            }
+        }
+    }
 }
 
 /// Mutable projection of a [`Current`] variant that carries provider state.
@@ -10944,7 +11507,7 @@ pub fn fixture_present_current(
 
 /// Managed current state after plan-only canonicalization and unknown
 /// reconstruction.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct PlanInputCurrent {
     current: Current,
     comparison_attributes: CanonicalComparisonAttributes,
@@ -10984,7 +11547,7 @@ pub struct PlanInputDesired<'a> {
 /// This is the only map shape accepted by desired/current comparison views
 /// built after the plan-input boundary. Construction applies state-style
 /// post-order canonicalization without mutating the provider-bound resource.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default)]
 pub struct CanonicalComparisonAttributes {
     attributes: BTreeMap<String, SnapshotValue>,
 }
@@ -11243,7 +11806,7 @@ pub(crate) fn into_plan_input_current_map_from_states<P: StateValueLeaf>(
 }
 
 /// Current state fetched from actual infrastructure
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct State<P: ValueKind = NoPlaceholder> {
     pub id: ResourceId,
     /// AWS internal identifier (e.g., vpc-xxx, subnet-xxx)
@@ -11260,6 +11823,33 @@ pub struct State<P: ValueKind = NoPlaceholder> {
     /// Present when this state came from a partial-success create.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub partial_read: Option<PartialReadMarker>,
+}
+
+impl<P: ValueKind> crate::resource::DifferEq for State<P> {
+    fn differ_eq(&self, other: &Self) -> bool {
+        let Self {
+            id: left_id,
+            identifier: left_identifier,
+            attributes: left_attributes,
+            exists: left_exists,
+            dependency_bindings: left_dependency_bindings,
+            partial_read: left_partial_read,
+        } = self;
+        let Self {
+            id: right_id,
+            identifier: right_identifier,
+            attributes: right_attributes,
+            exists: right_exists,
+            dependency_bindings: right_dependency_bindings,
+            partial_read: right_partial_read,
+        } = other;
+        left_id == right_id
+            && left_identifier == right_identifier
+            && crate::resource::DifferEq::differ_eq(left_attributes, right_attributes)
+            && left_exists == right_exists
+            && left_dependency_bindings == right_dependency_bindings
+            && left_partial_read == right_partial_read
+    }
 }
 
 impl<P: ValueKind> State<P> {
@@ -11444,82 +12034,6 @@ pub(crate) mod known_value_gate_tests {
                     }
                 )
             ));
-        }
-    }
-}
-
-impl<P: ValueKind, B: BindingAddress> PartialEq for StructuralOperand<P, B> {
-    fn eq(&self, other: &Self) -> bool {
-        match self {
-            Self::Value {
-                value: a,
-                access_base: ab,
-            } => {
-                if let Self::Value {
-                    value: b,
-                    access_base: bb,
-                } = other
-                {
-                    a == b && ab == bb
-                } else {
-                    false
-                }
-            }
-            Self::Handle {
-                handle: a,
-                access_base: ab,
-            } => {
-                if let Self::Handle {
-                    handle: b,
-                    access_base: bb,
-                } = other
-                {
-                    a == b && ab == bb
-                } else {
-                    false
-                }
-            }
-            Self::Parameter {
-                name: a,
-                access_base: ab,
-            } => {
-                if let Self::Parameter {
-                    name: b,
-                    access_base: bb,
-                } = other
-                {
-                    a == b && ab == bb
-                } else {
-                    false
-                }
-            }
-        }
-    }
-}
-impl<P: ValueKind, B: BindingAddress> PartialEq for FunctionArgument<P, B> {
-    fn eq(&self, other: &Self) -> bool {
-        let Self { operand: a } = self;
-        let Self { operand: b } = other;
-        a == b
-    }
-}
-impl<P: ValueKind, B: BindingAddress> PartialEq for InterpolationPart<P, B> {
-    fn eq(&self, other: &Self) -> bool {
-        match self {
-            Self::Literal(a) => {
-                if let Self::Literal(b) = other {
-                    a == b
-                } else {
-                    false
-                }
-            }
-            Self::Expr(a) => {
-                if let Self::Expr(b) = other {
-                    a == b
-                } else {
-                    false
-                }
-            }
         }
     }
 }

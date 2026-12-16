@@ -103,7 +103,7 @@ fn assert_string_attribute(
     let row = state
         .find_resource("mock", "test.read_back", identity)
         .unwrap_or_else(|| panic!("missing state row for {identity}"));
-    assert_eq!(
+    carina_core::assert_differ_eq!(
         row.persisted_attributes()
             .and_then(|attributes| attributes.get(key)),
         Some(Value::Concrete(ConcreteValue::String(expected.into()))),

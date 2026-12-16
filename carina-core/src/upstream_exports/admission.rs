@@ -65,9 +65,21 @@ pub type AdmittedRemoteBindings = BTreeMap<String, AdmittedUpstreamExports>;
 ///     let _ = AdmittedUpstreamExports::admit_snapshot("binding_b", &surface_a, Default::default(), session);
 /// }
 /// ```
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct AdmittedUpstreamExports {
     values: Arc<BTreeMap<String, Value>>,
+}
+
+impl crate::resource::DifferEq for AdmittedUpstreamExports {
+    fn differ_eq(&self, other: &Self) -> bool {
+        let Self {
+            values: left_values,
+        } = self;
+        let Self {
+            values: right_values,
+        } = other;
+        crate::resource::DifferEq::differ_eq(left_values, right_values)
+    }
 }
 
 #[derive(Debug)]
@@ -505,7 +517,7 @@ mod tests {
     #[test]
     fn inference_not_run_installs_without_source_admission() {
         let installed = install_number(UpstreamExportType::InferenceNotRun);
-        assert_eq!(installed["number"], Value::Concrete(ConcreteValue::Int(73)));
+        crate::assert_differ_eq!(installed["number"], Value::Concrete(ConcreteValue::Int(73)));
     }
 
     #[test]
@@ -549,7 +561,7 @@ mod tests {
         ];
         for reason in reasons {
             let installed = install_number(UpstreamExportType::Uncheckable(reason));
-            assert_eq!(installed["number"], Value::Concrete(ConcreteValue::Int(73)));
+            crate::assert_differ_eq!(installed["number"], Value::Concrete(ConcreteValue::Int(73)));
 
             let known = installed["number"]
                 .knowledge(&KnowledgeContext::validation())
@@ -578,7 +590,7 @@ mod tests {
             ConsumerExportStaticType::Inferred(ConsumerResolvedType::new(TypeExpr::Int).into()),
         ] {
             let installed = install_number(UpstreamExportType::Static(static_type));
-            assert_eq!(installed["number"], Value::Concrete(ConcreteValue::Int(73)));
+            crate::assert_differ_eq!(installed["number"], Value::Concrete(ConcreteValue::Int(73)));
         }
     }
 
@@ -607,7 +619,7 @@ mod tests {
             });
         assert!(checks.diagnostics().is_empty());
         let installed = checks.publish(&mut NoWarnings).unwrap();
-        assert_eq!(
+        crate::assert_differ_eq!(
             installed["id"],
             Value::Concrete(ConcreteValue::String("id-123".into()))
         );

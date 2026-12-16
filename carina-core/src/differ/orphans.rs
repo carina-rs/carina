@@ -44,12 +44,6 @@ impl std::fmt::Debug for Orphans {
     }
 }
 
-impl PartialEq for Orphans {
-    fn eq(&self, other: &Self) -> bool {
-        self.by_id == other.by_id
-    }
-}
-
 #[derive(Clone)]
 pub struct OrderedOrphanIter<'a> {
     by_id: &'a IndexMap<ResolvedResourceId, Orphan>,

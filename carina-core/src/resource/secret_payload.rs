@@ -56,6 +56,30 @@ pub struct SecretPayload<P: ValueShape, B: BindingAddress> {
     provider_variable: Option<String>,
 }
 
+impl<P: ValueKind, B: BindingAddress> crate::resource::DifferEq for SecretPayload<P, B> {
+    fn differ_eq(&self, other: &Self) -> bool {
+        let Self {
+            content: a,
+            provider_variable: _a_variable,
+        } = self;
+        let Self {
+            content: b,
+            provider_variable: _b_variable,
+        } = other;
+        fn value<P: ValueShape, B: BindingAddress>(content: &SecretContent<P, B>) -> &Value<P, B> {
+            match content {
+                SecretContent::Sealed(value) => value.as_ref(),
+                SecretContent::Pending(PendingSecretPayload {
+                    value,
+                    position: _position,
+                    intrinsic: _intrinsic,
+                }) => value.as_ref(),
+            }
+        }
+        value(a).differ_eq(value(b))
+    }
+}
+
 /// A resolved provider environment secret with mandatory selected-name provenance.
 /// Its value is always protected. Construction cannot read the environment.
 #[derive(Clone, Debug)]
@@ -66,6 +90,39 @@ pub struct ProviderEnvSecret<
     selected_variable: String,
     value: Value<P, B>,
 }
+
+impl<P: ValueKind + Eq, B: BindingAddress> crate::resource::SameContent
+    for ProviderEnvSecret<P, B>
+{
+    fn same_content(&self, other: &Self) -> bool {
+        let Self {
+            selected_variable: left_selected_variable,
+            value: left_value,
+        } = self;
+        let Self {
+            selected_variable: right_selected_variable,
+            value: right_value,
+        } = other;
+        left_selected_variable == right_selected_variable
+            && crate::resource::SameContent::same_content(left_value, right_value)
+    }
+}
+
+impl<P: ValueKind, B: BindingAddress> crate::resource::DifferEq for ProviderEnvSecret<P, B> {
+    fn differ_eq(&self, other: &Self) -> bool {
+        let Self {
+            selected_variable: left_selected_variable,
+            value: left_value,
+        } = self;
+        let Self {
+            selected_variable: right_selected_variable,
+            value: right_value,
+        } = other;
+        left_selected_variable == right_selected_variable
+            && crate::resource::DifferEq::differ_eq(left_value, right_value)
+    }
+}
+
 impl<P: ValueKind, B: BindingAddress> ProviderEnvSecret<P, B> {
     fn from_parts(selected_variable: String, mut payload: SecretPayload<P, B>) -> Self {
         payload.provider_variable = Some(selected_variable.clone());
@@ -120,11 +177,6 @@ impl<P: ValueKind, B: BindingAddress> ProviderEnvSecret<P, B> {
             }
             _ => unreachable!("binding mapping preserves provider environment protection"),
         }
-    }
-}
-impl<P: ValueKind, B: BindingAddress> PartialEq for ProviderEnvSecret<P, B> {
-    fn eq(&self, other: &Self) -> bool {
-        self.selected_variable == other.selected_variable && self.value == other.value
     }
 }
 
@@ -680,12 +732,6 @@ impl<P: ValueShape, B: BindingAddress> std::fmt::Debug for SecretPayload<P, B> {
     }
 }
 
-impl<P: ValueKind, B: BindingAddress> PartialEq for SecretPayload<P, B> {
-    fn eq(&self, other: &Self) -> bool {
-        self.value() == other.value()
-    }
-}
-
 #[cfg(feature = "test-utils")]
 impl<P: ValueShape, B: BindingAddress> SecretPayload<P, B> {
     pub(super) fn visit_storage<'a>(&'a self, mut visit: impl FnMut(&'a Value<P, B>)) {
@@ -787,7 +833,7 @@ mod tests {
                 ))
             })
             .unwrap();
-        assert_eq!(protected, payload);
+        crate::assert_differ_eq!(protected, payload);
         assert_eq!(format!("{protected:?}"), "(secret)");
         assert!(
             payload
@@ -834,7 +880,7 @@ mod tests {
         let payload: SecretPayload<NoPlaceholder, AbsoluteBindingAddress> =
             crate::resource::SecretPayload::from_observation(plain.clone());
         let marked = payload.expose_plaintext();
-        assert_eq!(marked, &plain);
+        crate::assert_differ_eq!(marked, &plain);
         let Value::Concrete(ConcreteValue::Map(marked_map)) = marked else {
             panic!("map")
         };
@@ -907,7 +953,7 @@ mod tests {
         let payload: SecretPayload<NoPlaceholder, AbsoluteBindingAddress> =
             crate::resource::SecretPayload::from_observation(value.clone());
         let exposed = payload.expose_plaintext();
-        assert_eq!(exposed, &value);
+        crate::assert_differ_eq!(exposed, &value);
         assert!(!format!("{exposed:?}").contains("private-"));
         assert!(exposed.contains_diagnostic_sensitive_string());
     }
@@ -920,11 +966,11 @@ mod tests {
         let wrapped = Value::Deferred(DeferredValue::Secret(payload.clone()));
         let constructed: SecretPayload<NoPlaceholder, AbsoluteBindingAddress> =
             crate::resource::SecretPayload::from_observation(wrapped.clone());
-        assert_eq!(constructed.expose_plaintext(), &value);
+        crate::assert_differ_eq!(constructed.expose_plaintext(), &value);
         let mapped = payload
             .try_map(|_| Ok::<_, std::convert::Infallible>(wrapped))
             .unwrap();
-        assert_eq!(mapped.expose_plaintext(), &value);
+        crate::assert_differ_eq!(mapped.expose_plaintext(), &value);
         // origin/main hashes the canonical JSON string, without wrapper tags.
         let hash = payload.hash(None).unwrap();
         assert!(hash.verify(br#""t""#));

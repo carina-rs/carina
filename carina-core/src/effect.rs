@@ -193,7 +193,7 @@ impl DeletedInstanceKey {
 /// This carries old-generation delete fields from [`Effect::Delete`].
 /// Keeping the delete half in a named struct lets the deletes slot grow new
 /// fields later without re-shaping `DeferredReplace` itself.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DeferredReplaceDelete {
     #[serde(default, skip_serializing_if = "EffectGeneration::is_current")]
     pub generation: EffectGeneration,
@@ -219,6 +219,45 @@ pub struct DeferredReplaceDelete {
     /// (typically `Update`, possibly `Replace` in future).
     #[serde(default, skip_serializing_if = "ResolvedDependencies::is_empty")]
     pub blocked_by_updates: ResolvedDependencies,
+}
+
+impl crate::resource::DifferEq for DeferredReplaceDelete {
+    fn differ_eq(&self, other: &Self) -> bool {
+        let Self {
+            generation: left_generation,
+            previous_attributes: left_previous_attributes,
+            id: left_id,
+            identifier: left_identifier,
+            directives: left_directives,
+            binding: left_binding,
+            dependencies: left_dependencies,
+            explicit_dependencies: left_explicit_dependencies,
+            blocked_by_updates: left_blocked_by_updates,
+        } = self;
+        let Self {
+            generation: right_generation,
+            previous_attributes: right_previous_attributes,
+            id: right_id,
+            identifier: right_identifier,
+            directives: right_directives,
+            binding: right_binding,
+            dependencies: right_dependencies,
+            explicit_dependencies: right_explicit_dependencies,
+            blocked_by_updates: right_blocked_by_updates,
+        } = other;
+        left_generation == right_generation
+            && crate::resource::DifferEq::differ_eq(
+                left_previous_attributes,
+                right_previous_attributes,
+            )
+            && left_id == right_id
+            && left_identifier == right_identifier
+            && left_directives == right_directives
+            && left_binding == right_binding
+            && left_dependencies == right_dependencies
+            && left_explicit_dependencies == right_explicit_dependencies
+            && left_blocked_by_updates == right_blocked_by_updates
+    }
 }
 
 /// Destroy-ordering edges known to belong to an old resource generation.
@@ -284,12 +323,20 @@ impl std::error::Error for EmptyDeletes {}
 /// A DeferredReplace represents a known delete side paired with an apply-time
 /// create side. An empty delete list would be a plain DeferredCreate, so this
 /// wrapper makes that planner invariant explicit in the Effect model.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(
     try_from = "Vec<DeferredReplaceDelete>",
     into = "Vec<DeferredReplaceDelete>"
 )]
 pub struct NonEmptyDeletes(NonEmptyVec<DeferredReplaceDelete>);
+
+impl crate::resource::DifferEq for NonEmptyDeletes {
+    fn differ_eq(&self, other: &Self) -> bool {
+        let Self(left_0) = self;
+        let Self(right_0) = other;
+        crate::resource::DifferEq::differ_eq(left_0, right_0)
+    }
+}
 
 impl NonEmptyDeletes {
     pub(crate) fn iter_mut(&mut self) -> std::slice::IterMut<'_, DeferredReplaceDelete> {
@@ -334,7 +381,7 @@ impl From<NonEmptyDeletes> for Vec<DeferredReplaceDelete> {
 
 /// A state operation owned by one deferred template's expansion.
 /// It has no independently schedulable endpoint in the plan.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(bound(serialize = "V: PlanValueKind", deserialize = "V: PlanValueKind"))]
 pub enum DeferredChildOp<V: PlanValueKind = NoPlaceholder> {
     Move {
@@ -347,6 +394,60 @@ pub enum DeferredChildOp<V: PlanValueKind = NoPlaceholder> {
         id: ResolvedResourceId,
         identifier: Value<V>,
     },
+}
+
+impl<V: PlanValueKind> crate::resource::DifferEq for DeferredChildOp<V> {
+    fn differ_eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (
+                Self::Move {
+                    from: left_from,
+                    to: left_to,
+                    origin: left_origin,
+                },
+                Self::Move {
+                    from: right_from,
+                    to: right_to,
+                    origin: right_origin,
+                },
+            ) => left_from == right_from && left_to == right_to && left_origin == right_origin,
+            (
+                Self::Import {
+                    id: left_id,
+                    identifier: left_identifier,
+                },
+                Self::Import {
+                    id: right_id,
+                    identifier: right_identifier,
+                },
+            ) => {
+                left_id == right_id
+                    && crate::resource::DifferEq::differ_eq(left_identifier, right_identifier)
+            }
+            (
+                Self::Move {
+                    from: _left_from,
+                    to: _left_to,
+                    origin: _left_origin,
+                },
+                Self::Import {
+                    id: _right_id,
+                    identifier: _right_identifier,
+                },
+            ) => false,
+            (
+                Self::Import {
+                    id: _left_id,
+                    identifier: _left_identifier,
+                },
+                Self::Move {
+                    from: _right_from,
+                    to: _right_to,
+                    origin: _right_origin,
+                },
+            ) => false,
+        }
+    }
 }
 
 impl<V: PlanValueKind> DeferredChildOp<V> {
@@ -408,12 +509,33 @@ impl<V: PlanValueKind> DeferredChildOp<V> {
 ///
 /// The scheduler id is projected from `template` and exists only on the wire,
 /// where deserialization validates it before discarding the duplicate value.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct DeferredCreatePayload<S = ModuleSource, V: PlanValueKind = NoPlaceholder> {
     pub dependency_template: crate::resource::DeferredDependencyTemplate,
     /// The for-expression body, replayed against the upstream state.
     pub template: Box<DeferredForExpression<S, V, V::Template>>,
     pub takeovers: Vec<DeferredChildOp<V>>,
+}
+
+impl<S: PartialEq, V: PlanValueKind> crate::resource::DifferEq for DeferredCreatePayload<S, V>
+where
+    Box<DeferredForExpression<S, V, V::Template>>: crate::resource::DifferEq,
+{
+    fn differ_eq(&self, other: &Self) -> bool {
+        let Self {
+            dependency_template: left_dependency_template,
+            template: left_template,
+            takeovers: left_takeovers,
+        } = self;
+        let Self {
+            dependency_template: right_dependency_template,
+            template: right_template,
+            takeovers: right_takeovers,
+        } = other;
+        left_dependency_template == right_dependency_template
+            && crate::resource::DifferEq::differ_eq(left_template, right_template)
+            && crate::resource::DifferEq::differ_eq(left_takeovers, right_takeovers)
+    }
 }
 
 impl<S, V: PlanValueKind> DeferredCreatePayload<S, V> {
@@ -519,14 +641,34 @@ pub struct DeferredReplacePayload<S = ModuleSource, V: PlanValueKind = NoPlaceho
     required_children: Vec<(ResolvedResourceId, crate::replacement::Dependents)>,
     pub takeovers: Vec<DeferredChildOp<V>>,
 }
-impl<S: PartialEq, V: PlanValueKind> PartialEq for DeferredReplacePayload<S, V> {
-    fn eq(&self, other: &Self) -> bool {
-        self.request == other.request
-            && self.dependency_template == other.dependency_template
-            && self.required_children == other.required_children
-            && self.takeovers == other.takeovers
+
+impl<S: PartialEq, V: PlanValueKind> crate::resource::DifferEq for DeferredReplacePayload<S, V>
+where
+    crate::replacement::ReplacementRequest<Box<DeferredForExpression<S, V, V::Template>>>:
+        crate::resource::DifferEq,
+{
+    fn differ_eq(&self, other: &Self) -> bool {
+        let Self {
+            dependency_template: left_dependency_template,
+            request: left_request,
+            preview: _left_preview,
+            required_children: left_required_children,
+            takeovers: left_takeovers,
+        } = self;
+        let Self {
+            dependency_template: right_dependency_template,
+            request: right_request,
+            preview: _right_preview,
+            required_children: right_required_children,
+            takeovers: right_takeovers,
+        } = other;
+        crate::resource::DifferEq::differ_eq(left_request, right_request)
+            && left_dependency_template == right_dependency_template
+            && left_required_children == right_required_children
+            && crate::resource::DifferEq::differ_eq(left_takeovers, right_takeovers)
     }
 }
+
 impl<S, V: PlanValueKind> DeferredReplacePayload<S, V> {
     pub fn new(
         deletes: NonEmptyDeletes,
@@ -859,10 +1001,25 @@ fn validate_deferred_effect_id<E: serde::de::Error, S, V: PlanValueKind>(
 /// `retained_value` is the provider value that remains after omission. It is
 /// carried in the plan so every display frontend can explain the state-only
 /// action without re-reading provider state.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReleasedListKey {
     key: String,
     retained_value: SnapshotValue,
+}
+
+impl crate::resource::DifferEq for ReleasedListKey {
+    fn differ_eq(&self, other: &Self) -> bool {
+        let Self {
+            key: left_key,
+            retained_value: left_retained_value,
+        } = self;
+        let Self {
+            key: right_key,
+            retained_value: right_retained_value,
+        } = other;
+        left_key == right_key
+            && crate::resource::DifferEq::differ_eq(left_retained_value, right_retained_value)
+    }
 }
 
 impl ReleasedListKey {
@@ -892,9 +1049,17 @@ pub enum InvalidReleasedListKeys {
 }
 
 /// Non-empty, duplicate-free keys released by one state-only effect.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(try_from = "Vec<ReleasedListKey>", into = "Vec<ReleasedListKey>")]
 pub struct ReleasedListKeys(NonEmptyVec<ReleasedListKey>);
+
+impl crate::resource::DifferEq for ReleasedListKeys {
+    fn differ_eq(&self, other: &Self) -> bool {
+        let Self(left_0) = self;
+        let Self(right_0) = other;
+        crate::resource::DifferEq::differ_eq(left_0, right_0)
+    }
+}
 
 impl ReleasedListKeys {
     pub fn try_new(keys: Vec<ReleasedListKey>) -> Result<Self, InvalidReleasedListKeys> {
@@ -1434,7 +1599,7 @@ impl Deref for ResolvedMovePairs {
 }
 
 /// Effect representing an operation on a resource
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(bound(
     serialize = "S: Serialize + Clone, V: PlanValueKind",
     deserialize = "S: serde::de::DeserializeOwned, V: PlanValueKind"
@@ -1597,6 +1762,254 @@ pub enum EffectWithSource<S, V: PlanValueKind = NoPlaceholder> {
     DeferredReplace(Box<DeferredReplacePayload<S, V>>),
 }
 
+impl<S: PartialEq, V: PlanValueKind> crate::resource::DifferEq for EffectWithSource<S, V>
+where
+    ResolvedResource<S, V>: crate::resource::DifferEq,
+    ResolvedDataSource<S, V>: crate::resource::DifferEq,
+    DeferredCreatePayload<S, V>: crate::resource::DifferEq,
+    DeferredReplacePayload<S, V>: crate::resource::DifferEq,
+{
+    fn differ_eq(&self, other: &Self) -> bool {
+        let variant = |value: &Self| match value {
+            Self::Read {
+                resource: _kind_resource,
+            } => 0,
+            Self::Create(_kind_0) => 1,
+            Self::ResumeCreate {
+                resource: _kind_resource,
+                started_at: _kind_started_at,
+            } => 2,
+            Self::Update {
+                from: _kind_from,
+                identifier: _kind_identifier,
+                to: _kind_to,
+                changed_attributes: _kind_changed_attributes,
+            } => 3,
+            Self::Delete {
+                id: _kind_id,
+                identifier: _kind_identifier,
+                generation: _kind_generation,
+                directives: _kind_directives,
+                binding: _kind_binding,
+                dependencies: _kind_dependencies,
+                explicit_dependencies: _kind_explicit_dependencies,
+                blocked_by_updates: _kind_blocked_by_updates,
+            } => 4,
+            Self::Import {
+                id: _kind_id,
+                identifier: _kind_identifier,
+            } => 5,
+            Self::Remove { id: _kind_id } => 6,
+            Self::Move {
+                from: _kind_from,
+                to: _kind_to,
+                origin: _kind_origin,
+            } => 7,
+            Self::ReleaseListKeys {
+                id: _kind_id,
+                attribute: _kind_attribute,
+                key_field: _kind_key_field,
+                keys: _kind_keys,
+            } => 8,
+            Self::Wait {
+                id: _kind_id,
+                target_id: _kind_target_id,
+                until: _kind_until,
+                until_surface: _kind_until_surface,
+                timeout: _kind_timeout,
+                interval: _kind_interval,
+                explicit_dependencies: _kind_explicit_dependencies,
+            } => 9,
+            Self::DeferredCreate(_kind_0) => 10,
+            Self::DeferredReplace(_kind_0) => 11,
+        };
+        if variant(self) != variant(other) {
+            return false;
+        }
+        match self {
+            Self::Read {
+                resource: left_resource,
+            } => {
+                let Self::Read {
+                    resource: right_resource,
+                } = other
+                else {
+                    unreachable!("matching variants")
+                };
+                crate::resource::DifferEq::differ_eq(left_resource, right_resource)
+            }
+            Self::Create(left_0) => {
+                let Self::Create(right_0) = other else {
+                    unreachable!("matching variants")
+                };
+                crate::resource::DifferEq::differ_eq(left_0, right_0)
+            }
+            Self::ResumeCreate {
+                resource: left_resource,
+                started_at: left_started_at,
+            } => {
+                let Self::ResumeCreate {
+                    resource: right_resource,
+                    started_at: right_started_at,
+                } = other
+                else {
+                    unreachable!("matching variants")
+                };
+                crate::resource::DifferEq::differ_eq(left_resource, right_resource)
+                    && left_started_at == right_started_at
+            }
+            Self::Update {
+                from: left_from,
+                identifier: left_identifier,
+                to: left_to,
+                changed_attributes: left_changed_attributes,
+            } => {
+                let Self::Update {
+                    from: right_from,
+                    identifier: right_identifier,
+                    to: right_to,
+                    changed_attributes: right_changed_attributes,
+                } = other
+                else {
+                    unreachable!("matching variants")
+                };
+                crate::resource::DifferEq::differ_eq(left_from, right_from)
+                    && left_identifier == right_identifier
+                    && crate::resource::DifferEq::differ_eq(left_to, right_to)
+                    && left_changed_attributes == right_changed_attributes
+            }
+            Self::Delete {
+                id: left_id,
+                identifier: left_identifier,
+                generation: left_generation,
+                directives: left_directives,
+                binding: left_binding,
+                dependencies: left_dependencies,
+                explicit_dependencies: left_explicit_dependencies,
+                blocked_by_updates: left_blocked_by_updates,
+            } => {
+                let Self::Delete {
+                    id: right_id,
+                    identifier: right_identifier,
+                    generation: right_generation,
+                    directives: right_directives,
+                    binding: right_binding,
+                    dependencies: right_dependencies,
+                    explicit_dependencies: right_explicit_dependencies,
+                    blocked_by_updates: right_blocked_by_updates,
+                } = other
+                else {
+                    unreachable!("matching variants")
+                };
+                left_id == right_id
+                    && left_identifier == right_identifier
+                    && left_generation == right_generation
+                    && left_directives == right_directives
+                    && left_binding == right_binding
+                    && left_dependencies == right_dependencies
+                    && left_explicit_dependencies == right_explicit_dependencies
+                    && left_blocked_by_updates == right_blocked_by_updates
+            }
+            Self::Import {
+                id: left_id,
+                identifier: left_identifier,
+            } => {
+                let Self::Import {
+                    id: right_id,
+                    identifier: right_identifier,
+                } = other
+                else {
+                    unreachable!("matching variants")
+                };
+                left_id == right_id
+                    && crate::resource::DifferEq::differ_eq(left_identifier, right_identifier)
+            }
+            Self::Remove { id: left_id } => {
+                let Self::Remove { id: right_id } = other else {
+                    unreachable!("matching variants")
+                };
+                left_id == right_id
+            }
+            Self::Move {
+                from: left_from,
+                to: left_to,
+                origin: left_origin,
+            } => {
+                let Self::Move {
+                    from: right_from,
+                    to: right_to,
+                    origin: right_origin,
+                } = other
+                else {
+                    unreachable!("matching variants")
+                };
+                left_from == right_from && left_to == right_to && left_origin == right_origin
+            }
+            Self::ReleaseListKeys {
+                id: left_id,
+                attribute: left_attribute,
+                key_field: left_key_field,
+                keys: left_keys,
+            } => {
+                let Self::ReleaseListKeys {
+                    id: right_id,
+                    attribute: right_attribute,
+                    key_field: right_key_field,
+                    keys: right_keys,
+                } = other
+                else {
+                    unreachable!("matching variants")
+                };
+                left_id == right_id
+                    && left_attribute == right_attribute
+                    && left_key_field == right_key_field
+                    && crate::resource::DifferEq::differ_eq(left_keys, right_keys)
+            }
+            Self::Wait {
+                id: left_id,
+                target_id: left_target_id,
+                until: left_until,
+                until_surface: left_until_surface,
+                timeout: left_timeout,
+                interval: left_interval,
+                explicit_dependencies: left_explicit_dependencies,
+            } => {
+                let Self::Wait {
+                    id: right_id,
+                    target_id: right_target_id,
+                    until: right_until,
+                    until_surface: right_until_surface,
+                    timeout: right_timeout,
+                    interval: right_interval,
+                    explicit_dependencies: right_explicit_dependencies,
+                } = other
+                else {
+                    unreachable!("matching variants")
+                };
+                left_id == right_id
+                    && left_target_id == right_target_id
+                    && left_until == right_until
+                    && left_until_surface == right_until_surface
+                    && left_timeout == right_timeout
+                    && left_interval == right_interval
+                    && left_explicit_dependencies == right_explicit_dependencies
+            }
+            Self::DeferredCreate(left_0) => {
+                let Self::DeferredCreate(right_0) = other else {
+                    unreachable!("matching variants")
+                };
+                crate::resource::DifferEq::differ_eq(left_0, right_0)
+            }
+            Self::DeferredReplace(left_0) => {
+                let Self::DeferredReplace(right_0) = other else {
+                    unreachable!("matching variants")
+                };
+                crate::resource::DifferEq::differ_eq(left_0, right_0)
+            }
+        }
+    }
+}
+
 pub type Effect<S = ModuleSource, V = NoPlaceholder> = EffectWithSource<S, V>;
 pub type SavedEffect = EffectWithSource<SavedModuleSource, SnapshotLeaf>;
 
@@ -1613,7 +2026,7 @@ pub type EffectResourceRef<'a, S = ModuleSource, V = NoPlaceholder> = crate::par
 
 /// Saved-plan effect payload before authored resource directives have been
 /// resolved against the fingerprint-checked provider schemas.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum UnresolvedSavedEffect {
     Read {
         resource: ResolvedDataSource<SavedModuleSource, SnapshotLeaf>,
@@ -3939,7 +4352,7 @@ mod tests {
         let original = deferred_replace_effect();
         let json = serde_json::to_string(&original).expect("serialize");
         let decoded = deserialize_effect(&json);
-        assert_eq!(
+        crate::assert_differ_eq!(
             decoded,
             SavedEffect::from(crate::test_support::snapshot_effect(&original))
         );
@@ -4000,7 +4413,7 @@ mod tests {
         assert!(json.contains("\"generation\""), "got: {json}");
         let decoded = deserialize_effect(&json);
 
-        assert_eq!(decoded, original);
+        crate::assert_differ_eq!(decoded, original);
     }
 
     #[test]
@@ -4071,7 +4484,7 @@ mod tests {
         )))
         .expect("serialize release effect");
         let decoded = deserialize_effect(&json);
-        assert_eq!(
+        crate::assert_differ_eq!(
             decoded,
             SavedEffect::from(crate::test_support::snapshot_effect(&effect))
         );
@@ -4205,7 +4618,7 @@ mod tests {
         for effect in effects {
             let json = serde_json::to_string(&effect).unwrap();
             let deserialized = deserialize_effect(&json);
-            assert_eq!(
+            crate::assert_differ_eq!(
                 SavedEffect::from(crate::test_support::snapshot_effect(&effect)),
                 deserialized,
                 "Round-trip failed for {:?}",
@@ -4467,7 +4880,7 @@ mod tests {
             "ManagedWaitTarget must be transparent on the wire"
         );
         let decoded = deserialize_effect(&json);
-        assert_eq!(decoded, original);
+        crate::assert_differ_eq!(decoded, original);
     }
 
     /// Scheduled `as_basic()` must return `Some` for the three variants the

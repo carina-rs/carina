@@ -108,7 +108,7 @@ fn removed_plan_shows_each_abandoned_deposed_generation() {
 
     assert_eq!(app.nodes.len(), 1);
     assert!(app.nodes[0].effect_label.contains("r1"));
-    assert_eq!(
+    carina_core::assert_differ_eq!(
         app.nodes[0].detail_rows,
         vec![DetailRow::Text {
             text: format!("abandon deposed generation `{key_text}`"),

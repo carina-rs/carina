@@ -1200,7 +1200,7 @@ fn deferred_for_dependent_promotes_replaced_producer_to_cbd_and_avoids_cycle() {
             _ => None,
         })
         .expect("the planner must emit the deferred target it used for CBD promotion");
-    assert_eq!(
+    crate::assert_differ_eq!(
         deferred_replace.template.as_ref(),
         &deferred.clone().into_compiled()
     );

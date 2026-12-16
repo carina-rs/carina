@@ -175,7 +175,7 @@ mod tests {
                     .downcast_ref::<carina_core::NonFiniteFloatError>(),
                 Some(&category)
             );
-            assert_eq!(resources, original);
+            carina_core::assert_differ_eq!(resources, original);
         }
     }
 
@@ -201,7 +201,7 @@ mod tests {
                 .unwrap()
                 .1 = wit::DesiredValue::StrVal("wasm".into());
             apply(std::slice::from_mut(resource), batch, returned).unwrap();
-            assert_eq!(resource.attributes["known"], string("wasm"));
+            carina_core::assert_differ_eq!(resource.attributes["known"], string("wasm"));
             let mut native = NativeDesiredNormalization::from_core(resource).unwrap();
             assert!(matches!(
                 native.inputs().attribute("secret"),
@@ -217,8 +217,8 @@ mod tests {
                 *value = carina_plugin_sdk::DesiredScalar::String("native".into());
             }
             native.finish().unwrap();
-            assert_eq!(resource.attributes["known"], string("native"));
-            assert_eq!(resource.attributes["secret"], original_secret);
+            carina_core::assert_differ_eq!(resource.attributes["known"], string("native"));
+            carina_core::assert_differ_eq!(resource.attributes["secret"], original_secret);
             assert_eq!(resource.id, original_id);
             assert_eq!(resource.binding, original_binding);
         }
@@ -320,8 +320,8 @@ mod tests {
             *error.resource_id,
             carina_core::protocol_convert::resource_id_to_protocol(&original[0].id)
         );
-        assert_eq!(resources[0].attributes, original[0].attributes);
-        assert_eq!(resources[1].attributes, original[1].attributes);
+        carina_core::assert_differ_eq!(resources[0].attributes, original[0].attributes);
+        carina_core::assert_differ_eq!(resources[1].attributes, original[1].attributes);
     }
 
     #[test]
@@ -407,6 +407,6 @@ mod tests {
         let error = apply(&mut resources, batch, returned).unwrap_err();
         assert!(error.source().unwrap().is::<serde_json::Error>());
         assert!(error.to_string().contains("second") && error.to_string().contains("value"));
-        assert_eq!(resources[0].attributes["value"], string("before"));
+        carina_core::assert_differ_eq!(resources[0].attributes["value"], string("before"));
     }
 }

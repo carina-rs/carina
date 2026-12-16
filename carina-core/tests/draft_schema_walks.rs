@@ -252,7 +252,7 @@ fn draft_metadata_walks_support_write_only_and_enum_aliases() {
         leaves[0].0.segments(),
         &[LeafPathSegment::StructField("secret".into())]
     );
-    assert_eq!(leaves[0].1, secret);
+    carina_core::assert_differ_eq!(leaves[0].1, secret);
     assert!(matches!(
         leaves[0].2.shape_ref_free().unwrap(),
         Shape::String { identity_layer: carina_core::schema::StringIdentityParts {

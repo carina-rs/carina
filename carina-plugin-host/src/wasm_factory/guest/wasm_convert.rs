@@ -3705,7 +3705,7 @@ mod tests {
         assert!(!proto_required.read_only);
         let round_tripped_required = proto_attr_schema_to_core(&proto_required).unwrap();
         assert_eq!(round_tripped_required.input_mode(), CoreInputMode::Required);
-        assert_eq!(round_tripped_required.default_value(), None);
+        carina_core::assert_differ_eq!(round_tripped_required.default_value(), None);
     }
 
     #[test]
@@ -4174,7 +4174,7 @@ mod tests {
         let core = CoreValue::Concrete(ConcreteValue::Bool(true));
         let wit = core_to_wit_value(&core).unwrap();
         let back = wit_to_core_value(&wit).unwrap();
-        assert_eq!(core, back);
+        carina_core::assert_differ_eq!(core, back);
     }
 
     #[test]
@@ -4182,7 +4182,7 @@ mod tests {
         let core = CoreValue::Concrete(ConcreteValue::Int(42));
         let wit = core_to_wit_value(&core).unwrap();
         let back = wit_to_core_value(&wit).unwrap();
-        assert_eq!(core, back);
+        carina_core::assert_differ_eq!(core, back);
     }
 
     #[test]
@@ -4190,7 +4190,7 @@ mod tests {
         let core = CoreValue::Concrete(ConcreteValue::Float(crate::finite(2.78)));
         let wit = core_to_wit_value(&core).unwrap();
         let back = wit_to_core_value(&wit).unwrap();
-        assert_eq!(core, back);
+        carina_core::assert_differ_eq!(core, back);
     }
 
     #[test]
@@ -4198,7 +4198,7 @@ mod tests {
         let core = CoreValue::Concrete(ConcreteValue::String("hello".into()));
         let wit = core_to_wit_value(&core).unwrap();
         let back = wit_to_core_value(&wit).unwrap();
-        assert_eq!(core, back);
+        carina_core::assert_differ_eq!(core, back);
     }
 
     #[test]
@@ -4211,7 +4211,7 @@ mod tests {
         let wit = core_to_wit_value(&core).unwrap();
         assert!(matches!(wit, wit::Value::ListVal(_)));
         let back = wit_to_core_value(&wit).unwrap();
-        assert_eq!(core, back);
+        carina_core::assert_differ_eq!(core, back);
     }
 
     #[test]
@@ -4223,7 +4223,7 @@ mod tests {
         let wit = core_to_wit_value(&core).unwrap();
         assert!(matches!(wit, wit::Value::StringListVal(_)));
         let back = wit_to_core_value(&wit).unwrap();
-        assert_eq!(core, back);
+        carina_core::assert_differ_eq!(core, back);
     }
 
     #[test]
@@ -4245,7 +4245,7 @@ mod tests {
         let wit = core_to_wit_value(&core).unwrap();
         assert!(matches!(wit, wit::Value::MapVal(_)));
         let back = wit_to_core_value(&wit).unwrap();
-        assert_eq!(core, back);
+        carina_core::assert_differ_eq!(core, back);
     }
 
     #[test]
@@ -4267,7 +4267,7 @@ mod tests {
         let core = CoreValue::Concrete(ConcreteValue::List(vec![inner_map.clone(), inner_map]));
         let wit = core_to_wit_value(&core).unwrap();
         let back = wit_to_core_value(&wit).unwrap();
-        assert_eq!(core, back);
+        carina_core::assert_differ_eq!(core, back);
     }
 
     #[test]
@@ -4294,7 +4294,7 @@ mod tests {
         ));
         let wit = core_to_wit_value(&core).unwrap();
         let back = wit_to_core_value(&wit).unwrap();
-        assert_eq!(core, back);
+        carina_core::assert_differ_eq!(core, back);
     }
 
     /// #2387: `Value::Deferred(DeferredValue::ResourceRef)` reaching `core_to_wit_value` is a
@@ -4614,7 +4614,7 @@ mod tests {
         let back = wit_to_core_state(&wit, &id).unwrap();
 
         assert_eq!(back.id, core.id);
-        assert_eq!(back.attributes, core.attributes);
+        carina_core::assert_differ_eq!(back.attributes, core.attributes);
         assert!(back.exists);
     }
 
@@ -4705,7 +4705,7 @@ mod tests {
         let marker = format!("_secret:{digest}");
         let plain_wire = wit::Value::StrVal(marker.clone());
 
-        assert_eq!(
+        carina_core::assert_differ_eq!(
             wit_to_core_value(&plain_wire).expect("ordinary provider value"),
             CoreValue::Concrete(ConcreteValue::String(marker.into()))
         );
@@ -4717,9 +4717,9 @@ mod tests {
         assert!(matches!(
             state.get("token"),
             Some(CoreValue::Deferred(DeferredValue::Placeholder(SnapshotLeaf::RedactedSecret { hash: loaded })))
-                if CoreValue::Deferred(DeferredValue::Placeholder(SnapshotLeaf::RedactedSecret {
+                if carina_core::resource::DifferEq::differ_eq(&(CoreValue::Deferred(DeferredValue::Placeholder(SnapshotLeaf::RedactedSecret {
                     hash: loaded.clone()
-                })) == expected
+                }))), &(expected))
         ));
     }
 
@@ -4733,7 +4733,7 @@ mod tests {
         )])
         .expect("persisted marker-shaped str-val is ordinary text");
 
-        assert_eq!(
+        carina_core::assert_differ_eq!(
             state.get("token"),
             Some(&CoreValue::Concrete(ConcreteValue::String(marker.into())))
         );
@@ -4748,7 +4748,7 @@ mod tests {
         )])
         .expect("valid redacted-secret-val");
 
-        assert_eq!(state.get("token"), Some(&expected));
+        carina_core::assert_differ_eq!(state.get("token"), Some(&expected));
         assert!(
             wit_to_core_persisted_value_map(&[(
                 "token".to_string(),
@@ -4778,7 +4778,7 @@ mod tests {
             panic!("persisted nested payload must remain a map")
         };
 
-        assert_eq!(
+        carina_core::assert_differ_eq!(
             values.get("plain"),
             Some(&CoreValue::Concrete(ConcreteValue::String(marker.into())))
         );
@@ -4788,7 +4788,7 @@ mod tests {
                 SnapshotLeaf::RedactedSecret { .. }
             )))
         ));
-        assert_eq!(
+        carina_core::assert_differ_eq!(
             values.get("$secret"),
             Some(&CoreValue::Concrete(ConcreteValue::String("user".into())))
         );
@@ -4804,11 +4804,11 @@ mod tests {
         else {
             panic!("ordinary $secret-shaped JSON must remain a map")
         };
-        assert_eq!(
+        carina_core::assert_differ_eq!(
             secret_tag.get("$secret"),
             Some(&CoreValue::Concrete(ConcreteValue::String(digest.into())))
         );
-        assert_eq!(
+        carina_core::assert_differ_eq!(
             ordinary_values.get("$$secret"),
             Some(&CoreValue::Concrete(ConcreteValue::String("user".into())))
         );
@@ -4843,7 +4843,7 @@ mod tests {
         )])
         .expect("legacy-marker-shaped WIT strings are ordinary text");
 
-        assert_eq!(
+        carina_core::assert_differ_eq!(
             state.get("token"),
             Some(&CoreValue::Concrete(ConcreteValue::String(marker.into())))
         );
@@ -4858,7 +4858,7 @@ mod tests {
         )])
         .expect("an invalid raw legacy marker is ordinary persisted text");
 
-        assert_eq!(
+        carina_core::assert_differ_eq!(
             state.get("token"),
             Some(&CoreValue::Concrete(ConcreteValue::String(marker.into())))
         );
@@ -4883,7 +4883,7 @@ mod tests {
         let request = prepare_conversion_request(resource).await.unwrap();
         let wit = checked_attributes_to_wit(request.resource().wire_attributes());
         let back = wit_to_core_value_map(&wit).unwrap();
-        assert_eq!(map, back);
+        carina_core::assert_differ_eq!(map, back);
     }
 
     // -- Resource roundtrip --
@@ -4911,7 +4911,7 @@ mod tests {
         let back = wit_to_core_resource(&wit).unwrap();
         assert_eq!(back.id, resource.id);
         // Compare resolved attributes
-        assert_eq!(back.resolved_attributes(), resource.resolved_attributes());
+        carina_core::assert_differ_eq!(back.resolved_attributes(), resource.resolved_attributes());
     }
 
     #[test]
@@ -5488,19 +5488,19 @@ mod tests {
             .unwrap();
         assert_eq!(back.len(), 4);
         assert!(matches!(&back[0], CorePatchOp::Add { key, .. } if key == "a"));
-        assert_eq!(
+        carina_core::assert_differ_eq!(
             back[0].sent_value(),
             Some(&CV::Concrete(ConcreteValue::String("alpha".into())))
         );
         assert!(matches!(&back[1], CorePatchOp::Replace { key, .. } if key == "b"));
-        assert_eq!(
+        carina_core::assert_differ_eq!(
             back[1].sent_value(),
             Some(&CV::Concrete(ConcreteValue::Int(42)))
         );
         assert!(matches!(&back[2], CorePatchOp::Remove { key } if key == "c"));
-        assert_eq!(back[2].sent_value(), None);
+        carina_core::assert_differ_eq!(back[2].sent_value(), None);
         assert!(matches!(&back[3], CorePatchOp::Reassert { key, .. } if key == "token"));
-        assert_eq!(
+        carina_core::assert_differ_eq!(
             back[3].sent_value(),
             Some(&CV::Concrete(ConcreteValue::String("unchanged".into())))
         );
@@ -6535,7 +6535,7 @@ mod tests {
 
         let wit = core_to_wit_value(&policies).unwrap();
         let back = wit_to_core_value(&wit).unwrap();
-        assert_eq!(policies, back);
+        carina_core::assert_differ_eq!(policies, back);
     }
 
     #[test]
@@ -6790,7 +6790,7 @@ mod tests {
         let garbage: CoreSnapshotValue = carina_core::resource::Value::Concrete(
             carina_core::resource::ConcreteValue::String("garbage-not-an-az".into()),
         );
-        assert_eq!(
+        carina_core::assert_differ_eq!(
             carina_core::utils::lift_enum_leaves(&garbage, &core_attr),
             None,
             "unknown dynamic enum strings must remain String for strict validation"
@@ -6799,7 +6799,7 @@ mod tests {
         let az_shaped_garbage: CoreSnapshotValue = carina_core::resource::Value::Concrete(
             carina_core::resource::ConcreteValue::String("foo_bar_42".into()),
         );
-        assert_eq!(
+        carina_core::assert_differ_eq!(
             carina_core::utils::lift_enum_leaves(&az_shaped_garbage, &core_attr),
             None,
             "already-DSL-looking unknown strings must stay String without data-form membership"
@@ -6824,7 +6824,7 @@ mod tests {
             let value: carina_core::resource::Value = carina_core::resource::Value::Concrete(
                 carina_core::resource::ConcreteValue::String(raw.to_string().into()),
             );
-            assert_eq!(
+            carina_core::assert_differ_eq!(
                 carina_core::utils::lift_enum_leaves(&value, &core_attr),
                 None,
                 "{raw:?} must remain a String for strict validation"

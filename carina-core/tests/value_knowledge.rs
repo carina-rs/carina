@@ -228,7 +228,7 @@ fn partial_coalesce_propagates_shape_without_folding_authored_operands() {
         panic!("the existing left collection establishes membership");
     };
     assert_eq!(shape.len(), 1);
-    assert_eq!(shape.to_value(), value);
+    carina_core::assert_differ_eq!(shape.to_value(), value);
 }
 
 #[test]
@@ -242,7 +242,7 @@ fn coalesce_requires_present_known_proof_and_never_forces_unused_fallback() {
     else {
         panic!("known")
     };
-    assert_eq!(
+    carina_core::assert_differ_eq!(
         Ok::<_, carina_core::resolver::ResolutionError>(take_present(known)),
         Ok(value)
     );
@@ -266,7 +266,7 @@ fn actual_scalar_wire_and_builtin_consumers_accept_known_proofs() {
         &carina_core::parser::ProviderContext::new(carina_core::EnvironmentSnapshot::empty()),
     )
     .unwrap();
-    assert_eq!(
+    carina_core::assert_differ_eq!(
         result,
         carina_core::resource::PublicValue::admit(Value::Concrete(ConcreteValue::String(
             "ABC".into()
@@ -290,7 +290,7 @@ fn known_secret_import_keeps_its_wrapper_and_is_not_an_ordinary_wire_value() {
         panic!("known protected string")
     };
     let selected = carina_core::effect::resolve_import_identifier(&known).unwrap();
-    assert_eq!(selected.to_value(), value);
+    carina_core::assert_differ_eq!(selected.to_value(), value);
     let error = carina_core::protocol_convert::try_core_to_protocol_value(&known).unwrap_err();
     assert!(!format!("{error:?}").contains("import-secret-4316"));
 }
@@ -311,7 +311,7 @@ for key in keys({a = source.identifier, b = source.identifier}) {
     )
     .unwrap();
     assert_eq!(parsed.resources.len(), 4);
-    assert_eq!(
+    carina_core::assert_differ_eq!(
         parsed.resources[1]
             .get_attr("count")
             .and_then(

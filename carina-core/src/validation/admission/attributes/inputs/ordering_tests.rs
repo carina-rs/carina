@@ -228,10 +228,10 @@ fn resolved_and_reported_inputs_order_aliases_and_replacements_by_the_owner() {
             ]
         );
         for (name, value) in &values {
-            assert_eq!(inputs.value(name), Some(value));
+            crate::assert_differ_eq!(inputs.value(name), Some(value));
         }
     }
-    assert_ne!(
+    crate::assert_differ_ne!(
         resolved.value("first_group"),
         resource.authored_slot("cat").unwrap().projection()
     );
@@ -275,7 +275,7 @@ fn materialized_subsets_keep_owner_order_and_unchanged_projections() {
         std::iter::once("name").chain(UNKNOWN).collect::<Vec<_>>()
     );
     for (name, value) in &values {
-        assert_eq!(updated.value(name), Some(value));
+        crate::assert_differ_eq!(updated.value(name), Some(value));
     }
     assert!(std::ptr::eq(
         updated.value("alpha_knob").unwrap(),

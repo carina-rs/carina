@@ -15,6 +15,22 @@ pub struct PublicValue<
     B: BindingAddress = super::AbsoluteBindingAddress,
 >(Value<P, B>);
 
+impl<P: ValueKind + Eq, B: BindingAddress> crate::resource::SameContent for PublicValue<P, B> {
+    fn same_content(&self, other: &Self) -> bool {
+        let Self(left_0) = self;
+        let Self(right_0) = other;
+        crate::resource::SameContent::same_content(left_0, right_0)
+    }
+}
+
+impl<P: ValueKind, B: BindingAddress> crate::resource::DifferEq for PublicValue<P, B> {
+    fn differ_eq(&self, other: &Self) -> bool {
+        let Self(left_0) = self;
+        let Self(right_0) = other;
+        crate::resource::DifferEq::differ_eq(left_0, right_0)
+    }
+}
+
 /// Contains neither the rejected value nor a rendering of it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[error("secret-reference: a protected value cannot be used in a public expression")]
@@ -123,11 +139,6 @@ fn inspect_argument<P: ValueShape, B: BindingAddress>(
     Ok(())
 }
 
-impl<P: ValueKind, B: BindingAddress> PartialEq for PublicValue<P, B> {
-    fn eq(&self, other: &Self) -> bool {
-        self.0 == other.0
-    }
-}
 impl<P: ValueKind, B: BindingAddress> PublicValue<P, B> {
     pub(crate) fn map_bindings<C: BindingAddress>(
         self,
@@ -209,17 +220,6 @@ impl<P: ValueKind, B: BindingAddress> From<PublicValue<P, B>> for Value<P, B> {
     }
 }
 
-impl<P: ValueKind, B: BindingAddress> PartialEq<Value<P, B>> for PublicValue<P, B> {
-    fn eq(&self, other: &Value<P, B>) -> bool {
-        self.as_value() == other
-    }
-}
-impl<P: ValueKind, B: BindingAddress> PartialEq<PublicValue<P, B>> for Value<P, B> {
-    fn eq(&self, other: &PublicValue<P, B>) -> bool {
-        self == other.as_value()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::super::{
@@ -272,7 +272,7 @@ mod tests {
     fn historical_hash_placeholders_still_admit_unchanged() {
         let hash = crate::value::redact_secrets_in_value(&protected()).unwrap();
         assert!(crate::value::contains_redacted_secret(&hash));
-        assert_eq!(PublicValue::admit(hash.clone()).unwrap().into_value(), hash);
+        crate::assert_differ_eq!(PublicValue::admit(hash.clone()).unwrap().into_value(), hash);
     }
 
     #[test]
@@ -288,7 +288,7 @@ mod tests {
                 AccessMissPolicy::Error,
             )
         };
-        assert_eq!(
+        crate::assert_differ_eq!(
             project("public").unwrap().into_value(),
             Value::Concrete(ConcreteValue::Bool(false))
         );

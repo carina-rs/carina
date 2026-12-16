@@ -53,7 +53,7 @@ mod tests {
     fn trim_both_sides() {
         let args = vec![Value::Concrete(ConcreteValue::String("  hello  ".into()))];
         let result = evaluate_builtin("trim", &args).unwrap();
-        assert_eq!(
+        crate::assert_differ_eq!(
             result,
             Value::Concrete(ConcreteValue::String("hello".into()))
         );
@@ -63,7 +63,7 @@ mod tests {
     fn trim_leading_only() {
         let args = vec![Value::Concrete(ConcreteValue::String("  hello".into()))];
         let result = evaluate_builtin("trim", &args).unwrap();
-        assert_eq!(
+        crate::assert_differ_eq!(
             result,
             Value::Concrete(ConcreteValue::String("hello".into()))
         );
@@ -73,7 +73,7 @@ mod tests {
     fn trim_trailing_only() {
         let args = vec![Value::Concrete(ConcreteValue::String("hello  ".into()))];
         let result = evaluate_builtin("trim", &args).unwrap();
-        assert_eq!(
+        crate::assert_differ_eq!(
             result,
             Value::Concrete(ConcreteValue::String("hello".into()))
         );
@@ -83,7 +83,7 @@ mod tests {
     fn trim_no_whitespace() {
         let args = vec![Value::Concrete(ConcreteValue::String("hello".into()))];
         let result = evaluate_builtin("trim", &args).unwrap();
-        assert_eq!(
+        crate::assert_differ_eq!(
             result,
             Value::Concrete(ConcreteValue::String("hello".into()))
         );
@@ -93,14 +93,14 @@ mod tests {
     fn trim_empty_string() {
         let args = vec![Value::Concrete(ConcreteValue::String("".into()))];
         let result = evaluate_builtin("trim", &args).unwrap();
-        assert_eq!(result, Value::Concrete(ConcreteValue::String("".into())));
+        crate::assert_differ_eq!(result, Value::Concrete(ConcreteValue::String("".into())));
     }
 
     #[test]
     fn trim_whitespace_only() {
         let args = vec![Value::Concrete(ConcreteValue::String("   ".into()))];
         let result = evaluate_builtin("trim", &args).unwrap();
-        assert_eq!(result, Value::Concrete(ConcreteValue::String("".into())));
+        crate::assert_differ_eq!(result, Value::Concrete(ConcreteValue::String("".into())));
     }
 
     #[test]
@@ -109,7 +109,7 @@ mod tests {
             "\n\t hello \t\n".into(),
         ))];
         let result = evaluate_builtin("trim", &args).unwrap();
-        assert_eq!(
+        crate::assert_differ_eq!(
             result,
             Value::Concrete(ConcreteValue::String("hello".into()))
         );
@@ -121,7 +121,7 @@ mod tests {
             "  hello world  ".into(),
         ))];
         let result = evaluate_builtin("trim", &args).unwrap();
-        assert_eq!(
+        crate::assert_differ_eq!(
             result,
             Value::Concrete(ConcreteValue::String("hello world".into()))
         );
