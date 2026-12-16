@@ -323,14 +323,17 @@ impl CompletionProvider {
             return CompletionContext::ForIterable { partial };
         }
 
-        // Check if we're typing after "<provider>.Region." or "<provider>.Region"
-        for provider_name in &self.provider_names {
-            let dot_pattern = format!("{}.Region.", provider_name);
-            let end_pattern = format!("{}.Region", provider_name);
-            if prefix.contains(&dot_pattern) || prefix.ends_with(&end_pattern) {
-                return CompletionContext::AfterProviderRegion {
-                    provider_name: provider_name.clone(),
-                };
+        // Backend fields use their own declarations rather than provider members.
+        if crate::backend_configuration::context(text, position).is_none() {
+            // Check if we're typing after "<provider>.Region." or "<provider>.Region"
+            for provider_name in &self.provider_names {
+                let dot_pattern = format!("{}.Region.", provider_name);
+                let end_pattern = format!("{}.Region", provider_name);
+                if prefix.contains(&dot_pattern) || prefix.ends_with(&end_pattern) {
+                    return CompletionContext::AfterProviderRegion {
+                        provider_name: provider_name.clone(),
+                    };
+                }
             }
         }
 

@@ -6,10 +6,8 @@ use thiserror::Error;
 
 use super::*;
 use crate::parser::{self, AttributeKey};
-use crate::resource::{ConcreteValue, ValueKind};
-use crate::schema::{AttributeType, DslTransform, TypeIdentity};
-
-const AWS_PROVIDER_NAME: &str = "aws";
+use crate::resource::{ConcreteValue, SecretDiagnosticError, ValueKind};
+use crate::schema::AttributeType;
 
 #[path = "github.rs"]
 mod github;
@@ -107,42 +105,39 @@ impl BackendKind {
         slot.get_or_init(|| {
             let fields = match self {
                 Self::S3 => vec![
-                    ("bucket", AttributeType::string(), true),
-                    ("key", AttributeType::string(), true),
+                    ("bucket", AttributeType::string(), true, None),
+                    ("key", AttributeType::string(), true, None),
                     (
                         "region",
-                        AttributeType::enum_(
-                            TypeIdentity::new(
-                                Some(AWS_PROVIDER_NAME),
-                                Vec::<String>::new(),
-                                "Region",
-                            ),
-                            None,
-                            vec![],
-                            None,
-                            Some(DslTransform::HyphenToUnderscore),
-                        ),
+                        AttributeType::string(),
                         false,
+                        Some("'ap-northeast-1'"),
                     ),
-                    ("encrypt", AttributeType::bool(), false),
-                    ("auto_create", AttributeType::bool(), false),
+                    ("encrypt", AttributeType::bool(), false, None),
+                    ("auto_create", AttributeType::bool(), false, None),
                 ],
-                Self::Local => vec![("path", AttributeType::string(), false)],
+                Self::Local => vec![("path", AttributeType::string(), false, None)],
                 Self::GitHub => vec![
-                    ("repository", AttributeType::string(), true),
-                    ("branch", AttributeType::string(), true),
-                    ("path", AttributeType::string(), true),
+                    ("repository", AttributeType::string(), true, None),
+                    ("branch", AttributeType::string(), true, None),
+                    ("path", AttributeType::string(), true, None),
                 ],
             };
             let required = fields
                 .iter()
-                .filter(|(_, _, required)| *required)
-                .map(|(name, _, _)| *name)
+                .filter(|(_, _, required, _)| *required)
+                .map(|(name, _, _, _)| *name)
+                .collect();
+            let examples = fields
+                .iter()
+                .filter_map(|(name, _, _, example)| {
+                    example.map(|example| ((*name).to_owned(), example))
+                })
                 .collect();
             let schema = ValidatedConfigSchema::validate(
                 fields
                     .into_iter()
-                    .map(|(name, ty, _)| (name.to_owned(), ty))
+                    .map(|(name, ty, _, _)| (name.to_owned(), ty))
                     .collect(),
             )
             .expect("built-in backend declaration");
@@ -153,6 +148,7 @@ impl BackendKind {
                     schema: Arc::new(schema),
                 }),
                 required,
+                examples,
             }
         })
     }
@@ -160,6 +156,7 @@ impl BackendKind {
 struct BackendDeclaration {
     configuration: Arc<ConfigurationDeclaration>,
     required: Vec<&'static str>,
+    examples: std::collections::BTreeMap<String, &'static str>,
 }
 
 /// Failure to resolve a raw backend block through its declared schema.
@@ -305,6 +302,16 @@ pub enum BackendAttributeError {
         attribute: crate::parser::AttributeKey,
         error: Box<TypeError>,
     },
+    #[error(
+        "Invalid attribute '{attribute}' for backend type '{backend_type}': {}",
+        string_identifier_message(.attribute, .identifier, .example)
+    )]
+    IdentifierForString {
+        backend_type: String,
+        attribute: crate::parser::AttributeKey,
+        identifier: SecretDiagnosticError<String>,
+        example: Option<&'static str>,
+    },
 }
 
 impl BackendAttributeError {
@@ -312,7 +319,8 @@ impl BackendAttributeError {
         match self {
             Self::UnknownAttribute { attribute, .. }
             | Self::MissingRequiredAttribute { attribute, .. }
-            | Self::InvalidAttribute { attribute, .. } => attribute,
+            | Self::InvalidAttribute { attribute, .. }
+            | Self::IdentifierForString { attribute, .. } => attribute,
         }
     }
 
@@ -320,15 +328,43 @@ impl BackendAttributeError {
         match self {
             Self::UnknownAttribute { .. } => 0,
             Self::MissingRequiredAttribute { .. } => 1,
-            Self::InvalidAttribute { .. } => 2,
+            Self::InvalidAttribute { .. } | Self::IdentifierForString { .. } => 2,
         }
     }
+}
+
+fn string_identifier_message(
+    attribute: &AttributeKey,
+    identifier: &SecretDiagnosticError<String>,
+    example: &Option<&'static str>,
+) -> String {
+    match identifier {
+        SecretDiagnosticError::InsideSecret => identifier.to_string(),
+        SecretDiagnosticError::Public(identifier) => match example {
+            Some(example) => format!(
+                "`{identifier}` is an identifier, not a string; write the {attribute} as a quoted string, for example {attribute} = {example}"
+            ),
+            None => format!(
+                "`{identifier}` is an identifier, not a string; write the value as a quoted string"
+            ),
+        },
+    }
+}
+
+fn identifier_for_string<P: PlaceholderKind, B: BindingAddress>(
+    ty: &crate::schema::CompiledAttributeType,
+    value: &Value<P, B>,
+) -> Option<SecretDiagnosticError<String>> {
+    if !matches!(ty.kind(), crate::schema::AttrTypeKind::String { .. }) {
+        return None;
+    }
+    crate::value::first_enum_identifier(value).map(|occurrence| occurrence.diagnostic())
 }
 
 struct BuiltinLookup;
 impl ValidatedCustomTypeLookup for BuiltinLookup {
     fn validate(&self, _: crate::schema::LocallyValidatedCustomType<'_>) -> Result<(), TypeError> {
-        // Built-in declarations contain only primitives and an open enum.
+        // Built-in declarations contain only primitive types.
         Ok(())
     }
 }
@@ -378,9 +414,6 @@ fn concrete_setting<P: PlaceholderKind, B: BindingAddress>(
         ) | (
             crate::schema::AttrTypeKind::Bool,
             Value::Concrete(ConcreteValue::Bool(_))
-        ) | (
-            crate::schema::AttrTypeKind::Enum { .. },
-            Value::Concrete(ConcreteValue::CanonicalEnum(_)),
         )
     )
 }
@@ -394,12 +427,6 @@ impl AdmittedConfiguration<kind::BackendAttribute> {
     pub fn boolean(&self, name: &str) -> Option<bool> {
         match self.field(name)?.value() {
             Value::Concrete(ConcreteValue::Bool(value)) => Some(*value),
-            _ => None,
-        }
-    }
-    pub fn enum_api_value(&self, name: &str) -> Option<&str> {
-        match self.field(name)?.value() {
-            Value::Concrete(ConcreteValue::CanonicalEnum(value)) => Some(value.api_value()),
             _ => None,
         }
     }
@@ -467,14 +494,21 @@ pub fn admit<P: PlaceholderKind, B: BindingAddress>(
                 continue;
             };
             let ty = destination.contract.attr();
-            // The enum's actual namespace is intentional: backend regions do
-            // not use provider-block aliases or depend on provider loading.
-            let canonical = match crate::value::canonicalize_provider_config_with_type_and_ancestry(
-                AWS_PROVIDER_NAME,
-                (value.clone()).into_value(),
+            if let Some(identifier) = identifier_for_string(ty, value.as_value()) {
+                errors.push(BackendAttributeError::IdentifierForString {
+                    backend_type: kind.name().into(),
+                    attribute: key.clone(),
+                    identifier,
+                    example: key.lookup(&backend.examples).copied(),
+                });
+                continue;
+            }
+            let canonical = match crate::value::canonicalize_desired_with_type_and_ancestry(
+                value.clone().into_value(),
                 ty,
                 crate::schema::empty_defs_for_schema_walks(),
                 FieldAncestry::WRITABLE,
+                crate::value::DesiredValueSource::AuthoredDsl,
             ) {
                 Ok(value) => value,
                 Err(error) => {

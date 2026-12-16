@@ -184,13 +184,13 @@ fn function_scope_rejects_root_let_capture() {
         (
             "let base = 'b'\nfn f() { base }",
             "f()",
-            "Invalid attribute 'path' for backend type 'local': Validation failed: unresolved enum identifier `base` survived canonicalization",
+            "Invalid attribute 'path' for backend type 'local': `base` is an identifier, not a string; write the value as a quoted string",
             None,
         ),
         (
             "fn location(value = fallback) { value }\nlet fallback = 'default.json'",
             "location()",
-            "Invalid attribute 'path' for backend type 'local': Validation failed: unresolved enum identifier `fallback` survived canonicalization",
+            "Invalid attribute 'path' for backend type 'local': `fallback` is an identifier, not a string; write the value as a quoted string",
             None,
         ),
         (

@@ -1688,16 +1688,43 @@ fn backend_schema_is_not_reported_for_a_module_definition() {
 }
 
 #[test]
-fn backend_enum_region_has_no_schema_diagnostic_in_directory() {
-    let source = "backend s3 {\n  bucket = \"state\"\n  key = \"state.json\"\n  region = aws.Region.us_west_2\n}\n";
+fn backend_region_identifiers_have_quoted_string_diagnostics_in_directory() {
+    for (expression, sibling, identifier) in [
+        (
+            "aws.Region.ap_northeast_1",
+            "\n",
+            "aws.Region.ap_northeast_1",
+        ),
+        ("ap_northeast_1", "\n", "ap_northeast_1"),
+        ("Region.ap_northeast_1", "\n", "Region.ap_northeast_1"),
+        (
+            "r",
+            "let r = aws.Region.ap_northeast_1\n",
+            "aws.Region.ap_northeast_1",
+        ),
+    ] {
+        let source = format!(
+            "backend s3 {{\n  bucket = 'state'\n  key = 'state.json'\n  region = {expression}\n}}\n"
+        );
+        let diagnostics = backend_directory_diagnostics_with_sibling(sibling, &source);
+        assert_eq!(diagnostics.len(), 1, "{expression}: {diagnostics:#?}");
+        let diagnostic = &diagnostics[0];
+        assert_eq!(diagnostic.severity, Some(DiagnosticSeverity::ERROR));
+        assert_eq!(
+            diagnostic.range,
+            Range::new(Position::new(3, 2), Position::new(3, 8))
+        );
+        assert_eq!(
+            diagnostic.message,
+            format!(
+                "Invalid attribute 'region' for backend type 's3': `{identifier}` is an identifier, not a string; write the region as a quoted string, for example region = 'ap-northeast-1'"
+            ),
+        );
+    }
+    let source =
+        "backend s3 {\n  bucket = 'state'\n  key = 'state.json'\n  region = 'us-west-2'\n}\n";
     let diagnostics = backend_directory_diagnostics(source);
-    assert!(
-        diagnostics.iter().all(|diagnostic| {
-            !diagnostic.message.contains("backend type 's3'")
-                && !diagnostic.message.contains("attribute 'region'")
-        }),
-        "diagnostics: {diagnostics:#?}"
-    );
+    assert!(diagnostics.is_empty(), "{diagnostics:#?}");
     assert_backend_typo_is_diagnosed("\n", source);
 }
 
@@ -1755,7 +1782,7 @@ fn retained_backend_function_does_not_hide_other_sorted_attribute_errors() {
         messages,
         vec![
             "Invalid attribute 'encrypt' for backend type 's3': Type mismatch: expected Bool, got String",
-            "Invalid attribute 'region' for backend type 's3': Type mismatch: expected Region, got Bool",
+            "Invalid attribute 'region' for backend type 's3': Type mismatch: expected String, got Bool",
         ],
         "diagnostics: {diagnostics:#?}"
     );
@@ -1786,9 +1813,7 @@ fn backend_resource_reference_reports_schema_type_mismatch() {
 
     assert!(
         diagnostics.iter().any(|diagnostic| {
-            diagnostic.message.contains("Invalid attribute 'bucket'")
-                && diagnostic.message.contains("expected String")
-                && diagnostic.message.contains("ResourceRef")
+            diagnostic.message == "Invalid attribute 'bucket' for backend type 's3': Type mismatch: expected String, got ResourceRef(b.bucket_name)"
         }),
         "diagnostics: {diagnostics:#?}"
     );

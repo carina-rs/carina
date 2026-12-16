@@ -1,6 +1,40 @@
 use super::*;
 
 #[test]
+fn backend_string_identifier_diagnostic_masks_secret_occurrences() {
+    let kind = BackendKind::S3;
+    let ty = kind
+        .fields()
+        .find(|(name, _, _)| *name == "region")
+        .unwrap()
+        .1;
+    let plaintext = "private-backend-identifier-must-not-leak";
+    let secret: Value = Value::Deferred(crate::resource::DeferredValue::Secret(
+        crate::resource::SecretPayload::from_observation(Value::Concrete(
+            ConcreteValue::enum_identifier(plaintext),
+        )),
+    ));
+    for value in [
+        secret.clone(),
+        Value::Concrete(ConcreteValue::List(vec![secret])),
+    ] {
+        let error = BackendAttributeError::IdentifierForString {
+            backend_type: kind.name().into(),
+            attribute: "region".into(),
+            identifier: identifier_for_string(ty, &value).unwrap(),
+            example: kind.declaration().examples.get("region").copied(),
+        };
+        assert_eq!(
+            error.to_string(),
+            "Invalid attribute 'region' for backend type 's3': invalid value inside secret(...)",
+        );
+        for rendered in [error.to_string(), format!("{error:?}")] {
+            assert!(!rendered.contains(plaintext), "{rendered}");
+        }
+    }
+}
+
+#[test]
 fn backend_admission_skips_module_definitions() {
     let context = ProviderContext::new(crate::EnvironmentSnapshot::empty());
     for declaration in [

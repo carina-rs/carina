@@ -1,5 +1,5 @@
 backend s3 {
   bucket = 1
   key = 'state.json'
-  region = aws.Region.ap_northeast_1
+  region = 'ap-northeast-1'
 }

@@ -17,7 +17,6 @@ carina-cli/src/wiring/mod.rs | AwsCredentialError=1,AwsCredentialProvisioner=1,A
 carina-core/src/builtins/mod.rs | AWS=1 | carina#4759 | built-in decrypt() calls KMS from the CLI; replaced by provider-declared aws.kms.decrypt
 carina-core/src/parser/config.rs | AWS=1 | carina#4759 | built-in decrypt() calls KMS from the CLI; replaced by provider-declared aws.kms.decrypt
 carina-core/src/plan_tree.rs | amazonaws=1 | carina#4765 | AWS-specific plan display or LSP hint/example
-carina-core/src/validation/admission/configuration/backend.rs | AWS_PROVIDER_NAME=3,Region=1,aws=1 | carina#4764 | S3 backend region uses the aws.Region identity
 carina-credentials-aws/Cargo.toml | aws-config=1,aws-credential-types=1,carina-credentials-aws=1 | carina#4766 | host-side AWS credential resolution
 carina-credentials-aws/src/lib.rs | AWS=4,AwsCredentialError=12,AwsCredentialSource=2,AwsCredentials=7,AwsSdkCredentialSource=5,aws=2,aws_config=2,aws_credential_types=2 | carina#4766 | host-side AWS credential resolution
 carina-lsp/src/completion/mod.rs | Region=2 | carina#4765 | AWS-specific plan display or LSP hint/example

@@ -881,14 +881,14 @@ fn backend_value_fixture(source: &str) -> Vec<CompletionItem> {
 }
 
 #[test]
-fn github_round1_backend_s3_region_value_completion_in_multifile_directory() {
+fn backend_s3_region_completion_offers_no_enum_members_in_multifile_directory() {
     let items = backend_value_fixture(
         "backend s3 {\n  bucket = state_bucket\n  key = 'state.json'\n  region = aws.Region.|\n}",
     );
     assert!(
-        items
+        !items
             .iter()
-            .any(|item| item.label == "aws.Region.ap_northeast_1"),
+            .any(|item| item.label.starts_with("aws.Region.")),
         "{items:?}"
     );
     assert!(
@@ -896,6 +896,14 @@ fn github_round1_backend_s3_region_value_completion_in_multifile_directory() {
             .iter()
             .any(|item| item.kind == Some(CompletionItemKind::FIELD)),
         "{items:?}"
+    );
+
+    let provider_items = backend_value_fixture("provider aws {\n  region = aws.Region.|\n}");
+    assert!(
+        provider_items
+            .iter()
+            .any(|item| item.label == "aws.Region.ap_northeast_1"),
+        "{provider_items:?}"
     );
 }
 

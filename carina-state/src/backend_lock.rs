@@ -462,30 +462,16 @@ mod tests {
     }
 
     #[test]
-    fn enum_region_is_locked_in_api_spelling_and_roundtrips() {
-        let config = resolve(
-            S3_BACKEND_TYPE,
-            HashMap::from([
-                (
-                    "bucket".to_string(),
-                    Value::Concrete(ConcreteValue::String("b".into())),
-                ),
-                (
-                    "key".to_string(),
-                    Value::Concrete(ConcreteValue::String("state.json".into())),
-                ),
-                (
-                    "region".to_string(),
-                    Value::Concrete(ConcreteValue::enum_identifier("aws.Region.us_west_2")),
-                ),
-            ]),
-        );
-        let lock = BackendLock::from_config(&config);
-        assert_eq!(
-            lock.attributes.get("region"),
-            Some(&serde_json::Value::String("us-west-2".to_string()))
-        );
-        assert_eq!(lock.to_state_config().unwrap(), config);
+    fn region_strings_are_locked_verbatim_and_roundtrip() {
+        for region in ["us-west-2", "us_west_2", "not-a-region"] {
+            let config = make_config("b", region);
+            let lock = BackendLock::from_config(&config);
+            assert_eq!(
+                lock.attributes.get("region"),
+                Some(&serde_json::Value::String(region.to_owned()))
+            );
+            assert_eq!(lock.to_state_config().unwrap(), config);
+        }
     }
 
     #[test]
@@ -541,7 +527,7 @@ mod tests {
     }
 
     #[test]
-    fn load_normalizes_valid_plain_string_and_bool_attributes() {
+    fn load_preserves_valid_plain_string_and_bool_attributes() {
         let tmp = tempfile::tempdir().unwrap();
         let raw = serde_json::json!({
             "backend_type": S3_BACKEND_TYPE,
@@ -588,6 +574,10 @@ mod tests {
             .unwrap()
             .unwrap();
 
+        assert_eq!(
+            loaded.attributes.get("region"),
+            Some(&serde_json::Value::String("us_west_2".to_owned()))
+        );
         assert_eq!(loaded, BackendLock::from_config(&expected_config));
     }
 

@@ -25,7 +25,7 @@
 //!     attributes: [
 //!         ("bucket".to_string(), Value::Concrete(ConcreteValue::String("my-state-bucket".into()))),
 //!         ("key".to_string(), Value::Concrete(ConcreteValue::String("infra/prod/carina.state".into()))),
-//!         ("region".to_string(), Value::Concrete(ConcreteValue::enum_identifier("aws.Region.ap_northeast_1"))),
+//!         ("region".to_string(), Value::Concrete(ConcreteValue::String("ap-northeast-1".into()))),
 //!     ].into_iter().collect(),
 //!     attribute_spans: Default::default(),
 //! };
