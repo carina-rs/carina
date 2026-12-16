@@ -780,6 +780,78 @@ mod tests {
     }
 
     #[test]
+    fn plain_format_preserves_multi_item_list_of_maps_in_nested_map() {
+        let input = r#"awscc.s3.bucket {
+  lifecycle_configuration = {
+    rules = [{ id = "a" status = "Enabled" }, { id = "b" status = "Enabled" }]
+  }
+}
+"#;
+        let config = FormatConfig::default();
+        let formatted = format(input, &config).unwrap();
+
+        let expected = r#"awscc.s3.bucket {
+  lifecycle_configuration = {
+    rules = [{
+      id     = 'a'
+      status = 'Enabled'
+    }, {
+      id     = 'b'
+      status = 'Enabled'
+    }]
+  }
+}
+"#;
+        assert!(formatted.contains("rules = ["), "{formatted}");
+        assert!(!formatted.contains("rules {"), "{formatted}");
+        assert!(
+            !formatted.contains("lifecycle_configuration {"),
+            "{formatted}"
+        );
+        assert_eq!(formatted, expected);
+        assert_eq!(format(&formatted, &config).unwrap(), formatted);
+    }
+
+    #[test]
+    fn plain_format_preserves_list_of_maps_with_nested_map_attribute() {
+        let input = r#"awscc.s3.bucket {
+  bucket_encryption = { server_side_encryption_configuration = [{ bucket_key_enabled = true, server_side_encryption_by_default = { sse_algorithm = "AES256" } }] }
+}
+"#;
+        let config = FormatConfig::default();
+        let formatted = format(input, &config).unwrap();
+
+        let expected = r#"awscc.s3.bucket {
+  bucket_encryption = {
+    server_side_encryption_configuration = [{
+      bucket_key_enabled                = true
+      server_side_encryption_by_default = {
+        sse_algorithm = 'AES256'
+      }
+    }]
+  }
+}
+"#;
+        assert!(
+            formatted.contains("server_side_encryption_configuration = ["),
+            "{formatted}"
+        );
+        assert!(formatted.contains("bucket_encryption = {"), "{formatted}");
+        for attribute in [
+            "bucket_encryption",
+            "server_side_encryption_configuration",
+            "server_side_encryption_by_default",
+        ] {
+            assert!(
+                !formatted.contains(&format!("{attribute} {{")),
+                "{formatted}"
+            );
+        }
+        assert_eq!(formatted, expected);
+        assert_eq!(format(&formatted, &config).unwrap(), formatted);
+    }
+
+    #[test]
     fn test_format_attributes_without_type() {
         let input = "attributes {\nsecurity_group = sg.id\n}";
         let config = FormatConfig::default();

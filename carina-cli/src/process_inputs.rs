@@ -291,22 +291,27 @@ mod tests {
         let project = tempfile::tempdir().unwrap();
         let source = project.path().join("main.crn");
         std::fs::write(&source, "provider other {}\n").unwrap();
-        if let Err(error) = carina_cli::commands::validate::run_validate(
+        let error = carina_cli::commands::validate::run_validate(
             &runtime,
             project.path(),
             false,
             &carina_core::parser::ProviderContext::new(runtime.environment().clone()),
-        ) {
-            let message = error.to_string();
-            assert!(
-                !message.contains("Failed to resolve the command startup directory"),
-                "non-mock validation at an absolute project path must not need startup cwd: {error:?}"
-            );
-            assert!(
-                !message.contains("Invalid mock state storage path"),
-                "non-mock validation must not resolve mock storage: {error:?}"
-            );
-        }
+        )
+        .expect_err("non-mock validation must reach the missing provider source finding");
+        assert!(matches!(error, AppError::Validation(_)), "{error:?}");
+        let message = error.to_string();
+        assert!(
+            message.contains("Provider 'other' has no source configured"),
+            "{error:?}"
+        );
+        assert!(
+            !message.contains("Failed to resolve the command startup directory"),
+            "non-mock validation at an absolute project path must not need startup cwd: {error:?}"
+        );
+        assert!(
+            !message.contains("Invalid mock state storage path"),
+            "non-mock validation must not resolve mock storage: {error:?}"
+        );
 
         std::fs::write(&source, "provider mock {}\n").unwrap();
         let error = carina_cli::commands::validate::run_validate(
@@ -364,22 +369,27 @@ mod tests {
             .expect("unused mock inputs must not prevent runtime construction");
         let source = project.path().join("main.crn");
         std::fs::write(&source, "provider other {}\n").unwrap();
-        if let Err(error) = carina_cli::commands::validate::run_validate(
+        let error = carina_cli::commands::validate::run_validate(
             &runtime,
             project.path(),
             false,
             &carina_core::parser::ProviderContext::new(runtime.environment().clone()),
-        ) {
-            let message = error.to_string();
-            assert!(
-                !message.contains("Failed to resolve the command startup directory"),
-                "non-mock validation at an absolute project path must not need startup cwd: {error:?}"
-            );
-            assert!(
-                !message.contains("Invalid mock state storage path"),
-                "non-mock validation must not resolve mock storage: {error:?}"
-            );
-        }
+        )
+        .expect_err("non-mock validation must reach the missing provider source finding");
+        assert!(matches!(error, AppError::Validation(_)), "{error:?}");
+        let message = error.to_string();
+        assert!(
+            message.contains("Provider 'other' has no source configured"),
+            "{error:?}"
+        );
+        assert!(
+            !message.contains("Failed to resolve the command startup directory"),
+            "non-mock validation at an absolute project path must not need startup cwd: {error:?}"
+        );
+        assert!(
+            !message.contains("Invalid mock state storage path"),
+            "non-mock validation must not resolve mock storage: {error:?}"
+        );
 
         for configuration in ["provider mock {}\n", "// implicit mock\n"] {
             std::fs::write(&source, configuration).unwrap();
