@@ -191,50 +191,6 @@ impl<S: Clone> crate::plan::AdmittedPlan<S> {
     }
 }
 
-/// A schedule retaining the input obligations of its exact source plan.
-/// Only scheduling an [`crate::input_rules::InputCheckedPlan`] constructs it.
-#[derive(Debug, Clone)]
-pub struct InputCheckedScheduledPlan<'plan, S = crate::resource::ModuleSource> {
-    checked: &'plan crate::input_rules::InputCheckedPlan<S>,
-    scheduled: ScheduledPlan<'plan, S>,
-}
-
-impl<'plan, S> Deref for InputCheckedScheduledPlan<'plan, S> {
-    type Target = ScheduledPlan<'plan, S>;
-
-    fn deref(&self) -> &Self::Target {
-        &self.scheduled
-    }
-}
-
-impl<'plan, S: Clone> InputCheckedScheduledPlan<'plan, S> {
-    pub(crate) fn execution_input_checks(&self) -> Vec<crate::input_rules::PendingInputObligation> {
-        self.checked.execution_input_checks()
-    }
-
-    pub(crate) fn expand_deferred_replacements(
-        self,
-    ) -> (
-        ScheduledPlan<'plan, S>,
-        std::collections::HashSet<usize>,
-        Vec<usize>,
-    ) {
-        self.scheduled.expand_deferred_replacements()
-    }
-}
-
-impl<S: Clone> crate::input_rules::InputCheckedPlan<S> {
-    pub fn schedule(
-        &self,
-        current: &HashMap<ResourceId, Current>,
-    ) -> InputCheckedScheduledPlan<'_, S> {
-        InputCheckedScheduledPlan {
-            checked: self,
-            scheduled: self.plan().schedule(current),
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -440,8 +396,8 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn initial_create_release_preserves_authored_name_and_waits_for_deletes() {
+    #[test]
+    fn initial_create_release_preserves_authored_name_and_waits_for_deletes() {
         use crate::resource::{ConcreteValue, Resource, Value};
         use crate::schema::{PatternAttributeSchema, PatternAttributeType};
         for create_first in [false, true] {
@@ -491,58 +447,26 @@ mod tests {
                 .unwrap()
                 .check_inputs(&schemas, &HashMap::new())
                 .unwrap();
-            let mut configuration = crate::parser::ExpandedInferredFile::default();
-            configuration.resources.push(
-                target
-                    .as_inner()
-                    .clone()
-                    .with_dependency_phase(Default::default()),
-            );
-            let graph =
-                crate::resolved_graph::resolve_expanded_graph(configuration.into()).unwrap();
-            // Exercise a replacement cohort through the same scheduler release;
-            // public bootstrap construction only produces a single create.
-            let checked = crate::resolved_graph::InputCheckedInitialCreatePlan {
-                graph: graph.into_parts().1,
-                checked: admitted,
+            let scheduled = admitted.schedule(&Default::default());
+            let completed = if create_first {
+                Default::default()
+            } else {
+                assert!(
+                    release_basic_for_test(&scheduled, 0, &Default::default()).is_none(),
+                    "a conflicting create must wait for Delete completion"
+                );
+                std::collections::HashSet::from([1])
             };
-            let scheduled = checked.checked.schedule(&Default::default());
-            let bindings = crate::binding_index::ResolvedBindings::default();
-            let gate = crate::executor::ModuleConstraintGate::from_live_compositions(&[]);
-            crate::validation::deferred_types::with_session_for_test_async(
-                &crate::parser::LoadedProviderContext::empty_for_test(),
-                async |type_checks| {
-                    let context = crate::executor::ProviderPreparationContext::for_test(
-                        &bindings,
-                        &gate,
-                        &[],
-                        &crate::provider::NoopNormalizer,
-                        &schemas,
-                        type_checks,
-                    );
-                    let permit = crate::executor::prepare_initial_create(&checked, &context)
-                        .await
-                        .unwrap();
-                    if create_first {
-                        let permit =
-                            permit.expect("a checked create-first endpoint is initially ready");
-                        let Effect::Create(prepared) = &scheduled.effects()[0] else {
-                            unreachable!()
-                        };
-                        assert_eq!(prepared.get_attr("name"), target.get_attr("name"));
-                        assert_eq!(
-                            permit.request().resource().as_resource().get_attr("name"),
-                            prepared.get_attr("name")
-                        );
-                    } else {
-                        assert!(
-                            permit.is_none(),
-                            "a conflicting create must wait for Delete completion"
-                        );
-                    }
-                },
-            )
-            .await;
+            let Some(ScheduledBasicEffect::Create { create, .. }) =
+                release_basic_for_test(&scheduled, 0, &completed)
+            else {
+                panic!("the create must be ready after its prerequisites finish");
+            };
+            assert_eq!(create.target(), &target.id);
+            let Effect::Create(resource) = &scheduled.effects()[0] else {
+                panic!("the admitted create must retain its authored resource");
+            };
+            assert_eq!(resource.get_attr("name"), target.get_attr("name"));
         }
     }
 

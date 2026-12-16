@@ -131,19 +131,6 @@ impl PlanningDeposedRow {
     }
 }
 
-pub type StateRowKey = (String, String, String);
-pub fn state_row_key_from_parts(
-    provider: &str,
-    resource_type: &str,
-    identity: &str,
-) -> StateRowKey {
-    (
-        provider.to_owned(),
-        resource_type.to_owned(),
-        identity.to_owned(),
-    )
-}
-
 /// Destroy intent sealed by core from current state, persisted generations and its graph.
 /// It has no raw-plan constructor, deserializer or mutable effect access.
 pub struct DestroyPlan<S = ModuleSource> {
@@ -176,7 +163,6 @@ impl DestroyPlan {
         current: &HashMap<ResourceId, Current>,
         rows: &PlanningStateRows,
         graph: &crate::resolved_graph::ResolvedExpandedGraph<E, D>,
-        protected: &HashSet<StateRowKey>,
         schemas: &SchemaRegistry,
     ) -> Result<Self, DestroyPlanError> {
         let missing_rows = resources
@@ -259,7 +245,7 @@ impl DestroyPlan {
             )
             .filter(|id| !destroyed_ids.contains(id))
             .collect();
-        let (effects, errors) = build_destroy_delete_effects(&resolved, current, rows, protected);
+        let (effects, errors) = build_destroy_delete_effects(&resolved, current, rows);
         if !errors.is_empty() {
             return Err(DestroyPlanError::State(errors));
         }
@@ -346,7 +332,6 @@ pub fn build_destroy_delete_effects(
     resources_to_destroy: &[ResolvedResource],
     managed_current: &HashMap<ResourceId, Current>,
     rows: &[PlanningStateRow],
-    protected_row_keys: &HashSet<StateRowKey>,
 ) -> (Vec<Effect>, Vec<PlanError>) {
     let mut delete_effects = Vec::with_capacity(resources_to_destroy.len());
     let mut errors = Vec::new();
@@ -419,19 +404,10 @@ pub fn build_destroy_delete_effects(
             blocked_by_updates: ResolvedDependencies::default(),
         });
     }
-    {
-        for row in rows {
-            if protected_row_keys.contains(&state_row_key_from_parts(
-                &row.id.provider,
-                &row.id.resource_type,
-                row.id.identity_str(),
-            )) {
-                continue;
-            }
-            let (effects, row_errors) = deposed_delete_effects_for_row(row, &[]);
-            delete_effects.extend(effects.iter().map(|old| old.to_delete_effect()));
-            errors.extend(row_errors);
-        }
+    for row in rows {
+        let (effects, row_errors) = deposed_delete_effects_for_row(row, &[]);
+        delete_effects.extend(effects.iter().map(|old| old.to_delete_effect()));
+        errors.extend(row_errors);
     }
     (delete_effects, errors)
 }
@@ -648,7 +624,6 @@ mod tests {
             &HashMap::from([(resource.id.clone(), Current::from_snapshot(state))]),
             &rows,
             &graph,
-            &Default::default(),
             &SchemaRegistry::new(),
         );
         assert!(
@@ -679,7 +654,6 @@ mod tests {
             &HashMap::from([(resource.id.clone(), Current::from_snapshot(state))]),
             &rows,
             &graph,
-            &Default::default(),
             &SchemaRegistry::new(),
         )
         .unwrap();
@@ -729,7 +703,6 @@ mod tests {
             &current,
             &Default::default(),
             &graph,
-            &Default::default(),
             &schemas,
         );
         assert!(

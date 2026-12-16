@@ -35,12 +35,11 @@ pub use deferred_dispatch::{
 pub use delete::delete_permit_for_test;
 pub use delete::{
     DeleteCompletion, DeleteRelease, DeleteScheduleError, DeleteScheduler, ScheduledDelete,
-    dispatch_delete, prepare_initial_delete,
+    dispatch_delete,
 };
 pub use import::{ImportOutcome, execute_import};
 pub use input_discharge::{DeletePermit, PreparedCreateWriteback, PreparedWrite};
 pub use parallel::classify_stalled_effects;
-pub use scheduler::prepare_initial_create;
 pub use wait::StartMarker;
 
 pub use crate::data_source_value::UnresolvedDataSourceInput;

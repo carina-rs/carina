@@ -534,128 +534,6 @@ impl std::error::Error for ResourceProviderPreparationError {
     }
 }
 
-/// Provider preparation failure while creating the managed state bucket.
-#[derive(Debug)]
-pub struct StateBucketPreparationError {
-    source: Box<carina_core::executor::ProviderPreparationError>,
-}
-
-impl StateBucketPreparationError {
-    /// Typed preparation diagnostic.
-    pub fn preparation_error(&self) -> &carina_core::executor::ProviderPreparationError {
-        &self.source
-    }
-}
-
-impl std::fmt::Display for StateBucketPreparationError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Failed to prepare state bucket before create")?;
-        if std::error::Error::source(self.source.as_ref()).is_none() {
-            write!(f, ": {}", self.source)?;
-        }
-        Ok(())
-    }
-}
-
-impl std::error::Error for StateBucketPreparationError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        std::error::Error::source(self.source.as_ref())
-            .map(|_| self.source.as_ref() as &(dyn std::error::Error + 'static))
-    }
-}
-
-/// A classified state-bucket create failure, optionally accompanied by the
-/// failure to persist the recovery row. Both classified failures remain
-/// available as typed values; when recovery persistence also fails, that
-/// later failure is the error-chain source and the create failure remains
-/// available through [`StateBucketCreateError::create_failure`].
-#[derive(Debug)]
-pub struct StateBucketCreateError {
-    create: Box<carina_core::provider::HostCreateFailure>,
-    seed: Option<Box<AppError>>,
-}
-
-impl StateBucketCreateError {
-    pub fn new(create: carina_core::provider::HostCreateFailure, seed: Option<AppError>) -> Self {
-        Self {
-            create: Box::new(create),
-            seed: seed.map(Box::new),
-        }
-    }
-
-    pub fn create_failure(&self) -> &carina_core::provider::HostCreateFailure {
-        &self.create
-    }
-
-    pub fn seed_error(&self) -> Option<&AppError> {
-        self.seed.as_deref()
-    }
-}
-
-impl std::fmt::Display for StateBucketCreateError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Failed to create state bucket")
-    }
-}
-
-impl std::error::Error for StateBucketCreateError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        self.seed
-            .as_deref()
-            .map(|source| source as &(dyn std::error::Error + 'static))
-            .or_else(|| Some(self.create.as_ref()))
-    }
-}
-
-/// A state bucket was created successfully, but its protected recovery row
-/// could not be persisted.
-#[derive(Debug)]
-pub struct StateBucketSeedError {
-    identifier: String,
-    identifier_label: carina_core::provider_text::DiagnosticText,
-    resource_address: String,
-    source: BackendError,
-}
-
-impl StateBucketSeedError {
-    pub fn new(identifier: String, resource_address: String, source: BackendError) -> Self {
-        Self {
-            identifier_label: carina_core::provider_text::DiagnosticText::new(&identifier),
-            identifier,
-            resource_address,
-            source,
-        }
-    }
-
-    pub fn identifier(&self) -> &str {
-        &self.identifier
-    }
-
-    pub fn identifier_literal(&self) -> carina_core::value::RenderedValue {
-        carina_core::value::render_identifier_literal(self.identifier.as_str())
-    }
-
-    pub fn resource_address(&self) -> &str {
-        &self.resource_address
-    }
-}
-
-impl std::fmt::Display for StateBucketSeedError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "State bucket '{}' was created but could not be recorded in state, so it exists outside state. Add the following import block to the configuration and re-run apply to record it:",
-            self.identifier_label
-        )
-    }
-}
-
-impl std::error::Error for StateBucketSeedError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        Some(&self.source)
-    }
-}
-
 fn apply_input_expectation() -> String {
     format!(
         "`{}` expects a project directory or a plan file written by `{}`.",
@@ -1236,20 +1114,6 @@ pub enum AppError {
     #[error(transparent)]
     CompositionSourceIdentity(#[from] carina_core::resource::CompositionSourceIdentityError),
 
-    /// A state-bucket argument was not a valid resource identity.
-    #[error("State bucket name '{bucket_name}' is not a valid resource identity: {error}")]
-    InvalidStateBucketIdentity {
-        bucket_name: String,
-        error: carina_core::resource::ResourceIdentityError,
-    },
-
-    /// A state-bucket argument was not a valid provider identifier.
-    #[error("State bucket name '{bucket_name}' is not a valid provider identifier: {error}")]
-    InvalidStateBucketProviderIdentifier {
-        bucket_name: String,
-        error: carina_core::provider::EmptyAppliedIdentifier,
-    },
-
     /// Identity assignment was incomplete at a resolved-only pipeline boundary.
     #[error(transparent)]
     PendingResourceIdentity(#[from] carina_core::resource::PendingResourceIdentityError),
@@ -1494,18 +1358,6 @@ pub enum AppError {
     /// A typed saved-plan secret verification failure with actionable cause.
     #[error(transparent)]
     SavedPlanSecretVerification(Box<SavedPlanSecretVerificationError>),
-
-    /// State-backend bootstrap preparation failed before provider dispatch.
-    #[error(transparent)]
-    StateBucketPreparation(StateBucketPreparationError),
-
-    /// The provider rejected state-backend bootstrap creation.
-    #[error(transparent)]
-    StateBucketCreate(StateBucketCreateError),
-
-    /// The state bucket was created, but its recovery row could not be written.
-    #[error(transparent)]
-    StateBucketSeed(Box<StateBucketSeedError>),
 
     /// Provider lock-file loading or constraint errors.
     #[error(transparent)]
@@ -1843,19 +1695,6 @@ impl AppError {
             }),
         }
     }
-
-    pub fn from_state_bucket_preparation(
-        source: carina_core::executor::ProviderPreparationError,
-    ) -> Self {
-        match source {
-            carina_core::executor::ProviderPreparationError::ModuleConstraint(source) => {
-                Self::ModuleConstraint(source)
-            }
-            source => Self::StateBucketPreparation(StateBucketPreparationError {
-                source: Box::new(source),
-            }),
-        }
-    }
 }
 
 /// Render an error and every typed source once, one diagnostic per line.
@@ -2001,8 +1840,6 @@ fn parse_failures_for_display(error: &AppError) -> Option<Vec<&carina_core::pars
         | AppError::TrustedLocalGrant(_)
         | AppError::ResourceIdentity(_)
         | AppError::CompositionSourceIdentity(_)
-        | AppError::InvalidStateBucketIdentity { .. }
-        | AppError::InvalidStateBucketProviderIdentifier { .. }
         | AppError::PendingResourceIdentity(_)
         | AppError::DestroyPlan(_)
         | AppError::DeleteSchedule(_)
@@ -2050,9 +1887,6 @@ fn parse_failures_for_display(error: &AppError) -> Option<Vec<&carina_core::pars
         | AppError::SavedProviderConfig { .. }
         | AppError::ValueWalk { .. }
         | AppError::SavedPlanSecretVerification(_)
-        | AppError::StateBucketPreparation(_)
-        | AppError::StateBucketCreate(_)
-        | AppError::StateBucketSeed(_)
         | AppError::LockConstraint(_)
         | AppError::PlanImage(_)
         | AppError::Tui(_)
@@ -2468,26 +2302,6 @@ mod tests {
     }
 
     #[test]
-    fn provider_text_state_bucket_seed_error_preserves_identifier_data_and_source() {
-        let raw = format!("\x1b[2J\x07{}", "x".repeat(20 * 1024));
-        let error = StateBucketSeedError::new(
-            raw.clone(),
-            "test.bucket 'state'".into(),
-            BackendError::Configuration("write failed".into()),
-        );
-        assert_eq!(error.identifier(), raw);
-        assert!(!error.to_string().contains(['\x1b', '\x07']));
-        assert!(
-            error.identifier_label.len() <= carina_core::provider_text::MAX_PROVIDER_TEXT_BYTES
-        );
-        assert!(
-            std::error::Error::source(&error)
-                .unwrap()
-                .is::<BackendError>()
-        );
-    }
-
-    #[test]
     fn deferred_loop_expansion_preserves_unavailable_secret_error() {
         use carina_core::resource::{ConcreteValue, DeferredValue, Value};
         let secret: Value = Value::Deferred(DeferredValue::Secret(
@@ -2515,131 +2329,64 @@ mod tests {
                     prepare_create_request,
                 };
                 use carina_core::resource::{ConcreteValue, Resource, Value};
-                for state_bucket in [false, true] {
-                    let resource = Resource::with_provider("mock", "sqs.Queue", "queue", None)
-                        .with_attribute(
-                            "tags",
-                            Value::Concrete(ConcreteValue::Map(indexmap::IndexMap::from([(
-                                "unrelated".into(),
-                                Value::Concrete(ConcreteValue::Duration(
-                                    std::time::Duration::from_secs(u64::MAX),
-                                )),
-                            )]))),
-                        );
-                    let id = resource.id.clone();
-                    let bindings = carina_core::binding_index::ResolvedBindings::default();
-                    let gate = ModuleConstraintGate::from_live_compositions(&[]);
-                    let mut schemas = carina_core::schema::SchemaRegistry::new();
-                    schemas.insert(
-                        "mock",
-                        carina_core::schema::PatternResourceSchema::new("sqs.Queue")
-                            .validate()
-                            .unwrap(),
+                let resource = Resource::with_provider("mock", "sqs.Queue", "queue", None)
+                    .with_attribute(
+                        "tags",
+                        Value::Concrete(ConcreteValue::Map(indexmap::IndexMap::from([(
+                            "unrelated".into(),
+                            Value::Concrete(ConcreteValue::Duration(
+                                std::time::Duration::from_secs(u64::MAX),
+                            )),
+                        )]))),
                     );
-                    let context = ProviderPreparationContext::for_test(
-                        &bindings,
-                        &gate,
-                        &[],
-                        &carina_core::provider::NoopNormalizer,
-                        &schemas,
-                        type_checks,
-                    );
-                    let error = prepare_create_request(resource, &context)
-                        .await
-                        .unwrap_err();
-                    let error = if state_bucket {
-                        AppError::from_state_bucket_preparation(error)
-                    } else {
-                        AppError::from_resource_preparation(id.clone(), error)
-                    };
-                    let typed = match &error {
-                        AppError::ProviderPreparation(error) => error.preparation_error(),
-                        AppError::StateBucketPreparation(error) => error.preparation_error(),
-                        _ => panic!("expected a typed preparation diagnostic"),
-                    };
-                    let ProviderPreparationError::Wire(wire) = typed else {
-                        panic!("expected a wire diagnostic")
-                    };
-                    assert!(matches!(
-                        wire.conversion_error(),
-                        carina_core::protocol_convert::ProtocolConvertError::DurationOutOfRange
-                    ));
-                    let rendered = format_error_with_source_chain(&error);
-                    assert!(rendered.contains(&id.to_string()), "{rendered}");
-                    let resource_label = format!("{}.{}", id.resource_type, id.identity_display());
-                    assert_eq!(rendered.matches(&resource_label).count(), 1, "{rendered}");
-                    assert!(rendered.contains("tags.unrelated"), "{rendered}");
-                    assert_eq!(
-                        rendered.matches("duration in seconds does not fit").count(),
-                        1,
-                        "{rendered}"
-                    );
-                    assert!(!rendered.contains(&u64::MAX.to_string()), "{rendered}");
-                    assert!(std::error::Error::source(&error).is_none());
-                }
+                let id = resource.id.clone();
+                let bindings = carina_core::binding_index::ResolvedBindings::default();
+                let gate = ModuleConstraintGate::from_live_compositions(&[]);
+                let mut schemas = carina_core::schema::SchemaRegistry::new();
+                schemas.insert(
+                    "mock",
+                    carina_core::schema::PatternResourceSchema::new("sqs.Queue")
+                        .validate()
+                        .unwrap(),
+                );
+                let context = ProviderPreparationContext::for_test(
+                    &bindings,
+                    &gate,
+                    &[],
+                    &carina_core::provider::NoopNormalizer,
+                    &schemas,
+                    type_checks,
+                );
+                let error = prepare_create_request(resource, &context)
+                    .await
+                    .unwrap_err();
+                let error = AppError::from_resource_preparation(id.clone(), error);
+                let typed = match &error {
+                    AppError::ProviderPreparation(error) => error.preparation_error(),
+                    _ => panic!("expected a typed preparation diagnostic"),
+                };
+                let ProviderPreparationError::Wire(wire) = typed else {
+                    panic!("expected a wire diagnostic")
+                };
+                assert!(matches!(
+                    wire.conversion_error(),
+                    carina_core::protocol_convert::ProtocolConvertError::DurationOutOfRange
+                ));
+                let rendered = format_error_with_source_chain(&error);
+                assert!(rendered.contains(&id.to_string()), "{rendered}");
+                let resource_label = format!("{}.{}", id.resource_type, id.identity_display());
+                assert_eq!(rendered.matches(&resource_label).count(), 1, "{rendered}");
+                assert!(rendered.contains("tags.unrelated"), "{rendered}");
+                assert_eq!(
+                    rendered.matches("duration in seconds does not fit").count(),
+                    1,
+                    "{rendered}"
+                );
+                assert!(!rendered.contains(&u64::MAX.to_string()), "{rendered}");
+                assert!(std::error::Error::source(&error).is_none());
             },
         )
         .await
-    }
-
-    #[test]
-    fn round2_input_discharge_cli_wrappers_render_diagnostics_once() {
-        for state_bucket in [false, true] {
-            let preparation = carina_core::executor::ProviderPreparationError::InputDischarge(
-                carina_core::executor::EffectFailureKind::UnresolvedInputRule {
-                    path: carina_core::schema::InputPath::new("name").unwrap().into(),
-                    code: carina_core::schema::InputRuleCode::new("test.name.not_ipv4").unwrap(),
-                },
-            );
-            let error = if state_bucket {
-                AppError::from_state_bucket_preparation(preparation)
-            } else {
-                AppError::from_resource_preparation(
-                    ResourceId::with_identity("test", "example"),
-                    preparation,
-                )
-            };
-            let rendered = format_error_with_source_chain(&error);
-            assert_eq!(
-                rendered.matches("test.name.not_ipv4").count(),
-                1,
-                "{rendered}"
-            );
-            assert!(rendered.contains("could not be discharged"), "{rendered}");
-        }
-    }
-
-    #[test]
-    fn round3_input_discharge_cli_wrappers_expose_typed_sources() {
-        use carina_core::executor::{EffectFailureKind, ProviderPreparationError};
-        for state_bucket in [false, true] {
-            let preparation =
-                ProviderPreparationError::InputDischarge(EffectFailureKind::UnresolvedInputRule {
-                    path: carina_core::schema::InputPath::new("name").unwrap().into(),
-                    code: carina_core::schema::InputRuleCode::new("test.name.not_ipv4").unwrap(),
-                });
-            let error = if state_bucket {
-                AppError::from_state_bucket_preparation(preparation)
-            } else {
-                AppError::from_resource_preparation(
-                    ResourceId::with_identity("test", "example"),
-                    preparation,
-                )
-            };
-            assert!(!error.to_string().contains("test.name.not_ipv4"));
-            let source =
-                std::error::Error::source(&error).expect("wrapper exposes preparation source");
-            assert!(matches!(
-                source.downcast_ref::<ProviderPreparationError>(),
-                Some(ProviderPreparationError::InputDischarge(_))
-            ));
-            assert!(matches!(
-                source
-                    .source()
-                    .and_then(|source| source.downcast_ref::<EffectFailureKind>()),
-                Some(EffectFailureKind::UnresolvedInputRule { .. })
-            ));
-        }
     }
 
     fn dependency_analysis_failure() -> carina_core::effect::deps::DependencyAnalysisFailure {
@@ -2987,33 +2734,6 @@ mod tests {
     }
 
     #[test]
-    fn state_bucket_create_display_is_context_only_and_seed_is_in_source_chain() {
-        use std::error::Error as _;
-
-        let id = ResourceId::with_provider_identity("mock", "s3.Bucket", "state", None);
-        let create = crate::dispatch_fixture_create(
-            &id,
-            crate::FixtureCreateResult::NotCreated {
-                error: carina_core::provider::ProviderError::api_error("create leaf"),
-            },
-        );
-        let error =
-            StateBucketCreateError::new(create, Some(AppError::Config("seed leaf".to_string())));
-
-        assert_eq!(error.to_string(), "Failed to create state bucket");
-        let mut source = error.source();
-        let mut found_seed = false;
-        while let Some(current) = source {
-            found_seed |= current.downcast_ref::<AppError>().is_some();
-            source = current.source();
-        }
-        assert!(
-            found_seed,
-            "the recovery-row failure must remain typed in the source chain"
-        );
-    }
-
-    #[test]
     fn invalid_plan_file_renders_serde_error_once() {
         let source = serde_json::from_value::<Vec<serde_json::Value>>(serde_json::json!({}))
             .expect_err("fixture must not match the expected structure");
@@ -3266,8 +2986,7 @@ mod backend_locate_chain_tests {
 
     #[test]
     fn generic_backend_chain_renders_locate_cause_once() {
-        let error =
-            StateBucketSeedError::new("bucket".into(), "aws.s3.Bucket.bucket".into(), locate());
+        let error = AppError::Backend(locate());
         let rendered = format_error_with_source_chain(&error);
         assert_eq!(
             rendered.matches("native locate cause").count(),

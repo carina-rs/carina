@@ -23,33 +23,6 @@ async fn storage_readiness_first_signal_exits_without_cleanup_obligation() {
 
     let runtime = crate::test_support::TestCommandRuntime::new();
     let temp = tempfile::tempdir().unwrap();
-    let project = ResolvedPath::new(temp.path()).unwrap();
-    let context = ProviderContext::new(carina_core::EnvironmentSnapshot::empty());
-    std::fs::write(
-        temp.path().join("main.crn"),
-        "provider mock {}\nlet bucket = mock.test.resource { name = 'bucket' }\n",
-    )
-    .unwrap();
-    let loaded =
-        load_configuration_with_config(&project, &context, &SchemaRegistry::new()).unwrap();
-    let provider_calls = Arc::new(AtomicUsize::new(0));
-    let providers = ProviderLoad::for_test_with_provider_phase(
-        &runtime,
-        crate::wiring::LoadedProviderFactory::for_test(vec![Box::new(StorageGuardFactory(
-            provider_calls.clone(),
-        ))]),
-        &loaded.parsed.providers,
-    );
-    let unresolved = loaded.unresolved_parsed.clone();
-    let validated = providers
-        .validate_config_pair(
-            loaded.parsed,
-            loaded.unresolved_parsed,
-            &project,
-            false,
-            &loaded.duplicate_declarations,
-        )
-        .unwrap();
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     let code = Arc::new(std::sync::atomic::AtomicI32::new(0));
     let exited = Arc::new(tokio::sync::Notify::new());
@@ -58,17 +31,7 @@ async fn storage_readiness_first_signal_exits_without_cleanup_obligation() {
         |shutdown| async move {
             let backend = crate::test_support::UnavailableStorageBackend::new("readiness probe")
                 .with_shutdown_probe(tx, shutdown.clone(), observer);
-            let result = prepare_apply_storage(
-                &runtime,
-                &project,
-                &context,
-                validated,
-                unresolved,
-                loaded.backend_file.as_ref(),
-                &backend,
-                &shutdown,
-            )
-            .await;
+            let result = prepare_apply_storage(&runtime, &backend, &shutdown).await;
             drop(result);
         },
         Events(rx),
@@ -80,91 +43,15 @@ async fn storage_readiness_first_signal_exits_without_cleanup_obligation() {
         Supervised::ExitRequested(ShutdownExitReason::NoCleanupInProgress)
     ));
     assert_eq!(code.load(Ordering::SeqCst), 130);
-    assert_eq!(provider_calls.load(Ordering::SeqCst), 0);
     assert!(!temp.path().join("carina.state.json").exists());
 }
 
-struct StorageGuardFactory(Arc<AtomicUsize>);
-
-impl ProviderFactory for StorageGuardFactory {
-    fn name(&self) -> &str {
-        "mock"
-    }
-
-    fn display_name(&self) -> &str {
-        "storage readiness guard provider"
-    }
-
-    fn validate_config(
-        &self,
-        _: &carina_core::provider::CanonicalProviderConfigAttributes,
-        _: &carina_core::provider::ProviderValidationInputs,
-    ) -> ProviderResult<()> {
-        Ok(())
-    }
-
-    fn schemas(&self) -> Vec<carina_core::schema::ValidatedResourceSchema> {
-        carina_provider_mock::builtin_schemas()
-    }
-
-    fn schema_witness(&self) -> carina_core::schema::ValidatedProviderSchemaWitness {
-        carina_core::schema::ValidatedProviderSchemaWitness::new(
-            self.schemas(),
-            Default::default(),
-            Default::default(),
-            Vec::new(),
-        )
-        .unwrap()
-    }
-
-    fn create_provider(
-        &self,
-        _: &carina_core::provider::ProviderSession,
-        _: carina_core::provider::InitializeOutcomeMint,
-    ) -> BoxFuture<'_, ProviderResult<carina_core::provider::ProviderInitialization>> {
-        self.0.fetch_add(1, Ordering::SeqCst);
-        panic!("unavailable storage must stop apply before provider construction")
-    }
-
-    fn create_normalizer(
-        &self,
-        _: &carina_core::provider::ProviderSession,
-        _: carina_core::provider::InitializeOutcomeMint,
-    ) -> BoxFuture<'_, ProviderResult<Box<dyn ProviderNormalizer>>> {
-        self.0.fetch_add(1, Ordering::SeqCst);
-        panic!("unavailable storage must stop apply before normalizer construction")
-    }
-}
-
 #[tokio::test]
-async fn storage_readiness_unavailable_stops_apply_before_state_write_or_provider_call() {
+async fn storage_readiness_unavailable_preserves_error_without_state_or_config_writes() {
     let runtime = crate::test_support::TestCommandRuntime::new();
     let temp = tempfile::tempdir().unwrap();
-    let project = ResolvedPath::new(temp.path()).unwrap();
-    let provider_context = ProviderContext::new(carina_core::EnvironmentSnapshot::empty());
     let source = "provider mock {}\nlet bucket = mock.test.resource { name = 'bucket' }\n";
     std::fs::write(temp.path().join("main.crn"), source).unwrap();
-    let loaded =
-        load_configuration_with_config(&project, &provider_context, &SchemaRegistry::new())
-            .unwrap();
-    let provider_calls = Arc::new(AtomicUsize::new(0));
-    let providers = ProviderLoad::for_test_with_provider_phase(
-        &runtime,
-        crate::wiring::LoadedProviderFactory::for_test(vec![Box::new(StorageGuardFactory(
-            Arc::clone(&provider_calls),
-        ))]),
-        &loaded.parsed.providers,
-    );
-    let bootstrap_unresolved = loaded.unresolved_parsed.clone();
-    let validated_config = providers
-        .validate_config_pair(
-            loaded.parsed,
-            loaded.unresolved_parsed,
-            &project,
-            false,
-            &loaded.duplicate_declarations,
-        )
-        .unwrap();
     let message = "state storage requires an external repair";
     let backend = crate::test_support::UnavailableStorageBackend::new(message);
 
@@ -172,11 +59,6 @@ async fn storage_readiness_unavailable_stops_apply_before_state_write_or_provide
     // its actual readiness match at the first boundary accepting StateBackend.
     let error = prepare_apply_storage(
         &runtime,
-        &project,
-        &provider_context,
-        validated_config,
-        bootstrap_unresolved,
-        loaded.backend_file.as_ref(),
         &backend,
         &carina_core::shutdown::testing::shutdown_channel().1,
     )
@@ -188,10 +70,200 @@ async fn storage_readiness_unavailable_stops_apply_before_state_write_or_provide
     };
     assert_eq!(original, message);
     assert_eq!(backend.readiness_calls(), 1);
-    assert_eq!(provider_calls.load(Ordering::SeqCst), 0);
     assert!(!temp.path().join("carina.state.json").exists());
     assert_eq!(
         std::fs::read_to_string(temp.path().join("main.crn")).unwrap(),
         source
+    );
+}
+
+#[tokio::test]
+async fn state_bucket_apply_pending_migration_keeps_drift_error() {
+    for auto_create in [false, true] {
+        let runtime = crate::test_support::TestCommandRuntime::new();
+        let temp = tempfile::tempdir().unwrap();
+        let project = ResolvedPath::new(temp.path()).unwrap();
+        let context = ProviderContext::new(carina_core::EnvironmentSnapshot::empty());
+        let locked = carina_core::parser::parse_file(
+            &format!(
+                "backend s3 {{ bucket = 'state-bucket' key = 'state.json' auto_create = {auto_create} }}"
+            ),
+            Path::new("backend.crn"),
+            &context,
+        )
+        .unwrap();
+        carina_state::BackendLock::for_config(locked.backend.as_ref())
+            .unwrap()
+            .save(&project)
+            .unwrap();
+        let backend_source = "backend local { path = 'new-state.json' }\n";
+        std::fs::write(temp.path().join("backend.crn"), backend_source).unwrap();
+        std::fs::write(temp.path().join("main.crn"), "exports {}\n").unwrap();
+
+        // Apply must reject drift before resolving or probing the locked S3
+        // backend, regardless of its existence or auto-create policy.
+        let error = run_apply_with_factories_for_test(&runtime, temp.path(), Vec::new())
+            .await
+            .unwrap_err();
+        assert!(matches!(&error, AppError::Config(_)));
+        assert!(
+            error
+                .to_string()
+                .contains("Cannot apply without first migrating the state"),
+            "unexpected apply error: {error}"
+        );
+        assert!(!temp.path().join("new-state.json").exists());
+        assert_eq!(
+            std::fs::read_to_string(temp.path().join("backend.crn")).unwrap(),
+            backend_source
+        );
+    }
+}
+
+#[tokio::test]
+async fn state_bucket_apply_bootstrap_without_provider_preserves_multifile_configuration() {
+    let runtime = crate::test_support::TestCommandRuntime::new();
+    let temp = tempfile::tempdir().unwrap();
+    let project = ResolvedPath::new(temp.path()).unwrap();
+    let context = ProviderContext::new(carina_core::EnvironmentSnapshot::empty());
+    let main = "provider mock {}\nlet example = mock.test.resource { name = 'example' }\n";
+    let authored = "# Keep backend configuration unchanged.\nbackend s3 { bucket = 'state-bucket' key = 'state.json' auto_create = true }\n";
+    std::fs::write(temp.path().join("main.crn"), main).unwrap();
+    std::fs::write(temp.path().join("backend.crn"), authored).unwrap();
+    let (providers, loaded) = ProviderLoad::load_configuration(
+        &runtime,
+        &project,
+        &context,
+        &mut crate::commands::human_provider_notices(runtime.color_mode()),
+    )
+    .unwrap();
+    let settings =
+        carina_state::BackendConfig::try_from(loaded.parsed.backend.as_ref().unwrap()).unwrap();
+    let validated = providers
+        .validate_config_pair(
+            loaded.parsed,
+            loaded.unresolved_parsed,
+            &project,
+            false,
+            &loaded.duplicate_declarations,
+        )
+        .unwrap();
+    let mock = winterbaume_core::MockAws::builder()
+        .with_service(winterbaume_s3::S3Service::new())
+        .build();
+    let sdk = mock.sdk_config("us-east-1").await;
+    let client = aws_sdk_s3::Client::new(&sdk);
+    let shutdown = carina_core::shutdown::testing::shutdown_channel().1;
+    let backend = carina_state::PublishedBackend::for_test(
+        carina_state::s3_backend_for_test(
+            client.clone(),
+            settings.as_s3().unwrap(),
+            "us-east-1".into(),
+        )
+        .into(),
+        &shutdown,
+    );
+    let preparation = prepare_apply_storage(&runtime, backend.as_ref(), &shutdown)
+        .await
+        .expect("backend bootstrap must work without an aws provider");
+    client
+        .head_bucket()
+        .bucket("state-bucket")
+        .send()
+        .await
+        .unwrap();
+    let response = client
+        .get_public_access_block()
+        .bucket("state-bucket")
+        .send()
+        .await
+        .unwrap();
+    let block = response.public_access_block_configuration().unwrap();
+    assert_eq!(block.block_public_acls(), Some(true));
+    assert_eq!(block.block_public_policy(), Some(true));
+    assert_eq!(block.ignore_public_acls(), Some(true));
+    assert_eq!(block.restrict_public_buckets(), Some(true));
+    assert_eq!(
+        std::fs::read(temp.path().join("backend.crn")).unwrap(),
+        authored.as_bytes()
+    );
+    assert!(
+        backend.read_state().await.unwrap().is_none(),
+        "bootstrap must not seed state"
+    );
+    let lock = preparation
+        .acquire(backend.as_ref(), "apply")
+        .await
+        .unwrap();
+    let outcome = run_apply_locked_owned(
+        validated,
+        true,
+        backend.clone(),
+        StateLock::held(lock),
+        &project,
+        &context,
+        shutdown,
+        &cli_observer_factory,
+        NonZeroUsize::new(1).unwrap(),
+    )
+    .await;
+    finish_lock_command(
+        runtime.color_mode(),
+        FinalizationContext::new(&backend, temp.path()),
+        outcome,
+    )
+    .await
+    .unwrap();
+    let state = backend
+        .read_state()
+        .await
+        .unwrap()
+        .expect("apply must persist mock resource");
+    assert!(
+        state
+            .resources()
+            .iter()
+            .any(|row| row.resource_type == "test.resource")
+    );
+    assert!(
+        state
+            .resources()
+            .iter()
+            .all(|row| row.resource_type != "s3.Bucket")
+    );
+    assert_eq!(
+        std::fs::read(temp.path().join("backend.crn")).unwrap(),
+        authored.as_bytes()
+    );
+    assert_eq!(
+        std::fs::read_to_string(temp.path().join("main.crn")).unwrap(),
+        main
+    );
+}
+
+#[tokio::test]
+async fn state_bucket_apply_bootstrap_disabled_rejects_missing_bucket() {
+    let runtime = crate::test_support::TestCommandRuntime::new();
+    let (backend, requests) = crate::test_support::missing_s3_backend(false).await;
+    let shutdown = carina_core::shutdown::testing::shutdown_channel().1;
+    let error = prepare_apply_storage(&runtime, backend.as_ref(), &shutdown)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        &error,
+        AppError::Backend(carina_state::BackendError::AutoCreateDisabled(_))
+    ));
+    assert_eq!(
+        error.to_string(),
+        "Backend bucket 'state-bucket' not found and auto_create is disabled. Create the bucket, or set auto_create = true in the backend block."
+    );
+    assert_eq!(
+        requests
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|request| request.method.clone())
+            .collect::<Vec<_>>(),
+        ["HEAD"]
     );
 }

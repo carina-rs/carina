@@ -25,8 +25,8 @@ use carina_core::plan::{
 #[cfg(test)]
 use carina_core::provider::AppliedIdentifier;
 use carina_core::provider::{
-    self as provider_mod, HostError, HostNormalizer, HostProvider, InFlightCreate,
-    PersistedAttributes, ProviderRouter, RawSavedAttrs, UnknownCreateOutcome,
+    HostError, HostNormalizer, HostProvider, InFlightCreate, PersistedAttributes, ProviderRouter,
+    RawSavedAttrs, UnknownCreateOutcome,
 };
 use carina_core::resource::{
     Current, DataSource, ResolvedDataSource, ResolvedResource, ResolvedResourceId, ResourceId,
@@ -50,10 +50,7 @@ use super::{
     BackendLockRequirement, DriftCommand, ReadBackendWarningPolicy, resolve_backend_for_read,
     verify_for_mutation,
 };
-use crate::commands::plan::{
-    ReadOnlyProviderInputs, load_and_resolve_read_only_provider_configs,
-    load_and_resolve_refresh_provider_configs,
-};
+use crate::commands::plan::load_and_resolve_refresh_provider_configs;
 use crate::commands::shared::finalize::{FinalizationContext, release_lock_after_execute};
 use crate::commands::shared::lock_heartbeat::{StateLock, StateLockMode, StateLockRef};
 use crate::commands::shared::progress::{
@@ -63,9 +60,10 @@ use crate::commands::shared::state_writeback::{NoProviderWrites, SkippedExports}
 use crate::commands::state_output::{StateShowCurrentKind, StateShowDocument, StateShowResource};
 use crate::cursor::CursorReveal;
 use crate::error::AppError;
+#[cfg(test)]
+use crate::wiring::ValidatedConfig;
 use crate::wiring::{
-    ProviderLoad, ValidatedConfig, get_read_only_provider_with_ctx,
-    prepare_default_provider_construction, refresh_loaded_orphan_with_retry,
+    ProviderLoad, get_read_only_provider_with_ctx, refresh_loaded_orphan_with_retry,
 };
 use carina_core::hint::ProjectCommand;
 
@@ -342,7 +340,7 @@ pub async fn run_state_command(
             bucket_name,
             force,
             path,
-        } => run_state_bucket_delete(runtime, &bucket_name, force, &path, provider_context).await,
+        } => run_state_bucket_delete(runtime, &bucket_name, force, &path).await,
         StateCommands::Refresh { path, lock } => {
             run_state_refresh(runtime, &path, lock, provider_context, cancel).await
         }
@@ -1306,25 +1304,15 @@ async fn run_state_bucket_delete(
     bucket_name: &str,
     force: bool,
     path: &Path,
-    provider_context: &ProviderContext,
 ) -> Result<(), AppError> {
     let project = carina_core::paths::ResolvedPath::new(path)
         .map_err(|error| AppError::Config(error.to_string()))?;
     let base_dir = &project;
     let color_mode = runtime.color_mode();
-    let (providers, loaded) = ProviderLoad::load_configuration(
-        runtime,
-        base_dir,
-        provider_context,
-        &mut crate::commands::human_provider_notices(runtime.color_mode()),
-    )?;
-    let duplicate_declarations = loaded.duplicate_declarations;
-    let parsed = loaded.parsed;
-
-    let backend_config = parsed
-        .backend
-        .as_ref()
-        .ok_or("No backend configuration found.")?;
+    let loaded =
+        carina_core::config_loader::load_init_configuration_report(base_dir, runtime.environment())
+            .map_err(|error| AppError::ConfigurationLoad(Box::new(error)))?;
+    let backend_config = loaded.backend().ok_or("No backend configuration found.")?;
     let state_config = StateBackendConfig::try_from(backend_config)
         .map_err(carina_state::BackendError::from)
         .map_err(AppError::Backend)?;
@@ -1336,14 +1324,6 @@ async fn run_state_bucket_delete(
     // is that configured bucket; delete an orphaned OLD bucket out of band.
     let selection = BackendSelection::for_bucket_delete(settings, bucket_name)
         .map_err(|error| AppError::Config(error.into_message()))?;
-
-    // Provider loading depends only on the authored source/version. Validate
-    // that command wiring before asking the operator to confirm deletion; the
-    // resolved provider values needed for construction can wait until after
-    // confirmation.
-
-    let validated_config =
-        providers.validate_read_only_config(parsed, base_dir, &duplicate_declarations)?;
 
     println!(
         "{}",
@@ -1374,149 +1354,19 @@ async fn run_state_bucket_delete(
         }
     }
 
-    let provider_name = selection.provider_name();
-    let resource_type = selection.resource_type();
-    let provider_inputs = load_state_bucket_delete_provider_inputs(
-        runtime,
-        validated_config.resources(),
-        base_dir,
-        &validated_config
-            .context()
-            .provider_context()
-            .with_runtime(provider_context),
-        validated_config.context().schemas(),
-        validated_config.context().credential_catalog(),
-    )
-    .await?;
-    let bucket_provider = create_state_bucket_delete_provider(
-        &validated_config,
-        provider_inputs.configs(),
-        provider_name,
-        validated_config.provider_plan(),
-    )
-    .await?;
-
-    // The delete requests force_delete, so the provider empties the bucket
-    // (all objects and versions) before deleting it.
     println!();
     println!("{}", "Emptying bucket...".cyan(color_mode));
-
-    // Delete the bucket resource (identifier is the bucket name)
-    // Backend bucket is provider-default; named-instance routing is
-    // a DSL concern that doesn't apply to the implicit state bucket.
-    let schemas = validated_config.context().schemas();
-    let permit = state_bucket_delete_permit(
-        schemas,
-        validated_config.resources(),
-        provider_name,
-        resource_type,
-    )?;
-    match carina_core::executor::dispatch_delete(bucket_provider.provider(), permit, schemas).await
-    {
-        Ok(()) => {
-            println!(
-                "{}",
-                format!("Deleted state bucket: {}", bucket_name)
-                    .green(color_mode)
-                    .bold(color_mode)
-            );
-            Ok(())
-        }
-        Err(e) => Err(AppError::Provider(e)),
-    }
-}
-
-fn state_bucket_delete_permit(
-    schemas: &carina_core::schema::SchemaRegistry,
-    configuration: &carina_core::parser::ExpandedInferredFile,
-    provider: &str,
-    resource_type: &str,
-) -> Result<carina_core::executor::DeletePermit, AppError> {
-    let admitted =
-        carina_core::resolved_graph::ResolvedInitialDeletePlan::from_backend_configuration(
-            configuration,
-            provider,
-            resource_type,
-            schemas,
-        )
-        .map_err(|error| state_bucket_delete_error(configuration, error))?
-        .admit(schemas)?;
-    carina_core::executor::prepare_initial_delete(&admitted).ok_or_else(|| {
-        AppError::Config("State bucket delete is not ready for scheduler dispatch".to_owned())
-    })
-}
-
-fn state_bucket_delete_error(
-    configuration: &carina_core::parser::ExpandedInferredFile,
-    error: carina_core::resolved_graph::ExpandedGraphResolutionError,
-) -> AppError {
-    use carina_core::resolved_graph::{BackendResourceError, ExpandedGraphResolutionError};
-    use carina_core::resource::{ConcreteValue, Value};
-    // Diagnostics read the same configured bucket that core selected for the
-    // permit. No separate command argument can replace its target or name.
-    let bucket_name = || {
-        configuration
-            .backend
-            .as_ref()
-            .and_then(|backend| backend.attributes.get("bucket"))
-            .and_then(|value| match value.as_value() {
-                Value::Concrete(ConcreteValue::String(name)) => {
-                    Some(name.expose_plaintext().to_owned())
-                }
-                _ => None,
-            })
-            .unwrap_or_default()
-    };
-    match error {
-        ExpandedGraphResolutionError::BackendResource(BackendResourceError::Identity(error)) => {
-            AppError::InvalidStateBucketIdentity {
-                bucket_name: bucket_name(),
-                error,
-            }
-        }
-        ExpandedGraphResolutionError::BackendResource(BackendResourceError::Identifier(error)) => {
-            AppError::InvalidStateBucketProviderIdentifier {
-                bucket_name: bucket_name(),
-                error,
-            }
-        }
-        error => error.into(),
-    }
-}
-
-async fn load_state_bucket_delete_provider_inputs<E>(
-    runtime: &crate::runtime::CommandRuntime,
-    parsed: &carina_core::parser::ExpandedFile<E>,
-    base_dir: &carina_core::paths::ResolvedPath,
-    provider_context: &ProviderContext,
-    schemas: &carina_core::schema::SchemaRegistry,
-    credential_catalog: &crate::wiring::RuntimeCredentialCatalog,
-) -> Result<ReadOnlyProviderInputs, AppError> {
-    load_and_resolve_read_only_provider_configs(
-        runtime,
-        parsed,
-        base_dir,
-        provider_context,
-        schemas,
-        credential_catalog,
-    )
-    .await
-}
-
-async fn create_state_bucket_delete_provider<R>(
-    validated_config: &ValidatedConfig<R>,
-    provider_configs: &carina_core::parser::ReadOnlyProviderConfigs,
-    provider_name: &str,
-    plan: &provider_mod::ProviderPlan,
-) -> Result<carina_core::provider::InitializedProvider, AppError> {
-    let ctx = validated_config.context();
-    let factory = provider_mod::find_factory(ctx.factories(), provider_name)
-        .ok_or_else(|| format!("No provider factory found for '{provider_name}'"))?;
-    let construction =
-        prepare_default_provider_construction(factory, provider_name, provider_configs, plan)?;
-    provider_mod::ProviderBoundary::initialize(&construction)
+    selection
+        .empty_and_delete()
         .await
-        .map_err(AppError::Provider)
+        .map_err(AppError::Backend)?;
+    println!(
+        "{}",
+        format!("Deleted state bucket: {}", bucket_name)
+            .green(color_mode)
+            .bold(color_mode)
+    );
+    Ok(())
 }
 
 /// Run state refresh command
@@ -3513,601 +3363,67 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn state_bucket_delete_prepares_resolved_upstream_provider_config() {
-        let (_temp, downstream, parsed) = provider_upstream_fixture();
-        let parsed = resolve_authored_file_for_test(
-            parsed,
-            &carina_core::paths::ResolvedPath::new(&downstream).unwrap(),
-        );
-        let inputs = load_state_bucket_delete_provider_inputs(
-            &crate::test_support::TestCommandRuntime::new(),
-            &parsed,
-            &carina_core::paths::ResolvedPath::new(&downstream).unwrap(),
-            &ProviderContext::new(carina_core::EnvironmentSnapshot::empty()),
-            &carina_core::schema::SchemaRegistry::new(),
-            &crate::wiring::RuntimeCredentialCatalog::from_consented([]),
+    async fn state_bucket_delete_loads_backend_only_configuration_without_provider() {
+        let runtime = crate::test_support::TestCommandRuntime::new();
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(
+            directory.path().join("backend.crn"),
+            "backend s3 { bucket = 'state-bucket' key = 'state.json' }\n",
         )
-        .await
-        .expect("state bucket delete provider inputs must resolve");
-        let received_role_arn = Arc::new(Mutex::new(None));
-        let ctx = ValidatedConfig::from_factories_for_test_with_provider_phase(
-            &crate::test_support::TestCommandRuntime::new(),
-            (),
-            vec![Box::new(ProviderConfigCaptureFactory {
-                received_role_arn: Arc::clone(&received_role_arn),
-            })],
-            &parsed.providers,
-        );
-        create_state_bucket_delete_provider(
-            &ctx,
-            inputs.configs(),
-            "test",
-            &provider_mod::ProviderPlan::state_only(),
-        )
-        .await
-        .expect("state bucket delete must create from the resolved value");
-
-        assert_eq!(
-            received_role_arn.lock().unwrap().as_ref(),
-            Some(&Value::Concrete(ConcreteValue::String(
-                "arn:aws:iam::123456789012:role/upstream".into()
-            )))
-        );
-    }
-
-    #[tokio::test]
-    async fn bucket_delete_resolves_provider_secrets() {
-        use carina_core::parser::{ProviderConfiguration, ProviderConfigurations};
-        use carina_core::schema::{AttributeType, SecretRequirement, ValidatedConfigSchema};
-        for optional in [false, true] {
-            for value in [Some("private-provider-token"), None, Some("")] {
-                let directory = tempfile::tempdir().unwrap();
-                std::fs::write(directory.path().join("main.crn"), "").unwrap();
-                std::fs::write(
-                    directory.path().join("providers.crn"),
-                    r#"provider acme { api_token = env("FOO_TOKEN") }"#,
-                )
-                .unwrap();
-                std::fs::write(directory.path().join("backend.crn"), "backend local {}\n").unwrap();
-                let context = ProviderContext::new(carina_core::EnvironmentSnapshot::new(
-                    value.map(|value| ("FOO_TOKEN".into(), value.into())),
-                ))
-                .with_config_schema(
-                    "acme",
-                    ValidatedConfigSchema::builder()
-                        .secret_attribute(
-                            "api_token",
-                            AttributeType::string(),
-                            if optional {
-                                SecretRequirement::Optional
-                            } else {
-                                SecretRequirement::Required
-                            },
-                        )
-                        .build()
-                        .unwrap(),
-                );
-                let root = carina_core::paths::ResolvedPath::new(directory.path()).unwrap();
-                let schemas = carina_core::schema::SchemaRegistry::new();
-                let loaded = load_configuration_with_config(&root, &context, &schemas).unwrap();
-                let parsed = resolve_authored_file_for_test(loaded.parsed.into_parsed(), &root);
-                let result = load_state_bucket_delete_provider_inputs(
-                    &crate::test_support::TestCommandRuntime::new()
-                        .with_environment(context.environment.clone()),
-                    &parsed,
-                    &root,
-                    &context,
-                    &schemas,
-                    &crate::wiring::RuntimeCredentialCatalog::from_consented([]),
-                )
-                .await;
-                if value == Some("private-provider-token") {
-                    assert!(
-                        result
-                            .unwrap()
-                            .configs()
-                            .configurations()
-                            .first()
-                            .unwrap()
-                            .attributes()["api_token"]
-                            .secret_payload()
-                            .is_some()
-                    );
-                } else {
-                    let error = match result {
-                        Ok(_) => panic!("missing credential must fail before construction"),
-                        Err(error) => error,
-                    };
-                    assert!(error.to_string().contains("secret attribute api_token reads environment variable FOO_TOKEN, which is"), "{error}");
-                }
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn bucket_delete_receives_preread_defaults() {
-        use carina_core::parser::{ProviderConfiguration, ProviderConfigurations};
-        use carina_core::schema::{AttributeType, SecretRequirement, ValidatedConfigSchema};
-        for optional in [false, true] {
-            for value in [Some("private-provider-token"), None, Some("")] {
-                let directory = tempfile::tempdir().unwrap();
-                for (file, source) in [
-                    ("main.crn", ""),
-                    (
-                        "providers.crn",
-                        r#"provider acme { source = "file:///test-providers/acme.wasm" }"#,
-                    ),
-                    ("backend.crn", "backend local {}"),
-                ] {
-                    std::fs::write(directory.path().join(file), source).unwrap();
-                }
-                let context = ProviderContext::new(carina_core::EnvironmentSnapshot::new(
-                    value.map(|value| ("ACME_TOKEN".into(), value.into())),
-                ))
-                .with_config_schema(
-                    "acme",
-                    ValidatedConfigSchema::builder()
-                        .secret_attribute(
-                            "api_token",
-                            AttributeType::string(),
-                            if optional {
-                                SecretRequirement::Optional
-                            } else {
-                                SecretRequirement::Required
-                            },
-                        )
-                        .secret_attribute(
-                            "opt_token",
-                            AttributeType::string(),
-                            SecretRequirement::Optional,
-                        )
-                        .build()
-                        .unwrap(),
-                )
-                .with_credential_defaults(
-                    "acme",
-                    std::collections::BTreeMap::from([
-                        (
-                            "api_token".into(),
-                            vec!["ACME_TOKEN".into(), "ACME_TOKEN_FALLBACK".into()],
-                        ),
-                        ("opt_token".into(), vec!["OPT_TOKEN".into()]),
-                    ]),
-                )
-                .unwrap();
-                let root = carina_core::paths::ResolvedPath::new(directory.path()).unwrap();
-                let schemas = carina_core::schema::SchemaRegistry::new();
-                let loaded = load_configuration_with_config(&root, &context, &schemas).unwrap();
-                let parsed = resolve_authored_file_for_test(loaded.parsed.into_parsed(), &root);
-                let result = load_state_bucket_delete_provider_inputs(
-                    &crate::test_support::TestCommandRuntime::new()
-                        .with_environment(context.environment.clone()),
-                    &parsed,
-                    &root,
-                    &context,
-                    &schemas,
-                    &crate::wiring::test_credential_catalog(),
-                )
-                .await;
-                if value == Some("private-provider-token") {
-                    assert!(
-                        result.unwrap().configs().configurations()[0].attributes()["api_token"]
-                            .secret_payload()
-                            .is_some()
-                    );
-                } else if optional {
-                    assert!(
-                        !result.unwrap().configs().configurations()[0]
-                            .attributes()
-                            .contains_key("api_token")
-                    );
-                } else {
-                    let error = match result {
-                        Ok(_) => panic!("missing required defaults must fail"),
-                        Err(error) => error,
-                    };
-                    assert_eq!(
-                        error.to_string(),
-                        "provider acme: secret attribute api_token is required; set one of ACME_TOKEN, ACME_TOKEN_FALLBACK, or write api_token = env(\"NAME\") in the provider block"
-                    );
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn state_bucket_delete_retains_empty_identity_diagnostic() {
-        let result = state_bucket_delete_permit(
-            &SchemaRegistry::new(),
-            &bucket_delete_configuration(""),
-            "mock",
-            "test.Bucket",
-        );
-        let Err(error) = result else {
-            panic!("an empty bucket must be rejected");
-        };
-        assert_eq!(
-            error.to_string(),
-            "State bucket name '' is not a valid resource identity: resource identity cannot be empty"
-        );
-        assert!(matches!(error, AppError::InvalidStateBucketIdentity {
-            bucket_name, error: carina_core::resource::ResourceIdentityError::Empty,
-        } if bucket_name.is_empty()));
-    }
-
-    #[test]
-    fn state_bucket_delete_retains_nonempty_invalid_identity_diagnostic() {
-        // Empty is currently the only ResourceIdentityError. Exercise error
-        // translation directly so a rejected nonempty name retains its context
-        // without adding a new identity restriction just for this test.
-        let error = state_bucket_delete_error(
-            &bucket_delete_configuration("configured-bucket"),
-            carina_core::resolved_graph::BackendResourceError::Identity(
-                carina_core::resource::ResourceIdentityError::Empty,
-            )
-            .into(),
-        );
-        assert_eq!(
-            error.to_string(),
-            "State bucket name 'configured-bucket' is not a valid resource identity: resource identity cannot be empty"
-        );
-        assert!(
-            matches!(error, AppError::InvalidStateBucketIdentity { bucket_name, .. }
-            if bucket_name == "configured-bucket")
-        );
-    }
-
-    #[test]
-    fn state_bucket_delete_retains_provider_identifier_diagnostic() {
-        let error = state_bucket_delete_error(
-            &bucket_delete_configuration("configured-bucket"),
-            carina_core::resolved_graph::BackendResourceError::Identifier(
-                AppliedIdentifier::new("").unwrap_err(),
-            )
-            .into(),
-        );
-        assert!(
-            matches!(error, AppError::InvalidStateBucketProviderIdentifier { bucket_name, .. }
-            if bucket_name == "configured-bucket")
-        );
-    }
-
-    fn bucket_delete_configuration(name: &str) -> carina_core::parser::ExpandedInferredFile {
-        let mut parsed = carina_core::parser::ExpandedInferredFile::default();
-        parsed.backend = Some(carina_core::parser::ExpandedBackendConfig {
-            backend_type: "s3".into(),
-            attributes: (HashMap::<String, _>::from([(
-                "bucket".into(),
-                Value::Concrete(ConcreteValue::String(name.into())),
-            )]))
-            .try_into()
-            .unwrap(),
-            attribute_spans: Default::default(),
-        });
-        parsed
-    }
-
-    #[derive(Default)]
-    struct BucketDeleteRecorder {
-        request: std::sync::Mutex<Option<carina_core::provider::DeleteRequest>>,
-    }
-    impl Provider for BucketDeleteRecorder {
-        fn name(&self) -> &str {
-            "bucket-delete-recorder"
-        }
-        fn read(
-            &self,
-            _: &ResourceId,
-            _: &AppliedIdentifier,
-            _: ReadRequest,
-        ) -> BoxFuture<'_, ProviderResult<carina_core::provider::ReadOutcome>> {
-            unreachable!()
-        }
-        fn read_data_source(
-            &self,
-            _: &carina_core::provider::ProviderReadyDataSource,
-        ) -> BoxFuture<'_, ProviderResult<State>> {
-            unreachable!()
-        }
-        fn create(
-            &self,
-            _: &ResourceId,
-            _: CreateRequest,
-            _: carina_core::provider::CreateAttempt,
-        ) -> BoxFuture<
-            '_,
-            Result<carina_core::provider::CreateOutcome, carina_core::provider::CreateFailure>,
-        > {
-            unreachable!()
-        }
-        fn resume_create(
-            &self,
-            _: carina_core::provider::ResumeCreateRequest,
-        ) -> BoxFuture<
-            '_,
-            Result<carina_core::provider::ResumeOutcome, carina_core::provider::ResumeFailure>,
-        > {
-            unreachable!()
-        }
-        fn update(
-            &self,
-            _: &ResourceId,
-            _: &AppliedIdentifier,
-            _: UpdateRequest,
-            _: carina_core::provider::UpdateAttempt,
-        ) -> BoxFuture<'_, ProviderResult<carina_core::provider::UpdateOutcome>> {
-            unreachable!()
-        }
-        fn required_permissions(
-            &self,
-            _: &ResourceId,
-            _: carina_core::effect::PlanOp,
-        ) -> ProviderResult<Vec<String>> {
-            Ok(Vec::new())
-        }
-        fn delete(
-            &self,
-            attempt: carina_core::provider::DeleteAttempt,
-        ) -> BoxFuture<'_, ProviderResult<()>> {
-            assert_eq!(attempt.id().identity_str(), Some("state"));
-            assert_eq!(attempt.identifier().as_str(), "state");
-            *self.request.lock().unwrap() = Some(attempt.request().clone());
-            Box::pin(async move {
-                drop(attempt);
-                Ok(())
-            })
-        }
-    }
-
-    #[tokio::test]
-    async fn state_bucket_delete_request_resolves_the_bucket_schema() {
-        let mut schemas = SchemaRegistry::new();
-        schemas.insert(
-            "aws",
-            ResourceSchema::new("s3.Bucket")
-                .default_prevent_destroy()
-                .validate()
-                .expect("bucket schema must validate"),
-        );
-
-        let provider = std::sync::Arc::new(BucketDeleteRecorder::default());
-        let permit = state_bucket_delete_permit(
-            &schemas,
-            &bucket_delete_configuration("state"),
-            "aws",
-            "s3.Bucket",
-        )
-        .expect("the registered bucket schema must resolve");
-        carina_core::executor::dispatch_delete(
-            &crate::provider_text_fixtures::boundary(Box::new(std::sync::Arc::clone(&provider))),
-            permit,
-            &schemas,
-        )
-        .await
         .unwrap();
-        let request = provider
-            .request
-            .lock()
-            .unwrap()
-            .take()
-            .expect("provider received delete");
-
-        assert!(request.directives().prevent_destroy());
-    }
-
-    #[tokio::test]
-    async fn state_bucket_delete_request_asks_provider_to_empty_the_bucket() {
-        let mut schemas = SchemaRegistry::new();
-        schemas.insert("aws", ResourceSchema::new("s3.Bucket").validate().unwrap());
-
-        let provider = std::sync::Arc::new(BucketDeleteRecorder::default());
-        let permit = state_bucket_delete_permit(
-            &schemas,
-            &bucket_delete_configuration("state"),
-            "aws",
-            "s3.Bucket",
+        std::fs::write(
+            directory.path().join("providers.crn"),
+            "provider unavailable { source = 'example.test/fixtures/unavailable' version = '^2.0.0' }\n",
         )
-        .expect("the registered bucket schema must resolve");
-        carina_core::executor::dispatch_delete(
-            &crate::provider_text_fixtures::boundary(Box::new(std::sync::Arc::clone(&provider))),
-            permit,
-            &schemas,
-        )
-        .await
         .unwrap();
-        let request = provider
-            .request
-            .lock()
-            .unwrap()
-            .take()
-            .expect("provider received delete");
-
-        assert!(request.directives().force_delete());
-    }
-
-    #[tokio::test]
-    async fn state_bucket_delete_dispatches_with_scheduler_permit() {
-        use carina_provider_mock::{
-            ConfiguredBuiltinMock, MockBehavior, MockObservations, MockScope,
+        std::fs::write(directory.path().join("main.crn"), "let example = 'value'\n").unwrap();
+        // No provider artifact is installed. A stale provider pin makes the full
+        // loader fail before bucket selection, instead of only collecting a
+        // missing-provider diagnostic for later validation.
+        use carina_core::provider_source::{ProviderSource, RemoteSource};
+        use carina_provider_resolver::{LockEntry, LockEntryKind, LockFile};
+        let ProviderSource::Remote(RemoteSource::Registry(source)) =
+            "example.test/fixtures/unavailable".parse().unwrap()
+        else {
+            panic!("fixture must name a registry provider");
         };
-
-        let dir = tempfile::tempdir().unwrap();
-        let log = dir.path().join("deletes.log");
-        let provider = ConfiguredBuiltinMock::new(
-            MockBehavior {
-                observations: MockObservations {
-                    delete_log: Some(log.clone()),
-                    ..Default::default()
-                },
-                ..Default::default()
+        let mut lock = LockFile::default();
+        lock.upsert(LockEntry {
+            name: "unavailable".into(),
+            kind: LockEntryKind::Version {
+                source,
+                version: "1.0.0".into(),
+                constraint: Some("^1.0.0".into()),
             },
-            MockScope::memory(),
-        )
-        .create_provider();
-        let mut schemas = SchemaRegistry::new();
-        schemas.insert("mock", ResourceSchema::new("s3.Bucket").validate().unwrap());
-        let permit = state_bucket_delete_permit(
-            &schemas,
-            &bucket_delete_configuration("state"),
-            "mock",
-            "s3.Bucket",
-        )
-        .unwrap();
-        carina_core::executor::dispatch_delete(
-            &crate::provider_text_fixtures::boundary(Box::new(provider)),
-            permit,
-            &schemas,
-        )
-        .await
-        .unwrap();
-        assert_eq!(std::fs::read_to_string(log).unwrap(), "s3.Bucket.state\n");
-    }
-
-    #[tokio::test]
-    async fn state_bucket_delete_reports_provider_attribute_for_missing_upstream_state() {
-        let (_temp, downstream, parsed) = provider_upstream_fixture();
-        std::fs::remove_file(
-            downstream
-                .parent()
-                .unwrap()
-                .join("upstream")
-                .join(carina_state::LocalBackend::DEFAULT_STATE_FILE),
-        )
-        .unwrap();
-        let parsed = resolve_authored_file_for_test(
-            parsed,
-            &carina_core::paths::ResolvedPath::new(&downstream).unwrap(),
-        );
-
-        let error = match load_state_bucket_delete_provider_inputs(
-            &crate::test_support::TestCommandRuntime::new(),
-            &parsed,
-            &carina_core::paths::ResolvedPath::new(&downstream).unwrap(),
+            sha256: "0".repeat(64),
+            registry: None,
+        });
+        lock.save(&directory.path().join("carina-providers.lock"))
+            .unwrap();
+        let project = carina_core::paths::ResolvedPath::new(directory.path()).unwrap();
+        let provider_error = match ProviderLoad::load_configuration(
+            &runtime,
+            &project,
             &ProviderContext::new(carina_core::EnvironmentSnapshot::empty()),
-            &carina_core::schema::SchemaRegistry::new(),
-            &crate::wiring::RuntimeCredentialCatalog::from_consented([]),
-        )
-        .await
-        {
-            Ok(_) => panic!("bucket delete must fail when provider-referenced state is missing"),
+            &mut crate::commands::human_provider_notices(runtime.color_mode()),
+        ) {
+            Ok(_) => panic!("the fixture provider must not be loadable"),
             Err(error) => error,
         };
-        let message = error.to_string();
-        assert!(message.contains("upstream_state 'mgmt'"), "{message}");
-        assert!(message.contains("no state found"), "{message}");
+        assert!(matches!(provider_error,
+            AppError::LockConstraint(carina_provider_resolver::LockConstraintError::ConstraintMismatch { provider, .. })
+                if provider == "unavailable"
+        ));
+        // A mismatched target reaches selection without ever opening a client.
+        let error = run_state_bucket_delete(&runtime, "different-bucket", true, directory.path())
+            .await
+            .unwrap_err();
         assert!(
-            message.contains("required by provider 'test' attribute 'role_arn'"),
-            "{message}"
+            error
+                .to_string()
+                .contains("does not match backend configuration bucket 'state-bucket'"),
+            "{error}"
         );
-    }
-
-    #[tokio::test]
-    async fn state_bucket_delete_ignores_upstream_referenced_only_by_default_tags() {
-        let (_temp, base_dir, _) = provider_default_tags_missing_upstream_fixture();
-        let parsed = crate::test_support::inferred_fixture(
-            "provider test { default_tags = { Owner = mgmt.owner } }\nlet mgmt = upstream_state { source = 'missing-upstream' }\n",
-        );
-        let parsed = resolve_authored_file_for_test(
-            parsed,
-            &carina_core::paths::ResolvedPath::new(&base_dir).unwrap(),
-        );
-        let inputs = load_state_bucket_delete_provider_inputs(
-            &crate::test_support::TestCommandRuntime::new(),
-            &parsed,
-            &carina_core::paths::ResolvedPath::new(&base_dir).unwrap(),
-            &ProviderContext::new(carina_core::EnvironmentSnapshot::empty()),
-            &carina_core::schema::SchemaRegistry::new(),
-            &crate::wiring::RuntimeCredentialCatalog::from_consented([]),
-        )
-        .await
-        .expect("bucket delete must not load tag-only upstream state");
-        let received_role_arn = Arc::new(Mutex::new(None));
-        let ctx = ValidatedConfig::from_factories_for_test_with_provider_phase(
-            &crate::test_support::TestCommandRuntime::new(),
-            (),
-            vec![Box::new(ProviderConfigCaptureFactory {
-                received_role_arn: Arc::clone(&received_role_arn),
-            })],
-            &parsed.providers,
-        );
-
-        create_state_bucket_delete_provider(
-            &ctx,
-            inputs.configs(),
-            "test",
-            &provider_mod::ProviderPlan::state_only(),
-        )
-        .await
-        .expect("bucket delete must construct without resolving default tags");
-        assert_eq!(*received_role_arn.lock().unwrap(), None);
-    }
-
-    #[tokio::test]
-    async fn state_bucket_delete_accepts_parser_deferred_non_literal_default_tags() {
-        let temp = tempfile::tempdir().unwrap();
-        let module_dir = temp.path().join("modules/standard-tags");
-        std::fs::create_dir_all(&module_dir).unwrap();
-        std::fs::write(
-            module_dir.join("main.crn"),
-            r#"
-                arguments { environment: String }
-                attributes { tags: map(String) = { Environment = environment } }
-            "#,
-        )
-        .unwrap();
-        let parsed = parse_file(
-            r#"
-                let tags_mod = use { source = "./modules/standard-tags" }
-                let tags = tags_mod { environment = "dev" }
-
-                provider test {
-                    default_tags = tags.tags
-                }
-            "#,
-            std::path::Path::new("state_bucket_delete.crn"),
-            &ProviderContext::new(carina_core::EnvironmentSnapshot::empty()),
-        )
-        .expect("fixture must parse");
-        assert!(
-            parsed.providers[0]
-                .unresolved_attributes
-                .contains_key("default_tags"),
-            "the fixture must exercise the parser shape used by bucket delete"
-        );
-        let parsed = resolve_authored_file_for_test(
-            parsed,
-            &carina_core::paths::ResolvedPath::new(temp.path()).unwrap(),
-        );
-
-        let inputs = load_state_bucket_delete_provider_inputs(
-            &crate::test_support::TestCommandRuntime::new(),
-            &parsed,
-            &carina_core::paths::ResolvedPath::new(temp.path()).unwrap(),
-            &ProviderContext::new(carina_core::EnvironmentSnapshot::empty()),
-            &carina_core::schema::SchemaRegistry::new(),
-            &crate::wiring::RuntimeCredentialCatalog::from_consented([]),
-        )
-        .await
-        .expect("deferred default tags must not block bucket provider construction");
-        let received_role_arn = Arc::new(Mutex::new(None));
-        let ctx = ValidatedConfig::from_factories_for_test_with_provider_phase(
-            &crate::test_support::TestCommandRuntime::new(),
-            (),
-            vec![Box::new(ProviderConfigCaptureFactory {
-                received_role_arn: Arc::clone(&received_role_arn),
-            })],
-            &parsed.providers,
-        );
-
-        create_state_bucket_delete_provider(
-            &ctx,
-            inputs.configs(),
-            "test",
-            &provider_mod::ProviderPlan::state_only(),
-        )
-        .await
-        .expect("bucket delete must use the real prepared-provider path");
-        assert_eq!(*received_role_arn.lock().unwrap(), None);
     }
 
     struct ModuleConstraintRefreshFactory {
@@ -5614,6 +4930,38 @@ mod tests {
         let lines = format_state_list(&state);
         let output = lines.join("\n");
         insta::assert_snapshot!(output);
+    }
+
+    #[test]
+    fn state_bucket_removed_address_matches_listed_anonymous_identity() {
+        let identity = "aws_s3_bucket_abcd1234";
+        let mut state = StateFile::new();
+        state
+            .upsert_resource(
+                ResourceState::try_applied("s3.Bucket", identity, "aws", "state-bucket")
+                    .unwrap()
+                    .with_attribute("bucket", json!("state-bucket")),
+            )
+            .unwrap();
+        let listed = format_state_list(&state);
+        assert_eq!(listed, [format!("aws.s3.Bucket {identity}")]);
+        let (resource_type, listed_identity) = listed[0].split_once(' ').unwrap();
+        let parsed = carina_core::parser::parse_file(
+            &format!("removed {{ from = {resource_type} '{listed_identity}' }}"),
+            Path::new("removed.crn"),
+            &ProviderContext::new(carina_core::EnvironmentSnapshot::empty()),
+        )
+        .unwrap();
+        let carina_core::parser::StateBlock::Removed { from } =
+            parsed.state_blocks.into_iter().next().unwrap()
+        else {
+            panic!("expected removed block")
+        };
+        let blocks = [carina_core::parser::ExpandedStateBlock::Removed { from }];
+        let removed = carina_state::ResolvedRemovedClaims::resolve(&blocks, Some(&state));
+        let ids: Vec<_> = removed.ids().collect();
+        assert_eq!(ids.len(), 1);
+        assert_eq!(ids[0].identity().as_str(), identity);
     }
 
     #[test]

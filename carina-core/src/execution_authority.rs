@@ -26,43 +26,6 @@
 //! }
 //! ```
 //!
-//! Bootstrap creation must use a target selected from the supplied configuration.
-//! This pins the absence of a public constructor taking an independent resource;
-//! it does not establish the authenticity of the configuration value:
-//!
-//! ```compile_fail,E0624
-//! use carina_core::{effect::Effect, executor::{prepare_initial_create, ProviderPreparationContext},
-//!     plan::Plan, parser::ExpandedInferredFile, resource::Resource,
-//!     resolved_graph::resolve_expanded_graph, input_rules::InputTypeContext, schema::SchemaRegistry};
-//! async fn forged_create(context: &ProviderPreparationContext<'_>, schemas: &SchemaRegistry) {
-//!     let resource = Resource::with_provider("p", "Bucket", "chosen", None);
-//!     let mut plan = Plan::new();
-//!     let graph = resolve_expanded_graph(ExpandedInferredFile::default().into()).unwrap();
-//!     plan.add(Effect::Create(graph.resolve_resource(resource, schemas).unwrap()));
-//!     let Effect::Create(target) = &plan.effects()[0] else { unreachable!() };
-//!     let checked = graph.initial_create_plan(Resource::from_id(target.id.clone()), schemas)
-//!         .unwrap().check_inputs_with_types(schemas, &InputTypeContext::empty()).unwrap();
-//!     let _ = prepare_initial_create(&checked, context).await;
-//! }
-//! ```
-//!
-//! The public backend constructor derives its target from the supplied configuration.
-//! These doctests pin private raw-resource entry points, not source authenticity:
-//!
-//! ```compile_fail,E0624
-//! use carina_core::{executor::{prepare_initial_delete, dispatch_delete}, parser::ExpandedInferredFile,
-//!     provider::{AppliedIdentifier, HostProvider}, resource::Resource,
-//!     resolved_graph::resolve_expanded_graph, schema::SchemaRegistry};
-//! async fn forged_bucket(provider: &dyn HostProvider, schemas: &SchemaRegistry) {
-//!     let resource = Resource::with_provider("p", "Bucket", "chosen", None);
-//!     let graph = resolve_expanded_graph(ExpandedInferredFile::default().into()).unwrap();
-//!     let plan = graph.initial_delete_plan(resource, AppliedIdentifier::new("chosen-id").unwrap(), schemas)
-//!         .unwrap().admit(schemas).unwrap();
-//!     let permit = prepare_initial_delete(&plan).unwrap();
-//!     let _ = dispatch_delete(provider, permit, schemas).await;
-//! }
-//! ```
-//!
 //! Ordinary replacement admission cannot authorize an executor run:
 //!
 //! ```compile_fail,E0599
@@ -123,15 +86,3 @@
 //! }
 //! ```
 //!
-//! The backend constructor has no separate bucket-field selector. It reads the
-//! bucket field of the supplied configuration, whose authenticity the CLI checks:
-//!
-//! ```compile_fail,E0061
-//! use carina_core::{resolved_graph::ResolvedInitialDeletePlan, executor::prepare_initial_delete,
-//!     parser::ExpandedInferredFile, schema::SchemaRegistry};
-//! fn forged(configuration: &ExpandedInferredFile, schemas: &SchemaRegistry) {
-//!     let plan = ResolvedInitialDeletePlan::from_backend_configuration(configuration, "p", "Bucket", "key", schemas)
-//!         .unwrap().admit(schemas).unwrap();
-//!     let _ = prepare_initial_delete(&plan);
-//! }
-//! ```

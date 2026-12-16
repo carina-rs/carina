@@ -799,21 +799,6 @@ fn render_app_error(
             stderr: format_error_lines(color_mode, message),
             exit_code: 2,
         },
-        error::AppError::StateBucketSeed(seed_error) => {
-            let stderr = format!(
-                "{}\nimport {{\n  to = {}\n  id = {}\n}}\n",
-                format_error_lines(
-                    color_mode,
-                    &error::format_error_with_source_chain(seed_error.as_ref())
-                ),
-                seed_error.resource_address(),
-                seed_error.identifier_literal(),
-            );
-            AppErrorRendering {
-                stderr,
-                exit_code: 1,
-            }
-        }
         _ => AppErrorRendering {
             stderr: format_error_lines(color_mode, &error::format_error_with_source_chain(e)),
             exit_code: 1,
@@ -1041,101 +1026,6 @@ mod error_format_tests {
             "typed source must not be duplicated: {}",
             rendered.stderr,
         );
-    }
-
-    #[test]
-    fn provider_text_seed_import_literal_is_bounded_while_identifier_stays_raw() {
-        let raw = format!("\x1b[2J\u{9b}{}", "x".repeat(20 * 1024));
-        let error = error::AppError::StateBucketSeed(Box::new(error::StateBucketSeedError::new(
-            raw.clone(),
-            "test.Bucket 'state'".into(),
-            carina_state::BackendError::Configuration("seed write failed".into()),
-        )));
-        let rendered = render_app_error(carina_cli::output_style::ColorMode::Plain, &error);
-        assert!(!rendered.stderr.contains(['\x1b', '\u{9b}']));
-        assert!(
-            rendered.stderr.len() <= 2 * carina_core::provider_text::MAX_PROVIDER_TEXT_BYTES + 1024
-        );
-        let error::AppError::StateBucketSeed(error) = error else {
-            unreachable!()
-        };
-        assert_eq!(error.identifier(), raw);
-    }
-
-    #[test]
-    fn state_bucket_seed_error_renders_source_and_pasteable_import_block() {
-        let color_mode = carina_cli::output_style::ColorMode::Plain;
-
-        let error = error::AppError::StateBucketSeed(Box::new(error::StateBucketSeedError::new(
-            "state'bucket".to_string(),
-            "aws.s3.Bucket 'state_bucket'".to_string(),
-            carina_state::BackendError::Configuration("seed write failed".to_string()),
-        )));
-
-        let rendered = render_app_error(color_mode, &error);
-
-        assert_eq!(rendered.exit_code, 1);
-        let lead_in =
-            "Add the following import block to the configuration and re-run apply to record it:";
-        assert!(
-            rendered.stderr.contains(lead_in),
-            "import lead-in missing: {}",
-            rendered.stderr
-        );
-        assert!(
-            rendered
-                .stderr
-                .contains("Error: Backend configuration error: seed write failed"),
-            "backend source missing: {}",
-            rendered.stderr
-        );
-        assert!(
-            rendered.stderr.contains(
-                "\nimport {\n  to = aws.s3.Bucket 'state_bucket'\n  id = \"state'bucket\"\n}\n"
-            ),
-            "pasteable import block missing: {}",
-            rendered.stderr
-        );
-        assert!(
-            rendered.stderr.find(lead_in) < rendered.stderr.find("\nimport {"),
-            "import lead-in must precede the block: {}",
-            rendered.stderr
-        );
-        assert!(
-            !rendered.stderr.contains("Error: import {")
-                && !rendered.stderr.contains("Error:   to =")
-                && !rendered.stderr.contains("Error:   id =")
-                && !rendered.stderr.contains("Error: }"),
-            "import block must not be prefixed: {}",
-            rendered.stderr
-        );
-
-        let import_start = rendered
-            .stderr
-            .find("import {")
-            .expect("rendered error should contain an import block");
-        let import_block = &rendered.stderr[import_start..];
-        let parsed = carina_core::parser::parse_file(
-            import_block,
-            std::path::Path::new("rendered_import.crn"),
-            &carina_core::parser::ProviderContext::new(carina_core::EnvironmentSnapshot::empty()),
-        )
-        .expect("rendered import block should parse");
-        assert_eq!(parsed.state_blocks.len(), 1);
-        match &parsed.state_blocks[0] {
-            carina_core::parser::StateBlock::Import { to, to_span: _, id } => {
-                assert_eq!(to.provider, "aws");
-                assert_eq!(to.resource_type, "s3.Bucket");
-                assert_eq!(to.name_str(), "state_bucket");
-                assert_eq!(
-                    id,
-                    &carina_core::resource::Value::Concrete(
-                        carina_core::resource::ConcreteValue::String("state'bucket".into())
-                    )
-                );
-            }
-            other => panic!("expected one import state block, got {other:?}"),
-        }
     }
 
     // -- #2407 acceptance: AppError -> stderr rendering --
