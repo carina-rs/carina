@@ -165,14 +165,77 @@ impl<P: ValueKind + PartialEq, B: BindingAddress> DifferEq for Value<P, B> {
                 }),
             ) => af.name == bf.name && aa.differ_eq(ba) && al == bl,
             (
-                Value::Deferred(DeferredValue::Access(a)),
-                Value::Deferred(DeferredValue::Access(b)),
-            ) => a.base().differ_eq(b.base()) && a.step() == b.step(),
+                Value::Deferred(DeferredValue::Access(super::AccessExpr {
+                    base: a,
+                    step: ast,
+                    source_line: _left_source_line,
+                    display_root: _left_display_root,
+                    reference: _left_reference,
+                })),
+                Value::Deferred(DeferredValue::Access(super::AccessExpr {
+                    base: b,
+                    step: bst,
+                    source_line: _right_source_line,
+                    display_root: _right_display_root,
+                    reference: _right_reference,
+                })),
+            ) => a.differ_eq(b) && ast == bst,
             (
                 Value::Deferred(DeferredValue::Secret(a)),
                 Value::Deferred(DeferredValue::Secret(b)),
             ) => a.differ_eq(b),
-            _ => false,
+            (Value::Concrete(ConcreteValue::String(_left)), _right) => false,
+            (Value::Concrete(ConcreteValue::EnumIdentifier(_left)), _right) => false,
+            (Value::Concrete(ConcreteValue::CanonicalEnum(_left)), _right) => false,
+            (Value::Concrete(ConcreteValue::Int(_left)), _right) => false,
+            (Value::Concrete(ConcreteValue::Float(_left)), _right) => false,
+            (Value::Concrete(ConcreteValue::Bool(_left)), _right) => false,
+            (Value::Concrete(ConcreteValue::Duration(_left)), _right) => false,
+            (Value::Concrete(ConcreteValue::List(_left)), _right) => false,
+            (Value::Concrete(ConcreteValue::StringList(_left)), _right) => false,
+            (Value::Concrete(ConcreteValue::Map(_left)), _right) => false,
+            (Value::Deferred(DeferredValue::ModuleIf(_left)), _right) => false,
+            (Value::Deferred(DeferredValue::ResourceRef { path: _left }), _right) => false,
+            (Value::Deferred(DeferredValue::BindingRef { binding: _left }), _right) => false,
+            (
+                Value::Deferred(DeferredValue::Coalesce {
+                    value: _left_value,
+                    default: _left_default,
+                }),
+                _right,
+            ) => false,
+            (Value::Deferred(DeferredValue::IntegerArithmetic(_left)), _right) => false,
+            (Value::Deferred(DeferredValue::Interpolation(_left)), _right) => false,
+            (
+                Value::Deferred(DeferredValue::FunctionCall {
+                    name: _left_name,
+                    args: _left_args,
+                    source_line: _left_source_line,
+                }),
+                _right,
+            ) => false,
+            (
+                Value::Deferred(DeferredValue::Unavailable {
+                    name: _left_name,
+                    args: _left_args,
+                    reason: _left_reason,
+                    source_line: _left_source_line,
+                }),
+                _right,
+            ) => false,
+            (
+                Value::Deferred(DeferredValue::ResolvedFunctionCall {
+                    function: _left_function,
+                    functions: _left_functions,
+                    args: _left_args,
+                    source_line: _left_source_line,
+                }),
+                _right,
+            ) => false,
+            (Value::Deferred(DeferredValue::Access(_left)), _right) => false,
+            (Value::Deferred(DeferredValue::Secret(_left)), _right) => false,
+            (Value::Reference(never), _right) => match *P::no_reference_payload(never) {},
+            (Value::Conversion(never), _right) => match *P::no_conversion_payload(never) {},
         }
     }
 }
@@ -262,6 +325,7 @@ impl<T: DifferEq, E: PartialEq> DifferEq for Result<T, E> {
 
 /// Assert that two operands compare equal with [`DifferEq`].
 /// Both operands are evaluated once and printed with `Debug` on failure.
+#[cfg(any(test, feature = "test-utils"))]
 #[macro_export]
 macro_rules! assert_differ_eq {
  ($left:expr, $right:expr $(,)?) => {
@@ -286,6 +350,7 @@ macro_rules! assert_differ_eq {
 
 /// Assert that two operands compare unequal with [`DifferEq`].
 /// Both operands are evaluated once and printed with `Debug` on failure.
+#[cfg(any(test, feature = "test-utils"))]
 #[macro_export]
 macro_rules! assert_differ_ne {
  ($left:expr, $right:expr $(,)?) => {
