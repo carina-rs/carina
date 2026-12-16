@@ -2,16 +2,16 @@ use super::{DifferEq, SameContent};
 use crate::eval_value::UnexpandedResourceHandle;
 use crate::integer_arithmetic::{IntegerOp, IntegerOperatorSpan};
 use crate::parser::{
-    BoundaryExpression, CompareOp, ModuleCallId, MovedAddresses, ParsedExportParam,
+    ArgumentOrigin, BoundaryExpression, CompareOp, ModuleCallId, MovedAddresses, ParsedExportParam,
     ResourceTypePath, SourceSpan, StateBlock, StateBlockAddress, TypeExpr, ValidateExpr,
     ValidateStringLiteral,
 };
 use crate::resource::{
-    ApplyTimeUnknown, CompositionCall, CompositionCallPath, ConcreteValue, DataSource,
-    DeferredValue, DiagnosticSourceSpan, DirectiveExpr, LiveComposition, LiveCompositionArgument,
-    LiveCompositionAttribute, LiveCompositionSignature, LoopSlot, ModuleSource, ParserPlaceholder,
-    PendingModuleConstraint, PendingPrefixName, PublicValue, RelativeBindingName,
-    ResolvedResourceId, Resource, ResourceId, Value,
+    ApplyTimeUnknown, ArgumentValueOrigin, CompositionCall, CompositionCallPath, ConcreteValue,
+    DataSource, DeferredValue, DiagnosticSourceSpan, DirectiveExpr, LiveComposition,
+    LiveCompositionArgument, LiveCompositionAttribute, LiveCompositionSignature, LoopSlot,
+    ModuleSource, ParserPlaceholder, PendingModuleConstraint, PendingPrefixName, PublicValue,
+    RelativeBindingName, ResolvedResourceId, Resource, ResourceId, Substituted, Value,
 };
 
 type ParserValue = Value<ParserPlaceholder, RelativeBindingName>;
@@ -73,6 +73,28 @@ fn same_content_parser_loop_slots_and_unknowns_are_reflexive_but_differ_eq_is_no
 }
 
 #[test]
+fn same_content_parser_composites_with_unknowns_are_reflexive_but_differ_eq_is_not() {
+    let value: ParserValue = Value::Deferred(DeferredValue::Unknown(
+        ApplyTimeUnknown::PendingPrefixName(PendingPrefixName::new("pending-".into())),
+    ));
+    let mut resource: Resource<ModuleSource, ParserPlaceholder, RelativeBindingName> =
+        Resource::new("mock.Widget", "example");
+    resource.attributes.insert("name".into(), value.clone());
+    let import: StateBlock<ParserPlaceholder, RelativeBindingName> = StateBlock::Import {
+        to: address("example"),
+        to_span: Some(SourceSpan::dummy()),
+        id: value.clone(),
+    };
+
+    assert!(resource.same_content(&resource));
+    assert!(resource.same_content(&resource.clone()));
+    assert!(import.same_content(&import));
+    assert!(import.same_content(&import.clone()));
+    assert!(!value.differ_eq(&value));
+    assert!(!value.differ_eq(&value.clone()));
+}
+
+#[test]
 fn same_content_parser_resource_compares_attributes_and_authored_directives() {
     let mut left: Resource<ModuleSource, ParserPlaceholder, RelativeBindingName> =
         Resource::new("mock.Widget", "example");
@@ -99,6 +121,72 @@ fn same_content_parser_resource_compares_attributes_and_authored_directives() {
     assert!(!left.same_content(&right));
     right = left.clone();
     right.quoted_string_attrs.insert("item".into());
+    assert!(!left.same_content(&right));
+}
+
+#[test]
+fn same_content_parser_directive_expression_ignores_source() {
+    let left: DirectiveExpr = DirectiveExpr::new(
+        loop_value(),
+        DiagnosticSourceSpan::authored("module.crn".into(), 1, 1, 1, 5),
+    );
+    let mut right = left.clone();
+    right.source = DiagnosticSourceSpan::authored("other.crn".into(), 2, 1, 2, 5);
+
+    assert!(left.same_content(&left));
+    assert!(left.same_content(&left.clone()));
+    assert_ne!(
+        left.source().authored_location(),
+        right.source().authored_location(),
+    );
+    // Location metadata is ignored, matching the removed derived PartialEq.
+    assert!(left.same_content(&right));
+}
+
+#[test]
+fn same_content_parser_directive_expression_ignores_argument_sources() {
+    let left: DirectiveExpr = DirectiveExpr::new(
+        loop_value(),
+        DiagnosticSourceSpan::authored("module.crn".into(), 1, 1, 1, 5),
+    );
+    let right = left
+        .clone()
+        .with_argument_sources([DiagnosticSourceSpan::authored(
+            "caller.crn".into(),
+            3,
+            1,
+            3,
+            5,
+        )]);
+
+    assert!(left.same_content(&left));
+    assert!(left.same_content(&left.clone()));
+    // Location metadata is ignored, matching the removed derived PartialEq.
+    assert!(left.same_content(&right));
+}
+
+#[test]
+fn same_content_parser_directive_expressions_compare_origin() {
+    let left: DirectiveExpr = DirectiveExpr::new(
+        loop_value(),
+        DiagnosticSourceSpan::authored("module.crn".into(), 1, 1, 1, 5),
+    );
+    let origin = ArgumentValueOrigin::defaulted(
+        "item".into(),
+        "module".into(),
+        DiagnosticSourceSpan::authored("caller.crn".into(), 3, 1, 3, 10),
+        &TypeExpr::Bool,
+    );
+    let right = left
+        .clone()
+        .try_substitute::<RelativeBindingName, std::convert::Infallible>(|value| {
+            Ok(Substituted::new(value, origin))
+        })
+        .unwrap();
+
+    assert!(left.same_content(&left));
+    assert!(left.same_content(&left.clone()));
+    assert!(left.value().same_content(right.value()));
     assert!(!left.same_content(&right));
 }
 
@@ -221,6 +309,38 @@ fn same_content_parser_live_composition_compares_nested_signature_and_ignores_de
 }
 
 #[test]
+fn same_content_parser_live_composition_arguments_compare_metadata() {
+    let context = crate::parser::ProviderContext::new(crate::EnvironmentSnapshot::empty());
+    let declared_type =
+        crate::validation::resolve_consumer_static_type_for_signature(&TypeExpr::Bool, &context);
+    let left = LiveCompositionArgument::from_value(
+        PublicValue::admit(loop_value()).unwrap(),
+        declared_type.clone(),
+        ArgumentOrigin::Defaulted,
+    );
+    let different_origin = LiveCompositionArgument::from_value(
+        PublicValue::admit(loop_value()).unwrap(),
+        declared_type,
+        ArgumentOrigin::Authored {
+            key_span: SourceSpan::dummy(),
+            value_span: SourceSpan::dummy(),
+        },
+    );
+    let different_type = LiveCompositionArgument::from_value(
+        PublicValue::admit(loop_value()).unwrap(),
+        crate::validation::resolve_consumer_static_type_for_signature(&TypeExpr::String, &context),
+        ArgumentOrigin::Defaulted,
+    );
+
+    assert!(left.same_content(&left));
+    assert!(left.same_content(&left.clone()));
+    assert!(left.value().same_content(different_origin.value()));
+    assert!(!left.same_content(&different_origin));
+    assert!(left.value().same_content(different_type.value()));
+    assert!(!left.same_content(&different_type));
+}
+
+#[test]
 fn same_content_parser_state_blocks_compare_values_spans_addresses_and_variants() {
     let blocks: Vec<StateBlock<ParserPlaceholder, RelativeBindingName>> = vec![
         StateBlock::Import {
@@ -310,6 +430,27 @@ fn same_content_parser_boundary_expressions_compare_values_handles_and_variants(
             ResourceTypePath::new("mock", "Widget")
         )))
     );
+}
+
+#[test]
+fn same_content_parser_integer_arithmetic_ignores_operator_span() {
+    let expression = |operator_span| ValidateExpr::IntegerArithmetic {
+        lhs: Box::new(bound_argument()),
+        op: IntegerOp::Add,
+        rhs: Box::new(ValidateExpr::Int(1)),
+        operator_span,
+    };
+    let left = expression(IntegerOperatorSpan::synthetic());
+    let right = expression(IntegerOperatorSpan::authored(
+        ModuleCallId::test_dummy_in("test.crn")
+            .declaration_location()
+            .clone(),
+    ));
+
+    assert!(left.same_content(&left));
+    assert!(left.same_content(&left.clone()));
+    // Location metadata is ignored, matching the removed derived PartialEq.
+    assert!(left.same_content(&right));
 }
 
 #[test]
