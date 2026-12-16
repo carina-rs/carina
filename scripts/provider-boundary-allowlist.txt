@@ -4,11 +4,9 @@
 # Remove stale entries and tokens as code is removed.
 # Owners are fixed in the checker (or permanent for the S3 state backend).
 Cargo.toml | carina-credentials-aws=1,carina-plugin-bindings-aws=1,carina-plugin-bindings-aws-credentials=1 | carina#4766 | host-side AWS credential resolution; aws world bindings and SDK aws feature
-carina-cli/Cargo.toml | aws-config=1,aws-credential-types=1,aws-sdk-kms=1 | carina#4759 | built-in decrypt() calls KMS from the CLI; replaced by provider-declared aws.kms.decrypt; aws-config also serves IAM preflight (#4760)
-carina-cli/Cargo.toml | aws-sdk-iam=1,aws-sdk-sts=1 | carina#4760 | plan --check-iam IAM preflight, removed
+carina-cli/Cargo.toml | aws-config=1,aws-credential-types=1,aws-sdk-kms=1 | carina#4759 | built-in decrypt() calls KMS from the CLI; replaced by provider-declared aws.kms.decrypt
 carina-cli/Cargo.toml | aws-sdk-s3=1 | carina#4768 | S3 SDK used only by test-utils code; no child issue yet
 carina-cli/Cargo.toml | carina-credentials-aws=2 | carina#4766 | host-side AWS credential resolution
-carina-cli/src/commands/iam_preflight.rs | AWS=3,aws=2,aws_config=2,aws_sdk_iam=5,aws_sdk_sts=2,awscc=2 | carina#4760 | plan --check-iam IAM preflight, removed
 carina-cli/src/commands/mod.rs | aws=1 | carina#4768 | Provider-specific hints and examples; no child issue yet
 carina-cli/src/commands/state.rs | awscc=1 | carina#4768 | Provider-specific hints and examples; no child issue yet
 carina-cli/src/display/mod.rs | AWS=1 | carina#4768 | Provider-specific hints and examples; no child issue yet
