@@ -184,6 +184,72 @@ pub use resource_views::{
     ResolvedResourceOriginIndexError, ResolvedResourceViews,
 };
 
+/// Keep loaded upstream evidence intact until constructing the core binding view.
+pub(crate) fn post_observation_live_bindings<D>(
+    managed: &[Resource<ModuleSource, NoPlaceholder, AbsoluteBindingAddress, D>],
+    compositions: &[LiveComposition],
+    managed_current: &HashMap<ResourceId, carina_core::resource::PlanInputCurrent>,
+    data_source_values: &DataSourceValues,
+    remote_bindings: &LoadedUpstreamBindings,
+    wait_aliases: &[WaitAliasSpec],
+) -> ResolvedBindings {
+    ResolvedBindings::post_observation_live(LivePreApplyInputs {
+        managed,
+        compositions,
+        managed_current,
+        data_source_values,
+        remote_bindings: remote_bindings.as_admitted(),
+        wait_aliases,
+    })
+}
+
+/// Saved-plan binding construction retains the same loaded-upstream boundary.
+pub(crate) fn pre_apply_saved_bindings(
+    managed: &[carina_core::resource::SavedResource],
+    compositions: &[carina_core::resource::SavedComposition<NoPlaceholder>],
+    managed_current: &HashMap<ResourceId, carina_core::resource::PlanInputCurrent>,
+    data_source_values: &DataSourceValues<carina_core::resource::SavedModuleSource, ()>,
+    remote_bindings: &LoadedUpstreamBindings,
+    wait_aliases: &[WaitAliasSpec],
+) -> ResolvedBindings {
+    ResolvedBindings::pre_apply_saved(carina_core::binding_index::SavedPreApplyInputs {
+        managed,
+        compositions,
+        managed_current,
+        data_source_values,
+        remote_bindings: remote_bindings.as_admitted(),
+        wait_aliases,
+    })
+}
+
+#[cfg(any(test, feature = "test-utils"))]
+pub(crate) fn resolve_fixture_upstream_inputs<
+    E: carina_core::parser::ExportParamLike<NoPlaceholder, AbsoluteBindingAddress> + Clone,
+>(
+    parsed: &ExpandedFile<E>,
+    remote_bindings: &LoadedUpstreamBindings,
+    provider_context: &carina_core::parser::ProviderContext,
+    input_context: &carina_core::parser::LoadedProviderContext,
+) -> Result<ResolvedProviderConfigs, AppError> {
+    let configs = carina_core::validation::deferred_types::with_session_for_test(
+        provider_context,
+        |session| {
+            carina_core::parser::resolve_provider_attributes_with_remote(
+                parsed,
+                remote_bindings.as_admitted(),
+                session,
+                &carina_core::parser::PreReadProviderSecrets::new([]),
+            )
+        },
+    )
+    .expect("fixture provider configs must resolve");
+    carina_core::validation::deferred_types::with_session_for_test(input_context, |session| {
+        carina_core::resolver::resolve_loaded_inputs(parsed, remote_bindings.as_admitted(), session)
+    })
+    .map_err(AppError::ValueResolution)?;
+    Ok(configs)
+}
+
 #[derive(Debug)]
 pub struct TrustedLocalGrantInputs {
     cli_values: Vec<String>,

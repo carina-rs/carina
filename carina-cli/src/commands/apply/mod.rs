@@ -11,9 +11,7 @@ use crate::output_style::Colorize;
 
 use futures::stream::{self, StreamExt};
 
-use carina_core::binding_index::{
-    LivePreDataSourceReadInputs, ResolvedBindings, SavedPreApplyInputs, WaitAliasSpec,
-};
+use carina_core::binding_index::{LivePreDataSourceReadInputs, ResolvedBindings, WaitAliasSpec};
 #[cfg(test)]
 use carina_core::config_loader::{
     load_configuration_for_saved_rehydration, load_configuration_with_config,
@@ -970,7 +968,7 @@ async fn verify_upstream_snapshot(
         .map_err(|error| {
             classify_upstream_snapshot_error(source.binding.as_str(), apply_target, error)
         })?;
-        current.extend(loaded.as_admitted().clone());
+        loaded.extend_snapshot(&mut current);
     }
     diff_upstream_snapshot(snapshot, &current, apply_target).map_err(AppError::Config)
 }
@@ -4352,14 +4350,14 @@ async fn run_apply_from_plan_locked_owned(
                 wiring.schemas(),
                 sorted_resources,
             );
-            let mut bindings = ResolvedBindings::pre_apply_saved(SavedPreApplyInputs {
-                managed: sorted_resources,
-                compositions: plan_compositions,
-                managed_current: &pre_apply_input_current,
-                data_source_values: &data_source_values,
-                remote_bindings: upstream_snapshot.as_admitted(),
-                wait_aliases: &wait_aliases,
-            });
+            let mut bindings = crate::wiring::pre_apply_saved_bindings(
+                sorted_resources,
+                plan_compositions,
+                &pre_apply_input_current,
+                &data_source_values,
+                &upstream_snapshot,
+                &wait_aliases,
+            );
             bindings.apply_plan_stability(
                 sorted_resources,
                 &pre_apply_input_current,

@@ -6513,6 +6513,11 @@ impl LoadedUpstreamBindings {
         &self.0
     }
 
+    /// Combine loaded sources for saved-plan drift comparison.
+    pub(crate) fn extend_snapshot(&self, snapshot: &mut AdmittedRemoteBindings) {
+        snapshot.extend(self.as_admitted().clone());
+    }
+
     #[cfg(test)]
     pub(crate) fn for_test(bindings: AdmittedRemoteBindings) -> Self {
         Self(bindings)
@@ -6638,7 +6643,7 @@ pub(crate) async fn load_and_resolve_read_only_provider_configs<E>(
     .await
 }
 
-/// Refresh also reads exports and data-source inputs. Their missing upstreams
+/// Refresh also reads exports and data-source inputs. Their unpublished values
 /// remain unknown, while construction-time provider dependencies stay strict.
 pub(crate) async fn load_and_resolve_refresh_provider_configs<
     E: carina_core::parser::ExportParamLike<NoPlaceholder, AbsoluteBindingAddress>,
@@ -6738,10 +6743,13 @@ struct ProviderReferencedUpstream {
 }
 
 type SelectedUpstreamKeys = Option<HashSet<carina_core::resource::DependencyKey<String>>>;
-type UpstreamValueReference = (
-    carina_core::resource::DependencyKey<AbsoluteBindingAddress>,
-    Option<carina_core::resource::DependencyKey<String>>,
-);
+
+struct UpstreamReferences {
+    required_by: Option<ProviderAttributeRequirement>,
+    keys: SelectedUpstreamKeys,
+    // Keep named reads even when a bare binding read selects the whole snapshot.
+    explicit_keys: HashSet<carina_core::resource::DependencyKey<String>>,
+}
 
 async fn load_provider_referenced_upstream_states<E>(
     runtime: &crate::runtime::CommandRuntime,
@@ -6753,7 +6761,11 @@ async fn load_provider_referenced_upstream_states<E>(
     refresh_values: &[Value],
 ) -> Result<LoadedUpstreamBindings, AppError> {
     let mut remote_bindings = AdmittedRemoteBindings::new();
-    let mut referenced = upstream_keys_referenced_by_values(parsed, refresh_values);
+    let refresh_referenced = upstream_references_by_values(parsed, refresh_values);
+    let mut referenced = refresh_referenced
+        .iter()
+        .map(|(binding, references)| (binding.clone(), references.keys.clone()))
+        .collect::<BTreeMap<_, _>>();
     let providers = provider_referenced_upstream_states(parsed);
     for provider in &providers {
         referenced
@@ -6779,12 +6791,35 @@ async fn load_provider_referenced_upstream_states<E>(
             keys.as_ref(),
             refresh_values,
         )
-        .await;
+        .await
+        .and_then(|loaded| {
+            // Desired commands already diagnose missing keys while resolving
+            // their authored inputs. Check refresh's selected keys before any
+            // provider reads, including optional (`??`) reads.
+            if let Some(references) = refresh_referenced.get(&upstream.binding)
+                && let Some(exports) = loaded.as_admitted().get(upstream.binding.as_str())
+                && references
+                    .explicit_keys
+                    .iter()
+                    .any(|key| !exports.keys().any(|export| key.matches(export)))
+            {
+                return Err(crate::error::UpstreamLoadFailure::Admission {
+                    error: Box::new(
+                        carina_core::upstream_exports::UpstreamExportAdmissionError::MissingReferencedExports {
+                            binding: upstream.binding.to_string(),
+                        },
+                    ),
+                    diagnostics: vec![],
+                });
+            }
+            Ok(loaded)
+        });
         let loaded = match loaded {
             Ok(loaded) => loaded,
-            Err(crate::error::UpstreamLoadFailure::MissingState { .. })
-                if required_by.is_none() =>
-            {
+            Err(error) if required_by.is_none() && error.is_unpublished_value() => {
+                // An admitted upstream binding is a complete snapshot. Keeping
+                // only its published keys would turn missing keys into known
+                // absence and allow `??` to overwrite stored exports.
                 continue;
             }
             Err(error) => {
@@ -6827,117 +6862,47 @@ fn merge_selected_upstream_keys(
 
 /// Follow only fields reachable from export expressions and data-source
 /// inputs. Unrelated managed inputs and provider default tags are not roots.
-fn upstream_keys_referenced_by_values<E>(
+fn upstream_references_by_values<E>(
     parsed: &carina_core::parser::ExpandedFile<E>,
     values: &[Value],
-) -> BTreeMap<AbsoluteBindingAddress, SelectedUpstreamKeys> {
-    fn enqueue(value: &Value, pending: &mut VecDeque<UpstreamValueReference>) {
-        value.visit_resource_refs_for_diagnostics(&mut |reference, _| {
-            let identity = reference.identity();
-            pending.push_back((identity.binding_key(), Some(identity.attribute_key())));
-        });
-        value.visit_binding_refs_for_diagnostics(&mut |reference| {
-            pending.push_back((reference.identity(), None));
-        });
-    }
-
-    let mut pending = VecDeque::new();
-    for value in values {
-        enqueue(value, &mut pending);
-    }
-    let mut visited = HashSet::new();
-    let mut referenced = BTreeMap::new();
-    while let Some((binding, attribute)) = pending.pop_front() {
-        if !visited.insert((binding.clone(), attribute.clone())) {
-            continue;
-        }
-        if let Some(upstream) = parsed
-            .upstream_states
-            .iter()
-            .find(|upstream| binding.matches(&upstream.binding))
-        {
-            let keys = attribute.map(|key| HashSet::from([key]));
-            referenced
-                .entry(upstream.binding.clone())
-                .and_modify(|previous| merge_selected_upstream_keys(previous, &keys))
-                .or_insert(keys);
-            continue;
-        }
-        let Some(resource) = parsed.iter_top_level_resources().find(|resource| {
-            resource
-                .binding_address()
-                .is_some_and(|key| binding.matches(key))
-        }) else {
-            continue;
-        };
-        let attributes = match resource {
-            carina_core::parser::TopLevelResourceRef::Resource(resource) => {
-                std::borrow::Cow::Borrowed(&resource.attributes)
-            }
-            carina_core::parser::TopLevelResourceRef::DataSource(source) => {
-                std::borrow::Cow::Borrowed(&source.attributes)
-            }
-            carina_core::parser::TopLevelResourceRef::LiveComposition(composition) => {
-                std::borrow::Cow::Owned(
-                    composition
-                        .signature
-                        .attributes
-                        .iter()
-                        .filter_map(|(name, attribute)| {
-                            attribute.value().map(|value| (name.clone(), value))
-                        })
-                        .collect(),
-                )
-            }
-        };
-        if let Some(attribute) = attribute {
-            if let Some(value) = attribute.lookup_indexmap(&attributes) {
-                enqueue(value, &mut pending);
-            }
-        } else {
-            for value in attributes.values() {
-                enqueue(value, &mut pending);
-            }
-        }
-    }
-    referenced
+) -> BTreeMap<AbsoluteBindingAddress, UpstreamReferences> {
+    walk_upstream_references(parsed, values.iter().map(|value| (value, None)))
 }
 
-/// Find the upstream bindings needed to resolve construction-time provider
-/// attributes, including dependencies reached through local resource attrs.
-///
-/// The provider resolver recursively substitutes `provider -> resource -> …`
-/// references. Mirror that traversal here so provider-only commands fetch the
-/// same upstream values without loading unrelated state. `(binding, attr)` is
-/// the visited key: this keeps the walk field-sensitive and terminates local
-/// reference cycles.
-fn provider_referenced_upstream_states<E>(
+/// Follow field-sensitive resource, composition and data-source references.
+/// Provider roots retain their first requirement and propagate secret scope;
+/// value-only roots carry no provider diagnostics. Include secret scope in
+/// the visited key so a public path cannot hide a later secret path.
+fn walk_upstream_references<'a, E>(
     parsed: &carina_core::parser::ExpandedFile<E>,
-) -> Vec<ProviderReferencedUpstream> {
-    type ProviderReference = (
+    values: impl IntoIterator<Item = (&'a Value, Option<ProviderAttributeRequirement>)>,
+) -> BTreeMap<AbsoluteBindingAddress, UpstreamReferences> {
+    type PendingReference = (
         carina_core::resource::DependencyKey<AbsoluteBindingAddress>,
         Option<carina_core::resource::DependencyKey<String>>,
-        ProviderAttributeRequirement,
+        Option<ProviderAttributeRequirement>,
     );
     fn enqueue_value(
         value: &Value,
-        required_by: &ProviderAttributeRequirement,
-        pending: &mut VecDeque<ProviderReference>,
+        required_by: &Option<ProviderAttributeRequirement>,
+        pending: &mut VecDeque<PendingReference>,
     ) {
         let scoped_requirement = |path: carina_core::resource::DiagnosticPath| {
-            let mut requirement = required_by.clone();
-            requirement.diagnostic_path = Some(
-                if requirement
-                    .diagnostic_path
-                    .as_ref()
-                    .is_some_and(carina_core::resource::DiagnosticPath::is_secret)
-                {
-                    carina_core::resource::DiagnosticScope::Secret.path(None)
-                } else {
-                    path
-                },
-            );
-            requirement
+            required_by.as_ref().map(|requirement| {
+                let mut requirement = requirement.clone();
+                requirement.diagnostic_path = Some(
+                    if requirement
+                        .diagnostic_path
+                        .as_ref()
+                        .is_some_and(carina_core::resource::DiagnosticPath::is_secret)
+                    {
+                        carina_core::resource::DiagnosticScope::Secret.path(None)
+                    } else {
+                        path
+                    },
+                );
+                requirement
+            })
         };
         value.visit_resource_refs_for_diagnostics(&mut |reference, _| {
             let identity = reference.identity();
@@ -6956,72 +6921,51 @@ fn provider_referenced_upstream_states<E>(
         });
     }
 
-    let upstream_bindings: HashSet<&AbsoluteBindingAddress> = parsed
-        .upstream_states
-        .iter()
-        .map(|upstream| &upstream.binding)
-        .collect();
     let mut pending = VecDeque::new();
-    for provider in &parsed.providers {
-        for (attribute, value) in provider
-            .attributes
-            .iter()
-            .map(|(key, value)| (key.clone(), value))
-        {
-            let carina_core::parser::ProviderConfigValue::Resolved(value) = value else {
-                continue;
-            };
-            enqueue_value(
-                value,
-                &ProviderAttributeRequirement {
-                    provider: provider.name.clone(),
-                    attribute: attribute.clone(),
-                    diagnostic_path: None,
-                },
-                &mut pending,
-            );
-        }
+    for (value, required_by) in values {
+        enqueue_value(value, &required_by, &mut pending);
     }
 
     let mut visited = HashSet::new();
-    let mut referenced_upstreams = HashMap::new();
+    let mut referenced_upstreams = BTreeMap::new();
     while let Some((binding, attribute, required_by)) = pending.pop_front() {
         if !visited.insert((
             binding.clone(),
             attribute.clone(),
             required_by
-                .diagnostic_path
                 .as_ref()
+                .and_then(|requirement| requirement.diagnostic_path.as_ref())
                 .is_some_and(carina_core::resource::DiagnosticPath::is_secret),
         )) {
             continue;
         }
-        if upstream_bindings.iter().any(|key| binding.matches(key)) {
+        if let Some(upstream) = parsed
+            .upstream_states
+            .iter()
+            .find(|upstream| binding.matches(&upstream.binding))
+        {
+            let explicit_keys = attribute.iter().cloned().collect::<HashSet<_>>();
+            let keys = attribute.map(|key| HashSet::from([key]));
             referenced_upstreams
-                .entry(binding)
-                .and_modify(
-                    |previous: &mut (
-                        ProviderAttributeRequirement,
-                        Option<HashSet<carina_core::resource::DependencyKey<String>>>,
-                    )| {
-                        if required_by
-                            .diagnostic_path
-                            .as_ref()
-                            .is_some_and(carina_core::resource::DiagnosticPath::is_secret)
-                        {
-                            previous.0.diagnostic_path =
-                                Some(carina_core::resource::DiagnosticScope::Secret.path(None));
-                        }
-                        match (&mut previous.1, &attribute) {
-                            (_, None) => previous.1 = None,
-                            (Some(keys), Some(attribute)) => {
-                                keys.insert(attribute.clone());
-                            }
-                            (None, Some(_)) => {}
-                        }
-                    },
-                )
-                .or_insert_with(|| (required_by, attribute.map(|key| HashSet::from([key]))));
+                .entry(upstream.binding.clone())
+                .and_modify(|previous: &mut UpstreamReferences| {
+                    if required_by
+                        .as_ref()
+                        .and_then(|requirement| requirement.diagnostic_path.as_ref())
+                        .is_some_and(carina_core::resource::DiagnosticPath::is_secret)
+                        && let Some(requirement) = previous.required_by.as_mut()
+                    {
+                        requirement.diagnostic_path =
+                            Some(carina_core::resource::DiagnosticScope::Secret.path(None));
+                    }
+                    merge_selected_upstream_keys(&mut previous.keys, &keys);
+                    previous.explicit_keys.extend(explicit_keys.iter().cloned());
+                })
+                .or_insert(UpstreamReferences {
+                    required_by,
+                    keys,
+                    explicit_keys,
+                });
             continue;
         }
 
@@ -7063,20 +7007,43 @@ fn provider_referenced_upstream_states<E>(
         }
     }
 
+    referenced_upstreams
+}
+
+/// Find construction-time provider dependencies without loading unrelated
+/// state, retaining provider/attribute context for load errors.
+fn provider_referenced_upstream_states<E>(
+    parsed: &carina_core::parser::ExpandedFile<E>,
+) -> Vec<ProviderReferencedUpstream> {
+    let values = parsed.providers.iter().flat_map(|provider| {
+        provider
+            .attributes
+            .iter()
+            .filter_map(move |(attribute, value)| {
+                let carina_core::parser::ProviderConfigValue::Resolved(value) = value else {
+                    return None;
+                };
+                Some((
+                    value.as_value(),
+                    Some(ProviderAttributeRequirement {
+                        provider: provider.name.clone(),
+                        attribute: attribute.clone(),
+                        diagnostic_path: None,
+                    }),
+                ))
+            })
+    });
+    let referenced_upstreams = walk_upstream_references(parsed, values);
     parsed
         .upstream_states
         .iter()
         .filter_map(|upstream| {
-            referenced_upstreams
-                .get(&carina_core::resource::DependencyKey::new(
-                    upstream.binding.clone(),
-                ))
-                .cloned()
-                .map(|(required_by, keys)| ProviderReferencedUpstream {
-                    upstream: upstream.clone(),
-                    required_by,
-                    keys,
-                })
+            let references = referenced_upstreams.get(&upstream.binding)?;
+            Some(ProviderReferencedUpstream {
+                upstream: upstream.clone(),
+                required_by: references.required_by.clone()?,
+                keys: references.keys.clone(),
+            })
         })
         .collect()
 }

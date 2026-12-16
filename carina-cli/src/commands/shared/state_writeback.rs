@@ -674,7 +674,6 @@ pub(crate) fn resolve_export_values_post_apply<D>(
         carina_core::validation::deferred_types::TypeCheckSession::run(
             input.provider_context,
             |session| {
-                use carina_core::binding_index::ResolvedBindings;
                 use carina_core::resolver::resolve_live_composition_refs_post_apply;
 
                 // Step 1: the post-apply state view was assembled by
@@ -705,15 +704,13 @@ pub(crate) fn resolve_export_values_post_apply<D>(
                     input.schemas,
                     input.sorted_resources,
                 );
-                let mut bindings = ResolvedBindings::post_observation_live(
-                    carina_core::binding_index::LivePreApplyInputs {
-                        managed: input.sorted_resources,
-                        compositions: &[],
-                        managed_current: &plan_input_current,
-                        data_source_values: input.post_apply_states.data_source_values(),
-                        remote_bindings: input.remote_bindings.as_admitted(),
-                        wait_aliases: input.wait_aliases,
-                    },
+                let mut bindings = crate::wiring::post_observation_live_bindings(
+                    input.sorted_resources,
+                    &[],
+                    &plan_input_current,
+                    input.post_apply_states.data_source_values(),
+                    input.remote_bindings,
+                    input.wait_aliases,
                 );
 
                 // Step 4: re-resolve each composition's attributes against the
@@ -8473,6 +8470,41 @@ mod export_writeback_tests {
         assert_eq!(skipped.len(), 1);
         assert_eq!(skipped[0].name, "template");
         assert_eq!(skipped[0].reason, "unresolved interpolation");
+    }
+
+    #[test]
+    fn unresolved_coalesce_export_is_skipped_without_dropping_resolved_exports() {
+        let export_params = vec![
+            export_param(
+                "coalesced",
+                Value::Deferred(DeferredValue::Coalesce {
+                    value: Box::new(Value::Deferred(DeferredValue::ResourceRef {
+                        path: AuthoredAccessPath::new("missing", "value"),
+                    })),
+                    default: Box::new(Value::Concrete(ConcreteValue::String("fallback".into()))),
+                }),
+            ),
+            export_param(
+                "ok_export",
+                Value::Concrete(ConcreteValue::String("ok".into())),
+            ),
+        ];
+
+        let (resolved, skipped) = resolve_export_parts(&export_params);
+
+        assert_eq!(resolved.len(), 1);
+        assert_eq!(
+            resolved.get("ok_export").map(PersistedExportValue::as_json),
+            Some(&serde_json::json!("ok")),
+        );
+        assert!(!resolved.contains_key("coalesced"));
+        assert_eq!(skipped.len(), 1);
+        assert_eq!(skipped[0].name, "coalesced");
+        assert_eq!(skipped[0].reason, "unresolved coalesce expression");
+        assert_eq!(
+            render_skipped(crate::output_style::ColorMode::Plain, &skipped[0]),
+            "  ! export coalesced not written: unresolved coalesce expression",
+        );
     }
 
     #[test]

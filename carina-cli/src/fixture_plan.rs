@@ -537,29 +537,12 @@ where
         base_dir,
         &carina_core::parser::ProviderContext::new(runtime.environment().clone()),
     )?;
-    let resolved_provider_configs = carina_core::validation::deferred_types::with_session_for_test(
+    let resolved_provider_configs = crate::wiring::resolve_fixture_upstream_inputs(
+        parsed,
+        &remote_bindings,
         &carina_core::parser::ProviderContext::new(runtime.environment().clone()),
-        |session| {
-            carina_core::parser::resolve_provider_attributes_with_remote(
-                parsed,
-                remote_bindings.as_admitted(),
-                session,
-                &carina_core::parser::PreReadProviderSecrets::new([]),
-            )
-        },
-    )
-    .expect("fixture provider configs must resolve");
-    carina_core::validation::deferred_types::with_session_for_test(
         wiring.provider_context(),
-        |session| {
-            carina_core::resolver::resolve_loaded_inputs(
-                parsed,
-                remote_bindings.as_admitted(),
-                session,
-            )
-        },
-    )
-    .map_err(AppError::ValueResolution)?;
+    )?;
     let raw_provider_configs = resolved_provider_configs.as_provider_configs();
     // Fixture planning still follows the production comparison path: every
     // resource route has an initialized provider and an explicit scope.

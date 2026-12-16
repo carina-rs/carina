@@ -1052,6 +1052,18 @@ pub(crate) enum UpstreamLoadFailure {
     Other(Box<AppError>),
 }
 
+impl UpstreamLoadFailure {
+    pub(crate) fn is_unpublished_value(&self) -> bool {
+        match self {
+            Self::MissingState { .. } => true,
+            Self::Admission { error, diagnostics } => {
+                diagnostics.is_empty() && error.is_unpublished_value()
+            }
+            Self::DroppedSavedKeys | Self::Other(_) => false,
+        }
+    }
+}
+
 impl From<AppError> for UpstreamLoadFailure {
     fn from(error: AppError) -> Self {
         Self::Other(Box::new(error))

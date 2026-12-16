@@ -2080,15 +2080,13 @@ pub(crate) async fn run_state_refresh_locked(
             ctx.schemas(),
             &sorted_resources,
         );
-        let export_bindings = carina_core::binding_index::ResolvedBindings::post_observation_live(
-            carina_core::binding_index::LivePreApplyInputs {
-                managed: &sorted_resources,
-                compositions: &parsed.compositions,
-                managed_current: &plan_input_current,
-                data_source_values: &data_source_values,
-                remote_bindings: provider_inputs.remote_bindings().as_admitted(),
-                wait_aliases: &wait_aliases,
-            },
+        let export_bindings = crate::wiring::post_observation_live_bindings(
+            &sorted_resources,
+            &parsed.compositions,
+            &plan_input_current,
+            &data_source_values,
+            provider_inputs.remote_bindings(),
+            &wait_aliases,
         );
 
         let checked_exports = crate::wiring::settle_type_checks(
