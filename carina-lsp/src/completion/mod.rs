@@ -283,9 +283,10 @@ impl CompletionProvider {
                 self.directives_provider_completions(provider_ctx, base_path)
             }
             CompletionContext::InsideProviderBlock { .. } => self.provider_block_completions(),
-            CompletionContext::AfterProviderRegion { provider_name } => {
-                self.region_completions_for_provider(&provider_name)
-            }
+            CompletionContext::AfterProviderRegion {
+                provider_name,
+                region_prefix,
+            } => self.region_completions_for_provider(&provider_name, region_prefix.as_deref()),
             CompletionContext::InTypePosition => self.ref_type_completions(position, &text),
             CompletionContext::InsideImportPath { partial_path } => {
                 self.import_path_completions(&partial_path, base_path)
@@ -325,15 +326,27 @@ impl CompletionProvider {
 
         // Backend fields use their own declarations rather than provider members.
         if crate::backend_configuration::context(text, position).is_none() {
-            // Check if we're typing after "<provider>.Region." or "<provider>.Region"
-            for provider_name in &self.provider_names {
-                let dot_pattern = format!("{}.Region.", provider_name);
-                let end_pattern = format!("{}.Region", provider_name);
-                if prefix.contains(&dot_pattern) || prefix.ends_with(&end_pattern) {
-                    return CompletionContext::AfterProviderRegion {
-                        provider_name: provider_name.clone(),
-                    };
-                }
+            // Derive provider namespaces and context markers from the supplied values.
+            let region_context = self
+                .region_completions_data
+                .iter()
+                .filter_map(|completion| {
+                    let (namespace, _) = completion.value.rsplit_once('.')?;
+                    // A marker needs both a provider and a type namespace.
+                    let (provider_name, _) = namespace.split_once('.')?;
+                    if !self.provider_names.iter().any(|name| name == provider_name) {
+                        return None;
+                    }
+                    let region_prefix = &completion.value[..=namespace.len()];
+                    (prefix.contains(region_prefix) || prefix.ends_with(namespace))
+                        .then_some((provider_name, region_prefix))
+                })
+                .max_by_key(|(_, region_prefix)| region_prefix.len());
+            if let Some((provider_name, region_prefix)) = region_context {
+                return CompletionContext::AfterProviderRegion {
+                    provider_name: provider_name.to_string(),
+                    region_prefix: Some(region_prefix.to_string()),
+                };
             }
         }
 
@@ -537,6 +550,7 @@ impl CompletionProvider {
                 // After "region = " inside provider block -> show region completions
                 return CompletionContext::AfterProviderRegion {
                     provider_name: pname.clone(),
+                    region_prefix: None,
                 };
             }
             return CompletionContext::InsideProviderBlock {
@@ -937,6 +951,7 @@ enum CompletionContext {
     },
     AfterProviderRegion {
         provider_name: String,
+        region_prefix: Option<String>,
     },
     InTypePosition,
     /// Cursor is at attribute-name position inside `directives { | }`

@@ -337,6 +337,31 @@ fn round3_editor_grammars_highlight_as_and_stay_identical() {
 }
 
 #[test]
+fn issue4765_grammar_resource_types_match_by_shape() {
+    let vscode = include_str!("../../editors/vscode/syntaxes/carina.tmLanguage.json");
+    let json: serde_json::Value = serde_json::from_str(vscode).unwrap();
+    let resource_type = &json["repository"]["resource-types"]["patterns"][0];
+    assert_eq!(resource_type["name"], "support.class.carina");
+    assert!(json["repository"].get("regions").is_none());
+    assert!(!json.to_string().contains("\"include\":\"#regions\""));
+
+    let pattern = resource_type["match"].as_str().unwrap();
+    let regex = regex_lite::Regex::new(&format!("^(?:{pattern})$")).unwrap();
+    for value in [
+        "aws.s3.Bucket",
+        "awscc.ec2.Vpc",
+        "aws.Region.ap_northeast_1",
+        "acme.storage.Bucket",
+        "aws.s3.BucketVersioning.VersioningStatus.enabled",
+    ] {
+        assert!(regex.is_match(value), "{value} should match {pattern}");
+    }
+    for value in ["vpc.vpc_id", "aws.kms.decrypt", "Bucket"] {
+        assert!(!regex.is_match(value), "{value} should not match {pattern}");
+    }
+}
+
+#[test]
 fn r5b_read_only_commands_use_mains_ordinary_judge_gate() {
     let directory = tempfile::tempdir().unwrap();
     let workspace = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))

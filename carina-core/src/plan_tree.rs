@@ -3,11 +3,10 @@
 //! Provides functions to build a dependency graph from a `Plan` and then
 //! derive a single-parent tree suitable for hierarchical display.
 //!
-//! Also provides compact display helpers (`extract_compact_hint`,
-//! `shorten_attr_name`, `shorten_service_name`) used by both CLI and TUI.
+//! Also provides compact display helpers (`extract_compact_hint` and
+//! `shorten_attr_name`) used by both CLI and TUI.
 
 use crate::resource::ResolvedResourceId;
-use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 use crate::classified_plan::{ClassifiedPlan, PlanAction, PlanActions};
@@ -821,8 +820,7 @@ fn extract_compact_hint_from_attributes<
             && !s.expose_plaintext().is_empty()
         {
             let short_key = shorten_attr_name(key);
-            let display_value = shorten_service_name(key, s.expose_plaintext());
-            return Some(format!("{}: {}", short_key, display_value));
+            return Some(format!("{}: {}", short_key, s.expose_plaintext()));
         }
     }
 
@@ -862,25 +860,6 @@ pub fn shorten_attr_name(attr: &str) -> &str {
         .or_else(|| attr.strip_suffix("_id"))
         .or_else(|| attr.strip_suffix("_name"))
         .unwrap_or(attr)
-}
-
-/// For `service_name` attributes, extract just the service suffix from AWS endpoint names.
-/// e.g., `com.amazonaws.ap-northeast-1.ecr.dkr` -> `ecr.dkr`
-///       `com.amazonaws.ap-northeast-1.s3` -> `s3`
-pub fn shorten_service_name<'a>(attr_name: &str, value: &'a str) -> Cow<'a, str> {
-    if attr_name == "service_name" {
-        // Match pattern: com.amazonaws.<region>.<service...>
-        if let Some(rest) = value.strip_prefix("com.amazonaws.") {
-            // Skip the region part (e.g., "ap-northeast-1") and take the rest
-            if let Some(dot_pos) = rest.find('.') {
-                let after_region = &rest[dot_pos + 1..];
-                if !after_region.is_empty() {
-                    return Cow::Borrowed(after_region);
-                }
-            }
-        }
-    }
-    Cow::Borrowed(value)
 }
 
 #[cfg(test)]

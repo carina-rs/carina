@@ -712,10 +712,10 @@ impl HoverProvider {
     fn keyword_description(word: &str) -> Option<&'static str> {
         match word {
             "provider" => Some(
-                "## provider\n\nDefines a provider block with configuration.\n\n```carina\nprovider aws {\n    region = aws.Region.ap_northeast_1\n}\n```",
+                "## provider\n\nDefines a provider block with configuration.\n\n```carina\nprovider <name> {\n    ...\n}\n```",
             ),
             "let" => Some(
-                "## let\n\nDefines a named resource or variable binding.\n\n```carina\nlet my_bucket = aws.s3.Bucket {\n    name = \"my-bucket\"\n    region = aws.Region.ap_northeast_1\n}\n```",
+                "## let\n\nDefines a named resource or variable binding.\n\n```carina\nlet resource = <provider>.<service>.<Type> {\n    name = \"example\"\n}\n```",
             ),
             "attributes" => Some(
                 "## attributes\n\nDefines module attribute values that can be referenced by the caller.\n\n```carina\nattributes {\n    bucket_name: String = my_bucket.name\n}\n```",
@@ -727,7 +727,7 @@ impl HoverProvider {
                 "## use\n\nLoads a Carina module from the `source` directory.\n\n```carina\nlet network = use { source = \"./modules/network\" }\n```",
             ),
             "import" => Some(
-                "## import\n\nAdopts an existing cloud resource into Carina's state.\n\n```carina\nimport {\n    to = awscc.ec2.Vpc 'imported_vpc'\n    id = 'vpc-0123456789abcdef0'\n}\n```",
+                "## import\n\nAdopts an existing cloud resource into Carina's state.\n\n```carina\nimport {\n    to = <provider>.<service>.<Type> 'imported_resource'\n    id = 'resource-id'\n}\n```",
             ),
             "backend" => {
                 Some({
@@ -736,56 +736,38 @@ impl HoverProvider {
                 })
             }
             "read" => Some(
-                "## read\n\nReads an existing resource as a data source without managing it.\n\n```carina\nlet my_vpc = read aws.ec2.Vpc {\n    name = \"existing-vpc\"\n}\n```",
+                "## read\n\nReads an existing resource as a data source without managing it.\n\n```carina\nlet resource = read <provider>.<service>.<Type> {\n    name = \"existing-resource\"\n}\n```",
             ),
             _ => None,
         }
     }
 
     fn region_hover(&self, word: &str) -> Option<Hover> {
-        if !word.contains("Region") && !word.contains("region") {
-            return None;
-        }
+        let completion = self
+            .region_completions
+            .iter()
+            .find(|completion| word == completion.value)?;
+        let code = completion.value.rsplit('.').next()?;
+        let dsl_formats = self
+            .region_completions
+            .iter()
+            .filter(|c| {
+                c.value.rsplit('.').next() == Some(code) && c.description == completion.description
+            })
+            .map(|c| format!("`{}`", c.value))
+            .collect::<Vec<_>>()
+            .join(" / ");
 
-        // Find matching region from completions data
-        for completion in &self.region_completions {
-            // Extract region code from value like "aws.Region.ap_northeast_1"
-            if let Some(code) = completion.value.split('.').next_back()
-                && word.contains(code)
-            {
-                // Derive AWS format from underscore format
-                let aws_code = code.replace('_', "-");
-
-                // Collect all provider prefixes that have this region
-                let prefixes: Vec<&str> = self
-                    .region_completions
-                    .iter()
-                    .filter(|c| c.value.ends_with(code))
-                    .filter_map(|c| c.value.strip_suffix(&format!(".Region.{}", code)))
-                    .collect();
-
-                let dsl_formats = prefixes
-                    .iter()
-                    .map(|p| format!("`{}.Region.{}`", p, code))
-                    .collect::<Vec<_>>()
-                    .join(" / ");
-
-                let content = format!(
-                    "## AWS Region\n\n**{}**\n\n- DSL format: {}\n- AWS format: `{}`",
-                    completion.description, dsl_formats, aws_code
-                );
-
-                return Some(Hover {
-                    contents: HoverContents::Markup(MarkupContent {
-                        kind: MarkupKind::Markdown,
-                        value: content,
-                    }),
-                    range: None,
-                });
-            }
-        }
-
-        None
+        Some(Hover {
+            contents: HoverContents::Markup(MarkupContent {
+                kind: MarkupKind::Markdown,
+                value: format!(
+                    "## region\n\n**{}**\n\n- DSL format: {}",
+                    completion.description, dsl_formats
+                ),
+            }),
+            range: None,
+        })
     }
 }
 
@@ -1523,6 +1505,102 @@ mod tests {
             "Attribute hover should contain plain text link, but got:\n{}",
             content
         );
+    }
+
+    #[test]
+    fn issue4765_region_hover_uses_supplied_value() {
+        let provider = HoverProvider::new(
+            Arc::new(SchemaRegistry::new()),
+            vec![CompletionValue {
+                value: "acme.Location.us_central1".into(),
+                description: "Iowa".into(),
+            }],
+        );
+        let source = "let location = acme.Location.us_central1";
+        let doc = Document::new(
+            source.into(),
+            Arc::new(ProviderContext::new(
+                carina_core::EnvironmentSnapshot::empty(),
+            )),
+        );
+        let content = hover_markdown(
+            &provider,
+            &doc,
+            hover_position(source, "acme.Location.us_central1", 0),
+            None,
+        )
+        .expect("a supplied region value must have a hover");
+        assert!(content.starts_with("## region\n"), "{content}");
+        assert!(content.contains("**Iowa**"), "{content}");
+        assert!(content.contains("acme.Location.us_central1"), "{content}");
+        assert!(!content.contains("AWS"), "{content}");
+    }
+
+    #[test]
+    fn issue4765_region_hover_lists_supplied_spellings() {
+        let values = [
+            ("aws.Region.ap_northeast_1", "Asia Pacific (Tokyo)"),
+            ("awscc.Region.ap_northeast_1", "Asia Pacific (Tokyo)"),
+            ("acme.geography.Location.ap_northeast_1", "Tokyo"),
+            ("acme.Location.other_ap_northeast_1", "Asia Pacific (Tokyo)"),
+        ]
+        .into_iter()
+        .map(|(value, description)| CompletionValue {
+            value: value.into(),
+            description: description.into(),
+        })
+        .collect();
+        let provider = HoverProvider::new(Arc::new(SchemaRegistry::new()), values);
+        for (word, expected) in [
+            (
+                "aws.Region.ap_northeast_1",
+                "## region\n\n**Asia Pacific (Tokyo)**\n\n- DSL format: `aws.Region.ap_northeast_1` / `awscc.Region.ap_northeast_1`",
+            ),
+            (
+                "acme.geography.Location.ap_northeast_1",
+                "## region\n\n**Tokyo**\n\n- DSL format: `acme.geography.Location.ap_northeast_1`",
+            ),
+        ] {
+            let hover = provider.region_hover(word).unwrap();
+            let HoverContents::Markup(content) = hover.contents else {
+                panic!("expected markdown hover");
+            };
+            assert_eq!(content.value, expected, "{word}");
+        }
+    }
+
+    #[test]
+    fn issue4765_region_hover_rejects_unknown_values() {
+        let provider = HoverProvider::new(
+            Arc::new(SchemaRegistry::new()),
+            vec![CompletionValue {
+                value: "aws.Region.ap_northeast_1".into(),
+                description: "Asia Pacific (Tokyo)".into(),
+            }],
+        );
+        for word in [
+            "unknown.Region.ap_northeast_1",
+            "some_region_ap_northeast_1",
+            "aws.Region.unknown",
+            "region",
+        ] {
+            assert!(provider.region_hover(word).is_none(), "{word}");
+        }
+    }
+
+    #[test]
+    fn issue4765_keyword_examples_are_provider_neutral() {
+        for keyword in ["provider", "let", "import", "read"] {
+            let description = HoverProvider::keyword_description(keyword).unwrap();
+            assert!(!description.contains("aws"), "{keyword}: {description}");
+            assert!(!description.contains("Region"), "{keyword}: {description}");
+            let example = if keyword == "provider" {
+                "provider <name> {"
+            } else {
+                "<provider>.<service>.<Type>"
+            };
+            assert!(description.contains(example), "{keyword}: {description}");
+        }
     }
 
     #[test]

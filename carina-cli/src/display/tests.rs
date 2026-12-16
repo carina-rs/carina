@@ -770,9 +770,9 @@ fn test_extract_compact_hint_prefers_string_over_resource_ref() {
     assert_eq!(hint, Some("destination: 10.0.0.0/8".to_string()));
 }
 
-/// Test that extract_compact_hint shortens service_name values.
+/// Test that extract_compact_hint shows service_name values unshortened.
 #[test]
-fn test_extract_compact_hint_service_name_shortening() {
+fn test_extract_compact_hint_service_name_is_unshortened() {
     let mut r: Resource = Resource::new("ec2.vpc_endpoint", "hash_svc");
     r.set_attr(
         "service_name".to_string(),
@@ -782,7 +782,10 @@ fn test_extract_compact_hint_service_name_shortening() {
     );
 
     let hint = extract_compact_hint(test_resource_ref(&r), None);
-    assert_eq!(hint, Some("service: ecr.dkr".to_string()));
+    assert_eq!(
+        hint,
+        Some("service: com.amazonaws.ap-northeast-1.ecr.dkr".to_string())
+    );
 
     // Single service component
     let mut r2: Resource = Resource::new("ec2.vpc_endpoint", "hash_svc2");
@@ -794,7 +797,10 @@ fn test_extract_compact_hint_service_name_shortening() {
     );
 
     let hint2 = extract_compact_hint(test_resource_ref(&r2), None);
-    assert_eq!(hint2, Some("service: s3".to_string()));
+    assert_eq!(
+        hint2,
+        Some("service: com.amazonaws.ap-northeast-1.s3".to_string())
+    );
 }
 
 /// Test that extract_compact_hint falls back to string when all ResourceRefs match parent.
@@ -836,7 +842,10 @@ fn test_extract_compact_hint_prefers_string_for_vpc_endpoint() {
 
     // String attribute (service_name) takes priority over ResourceRef
     let hint = extract_compact_hint(test_resource_ref(&r), Some("vpc"));
-    assert_eq!(hint, Some("service: ecr.dkr".to_string()));
+    assert_eq!(
+        hint,
+        Some("service: com.amazonaws.ap-northeast-1.ecr.dkr".to_string())
+    );
 }
 
 /// Test that has_binding correctly detects bound vs anonymous resources.

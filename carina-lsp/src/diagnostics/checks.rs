@@ -2015,7 +2015,7 @@ impl DiagnosticRun<'_> {
                     .unwrap_or_else(|| {
                         reference.render(|path| {
                             format!(
-                                "Undefined resource: '{}'. Define it with 'let {} = aws...'",
+                                "Undefined resource: '{}'. Define it with 'let {} = <provider>.<service>.<Type> {{ ... }}'",
                                 path.binding(),
                                 path.binding()
                             )
