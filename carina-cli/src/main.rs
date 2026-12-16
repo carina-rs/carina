@@ -821,10 +821,7 @@ fn render_app_error(
     }
 }
 
-/// Render a top-level `AppError` and exit. Provider init failures get
-/// the structured account-guard rendering when the message shape
-/// matches; everything else falls through to the generic `Error: ...`
-/// formatter (#2407).
+/// Render a top-level `AppError` and exit (see `render_app_error`).
 fn handle_app_error(
     color_mode: carina_cli::output_style::ColorMode,
     cursor: &carina_cli::cursor::CursorState,
@@ -1216,7 +1213,7 @@ mod error_format_tests {
     }
 
     #[test]
-    fn provider_non_account_guard_falls_back_to_plain_error() {
+    fn provider_generic_error_renders_message_unchanged() {
         let color_mode = carina_cli::output_style::ColorMode::Plain;
         // Generic provider failures (invalid region, missing
         // credentials chain, etc.) must still be surfaced unchanged.
