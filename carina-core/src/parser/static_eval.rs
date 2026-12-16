@@ -408,7 +408,7 @@ mod condition_dependency_tests {
             &config,
         )
         .unwrap();
-        assert_eq!(
+        crate::assert_differ_eq!(
             evaluate_static_value(parsed.variables["result"].as_value().clone(), &config).unwrap(),
             Value::Concrete(ConcreteValue::Int(1))
         );

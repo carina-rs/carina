@@ -337,11 +337,11 @@ fn timing_matrix(name: &str) {
                     let live = prepare_provider_ready_resource(resolved, &context).await;
                     let saved = prepare_provider_ready_resource(saved, &context).await;
                     if fits {
-                        assert_eq!(
+                        carina_core::assert_differ_eq!(
                             live.unwrap().as_resource().get_attr(case.attribute),
                             Some(&case.literal(&output))
                         );
-                        assert_eq!(
+                        carina_core::assert_differ_eq!(
                             saved.unwrap().as_resource().get_attr(case.attribute),
                             Some(&case.literal(&output))
                         );
@@ -495,7 +495,7 @@ fn executor_timing_matrix(name: &str) {
                     .iter()
                     .find(|resource| &resource.id == destination)
                     .unwrap();
-                assert_eq!(
+                carina_core::assert_differ_eq!(
                     request.get_attr(case.attribute),
                     Some(&case.literal(&output))
                 );

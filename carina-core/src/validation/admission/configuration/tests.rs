@@ -227,7 +227,7 @@ fn provider_config_admission_owns_exact_canonical_payload() {
     let ready = construction.session().configuration();
     assert_eq!(ready.instance(), &route);
     assert_eq!(ready.region(), Some("us-east-1"));
-    assert_eq!(
+    crate::assert_differ_eq!(
         ready.attributes()["extension"],
         Value::Concrete(ConcreteValue::String("kept".into()))
     );

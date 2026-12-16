@@ -76,7 +76,7 @@ mod tests {
             Value::Concrete(ConcreteValue::String("a-b-c".into())),
         ];
         let result = evaluate_builtin("split", &args).unwrap();
-        assert_eq!(
+        crate::assert_differ_eq!(
             result,
             Value::Concrete(ConcreteValue::List(vec![
                 Value::Concrete(ConcreteValue::String("a".into())),
@@ -94,7 +94,7 @@ mod tests {
         ];
         let result = evaluate_builtin("split", &args).unwrap();
         // Rust's split("") yields ["", "a", "b", "c", ""]
-        assert_eq!(
+        crate::assert_differ_eq!(
             result,
             Value::Concrete(ConcreteValue::List(vec![
                 Value::Concrete(ConcreteValue::String("".into())),
@@ -113,7 +113,7 @@ mod tests {
             Value::Concrete(ConcreteValue::String("no-commas-here".into())),
         ];
         let result = evaluate_builtin("split", &args).unwrap();
-        assert_eq!(
+        crate::assert_differ_eq!(
             result,
             Value::Concrete(ConcreteValue::List(vec![Value::Concrete(
                 ConcreteValue::String("no-commas-here".into())
@@ -128,7 +128,7 @@ mod tests {
             Value::Concrete(ConcreteValue::String("".into())),
         ];
         let result = evaluate_builtin("split", &args).unwrap();
-        assert_eq!(
+        crate::assert_differ_eq!(
             result,
             Value::Concrete(ConcreteValue::List(vec![Value::Concrete(
                 ConcreteValue::String("".into())
@@ -143,7 +143,7 @@ mod tests {
             Value::Concrete(ConcreteValue::String("a::b::c".into())),
         ];
         let result = evaluate_builtin("split", &args).unwrap();
-        assert_eq!(
+        crate::assert_differ_eq!(
             result,
             Value::Concrete(ConcreteValue::List(vec![
                 Value::Concrete(ConcreteValue::String("a".into())),
@@ -160,7 +160,7 @@ mod tests {
             Value::Concrete(ConcreteValue::String("only".into())),
         ];
         let result = evaluate_builtin("split", &args).unwrap();
-        assert_eq!(
+        crate::assert_differ_eq!(
             result,
             Value::Concrete(ConcreteValue::List(vec![Value::Concrete(
                 ConcreteValue::String("only".into())

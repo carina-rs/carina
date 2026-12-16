@@ -709,7 +709,7 @@ impl carina_core::provider::ProviderFactory for ConfigurableMockFactory {
         '_,
         carina_core::provider::ProviderResult<carina_core::provider::ProviderInitialization>,
     > {
-        assert_eq!(
+        carina_core::assert_differ_eq!(
             self.config.seen.lock().unwrap().last(),
             Some(session.configuration().attributes())
         );

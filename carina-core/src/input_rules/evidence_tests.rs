@@ -342,7 +342,7 @@ mod secret_predicate_tests {
             .to_patch();
             assert_eq!(patch.ops.len(), 2);
             assert!(
-                matches!(&patch.ops[1], crate::provider::PatchOp::Reassert { key, value: reasserted } if key == "value" && reasserted == &value)
+                matches!(&patch.ops[1], crate::provider::PatchOp::Reassert { key, value: reasserted } if key == "value" && crate::resource::DifferEq::differ_eq(&(reasserted), &(&value)))
             );
             let mut plan = Plan::new();
             plan.add(Effect::Update {

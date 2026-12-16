@@ -87,7 +87,7 @@ mod tests {
 
         let args = [Value::Concrete(ConcreteValue::String("AQICAHh".into()))];
         let result = evaluate_builtin_with_config("decrypt", &args, &config).unwrap();
-        assert_eq!(
+        crate::assert_differ_eq!(
             result,
             Value::Deferred(DeferredValue::Secret(
                 crate::resource::SecretPayload::from_observation(Value::Concrete(
@@ -109,7 +109,7 @@ mod tests {
             Value::Concrete(ConcreteValue::String("alias/my-key".into())),
         ];
         let result = evaluate_builtin_with_config("decrypt", &args, &config).unwrap();
-        assert_eq!(
+        crate::assert_differ_eq!(
             result,
             Value::Deferred(DeferredValue::Secret(
                 crate::resource::SecretPayload::from_observation(Value::Concrete(

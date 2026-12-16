@@ -197,7 +197,7 @@ fn issue_4491_cached_orphans_rebind_in_memory_create_payload_to_row_address() {
         let entries: Vec<_> = orphans.iter().collect();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].0, id.as_inner());
-        assert_eq!(entries[0].1.current(), &expected);
+        carina_core::assert_differ_eq!(entries[0].1.current(), &expected);
     }
 }
 
@@ -217,7 +217,7 @@ fn issue_4491_prepared_orphans_rebind_in_memory_create_payload_to_row_address() 
             .collect();
         assert_eq!(entries.len(), 1);
         assert_eq!(&entries[0].0, &id);
-        assert_eq!(entries[0].1.current(), &expected);
+        carina_core::assert_differ_eq!(entries[0].1.current(), &expected);
     }
 }
 
@@ -1515,11 +1515,11 @@ fn current_state_round_trip_keeps_user_and_provider_marker_strings_plain() {
         }
     };
 
-    assert_eq!(
+    carina_core::assert_differ_eq!(
         loaded.attributes.get("authored"),
         Some(&plain.to_snapshot())
     );
-    assert_eq!(
+    carina_core::assert_differ_eq!(
         loaded.attributes.get("provider_only"),
         Some(&plain.to_snapshot())
     );
@@ -2309,7 +2309,7 @@ fn test_build_saved_attrs() {
     let saved = state.build_saved_attrs();
     let id = ResourceId::with_provider_identity("awscc", "s3.Bucket", "my-bucket", None);
     let attrs = saved.get(&id).unwrap();
-    assert_eq!(
+    carina_core::assert_differ_eq!(
         attrs.get("region"),
         Some(&Value::Concrete(ConcreteValue::String(
             "ap-northeast-1".into()
@@ -4631,11 +4631,11 @@ fn test_build_saved_attrs_provider_scoped() {
     let aws_id = ResourceId::with_provider_identity("aws", "s3.Bucket", "main", None);
     let awscc_id = ResourceId::with_provider_identity("awscc", "s3.Bucket", "main", None);
 
-    assert_eq!(
+    carina_core::assert_differ_eq!(
         saved.get(&aws_id).unwrap().get("region"),
         Some(&Value::Concrete(ConcreteValue::String("us-east-1".into())))
     );
-    assert_eq!(
+    carina_core::assert_differ_eq!(
         saved.get(&awscc_id).unwrap().get("region"),
         Some(&Value::Concrete(ConcreteValue::String(
             "ap-northeast-1".into()
@@ -4671,7 +4671,7 @@ fn test_build_state_for_resource_existing() {
 
     assert!(result.exists);
     assert_eq!(result.identifier, Some("my-bucket-id".to_string()));
-    assert_eq!(
+    carina_core::assert_differ_eq!(
         result.attributes.get("region"),
         Some(&Value::Concrete(ConcreteValue::String(
             "ap-northeast-1".into()
@@ -5902,7 +5902,7 @@ fn v22_state_round_trips_enum_and_dollar_keys_in_current_and_deposed_attributes(
                 .expect("current attributes exist"),
             row.deposed[0].persisted_attributes(),
         ] {
-            assert_eq!(attributes.get("tree"), Some(expected.clone()));
+            carina_core::assert_differ_eq!(attributes.get("tree"), Some(expected.clone()));
         }
     }
     assert_eq!(
@@ -9136,10 +9136,10 @@ fn observation_previous_secret_hashes_release_only_equal_public_values() {
             "observation (persisted={persisted}, equal={equal}) releases only equal public values"
         );
         if equal {
-            assert!(
-                stored
-                    == Value::Concrete(ConcreteValue::String(provider_value.into())).to_snapshot()
-            );
+            assert!(carina_core::resource::DifferEq::differ_eq(
+                &(stored),
+                &(Value::Concrete(ConcreteValue::String(provider_value.into())).to_snapshot())
+            ));
         } else {
             assert!(
                 stored
@@ -9236,7 +9236,10 @@ fn deposed_encoders_keep_opaque_previous_hash_above_masked_subtree() {
     ] {
         let stored = result.expect("an opaque previous hash must cover masked descendants");
         assert!(
-            stored.as_persisted().get("password") == previous.get("password"),
+            carina_core::resource::DifferEq::differ_eq(
+                &(stored.as_persisted().get("password")),
+                &(previous.get("password"))
+            ),
             "both deposed writeback paths must retain the previous whole hash"
         );
     }
@@ -9836,7 +9839,7 @@ fn resumed_partial_create_records_exact_missing_attributes() {
         )
         .as_ref()
     );
-    assert_eq!(
+    carina_core::assert_differ_eq!(
         row.persisted_attributes()
             .expect("observed values are persisted")
             .to_values()
@@ -10264,9 +10267,10 @@ fn from_provider_state_imported_demotion_releases_only_equal_public_value() {
             "Imported releases iff the public value is equal"
         );
         if equal {
-            assert!(
-                stored == Value::Concrete(ConcreteValue::String(material.into())).to_snapshot()
-            );
+            assert!(carina_core::resource::DifferEq::differ_eq(
+                &(stored),
+                &(Value::Concrete(ConcreteValue::String(material.into())).to_snapshot())
+            ));
         } else {
             assert!(
                 stored
@@ -10292,12 +10296,14 @@ fn from_provider_state_imported_demotion_releases_only_equal_public_value() {
         )
         .unwrap();
         assert!(
-            applied
-                .persisted_attributes()
-                .unwrap()
-                .get("computed")
-                .unwrap()
-                == Value::Concrete(ConcreteValue::String(material.into())).to_snapshot(),
+            carina_core::resource::DifferEq::differ_eq(
+                &(applied
+                    .persisted_attributes()
+                    .unwrap()
+                    .get("computed")
+                    .unwrap()),
+                &(Value::Concrete(ConcreteValue::String(material.into())).to_snapshot())
+            ),
             "accepted public writes release even a different provider value"
         );
     }
@@ -10519,7 +10525,7 @@ fn managed_refresh_infers_legacy_unlisted_write_only_values_from_schema() {
     let mut omitted =
         SnapshotState::existing(id.clone(), HashMap::new()).with_identifier("provider-id");
     state_file.restore_recorded_write_only_attributes_in_state(&mut omitted, &schemas);
-    assert_eq!(
+    carina_core::assert_differ_eq!(
         omitted.attributes.get("password"),
         Some(&Value::Concrete(ConcreteValue::String("last-sent".into())))
     );
@@ -10532,7 +10538,7 @@ fn managed_refresh_infers_legacy_unlisted_write_only_values_from_schema() {
     )
     .with_identifier("provider-id");
     state_file.restore_recorded_write_only_attributes_in_state(&mut returned, &schemas);
-    assert_eq!(returned.attributes.get("password"), Some(&provider_value));
+    carina_core::assert_differ_eq!(returned.attributes.get("password"), Some(&provider_value));
 }
 
 #[test]
@@ -10599,7 +10605,7 @@ fn lossy_state_json_merges_previous_nested_secret_hash_per_leaf() {
         Some(&second_existing),
     )
     .expect("deposed attributes must encode");
-    assert_eq!(
+    carina_core::assert_differ_eq!(
         stored_again.as_persisted().get("tags"),
         stored.as_persisted().get("tags")
     );
@@ -11054,7 +11060,7 @@ fn published_exports_build_remote_bindings_returns_exports() {
         .expect("test export is persistable"),
     );
     let bindings = published_exports_from_state(&state).build_remote_bindings();
-    assert_eq!(
+    carina_core::assert_differ_eq!(
         bindings.get("account_id"),
         Some(&Value::Concrete(ConcreteValue::String(
             "123456789012".into()
@@ -11073,7 +11079,7 @@ fn published_exports_build_remote_bindings_keeps_secret_shaped_export_strings_li
         PersistedExportValue::encode(&literal).expect("literal export is persistable"),
     );
 
-    assert_eq!(
+    carina_core::assert_differ_eq!(
         published_exports_from_state(&state)
             .build_remote_bindings()
             .get("literal_marker"),
@@ -11120,7 +11126,7 @@ fn published_null_export_is_absent_for_coalesce_resolution() {
         default: Box::new(default.clone()),
     });
 
-    assert_eq!(
+    carina_core::assert_differ_eq!(
         carina_core::validation::deferred_types::with_session_for_test(
             &carina_core::parser::LoadedProviderContext::empty_for_test(),
             |session| carina_core::resolver::resolve_ref_value_status(
@@ -11562,7 +11568,7 @@ fn repeated_writeback_realigns_reordered_elements_and_plan_uses_first_row_alignm
         panic!("expected port 443 rule");
     };
     assert!(!port_80.contains_key("description"));
-    assert_eq!(
+    carina_core::assert_differ_eq!(
         port_443.get("description"),
         Some(&Value::Concrete(ConcreteValue::String(
             "provider-default".into()

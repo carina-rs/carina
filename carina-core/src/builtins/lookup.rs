@@ -52,7 +52,7 @@ mod tests {
             Value::Concrete(ConcreteValue::String("default".into())),
         ];
         let result = evaluate_builtin("lookup", &args).unwrap();
-        assert_eq!(result, Value::Concrete(ConcreteValue::String("one".into())));
+        crate::assert_differ_eq!(result, Value::Concrete(ConcreteValue::String("one".into())));
     }
 
     #[test]
@@ -73,7 +73,7 @@ mod tests {
             Value::Concrete(ConcreteValue::String("default".into())),
         ];
         let result = evaluate_builtin("lookup", &args).unwrap();
-        assert_eq!(
+        crate::assert_differ_eq!(
             result,
             Value::Concrete(ConcreteValue::String("default".into()))
         );
@@ -88,7 +88,7 @@ mod tests {
             Value::Concrete(ConcreteValue::String("fallback".into())),
         ];
         let result = evaluate_builtin("lookup", &args).unwrap();
-        assert_eq!(
+        crate::assert_differ_eq!(
             result,
             Value::Concrete(ConcreteValue::String("fallback".into()))
         );
@@ -106,7 +106,7 @@ mod tests {
             Value::Concrete(ConcreteValue::Int(0)),
         ];
         let result = evaluate_builtin("lookup", &args).unwrap();
-        assert_eq!(result, Value::Concrete(ConcreteValue::Int(0)));
+        crate::assert_differ_eq!(result, Value::Concrete(ConcreteValue::Int(0)));
     }
 
     #[test]
@@ -121,7 +121,7 @@ mod tests {
             Value::Concrete(ConcreteValue::Int(0)),
         ];
         let result = evaluate_builtin("lookup", &args).unwrap();
-        assert_eq!(result, Value::Concrete(ConcreteValue::Int(99)));
+        crate::assert_differ_eq!(result, Value::Concrete(ConcreteValue::Int(99)));
     }
 
     #[test]

@@ -2217,7 +2217,7 @@ mod tests {
         );
         let restored: crate::resource::SavedResolvedDataSource =
             serde_json::from_value(wire).unwrap();
-        assert_eq!(restored, saved);
+        crate::assert_differ_eq!(restored, saved);
         assert_eq!(
             restored.value_dependencies(),
             &std::iter::once(id.clone()).collect()
@@ -2820,7 +2820,7 @@ mod tests {
                 &metadata,
             )
             .unwrap();
-            assert_eq!(resolved[1].attributes, expected.attributes);
+            crate::assert_differ_eq!(resolved[1].attributes, expected.attributes);
             assert_eq!(
                 resolved[1].value_dependencies(),
                 expected.value_dependencies()
@@ -2887,7 +2887,7 @@ mod tests {
             resolved[0].value_dependencies(),
             &std::iter::once(ResolvedResourceId::new(parsed.resources[0].id.clone())).collect()
         );
-        assert_eq!(
+        crate::assert_differ_eq!(
             resolved[0].attributes["input"],
             Value::root_resource_ref("r", "field", vec![])
         );

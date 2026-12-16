@@ -4,7 +4,7 @@ use super::*;
 
 /// A leaf in a historical tree. The expression arm preserves real deferred
 /// expressions and loop slots without treating a digest as pending work.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SnapshotLeaf<P: PlaceholderKind = NoPlaceholder> {
     Expression(P),
     RedactedSecret { hash: RedactedSecretHash },

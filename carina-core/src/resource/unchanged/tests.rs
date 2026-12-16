@@ -1,4 +1,5 @@
 use super::*;
+use crate::resource::SameContent;
 use crate::resource::{
     ApplyTimeUnknown, ParserPlaceholder, PendingPrefixName, PendingReRead, ReReadReason,
 };
@@ -24,12 +25,12 @@ fn unknown_reasons_are_reflexive_and_distinct_without_changing_value_equality() 
         ))),
     ];
     for (i, a) in values.iter().enumerate() {
-        assert!(a != &a.clone(), "differ equality must remain non-reflexive");
+        assert!(
+            !crate::resource::DifferEq::differ_eq(&(a), &(&a.clone())),
+            "differ equality must remain non-reflexive"
+        );
         for (j, b) in values.iter().enumerate() {
-            assert_eq!(
-                UnchangedSnapshot::value(a) == UnchangedSnapshot::value(b),
-                i == j
-            );
+            assert_eq!((a).same_content(b), i == j);
         }
     }
 }
@@ -41,7 +42,7 @@ fn maps_ignore_order_at_both_levels_while_lists_keep_positions() {
         ("second".into(), pending("b-")),
     ]);
     let reversed = nested.clone().into_iter().rev().collect();
-    let a = IndexMap::from([
+    let a: IndexMap<String, Value> = IndexMap::from([
         ("tags".into(), Value::Concrete(ConcreteValue::Map(nested))),
         ("name".into(), pending("name-")),
     ]);
@@ -49,17 +50,17 @@ fn maps_ignore_order_at_both_levels_while_lists_keep_positions() {
         ("name".into(), pending("name-")),
         ("tags".into(), Value::Concrete(ConcreteValue::Map(reversed))),
     ]);
-    assert!(UnchangedSnapshot::attributes(&a) == UnchangedSnapshot::attributes(&b));
+    assert!(a.same_content(&b));
     b.insert("extra".into(), pending("name-"));
-    assert!(UnchangedSnapshot::attributes(&a) != UnchangedSnapshot::attributes(&b));
+    assert!(!a.same_content(&b));
     b.shift_remove("extra");
     b.insert("name".into(), pending("changed-"));
-    assert!(UnchangedSnapshot::attributes(&a) != UnchangedSnapshot::attributes(&b));
+    assert!(!a.same_content(&b));
 
     let a = Value::Concrete(ConcreteValue::List(vec![pending("a-"), pending("b-")]));
     let b = Value::Concrete(ConcreteValue::List(vec![pending("b-"), pending("a-")]));
-    assert!(UnchangedSnapshot::value(&a) == UnchangedSnapshot::value(&a.clone()));
-    assert!(UnchangedSnapshot::value(&a) != UnchangedSnapshot::value(&b));
+    assert!(a.same_content(&a.clone()));
+    assert!(!a.same_content(&b));
 }
 
 #[test]
@@ -85,8 +86,8 @@ fn concrete_leaves_keep_existing_compatibility() {
     for a in &leaves {
         for b in &leaves {
             assert_eq!(
-                UnchangedSnapshot::value(a) == UnchangedSnapshot::value(b),
-                a == b
+                (a).same_content(b),
+                crate::resource::DifferEq::differ_eq(&(a), &(b))
             );
         }
     }
@@ -141,16 +142,13 @@ fn unknowns_are_structural_inside_deferred_operands() {
     let wrappers_a = wrappers(pending("a-"));
     let b = wrappers(pending("b-"));
     for (a, b) in wrappers_a.iter().zip(&b) {
-        assert!(UnchangedSnapshot::value(a) == UnchangedSnapshot::value(&a.clone()));
-        assert!(UnchangedSnapshot::value(a) != UnchangedSnapshot::value(b));
-        assert!(UnchangedSnapshot::value(b) != UnchangedSnapshot::value(a));
+        assert!((a).same_content(&a.clone()));
+        assert!(!(a).same_content(b));
+        assert!(!(b).same_content(a));
     }
     for (i, a) in wrappers_a.iter().enumerate() {
         for (j, b) in wrappers_a.iter().enumerate() {
-            assert_eq!(
-                UnchangedSnapshot::value(a) == UnchangedSnapshot::value(b),
-                i == j
-            );
+            assert_eq!((a).same_content(b), i == j);
         }
     }
 }
@@ -167,7 +165,7 @@ fn parser_tokens_module_branches_and_references_are_structural() {
     let token = Parsed::Deferred(DeferredValue::Placeholder(ParserPlaceholder::FnParam {
         name: "value".into(),
     }));
-    assert!(UnchangedSnapshot::value(&token) == UnchangedSnapshot::value(&token.clone()));
+    assert!(token.same_content(&token.clone()));
     let branch = |prefix: &str| {
         Parsed::Deferred(DeferredValue::ModuleIf(Box::new(
             crate::parser::DeferredValueIf::new(
@@ -177,25 +175,23 @@ fn parser_tokens_module_branches_and_references_are_structural() {
             ),
         )))
     };
-    assert!(UnchangedSnapshot::value(&branch("a-")) == UnchangedSnapshot::value(&branch("a-")));
-    assert!(UnchangedSnapshot::value(&branch("a-")) != UnchangedSnapshot::value(&branch("b-")));
+    assert!(branch("a-").same_content(&branch("a-")));
+    assert!(!branch("a-").same_content(&branch("b-")));
 
     let path = |name: &str| {
         Parsed::Deferred(DeferredValue::ResourceRef {
             path: super::super::AccessPath::new("source", name),
         })
     };
-    assert!(UnchangedSnapshot::value(&path("name")) == UnchangedSnapshot::value(&path("name")));
-    assert!(
-        UnchangedSnapshot::value(&path("name")) != UnchangedSnapshot::value(&path("identifier"))
-    );
+    assert!(path("name").same_content(&path("name")));
+    assert!(!path("name").same_content(&path("identifier")));
     let binding = Parsed::Deferred(DeferredValue::BindingRef {
         binding: "source".into(),
     });
-    assert!(UnchangedSnapshot::value(&binding) == UnchangedSnapshot::value(&binding.clone()));
+    assert!(binding.same_content(&binding.clone()));
     let slot: Value<crate::resource::LoopSlot> =
         Value::Deferred(DeferredValue::Placeholder(crate::resource::LoopSlot::Value));
-    assert!(UnchangedSnapshot::value(&slot) == UnchangedSnapshot::value(&slot.clone()));
+    assert!(slot.same_content(&slot.clone()));
 }
 
 #[test]
@@ -233,9 +229,9 @@ fn resolved_function_calls_compare_names_and_arguments_ignoring_definitions() {
     let changed_bodies = call("identity", "b", "argument-");
     let changed_name = call("other", "a", "argument-");
     let changed_argument = call("identity", "a", "changed-");
-    assert!(UnchangedSnapshot::value(&a) == UnchangedSnapshot::value(&changed_bodies));
-    assert!(UnchangedSnapshot::value(&a) != UnchangedSnapshot::value(&changed_name));
-    assert!(UnchangedSnapshot::value(&a) != UnchangedSnapshot::value(&changed_argument));
+    assert!(a.same_content(&changed_bodies));
+    assert!(!a.same_content(&changed_name));
+    assert!(!a.same_content(&changed_argument));
 }
 
 #[test]
@@ -263,5 +259,5 @@ fn resolved_function_calls_ignore_source_line() {
             source_line: source_line.into(),
         })
     };
-    assert!(UnchangedSnapshot::value(&call(1)) == UnchangedSnapshot::value(&call(2)));
+    assert!(call(1).same_content(&call(2)));
 }

@@ -1473,7 +1473,7 @@ pub struct UpdatePatch {
 /// A single operation inside an [`UpdatePatch`].
 ///
 /// Mirrors `patch-op` in `wit/types.wit`.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub enum PatchOp {
     /// User added a key that did not previously appear in the desired state.
     Add { key: String, value: Value },
@@ -1484,6 +1484,157 @@ pub enum PatchOp {
     Reassert { key: String, value: Value },
     /// User removed a key that previously appeared in the desired state.
     Remove { key: String },
+}
+
+impl crate::resource::DifferEq for PatchOp {
+    fn differ_eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (
+                Self::Add {
+                    key: left_key,
+                    value: left_value,
+                },
+                Self::Add {
+                    key: right_key,
+                    value: right_value,
+                },
+            ) => {
+                left_key == right_key
+                    && crate::resource::DifferEq::differ_eq(left_value, right_value)
+            }
+            (
+                Self::Replace {
+                    key: left_key,
+                    value: left_value,
+                },
+                Self::Replace {
+                    key: right_key,
+                    value: right_value,
+                },
+            ) => {
+                left_key == right_key
+                    && crate::resource::DifferEq::differ_eq(left_value, right_value)
+            }
+            (
+                Self::Reassert {
+                    key: left_key,
+                    value: left_value,
+                },
+                Self::Reassert {
+                    key: right_key,
+                    value: right_value,
+                },
+            ) => {
+                left_key == right_key
+                    && crate::resource::DifferEq::differ_eq(left_value, right_value)
+            }
+            (Self::Remove { key: left_key }, Self::Remove { key: right_key }) => {
+                left_key == right_key
+            }
+            (
+                Self::Add {
+                    key: _left_key,
+                    value: _left_value,
+                },
+                Self::Replace {
+                    key: _right_key,
+                    value: _right_value,
+                },
+            ) => false,
+            (
+                Self::Add {
+                    key: _left_key,
+                    value: _left_value,
+                },
+                Self::Reassert {
+                    key: _right_key,
+                    value: _right_value,
+                },
+            ) => false,
+            (
+                Self::Add {
+                    key: _left_key,
+                    value: _left_value,
+                },
+                Self::Remove { key: _right_key },
+            ) => false,
+            (
+                Self::Replace {
+                    key: _left_key,
+                    value: _left_value,
+                },
+                Self::Add {
+                    key: _right_key,
+                    value: _right_value,
+                },
+            ) => false,
+            (
+                Self::Replace {
+                    key: _left_key,
+                    value: _left_value,
+                },
+                Self::Reassert {
+                    key: _right_key,
+                    value: _right_value,
+                },
+            ) => false,
+            (
+                Self::Replace {
+                    key: _left_key,
+                    value: _left_value,
+                },
+                Self::Remove { key: _right_key },
+            ) => false,
+            (
+                Self::Reassert {
+                    key: _left_key,
+                    value: _left_value,
+                },
+                Self::Add {
+                    key: _right_key,
+                    value: _right_value,
+                },
+            ) => false,
+            (
+                Self::Reassert {
+                    key: _left_key,
+                    value: _left_value,
+                },
+                Self::Replace {
+                    key: _right_key,
+                    value: _right_value,
+                },
+            ) => false,
+            (
+                Self::Reassert {
+                    key: _left_key,
+                    value: _left_value,
+                },
+                Self::Remove { key: _right_key },
+            ) => false,
+            (
+                Self::Remove { key: _left_key },
+                Self::Add {
+                    key: _right_key,
+                    value: _right_value,
+                },
+            ) => false,
+            (
+                Self::Remove { key: _left_key },
+                Self::Replace {
+                    key: _right_key,
+                    value: _right_value,
+                },
+            ) => false,
+            (
+                Self::Remove { key: _left_key },
+                Self::Reassert {
+                    key: _right_key,
+                    value: _right_value,
+                },
+            ) => false,
+        }
+    }
 }
 
 /// Sending a top-level value would overwrite an ignored write-only leaf whose
@@ -1829,7 +1980,7 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 /// let mut saved = SavedAttrs::new();
 /// saved.insert(ResourceId::with_identity("test.Resource", "example"), BTreeMap::<String, SnapshotValue>::new());
 /// ```
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default)]
 pub struct SavedAttrs(HashMap<ResourceId, BTreeMap<String, crate::resource::SnapshotValue>>);
 
 impl SavedAttrs {
@@ -2493,7 +2644,7 @@ fn hash_provider_view_as_secret(
 /// let persisted: HashMap<ResourceId, PersistedAttributes> = HashMap::new();
 /// let _saved = RawSavedAttrs::from_persisted(persisted);
 /// ```
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default)]
 pub struct RawSavedAttrs {
     attributes: SavedAttrs,
     nested_write_only: HashMap<ResourceId, NestedWriteOnlyRecord>,
@@ -2570,7 +2721,7 @@ impl RawSavedAttrs {
 /// let raw = RawSavedAttrs::default();
 /// requires_lifted(&raw);
 /// ```
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct LiftedSavedAttrs {
     attributes: SavedAttrs,
     nested_write_only: HashMap<ResourceId, NestedWriteOnlyRecord>,
@@ -2617,11 +2768,29 @@ impl LiftedSavedAttrs {
 /// Successful reads and mutations always represent an existing resource and
 /// carry a non-empty provider-assigned identifier. Conversion to generic
 /// [`State`] is centralized in [`AppliedState::into_state_for_writeback`].
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppliedState {
     pub(crate) id: ResourceId,
     pub(crate) identifier: AppliedIdentifier,
     pub(crate) attributes: BTreeMap<String, crate::resource::SnapshotValue>,
+}
+
+impl crate::resource::DifferEq for AppliedState {
+    fn differ_eq(&self, other: &Self) -> bool {
+        let Self {
+            id: left_id,
+            identifier: left_identifier,
+            attributes: left_attributes,
+        } = self;
+        let Self {
+            id: right_id,
+            identifier: right_identifier,
+            attributes: right_attributes,
+        } = other;
+        left_id == right_id
+            && left_identifier == right_identifier
+            && crate::resource::DifferEq::differ_eq(left_attributes, right_attributes)
+    }
 }
 
 impl AppliedState {
@@ -2703,7 +2872,7 @@ impl AppliedState {
 }
 
 /// Result of reading a managed resource by its non-empty provider identifier.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ReadOutcome {
     /// The provider identifier no longer resolves to a resource.
     NotFound { id: ResourceId },
@@ -2789,7 +2958,7 @@ pub struct CreateOutcome<S: TextState = Unbound> {
 }
 
 /// Read-only classification exposed by an opaque [`CreateOutcome`].
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub enum CreateOutcomeKind<S: TextState = Unbound> {
     /// Create completed and the returned state is complete.
     Success { state: AppliedState },
@@ -2808,7 +2977,7 @@ pub struct UpdateOutcome<S: TextState = Unbound> {
 }
 
 /// Read-only classification exposed by an opaque [`UpdateOutcome`].
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(bound(
     serialize = "PartialReadDiagnostic<S>: Serialize",
     deserialize = "PartialReadDiagnostic<S>: Deserialize<'de>"
@@ -2821,6 +2990,45 @@ pub enum UpdateOutcomeKind<S: TextState = Unbound> {
         state: AppliedState,
         diagnostic: PartialReadDiagnostic<S>,
     },
+}
+
+impl<S: TextState + PartialEq> crate::resource::DifferEq for UpdateOutcomeKind<S> {
+    fn differ_eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Success { state: left_state }, Self::Success { state: right_state }) => {
+                crate::resource::DifferEq::differ_eq(left_state, right_state)
+            }
+            (
+                Self::PartialSuccess {
+                    state: left_state,
+                    diagnostic: left_diagnostic,
+                },
+                Self::PartialSuccess {
+                    state: right_state,
+                    diagnostic: right_diagnostic,
+                },
+            ) => {
+                crate::resource::DifferEq::differ_eq(left_state, right_state)
+                    && left_diagnostic == right_diagnostic
+            }
+            (
+                Self::Success { state: _left_state },
+                Self::PartialSuccess {
+                    state: _right_state,
+                    diagnostic: _right_diagnostic,
+                },
+            ) => false,
+            (
+                Self::PartialSuccess {
+                    state: _left_state,
+                    diagnostic: _left_diagnostic,
+                },
+                Self::Success {
+                    state: _right_state,
+                },
+            ) => false,
+        }
+    }
 }
 
 /// Missing attribute names validated before a partial-read reason is consumed.
@@ -2954,6 +3162,36 @@ pub struct FreshPendingCreate<W = PreparedCreateWriteback> {
     sent: Sent,
     poll_after_secs: u32,
     started_at: Timestamp,
+}
+
+impl<W: crate::resource::DifferEq> crate::resource::DifferEq for FreshPendingCreate<W> {
+    fn differ_eq(&self, other: &Self) -> bool {
+        let Self {
+            id: left_id,
+            writeback: left_writeback,
+            token: left_token,
+            progress: left_progress,
+            sent: left_sent,
+            poll_after_secs: left_poll_after_secs,
+            started_at: left_started_at,
+        } = self;
+        let Self {
+            id: right_id,
+            writeback: right_writeback,
+            token: right_token,
+            progress: right_progress,
+            sent: right_sent,
+            poll_after_secs: right_poll_after_secs,
+            started_at: right_started_at,
+        } = other;
+        left_id == right_id
+            && crate::resource::DifferEq::differ_eq(left_writeback, right_writeback)
+            && left_token == right_token
+            && left_progress == right_progress
+            && left_sent == right_sent
+            && left_poll_after_secs == right_poll_after_secs
+            && left_started_at == right_started_at
+    }
 }
 
 impl From<PendingCreate> for FreshPendingCreate<ProviderCreateRecord> {
@@ -3551,6 +3789,19 @@ enum PendingRecord<W> {
     Persisted(PendingEnvelope),
 }
 
+impl<W: crate::resource::DifferEq> crate::resource::DifferEq for PendingRecord<W> {
+    fn differ_eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Fresh(left_0), Self::Fresh(right_0)) => {
+                crate::resource::DifferEq::differ_eq(left_0, right_0)
+            }
+            (Self::Persisted(left_0), Self::Persisted(right_0)) => left_0 == right_0,
+            (Self::Fresh(_left_0), Self::Persisted(_right_0)) => false,
+            (Self::Persisted(_left_0), Self::Fresh(_right_0)) => false,
+        }
+    }
+}
+
 /// Exhaustive borrowed view of how an in-flight create entered this process.
 pub enum InFlightPersistence<'a, W = PreparedCreateWriteback> {
     /// Produced by a provider call in this process and not encoded yet.
@@ -3596,26 +3847,24 @@ pub struct InFlightCreate<W = PreparedCreateWriteback> {
     pub(crate) dependency_bindings: Box<crate::resource::PersistedDestroyDependencies>,
 }
 
-// Provider fixtures compare all continuation metadata across provider and host
-// stages. Only the host stage carries desired values.
-#[cfg(any(test, feature = "test-utils"))]
-impl PartialEq<InFlightCreate> for InFlightCreate<ProviderCreateRecord> {
-    fn eq(&self, other: &InFlightCreate) -> bool {
-        self.id == other.id
-            && self.started_at == other.started_at
-            && self.dependency_bindings == other.dependency_bindings
-            && match (&self.pending, &other.pending) {
-                (PendingRecord::Fresh(left), PendingRecord::Fresh(right)) => {
-                    left.id == right.id
-                        && left.token == right.token
-                        && left.progress == right.progress
-                        && left.sent == right.sent
-                        && left.poll_after_secs == right.poll_after_secs
-                        && left.started_at == right.started_at
-                }
-                (PendingRecord::Persisted(left), PendingRecord::Persisted(right)) => left == right,
-                _ => false,
-            }
+impl<W: crate::resource::DifferEq> crate::resource::DifferEq for InFlightCreate<W> {
+    fn differ_eq(&self, other: &Self) -> bool {
+        let Self {
+            id: left_id,
+            pending: left_pending,
+            started_at: left_started_at,
+            dependency_bindings: left_dependency_bindings,
+        } = self;
+        let Self {
+            id: right_id,
+            pending: right_pending,
+            started_at: right_started_at,
+            dependency_bindings: right_dependency_bindings,
+        } = other;
+        left_id == right_id
+            && crate::resource::DifferEq::differ_eq(left_pending, right_pending)
+            && left_started_at == right_started_at
+            && left_dependency_bindings == right_dependency_bindings
     }
 }
 
@@ -3806,6 +4055,13 @@ impl<W> InFlightCreate<W> {
 
     fn into_provider_record(self) -> InFlightCreate<ProviderCreateRecord> {
         self.map_writeback(|_| ProviderCreateRecord)
+    }
+
+    /// Erase host writeback while retaining continuation metadata for tests.
+    #[cfg(any(test, feature = "test-utils"))]
+    #[doc(hidden)]
+    pub fn into_provider_record_for_test(self) -> InFlightCreate<ProviderCreateRecord> {
+        self.into_provider_record()
     }
 
     /// Convert a continuation produced by a native provider or host adapter
@@ -6837,7 +7093,7 @@ pub fn ready_noop<'a, S: TextState>() -> BoxFuture<'a, ProviderResult<(), S>> {
 ///     states.insert(id.clone(), State::not_found(id));
 /// }
 /// ```
-#[derive(Debug, PartialEq)]
+#[derive(Debug)]
 pub struct StateTransformMap(HashMap<ResourceId, SnapshotState>);
 
 impl StateTransformMap {
@@ -12155,7 +12411,7 @@ mod tests {
                 .missing_attributes(),
             &BTreeSet::from(["computed".to_string()])
         );
-        assert_eq!(
+        crate::assert_differ_eq!(
             state.attributes.get("arn"),
             Some(&(Value::Concrete(ConcreteValue::String("known-arn".into()))).to_snapshot())
         );
@@ -12392,14 +12648,14 @@ mod tests {
         )
         .expect("marker-shaped strings are ordinary persisted values");
         let plain = Value::Concrete(ConcreteValue::String(marker.clone().into()));
-        assert_eq!(persisted.get("token"), Some((plain.clone()).to_snapshot()));
+        crate::assert_differ_eq!(persisted.get("token"), Some((plain.clone()).to_snapshot()));
 
         let persisted = PersistedAttributes::from_encoded(
             serde_json::from_value::<BTreeMap<String, serde_json::Value>>(encoded)
                 .expect("attribute object"),
         )
         .expect("state row decode");
-        assert_eq!(persisted.get("token"), Some((plain).to_snapshot()));
+        crate::assert_differ_eq!(persisted.get("token"), Some((plain).to_snapshot()));
     }
 
     #[test]
@@ -12524,7 +12780,7 @@ mod tests {
         let guest = PersistedAttributes::from_typed_persisted_wire_values(wire_values)
             .expect("guest must reconstruct host-decoded saved attributes");
 
-        assert_eq!(guest.to_values(), expected);
+        crate::assert_differ_eq!(guest.to_values(), expected);
     }
 
     #[test]
@@ -12541,7 +12797,7 @@ mod tests {
         )]))
         .expect("typed persisted wire values must encode");
 
-        assert_eq!(guest.get("token"), Some(typed));
+        crate::assert_differ_eq!(guest.get("token"), Some(typed));
         assert_eq!(
             guest.encoded_value("token").map(PersistedValue::as_json),
             Some(&serde_json::json!({ "$secret": digest })),
@@ -12931,7 +13187,7 @@ mod tests {
                 .unwrap(),
         );
         merge_default_tags(&config, &mut resources, &registry).unwrap();
-        assert_eq!(
+        crate::assert_differ_eq!(
             resources[0].get_attr("tags"),
             Some(&Value::Concrete(ConcreteValue::Map(tags)))
         );
@@ -13039,7 +13295,7 @@ mod tests {
         let error = merge_default_tags(&config, &mut resources, &registry)
             .expect_err("unresolved defaults must not be silently omitted");
         assert!(error.detail().cause().is_some());
-        assert_eq!(
+        crate::assert_differ_eq!(
             resources[0].get_attr("tags"),
             None,
             "failure must be atomic"
@@ -13190,8 +13446,9 @@ mod tests {
 
         merge_default_tags(&config, &mut resources, &registry).unwrap();
 
-        assert_eq!(
-            resources[0], before_remerge,
+        crate::assert_differ_eq!(
+            resources[0],
+            before_remerge,
             "re-merging the same defaults must not overwrite rehydrated values, remove tags, or change provenance"
         );
 
@@ -13214,8 +13471,9 @@ mod tests {
         merge_default_tags(&config, &mut resources, &registry).expect_err(
             "unresolved defaults cannot cross provider-config knownness, even on remerge",
         );
-        assert_eq!(
-            resources[0], before_remerge,
+        crate::assert_differ_eq!(
+            resources[0],
+            before_remerge,
             "failed remerge must be atomic"
         );
         config.default_tags.insert(
@@ -13230,19 +13488,19 @@ mod tests {
         let Some(Value::Concrete(ConcreteValue::Map(tags))) = resources[0].get_attr("tags") else {
             panic!("merged tags must remain a concrete map");
         };
-        assert_eq!(
+        crate::assert_differ_eq!(
             tags.get("ManagedBy"),
             Some(&Value::Concrete(ConcreteValue::String(
                 "rehydrated-carina".into()
             ))),
             "a remerged default must not overwrite its existing tag"
         );
-        assert_eq!(
+        crate::assert_differ_eq!(
             tags.get("Name"),
             Some(&Value::Concrete(ConcreteValue::String("example".into()))),
             "pre-existing provenance must never cause an authored tag to be removed"
         );
-        assert_eq!(
+        crate::assert_differ_eq!(
             tags.get("Team"),
             Some(&Value::Concrete(ConcreteValue::String("platform".into()))),
             "the valid default keeps the merge loop non-vacuous"
@@ -13362,7 +13620,7 @@ mod tests {
         else {
             panic!("statement must remain a map");
         };
-        assert_eq!(
+        crate::assert_differ_eq!(
             statement["action"],
             Value::Concrete(ConcreteValue::StringList(vec!["s3:GetObject".into()])).to_snapshot(),
             "carina#3740: RawSavedAttrs::lift must apply the shared structural canonicalizer"
@@ -13380,7 +13638,7 @@ mod tests {
 
         let lifted = raw.lift(&widget_status_registry());
 
-        assert_eq!(
+        crate::assert_differ_eq!(
             lifted.get(&id).unwrap()["provider_extension"],
             (original).to_snapshot(),
             "carina#3740: a saved attribute absent from a known resource schema must pass through"
@@ -13398,7 +13656,7 @@ mod tests {
 
         let lifted = raw.lift(&widget_status_registry());
 
-        assert_eq!(
+        crate::assert_differ_eq!(
             lifted.get(&id).unwrap()["status"],
             (original).to_snapshot(),
             "carina#3740: a saved entry whose resource type is absent from the registry must be skipped"
@@ -13464,7 +13722,7 @@ mod tests {
             pairs
         };
 
-        assert_eq!(
+        crate::assert_differ_eq!(
             sorted_pairs(once.get(&id).unwrap()),
             sorted_pairs(twice.get(&id).unwrap()),
             "carina#3740: applying RawSavedAttrs::lift twice must reach the same fixpoint"
@@ -13518,8 +13776,9 @@ mod tests {
         else {
             panic!("config must remain a map");
         };
-        assert_eq!(
-            config["password"], secret_hash,
+        crate::assert_differ_eq!(
+            config["password"],
+            secret_hash,
             "carina#3740: a persisted secret hash is an opaque scalar sentinel, never a list"
         );
     }
@@ -14091,7 +14350,7 @@ mod tests {
         let success = success.into_host_for_test();
         assert_eq!(success.diagnostic(), None);
         assert_eq!(success.identifier().as_str(), "mock-id");
-        assert_eq!(success.into_state_for_writeback(), expected);
+        crate::assert_differ_eq!(success.into_state_for_writeback(), expected);
 
         let partial = CreateOutcome::partial_success(
             state.clone(),
@@ -14200,7 +14459,7 @@ mod tests {
     #[test]
     fn applied_state_rejects_empty_identifier() {
         let id = ResourceId::with_identity("test", "example");
-        assert_eq!(
+        crate::assert_differ_eq!(
             AppliedState::new(id, "", HashMap::new()),
             Err(EmptyAppliedIdentifier)
         );
@@ -14288,7 +14547,7 @@ mod tests {
         let host_outcome = UpdateOutcome::from_host_completion(completed);
         assert_eq!(host_outcome.read_back_end(), ReadBackEnd::HostDeadline);
 
-        assert_eq!(
+        crate::assert_differ_eq!(
             host_outcome.kind(),
             &provider_kind,
             "host provenance does not change the provider-reported outcome kind",
@@ -14428,13 +14687,13 @@ mod tests {
 
         let state = provider.read_data_source(&resource).await.unwrap();
         assert!(state.exists);
-        assert_eq!(
+        crate::assert_differ_eq!(
             state.attributes.get("identity_store_id"),
             Some(&Value::Concrete(ConcreteValue::String(
                 "d-9567916d09".into()
             )))
         );
-        assert_eq!(
+        crate::assert_differ_eq!(
             state.attributes.get("user_name"),
             Some(&Value::Concrete(ConcreteValue::String(
                 "gosukenator@gmail.com".into()
@@ -14456,7 +14715,7 @@ mod tests {
         let resource = ready_data_source_for_test(resource);
         let state = provider.read_data_source(&resource).await.unwrap();
         assert!(state.exists);
-        assert_eq!(
+        crate::assert_differ_eq!(
             state.attributes.get("user_name"),
             Some(&Value::Concrete(ConcreteValue::String("x".into())))
         );
@@ -14478,7 +14737,7 @@ mod tests {
         let resource = ready_data_source_for_test(resource);
         let state = router.read_data_source(&resource).await.unwrap();
         assert!(state.exists);
-        assert_eq!(
+        crate::assert_differ_eq!(
             state.attributes.get("user_name"),
             Some(&Value::Concrete(ConcreteValue::String("x".into())))
         );
@@ -15441,7 +15700,7 @@ mod tests {
         ));
         let c = by_key["c"];
         assert!(matches!(c, PatchOp::Remove { .. }));
-        assert_eq!(c.sent_value(), None);
+        crate::assert_differ_eq!(c.sent_value(), None);
     }
 
     #[test]
@@ -15692,7 +15951,7 @@ mod tests {
             .expect("apply must accept the same patch")
             .to_patch();
 
-        assert_eq!(planned.ops, applied.ops);
+        crate::assert_differ_eq!(planned.ops, applied.ops);
     }
 
     #[test]
@@ -15751,8 +16010,8 @@ mod tests {
         let Value::Concrete(ConcreteValue::Map(config)) = value else {
             panic!("expected config map")
         };
-        assert_eq!(config["version"], patch_test_value("external"));
-        assert_eq!(config["memory"], Value::Concrete(ConcreteValue::Int(256)));
+        crate::assert_differ_eq!(config["version"], patch_test_value("external"));
+        crate::assert_differ_eq!(config["memory"], Value::Concrete(ConcreteValue::Int(256)));
 
         let absent: State = State::existing(from.id.clone(), HashMap::new());
         let added = build_update_patch(&["config".into()], &to, &absent, schema.as_schema())
@@ -15901,7 +16160,7 @@ mod tests {
                 PatchOp::Reassert { key: reasserted, value },
             ] if changed == "description"
                 && reasserted == "default_actions"
-                && value == &provider_ready_actions
+                && crate::resource::DifferEq::differ_eq(&(value), &(&provider_ready_actions))
         ));
     }
 
@@ -15964,11 +16223,11 @@ mod tests {
         ));
         assert!(matches!(
             &patch.ops[1],
-            PatchOp::Reassert { key, value } if key == "token_a" && value == &patch_test_value("token-a")
+            PatchOp::Reassert { key, value } if key == "token_a" && crate::resource::DifferEq::differ_eq(&(value), &(&patch_test_value("token-a")))
         ));
         assert!(matches!(
             &patch.ops[2],
-            PatchOp::Reassert { key, value } if key == "token_b" && value == &patch_test_value("token-b")
+            PatchOp::Reassert { key, value } if key == "token_b" && crate::resource::DifferEq::differ_eq(&(value), &(&patch_test_value("token-b")))
         ));
         assert_eq!(patch.ops.len(), 3);
     }
@@ -16386,7 +16645,7 @@ mod tests {
             .await
             .unwrap()
             .into_state();
-        assert_eq!(
+        crate::assert_differ_eq!(
             state.attributes.get("tag"),
             Some(&(Value::Concrete(ConcreteValue::String("default".into()))).to_snapshot()),
             "resources without provider_instance must route to the kind's default instance"
@@ -16398,7 +16657,7 @@ mod tests {
             .await
             .unwrap()
             .into_state();
-        assert_eq!(
+        crate::assert_differ_eq!(
             state.attributes.get("tag"),
             Some(&(Value::Concrete(ConcreteValue::String("us".into()))).to_snapshot()),
             "resources tagged with binding=Some('us') must route to that named instance"
@@ -16905,7 +17164,7 @@ mod tests {
                 .into_provider_resource(),
         ];
         ext.normalize_desired(&mut resources).await.unwrap();
-        assert_eq!(
+        crate::assert_differ_eq!(
             resources[0].get_attr("key"),
             Some(&Value::Concrete(ConcreteValue::String(
                 "normalized:value".into()
@@ -16929,7 +17188,7 @@ mod tests {
         ext.hydrate_read_state(&mut states, saved.as_provider_saved_attrs())
             .await
             .unwrap();
-        assert_eq!(
+        crate::assert_differ_eq!(
             states.get(&id).unwrap().attributes.get("restored"),
             Some(&(Value::Concrete(ConcreteValue::String("data".into()))).to_snapshot())
         );
@@ -17081,11 +17340,11 @@ mod tests {
             .with_attribute("pending", pending.clone());
         let mut resources = vec![resource.into_provider_resource()];
         router.normalize_desired(&mut resources).await.unwrap();
-        assert_eq!(
+        crate::assert_differ_eq!(
             resources[0].get_attr("key"),
             Some(&Value::Concrete(ConcreteValue::String("norm:val".into())))
         );
-        assert_eq!(resources[0].get_attr("peer"), Some(&peer_ref));
+        crate::assert_differ_eq!(resources[0].get_attr("peer"), Some(&peer_ref));
         assert!(matches!(
             resources[0].get_attr("pending"),
             Some(crate::resource::Value::Deferred(

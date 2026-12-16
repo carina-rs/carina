@@ -16,6 +16,7 @@ use super::{ParserProviderConfig as ProviderConfig, ParserWaitBinding as WaitBin
 use super::{ProviderContext, Rule};
 use crate::eval_value::{EvalValue, UnexpandedStructuralHandle, UnexpandedStructuralHandleKind};
 use crate::parser::ParseErrorLeaf;
+use crate::resource::SameContent;
 use crate::resource::{
     DiagnosticSourceSpan, ModuleSource, ParserPlaceholder, RelativeBindingName,
     Resource as GenericResource, ResourceId, Value as GenericValue,
@@ -779,7 +780,7 @@ impl<'cfg, Source: EvaluationSource> ParseContext<'cfg, Source> {
     pub(super) fn record_pending_function_type_check(&self, mut check: PendingFunctionTypeCheck) {
         check.evaluation = self.evaluation_scopes.capture(check.evaluation);
         let mut checks = self.pending_function_type_checks.borrow_mut();
-        if !checks.contains(&check) {
+        if !checks.iter().any(|c| c.same_content(&check)) {
             checks.push(check);
         }
     }

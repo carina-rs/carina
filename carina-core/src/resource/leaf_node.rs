@@ -45,10 +45,25 @@ use super::{DataSource, GraphNode, LiveComposition, Resource, ResourceId};
 /// [`TryFrom<GraphNode>`](#impl-TryFrom<GraphNode>-for-LeafNode) (for
 /// a single node where the caller wants to handle the composition
 /// case) or [`expand_to_leaves`] (to drop compositions in bulk).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub enum LeafNode {
     Resource(Resource),
     DataSource(DataSource),
+}
+
+impl crate::resource::DifferEq for LeafNode {
+    fn differ_eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Resource(left_0), Self::Resource(right_0)) => {
+                crate::resource::DifferEq::differ_eq(left_0, right_0)
+            }
+            (Self::DataSource(left_0), Self::DataSource(right_0)) => {
+                crate::resource::DifferEq::differ_eq(left_0, right_0)
+            }
+            (Self::Resource(_left_0), Self::DataSource(_right_0)) => false,
+            (Self::DataSource(_left_0), Self::Resource(_right_0)) => false,
+        }
+    }
 }
 
 impl LeafNode {
@@ -121,7 +136,7 @@ impl From<LeafNode> for GraphNode {
 /// A `GraphNode` was a `LiveComposition`, so it cannot become a `LeafNode`.
 ///
 /// Returned by [`TryFrom<GraphNode> for LeafNode`].
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct CompositionNotALeaf(pub LiveComposition);
 
 impl TryFrom<GraphNode> for LeafNode {
@@ -244,7 +259,7 @@ mod tests {
         let leaf: LeafNode = sample_resource().into();
         let node: GraphNode = leaf.clone().into();
         let back: LeafNode = LeafNode::try_from(node).expect("round-trips");
-        assert_eq!(leaf, back);
+        crate::assert_differ_eq!(leaf, back);
     }
 
     /// LiveComposition cannot be constructed as a `LeafNode`. Pinning this

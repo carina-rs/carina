@@ -4,11 +4,11 @@ use crate::parser::retained::{
     JudgedExpr, JudgedSlot, MissingEvidence, ProjectionGeneration, ValidationProjection,
 };
 use crate::resource::ParserPlaceholder;
+use crate::resource::SameContent;
 use crate::resource::knowledge::{
     Classification, ClassificationStage, KnowledgeContext, KnowledgeError,
     collect_classified_attributes,
 };
-use crate::resource::unchanged::UnchangedSnapshot;
 use indexmap::IndexMap;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -494,9 +494,7 @@ impl<B: BindingAddress> ResourceAttributeInputs<B> {
                         }
                         None => Some(value),
                     };
-                    if slot.projection().map(UnchangedSnapshot::value)
-                        != source.map(UnchangedSnapshot::value)
-                    {
+                    if !slot.projection().same_content(&source) {
                         return Err(MissingEvidence::new("resource slot/projection pairing"));
                     }
                     slot.cursor()?;
@@ -706,8 +704,7 @@ impl<B: BindingAddress> ResourceAttributeInputs<B> {
             let Some(value) = values.get(name) else {
                 continue;
             };
-            if input.value().map(UnchangedSnapshot::value) == Some(UnchangedSnapshot::value(value))
-            {
+            if input.value().same_content(&Some(value)) {
                 continue;
             }
             let stored = match input {
@@ -1192,9 +1189,9 @@ pub(super) fn with_classified_inputs<B: BindingAddress, R>(
         .filter_map(|(name, proof)| {
             dispatch(proof, session)
                 .filter(|value| {
-                    inputs.value(name).is_some_and(|source| {
-                        UnchangedSnapshot::value(source) != UnchangedSnapshot::value(value)
-                    })
+                    inputs
+                        .value(name)
+                        .is_some_and(|source| !source.same_content(value))
                 })
                 .map(|value| (name.clone(), value))
         })

@@ -320,8 +320,8 @@ async fn apply_resolution_excludes_normalization_only_resource_attributes() {
     assert_eq!(result.success_count, 2);
     let requests = provider.captured_create_resources();
     assert_eq!(requests.len(), 2);
-    assert_eq!(requests[1].get_attr("tags"), Some(&normalized_tags()));
-    assert_eq!(requests[1].get_attr("runtime"), Some(&text("resolved")));
+    crate::assert_differ_eq!(requests[1].get_attr("tags"), Some(&normalized_tags()));
+    crate::assert_differ_eq!(requests[1].get_attr("runtime"), Some(&text("resolved")));
 }
 
 #[tokio::test]
@@ -399,8 +399,8 @@ async fn apply_resolution_excludes_normalization_only_data_source_attributes() {
     assert_eq!(result.success_count, 2);
     let requests = provider.captured_data_source_reads();
     assert_eq!(requests.len(), 1);
-    assert_eq!(requests[0].get_attr("tags"), Some(&normalized_tags()));
-    assert_eq!(requests[0].get_attr("runtime"), Some(&text("resolved")));
+    crate::assert_differ_eq!(requests[0].get_attr("tags"), Some(&normalized_tags()));
+    crate::assert_differ_eq!(requests[0].get_attr("runtime"), Some(&text("resolved")));
 }
 
 #[tokio::test]
@@ -526,7 +526,7 @@ async fn review1_deferred_final_admission(replace: bool) {
         assert_eq!(result.failure_count(), 1, "{:?}", observer.events());
         assert!(provider.calls().is_empty(), "{:?}", provider.calls());
         assert!(result.successfully_deleted.is_empty());
-        assert_eq!(result.managed_current, current);
+        crate::assert_differ_eq!(result.managed_current, current);
         let message = format!("{:?}", observer.events());
         assert!(
             message.contains("value") && message.contains("normaliz"),

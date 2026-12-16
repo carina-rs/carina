@@ -298,16 +298,44 @@ impl ExpressionLocation {
 /// use carina_core::parser::retained::ExprValue;
 /// fn discard_authorship(expression: ExprValue) { let _ = expression.payload; }
 /// ```
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct ExprValue<P: ValueKind = ParserPlaceholder, B: BindingAddress = RelativeBindingName> {
     authored: Arc<AuthoredExpr<P, B>>,
     payload: Projection<P, B>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+impl<P: ValueKind, B: BindingAddress> crate::resource::DifferEq for ExprValue<P, B> {
+    fn differ_eq(&self, other: &Self) -> bool {
+        let Self {
+            authored: left_authored,
+            payload: left_payload,
+        } = self;
+        let Self {
+            authored: right_authored,
+            payload: right_payload,
+        } = other;
+        crate::resource::DifferEq::differ_eq(left_authored, right_authored)
+            && crate::resource::DifferEq::differ_eq(left_payload, right_payload)
+    }
+}
+
+#[derive(Debug, Clone)]
 enum Projection<P: ValueKind, B: BindingAddress> {
     Pending,
     Value(Value<P, B>),
+}
+
+impl<P: ValueKind, B: BindingAddress> crate::resource::DifferEq for Projection<P, B> {
+    fn differ_eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Pending, Self::Pending) => true,
+            (Self::Value(left_0), Self::Value(right_0)) => {
+                crate::resource::DifferEq::differ_eq(left_0, right_0)
+            }
+            (Self::Pending, Self::Value(_right_0)) => false,
+            (Self::Value(_left_0), Self::Pending) => false,
+        }
+    }
 }
 
 impl<P: ValueKind, B: BindingAddress> Projection<P, B> {
@@ -333,6 +361,42 @@ struct AuthoredExpr<P: ValueKind, B: BindingAddress> {
     first_conversion: Option<Arc<ConversionSite>>,
     parse_ownership: ParseOwnership,
     children: Vec<ExprValue<P, B>>,
+}
+
+impl<P: ValueKind, B: BindingAddress> crate::resource::DifferEq for AuthoredExpr<P, B> {
+    fn differ_eq(&self, other: &Self) -> bool {
+        let Self {
+            id: _left_id,
+            definition_use: _left_definition_use,
+            location: left_location,
+            kind: left_kind,
+            roles: _left_roles,
+            pipe_call: _left_pipe_call,
+            module_arguments: _left_module_arguments,
+            module_output: _left_module_output,
+            operator_location: _left_operator_location,
+            first_conversion: _left_first_conversion,
+            parse_ownership: _left_parse_ownership,
+            children: left_children,
+        } = self;
+        let Self {
+            id: _right_id,
+            definition_use: _right_definition_use,
+            location: right_location,
+            kind: right_kind,
+            roles: _right_roles,
+            pipe_call: _right_pipe_call,
+            module_arguments: _right_module_arguments,
+            module_output: _right_module_output,
+            operator_location: _right_operator_location,
+            first_conversion: _right_first_conversion,
+            parse_ownership: _right_parse_ownership,
+            children: right_children,
+        } = other;
+        left_location == right_location
+            && left_kind == right_kind
+            && crate::resource::DifferEq::differ_eq(left_children, right_children)
+    }
 }
 
 // Drain the last-owned syntax edges on the heap. Shared nodes are left for
@@ -585,13 +649,6 @@ type AuthoredNodes<B> =
 
 // Syntax equality predates identity. Keep its existing semantics for callers
 // comparing parser output; admission uses NodeId explicitly.
-impl<P: ValueKind, B: BindingAddress> PartialEq for AuthoredExpr<P, B> {
-    fn eq(&self, other: &Self) -> bool {
-        self.location == other.location
-            && self.kind == other.kind
-            && self.children == other.children
-    }
-}
 
 impl<P: ValueKind, B: BindingAddress> std::fmt::Debug for AuthoredExpr<P, B> {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -865,7 +922,7 @@ impl<P: ValueKind, B: BindingAddress> ExprValue<P, B> {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub(crate) struct SinkExpression {
     expression: ExprValue,
     payload: crate::eval_value::ParsedSinkValue,
@@ -1045,28 +1102,38 @@ pub struct Expressions<B: BindingAddress = RelativeBindingName> {
         Arc<IndexMap<(ExpressionInstance, NodeId), super::context::FunctionBodyLoopHandle<B>>>,
 }
 
-impl<B: BindingAddress> PartialEq for Expressions<B> {
-    fn eq(&self, other: &Self) -> bool {
-        // Captures, projection caches and template admission metadata are
-        // transient authority rather than expression value semantics.
+impl<B: BindingAddress> crate::resource::DifferEq for Expressions<B> {
+    fn differ_eq(&self, other: &Self) -> bool {
         let Self {
-            roots,
-            definitions,
-            binding_names,
-            report,
-            arguments,
-            instance,
-            captures: _,
-            projections: _,
-            template_placements: _,
-            body_loop_handles: _,
+            roots: left_roots,
+            definitions: left_definitions,
+            binding_names: left_binding_names,
+            report: left_report,
+            arguments: left_arguments,
+            instance: left_instance,
+            captures: _left_captures,
+            projections: _left_projections,
+            template_placements: _left_template_placements,
+            body_loop_handles: _left_body_loop_handles,
         } = self;
-        roots == &other.roots
-            && definitions == &other.definitions
-            && binding_names == &other.binding_names
-            && report == &other.report
-            && arguments == &other.arguments
-            && instance == &other.instance
+        let Self {
+            roots: right_roots,
+            definitions: right_definitions,
+            binding_names: right_binding_names,
+            report: right_report,
+            arguments: right_arguments,
+            instance: right_instance,
+            captures: _right_captures,
+            projections: _right_projections,
+            template_placements: _right_template_placements,
+            body_loop_handles: _right_body_loop_handles,
+        } = other;
+        crate::resource::DifferEq::differ_eq(left_roots, right_roots)
+            && crate::resource::DifferEq::differ_eq(left_definitions, right_definitions)
+            && left_binding_names == right_binding_names
+            && left_report == right_report
+            && left_arguments == right_arguments
+            && left_instance == right_instance
     }
 }
 

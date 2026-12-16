@@ -317,7 +317,7 @@ mod tests {
             )
             .unwrap_or_else(|error| panic!("failed to parse {literal}: {error}"));
 
-            assert_eq!(
+            crate::assert_differ_eq!(
                 parsed
                     .variables
                     .get("rendered")

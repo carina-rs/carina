@@ -1328,7 +1328,7 @@ fn module_instances(condition: &str, rejudge: bool) {
             .iter()
             .map(|resource| {
                 let slot = resource.authored_slots.get("input").unwrap();
-                assert_eq!(slot.projection(), Some(&resource.attributes["input"]));
+                crate::assert_differ_eq!(slot.projection(), Some(&resource.attributes["input"]));
                 let usage = slot.cursor().unwrap();
                 (
                     usage.node().node_id(),
@@ -1497,7 +1497,7 @@ fn seam_directory_replacement_keeps_reference_root_and_covers_descendants() {
         .find(|resource| resource.id().resource_type == "Test")
         .unwrap();
     let slot = resource.authored_slot("input").unwrap();
-    assert_eq!(slot.projection(), Some(&resource.attributes()["input"]));
+    crate::assert_differ_eq!(slot.projection(), Some(&resource.attributes()["input"]));
     let proof = slot
         .projection()
         .unwrap()
@@ -1694,7 +1694,7 @@ fn seam_deferred_loop_substitution_rebuilds_the_whole_slot() {
     assert_eq!(children.len(), 2);
     for resource in &children {
         let slot = resource.authored_slots.get("input").unwrap();
-        assert_eq!(
+        crate::assert_differ_eq!(
             slot.projection(),
             Some(&resource.attributes["input"].clone().into_placeholder_type())
         );
@@ -1724,7 +1724,7 @@ fn seam_identity_metadata_preserves_existing_syntax_equality() {
         .clone();
     // Preserve the pre-existing provider-authority pairing while comparing syntax.
     right.report = left.report.clone();
-    assert_eq!(left, &right);
+    crate::assert_differ_eq!(left, &right);
     let schemas = SchemaRegistry::new();
     let catalog = ProviderContext::new(crate::EnvironmentSnapshot::empty());
     let left = judge_expressions(
@@ -2111,7 +2111,7 @@ fn seam_directory_replacement_transports_canonical_block_slots() {
         replacement.clone(),
     )]));
     let slot = slots.get("items").unwrap();
-    assert_eq!(slot.projection(), Some(&replacement));
+    crate::assert_differ_eq!(slot.projection(), Some(&replacement));
     assert_ne!(slot.generation(), generation);
     assert!(slot.cursor().is_err());
 }
@@ -2195,7 +2195,7 @@ fn review_seam_instantiated_materialized_slot_has_a_current_judgement() {
     let slot = instance.authored_slots.get("input").unwrap();
     assert_ne!(slot.instance(), original.instance());
     assert_ne!(slot.generation(), original.generation());
-    assert_eq!(slot.projection(), original.projection());
+    crate::assert_differ_eq!(slot.projection(), original.projection());
     assert!(
         slot.cursor().is_ok(),
         "identity-only instantiation retains the current source judgement"

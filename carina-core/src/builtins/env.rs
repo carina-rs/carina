@@ -74,7 +74,7 @@ mod tests {
             "captured".into(),
         )]));
         let args = [Value::Concrete(ConcreteValue::String("VARIABLE".into()))];
-        assert_eq!(
+        crate::assert_differ_eq!(
             crate::builtins::evaluate_builtin_to_value(
                 "env",
                 &(args)
@@ -108,7 +108,7 @@ mod tests {
                     )]));
                     let args = [Value::Concrete(ConcreteValue::String("SHARED_NAME".into()))];
                     let value = evaluate_builtin("env", &args, &config).unwrap();
-                    assert_eq!(
+                    crate::assert_differ_eq!(
                         value,
                         Value::Concrete(ConcreteValue::String(expected.into()))
                     );
@@ -154,7 +154,7 @@ mod tests {
             var_name.to_string().into(),
         ))];
         let result = evaluate_builtin("env", &args, &config).unwrap();
-        assert_eq!(
+        crate::assert_differ_eq!(
             result,
             Value::Concrete(ConcreteValue::String("hello_world".into()))
         );
@@ -268,7 +268,7 @@ mod tests {
             var_name.to_string().into(),
         ))];
         let result = evaluate_builtin("env", &args, &config).unwrap();
-        assert_eq!(result, Value::Concrete(ConcreteValue::String("".into())));
+        crate::assert_differ_eq!(result, Value::Concrete(ConcreteValue::String("".into())));
     }
 
     #[test]

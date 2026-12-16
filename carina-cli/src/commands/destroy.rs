@@ -2601,7 +2601,7 @@ mod tests {
         .await
         .expect("destroy must construct the provider from resolved upstream attributes");
 
-        assert_eq!(
+        carina_core::assert_differ_eq!(
             *received_role_arn.lock().unwrap(),
             Some(Value::Concrete(ConcreteValue::String(
                 "arn:aws:iam::123456789012:role/upstream".into()

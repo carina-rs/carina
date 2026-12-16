@@ -254,7 +254,7 @@ impl UnexpandedStructuralHandleKind {
 /// reference flows through a computed expression. The fixed-point pass either
 /// resolves it to ordinary value data or rejects it once the referenced name
 /// is known to be a structural handle.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub(crate) enum UnexpandedStructuralHandleMetadata<B: BindingAddress = RelativeBindingName> {
     Handle {
         access_base: Option<Value<B>>,
@@ -265,6 +265,72 @@ pub(crate) enum UnexpandedStructuralHandleMetadata<B: BindingAddress = RelativeB
     /// preserves every operand for the directory fixed point without making
     /// the scalar result itself look like a handle alias.
     ExpressionOperands(Vec<UnexpandedStructuralHandleMetadata<B>>),
+}
+
+impl<B: BindingAddress> crate::resource::SameContent for UnexpandedStructuralHandleMetadata<B> {
+    fn same_content(&self, other: &Self) -> bool {
+        match (self, other) {
+            (
+                Self::Handle {
+                    access_base: left_access_base,
+                },
+                Self::Handle {
+                    access_base: right_access_base,
+                },
+            ) => crate::resource::SameContent::same_content(left_access_base, right_access_base),
+            (Self::List(left_0), Self::List(right_0)) => {
+                crate::resource::SameContent::same_content(left_0, right_0)
+            }
+            (Self::Map(left_0), Self::Map(right_0)) => {
+                crate::resource::SameContent::same_content(left_0, right_0)
+            }
+            (Self::ExpressionOperands(left_0), Self::ExpressionOperands(right_0)) => {
+                crate::resource::SameContent::same_content(left_0, right_0)
+            }
+            (
+                Self::Handle {
+                    access_base: _left_access_base,
+                },
+                Self::List(_right_0),
+            ) => false,
+            (
+                Self::Handle {
+                    access_base: _left_access_base,
+                },
+                Self::Map(_right_0),
+            ) => false,
+            (
+                Self::Handle {
+                    access_base: _left_access_base,
+                },
+                Self::ExpressionOperands(_right_0),
+            ) => false,
+            (
+                Self::List(_left_0),
+                Self::Handle {
+                    access_base: _right_access_base,
+                },
+            ) => false,
+            (Self::List(_left_0), Self::Map(_right_0)) => false,
+            (Self::List(_left_0), Self::ExpressionOperands(_right_0)) => false,
+            (
+                Self::Map(_left_0),
+                Self::Handle {
+                    access_base: _right_access_base,
+                },
+            ) => false,
+            (Self::Map(_left_0), Self::List(_right_0)) => false,
+            (Self::Map(_left_0), Self::ExpressionOperands(_right_0)) => false,
+            (
+                Self::ExpressionOperands(_left_0),
+                Self::Handle {
+                    access_base: _right_access_base,
+                },
+            ) => false,
+            (Self::ExpressionOperands(_left_0), Self::List(_right_0)) => false,
+            (Self::ExpressionOperands(_left_0), Self::Map(_right_0)) => false,
+        }
+    }
 }
 
 impl<B: BindingAddress> UnexpandedStructuralHandleMetadata<B> {
@@ -790,7 +856,7 @@ impl std::fmt::Display for BareStructuralHandle {
 /// Evaluator-internal value. Carries ordinary `Value`s plus parser-only
 /// variants whose type information must survive until a deliberate lowering
 /// boundary.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub(crate) enum EvalValue<B: BindingAddress = RelativeBindingName> {
     /// A user-facing value. Anything reachable from `Value` is reachable
     /// here without loss.
@@ -881,7 +947,7 @@ impl std::fmt::Display for EvalValueError {
 
 /// Result of lowering an expression at a typed resource-attribute or
 /// module-argument boundary.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub(crate) enum ParsedSinkValue<B: BindingAddress = RelativeBindingName> {
     Ready(Value<B>),
     Pending(PendingValueSlot),
@@ -1152,7 +1218,7 @@ mod tests {
     fn user_round_trips() {
         let original = Value::Concrete(ConcreteValue::String("hi".into()));
         let eval = EvalValue::from_value(original.clone());
-        assert_eq!(eval.into_value().unwrap(), original);
+        crate::assert_differ_eq!(eval.into_value().unwrap(), original);
     }
 
     #[test]

@@ -126,7 +126,7 @@ fn backend_config_directory_preserves_region_defaults_and_shows_env_strings() {
     .unwrap();
     assert!(format!("{admitted:?}").contains("protected-bucket"));
     assert!(!admitted.attributes().contains_key("auto_create"));
-    assert_eq!(
+    carina_core::assert_differ_eq!(
         admitted.attributes()["encrypt"],
         carina_core::resource::Value::Concrete(carina_core::resource::ConcreteValue::Bool(false))
     );

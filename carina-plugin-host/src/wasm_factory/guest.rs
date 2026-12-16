@@ -5707,7 +5707,7 @@ pub(super) mod tests {
         match progress {
             ResumeProgress::Verdict(failure) => match failure.into_kind() {
                 ResumeFailureKind::InFlight { pending, error } => {
-                    assert_eq!(&pending, expected);
+                    assert_eq!(&pending, &expected.clone().into_provider_record_for_test());
                     assert!(!error.to_string().is_empty());
                 }
                 ResumeFailureKind::NoResource(error) => {
@@ -6765,8 +6765,9 @@ pub(super) mod tests {
             Some(&second_id),
             "decode errors must identify the state whose attributes were malformed"
         );
-        assert_eq!(
-            states, before,
+        carina_core::assert_differ_eq!(
+            states,
+            before,
             "decode failure must not partially mutate state"
         );
     }

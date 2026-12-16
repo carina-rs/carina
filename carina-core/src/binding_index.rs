@@ -2148,7 +2148,7 @@ pub enum ManagedBindingStability {
     Unavailable,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct ResolvedBinding<
     P: PlaceholderKind = crate::resource::NoPlaceholder,
     B: BindingAddress = AbsoluteBindingAddress,
@@ -2203,9 +2203,21 @@ impl<P: PlaceholderKind, B: BindingAddress> ResolvedBinding<P, B> {
 /// this witness instead of an arbitrary `HashMap`, so provider-ready values
 /// (whose `Secret` wrappers have already been removed) cannot accidentally be
 /// installed as the source for downstream references.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct SecretPreservingAttributes {
     attributes: BTreeMap<String, crate::resource::SnapshotValue>,
+}
+
+impl crate::resource::DifferEq for SecretPreservingAttributes {
+    fn differ_eq(&self, other: &Self) -> bool {
+        let Self {
+            attributes: left_attributes,
+        } = self;
+        let Self {
+            attributes: right_attributes,
+        } = other;
+        crate::resource::DifferEq::differ_eq(left_attributes, right_attributes)
+    }
 }
 
 impl SecretPreservingAttributes {
@@ -2264,7 +2276,7 @@ pub struct ResolvedBindings<
 
 /// Upstream evidence retained by the pre-apply export check. Local and wait
 /// bindings must instead be rebuilt from post-apply observations.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub(crate) struct UpstreamBindingSnapshot<
     P: PlaceholderKind = crate::resource::NoPlaceholder,
     B: BindingAddress = AbsoluteBindingAddress,
@@ -5686,7 +5698,7 @@ let item = mock.Widget { name = "local" comment = secret(value) }
         });
 
         let attrs = resolved.get("vpc").expect("vpc binding present");
-        assert_eq!(
+        crate::assert_differ_eq!(
             attrs.get("cidr_block"),
             Some(&(Value::Concrete(ConcreteValue::String("10.0.0.0/16".into()))).to_snapshot())
         );
@@ -5745,12 +5757,12 @@ let item = mock.Widget { name = "local" comment = secret(value) }
         });
 
         let attrs = resolved.get("vpc").expect("vpc binding present");
-        assert_eq!(
+        crate::assert_differ_eq!(
             attrs.get("id"),
             Some(&(Value::Concrete(ConcreteValue::String("vpc-abc".into()))).to_snapshot()),
             "state-only attribute must be merged in",
         );
-        assert_eq!(
+        crate::assert_differ_eq!(
             attrs.get("cidr_block"),
             Some(&(Value::Concrete(ConcreteValue::String("10.0.0.0/16".into()))).to_snapshot()),
             "DSL value must win when both sides define a key",
@@ -5856,7 +5868,7 @@ let item = mock.Widget { name = "local" comment = secret(value) }
         });
 
         let attrs = resolved.get("network").expect("upstream binding present");
-        assert_eq!(
+        crate::assert_differ_eq!(
             attrs.get("vpc_id"),
             Some(&(Value::Concrete(ConcreteValue::String("vpc-123".into()))).to_snapshot())
         );
@@ -5933,7 +5945,7 @@ let item = mock.Widget { name = "local" comment = secret(value) }
             wait_aliases: &[],
         });
         let attrs = resolved.get("shared").expect("shared binding present");
-        assert_eq!(
+        crate::assert_differ_eq!(
             attrs.get("kind"),
             Some(&(Value::Concrete(ConcreteValue::String("upstream".into()))).to_snapshot()),
             "upstream binding must override local one with the same name",
@@ -6017,7 +6029,7 @@ let item = mock.Widget { name = "local" comment = secret(value) }
                         expected,
                     )),
                 ) => assert_eq!(actual, expected, "{key}"),
-                (actual, expected) => assert_eq!(actual, expected, "{key}"),
+                (actual, expected) => crate::assert_differ_eq!(actual, expected, "{key}"),
             }
         }
     }
@@ -6180,11 +6192,11 @@ let item = mock.Widget { name = "local" comment = secret(value) }
             }
             bindings.apply_plan_stability(&managed, &current, &plan, &SchemaRegistry::new());
             assert_same_binding_attributes(bindings.get("r").unwrap(), &expected);
-            assert_eq!(
+            crate::assert_differ_eq!(
                 bindings.get("r").unwrap()["identifier"],
                 string("old-id").to_snapshot()
             );
-            assert_eq!(
+            crate::assert_differ_eq!(
                 bindings.get("r").unwrap()["comment"],
                 string("desired-comment").to_snapshot()
             );
@@ -6247,16 +6259,16 @@ let item = mock.Widget { name = "local" comment = secret(value) }
         );
 
         let attrs = resolved.get("vpc").expect("vpc binding present");
-        assert_eq!(
+        crate::assert_differ_eq!(
             attrs.get("name"),
             Some(&(Value::Concrete(ConcreteValue::String("vpc-applied".into()))).to_snapshot()),
             "state must win over resource_attrs on conflict",
         );
-        assert_eq!(
+        crate::assert_differ_eq!(
             attrs.get("id"),
             Some(&(Value::Concrete(ConcreteValue::String("vpc-abc".into()))).to_snapshot())
         );
-        assert_eq!(
+        crate::assert_differ_eq!(
             attrs.get("cidr_block"),
             Some(&(Value::Concrete(ConcreteValue::String("10.0.0.0/16".into()))).to_snapshot()),
         );
@@ -6292,7 +6304,7 @@ let item = mock.Widget { name = "local" comment = secret(value) }
             BindingCompleteness::Complete,
         );
 
-        assert_eq!(
+        crate::assert_differ_eq!(
             resolved
                 .get("secret")
                 .and_then(|attrs| attrs.get("comment")),
@@ -6351,7 +6363,7 @@ let item = mock.Widget { name = "local" comment = secret(value) }
             )
             .unwrap()
         };
-        assert_eq!(
+        crate::assert_differ_eq!(
             resolve(&bindings),
             crate::resolver::ValueResolution::Present(string("b")),
             "item.l[1] must keep its original public secrecy"
@@ -6365,7 +6377,7 @@ let item = mock.Widget { name = "local" comment = secret(value) }
             &state,
             BindingCompleteness::Complete,
         );
-        assert_eq!(
+        crate::assert_differ_eq!(
             resolve(&bindings),
             crate::resolver::ValueResolution::Present(string("b"))
         );
@@ -6411,8 +6423,8 @@ let item = mock.Widget { name = "local" comment = secret(value) }
             panic!("wait must keep the positional binding list")
         };
         assert!(crate::value::contains_secret(&values[0]));
-        assert_eq!(values[1], string("b").to_snapshot());
-        assert_eq!(values[2], string("extra").to_snapshot());
+        crate::assert_differ_eq!(values[1], string("b").to_snapshot());
+        crate::assert_differ_eq!(values[2], string("extra").to_snapshot());
     }
 
     #[test]
@@ -6515,7 +6527,7 @@ let item = mock.Widget { name = "local" comment = secret(value) }
             resolved.source("registry"),
             Some(&BindingValueSource::Upstream)
         );
-        assert_eq!(
+        crate::assert_differ_eq!(
             resolved.get("registry").and_then(|a| a.get("kind")),
             Some(&(Value::Concrete(ConcreteValue::String("first".into()))).to_snapshot())
         );
@@ -6532,7 +6544,7 @@ let item = mock.Widget { name = "local" comment = secret(value) }
             Some(&BindingValueSource::Local),
             "set must replace the source as well as the attributes",
         );
-        assert_eq!(
+        crate::assert_differ_eq!(
             resolved.get("registry").and_then(|a| a.get("kind")),
             Some(&(Value::Concrete(ConcreteValue::String("second".into()))).to_snapshot())
         );
@@ -6569,7 +6581,7 @@ let item = mock.Widget { name = "local" comment = secret(value) }
             remote_bindings: &Default::default(),
             wait_aliases: &[wait_spec("cert_issued", "cert")],
         });
-        assert_eq!(
+        crate::assert_differ_eq!(
             resolved
                 .get("cert_issued")
                 .and_then(|a| a.get("certificate_arn")),
@@ -6629,7 +6641,7 @@ let item = mock.Widget { name = "local" comment = secret(value) }
             remote_bindings: &crate::upstream_exports::remote_bindings_for_test(remote.clone()),
             wait_aliases: &[wait_spec("waited", "up")],
         });
-        assert_eq!(
+        crate::assert_differ_eq!(
             resolved.get("waited").and_then(|a| a.get("id")),
             Some(&(Value::Concrete(ConcreteValue::String("up-1".into()))).to_snapshot())
         );
@@ -6662,7 +6674,7 @@ let item = mock.Widget { name = "local" comment = secret(value) }
             Value::Concrete(ConcreteValue::String("arn:new".into())),
         );
         resolved.set("cert", new_attrs, BindingValueSource::Local);
-        assert_eq!(
+        crate::assert_differ_eq!(
             resolved
                 .get("cert_issued")
                 .and_then(|a| a.get("certificate_arn")),
@@ -6705,8 +6717,8 @@ let item = mock.Widget { name = "local" comment = secret(value) }
             .get("cert_issued")
             .and_then(|m| m.get("certificate_arn"))
             .cloned();
-        assert_eq!(a, b);
-        assert_eq!(
+        crate::assert_differ_eq!(a, b);
+        crate::assert_differ_eq!(
             a,
             Some((Value::Concrete(ConcreteValue::String("arn:shared".into()))).to_snapshot())
         );
@@ -6836,7 +6848,7 @@ let item = mock.Widget { name = "local" comment = secret(value) }
             value: Box::new(Value::root_resource_ref("lookup", "result", Vec::new())),
             default: Box::new(fallback.clone()),
         });
-        assert_eq!(
+        crate::assert_differ_eq!(
             crate::validation::deferred_types::with_session_for_test(
                 &crate::parser::LoadedProviderContext::empty_for_test(),
                 |session| crate::resolver::resolve_ref_value_status(
@@ -6880,7 +6892,7 @@ let item = mock.Widget { name = "local" comment = secret(value) }
             wait_aliases: &[],
         });
 
-        assert_eq!(
+        crate::assert_differ_eq!(
             resolved
                 .get("caller")
                 .and_then(|attributes| attributes.get("account_id")),
@@ -6934,7 +6946,7 @@ let item = mock.Widget { name = "local" comment = secret(value) }
             wait_aliases: &[],
         });
         let attrs = resolved.get("echo").expect("echo binding present");
-        assert_eq!(
+        crate::assert_differ_eq!(
             attrs.get("filter"),
             Some(&(Value::Concrete(ConcreteValue::String("provider-result".into()))).to_snapshot()),
             "read-state attribute must override DSL input on collision",
@@ -6983,7 +6995,7 @@ let item = mock.Widget { name = "local" comment = secret(value) }
             wait_aliases: &[],
         });
         let attrs = resolved.get("caller").expect("caller binding present");
-        assert_eq!(
+        crate::assert_differ_eq!(
             attrs.get("account_id"),
             Some(&(Value::Concrete(ConcreteValue::String("111111111111".into()))).to_snapshot()),
             "with no DSL inputs, the binding's content is entirely the \

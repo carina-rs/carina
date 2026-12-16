@@ -1,3 +1,4 @@
+use carina_core::resource::SameContent;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -1110,7 +1111,9 @@ fn configs_match(
             .zip(b)
             .all(|((a_dir, a_config), (b_dir, b_config))| {
                 PathIdentity::new(a_dir) == PathIdentity::new(b_dir)
-                    && a_config.comparison_key() == b_config.comparison_key()
+                    && a_config
+                        .comparison_key()
+                        .same_content(b_config.comparison_key())
             })
 }
 

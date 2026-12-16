@@ -5676,7 +5676,7 @@ mod tests {
                 .unwrap(),
         )
         .unwrap();
-        assert_eq!(*calls.lock().unwrap(), vec![text("ok")]);
+        crate::assert_differ_eq!(*calls.lock().unwrap(), vec![text("ok")]);
     }
 
     #[test]
@@ -5811,14 +5811,16 @@ mod tests {
         let remote = |name| AT::refined_string(Some(TypeIdentity::bare(name)), None, None, None);
         let lookup = |declaration: &AT, value: &Value| {
             let identity = crate::provider::identified_custom_type_identity(declaration).unwrap();
-            if identity.kind == "SubnetId" && value == &text("subnet-1") {
+            if identity.kind == "SubnetId"
+                && crate::resource::DifferEq::differ_eq(&(value), &(&text("subnet-1")))
+            {
                 return Ok(());
             }
             Err(TypeError::ValidationFailed {
                 message: format!(
                     "{} rejects {}",
                     identity.kind,
-                    if value == &text("bad") {
+                    if crate::resource::DifferEq::differ_eq(&(value), &(&text("bad"))) {
                         "bad"
                     } else {
                         "subnet-1"
@@ -6195,7 +6197,7 @@ mod tests {
             FieldAncestry::WRITABLE,
             &lookup,
         );
-        assert_eq!(
+        crate::assert_differ_eq!(
             *calls.lock().unwrap(),
             vec![text("ok")],
             "a locally invalid branch must never reach a provider"
@@ -6371,7 +6373,7 @@ mod tests {
             FieldAncestry::WRITABLE,
             &lookup,
         );
-        assert_eq!(*calls.lock().unwrap(), vec![text("bad")]);
+        crate::assert_differ_eq!(*calls.lock().unwrap(), vec![text("bad")]);
         assert!(findings.local_error.is_none());
         assert_eq!(findings.provider.len(), 1);
         assert_eq!(findings.provider[0].0.to_string(), "entry[0]");

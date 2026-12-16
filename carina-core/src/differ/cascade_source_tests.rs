@@ -46,9 +46,9 @@ fn cascade_source_carries_prefix_values_and_uncarried_dependency_provenance() {
 
     assert_eq!(source.id, canonical.id);
     assert_eq!(source.prefixes, canonical.prefixes);
-    assert_eq!(source.attributes["name"], canonical.attributes["name"]);
+    crate::assert_differ_eq!(source.attributes["name"], canonical.attributes["name"]);
     assert!(!source.attributes.contains_key("name_prefix"));
-    assert_eq!(source.attributes["comment"], expression);
+    crate::assert_differ_eq!(source.attributes["comment"], expression);
     assert_eq!(
         source.value_dependencies(),
         &[prefix_id.clone(), other_id.clone()].into_iter().collect()

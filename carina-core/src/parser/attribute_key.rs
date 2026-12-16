@@ -258,6 +258,22 @@ impl indexmap::Equivalent<AttributeKey> for String {
 #[serde(transparent)]
 pub struct ConfigurationAttributes<V>(indexmap::IndexMap<AttributeKey, V>);
 
+impl<V: crate::resource::SameContent> crate::resource::SameContent for ConfigurationAttributes<V> {
+    fn same_content(&self, other: &Self) -> bool {
+        let Self(left_0) = self;
+        let Self(right_0) = other;
+        crate::resource::SameContent::same_content(left_0, right_0)
+    }
+}
+
+impl<V: crate::resource::DifferEq> crate::resource::DifferEq for ConfigurationAttributes<V> {
+    fn differ_eq(&self, other: &Self) -> bool {
+        let Self(left_0) = self;
+        let Self(right_0) = other;
+        crate::resource::DifferEq::differ_eq(left_0, right_0)
+    }
+}
+
 impl<V> Default for ConfigurationAttributes<V> {
     fn default() -> Self {
         Self::new()

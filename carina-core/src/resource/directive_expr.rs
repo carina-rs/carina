@@ -336,12 +336,33 @@ impl DirectiveArgumentSources {
 ///     let _ = serde_json::to_string(template);
 /// }
 /// ```
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct DirectiveExpr<B: BindingAddress = RelativeBindingName> {
     pub(crate) value: Value<ParserPlaceholder, B>,
     pub(crate) source: DiagnosticSourceSpan,
     argument_sources: DirectiveArgumentSources,
     origin: ArgumentValueOrigin,
+}
+
+impl<B: BindingAddress> crate::resource::DifferEq for DirectiveExpr<B> {
+    fn differ_eq(&self, other: &Self) -> bool {
+        let Self {
+            value: left_value,
+            source: left_source,
+            argument_sources: left_argument_sources,
+            origin: left_origin,
+        } = self;
+        let Self {
+            value: right_value,
+            source: right_source,
+            argument_sources: right_argument_sources,
+            origin: right_origin,
+        } = other;
+        crate::resource::DifferEq::differ_eq(left_value, right_value)
+            && left_source == right_source
+            && left_argument_sources == right_argument_sources
+            && left_origin == right_origin
+    }
 }
 
 impl<B: BindingAddress> DirectiveExpr<B> {
@@ -681,7 +702,7 @@ fn directive_value_kind<P: PlaceholderKind, B: BindingAddress>(value: &Value<P, 
 /// A loop-template setting cannot be read as a runtime boolean. Its expression
 /// must first be substituted and checked for the individual child resource.
 /// Resolved variants retain the historical scalar wire format.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(
     untagged,
     bound(
@@ -692,6 +713,19 @@ fn directive_value_kind<P: PlaceholderKind, B: BindingAddress>(value: &Value<P, 
 pub enum LoopDirective<T, B: BindingAddress> {
     Resolved(T),
     PerElement(Box<LoopDirectiveExpr<B>>),
+}
+
+impl<T: PartialEq, B: BindingAddress> crate::resource::DifferEq for LoopDirective<T, B> {
+    fn differ_eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Resolved(left_0), Self::Resolved(right_0)) => left_0 == right_0,
+            (Self::PerElement(left_0), Self::PerElement(right_0)) => {
+                crate::resource::DifferEq::differ_eq(left_0, right_0)
+            }
+            (Self::Resolved(_left_0), Self::PerElement(_right_0)) => false,
+            (Self::PerElement(_left_0), Self::Resolved(_right_0)) => false,
+        }
+    }
 }
 
 impl<T: Default, B: BindingAddress> Default for LoopDirective<T, B> {
@@ -735,7 +769,7 @@ impl DirectiveSourceRange {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(bound(serialize = "B: Serialize", deserialize = "B: Deserialize<'de>"))]
 pub struct LoopDirectiveExpr<B: BindingAddress> {
     value: Value<LoopSlot, B>,
@@ -747,6 +781,33 @@ pub struct LoopDirectiveExpr<B: BindingAddress> {
     argument_sources: DirectiveArgumentSources,
     origin: ArgumentValueOrigin,
     schema_protects: bool,
+}
+
+impl<B: BindingAddress> crate::resource::DifferEq for LoopDirectiveExpr<B> {
+    fn differ_eq(&self, other: &Self) -> bool {
+        let Self {
+            value: left_value,
+            source_range: left_source_range,
+            source: left_source,
+            argument_sources: left_argument_sources,
+            origin: left_origin,
+            schema_protects: left_schema_protects,
+        } = self;
+        let Self {
+            value: right_value,
+            source_range: right_source_range,
+            source: right_source,
+            argument_sources: right_argument_sources,
+            origin: right_origin,
+            schema_protects: right_schema_protects,
+        } = other;
+        crate::resource::DifferEq::differ_eq(left_value, right_value)
+            && left_source_range == right_source_range
+            && left_source == right_source
+            && left_argument_sources == right_argument_sources
+            && left_origin == right_origin
+            && left_schema_protects == right_schema_protects
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1719,7 +1780,7 @@ mod tests {
                 3,
                 14,
             )]);
-        assert_eq!(expression, forwarded);
+        crate::assert_differ_eq!(expression, forwarded);
     }
 
     #[test]

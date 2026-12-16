@@ -896,7 +896,7 @@ async fn carina3085_distribution_wait_ref_resolves_no_phantom_via_real_pipeline(
             .expect("viewer_certificate.acm_certificate_arn present"),
         other => panic!("distribution_config must be a Map, got {other:?}"),
     };
-    assert_eq!(
+    carina_core::assert_differ_eq!(
         arn_value,
         &Value::Concrete(ConcreteValue::String(arn.to_string().into())),
         "carina#3085: acm_certificate_arn must resolve through the wait \

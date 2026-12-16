@@ -83,7 +83,7 @@ mod tests {
     fn upper_basic() {
         let args = vec![Value::Concrete(ConcreteValue::String("hello".into()))];
         let result = evaluate_builtin("upper", &args).unwrap();
-        assert_eq!(
+        crate::assert_differ_eq!(
             result,
             Value::Concrete(ConcreteValue::String("HELLO".into()))
         );
@@ -93,7 +93,7 @@ mod tests {
     fn upper_already_uppercase() {
         let args = vec![Value::Concrete(ConcreteValue::String("HELLO".into()))];
         let result = evaluate_builtin("upper", &args).unwrap();
-        assert_eq!(
+        crate::assert_differ_eq!(
             result,
             Value::Concrete(ConcreteValue::String("HELLO".into()))
         );
@@ -103,7 +103,7 @@ mod tests {
     fn upper_mixed_case() {
         let args = vec![Value::Concrete(ConcreteValue::String("Hello World".into()))];
         let result = evaluate_builtin("upper", &args).unwrap();
-        assert_eq!(
+        crate::assert_differ_eq!(
             result,
             Value::Concrete(ConcreteValue::String("HELLO WORLD".into()))
         );
@@ -113,14 +113,14 @@ mod tests {
     fn upper_empty_string() {
         let args = vec![Value::Concrete(ConcreteValue::String("".into()))];
         let result = evaluate_builtin("upper", &args).unwrap();
-        assert_eq!(result, Value::Concrete(ConcreteValue::String("".into())));
+        crate::assert_differ_eq!(result, Value::Concrete(ConcreteValue::String("".into())));
     }
 
     #[test]
     fn upper_with_numbers_and_symbols() {
         let args = vec![Value::Concrete(ConcreteValue::String("abc-123_def".into()))];
         let result = evaluate_builtin("upper", &args).unwrap();
-        assert_eq!(
+        crate::assert_differ_eq!(
             result,
             Value::Concrete(ConcreteValue::String("ABC-123_DEF".into()))
         );
@@ -149,7 +149,7 @@ mod tests {
     fn lower_basic() {
         let args = vec![Value::Concrete(ConcreteValue::String("HELLO".into()))];
         let result = evaluate_builtin("lower", &args).unwrap();
-        assert_eq!(
+        crate::assert_differ_eq!(
             result,
             Value::Concrete(ConcreteValue::String("hello".into()))
         );
@@ -159,7 +159,7 @@ mod tests {
     fn lower_already_lowercase() {
         let args = vec![Value::Concrete(ConcreteValue::String("hello".into()))];
         let result = evaluate_builtin("lower", &args).unwrap();
-        assert_eq!(
+        crate::assert_differ_eq!(
             result,
             Value::Concrete(ConcreteValue::String("hello".into()))
         );
@@ -169,7 +169,7 @@ mod tests {
     fn lower_mixed_case() {
         let args = vec![Value::Concrete(ConcreteValue::String("Hello World".into()))];
         let result = evaluate_builtin("lower", &args).unwrap();
-        assert_eq!(
+        crate::assert_differ_eq!(
             result,
             Value::Concrete(ConcreteValue::String("hello world".into()))
         );
@@ -179,14 +179,14 @@ mod tests {
     fn lower_empty_string() {
         let args = vec![Value::Concrete(ConcreteValue::String("".into()))];
         let result = evaluate_builtin("lower", &args).unwrap();
-        assert_eq!(result, Value::Concrete(ConcreteValue::String("".into())));
+        crate::assert_differ_eq!(result, Value::Concrete(ConcreteValue::String("".into())));
     }
 
     #[test]
     fn lower_with_numbers_and_symbols() {
         let args = vec![Value::Concrete(ConcreteValue::String("ABC-123_DEF".into()))];
         let result = evaluate_builtin("lower", &args).unwrap();
-        assert_eq!(
+        crate::assert_differ_eq!(
             result,
             Value::Concrete(ConcreteValue::String("abc-123_def".into()))
         );

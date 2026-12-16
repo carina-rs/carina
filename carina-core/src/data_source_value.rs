@@ -169,7 +169,7 @@ fn visit_unknowns(
 
 /// The value status of one configured data source after the pre-apply read
 /// phase has classified every query.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "value", rename_all = "snake_case")]
 pub enum DataSourceValue {
     /// The provider query completed and returned this transient state.
@@ -179,6 +179,24 @@ pub enum DataSourceValue {
     /// Planning already has a structured error that forbids provider
     /// dispatch, so this query was deliberately not executed.
     BlockedByPlanError,
+}
+
+impl crate::resource::DifferEq for DataSourceValue {
+    fn differ_eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Read(left_0), Self::Read(right_0)) => {
+                crate::resource::DifferEq::differ_eq(left_0, right_0)
+            }
+            (Self::DeferredToApply(left_0), Self::DeferredToApply(right_0)) => left_0 == right_0,
+            (Self::BlockedByPlanError, Self::BlockedByPlanError) => true,
+            (Self::Read(_left_0), Self::DeferredToApply(_right_0)) => false,
+            (Self::Read(_left_0), Self::BlockedByPlanError) => false,
+            (Self::DeferredToApply(_left_0), Self::Read(_right_0)) => false,
+            (Self::DeferredToApply(_left_0), Self::BlockedByPlanError) => false,
+            (Self::BlockedByPlanError, Self::Read(_right_0)) => false,
+            (Self::BlockedByPlanError, Self::DeferredToApply(_right_0)) => false,
+        }
+    }
 }
 
 impl DataSourceValue {
@@ -201,10 +219,29 @@ impl DataSourceValue {
 /// callback once per configured data source. Consumers therefore iterate
 /// paired `(DataSource, DataSourceValue)` entries and cannot observe a query
 /// that is absent from both the read-state and deferred sets.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct DataSourceValues<S = ModuleSource, D = crate::resource::UnexpandedDependencyFields> {
     data_sources: Vec<DataSource<S, crate::resource::NoPlaceholder, AbsoluteBindingAddress, D>>,
     values: Vec<DataSourceValue>,
+}
+
+impl<S: PartialEq, D: PartialEq> crate::resource::DifferEq for DataSourceValues<S, D>
+where
+    Vec<DataSource<S, crate::resource::NoPlaceholder, AbsoluteBindingAddress, D>>:
+        crate::resource::DifferEq,
+{
+    fn differ_eq(&self, other: &Self) -> bool {
+        let Self {
+            data_sources: left_data_sources,
+            values: left_values,
+        } = self;
+        let Self {
+            data_sources: right_data_sources,
+            values: right_values,
+        } = other;
+        crate::resource::DifferEq::differ_eq(left_data_sources, right_data_sources)
+            && crate::resource::DifferEq::differ_eq(left_values, right_values)
+    }
 }
 
 /// Completed observations for output protection. Declaration and execution
@@ -422,7 +459,7 @@ impl<S: Clone, D: Clone> DataSourceValues<S, D> {
 }
 
 /// Executor-safe outcome for one configured data source.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub(crate) enum ExecutableDataSourceValue {
     Read(Box<State>),
     DeferredToApply(Vec<UnresolvedDataSourceInput>),
@@ -433,7 +470,7 @@ pub(crate) enum ExecutableDataSourceValue {
 /// Unlike [`DataSourceValues`], this type cannot represent
 /// [`DataSourceValue::BlockedByPlanError`]. It is the only data-source input
 /// accepted by the executor.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct ExecutableDataSourceValues<S = ModuleSource> {
     data_sources: Vec<DataSource<S, crate::resource::NoPlaceholder, AbsoluteBindingAddress, ()>>,
     values: Vec<ExecutableDataSourceValue>,
@@ -593,7 +630,7 @@ mod tests {
             }
         });
 
-        assert_eq!(result, Err("second query failed"));
+        crate::assert_differ_eq!(result, Err("second query failed"));
     }
 
     #[test]
@@ -635,7 +672,7 @@ mod tests {
             )]))
             .expect("an apply-time read must update its configured outcome");
 
-        assert_eq!(
+        crate::assert_differ_eq!(
             values
                 .read_states()
                 .find_map(|(id, state)| (id == &data_sources[1].id).then_some(state)),

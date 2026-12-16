@@ -2138,7 +2138,7 @@ fn source_override_never_written_buffer_is_visible_from_sibling() {
         .directory
         .semantic_file(&directory.root.path().join("sibling.crn"))
         .unwrap();
-    assert_eq!(
+    carina_core::assert_differ_eq!(
         sibling
             .variables
             .get("observed")
@@ -2181,7 +2181,7 @@ fn source_override_merged_buffer_reuses_pinned_base() {
         .directory
         .semantic_file(&alias.join("sibling.crn"))
         .unwrap();
-    assert_eq!(
+    carina_core::assert_differ_eq!(
         sibling
             .variables
             .get("observed")

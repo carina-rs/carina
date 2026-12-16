@@ -163,7 +163,7 @@ pub(crate) struct PlanSchemaFingerprintMismatch {
 /// The address is stored alongside the outcome so saved-plan loading can
 /// validate that the set is exactly the plan's configured data-source set
 /// before constructing [`carina_core::data_source_value::DataSourceValues`].
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SavedDataSourceValue {
     pub id: ResourceId,
     pub value: carina_core::data_source_value::DataSourceValue,
@@ -6457,7 +6457,7 @@ pub(crate) struct ResolvedProviderInputs<C = ResolvedProviderConfigs> {
 
 /// Upstream bindings produced by the shared loader, including an empty result
 /// when no upstreams are needed. Wiring cannot substitute an unfilled map.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct LoadedUpstreamBindings(AdmittedRemoteBindings);
 
 impl LoadedUpstreamBindings {
@@ -7429,7 +7429,7 @@ mod load_upstream_states_tests {
             .map(|loaded| loaded.0)
             .map_err(AppError::from)
             .expect("plan and live-apply loaders must use bootstrap parsing");
-            assert_eq!(
+            carina_core::assert_differ_eq!(
                 loaded["orgs"]["count"],
                 Value::Concrete(ConcreteValue::Int(73))
             );
@@ -7451,7 +7451,7 @@ mod load_upstream_states_tests {
                 crate::commands::apply::ApplyTarget::Project(&downstream),
             )
             .expect("saved-apply admission must also use bootstrap parsing");
-            assert_eq!(saved.as_admitted(), &loaded);
+            carina_core::assert_differ_eq!(saved.as_admitted(), &loaded);
 
             let managed_current = HashMap::new();
             let data_source_values =
@@ -7506,7 +7506,7 @@ mod load_upstream_states_tests {
                 .map(|loaded| loaded.0)
                 .map_err(AppError::from)
                 .unwrap();
-                assert_eq!(
+                carina_core::assert_differ_eq!(
                     loaded["orgs"]["count"],
                     Value::Concrete(ConcreteValue::String("wrong kind".into()))
                 );
@@ -7535,7 +7535,7 @@ mod load_upstream_states_tests {
         );
         let loaded = load_upstream_admission_fixture(dir.path()).await.unwrap();
         assert_eq!(loaded["orgs"].len(), 1);
-        assert_eq!(
+        carina_core::assert_differ_eq!(
             loaded["orgs"]["count"],
             Value::Concrete(ConcreteValue::Int(42))
         );
@@ -7567,7 +7567,7 @@ mod load_upstream_states_tests {
                 .await
                 .expect("unavailable source declarations leave values for consumer checks");
             assert_eq!(loaded["orgs"].len(), 2);
-            assert_eq!(
+            carina_core::assert_differ_eq!(
                 loaded["orgs"]["count"],
                 Value::Concrete(ConcreteValue::String("unchecked value".into()))
             );
@@ -7600,7 +7600,7 @@ mod load_upstream_states_tests {
         .map(|loaded| loaded.0)
         .map_err(AppError::from)
         .unwrap();
-        assert_eq!(
+        carina_core::assert_differ_eq!(
             first["orgs"]["count"],
             Value::Concrete(ConcreteValue::Int(42))
         );
@@ -7619,7 +7619,7 @@ mod load_upstream_states_tests {
         .map(|loaded| loaded.0)
         .map_err(AppError::from)
         .expect("one command must reuse its captured source metadata");
-        assert_eq!(
+        carina_core::assert_differ_eq!(
             fresh_state["orgs"]["count"],
             Value::Concrete(ConcreteValue::Int(43))
         );
@@ -7823,7 +7823,7 @@ mod load_upstream_states_tests {
         .unwrap();
         assert_eq!(loaded.len(), 2);
         for binding in ["orgs", "again"] {
-            assert_eq!(
+            carina_core::assert_differ_eq!(
                 loaded[binding]["count"],
                 Value::Concrete(ConcreteValue::Int(42))
             );
@@ -8223,7 +8223,7 @@ mod load_upstream_states_tests {
         .await
         .expect("provider scope must load upstreams reached through resource attributes");
 
-        assert_eq!(
+        carina_core::assert_differ_eq!(
             inputs.configs().configurations()[0]
                 .attributes()
                 .get("role_arn")
@@ -8294,7 +8294,7 @@ mod load_upstream_states_tests {
         .await
         .unwrap();
 
-        assert_eq!(
+        carina_core::assert_differ_eq!(
             result["orgs"]["account_id"],
             Value::Concrete(ConcreteValue::String("123".into()))
         );
@@ -8361,7 +8361,7 @@ mod load_upstream_states_tests {
             .await
             .expect("both declared exports must load before removing a declaration");
         assert_eq!(bindings["orgs"].len(), 2);
-        assert_eq!(
+        carina_core::assert_differ_eq!(
             bindings["orgs"]["retired"],
             Value::Concrete(ConcreteValue::String("persisted-retired-value".into())),
         );
@@ -8375,7 +8375,7 @@ mod load_upstream_states_tests {
         let bindings = load_upstream_admission_fixture(dir.path())
             .await
             .expect("a stale undeclared upstream export key must not be an error");
-        assert_eq!(
+        carina_core::assert_differ_eq!(
             bindings["orgs"]["count"],
             Value::Concrete(ConcreteValue::Int(42))
         );
@@ -8669,7 +8669,7 @@ mod load_upstream_states_tests {
         .await
         .unwrap();
 
-        assert_eq!(
+        carina_core::assert_differ_eq!(
             result["orgs"]["account_id"],
             Value::Concrete(ConcreteValue::String("from-old-backend".into()))
         );
@@ -8723,7 +8723,7 @@ mod load_upstream_states_tests {
         .await
         .expect("exports-only upstream read must ignore the future resource schema");
 
-        assert_eq!(
+        carina_core::assert_differ_eq!(
             result["orgs"]["account_id"],
             Value::Concrete(ConcreteValue::String("123456789012".into()))
         );
@@ -8988,7 +8988,7 @@ let internal = upstream_state {{ source = '{}' }}"#,
             "loader must succeed without visiting C; carina-rs/carina#2608 \
              regression if this becomes `no state found at <c>`",
         );
-        assert_eq!(
+        carina_core::assert_differ_eq!(
             bindings["bootstrap"]["oidc_provider_arn"],
             Value::Concrete(ConcreteValue::String("arn:...".into())),
             "B's exports must come through unchanged"
@@ -9147,7 +9147,7 @@ exports { region: String = "ap-northeast-1" }"#,
         )
         .await
         .expect("upstream bindings");
-        assert_eq!(
+        carina_core::assert_differ_eq!(
             bindings["a"]["region"],
             Value::Concrete(ConcreteValue::String("ap-northeast-1".into()))
         );
@@ -9512,7 +9512,7 @@ mod run_plan_out_tests {
         else {
             panic!("expected update effect")
         };
-        assert_eq!(
+        carina_core::assert_differ_eq!(
             created_effect.as_resource().attributes["comment"],
             saved.sorted_resources[0].attributes["comment"],
             "create effect and sorted resource must share one digest",
@@ -9522,12 +9522,12 @@ mod run_plan_out_tests {
             serde_json::json!({"Unknown": {"PendingPrefixName": {"prefix": "created-"}}}),
             "saved-plan redaction must retain the pending create name",
         );
-        assert_eq!(
+        carina_core::assert_differ_eq!(
             saved.sorted_resources[0].attributes["name"],
             Value::Concrete(ConcreteValue::String("created-existing".into())),
             "the guide retains the fixed name preceding create-first rotation",
         );
-        assert_eq!(
+        carina_core::assert_differ_eq!(
             updated_effect.as_resource().attributes["comment"],
             saved.sorted_resources[1].attributes["comment"],
             "update effect and sorted resource must share one digest",
@@ -9539,7 +9539,7 @@ mod run_plan_out_tests {
             ),
             "saved-plan redaction must retain unresolved cascade-consumer references",
         );
-        assert_eq!(
+        carina_core::assert_differ_eq!(
             saved.sorted_resources[1].attributes["comment"],
             persisted_update_marker
                 .decode()
@@ -9612,7 +9612,7 @@ mod run_plan_out_tests {
         .expect("plan should resolve provider attributes after name reconciliation");
 
         let saved: PlanFile = serde_json::from_slice(&fs::read(plan_path).unwrap()).unwrap();
-        assert_eq!(
+        carina_core::assert_differ_eq!(
             saved.provider_configs.as_provider_configs()[0]
                 .attributes
                 .get("target")
@@ -9943,7 +9943,7 @@ mod run_plan_out_tests {
             matches!(saved, Value::Deferred(DeferredValue::ResourceRef { .. })),
             "saved plans must preserve deferred data-source refs for apply --plan, got {saved:?}"
         );
-        assert_eq!(
+        carina_core::assert_differ_eq!(
             plan_file.data_source_origins[0].get_attr("name_regex"),
             Some(&Value::Concrete(
                 carina_core::resource::ConcreteValue::String("^target$".into())
@@ -10052,7 +10052,7 @@ mod run_plan_out_tests {
         else {
             panic!("expected read")
         };
-        assert_eq!(
+        carina_core::assert_differ_eq!(
             read.as_ref(),
             &observed,
             "data-source read attributes stay ordinary regardless of input secrecy"
@@ -10722,7 +10722,7 @@ mod export_diff_tests {
             },
         )
         .expect("plain dotted string is a valid export");
-        assert_eq!(
+        carina_core::assert_differ_eq!(
             resolved.display_values()[0]
                 .value
                 .as_ref()

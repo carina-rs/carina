@@ -544,7 +544,7 @@ mod backend_drift_gate {
             UnresolvedSavedEffect::Create(resource) => resource.as_resource().get_attr("name"),
             _ => None,
         });
-        assert_eq!(
+        carina_core::assert_differ_eq!(
             created_name,
             Some(&Value::Concrete(ConcreteValue::String(
                 "from-upstream-backend-a".into()

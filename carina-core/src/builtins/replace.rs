@@ -86,7 +86,7 @@ mod tests {
             Value::Concrete(ConcreteValue::String("hello-world".into())),
         ];
         let result = evaluate_builtin("replace", &args).unwrap();
-        assert_eq!(
+        crate::assert_differ_eq!(
             result,
             Value::Concrete(ConcreteValue::String("hello_world".into()))
         );
@@ -100,7 +100,7 @@ mod tests {
             Value::Concrete(ConcreteValue::String("a-b-c-d".into())),
         ];
         let result = evaluate_builtin("replace", &args).unwrap();
-        assert_eq!(
+        crate::assert_differ_eq!(
             result,
             Value::Concrete(ConcreteValue::String("a_b_c_d".into()))
         );
@@ -114,7 +114,7 @@ mod tests {
             Value::Concrete(ConcreteValue::String("hello".into())),
         ];
         let result = evaluate_builtin("replace", &args).unwrap();
-        assert_eq!(
+        crate::assert_differ_eq!(
             result,
             Value::Concrete(ConcreteValue::String("hello".into()))
         );
@@ -129,7 +129,7 @@ mod tests {
         ];
         let result = evaluate_builtin("replace", &args).unwrap();
         // Rust's replace("", x) inserts x between every char and at boundaries
-        assert_eq!(
+        crate::assert_differ_eq!(
             result,
             Value::Concrete(ConcreteValue::String("-a-b-c-".into()))
         );
@@ -143,7 +143,7 @@ mod tests {
             Value::Concrete(ConcreteValue::String("hello-world".into())),
         ];
         let result = evaluate_builtin("replace", &args).unwrap();
-        assert_eq!(
+        crate::assert_differ_eq!(
             result,
             Value::Concrete(ConcreteValue::String("helloworld".into()))
         );
@@ -157,7 +157,7 @@ mod tests {
             Value::Concrete(ConcreteValue::String("foo::bar::baz".into())),
         ];
         let result = evaluate_builtin("replace", &args).unwrap();
-        assert_eq!(
+        crate::assert_differ_eq!(
             result,
             Value::Concrete(ConcreteValue::String("foo.bar.baz".into()))
         );
@@ -171,7 +171,7 @@ mod tests {
             Value::Concrete(ConcreteValue::String("".into())),
         ];
         let result = evaluate_builtin("replace", &args).unwrap();
-        assert_eq!(result, Value::Concrete(ConcreteValue::String("".into())));
+        crate::assert_differ_eq!(result, Value::Concrete(ConcreteValue::String("".into())));
     }
 
     #[test]

@@ -36,7 +36,7 @@ use super::{DataSource, LiveComposition, Resource, ResourceId};
 /// To inspect a `GraphNode` without taking ownership, call
 /// [`GraphNode::as_ref`] which returns a borrowing
 /// [`ResourceRef`](crate::parser::ResourceRef).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub enum GraphNode {
     Resource(Resource),
     DataSource(DataSource),

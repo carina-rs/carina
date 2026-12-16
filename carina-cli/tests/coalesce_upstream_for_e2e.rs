@@ -437,7 +437,7 @@ fn directory_partial_read_does_not_turn_unknown_identifier_into_absence() {
         consumer.get_attr("name"),
         Some(Value::Deferred(_))
     ));
-    assert_ne!(
+    carina_core::assert_differ_ne!(
         consumer.get_attr("name"),
         Some(&Value::Concrete(ConcreteValue::String("fallback".into()))),
     );

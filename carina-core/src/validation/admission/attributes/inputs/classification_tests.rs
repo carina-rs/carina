@@ -66,10 +66,7 @@ fn issue_4745_unchanged_pending_prefix_projection_keeps_allocation_and_proof() {
         let (_, diagnostics) = with_injected_errors(|| {
             with_classified_inputs(&inputs, changed, session, |evaluated, _| {
                 assert!(!std::ptr::eq(original, evaluated.value("name").unwrap()));
-                assert!(
-                    UnchangedSnapshot::value(evaluated.value("name").unwrap())
-                        == UnchangedSnapshot::value(&pending("b-"))
-                );
+                assert!((evaluated.value("name").unwrap()).same_content(&pending("b-")));
             })
         });
         assert_eq!(diagnostics.0.len(), 2);
@@ -269,7 +266,7 @@ fn evaluation_modes_are_copy_without_copy_bindings_and_use_the_supplied_session(
             |inputs, _| inputs.value("name").unwrap().clone(),
         );
         assert!(diagnostics.0.is_empty());
-        assert_eq!(
+        crate::assert_differ_eq!(
             value,
             Value::Concrete(ConcreteValue::String("from-session".into()))
         );

@@ -1,6 +1,7 @@
 pub(crate) mod saved_plan;
 
 use carina_core::resource::ResolvedResourceId;
+use carina_core::resource::SameContent;
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroUsize;
 use std::path::Path;
@@ -705,7 +706,7 @@ fn diff_upstream_snapshot(
                     apply_target.replan_command()
                 ));
             }
-            Some(current_attrs) if &**current_attrs != planned_attrs => {
+            Some(current_attrs) if !current_attrs.same_content(planned_attrs) => {
                 return Err(upstream_snapshot_drift(binding, apply_target));
             }
             Some(_) => {}

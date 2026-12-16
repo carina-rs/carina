@@ -505,8 +505,9 @@ fn round5_module_body_slots_keep_per_instance_authored_roots() {
             identities[0].2, identities[1].2,
             "distinct binding environments"
         );
-        assert_ne!(
-            values[0], values[1],
+        crate::assert_differ_ne!(
+            values[0],
+            values[1],
             "substituted arguments must not cross instances"
         );
     });

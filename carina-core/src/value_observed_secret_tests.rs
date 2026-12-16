@@ -144,10 +144,10 @@ fn observed_secret_duplicate_views_share_hashes_and_preserve_distinct_views() {
                 .verify_secret(&refreshed_value)
                 .unwrap()
         );
-        if recorded_value == refreshed_value {
-            assert_eq!(old.attributes, current.attributes);
+        if crate::resource::DifferEq::differ_eq(&(recorded_value), &(refreshed_value)) {
+            crate::assert_differ_eq!(old.attributes, current.attributes);
         } else {
-            assert_ne!(old.attributes, current.attributes);
+            crate::assert_differ_ne!(old.attributes, current.attributes);
         }
     }
 }
@@ -212,11 +212,11 @@ fn observed_secret_kind_divergence_masks_whole_subtree() {
 fn observed_secret_missing_secret_key_keeps_siblings_visible() {
     let observed = map([("env", string("prod")), ("extra", string("public"))]);
     let shape = map([("k", secret()), ("env", string("prod"))]);
-    assert_eq!(
+    crate::assert_differ_eq!(
         SecretProtection::for_output(&shape).mask(&observed),
         observed,
     );
-    assert_eq!(
+    crate::assert_differ_eq!(
         redact_plaintext_using_secret_shape(&observed, &shape).unwrap(),
         observed.to_snapshot(),
     );
@@ -239,7 +239,7 @@ fn observed_secret_map_public_key_changes_keep_leaf_protection() {
         };
         assert!(values["k"].verify_secret(&string("observed")).unwrap());
         if let Some(value) = values.get("extra") {
-            assert_eq!(value, &string("public").to_snapshot());
+            crate::assert_differ_eq!(value, &string("public").to_snapshot());
         }
     }
 }
@@ -273,7 +273,7 @@ fn observed_secret_deep_divergence_preserves_public_siblings() {
             .verify_secret(&list(vec![string("observed")]))
             .unwrap()
     );
-    assert_eq!(values["env"], string("prod").to_snapshot());
+    crate::assert_differ_eq!(values["env"], string("prod").to_snapshot());
 }
 // RED snapshot / PIN display: normalize StringList and List before matching.
 #[test]
@@ -288,7 +288,7 @@ fn observed_secret_string_list_equivalence_keeps_matching_leaf() {
         panic!("must materialize protected leaf")
     };
     assert!(values[0].verify_secret(&string("observed")).unwrap());
-    assert_eq!(values[1], string("public").to_snapshot());
+    crate::assert_differ_eq!(values[1], string("public").to_snapshot());
 }
 // RED: do not reuse the descendant hash for a promoted, different subtree (A8).
 #[test]
@@ -426,11 +426,12 @@ fn binding_persisted_projection_preserves_legacy_correspondence() {
                     panic!("binding lists keep positional protection after growth")
                 };
                 assert!(contains_secret(&values[0]));
-                assert_eq!(values[1], string("b"));
-                assert_eq!(values[2], string("extra"));
+                crate::assert_differ_eq!(values[1], string("b"));
+                crate::assert_differ_eq!(values[2], string("extra"));
             }
-            _ => assert_eq!(
-                masked, observed,
+            _ => crate::assert_differ_eq!(
+                masked,
+                observed,
                 "persisted binding kind mismatch stays ordinary"
             ),
         }

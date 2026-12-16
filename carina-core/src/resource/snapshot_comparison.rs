@@ -1,6 +1,7 @@
 use super::SnapshotValue as Value;
 use super::*;
 use crate::numeric::float_as_exact_i64;
+use crate::resource::DifferEq;
 
 #[derive(Clone, Copy)]
 pub(crate) struct SavedValueViews<'a> {
@@ -95,7 +96,7 @@ pub(crate) fn match_equal_concrete_items<A: Borrow<Value>, B: Borrow<Value>>(
             bucket
                 .iter()
                 .copied()
-                .find(|&j| !matched_b[j] && item == b[j].borrow())
+                .find(|&j| !matched_b[j] && item.differ_eq(b[j].borrow()))
         }) {
             matched_a[i] = Some(j);
             matched_b[j] = true;
@@ -377,12 +378,12 @@ where
             // establish a unique authoring correspondence.
             classified[i] = if desired
                 .iter()
-                .filter(|item| (*item).borrow() == value.borrow())
+                .filter(|item| (*item).borrow().differ_eq(value.borrow()))
                 .count()
                 == 1
                 && saved
                     .iter()
-                    .filter(|item| (*item).borrow() == value.borrow())
+                    .filter(|item| (*item).borrow().differ_eq(value.borrow()))
                     .count()
                     == 1
             {
@@ -390,7 +391,10 @@ where
             } else {
                 ListElementPairing::Ambiguous
             };
-        } else if saved.iter().any(|item| item.borrow() == value.borrow()) {
+        } else if saved
+            .iter()
+            .any(|item| item.borrow().differ_eq(value.borrow()))
+        {
             classified[i] = ListElementPairing::Ambiguous;
         }
     }

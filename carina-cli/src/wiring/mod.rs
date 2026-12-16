@@ -10375,7 +10375,7 @@ async fn read_data_source_with_retry_observing(
         .map_err(AppError::Provider)
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub(crate) enum DataSourceRefreshResolution {
     Resolved(DataSource),
     DeferredToApply {

@@ -1508,7 +1508,7 @@ fn delete_first_preserves_plain_unique_name() {
     let Effect::Create(target) = &plan.effects()[metadata.create_idx] else {
         panic!("expected create");
     };
-    assert_eq!(
+    crate::assert_differ_eq!(
         target.get_attr("bucket_name"),
         Some(&Value::Concrete(ConcreteValue::String("my-bucket".into())))
     );
@@ -1736,7 +1736,7 @@ fn create_before_destroy_with_coexisting_replacement_preserves_authored_target()
         "create effect must be ordered before delete for CBD"
     );
     match &plan.effects()[metadata.create_idx] {
-        Effect::Create(to) => assert_eq!(
+        Effect::Create(to) => crate::assert_differ_eq!(
             to.get_attr("cidr_block"),
             Some(&Value::Concrete(ConcreteValue::String(
                 "10.1.0.0/16".into()
@@ -1869,7 +1869,7 @@ fn create_before_destroy_preserves_changed_plain_unique_name() {
     let Effect::Create(target) = &plan.effects()[metadata.create_idx] else {
         panic!("expected create");
     };
-    assert_eq!(
+    crate::assert_differ_eq!(
         target.get_attr("bucket_name"),
         Some(&Value::Concrete(ConcreteValue::String("new-bucket".into())))
     );
@@ -2315,7 +2315,7 @@ fn list_elements_authored_field_removal_produces_update_for_paired_element() {
         panic!("expected port 443 map");
     };
     assert!(!port_80.contains_key("description"));
-    assert_eq!(
+    crate::assert_differ_eq!(
         port_443.get("description"),
         Some(&Value::Concrete(ConcreteValue::String("provider-default".into())).to_snapshot())
     );
@@ -2440,7 +2440,7 @@ fn whole_value_list_authoring_compares_and_sends_the_full_desired_list() {
     assert_eq!(patch.ops.len(), 1);
     assert!(matches!(
         &patch.ops[0],
-        crate::provider::PatchOp::Replace { value, .. } if value == &desired_rules
+        crate::provider::PatchOp::Replace { value, .. } if crate::resource::DifferEq::differ_eq(&(value), &(&desired_rules))
     ));
 }
 
@@ -2901,7 +2901,7 @@ async fn prior_state_transform_keeps_managed_and_data_source_key_spaces_separate
     let Current::Present(managed) = &current_states[&id] else {
         panic!("managed fixture must remain present");
     };
-    assert_eq!(
+    crate::assert_differ_eq!(
         managed.state().attributes.get("managed_normalized"),
         Some(&(Value::Concrete(ConcreteValue::Bool(true))).to_snapshot())
     );
@@ -2911,7 +2911,7 @@ async fn prior_state_transform_keeps_managed_and_data_source_key_spaces_separate
             .attributes
             .contains_key("data_source_normalized")
     );
-    assert_eq!(
+    crate::assert_differ_eq!(
         data_source_states[&id]
             .attributes
             .get("data_source_normalized"),
@@ -2965,7 +2965,7 @@ async fn prior_state_transform_rebuilds_managed_current_after_provider_transform
         }
         Current::MissingIdentifier(state) => state.state(),
     };
-    assert_eq!(
+    crate::assert_differ_eq!(
         state.attributes.get("normalized"),
         Some(&(Value::Concrete(ConcreteValue::Bool(true))).to_snapshot())
     );
@@ -3006,7 +3006,7 @@ async fn prior_state_transform_preserves_typed_managed_identifier() {
         panic!("normalization must retain the authoritative Present classification");
     };
     assert_eq!(present.identifier().as_str(), "typed-provider-id");
-    assert_eq!(
+    crate::assert_differ_eq!(
         present.state().attributes.get("normalized"),
         Some(&(Value::Concrete(ConcreteValue::Bool(true))).to_snapshot())
     );
@@ -4093,7 +4093,7 @@ fn plan_update_keeps_authored_empty_struct_in_provider_payload() {
     let [Effect::Update { to, .. }] = plan.effects() else {
         panic!("changing a non-empty struct to an authored empty struct must update");
     };
-    assert_eq!(to.get_attr("config"), Some(&empty()));
+    crate::assert_differ_eq!(to.get_attr("config"), Some(&empty()));
 }
 
 #[test]
@@ -4962,7 +4962,7 @@ fn route53_union_non_enum_literal_reaches_plan_as_string() {
     else {
         panic!("expected alias_target map in planned resource");
     };
-    assert_eq!(alias_target.get("hosted_zone_id"), Some(&literal));
+    crate::assert_differ_eq!(alias_target.get("hosted_zone_id"), Some(&literal));
 }
 
 #[test]

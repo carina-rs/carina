@@ -129,7 +129,7 @@ fn classified_update_rows_match_execution_plan(prepared: bool) {
     let actual = display
         .detail_rows(0, DetailLevel::Full, Some(&schemas), None, &provider)
         .unwrap();
-    assert_eq!(actual.as_ref(), expected);
+    crate::assert_differ_eq!(actual.as_ref(), (expected).as_slice());
 }
 
 #[test]

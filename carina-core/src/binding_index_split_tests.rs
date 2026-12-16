@@ -168,7 +168,7 @@ fn pre_apply_records_dsl_attributes() {
         wait_aliases: &[],
     });
     let view = bindings.get("a").expect("binding present");
-    assert_eq!(view.get("value"), Some(&(s("hello")).to_snapshot()));
+    crate::assert_differ_eq!(view.get("value"), Some(&(s("hello")).to_snapshot()));
 }
 
 #[test]
@@ -196,8 +196,8 @@ fn pre_apply_merges_state_for_missing_dsl_keys() {
         wait_aliases: &[],
     });
     let view = bindings.get("a").expect("binding present");
-    assert_eq!(view.get("dsl_only"), Some(&(s("from_dsl")).to_snapshot()));
-    assert_eq!(
+    crate::assert_differ_eq!(view.get("dsl_only"), Some(&(s("from_dsl")).to_snapshot()));
+    crate::assert_differ_eq!(
         view.get("state_only"),
         Some(&(s("from_state")).to_snapshot())
     );
@@ -235,7 +235,7 @@ fn pre_apply_composition_is_complete_for_coalesce_absence() {
         default: Box::new(fallback.clone()),
     });
 
-    assert_eq!(
+    crate::assert_differ_eq!(
         crate::validation::deferred_types::with_session_for_test(
             &crate::parser::LoadedProviderContext::empty_for_test(),
             |session| resolve_ref_value_status(&expression, &bindings, session)
@@ -269,7 +269,7 @@ fn add_compositions_layers_on_top_of_resources() {
     // Both bindings present after layering.
     assert!(bindings.get("a").is_some());
     let v_view = bindings.get("v").expect("composition binding present");
-    assert_eq!(
+    crate::assert_differ_eq!(
         v_view.get("role_arn"),
         Some(&(s("post_apply_arn")).to_snapshot())
     );
@@ -295,7 +295,7 @@ fn add_compositions_overwrites_same_name_resource_binding() {
         .expect("layer_live_compositions_post_apply");
 
     let view = bindings.get("rd").expect("rd binding present");
-    assert_eq!(view.get("v"), Some(&(s("post_apply")).to_snapshot()));
+    crate::assert_differ_eq!(view.get("v"), Some(&(s("post_apply")).to_snapshot()));
 }
 
 #[test]
@@ -339,12 +339,12 @@ fn managed_plus_virtual_layering() {
         .layer_live_compositions_post_apply(std::slice::from_ref(&virt))
         .expect("layer_live_compositions_post_apply");
 
-    assert_eq!(
+    crate::assert_differ_eq!(
         typed.get("a").and_then(|m| m.get("value")),
         Some(&(s("hello")).to_snapshot()),
         "managed binding mismatch",
     );
-    assert_eq!(
+    crate::assert_differ_eq!(
         typed.get("v").and_then(|m| m.get("forwarded")),
         Some(&(s("via_virtual")).to_snapshot()),
         "composition binding mismatch",

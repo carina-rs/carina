@@ -54,8 +54,8 @@ fn wait_resolves_target_and_depends_on_across_sibling_files() {
     ));
     assert_eq!(wait.until_predicate.root, "cert");
     assert_eq!(wait.until_predicate.attribute_segments, vec!["status"]);
-    assert_eq!(
-        wait.until_predicate.rhs,
+    carina_core::assert_differ_eq!(
+        wait.until_predicate.rhs.to_value(),
         Value::Concrete(ConcreteValue::String(
             "aws.acm.Certificate.Status.Issued".into()
         ))

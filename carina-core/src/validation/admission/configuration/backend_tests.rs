@@ -137,7 +137,7 @@ fn backend_receipts_keep_the_declaration_field_instance_and_revision() {
     let admitted = admit(loaded.parsed.backend.as_ref().unwrap()).unwrap();
     assert_eq!(admitted.placements().len(), admitted.attributes().len());
     for placed in admitted.placements().values() {
-        assert_eq!(
+        crate::assert_differ_eq!(
             placed.value(),
             &admitted.attributes()[placed.inner.destination.contract.attribute.as_str()]
         );
@@ -166,6 +166,6 @@ fn backend_receipts_keep_the_declaration_field_instance_and_revision() {
         let mut slot = TypedSlot::new(destination.clone());
         slot.place(placed.clone()).unwrap();
         assert_eq!(slot.place(wrong), Err(mismatch));
-        assert_eq!(slot.value(), Some(placed.value()));
+        crate::assert_differ_eq!(slot.value(), Some(placed.value()));
     }
 }

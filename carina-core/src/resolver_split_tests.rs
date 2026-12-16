@@ -118,7 +118,7 @@ fn resolve_managed_refs_resolves_resource_ref_against_managed_sibling() {
 
     // After resolution `b.dep` should be the literal string from `a`.
     let dep = managed[1].attributes.get("dep").expect("dep present");
-    assert_eq!(*dep, s("hello"), "expected resolved string, got {dep:?}");
+    crate::assert_differ_eq!(*dep, s("hello"), "expected resolved string, got {dep:?}");
 }
 
 #[test]
@@ -190,7 +190,7 @@ fn resolve_managed_refs_falls_through_state_attributes() {
     .expect("resolve managed");
 
     let dep = managed[1].attributes.get("dep").expect("dep present");
-    assert_eq!(*dep, s("from_state"), "expected state value, got {dep:?}");
+    crate::assert_differ_eq!(*dep, s("from_state"), "expected state value, got {dep:?}");
 }
 
 #[test]
@@ -222,7 +222,7 @@ fn resolve_live_composition_refs_post_apply_uses_provided_bindings() {
         .attributes
         .get("forwarded")
         .expect("forwarded present");
-    assert_eq!(
+    crate::assert_differ_eq!(
         forwarded.value().expect("value composition attribute"),
         s("post_apply_value")
     );
@@ -264,7 +264,7 @@ fn resolve_live_composition_refs_post_apply_picks_post_apply_value_not_pre_apply
         .attributes
         .get("role_arn")
         .expect("role_arn present");
-    assert_eq!(
+    crate::assert_differ_eq!(
         role_arn.value().expect("value composition attribute"),
         s("post_apply_arn"),
         "expected post-apply ARN, got {role_arn:?}",
@@ -298,7 +298,7 @@ fn resolve_live_composition_refs_post_apply_leaves_non_ref_values_intact() {
         .attributes
         .get("literal")
         .expect("literal present");
-    assert_eq!(
+    crate::assert_differ_eq!(
         literal.value().expect("value composition attribute"),
         s("kept")
     );
@@ -389,7 +389,7 @@ fn resolve_managed_refs_legacy_shim_produces_identical_result() {
     }
 
     for (m, l) in managed.iter().zip(legacy.iter()) {
-        assert_eq!(
+        crate::assert_differ_eq!(
             m.attributes,
             l.attributes,
             "managed/legacy attribute divergence for {}",
