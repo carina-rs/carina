@@ -48,7 +48,7 @@ fn undefined_function_references_keep_sibling_declaration_order() {
             names
                 .iter()
                 .map(|name| format!(
-                    "Undefined resource: '{name}'. Define it with 'let {name} = aws...'"
+                    "Undefined resource: '{name}'. Define it with 'let {name} = <provider>.<service>.<Type> {{ ... }}'"
                 ))
                 .collect::<Vec<_>>()
         );

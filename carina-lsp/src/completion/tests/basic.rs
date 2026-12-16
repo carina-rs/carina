@@ -1005,6 +1005,29 @@ fn issue4765_region_context_uses_supplied_markers() {
 }
 
 #[test]
+fn issue4765_region_context_ignores_single_segment_namespaces() {
+    let mut provider = display_hint_provider();
+    provider.region_completions_data.push(CompletionValue {
+        value: "acme.us_central1".into(),
+        description: "Iowa".into(),
+    });
+    for source in [
+        "let location = acme",
+        "let location = acme.",
+        "let resource = acme.service.Type",
+        "arguments {\n  resource: acme.service.Type",
+        "let resource = acme.service.Type {",
+    ] {
+        let position = crate::position::byte_offset_to_position(source, source.len()).unwrap();
+        let context = provider.get_completion_context(source, position);
+        assert!(
+            !matches!(context, CompletionContext::AfterProviderRegion { .. }),
+            "{source}: {context:?}"
+        );
+    }
+}
+
+#[test]
 fn issue4765_region_completions_filter_typed_marker() {
     let provider = display_hint_provider();
     for (marker, expected, description) in [
@@ -1059,16 +1082,12 @@ fn issue4765_availability_zones_use_provider_and_last_segment() {
 }
 
 #[test]
-fn issue4765_availability_zones_without_provider_use_all_values() {
+fn issue4765_availability_zones_without_provider_are_empty() {
     let provider = display_hint_provider();
     let identity =
         carina_core::schema::TypeIdentity::new(None::<&str>, ["AvailabilityZone"], "ZoneName");
     let items = provider.availability_zone_completions(&identity);
-    assert_eq!(items.len(), 16, "{items:?}");
-    for code in ["us_central1", "eu_west1", "ca_central1", "ap_northeast_1"] {
-        let label = format!("AvailabilityZone.ZoneName.{code}a");
-        find_completion(&items, &label);
-    }
+    assert!(items.is_empty(), "{items:?}");
 }
 
 #[test]

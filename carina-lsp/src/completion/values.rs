@@ -2294,17 +2294,15 @@ impl CompletionProvider {
         &self,
         identity: &TypeIdentity,
     ) -> Vec<CompletionItem> {
-        // Match the provider's first dotted segment; an identity without a
-        // provider uses all supplied region values, regardless of their markers.
-        let provider_prefix = identity.provider.as_ref().map(|p| format!("{p}."));
+        let Some(provider) = identity.provider.as_deref() else {
+            return Vec::new();
+        };
+        // Match the provider's first dotted segment, regardless of the region marker.
+        let provider_prefix = format!("{provider}.");
         let region_names: std::collections::HashMap<String, String> = self
             .region_completions_data
             .iter()
-            .filter(|c| {
-                provider_prefix
-                    .as_deref()
-                    .is_none_or(|prefix| c.value.starts_with(prefix))
-            })
+            .filter(|c| c.value.starts_with(&provider_prefix))
             .filter_map(|c| {
                 let region_code = c.value.rsplit('.').next()?;
                 // Extract short name from description like "Asia Pacific (Tokyo)" -> "Tokyo"

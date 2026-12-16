@@ -345,7 +345,7 @@ pub fn cases(row: &str) -> Vec<Case> {
                 c.files.iter_mut().find(|(name, _)| *name == "main.crn").unwrap().1.insert_str(0, loop_source(kind));
                 c.files.iter_mut().find(|(name, _)| *name == "mod/main.crn").unwrap().1 = PICK.into();
                 c.cli = vec![diagnostic(UNKNOWN, "mod/main.crn", Some((2, 30)))];
-                c.lsp = vec![diagnostic("Undefined resource: 'children'. Define it with 'let children = aws...'", "mod/main.crn", Some((1, 21)))];
+                c.lsp = vec![diagnostic("Undefined resource: 'children'. Define it with 'let children = <provider>.<service>.<Type> { ... }'", "mod/main.crn", Some((1, 21)))];
             }
             _ => panic!("unknown #4599 row {row}"),
         }

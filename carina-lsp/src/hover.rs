@@ -751,7 +751,9 @@ impl HoverProvider {
         let dsl_formats = self
             .region_completions
             .iter()
-            .filter(|c| c.value.rsplit('.').next() == Some(code))
+            .filter(|c| {
+                c.value.rsplit('.').next() == Some(code) && c.description == completion.description
+            })
             .map(|c| format!("`{}`", c.value))
             .collect::<Vec<_>>()
             .join(" / ");
@@ -1540,7 +1542,7 @@ mod tests {
             ("aws.Region.ap_northeast_1", "Asia Pacific (Tokyo)"),
             ("awscc.Region.ap_northeast_1", "Asia Pacific (Tokyo)"),
             ("acme.geography.Location.ap_northeast_1", "Tokyo"),
-            ("acme.Location.other_ap_northeast_1", "Elsewhere"),
+            ("acme.Location.other_ap_northeast_1", "Asia Pacific (Tokyo)"),
         ]
         .into_iter()
         .map(|(value, description)| CompletionValue {
@@ -1549,14 +1551,22 @@ mod tests {
         })
         .collect();
         let provider = HoverProvider::new(Arc::new(SchemaRegistry::new()), values);
-        let hover = provider.region_hover("aws.Region.ap_northeast_1").unwrap();
-        let HoverContents::Markup(content) = hover.contents else {
-            panic!("expected markdown hover");
-        };
-        assert_eq!(
-            content.value,
-            "## region\n\n**Asia Pacific (Tokyo)**\n\n- DSL format: `aws.Region.ap_northeast_1` / `awscc.Region.ap_northeast_1` / `acme.geography.Location.ap_northeast_1`"
-        );
+        for (word, expected) in [
+            (
+                "aws.Region.ap_northeast_1",
+                "## region\n\n**Asia Pacific (Tokyo)**\n\n- DSL format: `aws.Region.ap_northeast_1` / `awscc.Region.ap_northeast_1`",
+            ),
+            (
+                "acme.geography.Location.ap_northeast_1",
+                "## region\n\n**Tokyo**\n\n- DSL format: `acme.geography.Location.ap_northeast_1`",
+            ),
+        ] {
+            let hover = provider.region_hover(word).unwrap();
+            let HoverContents::Markup(content) = hover.contents else {
+                panic!("expected markdown hover");
+            };
+            assert_eq!(content.value, expected, "{word}");
+        }
     }
 
     #[test]

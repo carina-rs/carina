@@ -329,11 +329,12 @@ impl CompletionProvider {
             .region_completions_data
             .iter()
             .filter_map(|completion| {
-                let (provider_name, _) = completion.value.split_once('.')?;
+                let (namespace, _) = completion.value.rsplit_once('.')?;
+                // A marker needs both a provider and a type namespace.
+                let (provider_name, _) = namespace.split_once('.')?;
                 if !self.provider_names.iter().any(|name| name == provider_name) {
                     return None;
                 }
-                let (namespace, _) = completion.value.rsplit_once('.')?;
                 let region_prefix = &completion.value[..=namespace.len()];
                 (prefix.contains(region_prefix) || prefix.ends_with(namespace))
                     .then_some((provider_name, region_prefix))

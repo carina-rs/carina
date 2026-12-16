@@ -6252,8 +6252,9 @@ fn no_undefined_resource_for_declared_but_uninstalled_provider() {
     // in the current document but hasn't been downloaded (installed provider_names
     // is empty), the provider-namespaced enum reference on its right-hand side
     // used to be flagged as `Undefined resource: 'awscc'. Define it with 'let
-    // awscc = aws...'` — which is both wrong (awscc is a namespace, not a let
-    // binding) and actively misleading (following the fix breaks valid DSL).
+    // awscc = <provider>.<service>.<Type> { ... }'` — which is both wrong (awscc is
+    // a namespace, not a let binding) and actively misleading (following the fix
+    // breaks valid DSL).
     // Nothing installed — simulates missing .carina/.
     let engine = test_engine();
     let doc = create_document(
