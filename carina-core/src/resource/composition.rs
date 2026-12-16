@@ -30,7 +30,7 @@ use super::{
     AbsoluteBindingAddress, AccessPath, BindingAddress, DeferredValue, LeftoverPlaceholder,
     LeftoverPlaceholderContext, LeftoverPlaceholderPolicy, ModuleInstanceScope, NoPlaceholder,
     ParserPlaceholder, PlanValueKind, RelativeBindingName, ResolvedResourceId, ResourceIdentity,
-    RootScope, SnapshotLeaf, StructuralOperand, Value, ValueKind,
+    RootScope, SameContent, SnapshotLeaf, StructuralOperand, Value, ValueKind,
 };
 
 /// How a composition attribute is produced from the rest of the
@@ -74,6 +74,21 @@ enum LiveCompositionAttributeValue<
     Handle(ResolvedResourceId),
 }
 
+impl<P: ValueKind + Eq, B: BindingAddress> SameContent for LiveCompositionAttributeValue<P, B> {
+    fn same_content(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Forwarded(left_path), Self::Forwarded(right_path)) => left_path == right_path,
+            (Self::Derived(left_value), Self::Derived(right_value)) => {
+                left_value.same_content(right_value)
+            }
+            (Self::Handle(left_id), Self::Handle(right_id)) => left_id == right_id,
+            (Self::Forwarded(_left_path), _right) => false,
+            (Self::Derived(_left_value), _right) => false,
+            (Self::Handle(_left_id), _right) => false,
+        }
+    }
+}
+
 impl<P: ValueKind, B: BindingAddress> crate::resource::DifferEq
     for LiveCompositionAttributeValue<P, B>
 {
@@ -115,6 +130,24 @@ pub struct LiveCompositionAttribute<
     /// scope; retaining the provenance prevents an expanded caller value from
     /// being checked again and blamed on the output declaration.
     source_argument: Option<String>,
+}
+
+impl<P: ValueKind + Eq, B: BindingAddress> SameContent for LiveCompositionAttribute<P, B> {
+    fn same_content(&self, other: &Self) -> bool {
+        let Self {
+            value: left_value,
+            declared_type: left_declared_type,
+            source_argument: left_source_argument,
+        } = self;
+        let Self {
+            value: right_value,
+            declared_type: right_declared_type,
+            source_argument: right_source_argument,
+        } = other;
+        left_value.same_content(right_value)
+            && left_declared_type == right_declared_type
+            && left_source_argument == right_source_argument
+    }
 }
 
 impl<P: ValueKind, B: BindingAddress> crate::resource::DifferEq for LiveCompositionAttribute<P, B> {
@@ -431,6 +464,20 @@ pub struct LiveCompositionArgument<
     metadata: LiveCompositionArgumentMetadata,
 }
 
+impl<P: ValueKind + Eq, B: BindingAddress> SameContent for LiveCompositionArgument<P, B> {
+    fn same_content(&self, other: &Self) -> bool {
+        let Self {
+            operand: left_operand,
+            metadata: left_metadata,
+        } = self;
+        let Self {
+            operand: right_operand,
+            metadata: right_metadata,
+        } = other;
+        left_operand.same_content(right_operand) && left_metadata == right_metadata
+    }
+}
+
 impl<P: ValueKind, B: BindingAddress> crate::resource::DifferEq for LiveCompositionArgument<P, B> {
     fn differ_eq(&self, other: &Self) -> bool {
         let Self {
@@ -710,6 +757,24 @@ pub struct PendingModuleConstraint<
     message: ModuleConstraintMessage,
 }
 
+impl<P: ValueKind + Eq, B: BindingAddress> SameContent for PendingModuleConstraint<P, B> {
+    fn same_content(&self, other: &Self) -> bool {
+        let Self {
+            id: left_id,
+            expression: left_expression,
+            message: left_message,
+        } = self;
+        let Self {
+            id: right_id,
+            expression: right_expression,
+            message: right_message,
+        } = other;
+        left_id == right_id
+            && left_expression.same_content(right_expression)
+            && left_message == right_message
+    }
+}
+
 impl<P: ValueKind, B: BindingAddress> crate::resource::DifferEq for PendingModuleConstraint<P, B> {
     fn differ_eq(&self, other: &Self) -> bool {
         let Self {
@@ -888,6 +953,24 @@ pub struct LiveCompositionSignature<
     pub attributes: IndexMap<String, LiveCompositionAttribute<P, B>>,
     /// Constraints deferred until all referenced argument values are known.
     pub pending_constraints: Vec<PendingModuleConstraint<P, B>>,
+}
+
+impl<P: ValueKind + Eq, B: BindingAddress> SameContent for LiveCompositionSignature<P, B> {
+    fn same_content(&self, other: &Self) -> bool {
+        let Self {
+            arguments: left_arguments,
+            attributes: left_attributes,
+            pending_constraints: left_pending_constraints,
+        } = self;
+        let Self {
+            arguments: right_arguments,
+            attributes: right_attributes,
+            pending_constraints: right_pending_constraints,
+        } = other;
+        left_arguments.same_content(right_arguments)
+            && left_attributes.same_content(right_attributes)
+            && left_pending_constraints.same_content(right_pending_constraints)
+    }
 }
 
 impl<P: ValueKind, B: BindingAddress> crate::resource::DifferEq for LiveCompositionSignature<P, B> {
@@ -1664,6 +1747,42 @@ pub struct LiveComposition<P: ValueKind = NoPlaceholder, B: BindingAddress = Abs
     pub quoted_string_attrs: HashSet<String>,
     /// Parser-owned location of the module call that created this composition.
     pub declaration: crate::parser::DeclarationProvenance,
+}
+
+impl<P: ValueKind + Eq, B: BindingAddress> SameContent for LiveComposition<P, B> {
+    fn same_content(&self, other: &Self) -> bool {
+        let Self {
+            id: left_id,
+            signature: left_signature,
+            binding: left_binding,
+            dependency_bindings: left_dependency_bindings,
+            module_name: left_module_name,
+            instance: left_instance,
+            call_path: left_call_path,
+            quoted_string_attrs: left_quoted_string_attrs,
+            // Declaration locations were excluded by PartialEq.
+            declaration: _left_declaration,
+        } = self;
+        let Self {
+            id: right_id,
+            signature: right_signature,
+            binding: right_binding,
+            dependency_bindings: right_dependency_bindings,
+            module_name: right_module_name,
+            instance: right_instance,
+            call_path: right_call_path,
+            quoted_string_attrs: right_quoted_string_attrs,
+            declaration: _right_declaration,
+        } = other;
+        left_id == right_id
+            && left_signature.same_content(right_signature)
+            && left_binding == right_binding
+            && left_dependency_bindings == right_dependency_bindings
+            && left_module_name == right_module_name
+            && left_instance == right_instance
+            && left_call_path == right_call_path
+            && left_quoted_string_attrs == right_quoted_string_attrs
+    }
 }
 
 impl<P: ValueKind, B: BindingAddress> crate::resource::DifferEq for LiveComposition<P, B> {
