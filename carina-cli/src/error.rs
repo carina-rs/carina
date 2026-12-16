@@ -2295,6 +2295,92 @@ mod tests {
     use carina_core::provider::HostError as ProviderError;
 
     #[test]
+    fn missing_upstream_state_is_an_unpublished_value() {
+        let source = tempfile::tempdir().expect("upstream source directory");
+        let failure = UpstreamLoadFailure::MissingState {
+            binding: "up".into(),
+            source: Box::new(carina_core::paths::ResolvedPath::new(source.path()).unwrap()),
+        };
+
+        assert!(failure.is_unpublished_value(), "{failure:?}");
+    }
+
+    #[test]
+    fn missing_referenced_upstream_exports_are_unpublished_values() {
+        let failure = UpstreamLoadFailure::Admission {
+            error: Box::new(
+                carina_core::upstream_exports::UpstreamExportAdmissionError::MissingReferencedExports {
+                    binding: "up".into(),
+                },
+            ),
+            diagnostics: vec![],
+        };
+
+        assert!(failure.is_unpublished_value(), "{failure:?}");
+    }
+
+    #[test]
+    fn upstream_admission_diagnostics_prevent_deferring_missing_exports() {
+        let failure = UpstreamLoadFailure::Admission {
+            error: Box::new(
+                carina_core::upstream_exports::UpstreamExportAdmissionError::MissingReferencedExports {
+                    binding: "up".into(),
+                },
+            ),
+            diagnostics: vec!["invalid upstream export declaration".into()],
+        };
+
+        assert!(!failure.is_unpublished_value(), "{failure:?}");
+    }
+
+    #[test]
+    fn invalid_upstream_exports_are_not_unpublished_values() {
+        use carina_core::parser::TypeExpr;
+        use carina_core::upstream_exports::UpstreamExportAdmissionError;
+        use carina_core::validation::typecheck::TypeExprValueError;
+
+        for error in [
+            UpstreamExportAdmissionError::InvalidValue {
+                binding: "up".into(),
+                key: "x".into(),
+                error: Box::new(TypeExprValueError::MissingStructField {
+                    path: vec![],
+                    field: "name".into(),
+                    expected: Box::new(TypeExpr::String),
+                }),
+            },
+            UpstreamExportAdmissionError::Decode {
+                binding: "up".into(),
+                key: "x".into(),
+                error: carina_core::value::PersistedValueDecodeError::NestedExportNull,
+            },
+            UpstreamExportAdmissionError::UnresolvedValue {
+                binding: "up".into(),
+                key: "x".into(),
+                error: carina_core::resource::knowledge::KnowledgeError::InvalidStage {
+                    operation: "upstream export admission",
+                },
+            },
+        ] {
+            let failure = UpstreamLoadFailure::Admission {
+                error: Box::new(error),
+                diagnostics: vec![],
+            };
+            assert!(!failure.is_unpublished_value(), "{failure:?}");
+        }
+    }
+
+    #[test]
+    fn other_upstream_failures_are_not_unpublished_values() {
+        for failure in [
+            UpstreamLoadFailure::DroppedSavedKeys,
+            UpstreamLoadFailure::Other(Box::new(AppError::Config("invalid source".into()))),
+        ] {
+            assert!(!failure.is_unpublished_value(), "{failure:?}");
+        }
+    }
+
+    #[test]
     fn injected_decrypt_failures_render_once_through_the_cli_error_chain() {
         use carina_core::parser::{DecryptError, ParseDiagnosticStyle, ProviderContext};
         for (failure, expected) in [

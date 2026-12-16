@@ -99,7 +99,7 @@ impl UpstreamExportAdmissionError {
     pub fn is_unpublished_value(&self) -> bool {
         match self {
             Self::MissingReferencedExports { .. } => true,
-            Self::AuthoredPayload(error) => error.is_missing_upstream_export(),
+            Self::AuthoredPayload(_) => false,
             Self::InvalidValue { .. } | Self::UnresolvedValue { .. } | Self::Decode { .. } => false,
         }
     }

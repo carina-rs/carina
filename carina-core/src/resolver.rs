@@ -92,8 +92,7 @@ impl ResolutionError {
         }
     }
 
-    /// Identify an unpublished upstream export through typed evaluation context.
-    pub(crate) fn is_missing_upstream_export(&self) -> bool {
+    fn is_missing_upstream_export(&self) -> bool {
         match self {
             Self::MissingUpstreamExport { .. } => true,
             Self::Context { error, .. } => error.is_missing_upstream_export(),

@@ -443,6 +443,60 @@ fn state_refresh_preserves_coalesce_export_when_upstream_export_key_is_missing()
 }
 
 #[test]
+fn state_refresh_rejects_invalid_upstream_export_value_without_saving() {
+    let fixture = Fixture::new("exports { x = base.x }\n");
+    fs::write(
+        fixture.base.join("exports.crn"),
+        "exports { x: String = r.key }\n",
+    )
+    .expect("declare the upstream export type");
+    fixture.apply_base();
+    let before = fixture.apply_up();
+    assert_eq!(before["exports"], json!({ "x": "k-1" }));
+    let state_path = fixture.up.join("carina.state.json");
+    let before_bytes = fs::read(&state_path).expect("read downstream state");
+
+    let base_state_path = fixture.base.join("carina.state.json");
+    let mut base_state: Value =
+        serde_json::from_slice(&fs::read(&base_state_path).expect("read upstream state"))
+            .expect("valid upstream state JSON");
+    base_state["exports"]["x"] = json!(5);
+    fs::write(
+        &base_state_path,
+        serde_json::to_vec_pretty(&base_state).expect("encode invalid upstream export"),
+    )
+    .expect("write invalid upstream export");
+
+    let plan = run(&fixture.up, &["plan"]);
+    let plan_text = output_text(&plan);
+    assert_eq!(plan.status.code(), Some(1), "{plan_text}");
+    let plan_stderr = String::from_utf8_lossy(&plan.stderr);
+    assert!(
+        plan_stderr.contains("upstream export 'base.x'"),
+        "{plan_text}"
+    );
+    assert!(
+        plan_stderr.contains("expected String, got int"),
+        "{plan_text}"
+    );
+
+    let output = run(&fixture.up, &["state", "refresh"]);
+    let text = output_text(&output);
+    assert_eq!(output.status.code(), Some(1), "{text}");
+    assert_eq!(output.stderr, plan.stderr, "{text}\nplan:\n{plan_text}");
+    assert!(!text.contains("State refreshed:"), "{text}");
+    assert!(!text.contains("State saved (serial:"), "{text}");
+    let after = fixture.state();
+    assert_eq!(after["serial"], before["serial"], "{text}");
+    assert_eq!(after["exports"], before["exports"], "{text}");
+    assert_eq!(
+        fs::read(&state_path).expect("read unchanged downstream state"),
+        before_bytes,
+        "{text}"
+    );
+}
+
+#[test]
 fn state_refresh_rejects_broken_upstream_source_without_saving() {
     let fixture = Fixture::new("exports { x = base.x }\n");
     let before = fixture.apply_up();
