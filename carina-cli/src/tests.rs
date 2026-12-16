@@ -2638,6 +2638,9 @@ async fn lock_released_on_write_state_failure() {
             ),
             state_save_inputs: final_state_save_inputs(&[]),
             export_resolution_inputs: Some(ExportResolutionInputs {
+                remote_bindings: &crate::commands::plan::LoadedUpstreamBindings::for_test(
+                    Default::default(),
+                ),
                 export_params: &checked_exports(&[]),
                 data_source_values: &DataSourceValues::empty(),
                 resources: &[],
@@ -2786,6 +2789,9 @@ async fn finalize_apply_uses_write_state_locked() {
             ),
             state_save_inputs: final_state_save_inputs(&[]),
             export_resolution_inputs: Some(ExportResolutionInputs {
+                remote_bindings: &crate::commands::plan::LoadedUpstreamBindings::for_test(
+                    Default::default(),
+                ),
                 export_params: &checked_exports(&[]),
                 data_source_values: &DataSourceValues::empty(),
                 resources: &[],
@@ -3157,6 +3163,9 @@ async fn finalize_apply_without_lock_uses_write_state() {
             ),
             state_save_inputs: final_state_save_inputs(&[]),
             export_resolution_inputs: Some(ExportResolutionInputs {
+                remote_bindings: &crate::commands::plan::LoadedUpstreamBindings::for_test(
+                    Default::default(),
+                ),
                 export_params: &checked_exports(&[]),
                 data_source_values: &DataSourceValues::empty(),
                 resources: &[],
@@ -3236,6 +3245,9 @@ async fn finalize_apply_resolves_exports_from_execution_result_data_sources() {
             ),
             state_save_inputs: final_state_save_inputs(&[]),
             export_resolution_inputs: Some(ExportResolutionInputs {
+                remote_bindings: &crate::commands::plan::LoadedUpstreamBindings::for_test(
+                    Default::default(),
+                ),
                 export_params: &checked_exports(&export_params),
                 data_source_values: &data_source_values,
                 resources: &[],
@@ -5386,6 +5398,7 @@ async fn persist_exports_only_clears_state_exports_when_params_empty() {
         &[],
         &std::collections::HashMap::new(),
         &loaded_provider_context(),
+        &crate::commands::plan::LoadedUpstreamBindings::for_test(Default::default()),
     )
     .await;
 
@@ -5434,6 +5447,7 @@ async fn persist_exports_only_writes_state_with_new_exports() {
         &[],
         &std::collections::HashMap::new(),
         &loaded_provider_context(),
+        &crate::commands::plan::LoadedUpstreamBindings::for_test(Default::default()),
     )
     .await;
 
@@ -5486,6 +5500,7 @@ async fn persist_exports_only_saves_state_then_errors_for_unresolved_export() {
         &[],
         &HashMap::new(),
         &loaded_provider_context(),
+        &crate::commands::plan::LoadedUpstreamBindings::for_test(Default::default()),
     )
     .await;
 
@@ -5545,6 +5560,9 @@ async fn finalize_apply_clears_state_exports_when_params_empty() {
             ),
             state_save_inputs: final_state_save_inputs(&[]),
             export_resolution_inputs: Some(ExportResolutionInputs {
+                remote_bindings: &crate::commands::plan::LoadedUpstreamBindings::for_test(
+                    Default::default(),
+                ),
                 export_params: &checked_exports(&[]),
                 data_source_values: &DataSourceValues::empty(),
                 resources: &[],
@@ -5706,6 +5724,9 @@ async fn finalize_apply_persists_successful_state_when_one_export_is_unresolved(
             ),
             state_save_inputs: final_state_save_inputs(&sorted_resources),
             export_resolution_inputs: Some(ExportResolutionInputs {
+                remote_bindings: &crate::commands::plan::LoadedUpstreamBindings::for_test(
+                    Default::default(),
+                ),
                 export_params: &checked_exports(&export_params),
                 data_source_values: &DataSourceValues::empty(),
                 resources: &export_resources
@@ -5823,6 +5844,9 @@ async fn finalize_apply_persists_resource_state_before_reporting_export_error() 
             ),
             state_save_inputs: final_state_save_inputs(&sorted_resources),
             export_resolution_inputs: Some(ExportResolutionInputs {
+                remote_bindings: &crate::commands::plan::LoadedUpstreamBindings::for_test(
+                    Default::default(),
+                ),
                 export_params: &checked_exports(&export_params),
                 data_source_values: &DataSourceValues::empty(),
                 resources: &export_resources

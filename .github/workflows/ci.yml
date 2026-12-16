@@ -122,6 +122,8 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          submodules: recursive
       - run: scripts/verify.sh provider-boundaries
 
   binding-addresses:
@@ -441,7 +443,7 @@ jobs:
 
   test-result:
     name: Test
-    needs: [changes, test, test-partition, test-isolation, test-provider-cause, test-doctests]
+    needs: [changes, test, provider-boundaries, test-partition, test-isolation, test-provider-cause, test-doctests]
     # Preserve the required check's legitimate docs/version-only skip. An
     # unsuccessful change detector must instead run this job and fail closed.
     if: always() && github.event_name != 'push' && (needs.changes.result != 'success' || (needs.changes.outputs.code == 'true' && (github.event_name != 'pull_request' || needs.changes.outputs.version_only != 'true')))

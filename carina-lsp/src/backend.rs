@@ -6,7 +6,7 @@ use carina_core::formatter::{self, FormatConfig};
 use carina_core::parser::ProviderContext;
 use carina_core::paths::PathIdentity;
 use carina_core::provider::{self as provider_mod, ProviderFactory};
-use carina_core::schema::{CompletionValue, SchemaRegistry, collect_all_block_names};
+use carina_core::schema::{CompletionValue, SchemaRegistry};
 use carina_provider_resolver::ProviderArtifactFingerprint;
 use dashmap::DashMap;
 use tower_lsp::jsonrpc::Result;
@@ -27,18 +27,8 @@ pub fn document_end_position(text: &str) -> (u32, u32) {
     (end.line, end.character)
 }
 
-fn format_document_with_schemas(
-    text: &str,
-    config: &FormatConfig,
-    schemas: &SchemaRegistry,
-) -> std::result::Result<String, formatter::FormatParseError> {
-    let block_names = collect_all_block_names(schemas);
-    formatter::format_with_block_names(text, config, &block_names)
-}
-
 /// Schema-dependent providers that are rebuilt when provider configs change.
 struct ProviderState {
-    schemas: Arc<SchemaRegistry>,
     diagnostic_engine: DiagnosticEngine,
     completion_provider: CompletionProvider,
     hover_provider: HoverProvider,
@@ -146,7 +136,6 @@ impl ProviderState {
             );
         }
         Self {
-            schemas: Arc::clone(&schemas),
             diagnostic_engine,
             completion_provider: CompletionProvider::new(
                 Arc::clone(&schemas),
@@ -164,6 +153,11 @@ impl ProviderState {
 
     fn schema_count(&self) -> usize {
         self.diagnostic_engine.schema_count()
+    }
+
+    #[cfg(test)]
+    fn schemas(&self) -> &Arc<SchemaRegistry> {
+        self.diagnostic_engine.schemas()
     }
 
     /// True when a fresh probe of the configured providers no longer matches
@@ -679,20 +673,8 @@ impl LanguageServer for Backend {
         if let Some(doc) = self.documents.get(uri) {
             let text = doc.text();
             let config = FormatConfig::default();
-            let base_path = uri
-                .to_file_path()
-                .ok()
-                .and_then(|p| p.parent().map(|p| p.to_path_buf()));
-            let schemas = {
-                let providers = self.providers.read().await;
-                let state = base_path
-                    .as_ref()
-                    .map(|p| providers.state_for_path(p))
-                    .unwrap_or(&providers.empty);
-                Arc::clone(&state.schemas)
-            };
 
-            match format_document_with_schemas(&text, &config, &schemas) {
+            match formatter::format(&text, &config) {
                 Ok(formatted) => {
                     if formatted == text {
                         return Ok(None);
@@ -1309,7 +1291,7 @@ mod tests {
             _config: &carina_core::provider::ProviderSession,
             _initialize_outcome: carina_core::provider::InitializeOutcomeMint,
         ) -> BoxFuture<'_, ProviderResult<carina_core::provider::ProviderInitialization>> {
-            Box::pin(async { unreachable!("formatting tests do not instantiate providers") })
+            Box::pin(async { unreachable!("caller-selection tests do not instantiate providers") })
         }
 
         fn schema_witness(&self) -> carina_core::schema::ValidatedProviderSchemaWitness {
@@ -1335,7 +1317,7 @@ mod tests {
                             .build(),
                     )
                     .validate()
-                    .expect("formatting test schema must be valid"),
+                    .expect("caller-selection test schema must be valid"),
             ]
         }
     }
@@ -1477,22 +1459,6 @@ mod tests {
             vec![("mock".to_string(), ProviderArtifactFingerprint::default())],
             carina_core::EnvironmentSnapshot::empty(),
         )
-    }
-
-    #[test]
-    fn formatting_without_eligible_block_names_matches_plain_format() {
-        let input = r#"awscc.ec2.ipam {
-  description="regional IPAM"
-  tags = ["network", "shared"]
-}
-"#;
-        let config = FormatConfig::default();
-        let schemas = SchemaRegistry::new();
-        let expected = formatter::format(input, &config).unwrap();
-
-        let actual = format_document_with_schemas(input, &config, &schemas).unwrap();
-
-        assert_eq!(actual.as_bytes(), expected.as_bytes());
     }
 
     #[test]
@@ -1924,7 +1890,7 @@ let duplicate = mock.test.resource {
             .collect::<Vec<_>>();
 
         assert!(
-            !state.schemas.has_managed("mock", "test.resource"),
+            !state.schemas().has_managed("mock", "test.resource"),
             "a sourced mock whose plugin failed to load must not silently receive the built-in catalog",
         );
         assert!(
@@ -1969,10 +1935,17 @@ let duplicate = mock.test.resource {
         );
 
         let state = states.state_for_path(&module);
-        let block_names = collect_all_block_names(&state.schemas);
+        let schema = state
+            .schemas()
+            .get(
+                "mock",
+                "test.resource",
+                carina_core::schema::SchemaKind::Resource,
+            )
+            .unwrap();
 
         assert_eq!(
-            block_names.get("rules").map(String::as_str),
+            schema.as_schema().attributes()["rules"].block_name(),
             Some("first_rule")
         );
     }
@@ -2239,12 +2212,12 @@ mod reload_skip_tests {
             .unwrap();
         backend.load_schemas().await;
         let schemas = Arc::clone(
-            &backend
+            backend
                 .providers
                 .read()
                 .await
                 .state_for_path(&module)
-                .schemas,
+                .schemas(),
         );
         assert!(
             !schemas.is_empty(),
@@ -2254,24 +2227,24 @@ mod reload_skip_tests {
         assert_eq!(builds.load(Ordering::SeqCst), 1);
         assert!(Arc::ptr_eq(
             &schemas,
-            &backend
+            backend
                 .providers
                 .read()
                 .await
                 .state_for_path(&caller)
-                .schemas
+                .schemas()
         ));
         std::fs::write(&provider_file, "provider mock { region = 'changed' }\n").unwrap();
         backend.load_schemas().await;
         assert_eq!(builds.load(Ordering::SeqCst), 2);
         assert!(!Arc::ptr_eq(
             &schemas,
-            &backend
+            backend
                 .providers
                 .read()
                 .await
                 .state_for_path(&caller)
-                .schemas
+                .schemas()
         ));
         std::fs::remove_file(provider_file).unwrap();
         backend.load_schemas().await;
@@ -2318,7 +2291,14 @@ mod reload_skip_tests {
             .unwrap();
         backend.load_schemas().await;
         assert_eq!(builds.load(Ordering::SeqCst), 1, "aliases must load once");
-        let schemas = Arc::clone(&backend.providers.read().await.state_for_path(&real).schemas);
+        let schemas = Arc::clone(
+            backend
+                .providers
+                .read()
+                .await
+                .state_for_path(&real)
+                .schemas(),
+        );
         backend.load_schemas().await;
         assert_eq!(
             builds.load(Ordering::SeqCst),
@@ -2327,7 +2307,12 @@ mod reload_skip_tests {
         );
         assert!(Arc::ptr_eq(
             &schemas,
-            &backend.providers.read().await.state_for_path(&link).schemas,
+            backend
+                .providers
+                .read()
+                .await
+                .state_for_path(&link)
+                .schemas(),
         ));
         // A new preferred alias changes display spelling, not configuration.
         std::os::unix::fs::symlink(&real, temp.path().join("alias")).unwrap();

@@ -4,6 +4,8 @@ title: fmt
 
 Format `.crn` files. The formatter aligns attributes within each block and applies consistent indentation, matching the formatting the LSP applies on **Format Document**.
 
+The result depends only on the file contents. Formatting does not need providers or `carina init`. List literals (`attr = [{ ... }]`) and nested blocks are kept in the syntax you wrote; [`carina lint`](/reference/cli/lint/) suggests block syntax where appropriate.
+
 ## Usage
 
 ```bash

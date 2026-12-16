@@ -35,7 +35,7 @@ async fn plan(fixture: &ApplyCancellationFixture, wiring: &ValidatedWiring) -> (
         &carina_state::ObservedStateFile::for_test(state),
         true,
         crate::commands::shared::progress::ProgressSink::Human,
-        &std::collections::BTreeMap::new(),
+        &crate::commands::plan::LoadedUpstreamBindings::for_test(std::collections::BTreeMap::new()),
         &carina_core::identifier::StateBlockClaims::empty(),
         &crate::test_support::empty_state_block_targets(),
         crate::wiring::RowRequest::Render(carina_core::detail_rows::DetailLevel::Full),

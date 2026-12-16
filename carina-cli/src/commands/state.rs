@@ -50,7 +50,10 @@ use super::{
     BackendLockRequirement, DriftCommand, ReadBackendWarningPolicy, resolve_backend_for_read,
     verify_for_mutation,
 };
-use crate::commands::plan::{ReadOnlyProviderInputs, load_and_resolve_read_only_provider_configs};
+use crate::commands::plan::{
+    ReadOnlyProviderInputs, load_and_resolve_read_only_provider_configs,
+    load_and_resolve_refresh_provider_configs,
+};
 use crate::commands::shared::finalize::{FinalizationContext, release_lock_after_execute};
 use crate::commands::shared::lock_heartbeat::{StateLock, StateLockMode, StateLockRef};
 use crate::commands::shared::progress::{
@@ -207,7 +210,7 @@ fn complete_state_lookup_from(state: &StateFile, current: &str) -> Vec<Completio
 
 #[derive(clap::Subcommand)]
 pub enum StateCommands {
-    /// Delete state bucket (requires --force flag)
+    /// Delete the state bucket and everything in it (asks for the bucket name unless --force is given)
     BucketDelete {
         /// Name of the bucket to delete
         bucket_name: String,
@@ -1645,7 +1648,7 @@ pub(crate) async fn run_state_refresh_locked(
     let state_blocks = validated_config.reconcile_for_state_refresh(&state_file);
     let (ctx, parsed) = validated_config.context_and_resources();
 
-    let provider_inputs = load_and_resolve_read_only_provider_configs(
+    let provider_inputs = load_and_resolve_refresh_provider_configs(
         validated_config.context().runtime(),
         parsed,
         base_dir,
@@ -1808,7 +1811,6 @@ pub(crate) async fn run_state_refresh_locked(
             orphans,
             already_refreshed,
         });
-    let empty_remote_bindings = std::collections::BTreeMap::new();
     let data_source_values = addressed_expansion
         .read_data_sources_phase2(AddressedDataSourceReadInputs {
             graph_metadata: carina_core::resolved_graph::DataSourceReadGraphMetadata::from_expanded(
@@ -1819,7 +1821,7 @@ pub(crate) async fn run_state_refresh_locked(
             refresh_phase: Some(&refresh_phase),
             compositions: &parsed.compositions,
             data_sources: &parsed.data_sources,
-            remote_bindings: &empty_remote_bindings,
+            remote_bindings: provider_inputs.remote_bindings(),
             schemas: ctx.schemas(),
             saved_dep_bindings: &saved_dep_bindings,
             cancel: Some(&cancel),
@@ -1839,7 +1841,7 @@ pub(crate) async fn run_state_refresh_locked(
             comparison_provider: &provider,
             expansion: &mut prepared_expansion,
             warning_policy: crate::wiring::DeferredForWarningPolicy::Print,
-            remote_bindings: &Default::default(),
+            remote_bindings: provider_inputs.remote_bindings(),
             state_file: &state_file,
             saved_dep_bindings: &saved_dep_bindings,
             refresh_phase: &refresh_phase,
@@ -1872,7 +1874,7 @@ pub(crate) async fn run_state_refresh_locked(
             data_sources: &parsed.data_sources,
             managed_current: &managed_current,
             orphans: &orphans,
-            remote_bindings: &empty_remote_bindings,
+            remote_bindings: provider_inputs.remote_bindings(),
             schemas: ctx.schemas(),
             wait_aliases: &wait_aliases,
             saved_dep_bindings: &saved_dep_bindings,
@@ -2090,15 +2092,13 @@ pub(crate) async fn run_state_refresh_locked(
             ctx.schemas(),
             &sorted_resources,
         );
-        let export_bindings = carina_core::binding_index::ResolvedBindings::post_observation_live(
-            carina_core::binding_index::LivePreApplyInputs {
-                managed: &sorted_resources,
-                compositions: &parsed.compositions,
-                managed_current: &plan_input_current,
-                data_source_values: &data_source_values,
-                remote_bindings: &empty_remote_bindings,
-                wait_aliases: &wait_aliases,
-            },
+        let export_bindings = crate::wiring::post_observation_live_bindings(
+            &sorted_resources,
+            &parsed.compositions,
+            &plan_input_current,
+            &data_source_values,
+            provider_inputs.remote_bindings(),
+            &wait_aliases,
         );
 
         let checked_exports = crate::wiring::settle_type_checks(
@@ -2125,6 +2125,7 @@ pub(crate) async fn run_state_refresh_locked(
                 export_params: &checked_exports,
                 pre_resolve_compositions: &parsed.compositions,
                 post_apply_states: &post_apply_states,
+                remote_bindings: provider_inputs.remote_bindings(),
                 schemas: ctx.schemas(),
                 wait_aliases: &wait_aliases,
                 provider_context: ctx.provider_context(),
@@ -5452,7 +5453,9 @@ mod tests {
                 comparison_provider: &comparison_provider,
                 expansion: &mut prepared_expansion,
                 warning_policy: crate::wiring::DeferredForWarningPolicy::Suppress,
-                remote_bindings: &Default::default(),
+                remote_bindings: &crate::commands::plan::LoadedUpstreamBindings::for_test(
+                    Default::default(),
+                ),
                 state_file: &state_file,
                 saved_dep_bindings: &HashMap::new(),
                 refresh_phase: &refresh_phase,

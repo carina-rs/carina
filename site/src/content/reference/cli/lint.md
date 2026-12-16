@@ -21,6 +21,8 @@ carina lint [PATH]
 - Mixed tag key styles
 - Duplicate declarations, including inside imported modules
 
+The `List<Struct>` block-syntax check needs provider schemas. Run [`carina init`](/reference/cli/init/) to install the providers. [`carina fmt`](/reference/cli/fmt/) does not apply this suggestion and keeps list literals and blocks as written.
+
 ## Output
 
 Each finding is printed as `warning: <file>:<line>  <message>`. If any warning is found, `lint` exits with code `1`; otherwise it prints "No lint warnings found."

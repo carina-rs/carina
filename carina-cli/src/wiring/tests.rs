@@ -1002,7 +1002,9 @@ async fn post_expansion_seam_carries_non_empty_preparation_diagnostics() {
                 provider: &provider,
                 normalizer: &provider,
                 provider_configs: &[],
-                remote_bindings: &Default::default(),
+                remote_bindings: &crate::commands::plan::LoadedUpstreamBindings::for_test(
+                    Default::default(),
+                ),
                 state_file: &carina_state::ObservedStateFile::for_test((state_file).clone()),
                 state_block_claims: &state_block_claims,
                 resolved_state_block_targets: &resolved_state_block_targets,
@@ -1248,7 +1250,9 @@ let item = test.thing {
             &carina_state::ObservedStateFile::for_test((state_file).clone()),
             refresh,
             ProgressSink::Human,
-            &std::collections::BTreeMap::new(),
+            &crate::commands::plan::LoadedUpstreamBindings::for_test(
+                std::collections::BTreeMap::new(),
+            ),
             &StateBlockClaims::default(),
             &crate::test_support::empty_state_block_targets(),
             crate::wiring::RowRequest::Render(carina_core::detail_rows::DetailLevel::Full),
@@ -1355,7 +1359,7 @@ async fn anonymous_to_named_enum_and_int_match_through_multifile_state_wiring() 
         &carina_state::ObservedStateFile::for_test((state_file).clone()),
         false,
         ProgressSink::Human,
-        &std::collections::BTreeMap::new(),
+        &crate::commands::plan::LoadedUpstreamBindings::for_test(std::collections::BTreeMap::new()),
         &StateBlockClaims::default(),
         &crate::test_support::empty_state_block_targets(),
         crate::wiring::RowRequest::Render(carina_core::detail_rows::DetailLevel::Full),
@@ -1450,7 +1454,7 @@ async fn anonymous_to_named_unordered_enum_list_matches_reordered_persisted_stat
         &carina_state::ObservedStateFile::for_test((state_file).clone()),
         false,
         ProgressSink::Human,
-        &std::collections::BTreeMap::new(),
+        &crate::commands::plan::LoadedUpstreamBindings::for_test(std::collections::BTreeMap::new()),
         &StateBlockClaims::default(),
         &crate::test_support::empty_state_block_targets(),
         crate::wiring::RowRequest::Render(carina_core::detail_rows::DetailLevel::Full),
@@ -1671,7 +1675,9 @@ let first = test.thing {
             &carina_state::ObservedStateFile::for_test((state_file).clone()),
             false,
             ProgressSink::Human,
-            &std::collections::BTreeMap::new(),
+            &crate::commands::plan::LoadedUpstreamBindings::for_test(
+                std::collections::BTreeMap::new(),
+            ),
             &StateBlockClaims::default(),
             &crate::test_support::empty_state_block_targets(),
             crate::wiring::RowRequest::Render(carina_core::detail_rows::DetailLevel::Full),
@@ -1797,7 +1803,9 @@ let direct = awscc.ec2.Route {
             &carina_state::ObservedStateFile::for_test((state_file).clone()),
             false,
             ProgressSink::Human,
-            &std::collections::BTreeMap::new(),
+            &crate::commands::plan::LoadedUpstreamBindings::for_test(
+                std::collections::BTreeMap::new(),
+            ),
             &StateBlockClaims::default(),
             &crate::test_support::empty_state_block_targets(),
             crate::wiring::RowRequest::Render(carina_core::detail_rows::DetailLevel::Full),
@@ -2472,7 +2480,6 @@ async fn factory_building_parses_grants_lazily_and_threads_matching_trust() {
         &user_dirs,
         &provider_loading_configs(&[] as &[carina_core::parser::ExpandedProviderConfig]),
         &carina_core::paths::ResolvedPath::new(tmp.path()).unwrap(),
-        false,
         &invalid,
         move |_verified| {
             called.store(true, Ordering::SeqCst);
@@ -2494,7 +2501,6 @@ async fn factory_building_parses_grants_lazily_and_threads_matching_trust() {
         &user_dirs,
         &provider_loading_configs(std::slice::from_ref(&config)),
         &carina_core::paths::ResolvedPath::new(tmp.path()).unwrap(),
-        false,
         &invalid,
         move |_verified| {
             called.store(true, Ordering::SeqCst);
@@ -2524,7 +2530,6 @@ async fn factory_building_parses_grants_lazily_and_threads_matching_trust() {
         &user_dirs,
         &provider_loading_configs(&[config]),
         &carina_core::paths::ResolvedPath::new(tmp.path()).unwrap(),
-        false,
         &valid,
         move |verified| {
             observed.store(
@@ -2582,7 +2587,6 @@ async fn duplicate_sourced_default_provider_kind_stops_before_a_second_load() {
         &user_dirs,
         &provider_loading_configs(&configs),
         &carina_core::paths::ResolvedPath::new(tmp.path()).unwrap(),
-        true,
         &inputs,
         move |_verified| {
             observed.fetch_add(1, Ordering::SeqCst);
@@ -2603,35 +2607,6 @@ async fn duplicate_sourced_default_provider_kind_stops_before_a_second_load() {
     };
     assert!(message.contains("duplicate"), "{message}");
     assert_eq!(hard_loads.load(Ordering::SeqCst), 1);
-
-    let formatting_loads = Arc::new(AtomicUsize::new(0));
-    let observed = Arc::clone(&formatting_loads);
-    let (factories, errors) = build_factories_from_providers_impl_using_for_test(
-        &user_dirs,
-        &provider_loading_configs(&configs),
-        &carina_core::paths::ResolvedPath::new(tmp.path()).unwrap(),
-        false,
-        &inputs,
-        move |_verified| {
-            observed.fetch_add(1, Ordering::SeqCst);
-            async {
-                Err(carina_plugin_host::WasmProviderLoadError::Other(
-                    "first load failed".into(),
-                ))
-            }
-        },
-        &mut crate::wiring::ProviderNoticeSink::new(move |_| {}),
-    )
-    .expect("formatting must retain duplicate-provider failure as a diagnostic");
-
-    assert!(factories.is_empty());
-    assert_eq!(formatting_loads.load(Ordering::SeqCst), 1);
-    assert!(
-        errors
-            .get("duplicate")
-            .is_some_and(|message| message.contains("declared more than once")),
-        "formatting must report the duplicate provider kind: {errors:?}"
-    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2660,7 +2635,6 @@ async fn aws_credential_load_error_maps_to_typed_startup_error() {
         &user_dirs,
         &provider_loading_configs(&[config]),
         &carina_core::paths::ResolvedPath::new(tmp.path()).unwrap(),
-        true,
         &grants,
         |verified| {
             assert_eq!(
@@ -3301,7 +3275,6 @@ async fn typed_provider_name_mismatches_map_to_fatal_source_errors() {
         &user_dirs,
         &provider_loading_configs(std::slice::from_ref(&config)),
         &carina_core::paths::ResolvedPath::new(tmp.path()).unwrap(),
-        true,
         &inputs,
         |_verified| async {
             Err(
@@ -3324,7 +3297,6 @@ async fn typed_provider_name_mismatches_map_to_fatal_source_errors() {
         &user_dirs,
         &provider_loading_configs(std::slice::from_ref(&config)),
         &carina_core::paths::ResolvedPath::new(tmp.path()).unwrap(),
-        true,
         &trusted_inputs,
         |_verified| async { panic!("trusted identity mismatch must fail before the WASM loader") },
         &mut crate::wiring::ProviderNoticeSink::new(move |_| {}),
@@ -3336,31 +3308,6 @@ async fn typed_provider_name_mismatches_map_to_fatal_source_errors() {
         error,
         AppError::SourceProviderTrustMismatch { .. }
     ));
-
-    let (factories, errors) = build_factories_from_providers_impl_using_for_test(
-        &user_dirs,
-        &provider_loading_configs(std::slice::from_ref(&config)),
-        &carina_core::paths::ResolvedPath::new(tmp.path()).unwrap(),
-        false,
-        &inputs,
-        |_verified| async {
-            Err(
-                carina_plugin_host::WasmProviderLoadError::ProviderNameMismatch {
-                    configured: "configured".into(),
-                    reported: "reported".into(),
-                },
-            )
-        },
-        &mut crate::wiring::ProviderNoticeSink::new(move |_| {}),
-    )
-    .unwrap();
-    assert!(factories.is_empty());
-    assert!(
-        errors
-            .get("configured")
-            .is_some_and(|message| message.contains("artifact-reported name 'reported'")),
-        "the factory-discovery path must retain mismatches as load diagnostics: {errors:?}"
-    );
 }
 
 #[test]
@@ -3425,7 +3372,6 @@ async fn unverified_official_factory_load_case() {
         &user_dirs,
         &provider_loading_configs(std::slice::from_ref(&config)),
         &carina_core::paths::ResolvedPath::new(project.path()).unwrap(),
-        false,
         &inputs,
         move |_verified| {
             called.store(true, Ordering::SeqCst);
@@ -3571,7 +3517,9 @@ where
         &carina_state::ObservedStateFile::for_test((state_file).clone()),
         refresh,
         ProgressSink::Human,
-        &carina_core::upstream_exports::remote_bindings_for_test(remote_bindings.clone()),
+        &crate::commands::plan::LoadedUpstreamBindings::for_test(
+            carina_core::upstream_exports::remote_bindings_for_test(remote_bindings.clone()),
+        ),
         state_block_claims,
         resolved_state_block_targets,
         crate::wiring::RowRequest::Render(carina_core::detail_rows::DetailLevel::Full),
@@ -3972,7 +3920,9 @@ async fn post_reconcile_managed_set_promotes_transformed_orphan_for_bindings_and
         compositions: &[],
         managed_current: &input_states,
         data_source_values: &DataSourceValues::empty(),
-        remote_bindings: &Default::default(),
+        remote_bindings: &crate::commands::plan::LoadedUpstreamBindings::for_test(
+            Default::default(),
+        ),
         wait_aliases: &[],
     });
     assert_eq!(
@@ -4673,7 +4623,7 @@ async fn plan_revalidates_resolved_upstream_provider_config_before_factory_creat
         &carina_state::ObservedStateFile::for_test(None),
         false,
         ProgressSink::Human,
-        &std::collections::BTreeMap::new(),
+        &crate::commands::plan::LoadedUpstreamBindings::for_test(std::collections::BTreeMap::new()),
         &StateBlockClaims::default(),
         &crate::test_support::empty_state_block_targets(),
         crate::wiring::RowRequest::Render(carina_core::detail_rows::DetailLevel::Full),
@@ -5210,7 +5160,7 @@ let shared = read test.shared.Type {}
         &carina_state::ObservedStateFile::for_test((state_file).clone()),
         true,
         ProgressSink::Human,
-        &std::collections::BTreeMap::new(),
+        &crate::commands::plan::LoadedUpstreamBindings::for_test(std::collections::BTreeMap::new()),
         &StateBlockClaims::default(),
         &crate::test_support::empty_state_block_targets(),
         crate::wiring::RowRequest::Render(carina_core::detail_rows::DetailLevel::Full),
@@ -8551,7 +8501,7 @@ async fn prelude_multifile_plan_migrates_legacy_and_renames_named_orphan() {
         &carina_state::ObservedStateFile::for_test((state_file).clone()),
         false,
         ProgressSink::Human,
-        &std::collections::BTreeMap::new(),
+        &crate::commands::plan::LoadedUpstreamBindings::for_test(std::collections::BTreeMap::new()),
         &StateBlockClaims::default(),
         &crate::test_support::empty_state_block_targets(),
         crate::wiring::RowRequest::Render(carina_core::detail_rows::DetailLevel::Full),
@@ -8800,7 +8750,7 @@ async fn late_multifile_plan_migrates_legacy_and_renames_named_orphan() {
         &carina_state::ObservedStateFile::for_test((state_file).clone()),
         false,
         ProgressSink::Human,
-        &expanded_remote_bindings,
+        &crate::commands::plan::LoadedUpstreamBindings::for_test(expanded_remote_bindings.clone()),
         &StateBlockClaims::default(),
         &crate::test_support::empty_state_block_targets(),
         crate::wiring::RowRequest::Render(carina_core::detail_rows::DetailLevel::Full),
@@ -10047,7 +9997,7 @@ async fn anonymous_cascade_child_create_uses_unresolved_source_after_state_ident
         &carina_state::ObservedStateFile::for_test(Some(state_file.clone())),
         false,
         ProgressSink::Human,
-        &std::collections::BTreeMap::new(),
+        &crate::commands::plan::LoadedUpstreamBindings::for_test(std::collections::BTreeMap::new()),
         &StateBlockClaims::empty(),
         &crate::test_support::empty_state_block_targets(),
         crate::wiring::RowRequest::Render(carina_core::detail_rows::DetailLevel::Full),
@@ -10337,7 +10287,9 @@ fn resolve_data_source_refs_replaces_resource_ref_with_concrete_value() {
                     managed_current: ManagedCurrentView::base(&crate::managed_current_from_states(
                         current_states.clone(),
                     )),
-                    remote_bindings: &Default::default(),
+                    remote_bindings: &crate::commands::plan::LoadedUpstreamBindings::for_test(
+                        Default::default(),
+                    ),
                     schemas: &empty_registry,
                     wait_aliases: &[],
                     session,
@@ -10396,7 +10348,9 @@ fn resolve_data_source_refs_for_refresh_defers_unresolved_apply_time_input() {
                     graph_metadata: &Default::default(),
                     compositions: &[],
                     managed_current: ManagedCurrentView::base(&HashMap::new()),
-                    remote_bindings: &Default::default(),
+                    remote_bindings: &crate::commands::plan::LoadedUpstreamBindings::for_test(
+                        Default::default(),
+                    ),
                     schemas: &empty_registry,
                     wait_aliases: &[],
                     session,
@@ -10446,7 +10400,9 @@ fn resolve_data_source_refs_for_refresh_defers_bare_binding_ref_to_new_resource(
                     graph_metadata: &Default::default(),
                     compositions: &[],
                     managed_current: ManagedCurrentView::base(&HashMap::new()),
-                    remote_bindings: &Default::default(),
+                    remote_bindings: &crate::commands::plan::LoadedUpstreamBindings::for_test(
+                        Default::default(),
+                    ),
                     schemas: &empty_registry,
                     wait_aliases: &[],
                     session,
@@ -10485,7 +10441,9 @@ fn resolve_data_source_refs_for_refresh_defers_unknown_input_instead_of_calling_
                     graph_metadata: &Default::default(),
                     compositions: &[],
                     managed_current: ManagedCurrentView::base(&HashMap::new()),
-                    remote_bindings: &Default::default(),
+                    remote_bindings: &crate::commands::plan::LoadedUpstreamBindings::for_test(
+                        Default::default(),
+                    ),
                     schemas: &empty_registry,
                     wait_aliases: &[],
                     session,
@@ -10538,7 +10496,9 @@ fn resolve_data_source_refs_for_refresh_defers_resolvable_interpolation_when_tar
                     graph_metadata: &Default::default(),
                     compositions: &[],
                     managed_current: ManagedCurrentView::base(&HashMap::new()),
-                    remote_bindings: &Default::default(),
+                    remote_bindings: &crate::commands::plan::LoadedUpstreamBindings::for_test(
+                        Default::default(),
+                    ),
                     schemas: &empty_registry,
                     wait_aliases: &[],
                     session,
@@ -10587,7 +10547,9 @@ fn resolve_data_source_refs_for_refresh_defers_folded_input_with_missing_depende
                     graph_metadata: &Default::default(),
                     compositions: &[],
                     managed_current: ManagedCurrentView::base(&HashMap::new()),
-                    remote_bindings: &Default::default(),
+                    remote_bindings: &crate::commands::plan::LoadedUpstreamBindings::for_test(
+                        Default::default(),
+                    ),
                     schemas: &carina_core::schema::SchemaRegistry::new(),
                     wait_aliases: &[],
                     session,
@@ -10721,7 +10683,7 @@ async fn replacement_read_plan_with_provider_omissions(
         &carina_state::ObservedStateFile::for_test(Some(state)),
         refresh,
         ProgressSink::Human,
-        &Default::default(),
+        &crate::commands::plan::LoadedUpstreamBindings::for_test(Default::default()),
         &StateBlockClaims::default(),
         &crate::test_support::empty_state_block_targets(),
         RowRequest::None,
@@ -11191,7 +11153,9 @@ fn resolve_data_source_refs_for_refresh_does_not_treat_missing_create_only_readb
                     managed_current: ManagedCurrentView::base(&crate::managed_current_from_states(
                         current_states.clone(),
                     )),
-                    remote_bindings: &Default::default(),
+                    remote_bindings: &crate::commands::plan::LoadedUpstreamBindings::for_test(
+                        Default::default(),
+                    ),
                     schemas: &registry,
                     wait_aliases: &[],
                     session,
@@ -11255,7 +11219,9 @@ fn resolve_data_source_refs_for_refresh_defers_when_any_input_references_new_res
                     managed_current: ManagedCurrentView::base(&crate::managed_current_from_states(
                         current_states.clone(),
                     )),
-                    remote_bindings: &Default::default(),
+                    remote_bindings: &crate::commands::plan::LoadedUpstreamBindings::for_test(
+                        Default::default(),
+                    ),
                     schemas: &empty_registry,
                     wait_aliases: &[],
                     session,
@@ -11310,7 +11276,9 @@ fn resolve_data_source_refs_for_refresh_defers_read_chain_from_new_resource() {
                     graph_metadata: &Default::default(),
                     compositions: &[],
                     managed_current: ManagedCurrentView::base(&HashMap::new()),
-                    remote_bindings: &Default::default(),
+                    remote_bindings: &crate::commands::plan::LoadedUpstreamBindings::for_test(
+                        Default::default(),
+                    ),
                     schemas: &empty_registry,
                     wait_aliases: &[],
                     session,
@@ -11395,7 +11363,9 @@ fn provisional_data_source_classifier_reads_existing_resource_before_plan_replac
                     managed_current: ManagedCurrentView::base(&crate::managed_current_from_states(
                         current_states.clone(),
                     )),
-                    remote_bindings: &Default::default(),
+                    remote_bindings: &crate::commands::plan::LoadedUpstreamBindings::for_test(
+                        Default::default(),
+                    ),
                     schemas: &registry,
                     wait_aliases: &[],
                     session,
@@ -11452,7 +11422,10 @@ async fn literal_input_data_source_refresh_reads_provider_once() {
                             graph_metadata: &Default::default(),
                             compositions: &[],
                             managed_current: ManagedCurrentView::base(&HashMap::new()),
-                            remote_bindings: &Default::default(),
+                            remote_bindings:
+                                &crate::commands::plan::LoadedUpstreamBindings::for_test(
+                                    Default::default(),
+                                ),
                             schemas: &schemas,
                             wait_aliases: &[],
                             session,
@@ -13219,7 +13192,7 @@ let records = for (_, opt) in cert.domain_validation_options {{
         &carina_state::ObservedStateFile::for_test((state_file).clone()),
         false,
         ProgressSink::Human,
-        &std::collections::BTreeMap::new(),
+        &crate::commands::plan::LoadedUpstreamBindings::for_test(std::collections::BTreeMap::new()),
         &claims,
         &targets,
         crate::wiring::RowRequest::Render(carina_core::detail_rows::DetailLevel::Full),
@@ -13503,7 +13476,9 @@ mod expand_same_config_deferred_for_tests {
         let out = futures::executor::block_on(prepared.expand_parsed(
             &mut parsed,
             &schemas,
-            &std::collections::BTreeMap::new(),
+            &crate::commands::plan::LoadedUpstreamBindings::for_test(
+                std::collections::BTreeMap::new(),
+            ),
             DeferredForWarningPolicy::Suppress,
             &ProviderRouter::new(),
             &identity_context,
@@ -14882,7 +14857,6 @@ async fn installed_revision_instantiation_error_includes_lock_provenance() {
         &user_dirs,
         &provider_loading_configs(&[config]),
         &carina_core::paths::ResolvedPath::new(base).unwrap(),
-        false,
         &inputs,
         move |verified| {
             let cache_path = cache_path.clone();
@@ -15156,54 +15130,6 @@ fn runtime_instantiation_error_retains_installed_artifact_provenance() {
 }
 
 #[test]
-fn formatting_factory_loader_returns_lock_constraint_errors() {
-    let user_dirs = crate::test_support::TestCommandRuntime::new();
-    let tmp = tempfile::tempdir().unwrap();
-    let base = tmp.path();
-    let source = "github.com/carina-rs/carina-provider-awscc";
-    let mut lock = carina_provider_resolver::LockFile::default();
-    lock.upsert(carina_provider_resolver::LockEntry {
-        name: "awscc".into(),
-        kind: carina_provider_resolver::LockEntryKind::GithubRelease {
-            source: test_github_source(source),
-            version: "1.0.0".parse().unwrap(),
-            tag: serde_json::from_str("\"v1.0.0\"").unwrap(),
-            asset_id: serde_json::from_str("42").unwrap(),
-            constraint: None,
-        },
-        sha256: "fixture".into(),
-        registry: None,
-    });
-    lock.save(&base.join("carina-providers.lock")).unwrap();
-    let config: ProviderConfig = ProviderConfig {
-        name: "awscc".into(),
-        source: Some(source.parse().unwrap()),
-        version: Some(carina_core::version_constraint::VersionConstraint::parse("^2.0.0").unwrap()),
-        revision: None,
-        unresolved_attributes: Default::default(),
-        binding: None,
-        attributes: Default::default(),
-        default_tags: Default::default(),
-    };
-
-    let (factories, load_errors) = build_factories_from_providers_for_formatting(
-        &user_dirs,
-        &provider_loading_configs(&[config]),
-        &carina_core::paths::ResolvedPath::new(base).unwrap(),
-        &mut crate::wiring::ProviderNoticeSink::new(move |_| {}),
-    )
-    .unwrap();
-
-    assert!(factories.is_empty());
-    assert!(!load_errors.is_empty());
-    assert!(
-        load_errors
-            .values()
-            .any(|error| error.to_string().contains("locked at version 1.0.0"))
-    );
-}
-
-#[test]
 fn unversioned_lock_error_reaches_cli_typed_with_restore_remediation() {
     let user_dirs = crate::test_support::TestCommandRuntime::new();
     let tmp = tempfile::tempdir().unwrap();
@@ -15270,47 +15196,6 @@ sha256 = "3bd19254ba60717dabdc12c663ef96e0be72e5a2fbc192cf3a5d15ef6578f14f"
         1
     );
     assert!(std::error::Error::source(&runtime_error).is_none());
-
-    let (factories, load_errors) = build_factories_from_providers_for_formatting(
-        &user_dirs,
-        &provider_loading_configs(&[config]),
-        &carina_core::paths::ResolvedPath::new(base).unwrap(),
-        &mut crate::wiring::ProviderNoticeSink::new(move |_| {}),
-    )
-    .unwrap();
-    assert!(factories.is_empty());
-    let formatting_error = load_errors
-        .get("carina-providers.lock")
-        .expect("formatting diagnostics must name the lock file");
-    let formatting_rendered = formatting_error.to_string();
-    assert!(
-        formatting_rendered.contains("predates lock format versioning"),
-        "{formatting_rendered}"
-    );
-    assert!(
-        formatting_rendered.contains("restore this file from version control or backup"),
-        "{formatting_rendered}"
-    );
-    assert!(
-        formatting_rendered.contains("preserve it for manual inspection"),
-        "{formatting_rendered}"
-    );
-    assert!(
-        matches!(
-            formatting_error,
-            ProviderFactoryDiagnostic::LockConstraint(
-                carina_provider_resolver::LockConstraintError::LockFile(_)
-            )
-        ),
-        "the formatting diagnostic must retain the typed lock-file error"
-    );
-    assert_eq!(
-        formatting_rendered
-            .matches("predates lock format versioning")
-            .count(),
-        1
-    );
-    assert!(std::error::Error::source(formatting_error).is_none());
 }
 
 #[test]
@@ -16272,7 +16157,7 @@ exports { team_prefix: String = "x" }"#,
             &carina_state::ObservedStateFile::for_test(None),
             true,
             ProgressSink::Human,
-            &remote_bindings,
+            &crate::commands::plan::LoadedUpstreamBindings::for_test(remote_bindings.clone()),
             &StateBlockClaims::default(),
             &crate::test_support::empty_state_block_targets(),
             crate::wiring::RowRequest::Render(carina_core::detail_rows::DetailLevel::Full),
@@ -16358,7 +16243,9 @@ exports { team_prefix: String = "x" }"#,
             &carina_state::ObservedStateFile::for_test(None),
             true,
             ProgressSink::Human,
-            &std::collections::BTreeMap::new(),
+            &crate::commands::plan::LoadedUpstreamBindings::for_test(
+                std::collections::BTreeMap::new(),
+            ),
             &StateBlockClaims::default(),
             &crate::test_support::empty_state_block_targets(),
             crate::wiring::RowRequest::Render(carina_core::detail_rows::DetailLevel::Full),
@@ -16917,7 +16804,9 @@ async fn round2_binding_stability_reuses_normalized_inputs() {
                     schemas: &schemas,
                     saved_attrs: &saved,
                     prev_explicit: &HashMap::new(),
-                    remote_bindings: &Default::default(),
+                    remote_bindings: &crate::commands::plan::LoadedUpstreamBindings::for_test(
+                        Default::default(),
+                    ),
                     wait_aliases: &[],
                     provider: &provider,
                     reference_preparation:
@@ -17192,7 +17081,7 @@ let shared = read test.shared.Type {}
         &carina_state::ObservedStateFile::for_test((state_file).clone()),
         true,
         ProgressSink::Human,
-        &std::collections::BTreeMap::new(),
+        &crate::commands::plan::LoadedUpstreamBindings::for_test(std::collections::BTreeMap::new()),
         &StateBlockClaims::default(),
         &crate::test_support::empty_state_block_targets(),
         crate::wiring::RowRequest::Render(carina_core::detail_rows::DetailLevel::Full),
