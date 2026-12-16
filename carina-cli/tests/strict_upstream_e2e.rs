@@ -874,21 +874,13 @@ fn missing_export_in_default_tags_stops_before_execution() {
     finish(failures);
 }
 
-#[test]
-fn missing_export_in_provider_attribute_stops_before_execution() {
-    let scenario = Scenario::from_fixture("u02");
-    scenario.add_unpublished_export("extra");
+fn initialize_wasm_mock_provider(scenario: &Scenario) -> String {
     let wasm = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .unwrap()
         .join("target/wasm32-wasip2/debug/carina-provider-mock.wasm");
     assert!(wasm.is_file(), "build the mock WASM fixture first");
     let source = format!("file://{}", wasm.display());
-    fs::write(
-        scenario.down.join("main.crn"),
-        "let up = upstream_state { source = '../up' }\nlet sibling = mock.test.read_back { present = 'sibling' }\n",
-    )
-    .unwrap();
     fs::write(
         scenario.down.join("providers.crn"),
         format!("provider mock {{ source = '{source}' }}\n"),
@@ -898,6 +890,19 @@ fn missing_export_in_provider_attribute_stops_before_execution() {
         "initialize WASM provider",
         &scenario.carina(&scenario.down, &["init", ".", "--accept-egress", &source]),
     );
+    source
+}
+
+#[test]
+fn missing_export_in_provider_attribute_stops_before_execution() {
+    let scenario = Scenario::from_fixture("u02");
+    scenario.add_unpublished_export("extra");
+    fs::write(
+        scenario.down.join("main.crn"),
+        "let up = upstream_state { source = '../up' }\nlet sibling = mock.test.read_back { present = 'sibling' }\n",
+    )
+    .unwrap();
+    let source = initialize_wasm_mock_provider(&scenario);
     fs::write(
         scenario.down.join("providers.crn"),
         format!("provider mock {{ source = '{source}' reference_table = up.extra }}\n"),
@@ -906,6 +911,98 @@ fn missing_export_in_provider_attribute_stops_before_execution() {
     scenario.validate_without_state_io();
     let mut failures = Vec::new();
     scenario.reject_plan_and_apply(Diagnostic::MissingExport("extra"), &mut failures);
+    finish(failures);
+}
+
+fn applied_provider_upstream_scenario() -> Scenario {
+    let scenario = Scenario::from_fixture("u02");
+    fs::write(
+        scenario.up.join("exports.crn"),
+        "exports { name: String = upstream_name\nextra: String = '{}' }\n",
+    )
+    .unwrap();
+    scenario.publish_upstream();
+    fs::write(
+        scenario.down.join("main.crn"),
+        "let up = upstream_state { source = '../up' }\nlet sibling = mock.test.read_back { present = 'sibling' }\n",
+    )
+    .unwrap();
+    let source = initialize_wasm_mock_provider(&scenario);
+    fs::write(
+        scenario.down.join("providers.crn"),
+        format!("provider mock {{ source = '{source}' reference_table = up.extra }}\n"),
+    )
+    .unwrap();
+    // Refresh and provider construction consume the same upstream binding.
+    fs::write(
+        scenario.down.join("exports.crn"),
+        "exports { x = up.extra }\n",
+    )
+    .unwrap();
+    assert_success(
+        "apply downstream with provider-referenced upstream",
+        &scenario.carina(
+            &scenario.down,
+            &["apply", "--auto-approve", "--lock=false", "."],
+        ),
+    );
+    assert_eq!(
+        scenario.state()["exports"],
+        serde_json::json!({ "x": "{}" })
+    );
+    scenario
+}
+
+#[test]
+fn state_refresh_missing_state_in_provider_attribute_stops_before_execution() {
+    let scenario = applied_provider_upstream_scenario();
+    fs::rename(
+        scenario.up.join("carina.state.json"),
+        scenario.up.join("removed.state.json"),
+    )
+    .expect("remove provider-referenced upstream state");
+    scenario.validate_without_state_io();
+
+    let mut failures = Vec::new();
+    let output = scenario.reject(
+        &["state", "refresh"],
+        Diagnostic::MissingState,
+        &mut failures,
+    );
+    let rendered = output_text(&output);
+    assert_eq!(output.status.code(), Some(1), "{rendered}");
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .contains("required by provider 'mock' attribute 'reference_table'"),
+        "{rendered}"
+    );
+    finish(failures);
+}
+
+#[test]
+fn state_refresh_missing_export_in_provider_attribute_stops_before_execution() {
+    let scenario = applied_provider_upstream_scenario();
+    let state_path = scenario.up.join("carina.state.json");
+    let mut state = read_json(&state_path);
+    assert!(
+        state["exports"]
+            .as_object_mut()
+            .unwrap()
+            .remove("extra")
+            .is_some()
+    );
+    fs::write(&state_path, serde_json::to_vec_pretty(&state).unwrap()).unwrap();
+    scenario.validate_without_state_io();
+
+    let mut failures = Vec::new();
+    let output = scenario.reject(
+        &["state", "refresh"],
+        Diagnostic::Static(
+            "upstream_state 'up': referenced exports are not in the upstream's saved state; apply the upstream first; required by provider 'mock' attribute 'reference_table'",
+        ),
+        &mut failures,
+    );
+    assert_eq!(output.status.code(), Some(1), "{}", output_text(&output));
     finish(failures);
 }
 

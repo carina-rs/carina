@@ -801,110 +801,6 @@ impl std::fmt::Display for SavedPlanProviderEvidenceError {
 // Terminal CLI diagnostic: Display already includes the typed cause once.
 impl std::error::Error for SavedPlanProviderEvidenceError {}
 
-/// Render a provider initialization error as user-facing text.
-///
-/// Detects the carina-provider-aws / carina-provider-awscc account
-/// guard message shape ("AWS account ID ... is not in ...
-/// allowed_account_ids ..." or "... in ... forbidden_account_ids ...")
-/// and reformats it as a structured block. Any other provider error
-/// flows through unchanged so the caller can still print it as
-/// `Error: {msg}` (#2407).
-///
-/// Returns `None` when the message does not match the account-guard
-/// shape; the caller should fall back to the generic display.
-pub fn format_account_guard_error(msg: &str, provider_name: Option<&str>) -> Option<String> {
-    let stripped = msg.trim();
-
-    let allowed = parse_account_guard_clause(stripped, "allowed_account_ids");
-    let forbidden = parse_account_guard_clause(stripped, "forbidden_account_ids");
-    let parsed = allowed.or(forbidden)?;
-
-    let provider = provider_name.unwrap_or("aws");
-    let kind_label = match parsed.kind {
-        AccountGuardKind::Allowed => "allowed_account_ids",
-        AccountGuardKind::Forbidden => "forbidden_account_ids",
-    };
-    let expected_summary = match parsed.kind {
-        AccountGuardKind::Allowed => format!("{} ({})", parsed.list_summary, kind_label),
-        AccountGuardKind::Forbidden => format!("not {} ({})", parsed.list_summary, kind_label),
-    };
-
-    let mut out = String::from("AWS account mismatch\n");
-    out.push_str(&format!("  Provider:    {}\n", provider));
-    out.push_str(&format!("  Expected:    {}\n", expected_summary));
-    out.push_str(&format!("  Actual:      {}\n", parsed.actual));
-    out.push_str(
-        "  Action:      Refusing to operate. Check AWS_PROFILE / aws-vault / SSO session.",
-    );
-    Some(out)
-}
-
-#[derive(Debug, Clone, Copy)]
-enum AccountGuardKind {
-    Allowed,
-    Forbidden,
-}
-
-#[derive(Debug)]
-struct AccountGuardClause {
-    kind: AccountGuardKind,
-    actual: String,
-    /// Comma-separated rendering of the configured list, with surrounding
-    /// brackets and quotes stripped — e.g. `151116838382`.
-    list_summary: String,
-}
-
-/// Look for `AWS account ID '<id>' is (not) in (the provider's)?
-/// <kind> [...]` or the plain-quote variant produced by
-/// carina-provider-aws ("AWS account ID 019115212452 ..."). Returns
-/// the parsed pieces if `kind` matches.
-fn parse_account_guard_clause(msg: &str, kind: &str) -> Option<AccountGuardClause> {
-    if !msg.contains(kind) {
-        return None;
-    }
-    let after_id = msg.strip_prefix("AWS account ID ")?;
-    // Account ID may be quoted (awscc shape) or unquoted (aws shape).
-    let (account, rest) = if let Some(quoted) = after_id.strip_prefix('\'') {
-        let end = quoted.find('\'')?;
-        (&quoted[..end], &quoted[end + 1..])
-    } else {
-        let end = after_id.find(' ')?;
-        (&after_id[..end], &after_id[end..])
-    };
-    let rest = rest.trim_start();
-
-    let guard_kind = if rest.starts_with("is not in") {
-        AccountGuardKind::Allowed
-    } else if rest.starts_with("is in") || rest.starts_with("is listed in") {
-        AccountGuardKind::Forbidden
-    } else {
-        return None;
-    };
-
-    // Match the kind we were asked to detect.
-    match (guard_kind, kind) {
-        (AccountGuardKind::Allowed, "allowed_account_ids") => {}
-        (AccountGuardKind::Forbidden, "forbidden_account_ids") => {}
-        _ => return None,
-    }
-
-    // Extract `["..."]` style list. Both providers debug-format a Vec<String>.
-    let bracket_start = rest.find('[')?;
-    let bracket_end = rest[bracket_start..].find(']')?;
-    let inner = &rest[bracket_start + 1..bracket_start + bracket_end];
-    let summary = inner
-        .split(',')
-        .map(|s| s.trim().trim_matches('"').to_string())
-        .collect::<Vec<_>>()
-        .join(", ");
-
-    Some(AccountGuardClause {
-        kind: guard_kind,
-        actual: account.to_string(),
-        list_summary: summary,
-    })
-}
-
 /// Typed causes for saved-plan secret verification failures.
 #[derive(Debug, thiserror::Error)]
 pub enum SavedPlanSecretVerificationError {
@@ -1040,12 +936,28 @@ pub struct TypeCheckDiagnostics {
 /// command chooses whether a saved snapshot makes that failure drift.
 #[derive(Debug)]
 pub(crate) enum UpstreamLoadFailure {
+    MissingState {
+        binding: String,
+        source: Box<carina_core::paths::ResolvedPath>,
+    },
     Admission {
         error: Box<carina_core::upstream_exports::UpstreamExportAdmissionError>,
         diagnostics: Vec<String>,
     },
     DroppedSavedKeys,
     Other(Box<AppError>),
+}
+
+impl UpstreamLoadFailure {
+    pub(crate) fn is_unpublished_value(&self) -> bool {
+        match self {
+            Self::MissingState { .. } => true,
+            Self::Admission { error, diagnostics } => {
+                diagnostics.is_empty() && error.is_unpublished_value()
+            }
+            Self::DroppedSavedKeys | Self::Other(_) => false,
+        }
+    }
 }
 
 impl From<AppError> for UpstreamLoadFailure {
@@ -1057,6 +969,11 @@ impl From<AppError> for UpstreamLoadFailure {
 impl From<UpstreamLoadFailure> for AppError {
     fn from(failure: UpstreamLoadFailure) -> Self {
         match failure {
+            UpstreamLoadFailure::MissingState { binding, source } => Self::Config(format!(
+                "upstream_state '{}': no state found at {}",
+                binding,
+                source.display()
+            )),
             UpstreamLoadFailure::Admission { error, diagnostics } => {
                 let error = Self::UpstreamExportAdmission(error);
                 if diagnostics.is_empty() {
@@ -2274,6 +2191,92 @@ mod tests {
     use carina_core::provider::HostError as ProviderError;
 
     #[test]
+    fn missing_upstream_state_is_an_unpublished_value() {
+        let source = tempfile::tempdir().expect("upstream source directory");
+        let failure = UpstreamLoadFailure::MissingState {
+            binding: "up".into(),
+            source: Box::new(carina_core::paths::ResolvedPath::new(source.path()).unwrap()),
+        };
+
+        assert!(failure.is_unpublished_value(), "{failure:?}");
+    }
+
+    #[test]
+    fn missing_referenced_upstream_exports_are_unpublished_values() {
+        let failure = UpstreamLoadFailure::Admission {
+            error: Box::new(
+                carina_core::upstream_exports::UpstreamExportAdmissionError::MissingReferencedExports {
+                    binding: "up".into(),
+                },
+            ),
+            diagnostics: vec![],
+        };
+
+        assert!(failure.is_unpublished_value(), "{failure:?}");
+    }
+
+    #[test]
+    fn upstream_admission_diagnostics_prevent_deferring_missing_exports() {
+        let failure = UpstreamLoadFailure::Admission {
+            error: Box::new(
+                carina_core::upstream_exports::UpstreamExportAdmissionError::MissingReferencedExports {
+                    binding: "up".into(),
+                },
+            ),
+            diagnostics: vec!["invalid upstream export declaration".into()],
+        };
+
+        assert!(!failure.is_unpublished_value(), "{failure:?}");
+    }
+
+    #[test]
+    fn invalid_upstream_exports_are_not_unpublished_values() {
+        use carina_core::parser::TypeExpr;
+        use carina_core::upstream_exports::UpstreamExportAdmissionError;
+        use carina_core::validation::typecheck::TypeExprValueError;
+
+        for error in [
+            UpstreamExportAdmissionError::InvalidValue {
+                binding: "up".into(),
+                key: "x".into(),
+                error: Box::new(TypeExprValueError::MissingStructField {
+                    path: vec![],
+                    field: "name".into(),
+                    expected: Box::new(TypeExpr::String),
+                }),
+            },
+            UpstreamExportAdmissionError::Decode {
+                binding: "up".into(),
+                key: "x".into(),
+                error: carina_core::value::PersistedValueDecodeError::NestedExportNull,
+            },
+            UpstreamExportAdmissionError::UnresolvedValue {
+                binding: "up".into(),
+                key: "x".into(),
+                error: carina_core::resource::knowledge::KnowledgeError::InvalidStage {
+                    operation: "upstream export admission",
+                },
+            },
+        ] {
+            let failure = UpstreamLoadFailure::Admission {
+                error: Box::new(error),
+                diagnostics: vec![],
+            };
+            assert!(!failure.is_unpublished_value(), "{failure:?}");
+        }
+    }
+
+    #[test]
+    fn other_upstream_failures_are_not_unpublished_values() {
+        for failure in [
+            UpstreamLoadFailure::DroppedSavedKeys,
+            UpstreamLoadFailure::Other(Box::new(AppError::Config("invalid source".into()))),
+        ] {
+            assert!(!failure.is_unpublished_value(), "{failure:?}");
+        }
+    }
+
+    #[test]
     fn injected_decrypt_failures_render_once_through_the_cli_error_chain() {
         use carina_core::parser::{DecryptError, ParseDiagnosticStyle, ProviderContext};
         for (failure, expected) in [
@@ -3153,101 +3156,6 @@ mod tests {
             .to_string();
         assert!(error.contains(&link.display().to_string()), "{error}");
         assert!(!error.contains(&real.display().to_string()), "{error}");
-    }
-
-    // -- account-guard formatter tests (#2407) --
-
-    /// The exact account-guard shape produced by carina-provider-awscc.
-    const AWSCC_ALLOWED_MISMATCH: &str = "AWS account ID '019115212452' is not in the \
-         provider's allowed_account_ids [\"151116838382\"]. Refusing to operate \
-         against this account. Check the AWS credentials in your environment.";
-
-    /// The shape produced by carina-provider-aws's
-    /// `account_guard.rs::check_account_id` (no prefix, unquoted ID).
-    const AWS_ALLOWED_MISMATCH: &str = "AWS account ID 019115212452 is not in allowed_account_ids [\"151116838382\"]; \
-         refusing to operate against this account";
-
-    #[test]
-    fn account_guard_formatter_recognizes_awscc_allowed_mismatch() {
-        let out = format_account_guard_error(AWSCC_ALLOWED_MISMATCH, Some("aws"))
-            .expect("awscc allowed mismatch should match");
-        assert!(
-            out.contains("AWS account mismatch"),
-            "header missing: {out}"
-        );
-        assert!(out.contains("Provider:    aws"), "provider missing: {out}");
-        assert!(
-            out.contains("Expected:    151116838382 (allowed_account_ids)"),
-            "expected line missing: {out}"
-        );
-        assert!(
-            out.contains("Actual:      019115212452"),
-            "actual line missing: {out}"
-        );
-        assert!(out.contains("Action:"), "action line missing: {out}");
-        // Must NOT leak hosting-mechanism details.
-        assert!(!out.contains("WASM"), "must not leak WASM detail: {out}");
-        assert!(!out.contains("panicked"), "must not surface panic: {out}");
-        assert!(
-            !out.contains("RUST_BACKTRACE"),
-            "must not surface backtrace hint: {out}"
-        );
-    }
-
-    #[test]
-    fn account_guard_formatter_recognizes_aws_allowed_mismatch() {
-        let out = format_account_guard_error(AWS_ALLOWED_MISMATCH, Some("aws"))
-            .expect("aws allowed mismatch should match");
-        assert!(
-            out.contains("Expected:    151116838382 (allowed_account_ids)"),
-            "expected line missing: {out}"
-        );
-        assert!(
-            out.contains("Actual:      019115212452"),
-            "actual line missing: {out}"
-        );
-    }
-
-    #[test]
-    fn account_guard_formatter_recognizes_forbidden_mismatch() {
-        let msg = "AWS account ID '019115212452' is listed \
-                   in the provider's forbidden_account_ids [\"019115212452\"]. \
-                   Refusing to operate against this account. \
-                   Check the AWS credentials in your environment.";
-        let out = format_account_guard_error(msg, Some("awscc"))
-            .expect("forbidden mismatch should match");
-        assert!(
-            out.contains("Provider:    awscc"),
-            "provider missing: {out}"
-        );
-        assert!(out.contains("forbidden_account_ids"), "kind missing: {out}");
-    }
-
-    #[test]
-    fn account_guard_formatter_returns_none_for_unrelated_error() {
-        // Generic provider init failure (e.g. invalid region, missing
-        // creds chain) MUST NOT be coerced into the structured shape —
-        // callers fall back to the generic `Error: {msg}` rendering.
-        let msg = "failed to load AWS credentials from the environment";
-        assert!(format_account_guard_error(msg, Some("aws")).is_none());
-    }
-
-    #[test]
-    fn account_guard_formatter_returns_none_for_validation_error() {
-        let msg = "invalid region 'foo-bar-1'";
-        assert!(format_account_guard_error(msg, None).is_none());
-    }
-
-    #[test]
-    fn account_guard_formatter_handles_multi_id_list() {
-        let msg = "AWS account ID '019115212452' is not in the provider's \
-                   allowed_account_ids [\"111111111111\", \"222222222222\"]. \
-                   Refusing to operate against this account.";
-        let out = format_account_guard_error(msg, Some("aws")).expect("multi-id list should match");
-        assert!(
-            out.contains("Expected:    111111111111, 222222222222 (allowed_account_ids)"),
-            "expected list missing: {out}"
-        );
     }
 }
 

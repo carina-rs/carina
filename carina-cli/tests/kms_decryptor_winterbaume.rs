@@ -138,8 +138,6 @@ impl DecryptProject {
             false,
             true,
             false,
-            false,
-            false,
             &self.context,
         )
         .await;

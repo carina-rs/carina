@@ -418,9 +418,6 @@ impl Formatter {
             }
             if item.node.kind == NodeKind::NestedBlock {
                 self.format_nested_block(item.node);
-            } else if let Some(block_name) = self.should_convert_map_entry_to_blocks(item.node) {
-                // MapEntry that should be converted to block syntax
-                self.emit_list_as_blocks(item.node, &block_name);
             } else {
                 self.format_map_entry_aligned(item.node, max_key_len);
             }

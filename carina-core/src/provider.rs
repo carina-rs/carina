@@ -775,8 +775,8 @@ impl<S: TextState> ProviderFailure<S> {
 
     /// Attach a provider name (e.g. `"aws"`, `"awscc"`) for boundary
     /// errors that don't carry a specific resource id (e.g.
-    /// `create_provider` / provider init failures). Used by the CLI
-    /// renderer to label structured account-guard output.
+    /// `create_provider` / provider init failures). The CLI renderer shows it
+    /// as a `Provider:` label on initialization errors.
     pub fn for_provider(mut self, provider_name: impl Into<String>) -> Self {
         self.detail_mut().provider_name = Some(self.new_host_field(provider_name.into()));
 

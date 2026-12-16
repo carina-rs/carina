@@ -135,6 +135,8 @@ DSL keywords (`provider`, `let`, `fn`, `for`, `if`, …) are intentionally **not
 
 The LSP supports formatting `.crn` files. In VS Code, use **Format Document** (Shift+Alt+F). The formatter aligns attributes and applies consistent indentation.
 
+Formatting uses only the document text and does not need provider schemas or `carina init`. It keeps list literals and nested blocks in the syntax you wrote, matching `carina fmt`.
+
 You can also format from the CLI:
 
 ```bash

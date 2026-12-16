@@ -793,7 +793,7 @@ class WorkflowConditionTests(unittest.TestCase):
     def test_aggregate_fails_for_each_unsuccessful_dependency(self):
         block = self.jobs["test-result"]
         dependencies = {name.strip() for name in field(block, "needs").strip("[]").split(",")}
-        self.assertEqual(dependencies, {"changes", "test"} | TEST_JOBS)
+        self.assertEqual(dependencies, {"changes", "test", "provider-boundaries"} | TEST_JOBS)
         # Execute the exact workflow program, including a failure/skipped
         # matrix result. Every single unsuccessful dependency must fail Test.
         program = textwrap.dedent(block.split("        run: |\n", 1)[1])

@@ -132,7 +132,7 @@ async fn with_final_inputs<'a, M: PostExpansionPreparationMode, E, O>(
                             compositions: &expanded_resources.parsed().compositions,
                             managed_current: &pre_apply_current,
                             data_source_values: &data_source_values,
-                            remote_bindings,
+                            remote_bindings: remote_bindings.as_admitted(),
                             wait_aliases: &wait_aliases,
                         },
                         &managed_stability,

@@ -85,6 +85,10 @@ impl crate::resource::DifferEq for AdmittedUpstreamExports {
 #[derive(Debug)]
 pub enum UpstreamExportAdmissionError {
     AuthoredPayload(crate::resolver::ResolutionError),
+    /// A selected key is absent from the admitted, consumer-visible snapshot.
+    MissingReferencedExports {
+        binding: String,
+    },
     InvalidValue {
         binding: String,
         key: String,
@@ -102,10 +106,25 @@ pub enum UpstreamExportAdmissionError {
     },
 }
 
+impl UpstreamExportAdmissionError {
+    /// Publication gaps can be deferred by refresh; invalid values cannot.
+    pub fn is_unpublished_value(&self) -> bool {
+        match self {
+            Self::MissingReferencedExports { .. } => true,
+            Self::AuthoredPayload(_) => false,
+            Self::InvalidValue { .. } | Self::UnresolvedValue { .. } | Self::Decode { .. } => false,
+        }
+    }
+}
+
 impl std::fmt::Display for UpstreamExportAdmissionError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::AuthoredPayload(error) => error.fmt(f),
+            Self::MissingReferencedExports { binding } => write!(
+                f,
+                "upstream_state '{binding}': referenced exports are not in the upstream's saved state; apply the upstream first"
+            ),
             Self::InvalidValue { binding, key, .. }
             | Self::UnresolvedValue { binding, key, .. }
             | Self::Decode { binding, key, .. } => write!(f, "upstream export '{binding}.{key}'"),
@@ -117,6 +136,7 @@ impl std::error::Error for UpstreamExportAdmissionError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         Some(match self {
             Self::AuthoredPayload(error) => error,
+            Self::MissingReferencedExports { .. } => return None,
             Self::InvalidValue { error, .. } => error.as_ref(),
             Self::UnresolvedValue { error, .. } => error,
             Self::Decode { error, .. } => error,

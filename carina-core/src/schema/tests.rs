@@ -9249,10 +9249,6 @@ fn block_name_below_provider_output_is_not_resolved() {
     };
     assert!(output.contains_key("item"));
     assert!(!output.contains_key("items"));
-    assert!(
-        !collect_all_block_names(&schemas).contains_key("items"),
-        "an inert alias must not be offered to formatter consumers"
-    );
 }
 
 #[test]

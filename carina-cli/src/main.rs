@@ -114,14 +114,6 @@ enum Commands {
         /// Output plan as JSON
         #[arg(long)]
         json: bool,
-
-        /// Pre-check apply role's IAM permissions against the actions providers declare. Emits warnings; does not fail the plan.
-        #[arg(long)]
-        check_iam: bool,
-
-        /// With --check-iam, fail (exit 1) instead of warning when permissions are missing. Requires --check-iam.
-        #[arg(long, requires = "check_iam")]
-        strict_iam: bool,
     },
     /// Apply changes to reach the desired state
     Apply {
@@ -426,8 +418,6 @@ async fn main() {
             tui,
             refresh,
             json,
-            check_iam,
-            strict_iam,
         } = cli.command
         {
             // Inline theme detection temporarily enters raw mode, so it must
@@ -455,8 +445,6 @@ async fn main() {
                 tui,
                 refresh,
                 json,
-                check_iam,
-                strict_iam,
                 &provider_context,
             )
             .await
@@ -592,12 +580,12 @@ async fn main() {
                     check,
                     diff,
                     recursive,
-                } => {
-                    let runtime = inputs
-                        .runtime(resolve_user_dirs()?)
-                        .map_err(|error| *error)?;
-                    run_fmt(&runtime, &path, FmtMode::from_flags(check, diff), recursive)
-                }
+                } => run_fmt(
+                    color_mode,
+                    &path,
+                    FmtMode::from_flags(check, diff),
+                    recursive,
+                ),
                 Commands::Module { command } => {
                     let provider_context = create_provider_context(inputs.environment().clone());
                     run_module_command(command, &provider_context)
@@ -781,33 +769,23 @@ fn render_app_error(
         error::AppError::Provider(pe) => {
             let detail = pe.detail();
             let rendered = pe.to_string();
-            let body = error::format_account_guard_error(
-                &rendered,
+            let body = match (
+                detail
+                    .operation
+                    .as_ref()
+                    .map(|text| text.as_diagnostic())
+                    .as_deref(),
                 detail
                     .provider_name
                     .as_ref()
                     .map(|text| text.as_diagnostic())
                     .as_deref(),
-            )
-            .unwrap_or_else(|| {
-                match (
-                    detail
-                        .operation
-                        .as_ref()
-                        .map(|text| text.as_diagnostic())
-                        .as_deref(),
-                    detail
-                        .provider_name
-                        .as_ref()
-                        .map(|text| text.as_diagnostic())
-                        .as_deref(),
-                ) {
-                    (Some("initialize"), Some(provider_name)) => {
-                        format!("Provider: {provider_name}\n{rendered}")
-                    }
-                    _ => rendered,
+            ) {
+                (Some("initialize"), Some(provider_name)) => {
+                    format!("Provider: {provider_name}\n{rendered}")
                 }
-            });
+                _ => rendered,
+            };
             AppErrorRendering {
                 stderr: format_error_lines(color_mode, &body),
                 exit_code: 1,
@@ -843,10 +821,7 @@ fn render_app_error(
     }
 }
 
-/// Render a top-level `AppError` and exit. Provider init failures get
-/// the structured account-guard rendering when the message shape
-/// matches; everything else falls through to the generic `Error: ...`
-/// formatter (#2407).
+/// Render a top-level `AppError` and exit (see `render_app_error`).
 fn handle_app_error(
     color_mode: carina_cli::output_style::ColorMode,
     cursor: &carina_cli::cursor::CursorState,
@@ -1166,33 +1141,24 @@ mod error_format_tests {
     // -- #2407 acceptance: AppError -> stderr rendering --
 
     #[test]
-    fn provider_account_guard_renders_structured_block() {
+    fn decoded_aws_initialization_account_guard_renders_message_unchanged() {
         let color_mode = carina_cli::output_style::ColorMode::Plain;
 
-        let pe = carina_core::provider::HostError::invalid_input(
-            "AWS account ID '019115212452' \
-             is not in the provider's allowed_account_ids [\"151116838382\"]. \
-             Refusing to operate against this account. \
-             Check the AWS credentials in your environment.",
-        );
+        let pe = carina_plugin_host::wasm_factory::decode_initialize_string_error_for_test(
+            "AWS account ID 019115212452 is not in allowed_account_ids \
+             [\"151116838382\"]; refusing to operate against this account",
+        )
+        .into_host_for_test()
+        .for_provider("aws");
         let app_err: error::AppError = pe.into();
         let r = render_app_error(color_mode, &app_err);
         assert_eq!(r.exit_code, 1);
-        assert!(
-            r.stderr.contains("AWS account mismatch"),
-            "header missing: {}",
-            r.stderr
-        );
-        assert!(
-            r.stderr
-                .contains("Expected:    151116838382 (allowed_account_ids)"),
-            "expected line missing: {}",
-            r.stderr
-        );
-        assert!(
-            r.stderr.contains("Actual:      019115212452"),
-            "actual line missing: {}",
-            r.stderr
+        assert_eq!(
+            r.stderr,
+            "Error: Provider: aws\n\
+             Error: AWS account ID 019115212452 is not in allowed_account_ids \
+             [\"151116838382\"]; refusing to operate against this account\n\
+             Error:   operation: initialize\n"
         );
         // Acceptance criteria from #2407.
         assert!(
@@ -1218,55 +1184,39 @@ mod error_format_tests {
     }
 
     #[test]
-    fn decoded_provider_initialization_account_guard_renders_structured_block() {
+    fn decoded_awscc_initialization_account_guard_renders_message_unchanged() {
         let color_mode = carina_cli::output_style::ColorMode::Plain;
 
-        const AWS_MESSAGE: &str = "AWS account ID 019115212452 is not in allowed_account_ids \
-            [\"151116838382\"]; refusing to operate against this account";
-        const AWSCC_MESSAGE: &str = "AWS account ID '019115212452' is not in the provider's \
-            allowed_account_ids [\"151116838382\"]. Refusing to operate against this account. \
-            Check the AWS credentials in your environment.";
+        let pe = carina_plugin_host::wasm_factory::decode_initialize_string_error_for_test(
+            "AWS account ID '019115212452' is not in the provider's \
+             allowed_account_ids [\"151116838382\"]. Refusing to operate against this account. \
+             Check the AWS credentials in your environment.",
+        )
+        .into_host_for_test()
+        .for_provider("awscc");
+        let app_err: error::AppError = pe.into();
+        let r = render_app_error(color_mode, &app_err);
 
-        for (provider_name, message) in [("aws", AWS_MESSAGE), ("awscc", AWSCC_MESSAGE)] {
-            let pe =
-                carina_plugin_host::wasm_factory::decode_initialize_string_error_for_test(message)
-                    .into_host_for_test()
-                    // This is the wiring boundary used by both ordinary and
-                    // source-loaded provider construction.
-                    .for_provider(provider_name);
-            assert_eq!(
-                pe.detail()
-                    .operation
-                    .as_ref()
-                    .map(|text| text.as_diagnostic())
-                    .as_deref(),
-                Some("initialize")
-            );
-            let app_err: error::AppError = pe.into();
-            let rendered = render_app_error(color_mode, &app_err);
-
-            assert!(
-                rendered.stderr.contains("AWS account mismatch"),
-                "decoded account-guard error was dropped for {provider_name}: {}",
-                rendered.stderr
-            );
-            assert!(
-                rendered
-                    .stderr
-                    .contains(&format!("Provider:    {provider_name}")),
-                "provider name was lost: {}",
-                rendered.stderr
-            );
-            assert!(rendered.stderr.contains("Actual:      019115212452"));
-        }
+        assert_eq!(r.exit_code, 1);
+        assert_eq!(
+            r.stderr,
+            "Error: Provider: awscc\n\
+             Error: AWS account ID '019115212452' is not in the provider's \
+             allowed_account_ids [\"151116838382\"]. Refusing to operate against this account. \
+             Check the AWS credentials in your environment.\n\
+             Error:   operation: initialize\n"
+        );
+        assert!(!r.stderr.contains("panicked"));
+        assert!(!r.stderr.contains("RUST_BACKTRACE"));
+        assert!(!r.stderr.contains("WASM provider instance"));
+        assert!(!r.stderr.contains("wasm_factory.rs"));
     }
 
     #[test]
-    fn provider_non_account_guard_falls_back_to_plain_error() {
+    fn provider_generic_error_renders_message_unchanged() {
         let color_mode = carina_cli::output_style::ColorMode::Plain;
-        // Generic provider init failures (invalid region, missing
-        // credentials chain, etc.) must still be surfaced — just not
-        // through the structured account-guard renderer.
+        // Generic provider failures (invalid region, missing
+        // credentials chain, etc.) must still be surfaced unchanged.
 
         let pe = carina_core::provider::HostError::invalid_input(
             "failed to load AWS credentials from the environment",
@@ -1282,12 +1232,6 @@ mod error_format_tests {
         assert!(
             r.stderr.contains("failed to load AWS credentials"),
             "inner message missing: {}",
-            r.stderr
-        );
-        // Must NOT have promoted itself to the structured shape.
-        assert!(
-            !r.stderr.contains("AWS account mismatch"),
-            "non-account-guard must not be coerced into structured shape: {}",
             r.stderr
         );
         // Acceptance: still no panic / backtrace / WASM leak.
@@ -1334,26 +1278,28 @@ mod error_format_tests {
     }
 
     #[test]
-    fn provider_account_guard_uses_attached_provider_name() {
+    fn provider_account_guard_with_attached_name_renders_message_unchanged() {
         let color_mode = carina_cli::output_style::ColorMode::Plain;
-        // When the wiring layer has attached a provider name via
-        // ProviderError::for_provider, the structured renderer uses
-        // it instead of the "aws" default. Catches awscc-vs-aws
-        // mislabeling.
 
         let pe = carina_core::provider::HostError::invalid_input(
-            "AWS account ID '019115212452' \
-             is not in the provider's allowed_account_ids [\"151116838382\"]. \
-             Refusing to operate against this account.",
+            "AWS account ID '019115212452' is not in the provider's \
+             allowed_account_ids [\"151116838382\"]. Refusing to operate against this account. \
+             Check the AWS credentials in your environment.",
         )
         .for_provider("awscc");
         let app_err: error::AppError = pe.into();
         let r = render_app_error(color_mode, &app_err);
-        assert!(
-            r.stderr.contains("Provider:    awscc"),
-            "provider label not picked up from ProviderError: {}",
-            r.stderr
+        assert_eq!(r.exit_code, 1);
+        assert_eq!(
+            r.stderr,
+            "Error: AWS account ID '019115212452' is not in the provider's \
+             allowed_account_ids [\"151116838382\"]. Refusing to operate against this account. \
+             Check the AWS credentials in your environment.\n"
         );
+        assert!(!r.stderr.contains("panicked"));
+        assert!(!r.stderr.contains("RUST_BACKTRACE"));
+        assert!(!r.stderr.contains("WASM provider instance"));
+        assert!(!r.stderr.contains("wasm_factory.rs"));
     }
 
     #[test]
@@ -1365,8 +1311,13 @@ mod error_format_tests {
     }
 
     #[test]
-    fn plan_check_iam_flag_parses() {
-        assert!(Cli::try_parse_from(["carina", "plan", "--check-iam"]).is_ok());
+    fn plan_iam_flags_are_unknown_arguments() {
+        for flag in ["--check-iam", "--strict-iam"] {
+            let error = Cli::try_parse_from(["carina", "plan", flag])
+                .err()
+                .expect("removed flag must be rejected");
+            assert_eq!(error.kind(), clap::error::ErrorKind::UnknownArgument);
+        }
     }
 
     #[test]
@@ -1639,23 +1590,6 @@ mod error_format_tests {
     }
 
     #[test]
-    fn plan_iam_flags_have_help_text() {
-        let command = Cli::command();
-        let plan = command
-            .get_subcommands()
-            .find(|cmd| cmd.get_name() == "plan")
-            .expect("plan subcommand exists");
-
-        for id in ["check_iam", "strict_iam"] {
-            let arg = plan
-                .get_arguments()
-                .find(|arg| arg.get_id() == id)
-                .unwrap_or_else(|| panic!("{id} argument exists"));
-            assert!(arg.get_help().is_some(), "{id} should have help text");
-        }
-    }
-
-    #[test]
     fn init_migrate_state_help_describes_pending_migration() {
         let mut command = Cli::command();
         command.build();
@@ -1675,16 +1609,6 @@ mod error_format_tests {
             ),
             "{help}"
         );
-    }
-
-    #[test]
-    fn plan_strict_iam_requires_check_iam() {
-        assert!(Cli::try_parse_from(["carina", "plan", "--strict-iam"]).is_err());
-    }
-
-    #[test]
-    fn plan_check_iam_with_strict_iam_parses() {
-        assert!(Cli::try_parse_from(["carina", "plan", "--check-iam", "--strict-iam"]).is_ok());
     }
 
     #[test]

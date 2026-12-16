@@ -744,7 +744,7 @@ impl SchemaCheckedPendingPlanFile {
     ) -> Result<
         (
             VerifiedSavedPlanProviderInputs,
-            carina_core::upstream_exports::AdmittedRemoteBindings,
+            crate::commands::plan::LoadedUpstreamBindings,
         ),
         AppError,
     > {

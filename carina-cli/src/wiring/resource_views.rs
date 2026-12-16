@@ -537,7 +537,7 @@ pub struct RebuildBindingsInputs<'a> {
     pub compositions: &'a [carina_core::resource::LiveComposition],
     pub managed_current: &'a HashMap<ResourceId, carina_core::resource::PlanInputCurrent>,
     pub data_source_values: &'a DataSourceValues,
-    pub remote_bindings: &'a carina_core::upstream_exports::AdmittedRemoteBindings,
+    pub remote_bindings: &'a crate::commands::plan::LoadedUpstreamBindings,
     pub wait_aliases: &'a [carina_core::binding_index::WaitAliasSpec],
 }
 
@@ -739,7 +739,7 @@ impl ResolvedResourceViews {
                 compositions,
                 managed_current,
                 data_source_values,
-                remote_bindings,
+                remote_bindings: remote_bindings.as_admitted(),
                 wait_aliases,
             },
             managed_stability,

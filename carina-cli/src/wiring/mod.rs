@@ -17,9 +17,8 @@
 //! Calling `ProviderLoad::load` twice remains possible. It cannot create the
 //! former divergence: each result must itself be validated or artifact-verified
 //! with the resources it owns before it can reach a downstream consumer.
-//! Production command paths call the loader once; formatting calls its separate
-//! loader once per provider-declaring directory and receives schemas rather
-//! than a context. `carina_core` returns only plain block-name-resolved files;
+//! Production command paths call the loader once.
+//! `carina_core` returns only plain block-name-resolved files;
 //! this module alone can mint their canonical pair, and no planning,
 //! execution, or recording entry point accepts the plain values instead.
 //!
@@ -107,6 +106,7 @@ pub(crate) use credential_inputs::pre_read_declared_provider_secrets;
 pub(crate) use credential_inputs::test_catalog as test_credential_catalog;
 pub use credential_inputs::{PreparedProviderSecrets, RuntimeCredentialCatalog};
 
+use crate::commands::plan::LoadedUpstreamBindings;
 use crate::runtime::CommandRuntime;
 use carina_core::binding_index::{LivePreApplyInputs, ResolvedBindings, WaitAliasSpec};
 use carina_core::data_source_value::{DataSourceValue, DataSourceValues};
@@ -182,6 +182,72 @@ pub use resource_views::{
     CanonicalResourceIdentityError, CanonicalResourcePair, RebuildBindingsInputs,
     ResolvedResourceOriginIndexError, ResolvedResourceViews,
 };
+
+/// Keep loaded upstream evidence intact until constructing the core binding view.
+pub(crate) fn post_observation_live_bindings<D>(
+    managed: &[Resource<ModuleSource, NoPlaceholder, AbsoluteBindingAddress, D>],
+    compositions: &[LiveComposition],
+    managed_current: &HashMap<ResourceId, carina_core::resource::PlanInputCurrent>,
+    data_source_values: &DataSourceValues,
+    remote_bindings: &LoadedUpstreamBindings,
+    wait_aliases: &[WaitAliasSpec],
+) -> ResolvedBindings {
+    ResolvedBindings::post_observation_live(LivePreApplyInputs {
+        managed,
+        compositions,
+        managed_current,
+        data_source_values,
+        remote_bindings: remote_bindings.as_admitted(),
+        wait_aliases,
+    })
+}
+
+/// Saved-plan binding construction retains the same loaded-upstream boundary.
+pub(crate) fn pre_apply_saved_bindings(
+    managed: &[carina_core::resource::SavedResource],
+    compositions: &[carina_core::resource::SavedComposition<NoPlaceholder>],
+    managed_current: &HashMap<ResourceId, carina_core::resource::PlanInputCurrent>,
+    data_source_values: &DataSourceValues<carina_core::resource::SavedModuleSource, ()>,
+    remote_bindings: &LoadedUpstreamBindings,
+    wait_aliases: &[WaitAliasSpec],
+) -> ResolvedBindings {
+    ResolvedBindings::pre_apply_saved(carina_core::binding_index::SavedPreApplyInputs {
+        managed,
+        compositions,
+        managed_current,
+        data_source_values,
+        remote_bindings: remote_bindings.as_admitted(),
+        wait_aliases,
+    })
+}
+
+#[cfg(any(test, feature = "test-utils"))]
+pub(crate) fn resolve_fixture_upstream_inputs<
+    E: carina_core::parser::ExportParamLike<NoPlaceholder, AbsoluteBindingAddress> + Clone,
+>(
+    parsed: &ExpandedFile<E>,
+    remote_bindings: &LoadedUpstreamBindings,
+    provider_context: &carina_core::parser::ProviderContext,
+    input_context: &carina_core::parser::LoadedProviderContext,
+) -> Result<ResolvedProviderConfigs, AppError> {
+    let configs = carina_core::validation::deferred_types::with_session_for_test(
+        provider_context,
+        |session| {
+            carina_core::parser::resolve_provider_attributes_with_remote(
+                parsed,
+                remote_bindings.as_admitted(),
+                session,
+                &carina_core::parser::PreReadProviderSecrets::new([]),
+            )
+        },
+    )
+    .expect("fixture provider configs must resolve");
+    carina_core::validation::deferred_types::with_session_for_test(input_context, |session| {
+        carina_core::resolver::resolve_loaded_inputs(parsed, remote_bindings.as_admitted(), session)
+    })
+    .map_err(AppError::ValueResolution)?;
+    Ok(configs)
+}
 
 #[derive(Debug)]
 pub struct TrustedLocalGrantInputs {
@@ -606,9 +672,7 @@ pub struct StateBlockResolution {
 /// Cached provider factories and schemas owned by provider-load typestate.
 ///
 /// Production commands can borrow this only through a [`ValidatedConfig`]
-/// minted by config validation or saved-plan artifact verification. Formatting
-/// extracts schemas from its private context and never exposes the context
-/// itself.
+/// minted by config validation or saved-plan artifact verification.
 pub struct WiringContext {
     loaded_providers: Arc<LoadedProviderSnapshot>,
     known_providers: HashSet<String>,
@@ -3152,7 +3216,7 @@ impl<E: Clone> ValidatedConfig<CanonicalResourcePair<E>> {
     pub(crate) async fn expand_deferred_for(
         self,
         prepared: &PreparedDeferredForExpansion,
-        remote_bindings: &carina_core::upstream_exports::AdmittedRemoteBindings,
+        remote_bindings: &LoadedUpstreamBindings,
         warning_policy: DeferredForWarningPolicy,
         provider: &ProviderRouter,
     ) -> Result<
@@ -3195,7 +3259,7 @@ impl<E: Clone> ValidatedConfig<CanonicalResourcePair<E>> {
     pub(crate) fn expand_deferred_for_plan(
         self,
         prepared: PreparedDeferredForExpansion,
-        remote_bindings: &carina_core::upstream_exports::AdmittedRemoteBindings,
+        remote_bindings: &LoadedUpstreamBindings,
         warning_policy: DeferredForWarningPolicy,
         provider: &ProviderRouter,
     ) -> Result<ValidatedConfig<PostExpansionPlanView<E, ChildrenPending>>, AppError> {
@@ -3273,76 +3337,6 @@ impl carina_plugin_host::AwsCredentialProvisioner for CliAwsCredentialProvisione
             source.current().await?;
             Ok(source)
         })
-    }
-}
-
-#[derive(Debug)]
-pub(crate) enum ProviderFactoryDiagnostic {
-    LockConstraint(carina_provider_resolver::LockConstraintError),
-    Message(String),
-}
-
-impl fmt::Display for ProviderFactoryDiagnostic {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::LockConstraint(error) => error.fmt(f),
-            Self::Message(message) => f.write_str(message),
-        }
-    }
-}
-
-impl std::error::Error for ProviderFactoryDiagnostic {}
-
-impl From<String> for ProviderFactoryDiagnostic {
-    fn from(message: String) -> Self {
-        Self::Message(message)
-    }
-}
-
-type FormattingFactoryLoad = (
-    Vec<LoadedProviderFactory>,
-    HashMap<String, ProviderFactoryDiagnostic>,
-);
-
-pub(crate) struct FormattingProviderLoad {
-    schemas: SchemaRegistry,
-    load_errors: HashMap<String, ProviderFactoryDiagnostic>,
-}
-
-impl FormattingProviderLoad {
-    pub(crate) fn load<P: PlaceholderKind, B: BindingAddress>(
-        runtime: &CommandRuntime,
-        providers: &[ProviderConfig<P, B>],
-        base_dir: &ResolvedPath,
-        notices: &mut ProviderNoticeSink,
-    ) -> Result<Self, AppError> {
-        let providers = provider_loading_configs(providers);
-        let (factories, load_errors) =
-            build_factories_from_providers_for_formatting(runtime, &providers, base_dir, notices)?;
-        let context = WiringContext::from_loading(runtime, factories, &providers)?;
-        Ok(Self {
-            schemas: context.schemas().clone(),
-            load_errors,
-        })
-    }
-
-    pub(crate) fn into_parts(self) -> (SchemaRegistry, HashMap<String, ProviderFactoryDiagnostic>) {
-        (self.schemas, self.load_errors)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn for_test<P: PlaceholderKind, B: BindingAddress>(
-        runtime: &CommandRuntime,
-        factories: Vec<LoadedProviderFactory>,
-        provider_configs: &[ProviderConfig<P, B>],
-        load_errors: HashMap<String, ProviderFactoryDiagnostic>,
-    ) -> Self {
-        let context = WiringContext::new(runtime, factories, provider_configs)
-            .expect("test mock inputs must be valid");
-        Self {
-            schemas: context.schemas().clone(),
-            load_errors,
-        }
     }
 }
 
@@ -3674,7 +3668,6 @@ fn build_factories_from_providers(
         runtime,
         providers,
         base_dir,
-        true,
         ProviderFactoryNetwork::Runtime,
         notices,
     )
@@ -3692,57 +3685,15 @@ fn build_schema_factories_from_providers(
         runtime,
         providers,
         base_dir,
-        true,
         ProviderFactoryNetwork::SchemaOnly,
         notices,
     )
-}
-
-/// Best-effort factory loading for schema-aware formatting.
-///
-/// Provider resolution is optional on this path: a missing, invalid, or stale
-/// provider installation must fall back to plain formatting rather than make
-/// `carina fmt` fail or emit a hard provider error.
-/// Suppressed provider and lock-constraint failures are returned as load errors
-/// so `--check` can report degraded conversion without failing formatting.
-fn build_factories_from_providers_for_formatting(
-    runtime: &CommandRuntime,
-    providers: &[ProviderLoadingConfig],
-    base_dir: &ResolvedPath,
-    notices: &mut ProviderNoticeSink,
-) -> Result<FormattingFactoryLoad, AppError> {
-    if let Err(error) = carina_provider_resolver::validate_lock_constraints(base_dir, providers) {
-        return Ok((
-            Vec::new(),
-            HashMap::from([(
-                "carina-providers.lock".to_string(),
-                ProviderFactoryDiagnostic::LockConstraint(error),
-            )]),
-        ));
-    }
-
-    let (factories, load_errors) = build_factories_from_providers_impl(
-        runtime,
-        providers,
-        base_dir,
-        false,
-        ProviderFactoryNetwork::SchemaOnly,
-        notices,
-    )?;
-    Ok((
-        factories,
-        load_errors
-            .into_iter()
-            .map(|(provider, message)| (provider, ProviderFactoryDiagnostic::Message(message)))
-            .collect(),
-    ))
 }
 
 fn build_factories_from_providers_impl(
     runtime: &CommandRuntime,
     providers: &[ProviderLoadingConfig],
     base_dir: &ResolvedPath,
-    report_errors: bool,
     network: ProviderFactoryNetwork,
     notices: &mut ProviderNoticeSink,
 ) -> Result<ProviderFactoryLoad, AppError> {
@@ -3761,7 +3712,6 @@ fn build_factories_from_providers_impl(
             project: base_dir,
             network,
         },
-        report_errors,
         grant_inputs,
         notices,
         move |verified| {
@@ -3811,7 +3761,6 @@ fn build_factories_from_providers_impl_using_for_test<L, Fut>(
     runtime: &CommandRuntime,
     providers: &[ProviderLoadingConfig],
     base_dir: &ResolvedPath,
-    report_errors: bool,
     grant_inputs: &TrustedLocalGrantInputs,
     mut loader: L,
     notices: &mut ProviderNoticeSink,
@@ -3832,7 +3781,6 @@ where
             project: base_dir,
             network: ProviderFactoryNetwork::SchemaOnly,
         },
-        report_errors,
         grant_inputs,
         notices,
         move |verified| {
@@ -3846,7 +3794,6 @@ fn build_factories_from_providers_impl_using<L, Fut>(
     runtime: &CommandRuntime,
     providers: &[ProviderLoadingConfig],
     scope: ProviderFactoryLoadScope<'_>,
-    report_errors: bool,
     grant_inputs: &TrustedLocalGrantInputs,
     notices: &mut ProviderNoticeSink,
     mut loader: L,
@@ -3881,20 +3828,14 @@ where
                 config.name(),
                 config.name()
             );
-            if report_errors {
-                return Err(AppError::Validation(reason));
-            }
-            load_errors.insert(config.name().to_owned(), reason);
-            continue;
+            return Err(AppError::Validation(reason));
         }
 
         let installed = match carina_provider_resolver::find_installed_provider(base_dir, config) {
             Ok(installed) => installed,
             Err(e) => {
                 let reason = format!("Provider '{}' {}", config.name(), e);
-                if report_errors {
-                    notices.emit(ProviderLoadEvent::Failure(reason.clone()));
-                }
+                notices.emit(ProviderLoadEvent::Failure(reason.clone()));
                 load_errors.insert(config.name().to_owned(), reason);
                 continue;
             }
@@ -3949,9 +3890,7 @@ where
                             message.into(),
                         ))
                         .to_string();
-                    if report_errors {
-                        notices.emit(ProviderLoadEvent::Failure(reason.clone()));
-                    }
+                    notices.emit(ProviderLoadEvent::Failure(reason.clone()));
                     load_errors.insert(config.name().to_owned(), reason);
                     continue;
                 }
@@ -3975,9 +3914,8 @@ where
                 {
                     return Err(crate::error::AwsCredentialStartupError::new(error.clone()).into());
                 }
-                if report_errors
-                    && let Some(mismatch) =
-                        source_provider_kind_mismatch_from_load_error(source, &error)
+                if let Some(mismatch) =
+                    source_provider_kind_mismatch_from_load_error(source, &error)
                 {
                     return Err(mismatch);
                 }
@@ -3998,9 +3936,7 @@ where
                 } else {
                     error.to_string()
                 };
-                if report_errors {
-                    notices.emit(ProviderLoadEvent::Failure(reason.clone()));
-                }
+                notices.emit(ProviderLoadEvent::Failure(reason.clone()));
                 load_errors.insert(config.name().to_owned(), reason);
             }
         }
@@ -7187,7 +7123,7 @@ pub(crate) struct AddressedDataSourceReadInputs<'a, 'backend> {
     pub refresh_phase: Option<&'a RefreshPhase<'backend>>,
     pub compositions: &'a [LiveComposition],
     pub data_sources: &'a [DataSource],
-    pub remote_bindings: &'a carina_core::upstream_exports::AdmittedRemoteBindings,
+    pub remote_bindings: &'a LoadedUpstreamBindings,
     pub schemas: &'a SchemaRegistry,
     pub saved_dep_bindings:
         &'a HashMap<ResourceId, carina_core::resource::PersistedDestroyDependencies>,
@@ -7523,7 +7459,7 @@ pub struct ManagedBindingStabilityContext<'a> {
     pub schemas: &'a carina_core::schema::SchemaRegistry,
     pub saved_attrs: &'a LiftedSavedAttrs,
     pub prev_explicit: &'a HashMap<ResourceId, carina_core::explicit::ExplicitFieldsView>,
-    pub remote_bindings: &'a carina_core::upstream_exports::AdmittedRemoteBindings,
+    pub remote_bindings: &'a LoadedUpstreamBindings,
     pub wait_aliases: &'a [WaitAliasSpec],
     pub provider: &'a ProviderRouter,
     pub session: &'a ValidationProviderCatalog<'a>,
@@ -7559,7 +7495,7 @@ pub async fn derive_managed_binding_stability<E>(
         compositions: &parsed.compositions,
         managed_current: &plan_input_current,
         data_source_values,
-        remote_bindings,
+        remote_bindings: remote_bindings.as_admitted(),
         wait_aliases,
     });
     let mut resolved = resources.to_vec();
@@ -7764,7 +7700,7 @@ pub(crate) struct RefreshedDesiredInputs<'a, 'backend> {
     pub current: &'a HashMap<ResourceId, Current>,
     pub orphans: &'a Orphans,
     pub data_source_values: &'a DataSourceValues,
-    pub remote_bindings: &'a carina_core::upstream_exports::AdmittedRemoteBindings,
+    pub remote_bindings: &'a LoadedUpstreamBindings,
     pub preread: &'a PreparedProviderSecrets,
     pub refresh_phase: &'a RefreshPhase<'backend>,
     pub saved_dependencies:
@@ -7797,7 +7733,7 @@ pub(crate) async fn prepare_refreshed_desired(
             async |session| {
                 ResolvedProviderConfigs::resolve_with_remote(
                     source.parsed(),
-                    remote_bindings,
+                    remote_bindings.as_admitted(),
                     session,
                     preread.as_preread(),
                 )
@@ -7961,7 +7897,7 @@ pub(crate) struct PostExpansionPlanEnvironment<'a> {
     pub provider: &'a ProviderRouter,
     pub normalizer: &'a dyn HostNormalizer,
     pub provider_configs: &'a [ExpandedProviderConfig],
-    pub remote_bindings: &'a carina_core::upstream_exports::AdmittedRemoteBindings,
+    pub remote_bindings: &'a LoadedUpstreamBindings,
     pub state_file: &'a carina_state::ObservedStateFile,
     pub state_block_claims: &'a StateBlockClaims,
     pub resolved_state_block_targets: &'a ResolvedStateBlockTargets,
@@ -8281,7 +8217,7 @@ impl PreparedDeferredForExpansion {
         &self,
         mut resources: CanonicalResourcePair<E>,
         ctx: &WiringContext,
-        remote_bindings: &carina_core::upstream_exports::AdmittedRemoteBindings,
+        remote_bindings: &LoadedUpstreamBindings,
         warning_policy: DeferredForWarningPolicy,
         provider: &ProviderRouter,
         warnings: Option<&mut plan_reads::CandidateWarnings>,
@@ -8320,7 +8256,7 @@ impl PreparedDeferredForExpansion {
         self,
         resources: CanonicalResourcePair<E>,
         ctx: &WiringContext,
-        remote_bindings: &carina_core::upstream_exports::AdmittedRemoteBindings,
+        remote_bindings: &LoadedUpstreamBindings,
         warning_policy: DeferredForWarningPolicy,
         provider: &ProviderRouter,
         warnings: Option<&mut plan_reads::CandidateWarnings>,
@@ -8382,7 +8318,7 @@ impl PreparedAddressPreservingDeferredForExpansion {
         &self,
         parsed: &mut ExpandedFile<E>,
         schemas: &SchemaRegistry,
-        remote_bindings: &carina_core::upstream_exports::AdmittedRemoteBindings,
+        remote_bindings: &LoadedUpstreamBindings,
         warning_policy: DeferredForWarningPolicy,
         provider: &ProviderRouter,
         identity_context: &WiringContext,
@@ -8560,7 +8496,7 @@ async fn expand_same_config_deferred_for_target<E: Clone, T: DeferredExpansionTa
     schemas: &carina_core::schema::SchemaRegistry,
     saved_attrs: &LiftedSavedAttrs,
     prev_explicit: &HashMap<ResourceId, carina_core::explicit::ExplicitFieldsView>,
-    remote_bindings: &carina_core::upstream_exports::AdmittedRemoteBindings,
+    remote_bindings: &LoadedUpstreamBindings,
     wait_aliases: &[WaitAliasSpec],
     moved_pairs: &[(ResolvedResourceId, ResolvedResourceId)],
     already_refreshed: &HashSet<ResourceId>,
@@ -8638,7 +8574,7 @@ async fn expand_same_config_deferred_for_target<E: Clone, T: DeferredExpansionTa
                         compositions: &parsed.compositions,
                         managed_current: &plan_input_current,
                         data_source_values,
-                        remote_bindings,
+                        remote_bindings: remote_bindings.as_admitted(),
                         wait_aliases,
                     },
                     &managed_stability,
@@ -8811,7 +8747,7 @@ pub(crate) fn expand_same_config_deferred_for<E: Clone>(
     futures::executor::block_on(prepared.expand_parsed(
         &mut expanded,
         &comparison_schemas,
-        remote_bindings,
+        &LoadedUpstreamBindings::for_test(remote_bindings.clone()),
         DeferredForWarningPolicy::Print,
         &comparison_provider,
         &identity_context,
@@ -8831,7 +8767,7 @@ pub(crate) struct ExpandRefreshAndLiftInputs<'a, 'backend, P: HostProvider + Hos
     /// saved attributes, aliases, or exclusion sets.
     pub expansion: &'a mut E,
     pub warning_policy: DeferredForWarningPolicy,
-    pub remote_bindings: &'a carina_core::upstream_exports::AdmittedRemoteBindings,
+    pub remote_bindings: &'a LoadedUpstreamBindings,
     pub state_file: &'a Option<StateFile>,
     pub saved_dep_bindings:
         &'a HashMap<ResourceId, carina_core::resource::PersistedDestroyDependencies>,
@@ -8852,7 +8788,7 @@ pub(crate) struct ValidatedExpandRefreshAndLiftInputs<
     pub comparison_provider: &'a ProviderRouter,
     pub expansion: &'a mut E,
     pub warning_policy: DeferredForWarningPolicy,
-    pub remote_bindings: &'a carina_core::upstream_exports::AdmittedRemoteBindings,
+    pub remote_bindings: &'a LoadedUpstreamBindings,
     pub state_file: &'a Option<StateFile>,
     pub saved_dep_bindings:
         &'a HashMap<ResourceId, carina_core::resource::PersistedDestroyDependencies>,
@@ -9194,7 +9130,7 @@ pub(crate) async fn create_plan_from_parsed_with_upstream_with_ctx<
     state_file: &carina_state::ObservedStateFile,
     refresh: bool,
     progress_sink: ProgressSink,
-    remote_bindings: &carina_core::upstream_exports::AdmittedRemoteBindings,
+    remote_bindings: &LoadedUpstreamBindings,
     state_block_claims: &StateBlockClaims,
     resolved_state_block_targets: &ResolvedStateBlockTargets,
     row_request: RowRequest,
@@ -9245,7 +9181,7 @@ async fn create_plan_from_parsed_with_upstream_with_ctx_inner<
     state_file: &carina_state::ObservedStateFile,
     refresh: bool,
     progress_sink: ProgressSink,
-    remote_bindings: &carina_core::upstream_exports::AdmittedRemoteBindings,
+    remote_bindings: &LoadedUpstreamBindings,
     state_block_claims: &StateBlockClaims,
     resolved_state_block_targets: &ResolvedStateBlockTargets,
     row_request: RowRequest,
@@ -9533,7 +9469,7 @@ async fn create_plan_from_parsed_with_upstream_with_ctx_inner<
             managed_current,
             data_source_values,
             moved_origins,
-            upstream_snapshot: remote_bindings.clone(),
+            upstream_snapshot: remote_bindings.as_admitted().clone(),
             prev_explicit,
             residual_deferred_for,
             expansion_trace,
@@ -10551,7 +10487,7 @@ pub(crate) struct ReadDataSourcesInputs<'a, 'backend> {
     pub compositions: &'a [LiveComposition],
     pub data_sources: &'a [DataSource],
     managed_current: ManagedCurrentView<'a>,
-    pub remote_bindings: &'a carina_core::upstream_exports::AdmittedRemoteBindings,
+    pub remote_bindings: &'a LoadedUpstreamBindings,
     pub schemas: &'a SchemaRegistry,
     pub wait_aliases: &'a [WaitAliasSpec],
     pub saved_dep_bindings:
@@ -10684,7 +10620,7 @@ pub(crate) struct ExpandedDataSourceReadInputs<'a, 'backend> {
     pub data_sources: &'a [DataSource],
     pub managed_current: &'a HashMap<ResourceId, Current>,
     pub orphans: &'a Orphans,
-    pub remote_bindings: &'a carina_core::upstream_exports::AdmittedRemoteBindings,
+    pub remote_bindings: &'a LoadedUpstreamBindings,
     pub schemas: &'a SchemaRegistry,
     pub wait_aliases: &'a [WaitAliasSpec],
     pub saved_dep_bindings:
@@ -11154,7 +11090,7 @@ pub(crate) struct DataSourceRefreshContext<'a> {
     graph_metadata: &'a DataSourceReadGraphMetadata,
     compositions: &'a [carina_core::resource::LiveComposition],
     managed_current: ManagedCurrentView<'a>,
-    remote_bindings: &'a carina_core::upstream_exports::AdmittedRemoteBindings,
+    remote_bindings: &'a LoadedUpstreamBindings,
     schemas: &'a carina_core::schema::SchemaRegistry,
     wait_aliases: &'a [WaitAliasSpec],
     session: &'a ValidationProviderCatalog<'a>,
@@ -11192,7 +11128,7 @@ fn resolve_data_source_refs_for_refresh_from_refs(
         managed_current.orphans.unwrap_or(&Orphans::new()),
         compositions,
         data_source_bindings.data_sources(),
-        remote_bindings,
+        remote_bindings.as_admitted(),
         wait_aliases,
         graph_metadata,
     )?;
@@ -11239,7 +11175,7 @@ fn data_source_refresh_bindings_from_refs(
     compositions: &[carina_core::resource::LiveComposition],
     data_source_bindings: Phase2DataSourceBindings<'_>,
     managed_current: ManagedCurrentView<'_>,
-    remote_bindings: &carina_core::upstream_exports::AdmittedRemoteBindings,
+    remote_bindings: &LoadedUpstreamBindings,
     schemas: &carina_core::schema::SchemaRegistry,
     wait_aliases: &[WaitAliasSpec],
 ) -> ResolvedBindings {
@@ -11264,7 +11200,7 @@ fn data_source_refresh_bindings_from_refs(
                 compositions,
                 data_sources,
                 &managed_current,
-                remote_bindings,
+                remote_bindings.as_admitted(),
                 wait_aliases,
             )
         }
@@ -11273,7 +11209,7 @@ fn data_source_refresh_bindings_from_refs(
             compositions,
             &managed_current,
             values,
-            remote_bindings,
+            remote_bindings.as_admitted(),
             wait_aliases,
         ),
     }

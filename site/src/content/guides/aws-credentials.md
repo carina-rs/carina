@@ -40,7 +40,7 @@ Provider-block settings remain separate. In particular, `region` and each block'
 
 ## Commands that need credentials
 
-`fmt`, LSP diagnostics, and ordinary schema validation do not resolve AWS credentials. CLI `validate` needs KMS credentials when the configuration evaluates `decrypt()`. Runtime loading for `plan`, `apply`, and `destroy` checks credentials before starting the first AWS guest, so a missing or expired source fails before an API operation begins.
+LSP diagnostics and ordinary schema validation do not resolve AWS credentials. CLI `validate` needs KMS credentials when the configuration evaluates `decrypt()`. Runtime loading for `plan`, `apply`, and `destroy` checks credentials before starting the first AWS guest, so a missing or expired source fails before an API operation begins.
 
 When no source is found, the error suggests `AWS_PROFILE`, `aws sso login`, or the static environment keys. In CI, provide the same environment or workload credential source that an AWS SDK application would use. Do not copy profile files or credentials into a provider component.
 
@@ -52,7 +52,7 @@ When a KMS reference differs from the value returned by the service, planning re
 
 Grant `kms:DescribeKey` to the effective identity of each routed provider instance, including its assumed role. The KMS key policy must also authorize the lookup. Cross-account references require authorization in the target account's key policy and the caller's IAM policy. Bare key IDs and aliases use the instance's region and credentials; qualified ARNs retain their own region and account.
 
-This permission is required whenever a lookup is needed, independently of the advisory `--check-iam` option. Access denials, credential failures, transient failures, and invalid references abort planning with exit code 1 and produce no executable saved plan. A missing desired reference is also an error. A current reference that no longer resolves is shown as a difference so that an update can repair it.
+This permission is required whenever a lookup is needed. Access denials, credential failures, transient failures, and invalid references abort planning with exit code 1 and produce no executable saved plan. A missing desired reference is also an error. A current reference that no longer resolves is shown as a difference so that an update can repair it.
 
 Resolving an AWS-managed alias such as `alias/aws/ecr` uses `DescribeKey` directly. On first use, this call can initialize the service's AWS-managed key during planning. There is no alias precheck or special success for an alias that cannot be found.
 

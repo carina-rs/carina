@@ -130,6 +130,7 @@ run_kind() {
         fmt) cargo fmt --all -- --check ;;
         provider-boundaries)
             bash scripts/check-provider-boundaries.sh
+            bash scripts/test-check-provider-boundaries.sh
             bash scripts/check-wit-guest-text-confinement.sh
             bash scripts/check-artifact-hash-once.sh
             bash scripts/test-check-artifact-hash-once.sh
