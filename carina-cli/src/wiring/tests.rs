@@ -2480,7 +2480,6 @@ async fn factory_building_parses_grants_lazily_and_threads_matching_trust() {
         &user_dirs,
         &provider_loading_configs(&[] as &[carina_core::parser::ExpandedProviderConfig]),
         &carina_core::paths::ResolvedPath::new(tmp.path()).unwrap(),
-        false,
         &invalid,
         move |_verified| {
             called.store(true, Ordering::SeqCst);
@@ -2502,7 +2501,6 @@ async fn factory_building_parses_grants_lazily_and_threads_matching_trust() {
         &user_dirs,
         &provider_loading_configs(std::slice::from_ref(&config)),
         &carina_core::paths::ResolvedPath::new(tmp.path()).unwrap(),
-        false,
         &invalid,
         move |_verified| {
             called.store(true, Ordering::SeqCst);
@@ -2532,7 +2530,6 @@ async fn factory_building_parses_grants_lazily_and_threads_matching_trust() {
         &user_dirs,
         &provider_loading_configs(&[config]),
         &carina_core::paths::ResolvedPath::new(tmp.path()).unwrap(),
-        false,
         &valid,
         move |verified| {
             observed.store(
@@ -2590,7 +2587,6 @@ async fn duplicate_sourced_default_provider_kind_stops_before_a_second_load() {
         &user_dirs,
         &provider_loading_configs(&configs),
         &carina_core::paths::ResolvedPath::new(tmp.path()).unwrap(),
-        true,
         &inputs,
         move |_verified| {
             observed.fetch_add(1, Ordering::SeqCst);
@@ -2611,35 +2607,6 @@ async fn duplicate_sourced_default_provider_kind_stops_before_a_second_load() {
     };
     assert!(message.contains("duplicate"), "{message}");
     assert_eq!(hard_loads.load(Ordering::SeqCst), 1);
-
-    let formatting_loads = Arc::new(AtomicUsize::new(0));
-    let observed = Arc::clone(&formatting_loads);
-    let (factories, errors) = build_factories_from_providers_impl_using_for_test(
-        &user_dirs,
-        &provider_loading_configs(&configs),
-        &carina_core::paths::ResolvedPath::new(tmp.path()).unwrap(),
-        false,
-        &inputs,
-        move |_verified| {
-            observed.fetch_add(1, Ordering::SeqCst);
-            async {
-                Err(carina_plugin_host::WasmProviderLoadError::Other(
-                    "first load failed".into(),
-                ))
-            }
-        },
-        &mut crate::wiring::ProviderNoticeSink::new(move |_| {}),
-    )
-    .expect("formatting must retain duplicate-provider failure as a diagnostic");
-
-    assert!(factories.is_empty());
-    assert_eq!(formatting_loads.load(Ordering::SeqCst), 1);
-    assert!(
-        errors
-            .get("duplicate")
-            .is_some_and(|message| message.contains("declared more than once")),
-        "formatting must report the duplicate provider kind: {errors:?}"
-    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2668,7 +2635,6 @@ async fn aws_credential_load_error_maps_to_typed_startup_error() {
         &user_dirs,
         &provider_loading_configs(&[config]),
         &carina_core::paths::ResolvedPath::new(tmp.path()).unwrap(),
-        true,
         &grants,
         |verified| {
             assert_eq!(
@@ -3309,7 +3275,6 @@ async fn typed_provider_name_mismatches_map_to_fatal_source_errors() {
         &user_dirs,
         &provider_loading_configs(std::slice::from_ref(&config)),
         &carina_core::paths::ResolvedPath::new(tmp.path()).unwrap(),
-        true,
         &inputs,
         |_verified| async {
             Err(
@@ -3332,7 +3297,6 @@ async fn typed_provider_name_mismatches_map_to_fatal_source_errors() {
         &user_dirs,
         &provider_loading_configs(std::slice::from_ref(&config)),
         &carina_core::paths::ResolvedPath::new(tmp.path()).unwrap(),
-        true,
         &trusted_inputs,
         |_verified| async { panic!("trusted identity mismatch must fail before the WASM loader") },
         &mut crate::wiring::ProviderNoticeSink::new(move |_| {}),
@@ -3344,31 +3308,6 @@ async fn typed_provider_name_mismatches_map_to_fatal_source_errors() {
         error,
         AppError::SourceProviderTrustMismatch { .. }
     ));
-
-    let (factories, errors) = build_factories_from_providers_impl_using_for_test(
-        &user_dirs,
-        &provider_loading_configs(std::slice::from_ref(&config)),
-        &carina_core::paths::ResolvedPath::new(tmp.path()).unwrap(),
-        false,
-        &inputs,
-        |_verified| async {
-            Err(
-                carina_plugin_host::WasmProviderLoadError::ProviderNameMismatch {
-                    configured: "configured".into(),
-                    reported: "reported".into(),
-                },
-            )
-        },
-        &mut crate::wiring::ProviderNoticeSink::new(move |_| {}),
-    )
-    .unwrap();
-    assert!(factories.is_empty());
-    assert!(
-        errors
-            .get("configured")
-            .is_some_and(|message| message.contains("artifact-reported name 'reported'")),
-        "the factory-discovery path must retain mismatches as load diagnostics: {errors:?}"
-    );
 }
 
 #[test]
@@ -3433,7 +3372,6 @@ async fn unverified_official_factory_load_case() {
         &user_dirs,
         &provider_loading_configs(std::slice::from_ref(&config)),
         &carina_core::paths::ResolvedPath::new(project.path()).unwrap(),
-        false,
         &inputs,
         move |_verified| {
             called.store(true, Ordering::SeqCst);
@@ -14919,7 +14857,6 @@ async fn installed_revision_instantiation_error_includes_lock_provenance() {
         &user_dirs,
         &provider_loading_configs(&[config]),
         &carina_core::paths::ResolvedPath::new(base).unwrap(),
-        false,
         &inputs,
         move |verified| {
             let cache_path = cache_path.clone();
@@ -15193,54 +15130,6 @@ fn runtime_instantiation_error_retains_installed_artifact_provenance() {
 }
 
 #[test]
-fn formatting_factory_loader_returns_lock_constraint_errors() {
-    let user_dirs = crate::test_support::TestCommandRuntime::new();
-    let tmp = tempfile::tempdir().unwrap();
-    let base = tmp.path();
-    let source = "github.com/carina-rs/carina-provider-awscc";
-    let mut lock = carina_provider_resolver::LockFile::default();
-    lock.upsert(carina_provider_resolver::LockEntry {
-        name: "awscc".into(),
-        kind: carina_provider_resolver::LockEntryKind::GithubRelease {
-            source: test_github_source(source),
-            version: "1.0.0".parse().unwrap(),
-            tag: serde_json::from_str("\"v1.0.0\"").unwrap(),
-            asset_id: serde_json::from_str("42").unwrap(),
-            constraint: None,
-        },
-        sha256: "fixture".into(),
-        registry: None,
-    });
-    lock.save(&base.join("carina-providers.lock")).unwrap();
-    let config: ProviderConfig = ProviderConfig {
-        name: "awscc".into(),
-        source: Some(source.parse().unwrap()),
-        version: Some(carina_core::version_constraint::VersionConstraint::parse("^2.0.0").unwrap()),
-        revision: None,
-        unresolved_attributes: Default::default(),
-        binding: None,
-        attributes: Default::default(),
-        default_tags: Default::default(),
-    };
-
-    let (factories, load_errors) = build_factories_from_providers_for_formatting(
-        &user_dirs,
-        &provider_loading_configs(&[config]),
-        &carina_core::paths::ResolvedPath::new(base).unwrap(),
-        &mut crate::wiring::ProviderNoticeSink::new(move |_| {}),
-    )
-    .unwrap();
-
-    assert!(factories.is_empty());
-    assert!(!load_errors.is_empty());
-    assert!(
-        load_errors
-            .values()
-            .any(|error| error.to_string().contains("locked at version 1.0.0"))
-    );
-}
-
-#[test]
 fn unversioned_lock_error_reaches_cli_typed_with_restore_remediation() {
     let user_dirs = crate::test_support::TestCommandRuntime::new();
     let tmp = tempfile::tempdir().unwrap();
@@ -15307,47 +15196,6 @@ sha256 = "3bd19254ba60717dabdc12c663ef96e0be72e5a2fbc192cf3a5d15ef6578f14f"
         1
     );
     assert!(std::error::Error::source(&runtime_error).is_none());
-
-    let (factories, load_errors) = build_factories_from_providers_for_formatting(
-        &user_dirs,
-        &provider_loading_configs(&[config]),
-        &carina_core::paths::ResolvedPath::new(base).unwrap(),
-        &mut crate::wiring::ProviderNoticeSink::new(move |_| {}),
-    )
-    .unwrap();
-    assert!(factories.is_empty());
-    let formatting_error = load_errors
-        .get("carina-providers.lock")
-        .expect("formatting diagnostics must name the lock file");
-    let formatting_rendered = formatting_error.to_string();
-    assert!(
-        formatting_rendered.contains("predates lock format versioning"),
-        "{formatting_rendered}"
-    );
-    assert!(
-        formatting_rendered.contains("restore this file from version control or backup"),
-        "{formatting_rendered}"
-    );
-    assert!(
-        formatting_rendered.contains("preserve it for manual inspection"),
-        "{formatting_rendered}"
-    );
-    assert!(
-        matches!(
-            formatting_error,
-            ProviderFactoryDiagnostic::LockConstraint(
-                carina_provider_resolver::LockConstraintError::LockFile(_)
-            )
-        ),
-        "the formatting diagnostic must retain the typed lock-file error"
-    );
-    assert_eq!(
-        formatting_rendered
-            .matches("predates lock format versioning")
-            .count(),
-        1
-    );
-    assert!(std::error::Error::source(formatting_error).is_none());
 }
 
 #[test]

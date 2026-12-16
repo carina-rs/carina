@@ -580,12 +580,12 @@ async fn main() {
                     check,
                     diff,
                     recursive,
-                } => {
-                    let runtime = inputs
-                        .runtime(resolve_user_dirs()?)
-                        .map_err(|error| *error)?;
-                    run_fmt(&runtime, &path, FmtMode::from_flags(check, diff), recursive)
-                }
+                } => run_fmt(
+                    color_mode,
+                    &path,
+                    FmtMode::from_flags(check, diff),
+                    recursive,
+                ),
                 Commands::Module { command } => {
                     let provider_context = create_provider_context(inputs.environment().clone());
                     run_module_command(command, &provider_context)

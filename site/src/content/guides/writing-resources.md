@@ -135,6 +135,8 @@ awscc.ec2.SecurityGroup {
 }
 ```
 
+The list form `attr = [{ ... }]` is also accepted. `carina lint` suggests the block form, and `carina fmt` keeps whichever form you wrote.
+
 ## Local `let` bindings inside blocks
 
 You can define local variables inside a resource block with `let`. These are scoped to the block and are **not** sent to the provider:

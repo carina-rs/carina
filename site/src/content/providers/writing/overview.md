@@ -53,7 +53,7 @@ Call `carina_plugin_sdk::aws_credentials::current()` to obtain the current base 
 
 In native provider tests, validate declaration patterns with `carina_plugin_sdk::protocol::HostPattern::parse`.
 
-`carina init` copies the normalized declaration into `carina-providers.lock`. A declaration from a verified, allow-listed `carina-rs` provider is recorded without a prompt. Other providers require explicit consent; see [`carina init`](/reference/cli/init/#provider-egress-consent). Runtime operations fail closed when the record is absent or stale, while schema loading for `validate`, `fmt`, and the LSP never receives network access.
+`carina init` copies the normalized declaration into `carina-providers.lock`. A declaration from a verified, allow-listed `carina-rs` provider is recorded without a prompt. Other providers require explicit consent; see [`carina init`](/reference/cli/init/#provider-egress-consent). Runtime operations fail closed when the record is absent or stale, while schema loading for `validate` and the LSP never receives network access.
 
 ### Non-Rust components
 

@@ -3496,6 +3496,11 @@ impl DiagnosticEngine {
         self.schemas.len()
     }
 
+    #[cfg(test)]
+    pub(crate) fn schemas(&self) -> &Arc<SchemaRegistry> {
+        &self.schemas
+    }
+
     /// Host-owned resources retain their catalog; configuration still needs
     /// the native factory's declaration and semantic admission hook.
     pub(crate) fn with_configuration_factory(mut self, factory: Box<dyn ProviderFactory>) -> Self {
