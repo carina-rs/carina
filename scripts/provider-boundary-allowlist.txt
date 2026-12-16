@@ -16,16 +16,9 @@ carina-cli/src/main.rs | aws_config=2,aws_sdk_kms=2 | carina#4759 | built-in dec
 carina-cli/src/wiring/mod.rs | AwsCredentialError=1,AwsCredentialProvisioner=1,AwsCredentialSource=3,AwsCredentialStartupError=1,AwsCredentials=2,AwsCredentialsImportMissing=1,AwsCredentialsRequired=1,AwsSdkCredentialSource=1,CliAwsCredentialProvisioner=4,aws=4,carina_credentials_aws=1 | carina#4766 | host-side AWS credential resolution
 carina-core/src/builtins/mod.rs | AWS=1 | carina#4759 | built-in decrypt() calls KMS from the CLI; replaced by provider-declared aws.kms.decrypt
 carina-core/src/parser/config.rs | AWS=1 | carina#4759 | built-in decrypt() calls KMS from the CLI; replaced by provider-declared aws.kms.decrypt
-carina-core/src/plan_tree.rs | amazonaws=1 | carina#4765 | AWS-specific plan display or LSP hint/example
 carina-core/src/validation/admission/configuration/backend.rs | AWS_PROVIDER_NAME=3,Region=1,aws=1 | carina#4764 | S3 backend region uses the aws.Region identity
 carina-credentials-aws/Cargo.toml | aws-config=1,aws-credential-types=1,carina-credentials-aws=1 | carina#4766 | host-side AWS credential resolution
 carina-credentials-aws/src/lib.rs | AWS=4,AwsCredentialError=12,AwsCredentialSource=2,AwsCredentials=7,AwsSdkCredentialSource=5,aws=2,aws_config=2,aws_credential_types=2 | carina#4766 | host-side AWS credential resolution
-carina-lsp/src/completion/mod.rs | Region=2 | carina#4765 | AWS-specific plan display or LSP hint/example
-carina-lsp/src/completion/top_level.rs | Region=1,aws=3,awscc=4 | carina#4765 | AWS-specific plan display or LSP hint/example
-carina-lsp/src/completion/values.rs | Region=3,aws=3 | carina#4765 | AWS-specific plan display or LSP hint/example
-carina-lsp/src/diagnostics/checks.rs | aws=1 | carina#4765 | AWS-specific plan display or LSP hint/example
-carina-lsp/src/factories.rs | aws=1 | carina#4765 | AWS-specific plan display or LSP hint/example
-carina-lsp/src/hover.rs | AWS=2,Region=6,aws=5,aws_code=2,awscc=1 | carina#4765 | AWS-specific plan display or LSP hint/example
 carina-plugin-bindings-aws-credentials/Cargo.toml | carina-plugin-bindings-aws-credentials=1 | carina#4766 | aws world bindings and SDK aws feature
 carina-plugin-bindings-aws-credentials/src/lib.rs | aws-credentials=2,aws-credentials-client=2,carina-plugin-sdk-aws-credentials=1 | carina#4766 | aws world bindings and SDK aws feature
 carina-plugin-bindings-aws/Cargo.toml | carina-plugin-bindings-aws=1,carina-plugin-bindings-aws-credentials=2 | carina#4766 | aws world bindings and SDK aws feature

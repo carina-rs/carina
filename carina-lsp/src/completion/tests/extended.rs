@@ -1984,6 +1984,51 @@ fn read_snippet_on_fresh_line_includes_let() {
 }
 
 #[test]
+fn issue4765_top_level_snippets_are_provider_neutral() {
+    let provider = test_provider();
+    let catalog = ProviderContext::new(carina_core::EnvironmentSnapshot::empty());
+    let items = provider.top_level_completions(Position::new(0, 0), "", None, &catalog);
+    for (label, expected) in [
+        ("provider", "provider ${1:name} {\n    $0\n}"),
+        (
+            "read",
+            "let ${1:name} = read ${2:provider.service.Type} {\n    name = \"${3:existing-resource}\"\n}",
+        ),
+        (
+            "import",
+            "import {\n    to = ${1:provider.service.Type} '${2:name}'\n    id = '${3:resource-id}'\n}",
+        ),
+        (
+            "removed",
+            "removed {\n    from = ${1:provider.service.Type} '${2:name}'\n}",
+        ),
+        (
+            "moved",
+            "moved {\n    from = ${1:provider.service.Type} '${2:old-name}'\n    to   = ${3:provider.service.Type} '${4:new-name}'\n}",
+        ),
+    ] {
+        let snippet = find_completion(&items, label)
+            .insert_text
+            .as_deref()
+            .unwrap();
+        assert!(!snippet.contains("aws"), "{label}: {snippet}");
+        assert!(!snippet.contains("Region"), "{label}: {snippet}");
+        assert_eq!(snippet, expected, "{label}");
+    }
+    let source = "let resource = r";
+    let items = provider.top_level_completions(
+        Position::new(0, source.len() as u32),
+        source,
+        None,
+        &catalog,
+    );
+    assert_eq!(
+        find_completion(&items, "read").insert_text.as_deref(),
+        Some("read ${1:provider.service.Type} {\n    name = \"${2:existing-resource}\"\n}")
+    );
+}
+
+#[test]
 fn ipv4_cidr_completions_use_single_quotes() {
     let provider = test_provider();
     assert_all_wrapped(&provider.cidr_completions(), '\'', "CIDR");
@@ -1996,9 +2041,19 @@ fn ipv6_cidr_completions_use_single_quotes() {
 }
 
 #[test]
-fn arn_completion_uses_single_quotes() {
+fn issue4765_arn_kind_has_no_literal_completion() {
     let provider = test_provider();
-    assert_all_wrapped(&provider.arn_completions(), '\'', "ARN");
+    let attr_type = carina_core::schema::CompiledAttributeType::refined_string(
+        Some(carina_core::schema::TypeIdentity::bare("Arn")),
+        None,
+        None,
+        None,
+    );
+    let items = provider.completions_for_type(&attr_type, None);
+    assert!(
+        items.is_empty(),
+        "host must not synthesize ARN values: {items:?}"
+    );
 }
 
 #[test]

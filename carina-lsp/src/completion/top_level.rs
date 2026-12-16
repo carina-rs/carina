@@ -83,7 +83,7 @@ impl CompletionProvider {
         let first_tab_stop = if expression_position { 1 } else { 2 };
         let read_snippet = wrap_read_snippet(
             &format!(
-                "read ${{{first_tab_stop}:aws.s3.Bucket}} {{\n    name = \"${{{}:existing-resource}}\"\n}}",
+                "read ${{{first_tab_stop}:provider.service.Type}} {{\n    name = \"${{{}:existing-resource}}\"\n}}",
                 first_tab_stop + 1,
             ),
             expression_position,
@@ -108,7 +108,7 @@ impl CompletionProvider {
             CompletionItem {
                 label: "provider".to_string(),
                 kind: Some(CompletionItemKind::KEYWORD),
-                insert_text: Some("provider ${1:aws} {\n    region = aws.Region.${2:ap_northeast_1}\n}".to_string()),
+                insert_text: Some("provider ${1:name} {\n    $0\n}".to_string()),
                 insert_text_format: Some(InsertTextFormat::SNIPPET),
                 detail: Some("Define a provider block".to_string()),
                 ..Default::default()
@@ -172,7 +172,7 @@ impl CompletionProvider {
             CompletionItem {
                 label: "import".to_string(),
                 kind: Some(CompletionItemKind::KEYWORD),
-                insert_text: Some("import {\n    to = ${1:awscc.ec2.Vpc} '${2:name}'\n    id = '${3:resource-id}'\n}".to_string()),
+                insert_text: Some("import {\n    to = ${1:provider.service.Type} '${2:name}'\n    id = '${3:resource-id}'\n}".to_string()),
                 insert_text_format: Some(InsertTextFormat::SNIPPET),
                 detail: Some("Import existing resource into state".to_string()),
                 ..Default::default()
@@ -180,7 +180,7 @@ impl CompletionProvider {
             CompletionItem {
                 label: "removed".to_string(),
                 kind: Some(CompletionItemKind::KEYWORD),
-                insert_text: Some("removed {\n    from = ${1:awscc.ec2.Vpc} '${2:name}'\n}".to_string()),
+                insert_text: Some("removed {\n    from = ${1:provider.service.Type} '${2:name}'\n}".to_string()),
                 insert_text_format: Some(InsertTextFormat::SNIPPET),
                 detail: Some("Remove resource from state without destroying".to_string()),
                 ..Default::default()
@@ -188,7 +188,7 @@ impl CompletionProvider {
             CompletionItem {
                 label: "moved".to_string(),
                 kind: Some(CompletionItemKind::KEYWORD),
-                insert_text: Some("moved {\n    from = ${1:awscc.ec2.Vpc} '${2:old-name}'\n    to   = ${3:awscc.ec2.Vpc} '${4:new-name}'\n}".to_string()),
+                insert_text: Some("moved {\n    from = ${1:provider.service.Type} '${2:old-name}'\n    to   = ${3:provider.service.Type} '${4:new-name}'\n}".to_string()),
                 insert_text_format: Some(InsertTextFormat::SNIPPET),
                 detail: Some("Move/rename resource in state".to_string()),
                 ..Default::default()

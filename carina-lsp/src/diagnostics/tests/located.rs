@@ -266,7 +266,7 @@ fn loop_dot_case_table_export_rejection_diagnostics() {
                 "range": { "start": { "line": 0, "character": 16 }, "end": { "line": 0, "character": 32 } },
                 "severity": 1,
                 "source": "carina",
-                "message": "Undefined resource: 'children[0]'. Define it with 'let children[0] = aws...'",
+                "message": "Undefined resource: 'children[0]'. Define it with 'let children[0] = <provider>.<service>.<Type> { ... }'",
             }));
         }
         assert_eq!(

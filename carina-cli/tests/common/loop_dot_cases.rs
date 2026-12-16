@@ -234,7 +234,7 @@ pub fn rows() -> Vec<Row> {
                         _ => unreachable!("subtraction errors"),
                     },
                     lsp: &[
-                        "Undefined resource: 'key'. Define it with 'let key = aws...'",
+                        "Undefined resource: 'key'. Define it with 'let key = <provider>.<service>.<Type> { ... }'",
                         "operator '-': left operand must be Int, got mock.test.resource",
                     ],
                 },
@@ -297,7 +297,7 @@ pub fn rows() -> Vec<Row> {
                 } else {
                     &["Undefined identifier `nope`. In-scope names: children, children.a, items, o (let / upstream_state / read / module / function / for / fn / arguments)"]
                 },
-                lsp: &["Undefined resource: 'nope'. Define it with 'let nope = aws...'"],
+                lsp: &["Undefined resource: 'nope'. Define it with 'let nope = <provider>.<service>.<Type> { ... }'"],
             },
         });
     }
@@ -327,7 +327,7 @@ pub fn rows() -> Vec<Row> {
             positions: &["unrelated reference"],
             expected: SurfaceErrors {
                 cli: &["Undefined identifier `foo`. Did you mean `o`?"],
-                lsp: &["Undefined resource: 'foo'. Define it with 'let foo = aws...'"],
+                lsp: &["Undefined resource: 'foo'. Define it with 'let foo = <provider>.<service>.<Type> { ... }'"],
             },
         });
     }

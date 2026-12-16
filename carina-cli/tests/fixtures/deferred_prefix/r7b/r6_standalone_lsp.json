@@ -325,7 +325,7 @@
           }
         },
         "severity": 1,
-        "message": "Undefined resource: 'nosuch'. Define it with 'let nosuch = aws...'"
+        "message": "Undefined resource: 'nosuch'. Define it with 'let nosuch = <provider>.<service>.<Type> { ... }'"
       },
       {
         "range": {
