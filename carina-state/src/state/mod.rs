@@ -945,51 +945,6 @@ impl StateFile {
         }
     }
 
-    /// Create a fresh state file pre-seeded with a backend-owned state
-    /// bucket recorded as a protected, managed resource. This is the seed
-    /// the state backend writes after auto-creating its own storage —
-    /// see [`ResourceState::managed_state_bucket`] for the shape.
-    ///
-    /// `resource_identity` must equal the desired resource's resolved identity
-    /// (e.g. `aws_s3_bucket_<hash>` for the auto-injected anonymous block);
-    /// `bucket_name` is the AWS bucket identifier the provider acts on.
-    /// Conflating the two reproduces #2533.
-    ///
-    /// Single-resource by design: today only the S3 backend bootstraps a
-    /// single storage resource. A backend that needs to seed multiple
-    /// resources (e.g. a DynamoDB lock table alongside an S3 bucket)
-    /// will need a different API.
-    ///
-    /// ```
-    /// use carina_state::StateFile;
-    ///
-    /// use carina_core::provider::AppliedIdentifier;
-    ///
-    /// let state = StateFile::with_managed_state_bucket(
-    ///     "aws",
-    ///     "s3.Bucket",
-    ///     "aws_s3_bucket_a3f2b1c8",
-    ///     AppliedIdentifier::new("my-state-bucket").unwrap(),
-    /// ).unwrap();
-    /// assert_eq!(state.resources().len(), 1);
-    /// assert_eq!(state.resources()[0].identity.as_str(), "aws_s3_bucket_a3f2b1c8");
-    /// ```
-    pub fn with_managed_state_bucket(
-        provider: impl Into<String>,
-        resource_type: impl Into<String>,
-        resource_identity: impl Into<ResourceIdentity>,
-        bucket_name: AppliedIdentifier,
-    ) -> Result<Self, ResourceStateEncodingError> {
-        let mut state = Self::new();
-        state.resources.push(ResourceState::managed_state_bucket(
-            provider,
-            resource_type,
-            resource_identity,
-            bucket_name,
-        )?);
-        Ok(state)
-    }
-
     /// Create a new state file with a specific lineage (for initialization)
     pub fn with_lineage(lineage: String) -> Self {
         Self {
@@ -2158,7 +2113,7 @@ pub struct ResourceState {
     /// Old replacement generations that still need a successful Delete.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub deposed: Vec<DeposedInstance>,
-    /// Whether this resource is protected from deletion (e.g., state bucket)
+    /// Legacy protection flag retained for state-file compatibility.
     #[serde(default)]
     pub protected: bool,
     /// Carina-side directives persisted from the DSL `directives` block.
@@ -2775,48 +2730,6 @@ impl ResourceState {
     pub fn with_protected(mut self, protected: bool) -> Self {
         self.protected = protected;
         self
-    }
-
-    /// Build the seed `ResourceState` for a backend-owned state bucket.
-    ///
-    /// This is the canonical shape the state backend records when it
-    /// auto-creates its own storage (e.g. the S3 state bucket): protected,
-    /// with `identifier` populated so the differ recognises the resource as
-    /// existing. A missing identifier is now surfaced as a typed load error;
-    /// older clients treated it as "not found" and re-issued `CreateBucket`,
-    /// reproducing #2533 (`BucketAlreadyOwnedByYou`).
-    ///
-    /// `resource_identity` is the state-side resource identity and must equal the
-    /// resolved identity of the desired resource (anonymous resources get a
-    /// hash-derived id like `aws_s3_bucket_<hash>`); `bucket_name` is the
-    /// AWS bucket name used as the provider identifier and as the value
-    /// of the `bucket` attribute. Mixing the two breaks the differ — see
-    /// #2533 for the failure mode.
-    pub fn managed_state_bucket(
-        provider: impl Into<String>,
-        resource_type: impl Into<String>,
-        resource_identity: impl Into<ResourceIdentity>,
-        bucket_name: AppliedIdentifier,
-    ) -> Result<Self, ResourceStateEncodingError> {
-        let attributes = PersistedAttributes::from_persisted_values(HashMap::from([(
-            "bucket".to_string(),
-            PersistedValue::encode_provider_value(
-                &Value::<carina_core::resource::NoPlaceholder>::Concrete(ConcreteValue::String(
-                    bucket_name.as_str().to_string().into(),
-                )),
-                None,
-            )?,
-        )]))?;
-        let mut state = Self::new(resource_type, resource_identity, provider);
-        state.current = CurrentInstance::Applied {
-            identifier: bucket_name,
-            attributes,
-            write_only_attributes: Vec::new(),
-            nested_write_only: NestedWriteOnlyRecord::default(),
-            partial_read: None,
-        };
-        state.protected = true;
-        Ok(state)
     }
 
     /// Encode a provider/history fallback that has no persisted generation to

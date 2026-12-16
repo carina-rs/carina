@@ -430,21 +430,21 @@ pub(super) fn release_ready_effect_mapped<S: Clone>(
     }))
 }
 
-/// Prepare an initially ready create without starting a full apply, for
-/// bootstrap callers. This uses the executor's release and the sealed target;
+/// Prepare an initially ready test create without starting a full apply.
+/// This uses the executor's release and the sealed target;
 /// an endpoint with pending prerequisites yields no permission.
-/// A schedule without input admission cannot authorize bootstrap dispatch:
+/// A schedule without input admission cannot authorize dispatch:
 ///
 /// ```compile_fail,E0308
 /// use carina_core::{
-///     executor::{prepare_initial_create, ProviderPreparationContext},
+///     executor::{prepare_initial_create_for_test, ProviderPreparationContext},
 ///     replacement::ScheduledPlan,
 /// };
 /// async fn bypass(
 ///     scheduled: &ScheduledPlan<'_>,
 ///     context: &ProviderPreparationContext<'_>,
 /// ) {
-///     let _ = prepare_initial_create(scheduled, context).await;
+///     let _ = prepare_initial_create_for_test(scheduled, context).await;
 /// }
 /// ```
 ///
@@ -452,17 +452,19 @@ pub(super) fn release_ready_effect_mapped<S: Clone>(
 ///
 /// ```compile_fail,E0061
 /// use carina_core::{
-///     executor::{prepare_initial_create, ProviderPreparationContext},
+///     executor::{prepare_initial_create_for_test, ProviderPreparationContext},
 ///     replacement::InputCheckedScheduledPlan, resolved_graph::ExpandedBindingIndex,
 /// };
 /// async fn swap_graph(
 ///     scheduled: &InputCheckedScheduledPlan<'_>, graph: &ExpandedBindingIndex,
 ///     context: &ProviderPreparationContext<'_>,
 /// ) {
-///     let _ = prepare_initial_create(scheduled, graph, context).await;
+///     let _ = prepare_initial_create_for_test(scheduled, graph, context).await;
 /// }
 /// ```
-pub async fn prepare_initial_create(
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub async fn prepare_initial_create_for_test(
     plan: &crate::resolved_graph::InputCheckedInitialCreatePlan,
     context: &super::ProviderPreparationContext<'_>,
 ) -> Result<Option<CreatePermit>, super::ProviderPreparationError> {

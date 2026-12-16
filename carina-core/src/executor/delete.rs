@@ -16,9 +16,7 @@ use crate::schema::SchemaRegistry;
 
 use super::DeletePermit;
 use super::input_discharge::ExecutionInputChecks;
-use super::scheduler::{
-    FailureView, ScheduledBasicEffect, build_scheduler_deps, release_ready_effect,
-};
+use super::scheduler::{FailureView, ScheduledBasicEffect, release_ready_effect};
 
 /// Dispatch consumes the permit; raw ids, identifiers, and requests cannot
 /// authorize a provider delete.
@@ -325,39 +323,6 @@ fn delete_dependencies(
             (index, dependencies)
         })
         .collect()
-}
-
-/// Release a single-resource delete against the same graph that resolved and
-/// admitted it. Deletes have no desired values, so no input rules are evaluated.
-///
-/// ```compile_fail,E0308
-/// use carina_core::{executor::prepare_initial_delete, plan::AdmittedPlan};
-/// fn bypass(plan: &AdmittedPlan) { let _ = prepare_initial_delete(plan); }
-/// ```
-///
-/// ```compile_fail,E0061
-/// use carina_core::{executor::prepare_initial_delete, resolved_graph::{AdmittedInitialDeletePlan, ExpandedBindingIndex}};
-/// fn swap_graph(plan: &AdmittedInitialDeletePlan, graph: &ExpandedBindingIndex) {
-///     let _ = prepare_initial_delete(plan, graph);
-/// }
-/// ```
-pub fn prepare_initial_delete(
-    plan: &crate::resolved_graph::AdmittedInitialDeletePlan,
-) -> Option<DeletePermit> {
-    let scheduled = plan.admitted.schedule(&HashMap::new());
-    let dependencies = build_scheduler_deps(&scheduled, plan.graph.scheduler_target_ids());
-    if !dependencies.unresolved.is_empty() {
-        return None;
-    }
-    let failures = FailureView::new(scheduled.effects(), &dependencies.deps_of, &HashSet::new());
-    let ready = release_ready_effect(&scheduled, 0, &HashSet::new(), &failures)?
-        .ok()?
-        .into_basic()?;
-    let ScheduledBasicEffect::Delete { permit: ready, .. } = ready else {
-        return None;
-    };
-    let mut checks = ExecutionInputChecks::new(Vec::new(), scheduled.effects(), &[0]).ok()?;
-    checks.authorize_delete(0, &ready).ok()
 }
 
 #[cfg(any(test, feature = "test-utils"))]

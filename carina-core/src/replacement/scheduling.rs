@@ -501,7 +501,7 @@ mod tests {
             let graph =
                 crate::resolved_graph::resolve_expanded_graph(configuration.into()).unwrap();
             // Exercise a replacement cohort through the same scheduler release;
-            // public bootstrap construction only produces a single create.
+            // the test plan constructor only produces a single create.
             let checked = crate::resolved_graph::InputCheckedInitialCreatePlan {
                 graph: graph.into_parts().1,
                 checked: admitted,
@@ -520,9 +520,10 @@ mod tests {
                         &schemas,
                         type_checks,
                     );
-                    let permit = crate::executor::prepare_initial_create(&checked, &context)
-                        .await
-                        .unwrap();
+                    let permit =
+                        crate::executor::prepare_initial_create_for_test(&checked, &context)
+                            .await
+                            .unwrap();
                     if create_first {
                         let permit =
                             permit.expect("a checked create-first endpoint is initially ready");

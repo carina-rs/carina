@@ -1,6 +1,5 @@
 #[cfg(test)]
 use carina_core::config_loader::get_base_dir;
-use carina_core::planning_state::{StateRowKey, state_row_key_from_parts};
 #[cfg(test)]
 use carina_core::resource::ResolvedResource;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -34,9 +33,9 @@ use carina_core::plan::Plan;
 use carina_core::plan::PlanError;
 use carina_core::provider::HostError;
 #[cfg(test)]
-use carina_core::resource::State;
+use carina_core::resource::{ConcreteValue, State, Value};
 use carina_core::resource::{
-    ConcreteValue, Current, PreventDestroySource, ResolvedResourceId, Resource, ResourceId, Value,
+    Current, PreventDestroySource, ResolvedResourceId, Resource, ResourceId,
 };
 use carina_core::schema::SchemaKind;
 #[cfg(test)]
@@ -44,9 +43,9 @@ use carina_core::shutdown::testing::TestShutdownTrigger;
 use carina_core::shutdown::{
     CleanupInterrupted, LoopShutdownPhase, LoopStep, ShutdownPhase, ShutdownToken,
 };
+use carina_state::StateBackend;
 #[cfg(test)]
 use carina_state::StateFile;
-use carina_state::{ProtectedBackendBucket, StateBackend};
 
 use carina_core::parser::ProviderContext;
 
@@ -169,8 +168,6 @@ pub async fn run_destroy(
         .await
         .map_err(AppError::Backend)?;
 
-    let protected_bucket = verified_backend.protected_bucket();
-
     let section = cancel.enter_cleanup_section()?;
 
     // Acquire lock (unless --lock=false)
@@ -196,7 +193,6 @@ pub async fn run_destroy(
         validated_config,
         auto_approve,
         backend.clone(),
-        protected_bucket,
         state_lock,
         refresh,
         force,
@@ -248,7 +244,6 @@ pub async fn run_destroy_with_factories_for_test(
         validated,
         true,
         backend.clone(),
-        None,
         StateLock::disabled_by_cli_flag(carina_core::shutdown::testing::cleanup_section()),
         true,
         false,
@@ -402,7 +397,6 @@ async fn run_destroy_locked_owned(
     mut validated_config: ValidatedConfig<carina_core::parser::ExpandedInferredFile>,
     auto_approve: bool,
     backend: carina_state::PublishedBackend,
-    protected_bucket: Option<ProtectedBackendBucket>,
     lock: StateLock,
     refresh: bool,
     force: bool,
@@ -764,41 +758,7 @@ validated_config.provider_plan())
         destroy_graph.resolve_wait_binding(wait)?;
     }
 
-    // Backend protection covers every persisted generation, including rows
-    // whose removed current instance no longer has any attributes.
-    let mut protected_row_keys: HashSet<StateRowKey> = HashSet::new();
-    if let (Some(state), Some(bucket)) = (state_file.as_ref(), protected_bucket.as_ref()) {
-        let bucket_name = bucket.bucket();
-        for row in state.resources() {
-            if row.resource_type == bucket.resource_type()
-                && (row
-                    .persisted_attributes()
-                    .into_iter()
-                    .chain(
-                        row.deposed
-                            .iter()
-                            .map(|generation| generation.persisted_attributes()),
-                    )
-                    .any(|attributes| {
-                        matches!(attributes.get("bucket"), Some(Value::Concrete(ConcreteValue::String(name)))
-                            if name.expose_plaintext() == bucket_name)
-                    })
-                    || row
-                        .deposed
-                        .iter()
-                        .any(|generation| generation.identifier == bucket_name))
-            {
-                protected_row_keys.insert(state_row_key_from_parts(
-                    &row.provider,
-                    &row.resource_type,
-                    row.identity.as_str(),
-                ));
-            }
-        }
-    }
-
     // Collect resources that exist and will be destroyed.
-    let mut protected_resources: Vec<&Resource> = Vec::new();
     let mut prevent_destroy_resources: Vec<(&Resource, PreventDestroySource)> = Vec::new();
     let mut resources_to_destroy: Vec<&Resource> = all_resources
         .iter()
@@ -830,25 +790,6 @@ validated_config.provider_plan())
                 }
             }
 
-            // Protect the persisted backend bucket even if its configured name changed.
-            let configured_backend_bucket = protected_bucket.as_ref().is_some_and(|bucket| {
-                r.id.resource_type == bucket.resource_type()
-                    && matches!(r.get_attr("bucket"), Some(Value::Concrete(ConcreteValue::String(name)))
-                        if name.expose_plaintext() == bucket.bucket())
-                });
-            if configured_backend_bucket
-                || r.id.identity_str().is_some_and(|identity| {
-                    protected_row_keys.contains(&state_row_key_from_parts(
-                        &r.id.provider,
-                        &r.id.resource_type,
-                        identity,
-                    ))
-                })
-            {
-                protected_resources.push(r);
-                return false;
-            }
-
             true
         })
         .collect();
@@ -866,24 +807,13 @@ validated_config.provider_plan())
         left_key.cmp(&right_key)
     });
 
-    // Backend-bucket protection shields the whole state row, including deposed
-    // generations, because deleting any generation could destroy the state
-    // bucket itself. `prevent_destroy` is intentionally not included here: it
-    // guards the current instance, while a deposed generation already came from
-    // a replacement path that approved deleting the old instance.
-    protected_row_keys.extend(
-        protected_resources
-            .iter()
-            .filter_map(|resource| ResolvedResourceId::try_new(resource.id.clone()))
-            .map(|id| state_row_key_from_id(&id)),
-    );
     // A read keyed by the exact persisted row address may canonicalize its
     // identifier. The planning copy preserves the persisted routing instance;
     // observations under other keys cannot retarget the row.
     let rows = state_file.as_ref().map(|state| state.planning_rows_after_refresh(&managed_current)).unwrap_or_default();
     let execution_plan = match carina_core::planning_state::DestroyPlan::from_state(
         &resources_to_destroy, &managed_current, &rows, destroy_graph,
-        &protected_row_keys, ctx.schemas(),
+        ctx.schemas(),
     ) {
         Ok(plan) => plan,
         Err(carina_core::planning_state::DestroyPlanError::State(errors)) => {
@@ -921,7 +851,6 @@ validated_config.provider_plan())
 
     if delete_effects.is_empty()
         && prepared_rows.removed.is_empty()
-        && protected_resources.is_empty()
         && prevent_destroy_resources.is_empty()
     {
         println!("{}", "No resources to destroy.".green(color_mode));
@@ -951,16 +880,6 @@ validated_config.provider_plan())
             &provider,
         )?
     );
-
-    // Show protected resources
-    for resource in &protected_resources {
-        println!(
-            "  {} {} {}",
-            "⚠".yellow(color_mode).bold(color_mode),
-            resource.id,
-            "(protected - will be skipped)".yellow(color_mode)
-        );
-    }
 
     // Show prevent_destroy resources
     if !prevent_destroy_resources.is_empty() {
@@ -1001,7 +920,6 @@ validated_config.provider_plan())
     println!();
     let counts = destroy_plan_counts(
         delete_effects.len(),
-        protected_resources.len(),
         prevent_destroy_resources.len(),
     );
     if counts.guarded > 0 {
@@ -1633,7 +1551,6 @@ async fn run_destroy_locked(
     parsed: carina_core::parser::InferredFile,
     auto_approve: bool,
     backend: Arc<dyn StateBackend>,
-    protected_bucket: Option<ProtectedBackendBucket>,
     lock: StateLock,
     refresh: bool,
     force: bool,
@@ -1681,7 +1598,6 @@ async fn run_destroy_locked(
         validated_config,
         auto_approve,
         backend.clone(),
-        protected_bucket,
         lock,
         refresh,
         force,
@@ -1705,7 +1621,6 @@ pub(crate) async fn run_destroy_locked_with_ctx(
     validated_config: ValidatedConfig<carina_core::parser::ExpandedInferredFile>,
     auto_approve: bool,
     backend: Arc<dyn StateBackend>,
-    protected_bucket: Option<ProtectedBackendBucket>,
     lock: StateLock,
     refresh: bool,
     force: bool,
@@ -1720,7 +1635,6 @@ pub(crate) async fn run_destroy_locked_with_ctx(
         validated_config,
         auto_approve,
         backend.clone(),
-        protected_bucket,
         lock,
         refresh,
         force,
@@ -1870,7 +1784,6 @@ fn build_destroy_delete_effects(
     resources: &[ResolvedResource],
     current: &HashMap<ResourceId, Current>,
     state: Option<&StateFile>,
-    protected: &HashSet<StateRowKey>,
 ) -> (Vec<Effect>, Vec<PlanError>) {
     // Legacy unit fixtures supply current observations separately. Assemble
     // their authoritative rows here, without exposing a production bypass.
@@ -1901,7 +1814,7 @@ fn build_destroy_delete_effects(
         source.upsert_resource(row).unwrap();
     }
     let rows = source.planning_rows();
-    carina_core::planning_state::build_destroy_delete_effects(resources, current, &rows, protected)
+    carina_core::planning_state::build_destroy_delete_effects(resources, current, &rows)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1912,12 +1825,11 @@ struct DestroyPlanCounts {
 
 fn destroy_plan_counts(
     delete_effect_count: usize,
-    protected_count: usize,
     prevent_destroy_count: usize,
 ) -> DestroyPlanCounts {
     DestroyPlanCounts {
         to_destroy: delete_effect_count,
-        guarded: protected_count + prevent_destroy_count,
+        guarded: prevent_destroy_count,
     }
 }
 
@@ -2016,10 +1928,6 @@ fn finish_interrupted_destroy_outcomes(
         "every in-flight destroy effect must receive an interrupted outcome"
     );
     counts
-}
-
-fn state_row_key_from_id(id: &ResolvedResourceId) -> StateRowKey {
-    state_row_key_from_parts(&id.provider, &id.resource_type, id.identity_str())
 }
 
 fn topological_delete_order(
@@ -2649,7 +2557,6 @@ mod tests {
             validated_config,
             true,
             std::sync::Arc::from(backend),
-            None,
             StateLock::disabled_for_test(),
             false,
             true,
@@ -2702,7 +2609,6 @@ mod tests {
             parsed,
             true,
             std::sync::Arc::from(backend),
-            None,
             StateLock::disabled_for_test(),
             false,
             true,
@@ -2753,7 +2659,6 @@ mod tests {
             parsed,
             true,
             Arc::clone(&backend),
-            None,
             StateLock::held(lock),
             false,
             true,
@@ -2793,7 +2698,6 @@ mod tests {
             parsed,
             true,
             std::sync::Arc::from(backend),
-            None,
             StateLock::disabled_for_test(),
             false,
             true,
@@ -2828,7 +2732,6 @@ mod tests {
             parsed,
             true,
             std::sync::Arc::from(backend),
-            None,
             StateLock::disabled_for_test(),
             false,
             true,
@@ -2853,7 +2756,6 @@ mod tests {
             parsed,
             true,
             std::sync::Arc::from(backend),
-            None,
             StateLock::disabled_for_test(),
             false,
             true,
@@ -2927,147 +2829,105 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn removed_backend_bucket_with_deposed_generation_is_protected_in_both_refresh_modes() {
+    async fn state_bucket_matching_state_row_is_destroyed_in_both_refresh_modes() {
         use carina_provider_mock::{MockBehavior, MockObservations, MockScope};
         use carina_state::{DeposedInstance, DeposedKey};
-
-        for (deposed_identifier, deposed_bucket) in [
-            ("backend-state-bucket", None),
-            ("aliased-state-bucket", Some("backend-state-bucket")),
-            ("backend-state-bucket", Some("backend-state-bucket")),
-        ] {
-            for refresh in [true, false] {
-                let dir = tempfile::tempdir().unwrap();
-                let delete_log = dir.path().join("deletes.log");
-                let runtime = crate::test_support::TestCommandRuntime::with_mock(
-                    MockBehavior {
-                        observations: MockObservations {
-                            delete_log: Some(delete_log.clone()),
-                            ..Default::default()
-                        },
+        for refresh in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let delete_log = dir.path().join("deletes.log");
+            let mock_state = dir.path().join("mock-state.json");
+            std::fs::write(
+                &mock_state,
+                serde_json::to_vec(&serde_json::json!({
+                    "version": 3,
+                    "states": {
+                    "backend-state-bucket": { "bucket": "backend-state-bucket" },
+                    "old-state-bucket": { "bucket": "old-state-bucket" }
+                }
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            let runtime = crate::test_support::TestCommandRuntime::with_mock(
+                MockBehavior {
+                    observations: MockObservations {
+                        delete_log: Some(delete_log.clone()),
                         ..Default::default()
                     },
-                    MockScope::memory(),
-                );
-                let config_path = dir.path();
-                std::fs::write(
-                    config_path.join("main.crn"),
-                    concat!(
-                        "provider mock {}\n",
-                        "let alias = provider mock {}\n",
-                        "removed { from = mock.s3.Bucket 'state' }\n",
-                    ),
-                )
+                    ..Default::default()
+                },
+                MockScope::file(mock_state).unwrap(),
+            );
+            std::fs::write(dir.path().join("main.crn"), "provider mock {}\n").unwrap();
+            let backend_source =
+                "backend s3 { bucket = 'backend-state-bucket' key = 'state.json' }\n";
+            std::fs::write(dir.path().join("backend.crn"), backend_source).unwrap();
+            let project = carina_core::paths::ResolvedPath::new(dir.path()).unwrap();
+            let backend_config = crate::test_support::parsed_fixture(backend_source)
+                .backend
                 .unwrap();
-                let project = carina_core::paths::ResolvedPath::new(config_path).unwrap();
-                let backend_config = crate::test_support::parsed_fixture(
-                    "backend s3 { bucket = 'backend-state-bucket' key = 'state.json' auto_create = false }",
-                ).backend.unwrap();
-                carina_state::BackendLock::for_config(Some(&backend_config))
-                    .unwrap()
-                    .save(&project)
-                    .unwrap();
-                let carina_state::MutationBackendSelection::Verified(selection) =
-                    carina_state::BackendSelection::verified_for_mutation(
-                        &project,
-                        Some(&backend_config),
-                    )
-                    .unwrap()
-                else {
-                    panic!("matching S3 backend lock must verify the selection")
-                };
-                let protected_bucket = selection.protected_bucket();
-                let backend: Arc<dyn StateBackend> =
-                    crate::commands::local_backend_for_test(dir.path().join("state.json")).into();
-                let mut row = carina_state::ResourceState::try_applied(
-                    "s3.Bucket",
-                    "state",
-                    "mock",
-                    "backend-state-bucket",
-                )
+            carina_state::BackendLock::for_config(Some(&backend_config))
+                .unwrap()
+                .save(&project)
                 .unwrap();
-                row.set_persisted_attribute("bucket", serde_json::json!("backend-state-bucket"));
-                row.deposed.push(DeposedInstance::from_persisted_json(
-                    DeposedKey::new_unique(),
-                    "old-state-bucket".to_owned(),
-                    None,
-                    HashMap::new(),
-                    Default::default(),
-                ));
-                row.deposed.push(DeposedInstance::from_persisted_json(
-                    DeposedKey::new_unique(),
-                    deposed_identifier.to_owned(),
-                    Some("alias".to_owned()),
-                    deposed_bucket
-                        .map(|bucket| {
-                            HashMap::from([("bucket".to_owned(), serde_json::json!(bucket))])
-                        })
-                        .unwrap_or_default(),
-                    Default::default(),
-                ));
-                let expected_deposed = serde_json::to_value(&row.deposed).unwrap();
-                let mut state = StateFile::new();
-                state.upsert_resource(row).unwrap();
-                backend
-                    .write_state(&state, &carina_core::shutdown::testing::cleanup_section())
-                    .await
-                    .unwrap();
-
-                for run in 1..=2 {
-                    let parsed = load_configuration_with_config(
-                        &project,
-                        &ProviderContext::new(carina_core::EnvironmentSnapshot::empty()),
-                        &carina_core::schema::SchemaRegistry::new(),
-                    )
-                    .unwrap()
-                    .parsed
-                    .into_parsed();
-                    let lock = backend
-                        .acquire_lock("destroy", carina_core::shutdown::testing::cleanup_section())
-                        .await
-                        .unwrap();
-
-                    run_destroy_locked(
-                        &runtime,
-                        crate::output_style::ColorMode::Plain,
-                        parsed,
-                        true,
-                        Arc::clone(&backend),
-                        protected_bucket.clone(),
-                        StateLock::held(lock),
-                        refresh,
-                        false,
-                        &project,
-                        &ProviderContext::new(carina_core::EnvironmentSnapshot::empty()),
-                        NonZeroUsize::new(1).unwrap(),
-                        ShutdownToken::running(),
-                    )
-                    .await
-                    .unwrap();
-
-                    assert!(
-                        !delete_log.exists(),
-                        "removed backend bucket generations must never be deleted (refresh={refresh}, run={run}, identifier={deposed_identifier}, bucket={deposed_bucket:?})"
-                    );
-                    let state = backend.read_state().await.unwrap().unwrap();
-                    let row = state
-                        .find_resource("mock", "s3.Bucket", "state")
-                        .expect("row with protected deposed generation must be retained");
-                    assert!(
-                        !row.has_current_instance(),
-                        "the removed claim must forget the current instance (refresh={refresh}, run={run})"
-                    );
-                    assert_eq!(
-                        serde_json::to_value(&row.deposed).unwrap(),
-                        expected_deposed,
-                        "all protected deposed generations must be retained unchanged (refresh={refresh}, run={run})"
-                    );
-                    assert!(
-                        !dir.path().join("state.lock").exists(),
-                        "destroy must release the lock (refresh={refresh}, run={run})"
-                    );
-                }
-            }
+            // Keep the state backend local so deleting this ordinary resource cannot
+            // invalidate the test's persistence store.
+            let backend: Arc<dyn StateBackend> =
+                crate::commands::local_backend_for_test(dir.path().join("state.json")).into();
+            let mut row = carina_state::ResourceState::try_applied(
+                "s3.Bucket",
+                "state",
+                "mock",
+                "backend-state-bucket",
+            )
+            .unwrap();
+            row.set_persisted_attribute("bucket", serde_json::json!("backend-state-bucket"));
+            row.deposed.push(DeposedInstance::from_persisted_json(
+                DeposedKey::new_unique(),
+                "old-state-bucket".into(),
+                None,
+                HashMap::from([("bucket".into(), serde_json::json!("old-state-bucket"))]),
+                Default::default(),
+            ));
+            let mut state = StateFile::new();
+            state.upsert_resource(row).unwrap();
+            backend
+                .write_state(&state, &carina_core::shutdown::testing::cleanup_section())
+                .await
+                .unwrap();
+            let parsed = load_configuration_with_config(
+                &project,
+                &ProviderContext::new(carina_core::EnvironmentSnapshot::empty()),
+                &carina_core::schema::SchemaRegistry::new(),
+            )
+            .unwrap()
+            .parsed
+            .into_parsed();
+            let lock = backend
+                .acquire_lock("destroy", carina_core::shutdown::testing::cleanup_section())
+                .await
+                .unwrap();
+            run_destroy_locked(
+                &runtime,
+                crate::output_style::ColorMode::Plain,
+                parsed,
+                true,
+                backend.clone(),
+                StateLock::held(lock),
+                refresh,
+                false,
+                &project,
+                &ProviderContext::new(carina_core::EnvironmentSnapshot::empty()),
+                NonZeroUsize::new(1).unwrap(),
+                ShutdownToken::running(),
+            )
+            .await
+            .unwrap();
+            let deletes = std::fs::read_to_string(&delete_log)
+                .expect("matching bucket must reach provider delete");
+            assert_eq!(deletes, "s3.Bucket.state\ns3.Bucket.state\n");
+            let state = backend.read_state().await.unwrap().unwrap();
+            assert!(state.find_resource("mock", "s3.Bucket", "state").is_none());
         }
     }
 
@@ -3187,7 +3047,6 @@ mod tests {
             validated_config,
             true,
             backend.clone(),
-            None,
             StateLock::held(lock),
             false,
             false,
@@ -3487,7 +3346,6 @@ mod tests {
             &[resolved_resource],
             &current_states,
             Some(&state_file),
-            &HashSet::new(),
         ));
 
         assert_eq!(effects.len(), 2);
@@ -3532,7 +3390,6 @@ mod tests {
             &[resolved_resource],
             &current_states,
             None,
-            &HashSet::new(),
         ));
 
         let [
@@ -3590,12 +3447,8 @@ mod tests {
         let current_states = HashMap::from([(resource.id.clone(), loaded)]);
 
         let resolved_resource = resolved(resource.clone());
-        let (effects, errors) = build_destroy_delete_effects(
-            &[resolved_resource],
-            &current_states,
-            None,
-            &HashSet::new(),
-        );
+        let (effects, errors) =
+            build_destroy_delete_effects(&[resolved_resource], &current_states, None);
         assert!(effects.is_empty());
         let error = errors
             .first()
@@ -3637,12 +3490,8 @@ mod tests {
         ]);
 
         let resolved_resources = [resolved(first.clone()), resolved(second.clone())];
-        let (effects, errors) = build_destroy_delete_effects(
-            &resolved_resources,
-            &current_states,
-            None,
-            &HashSet::new(),
-        );
+        let (effects, errors) =
+            build_destroy_delete_effects(&resolved_resources, &current_states, None);
 
         assert!(effects.is_empty());
         assert_eq!(errors.len(), 2);
@@ -3677,8 +3526,7 @@ mod tests {
             Current::create_outcome_unknown(unknown),
         )]);
 
-        let (effects, errors) =
-            build_destroy_delete_effects(&[resource], &current_states, None, &HashSet::new());
+        let (effects, errors) = build_destroy_delete_effects(&[resource], &current_states, None);
 
         assert!(effects.is_empty());
         assert!(matches!(
@@ -3735,7 +3583,6 @@ mod tests {
             &resources,
             &current_states,
             Some(&state_file),
-            &HashSet::new(),
         ));
         let child_binding = absolute_binding("child");
         let child_delete = effects
@@ -3778,43 +3625,6 @@ mod tests {
     }
 
     #[test]
-    fn build_destroy_delete_effects_skips_deposed_generations_for_protected_rows() {
-        use carina_state::{DeposedInstance, DeposedKey, ResourceState};
-        use std::collections::HashMap;
-
-        let mut resource: Resource = Resource::with_provider("awscc", "s3.Bucket", "state", None);
-        resource.binding = Some(absolute_binding("state"));
-        let mut row = ResourceState::new("s3.Bucket", "state", "awscc");
-        row.binding = Some(absolute_binding("state"));
-        row.deposed.push(DeposedInstance::from_persisted_json(
-            DeposedKey::new_unique(),
-            "old-state-bucket".to_string(),
-            None,
-            HashMap::new(),
-            Default::default(),
-        ));
-        let mut state_file = StateFile::new();
-        state_file
-            .upsert_resource(row)
-            .expect("test state setup must be valid");
-        let protected = HashSet::from([state_row_key_from_id(&ResolvedResourceId::new(
-            resource.id.clone(),
-        ))]);
-
-        let effects = expect_valid_destroy_effects(build_destroy_delete_effects(
-            &[],
-            &HashMap::new(),
-            Some(&state_file),
-            &protected,
-        ));
-
-        assert!(
-            effects.is_empty(),
-            "a protected current row protects its deposed generations too"
-        );
-    }
-
-    #[test]
     fn build_destroy_delete_effects_keeps_deposed_generations_for_prevent_destroy_rows() {
         use carina_state::{DeposedInstance, DeposedKey, ResourceState};
         use std::collections::HashMap;
@@ -3839,7 +3649,6 @@ mod tests {
             &[],
             &HashMap::new(),
             Some(&state_file),
-            &HashSet::new(),
         ));
 
         assert_eq!(effects.len(), 1);
@@ -3875,7 +3684,6 @@ mod tests {
             &[],
             &HashMap::new(),
             Some(&state_file),
-            &HashSet::new(),
         ));
 
         assert_eq!(effects.len(), 1);
@@ -3887,7 +3695,7 @@ mod tests {
 
     #[test]
     fn destroy_summary_count_uses_actual_delete_effects() {
-        let counts = destroy_plan_counts(2, 1, 0);
+        let counts = destroy_plan_counts(2, 1);
 
         assert_eq!(
             counts,

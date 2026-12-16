@@ -358,7 +358,6 @@ async fn destroy(fixture: &ApplyCancellationFixture, cloud: &Cloud) {
         validated,
         true,
         fixture.backend_handle(),
-        None,
         StateLock::disabled_for_test(),
         true,
         false,

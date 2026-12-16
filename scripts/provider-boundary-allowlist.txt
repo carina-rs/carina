@@ -56,6 +56,5 @@ carina-provider-resolver/src/provider_trust.rs | Aws=4,AwsFamily=4,aws=4,awscc=4
 carina-provider-resolver/src/trusted_local.rs | aws=3,trusted_local_aws=1 | carina#4766 | Aws trust class and aws/awscc source matching
 carina-state/Cargo.toml | aws-config=1,aws-sdk-s3=1 | permanent | S3 state backend
 carina-state/src/backend.rs | AWS=1,Aws=2,AwsError=4,aws_err_display=2,aws_message=7,aws_request_id=1,aws_sdk_s3=7,with_aws_message=1 | carina#4775 | S3 error variant lives in the shared backend module
-carina-state/src/backends/mod.rs | aws=1 | carina#4763 | state bucket bootstrap looks up a provider named aws
-carina-state/src/backends/s3.rs | AWS_REGION=1,Aws=12,AwsError=13,Region=1,aws_config=6,aws_sdk_s3=17 | permanent | S3 state backend
+carina-state/src/backends/s3.rs | AWS_REGION=1,Aws=18,AwsError=19,Region=1,aws_config=6,aws_message=1,aws_sdk_s3=19 | permanent | S3 state backend
 carina-tui/src/ui/detail.rs | AWS=1 | carina#4775 | Provider-specific hints and examples

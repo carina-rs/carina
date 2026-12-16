@@ -21,7 +21,7 @@ use carina_core::executor::{
     ExecutionOutcome, LiveExecutionInput, ProviderCheckInputs,
 };
 use carina_core::parser::{
-    ExpandedProviderConfig, LoadedProviderContext, ParsedFile, ProviderConfig, ProviderContext,
+    ExpandedProviderConfig, LoadedProviderContext, ProviderConfig, ProviderContext,
 };
 use carina_core::plan::Plan;
 use carina_core::provider::{
@@ -1613,38 +1613,6 @@ fn test_anonymous_id_named_resources_are_skipped() {
     assert_eq!(
         resources[0].id.identity_str().expect("resolved identity"),
         "my_vpc"
-    );
-}
-
-#[test]
-fn test_find_state_bucket_resource_matching_type() {
-    let mut parsed = ParsedFile::default();
-    parsed.resources = vec![
-        Resource::with_provider("aws", "s3.Bucket", "my-bucket", None).with_attribute(
-            "bucket",
-            Value::Concrete(ConcreteValue::String("my-bucket".into())),
-        ),
-    ];
-
-    // Matching resource type
-    assert!(
-        parsed
-            .find_resource_by_attr("s3.Bucket", "bucket", "my-bucket")
-            .is_some()
-    );
-
-    // Non-matching resource type
-    assert!(
-        parsed
-            .find_resource_by_attr("gcs.bucket", "bucket", "my-bucket")
-            .is_none()
-    );
-
-    // Non-matching bucket name
-    assert!(
-        parsed
-            .find_resource_by_attr("s3.Bucket", "bucket", "other-bucket")
-            .is_none()
     );
 }
 

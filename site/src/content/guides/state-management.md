@@ -112,15 +112,25 @@ backend s3 {
 }
 ```
 
-When the bucket is auto-created, Carina:
+The S3 backend creates a private bucket with public access blocked, using its own S3 client and the backend's AWS SDK credential chain. No `provider aws` block is required. The bucket is not recorded in state or added to any `.crn` file; the state format is unchanged.
 
-1. Creates the S3 bucket with public access blocked
-2. Appends an `aws.s3.Bucket` resource definition to your `.crn` file
-3. Registers the bucket as a **protected resource** in state, preventing it from being accidentally modified or destroyed
+`carina plan` previews this creation before the main resource plan:
 
-`carina plan` shows the upcoming bucket creation as a bootstrap plan before the main resource plan.
+```text
+Bootstrap Plan:
+  + state bucket my-carina-state (created by the s3 backend)
+```
 
-Set `auto_create = false` to disable implicit bucket creation. A missing bucket is an error unless a matching `aws.s3.Bucket` is explicitly declared for bootstrap.
+Set `auto_create = false` to disable automatic bucket creation. A missing bucket is then an error, even if a matching bucket resource is declared in the configuration.
+
+To manage the bucket as a declared resource, create it first, then declare and import it. Declaring it while auto-create creates it causes the ordinary resource creation to fail with an "already exists" error. A declared bucket is an ordinary resource: destroy includes it even when its name matches the backend bucket. Protect it explicitly:
+
+```crn
+aws.s3.Bucket {
+  bucket = 'my-carina-state'
+  directives { prevent_destroy = true }
+}
+```
 
 To delete an auto-created state bucket, use:
 
@@ -129,7 +139,7 @@ carina state bucket-delete <bucket-name> --force
 ```
 
 This is a destructive operation that removes the bucket and every object and object version in it, including all state history.
-If the command is interrupted while emptying the bucket, the bucket is left partly emptied (the state file may already be gone), and running the same command again finishes the deletion.
+The command also uses the backend's own S3 client and credentials, without a provider block. If the command is interrupted while emptying the bucket, the bucket is left partly emptied (the state file may already be gone), and running the same command again finishes the deletion.
 
 ## Configuring the GitHub backend
 

@@ -248,9 +248,6 @@ enum FixtureCreateResult {
     Unknown {
         error: carina_core::provider::ProviderError,
     },
-    NotCreated {
-        error: carina_core::provider::ProviderError,
-    },
     Pending {
         token: carina_core::provider::PendingToken,
         identifier: Option<carina_core::provider::AppliedIdentifier>,
@@ -326,7 +323,6 @@ impl carina_core::provider::Provider for FixtureCreateProvider {
                     Err(attempt
                         .outcome_unknown(carina_core::provider::EgressSent::for_test(), error))
                 }
-                FixtureCreateResult::NotCreated { error } => Err(attempt.not_created(error)),
                 FixtureCreateResult::Pending {
                     token,
                     identifier,
@@ -451,9 +447,7 @@ fn dispatch_fixture_create(
     result: FixtureCreateResult,
 ) -> carina_core::provider::HostCreateFailure {
     let sent = match &result {
-        FixtureCreateResult::NotCreated { .. } | FixtureCreateResult::Unknown { .. } => {
-            &carina_core::provider::Sent::AllRequestAttributes
-        }
+        FixtureCreateResult::Unknown { .. } => &carina_core::provider::Sent::AllRequestAttributes,
         FixtureCreateResult::Pending { sent, .. } | FixtureCreateResult::Observed { sent, .. } => {
             sent
         }
@@ -522,7 +516,7 @@ fn prepare_fixture_create(
                 &schemas,
                 type_checks,
             );
-            block_on_ready(carina_core::executor::prepare_initial_create(
+            block_on_ready(carina_core::executor::prepare_initial_create_for_test(
                 &checked,
                 &preparation,
             ))

@@ -348,7 +348,7 @@ async fn round2_initial_create_after_normalization(
                 &runtime_schemas,
                 session,
             );
-            prepare_initial_create(&checked, &context).await
+            prepare_initial_create_for_test(&checked, &context).await
         },
     )
     .await
@@ -2246,7 +2246,7 @@ async fn prepared_pending_prefix_initial_create() -> crate::replacement::CreateP
                 &schemas,
                 session,
             );
-            let permit = prepare_initial_create(&checked, &context)
+            let permit = prepare_initial_create_for_test(&checked, &context)
                 .await
                 .unwrap()
                 .unwrap();

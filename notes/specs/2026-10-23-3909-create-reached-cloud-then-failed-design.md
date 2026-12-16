@@ -812,12 +812,10 @@ refusing a lineage mismatch and warning on a serial bump.
 
 ### State-bucket bootstrap
 
-`create_checked_bootstrap_resource` creates the state bucket before any state
-exists, and today only an auto-created bucket is written into state
-(`with_managed_state_bucket`). An `IdentifierReported` failure seeds the new state with
-the observed row in the same way, then reports the error. An S3 bucket create
-is never pending, so `InFlight` is unreachable there today. It is mapped to the
-same seeding with an in-flight row, because the match is exhaustive.
+The S3 backend creates its storage through its own S3 client before any state
+exists. It does not dispatch a provider create or persist a resource row, so
+provider create failure verdicts and in-flight rows do not apply to this step
+(carina#4763).
 
 ### Providers
 
@@ -935,8 +933,7 @@ PR followed by an awscc PR pinned to it. They merge in that order.
    - the v15 loader and the v14 migration, including a row with no
      identifier;
    - saved-plan apply refuses when an address's in-flight status changed in
-     either direction;
-   - the state-bucket bootstrap with an `IdentifierReported` failure seeds the bucket row.
+     either direction.
 2. **aws + awscc rev bump.** Both providers move to v10 as described under
    Providers. Acceptance: the full aws and awscc suites and the multi-step
    tests pass. A provider-level test covers each inventory row: a failing

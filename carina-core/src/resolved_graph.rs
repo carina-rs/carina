@@ -78,35 +78,8 @@ pub enum ExpandedGraphResolutionError {
         evaluated: Box<ResourceId>,
         authored: Box<ResourceId>,
     },
-    #[error("bootstrap resource {id} is absent from the parsed configuration")]
-    MissingBootstrapResource { id: Box<ResourceId> },
-    #[error(transparent)]
-    BackendResource(BackendResourceError),
     #[error(transparent)]
     Resource(#[from] crate::resource::ResolvedResourceError),
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub enum BackendResourceError {
-    #[error("Backend has no resolved bucket name")]
-    MissingBucket,
-    #[error("invalid backend bucket provider identifier")] // error-chain: caller-renders-sources
-    Identifier(#[source] crate::provider::EmptyAppliedIdentifier),
-    #[error("invalid backend bucket resource identity")] // error-chain: caller-renders-sources
-    Identity(#[source] crate::resource::ResourceIdentityError),
-    #[error(
-        "No managed resource schema registered for state bucket type '{provider}.{resource_type}'"
-    )]
-    MissingSchema {
-        provider: String,
-        resource_type: String,
-    },
-}
-
-impl From<BackendResourceError> for ExpandedGraphResolutionError {
-    fn from(error: BackendResourceError) -> Self {
-        Self::BackendResource(error)
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -369,15 +342,16 @@ pub struct ExpandedBindingIndex {
     upstream_bindings: HashSet<AbsoluteBindingAddress>,
 }
 
-/// A bootstrap plan produced by resolving its create against its own graph.
+/// A test create plan resolved against its own graph.
 /// The graph remains private through input admission and scheduling.
+#[cfg(any(test, feature = "test-utils"))]
 #[derive(Debug)]
 pub struct ResolvedInitialCreatePlan {
     graph: ExpandedBindingIndex,
     plan: crate::input_rules::FinalizedPlan,
 }
 
-/// Input-checked bootstrap intent retaining the graph that resolved its target.
+/// Input-checked test create retaining the graph that resolved its target.
 ///
 /// The readiness graph cannot be replaced after admission:
 ///
@@ -387,114 +361,15 @@ pub struct ResolvedInitialCreatePlan {
 ///     plan.graph = other;
 /// }
 /// ```
+#[cfg(any(test, feature = "test-utils"))]
 #[derive(Debug)]
 pub struct InputCheckedInitialCreatePlan {
     pub(crate) graph: ExpandedBindingIndex,
     pub(crate) checked: crate::input_rules::InputCheckedPlan,
 }
 
-/// One delete resolved against its own immutable graph before admission.
-#[derive(Debug)]
-pub struct ResolvedInitialDeletePlan {
-    graph: ExpandedBindingIndex,
-    plan: crate::plan::Plan,
-}
-
-/// Admitted delete intent retaining the exact graph used for resolution.
-///
-/// ```compile_fail,E0616
-/// use carina_core::resolved_graph::{AdmittedInitialDeletePlan, ExpandedBindingIndex};
-/// fn swap_graph(plan: &mut AdmittedInitialDeletePlan, other: ExpandedBindingIndex) {
-///     plan.graph = other;
-/// }
-/// ```
-#[derive(Debug)]
-pub struct AdmittedInitialDeletePlan {
-    pub(crate) graph: ExpandedBindingIndex,
-    pub(crate) admitted: crate::plan::AdmittedPlan,
-}
-
-impl ResolvedInitialDeletePlan {
-    /// Derive the implicit bucket's target and identifier from the backend configuration.
-    /// The CLI authenticates and validates this configuration value. Provider and
-    /// resource type select the backend implementation; the bucket field supplies
-    /// both the write target and its physical identifier.
-    /// The implicit bucket delete requests `force_delete` so the provider empties
-    /// the bucket.
-    pub fn from_backend_configuration(
-        configuration: &crate::parser::ExpandedInferredFile,
-        provider: &str,
-        resource_type: &str,
-        schemas: &SchemaRegistry,
-    ) -> Result<Self, ExpandedGraphResolutionError> {
-        let name = configuration
-            .backend
-            .as_ref()
-            .and_then(|backend| backend.attributes.get("bucket"))
-            .and_then(|value| match value.as_value() {
-                Value::Concrete(ConcreteValue::String(name)) => Some(name.expose_plaintext()),
-                _ => None,
-            })
-            .ok_or(BackendResourceError::MissingBucket)?;
-        let identity =
-            ResourceIdentity::try_from(name.to_owned()).map_err(BackendResourceError::Identity)?;
-        let identifier = crate::provider::AppliedIdentifier::new(name)
-            .map_err(BackendResourceError::Identifier)?;
-        let mut resource = Resource::from_id(ResourceId::with_provider_identity(
-            provider,
-            resource_type,
-            identity,
-            None,
-        ));
-        resource.directives.force_delete = true;
-        if schemas
-            .get(provider, resource_type, crate::schema::SchemaKind::Resource)
-            .is_none()
-        {
-            return Err(BackendResourceError::MissingSchema {
-                provider: provider.to_owned(),
-                resource_type: resource_type.to_owned(),
-            }
-            .into());
-        }
-        let mut bucket_configuration = crate::parser::ExpandedInferredFile::default();
-        bucket_configuration.resources.push(resource.clone());
-        let graph = resolve_expanded_graph(bucket_configuration.into())?;
-        graph.initial_delete_plan(resource, identifier, schemas)
-    }
-
-    pub fn admit(
-        self,
-        schemas: &SchemaRegistry,
-    ) -> Result<AdmittedInitialDeletePlan, crate::replacement::ReplacementAdmissionError> {
-        Ok(AdmittedInitialDeletePlan {
-            graph: self.graph,
-            admitted: self.plan.admit(schemas)?,
-        })
-    }
-}
-
+#[cfg(any(test, feature = "test-utils"))]
 impl ResolvedInitialCreatePlan {
-    /// Select the bootstrap target and ordering from the supplied configuration.
-    /// The CLI authenticates and validates the configuration; this constructor
-    /// retains its graph and does not accept a separate resource value.
-    pub fn from_configuration(
-        configuration: crate::parser::ExpandedInferredFile,
-        id: &ResourceId,
-        schemas: &SchemaRegistry,
-    ) -> Result<Self, ExpandedGraphResolutionError> {
-        let resource = configuration
-            .resources
-            .iter()
-            .find(|resource| &resource.id == id)
-            .cloned()
-            .ok_or_else(|| ExpandedGraphResolutionError::MissingBootstrapResource {
-                id: Box::new(id.clone()),
-            })?;
-        let graph = resolve_expanded_graph(configuration.into())?;
-        graph.initial_create_plan(resource, schemas)
-    }
-
     /// Admit the resolved effects and retain their input obligations together
     /// with the graph that will judge readiness at dispatch.
     pub fn check_inputs_with_types(
@@ -699,36 +574,10 @@ impl ExpandedBindingIndex {
         self.initial_create_plan(resource, schemas)
     }
 
-    /// Resolve a standalone delete and retain this graph through dispatch.
-    pub(crate) fn initial_delete_plan(
-        &self,
-        resource: Resource,
-        identifier: crate::provider::AppliedIdentifier,
-        schemas: &SchemaRegistry,
-    ) -> Result<ResolvedInitialDeletePlan, ExpandedGraphResolutionError> {
-        let target = self.resolve_resource(resource, schemas)?;
-        let mut plan = crate::plan::Plan::new();
-        let mut dependencies = target.persisted_value_destroy_dependencies().clone();
-        dependencies.extend_projected(target.persisted_explicit_destroy_dependencies());
-        plan.add(crate::effect::Effect::Delete {
-            id: target.resolved_id(),
-            identifier,
-            generation: crate::effect::EffectGeneration::Current,
-            directives: target.directives.clone(),
-            binding: target.binding.clone(),
-            dependencies,
-            explicit_dependencies: target.explicit_dependencies().clone(),
-            blocked_by_updates: Default::default(),
-        });
-        Ok(ResolvedInitialDeletePlan {
-            graph: self.clone(),
-            plan,
-        })
-    }
-
-    /// Resolve and finalize one bootstrap create, retaining this exact graph
+    /// Resolve and finalize one test create, retaining this exact graph
     /// for the executor's dependency-ready release. No resolved plan can be
     /// attached by the caller after this transition.
+    #[cfg(any(test, feature = "test-utils"))]
     pub(crate) fn initial_create_plan(
         &self,
         resource: Resource,
@@ -3296,41 +3145,6 @@ mod tests {
                 .collect::<HashSet<_>>(),
             expected
         );
-    }
-
-    #[test]
-    fn backend_identity_error_retains_typed_source() {
-        use std::error::Error;
-        let configuration = crate::parser::ExpandedInferredFile {
-            backend: Some(crate::parser::BackendConfig {
-                backend_type: "s3".into(),
-                attributes: (HashMap::<String, _>::from([(
-                    "bucket".into(),
-                    Value::Concrete(ConcreteValue::String("".into())),
-                )]))
-                .into_iter()
-                .collect::<indexmap::IndexMap<_, _>>()
-                .try_into()
-                .unwrap(),
-                attribute_spans: Default::default(),
-            }),
-            ..Default::default()
-        };
-        let error = ResolvedInitialDeletePlan::from_backend_configuration(
-            &configuration,
-            "mock",
-            "test.Bucket",
-            &SchemaRegistry::new(),
-        )
-        .unwrap_err();
-        let mut source = error.source();
-        while let Some(error) = source {
-            if error.is::<crate::resource::ResourceIdentityError>() {
-                return;
-            }
-            source = error.source();
-        }
-        panic!("the backend error chain must preserve ResourceIdentityError");
     }
 
     #[test]

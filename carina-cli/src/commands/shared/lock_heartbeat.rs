@@ -31,11 +31,6 @@ impl StateLockPreparation {
     pub(crate) fn disabled_by_cli_flag(self) -> StateLock {
         StateLock::disabled_by_cli_flag(self.section)
     }
-
-    #[cfg(test)]
-    pub(crate) fn for_test() -> Self {
-        Self::new(carina_core::shutdown::testing::cleanup_section())
-    }
 }
 
 /// Unlocked state writes authorized at the CLI flag boundary.

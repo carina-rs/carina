@@ -268,13 +268,18 @@ create normally.
 ### `bucket-delete`
 
 Delete the state bucket. This is a destructive operation that removes the bucket and every object and object version in it, including all state history.
+
+The S3 backend empties and deletes the bucket with its own S3 client and AWS SDK credential chain. No `provider aws` block is required; a directory containing only a `backend s3 { ... }` block is sufficient. Automatic creation makes a private bucket with public access blocked and does not record it in state or add a `.crn` resource definition.
+
+To manage the bucket as a declared resource, create it first, then declare and import it. Declaring it while auto-create creates it fails with an "already exists" error. Such a declaration is an ordinary resource included in destroy; use `directives { prevent_destroy = true }` to protect it.
+
 If the command is interrupted while emptying the bucket, the bucket is left partly emptied (the state file may already be gone), and running the same command again finishes the deletion.
 
 ```bash
 carina state bucket-delete [OPTIONS] <BUCKET_NAME> [PATH]
 ```
 
-The bucket name must match the `bucket` attribute in the backend configuration. The configuration and its providers must load successfully; Carina checks this before asking for confirmation. Without `--force`, Carina prompts for confirmation by requiring the user to type the bucket name.
+The bucket name must match the `bucket` attribute in the backend configuration. Carina loads and validates the backend configuration before asking for confirmation. Without `--force`, Carina prompts for confirmation by requiring the user to type the bucket name.
 
 During a pending backend migration, `bucket-delete` targets the configured NEW backend, not the OLD backend recorded in `carina-backend.lock`.
 

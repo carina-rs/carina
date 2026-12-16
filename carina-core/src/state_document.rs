@@ -317,7 +317,7 @@ pub struct DecodedResourceState {
     pub current: CurrentInstance,
     /// Old replacement generations that still need a successful Delete.
     pub deposed: Vec<DecodedDeposedInstance>,
-    /// Whether this resource is protected from deletion (e.g., state bucket)
+    /// Legacy protection flag retained for state-file compatibility.
     pub protected: bool,
     /// Carina-side directives persisted from the DSL `directives` block.
     pub directives: PersistedDirectives,

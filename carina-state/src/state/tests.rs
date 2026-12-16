@@ -282,14 +282,13 @@ fn destroy_keeps_an_undeleted_identifierless_orphan_as_an_ordering_target() {
         &current,
         &rows,
         &graph,
-        &HashSet::new(),
         &SchemaRegistry::new(),
     )
     .unwrap();
     let scheduler = DeleteScheduler::for_destroy(&plan).unwrap();
     assert!(
         scheduler.analysis().unresolved_delete_ordering().is_empty(),
-        "main retains every undeleted current row, including an identifierless protected orphan"
+        "main retains every undeleted current row, including an identifierless orphan"
     );
 }
 
@@ -329,7 +328,6 @@ fn destroy_refresh_projection_uses_the_stored_route_observation() {
         &current,
         &rows,
         &graph,
-        &HashSet::new(),
         &SchemaRegistry::new(),
     )
     .unwrap();
@@ -375,7 +373,6 @@ fn destroy_refresh_projection_rejects_an_observation_from_another_instance() {
         &current,
         &rows,
         &graph,
-        &HashSet::new(),
         &SchemaRegistry::new(),
     );
     assert!(
@@ -2057,66 +2054,9 @@ fn remove_resource_clears_current_instance_and_keeps_deposed_generations() {
 }
 
 #[test]
-fn test_resource_state_protected() {
-    let resource = ResourceState::new("s3.Bucket", "state-bucket", "aws").with_protected(true);
+fn test_resource_state_retains_legacy_protection_flag() {
+    let resource = ResourceState::new("s3.Bucket", "archive-bucket", "aws").with_protected(true);
     assert!(resource.protected);
-}
-
-#[test]
-fn test_resource_state_managed_state_bucket_shape() {
-    // The seed must use the desired resource's resolved anonymous identifier
-    // as `identity` (so the differ matches the seed against the desired resource)
-    // AND set the AWS bucket name as `identifier`. Conflating the two
-    // reproduces #2533: phantom Delete on the seed's identity plus phantom
-    // Create on the desired's identity.
-    let resource = ResourceState::managed_state_bucket(
-        "aws",
-        "s3.Bucket",
-        "aws_s3_bucket_a3f2b1c8",
-        AppliedIdentifier::new("my-state-bucket").unwrap(),
-    )
-    .unwrap();
-    assert_eq!(resource.provider, "aws");
-    assert_eq!(resource.resource_type, "s3.Bucket");
-    assert_eq!(
-        resource.identity.as_str(),
-        "aws_s3_bucket_a3f2b1c8",
-        "identity must match the desired resource's anonymous identifier"
-    );
-    assert_eq!(
-        resource.identifier().map(AppliedIdentifier::as_str),
-        Some("my-state-bucket"),
-        "identifier must be the AWS bucket name so the provider can Read/Update it"
-    );
-    assert!(resource.protected);
-    assert_eq!(
-        persisted_json_attribute(
-            resource
-                .persisted_attributes()
-                .expect("managed bucket has persisted attributes"),
-            "bucket",
-        ),
-        Some(serde_json::json!("my-state-bucket"))
-    );
-}
-
-#[test]
-fn test_state_file_with_managed_state_bucket_contains_one_resource() {
-    let state = StateFile::with_managed_state_bucket(
-        "aws",
-        "s3.Bucket",
-        "aws_s3_bucket_a3f2b1c8",
-        AppliedIdentifier::new("my-state-bucket").unwrap(),
-    )
-    .unwrap();
-    assert_eq!(state.resources.len(), 1);
-    let bucket = &state.resources[0];
-    assert_eq!(bucket.identity.as_str(), "aws_s3_bucket_a3f2b1c8");
-    assert_eq!(
-        bucket.identifier().map(AppliedIdentifier::as_str),
-        Some("my-state-bucket")
-    );
-    assert!(bucket.protected);
 }
 
 #[test]
@@ -8666,7 +8606,7 @@ fn retained_write_only_previous_hash_cannot_prove_plaintext_equality() {
 
 fn dropped_key_create_rows(secret: bool, nested: bool) -> [ResourceState; 3] {
     use carina_core::executor::{
-        ModuleConstraintGate, ProviderPreparationContext, prepare_initial_create,
+        ModuleConstraintGate, ProviderPreparationContext, prepare_initial_create_for_test,
     };
     use carina_core::provider::{
         AppliedIdentifier, BoxFuture, HostCreateFailureKind, Observation, PendingToken,
@@ -8749,17 +8689,15 @@ fn dropped_key_create_rows(secret: bool, nested: bool) -> [ResourceState; 3] {
     schemas.insert("mock", schema.clone());
     let mut configuration = carina_core::parser::ExpandedInferredFile::default();
     configuration.resources.push(resource.clone()); // allow: direct — fixture test inspection
-    let checked = carina_core::resolved_graph::ResolvedInitialCreatePlan::from_configuration(
-        configuration,
-        &resource.id,
-        &schemas,
-    )
-    .unwrap()
-    .check_inputs_with_types(
-        &schemas,
-        &carina_core::input_rules::InputTypeContext::empty(),
-    )
-    .unwrap();
+    let graph = carina_core::resolved_graph::resolve_expanded_graph(configuration.into()).unwrap();
+    let checked = graph
+        .initial_create_plan_for_test(resource.clone(), &schemas)
+        .unwrap()
+        .check_inputs_with_types(
+            &schemas,
+            &carina_core::input_rules::InputTypeContext::empty(),
+        )
+        .unwrap();
     let bindings = carina_core::binding_index::ResolvedBindings::default();
     let gate = ModuleConstraintGate::from_live_compositions(&[]);
     let normalizer =
@@ -8776,7 +8714,7 @@ fn dropped_key_create_rows(secret: bool, nested: bool) -> [ResourceState; 3] {
                     &schemas,
                     type_checks,
                 );
-                ready_for_test(prepare_initial_create(&checked, &context))
+                ready_for_test(prepare_initial_create_for_test(&checked, &context))
                     .expect("normalized create passes preparation")
                     .expect("create is ready")
             },
