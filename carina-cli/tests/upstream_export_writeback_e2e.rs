@@ -188,7 +188,7 @@ fn module_output_from_upstream_argument_function_is_written() {
 }
 
 #[test]
-fn state_refresh_keeps_stored_upstream_export_until_4675() {
+fn state_refresh_writes_current_upstream_export() {
     let fixture = Fixture::new(CONSUMER_AND_EXPORT);
     fixture.apply_up();
     fixture.assert_exports(serde_json::json!({ "x": "k-1" }));
@@ -196,18 +196,17 @@ fn state_refresh_keeps_stored_upstream_export_until_4675() {
     fixture.write_base("k-2");
     fixture.apply_base();
 
-    // carina#4675: refresh does not load upstreams yet, so it reports the
-    // unresolved export and preserves the value stored by the successful apply.
     let output = run(&fixture.up, &["state", "refresh"]);
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
-        !output.status.success(),
-        "state refresh unexpectedly succeeded:\n{stdout}"
-    );
-    assert!(
-        stdout.contains("! export x not written: unresolved reference base.x"),
-        "state refresh did not report the unresolved upstream export:\n{stdout}{}",
+        output.status.success(),
+        "state refresh failed:\n{stdout}{}",
         String::from_utf8_lossy(&output.stderr),
     );
-    fixture.assert_exports(serde_json::json!({ "x": "k-1" }));
+    assert!(
+        !stdout.contains("not written"),
+        "state refresh did not resolve the upstream export:\n{stdout}{}",
+        String::from_utf8_lossy(&output.stderr),
+    );
+    fixture.assert_exports(serde_json::json!({ "x": "k-2" }));
 }

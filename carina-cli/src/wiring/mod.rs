@@ -107,6 +107,7 @@ pub(crate) use credential_inputs::pre_read_declared_provider_secrets;
 pub(crate) use credential_inputs::test_catalog as test_credential_catalog;
 pub use credential_inputs::{PreparedProviderSecrets, RuntimeCredentialCatalog};
 
+use crate::commands::plan::LoadedUpstreamBindings;
 use crate::runtime::CommandRuntime;
 use carina_core::binding_index::{LivePreApplyInputs, ResolvedBindings, WaitAliasSpec};
 use carina_core::data_source_value::{DataSourceValue, DataSourceValues};
@@ -182,6 +183,72 @@ pub use resource_views::{
     CanonicalResourceIdentityError, CanonicalResourcePair, RebuildBindingsInputs,
     ResolvedResourceOriginIndexError, ResolvedResourceViews,
 };
+
+/// Keep loaded upstream evidence intact until constructing the core binding view.
+pub(crate) fn post_observation_live_bindings<D>(
+    managed: &[Resource<ModuleSource, NoPlaceholder, AbsoluteBindingAddress, D>],
+    compositions: &[LiveComposition],
+    managed_current: &HashMap<ResourceId, carina_core::resource::PlanInputCurrent>,
+    data_source_values: &DataSourceValues,
+    remote_bindings: &LoadedUpstreamBindings,
+    wait_aliases: &[WaitAliasSpec],
+) -> ResolvedBindings {
+    ResolvedBindings::post_observation_live(LivePreApplyInputs {
+        managed,
+        compositions,
+        managed_current,
+        data_source_values,
+        remote_bindings: remote_bindings.as_admitted(),
+        wait_aliases,
+    })
+}
+
+/// Saved-plan binding construction retains the same loaded-upstream boundary.
+pub(crate) fn pre_apply_saved_bindings(
+    managed: &[carina_core::resource::SavedResource],
+    compositions: &[carina_core::resource::SavedComposition<NoPlaceholder>],
+    managed_current: &HashMap<ResourceId, carina_core::resource::PlanInputCurrent>,
+    data_source_values: &DataSourceValues<carina_core::resource::SavedModuleSource, ()>,
+    remote_bindings: &LoadedUpstreamBindings,
+    wait_aliases: &[WaitAliasSpec],
+) -> ResolvedBindings {
+    ResolvedBindings::pre_apply_saved(carina_core::binding_index::SavedPreApplyInputs {
+        managed,
+        compositions,
+        managed_current,
+        data_source_values,
+        remote_bindings: remote_bindings.as_admitted(),
+        wait_aliases,
+    })
+}
+
+#[cfg(any(test, feature = "test-utils"))]
+pub(crate) fn resolve_fixture_upstream_inputs<
+    E: carina_core::parser::ExportParamLike<NoPlaceholder, AbsoluteBindingAddress> + Clone,
+>(
+    parsed: &ExpandedFile<E>,
+    remote_bindings: &LoadedUpstreamBindings,
+    provider_context: &carina_core::parser::ProviderContext,
+    input_context: &carina_core::parser::LoadedProviderContext,
+) -> Result<ResolvedProviderConfigs, AppError> {
+    let configs = carina_core::validation::deferred_types::with_session_for_test(
+        provider_context,
+        |session| {
+            carina_core::parser::resolve_provider_attributes_with_remote(
+                parsed,
+                remote_bindings.as_admitted(),
+                session,
+                &carina_core::parser::PreReadProviderSecrets::new([]),
+            )
+        },
+    )
+    .expect("fixture provider configs must resolve");
+    carina_core::validation::deferred_types::with_session_for_test(input_context, |session| {
+        carina_core::resolver::resolve_loaded_inputs(parsed, remote_bindings.as_admitted(), session)
+    })
+    .map_err(AppError::ValueResolution)?;
+    Ok(configs)
+}
 
 #[derive(Debug)]
 pub struct TrustedLocalGrantInputs {
@@ -3152,7 +3219,7 @@ impl<E: Clone> ValidatedConfig<CanonicalResourcePair<E>> {
     pub(crate) async fn expand_deferred_for(
         self,
         prepared: &PreparedDeferredForExpansion,
-        remote_bindings: &carina_core::upstream_exports::AdmittedRemoteBindings,
+        remote_bindings: &LoadedUpstreamBindings,
         warning_policy: DeferredForWarningPolicy,
         provider: &ProviderRouter,
     ) -> Result<
@@ -3195,7 +3262,7 @@ impl<E: Clone> ValidatedConfig<CanonicalResourcePair<E>> {
     pub(crate) fn expand_deferred_for_plan(
         self,
         prepared: PreparedDeferredForExpansion,
-        remote_bindings: &carina_core::upstream_exports::AdmittedRemoteBindings,
+        remote_bindings: &LoadedUpstreamBindings,
         warning_policy: DeferredForWarningPolicy,
         provider: &ProviderRouter,
     ) -> Result<ValidatedConfig<PostExpansionPlanView<E, ChildrenPending>>, AppError> {
@@ -7187,7 +7254,7 @@ pub(crate) struct AddressedDataSourceReadInputs<'a, 'backend> {
     pub refresh_phase: Option<&'a RefreshPhase<'backend>>,
     pub compositions: &'a [LiveComposition],
     pub data_sources: &'a [DataSource],
-    pub remote_bindings: &'a carina_core::upstream_exports::AdmittedRemoteBindings,
+    pub remote_bindings: &'a LoadedUpstreamBindings,
     pub schemas: &'a SchemaRegistry,
     pub saved_dep_bindings:
         &'a HashMap<ResourceId, carina_core::resource::PersistedDestroyDependencies>,
@@ -7523,7 +7590,7 @@ pub struct ManagedBindingStabilityContext<'a> {
     pub schemas: &'a carina_core::schema::SchemaRegistry,
     pub saved_attrs: &'a LiftedSavedAttrs,
     pub prev_explicit: &'a HashMap<ResourceId, carina_core::explicit::ExplicitFieldsView>,
-    pub remote_bindings: &'a carina_core::upstream_exports::AdmittedRemoteBindings,
+    pub remote_bindings: &'a LoadedUpstreamBindings,
     pub wait_aliases: &'a [WaitAliasSpec],
     pub provider: &'a ProviderRouter,
     pub session: &'a ValidationProviderCatalog<'a>,
@@ -7559,7 +7626,7 @@ pub async fn derive_managed_binding_stability<E>(
         compositions: &parsed.compositions,
         managed_current: &plan_input_current,
         data_source_values,
-        remote_bindings,
+        remote_bindings: remote_bindings.as_admitted(),
         wait_aliases,
     });
     let mut resolved = resources.to_vec();
@@ -7764,7 +7831,7 @@ pub(crate) struct RefreshedDesiredInputs<'a, 'backend> {
     pub current: &'a HashMap<ResourceId, Current>,
     pub orphans: &'a Orphans,
     pub data_source_values: &'a DataSourceValues,
-    pub remote_bindings: &'a carina_core::upstream_exports::AdmittedRemoteBindings,
+    pub remote_bindings: &'a LoadedUpstreamBindings,
     pub preread: &'a PreparedProviderSecrets,
     pub refresh_phase: &'a RefreshPhase<'backend>,
     pub saved_dependencies:
@@ -7797,7 +7864,7 @@ pub(crate) async fn prepare_refreshed_desired(
             async |session| {
                 ResolvedProviderConfigs::resolve_with_remote(
                     source.parsed(),
-                    remote_bindings,
+                    remote_bindings.as_admitted(),
                     session,
                     preread.as_preread(),
                 )
@@ -7961,7 +8028,7 @@ pub(crate) struct PostExpansionPlanEnvironment<'a> {
     pub provider: &'a ProviderRouter,
     pub normalizer: &'a dyn HostNormalizer,
     pub provider_configs: &'a [ExpandedProviderConfig],
-    pub remote_bindings: &'a carina_core::upstream_exports::AdmittedRemoteBindings,
+    pub remote_bindings: &'a LoadedUpstreamBindings,
     pub state_file: &'a carina_state::ObservedStateFile,
     pub state_block_claims: &'a StateBlockClaims,
     pub resolved_state_block_targets: &'a ResolvedStateBlockTargets,
@@ -8281,7 +8348,7 @@ impl PreparedDeferredForExpansion {
         &self,
         mut resources: CanonicalResourcePair<E>,
         ctx: &WiringContext,
-        remote_bindings: &carina_core::upstream_exports::AdmittedRemoteBindings,
+        remote_bindings: &LoadedUpstreamBindings,
         warning_policy: DeferredForWarningPolicy,
         provider: &ProviderRouter,
         warnings: Option<&mut plan_reads::CandidateWarnings>,
@@ -8320,7 +8387,7 @@ impl PreparedDeferredForExpansion {
         self,
         resources: CanonicalResourcePair<E>,
         ctx: &WiringContext,
-        remote_bindings: &carina_core::upstream_exports::AdmittedRemoteBindings,
+        remote_bindings: &LoadedUpstreamBindings,
         warning_policy: DeferredForWarningPolicy,
         provider: &ProviderRouter,
         warnings: Option<&mut plan_reads::CandidateWarnings>,
@@ -8382,7 +8449,7 @@ impl PreparedAddressPreservingDeferredForExpansion {
         &self,
         parsed: &mut ExpandedFile<E>,
         schemas: &SchemaRegistry,
-        remote_bindings: &carina_core::upstream_exports::AdmittedRemoteBindings,
+        remote_bindings: &LoadedUpstreamBindings,
         warning_policy: DeferredForWarningPolicy,
         provider: &ProviderRouter,
         identity_context: &WiringContext,
@@ -8560,7 +8627,7 @@ async fn expand_same_config_deferred_for_target<E: Clone, T: DeferredExpansionTa
     schemas: &carina_core::schema::SchemaRegistry,
     saved_attrs: &LiftedSavedAttrs,
     prev_explicit: &HashMap<ResourceId, carina_core::explicit::ExplicitFieldsView>,
-    remote_bindings: &carina_core::upstream_exports::AdmittedRemoteBindings,
+    remote_bindings: &LoadedUpstreamBindings,
     wait_aliases: &[WaitAliasSpec],
     moved_pairs: &[(ResolvedResourceId, ResolvedResourceId)],
     already_refreshed: &HashSet<ResourceId>,
@@ -8638,7 +8705,7 @@ async fn expand_same_config_deferred_for_target<E: Clone, T: DeferredExpansionTa
                         compositions: &parsed.compositions,
                         managed_current: &plan_input_current,
                         data_source_values,
-                        remote_bindings,
+                        remote_bindings: remote_bindings.as_admitted(),
                         wait_aliases,
                     },
                     &managed_stability,
@@ -8811,7 +8878,7 @@ pub(crate) fn expand_same_config_deferred_for<E: Clone>(
     futures::executor::block_on(prepared.expand_parsed(
         &mut expanded,
         &comparison_schemas,
-        remote_bindings,
+        &LoadedUpstreamBindings::for_test(remote_bindings.clone()),
         DeferredForWarningPolicy::Print,
         &comparison_provider,
         &identity_context,
@@ -8831,7 +8898,7 @@ pub(crate) struct ExpandRefreshAndLiftInputs<'a, 'backend, P: HostProvider + Hos
     /// saved attributes, aliases, or exclusion sets.
     pub expansion: &'a mut E,
     pub warning_policy: DeferredForWarningPolicy,
-    pub remote_bindings: &'a carina_core::upstream_exports::AdmittedRemoteBindings,
+    pub remote_bindings: &'a LoadedUpstreamBindings,
     pub state_file: &'a Option<StateFile>,
     pub saved_dep_bindings:
         &'a HashMap<ResourceId, carina_core::resource::PersistedDestroyDependencies>,
@@ -8852,7 +8919,7 @@ pub(crate) struct ValidatedExpandRefreshAndLiftInputs<
     pub comparison_provider: &'a ProviderRouter,
     pub expansion: &'a mut E,
     pub warning_policy: DeferredForWarningPolicy,
-    pub remote_bindings: &'a carina_core::upstream_exports::AdmittedRemoteBindings,
+    pub remote_bindings: &'a LoadedUpstreamBindings,
     pub state_file: &'a Option<StateFile>,
     pub saved_dep_bindings:
         &'a HashMap<ResourceId, carina_core::resource::PersistedDestroyDependencies>,
@@ -9194,7 +9261,7 @@ pub(crate) async fn create_plan_from_parsed_with_upstream_with_ctx<
     state_file: &carina_state::ObservedStateFile,
     refresh: bool,
     progress_sink: ProgressSink,
-    remote_bindings: &carina_core::upstream_exports::AdmittedRemoteBindings,
+    remote_bindings: &LoadedUpstreamBindings,
     state_block_claims: &StateBlockClaims,
     resolved_state_block_targets: &ResolvedStateBlockTargets,
     row_request: RowRequest,
@@ -9245,7 +9312,7 @@ async fn create_plan_from_parsed_with_upstream_with_ctx_inner<
     state_file: &carina_state::ObservedStateFile,
     refresh: bool,
     progress_sink: ProgressSink,
-    remote_bindings: &carina_core::upstream_exports::AdmittedRemoteBindings,
+    remote_bindings: &LoadedUpstreamBindings,
     state_block_claims: &StateBlockClaims,
     resolved_state_block_targets: &ResolvedStateBlockTargets,
     row_request: RowRequest,
@@ -9533,7 +9600,7 @@ async fn create_plan_from_parsed_with_upstream_with_ctx_inner<
             managed_current,
             data_source_values,
             moved_origins,
-            upstream_snapshot: remote_bindings.clone(),
+            upstream_snapshot: remote_bindings.as_admitted().clone(),
             prev_explicit,
             residual_deferred_for,
             expansion_trace,
@@ -10551,7 +10618,7 @@ pub(crate) struct ReadDataSourcesInputs<'a, 'backend> {
     pub compositions: &'a [LiveComposition],
     pub data_sources: &'a [DataSource],
     managed_current: ManagedCurrentView<'a>,
-    pub remote_bindings: &'a carina_core::upstream_exports::AdmittedRemoteBindings,
+    pub remote_bindings: &'a LoadedUpstreamBindings,
     pub schemas: &'a SchemaRegistry,
     pub wait_aliases: &'a [WaitAliasSpec],
     pub saved_dep_bindings:
@@ -10684,7 +10751,7 @@ pub(crate) struct ExpandedDataSourceReadInputs<'a, 'backend> {
     pub data_sources: &'a [DataSource],
     pub managed_current: &'a HashMap<ResourceId, Current>,
     pub orphans: &'a Orphans,
-    pub remote_bindings: &'a carina_core::upstream_exports::AdmittedRemoteBindings,
+    pub remote_bindings: &'a LoadedUpstreamBindings,
     pub schemas: &'a SchemaRegistry,
     pub wait_aliases: &'a [WaitAliasSpec],
     pub saved_dep_bindings:
@@ -11154,7 +11221,7 @@ pub(crate) struct DataSourceRefreshContext<'a> {
     graph_metadata: &'a DataSourceReadGraphMetadata,
     compositions: &'a [carina_core::resource::LiveComposition],
     managed_current: ManagedCurrentView<'a>,
-    remote_bindings: &'a carina_core::upstream_exports::AdmittedRemoteBindings,
+    remote_bindings: &'a LoadedUpstreamBindings,
     schemas: &'a carina_core::schema::SchemaRegistry,
     wait_aliases: &'a [WaitAliasSpec],
     session: &'a ValidationProviderCatalog<'a>,
@@ -11192,7 +11259,7 @@ fn resolve_data_source_refs_for_refresh_from_refs(
         managed_current.orphans.unwrap_or(&Orphans::new()),
         compositions,
         data_source_bindings.data_sources(),
-        remote_bindings,
+        remote_bindings.as_admitted(),
         wait_aliases,
         graph_metadata,
     )?;
@@ -11239,7 +11306,7 @@ fn data_source_refresh_bindings_from_refs(
     compositions: &[carina_core::resource::LiveComposition],
     data_source_bindings: Phase2DataSourceBindings<'_>,
     managed_current: ManagedCurrentView<'_>,
-    remote_bindings: &carina_core::upstream_exports::AdmittedRemoteBindings,
+    remote_bindings: &LoadedUpstreamBindings,
     schemas: &carina_core::schema::SchemaRegistry,
     wait_aliases: &[WaitAliasSpec],
 ) -> ResolvedBindings {
@@ -11264,7 +11331,7 @@ fn data_source_refresh_bindings_from_refs(
                 compositions,
                 data_sources,
                 &managed_current,
-                remote_bindings,
+                remote_bindings.as_admitted(),
                 wait_aliases,
             )
         }
@@ -11273,7 +11340,7 @@ fn data_source_refresh_bindings_from_refs(
             compositions,
             &managed_current,
             values,
-            remote_bindings,
+            remote_bindings.as_admitted(),
             wait_aliases,
         ),
     }

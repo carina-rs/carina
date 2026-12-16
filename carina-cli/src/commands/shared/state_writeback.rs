@@ -39,7 +39,7 @@ use carina_state::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::commands::plan::MovedOrigins;
+use crate::commands::plan::{LoadedUpstreamBindings, MovedOrigins};
 use crate::commands::shared::incremental_state_saver::FinalStateBase;
 use crate::commands::shared::lock_heartbeat::StateLockRef;
 use crate::error::AppError;
@@ -391,6 +391,7 @@ pub(crate) struct ExportResolutionInputs<'a> {
     /// Total post-read outcomes. Apply-time reads replace their deferred
     /// entries before this reaches export resolution.
     pub data_source_values: &'a DataSourceValues,
+    pub remote_bindings: &'a LoadedUpstreamBindings,
     pub resources: &'a [Resource<
         ModuleSource,
         carina_core::resource::NoPlaceholder,
@@ -657,6 +658,7 @@ pub(crate) struct ResolveExportValuesPostApplyInput<'a, D = ()> {
     >],
     pub pre_resolve_compositions: &'a [carina_core::resource::LiveComposition],
     pub post_apply_states: &'a PostApplyStates,
+    pub remote_bindings: &'a LoadedUpstreamBindings,
     pub schemas: &'a SchemaRegistry,
     pub wait_aliases: &'a [carina_core::binding_index::WaitAliasSpec],
     pub provider_context: &'a carina_core::parser::LoadedProviderContext,
@@ -672,7 +674,6 @@ pub(crate) fn resolve_export_values_post_apply<D>(
         carina_core::validation::deferred_types::TypeCheckSession::run(
             input.provider_context,
             |session| {
-                use carina_core::binding_index::ResolvedBindings;
                 use carina_core::resolver::resolve_live_composition_refs_post_apply;
 
                 // Step 1: the post-apply state view was assembled by
@@ -703,15 +704,13 @@ pub(crate) fn resolve_export_values_post_apply<D>(
                     input.schemas,
                     input.sorted_resources,
                 );
-                let mut bindings = ResolvedBindings::post_observation_live(
-                    carina_core::binding_index::LivePreApplyInputs {
-                        managed: input.sorted_resources,
-                        compositions: &[],
-                        managed_current: &plan_input_current,
-                        data_source_values: input.post_apply_states.data_source_values(),
-                        remote_bindings: &Default::default(),
-                        wait_aliases: input.wait_aliases,
-                    },
+                let mut bindings = crate::wiring::post_observation_live_bindings(
+                    input.sorted_resources,
+                    &[],
+                    &plan_input_current,
+                    input.post_apply_states.data_source_values(),
+                    input.remote_bindings,
+                    input.wait_aliases,
                 );
 
                 // Step 4: re-resolve each composition's attributes against the
@@ -781,6 +780,12 @@ pub(crate) fn materialize_exports(
                     skipped.push(SkippedExport {
                         name: param.name.clone(),
                         reason: "unresolved interpolation".into(),
+                    });
+                }
+                Err(SerializationError::UnresolvedCoalesce { .. }) => {
+                    skipped.push(SkippedExport {
+                        name: param.name.clone(),
+                        reason: "unresolved coalesce expression".into(),
                     });
                 }
                 Err(SerializationError::UnresolvedFunctionCall { name, .. }) => {
@@ -8233,6 +8238,7 @@ mod export_writeback_tests {
             sorted_resources: &[],
             pre_resolve_compositions: &[],
             post_apply_states: &post_apply_states,
+            remote_bindings: &LoadedUpstreamBindings::for_test(Default::default()),
             schemas: &carina_core::schema::SchemaRegistry::new(),
             wait_aliases: &[],
             provider_context: &carina_core::parser::LoadedProviderContext::empty_for_test(),
@@ -8343,6 +8349,7 @@ mod export_writeback_tests {
             sorted_resources: std::slice::from_ref(&resource),
             pre_resolve_compositions: &[],
             post_apply_states: &post_apply_states,
+            remote_bindings: &LoadedUpstreamBindings::for_test(Default::default()),
             schemas: &carina_core::schema::SchemaRegistry::new(),
             wait_aliases: &[],
             provider_context: &carina_core::parser::LoadedProviderContext::empty_for_test(),
@@ -8463,6 +8470,41 @@ mod export_writeback_tests {
         assert_eq!(skipped.len(), 1);
         assert_eq!(skipped[0].name, "template");
         assert_eq!(skipped[0].reason, "unresolved interpolation");
+    }
+
+    #[test]
+    fn unresolved_coalesce_export_is_skipped_without_dropping_resolved_exports() {
+        let export_params = vec![
+            export_param(
+                "coalesced",
+                Value::Deferred(DeferredValue::Coalesce {
+                    value: Box::new(Value::Deferred(DeferredValue::ResourceRef {
+                        path: AuthoredAccessPath::new("missing", "value"),
+                    })),
+                    default: Box::new(Value::Concrete(ConcreteValue::String("fallback".into()))),
+                }),
+            ),
+            export_param(
+                "ok_export",
+                Value::Concrete(ConcreteValue::String("ok".into())),
+            ),
+        ];
+
+        let (resolved, skipped) = resolve_export_parts(&export_params);
+
+        assert_eq!(resolved.len(), 1);
+        assert_eq!(
+            resolved.get("ok_export").map(PersistedExportValue::as_json),
+            Some(&serde_json::json!("ok")),
+        );
+        assert!(!resolved.contains_key("coalesced"));
+        assert_eq!(skipped.len(), 1);
+        assert_eq!(skipped[0].name, "coalesced");
+        assert_eq!(skipped[0].reason, "unresolved coalesce expression");
+        assert_eq!(
+            render_skipped(crate::output_style::ColorMode::Plain, &skipped[0]),
+            "  ! export coalesced not written: unresolved coalesce expression",
+        );
     }
 
     #[test]
