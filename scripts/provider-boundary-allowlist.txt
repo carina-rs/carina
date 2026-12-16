@@ -10,8 +10,7 @@ carina-cli/Cargo.toml | carina-credentials-aws=2 | carina#4766 | host-side AWS c
 carina-cli/src/commands/mod.rs | aws=1 | carina#4775 | Provider-specific hints and examples
 carina-cli/src/commands/state.rs | awscc=1 | carina#4775 | Provider-specific hints and examples
 carina-cli/src/display/mod.rs | AWS=1 | carina#4775 | Provider-specific hints and examples
-carina-cli/src/error.rs | AWS=3,aws-vault=1 | carina#4762 | CLI parses the provider account-guard error text; shared token AWS is mostly account-guard
-carina-cli/src/error.rs | AWS_ACCESS_KEY_ID=1,AWS_PROFILE=2,AWS_SECRET_ACCESS_KEY=1,AWS_SESSION_TOKEN=1,AwsCredentialError=4,AwsCredentialStartupError=5,AwsCredentials=2,aws=2 | carina#4766 | host AWS credential startup errors and advice; shared tokens aws and AWS_PROFILE are also used by the account-guard parser
+carina-cli/src/error.rs | AWS=1,AWS_ACCESS_KEY_ID=1,AWS_PROFILE=1,AWS_SECRET_ACCESS_KEY=1,AWS_SESSION_TOKEN=1,AwsCredentialError=4,AwsCredentialStartupError=5,AwsCredentials=2,aws=1 | carina#4766 | host AWS credential startup errors and advice
 carina-cli/src/kms.rs | aws_credential_types=1,aws_sdk_kms=4 | carina#4759 | built-in decrypt() calls KMS from the CLI; replaced by provider-declared aws.kms.decrypt
 carina-cli/src/main.rs | aws_config=2,aws_sdk_kms=2 | carina#4759 | built-in decrypt() calls KMS from the CLI; replaced by provider-declared aws.kms.decrypt
 carina-cli/src/wiring/mod.rs | AwsCredentialError=1,AwsCredentialProvisioner=1,AwsCredentialSource=3,AwsCredentialStartupError=1,AwsCredentials=2,AwsCredentialsImportMissing=1,AwsCredentialsRequired=1,AwsSdkCredentialSource=1,CliAwsCredentialProvisioner=4,aws=4,carina_credentials_aws=1 | carina#4766 | host-side AWS credential resolution
