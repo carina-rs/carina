@@ -18,8 +18,8 @@ import sys
 import tomllib
 
 ROOT = Path.cwd()
-HIT = re.compile(r"(?<![A-Za-z])aws|Aws(?:cc)?(?![a-z])|(?<![A-Za-z])AWS|amazonaws|\bRegion\b")
-TOKEN_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.-")
+HIT = re.compile(r"(?<![A-Za-z])aws|Aws(?:cc)?(?![a-z])|(?<![A-Z])AWS|amazonaws|\bRegion\b")
+TOKEN_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-")
 RAW_STRING = re.compile(r'(?:br|cr|r)(#*)"')
 CHAR = re.compile(r"(?:b)?'(?:\\(?:u\{[0-9a-fA-F_]+\}|x[0-9a-fA-F]{2}|[^\n])|[^'\\\n])'")
 WORD = re.compile(r"(?:r#)?[A-Za-z_][A-Za-z0-9_]*")
@@ -71,10 +71,10 @@ def lex(source, language="rust"):
             index = len(source) if end < 0 else end
             blank(clean, start, index)
             continue
-        if language == "rust" and source.startswith("/*", index):
+        if language in {"rust", "wit", "pest"} and source.startswith("/*", index):
             depth, index = 1, index + 2
             while depth and index < len(source):
-                if source.startswith("/*", index):
+                if language != "pest" and source.startswith("/*", index):
                     depth += 1
                     index += 2
                 elif source.startswith("*/", index):
@@ -605,8 +605,9 @@ def read_allowlist():
             if key in path_tokens:
                 errors.append(f"{location}: duplicate allowlist token {token!r} for {filename}; a token may appear only once per path")
             path_tokens.add(key)
-            if not re.fullmatch(r"0|[1-9][0-9]*", count):
-                errors.append(f"{location}: count for token {token!r} must be a non-negative integer")
+            if not re.fullmatch(r"[1-9][0-9]*", count):
+                hint = "; remove the token instead of using zero" if count == "0" else ""
+                errors.append(f"{location}: count for token {token!r} must be a positive integer{hint}")
                 continue
             tokens[token] = int(count)
         entries.append((filename, tokens, owner, location))
@@ -624,14 +625,14 @@ try:
     for path, tokens, owner, location in entries:
         matches = {item for item in by_path[path] if item[3] in tokens}
         name = f"{location}: {path} | {','.join(tokens)}"
-        if not matches and any(tokens.values()):
+        if not matches:
             errors.append(f"stale allowlist entry {name}; remove it")
         actual_counts = Counter(item[3] for item in matches)
         for token, expected in tokens.items():
             actual = actual_counts[token]
             if actual != expected:
                 errors.append(f"allowlist count mismatch {location}: {path} | {token}: expected {expected} occurrence(s), actual {actual}")
-            if actual == 0 and expected > 0:
+            if actual == 0:
                 errors.append(f"stale allowlist token {token!r} in {name}; remove it")
         counts[owner] += len(matches)
         allowed.update(matches)

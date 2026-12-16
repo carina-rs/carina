@@ -107,24 +107,50 @@ printf 'const VALUE: &str = "aws awscc";\n' > "$fixture/host/src/lib.rs"
 assert_accepted 'a comma-separated list of literal tokens'
 
 reset_fixture
-printf 'const VALUE: &str = "aws.Region.x aws.Region.x";\n' > "$fixture/host/src/lib.rs"
-printf 'host/src/lib.rs | aws.Region.x=2,AWS=0 | carina#4765 | Region examples\n' > "$fixture/scripts/provider-boundary-allowlist.txt"
-assert_accepted 'an exact zero count for an absent token in a mixed entry'
-printf 'const VALUE: &str = "aws.Region.x AWS";\n' > "$fixture/host/src/lib.rs"
-assert_rejected 'a token swap with an unchanged entry total and a zero-count token' \
-    'host/src/lib.rs | aws.Region.x: expected 2 occurrence(s), actual 1' \
-    'host/src/lib.rs | AWS: expected 0 occurrence(s), actual 1'
-printf 'const VALUE: &str = "aws.Region.x aws.Region.x AWS";\n' > "$fixture/host/src/lib.rs"
-printf 'host/src/lib.rs | aws.Region.x=2,AWS=1 | carina#4765 | Region examples\n' > "$fixture/scripts/provider-boundary-allowlist.txt"
+printf 'const VALUE: &str = "aws aws";\n' > "$fixture/host/src/lib.rs"
+printf 'host/src/lib.rs | aws=2,AWS=0 | carina#4765 | Provider examples\n' > "$fixture/scripts/provider-boundary-allowlist.txt"
+assert_rejected 'a zero count for an absent token in a mixed entry' 'must be a positive integer' 'remove the token'
+printf 'host/src/lib.rs | aws=2 | carina#4765 | Provider examples\n' > "$fixture/scripts/provider-boundary-allowlist.txt"
+assert_accepted 'removing a dropped token from an entry'
+printf 'const VALUE: &str = "aws aws AWS";\n' > "$fixture/host/src/lib.rs"
+printf 'host/src/lib.rs | aws=2,AWS=1 | carina#4765 | Provider examples\n' > "$fixture/scripts/provider-boundary-allowlist.txt"
 assert_accepted 'distinct exact positive counts in the same entry'
-printf 'const VALUE: &str = "aws.Region.x AWS AWS";\n' > "$fixture/host/src/lib.rs"
+printf 'const VALUE: &str = "aws AWS AWS";\n' > "$fixture/host/src/lib.rs"
 assert_rejected 'a token swap while both tokens remain present and the total is unchanged' \
-    'host/src/lib.rs | aws.Region.x: expected 2 occurrence(s), actual 1' \
+    'host/src/lib.rs | aws: expected 2 occurrence(s), actual 1' \
     'host/src/lib.rs | AWS: expected 1 occurrence(s), actual 2'
 
+for target in host/src/lib.rs host/src/missing.rs host/src/unreachable.rs; do
+    reset_fixture
+    printf 'const VALUE: &str = "aws";\n' > "$fixture/host/src/unreachable.rs"
+    printf '%s | aws=0 | carina#4766 | Removed code\n' "$target" > "$fixture/scripts/provider-boundary-allowlist.txt"
+    assert_rejected "a zero-only entry for $target" 'must be a positive integer' 'remove the token'
+done
+printf 'host/src/unreachable.rs | aws=1 | carina#4766 | Unreachable code\n' > "$fixture/scripts/provider-boundary-allowlist.txt"
+assert_rejected 'a positive-count entry for an existing unscanned file' 'stale allowlist entry' 'remove it'
+
+reset_fixture
+printf 'fn f() { self.aws_message.is_some(); }\n' > "$fixture/host/src/lib.rs"
+printf 'host/src/lib.rs | aws_message=1 | carina#4768 | Provider error\n' > "$fixture/scripts/provider-boundary-allowlist.txt"
+assert_accepted 'a field access counts only the provider identifier'
+printf 'fn f() { error.aws_message.as_ref(); }\n' > "$fixture/host/src/lib.rs"
+assert_accepted 'unrelated receiver and method changes keep the same token'
+printf 'const VALUE: &str = "aws.Region.ap_northeast_1";\n' > "$fixture/host/src/lib.rs"
+printf 'host/src/lib.rs | Region=1,aws=1 | carina#4765 | Region examples\n' > "$fixture/scripts/provider-boundary-allowlist.txt"
+assert_accepted 'a dotted provider region yields separate aws and Region tokens'
+printf 'const VALUE: &str = "aws.Region.us_east_1";\n' > "$fixture/host/src/lib.rs"
+assert_accepted 'an unrelated dotted suffix keeps the same provider tokens'
+printf 'const VALUE: &str = "aws.Region.ap_northeast_1";\n' > "$fixture/host/src/lib.rs"
+: > "$fixture/scripts/provider-boundary-allowlist.txt"
+assert_rejected 'separate diagnostics for each provider identifier in a dotted name' \
+    'host/src/lib.rs:1: aws' 'host/src/lib.rs:1: Region' 'Total: 2 provider name / AWS identifier violation(s).'
 printf 'const VALUE: &str = "aws.aws";\n' > "$fixture/host/src/lib.rs"
-printf 'host/src/lib.rs | aws.aws=1 | carina#4766 | Credential wiring\n' > "$fixture/scripts/provider-boundary-allowlist.txt"
+printf 'host/src/lib.rs | aws=2 | carina#4766 | Credential wiring\n' > "$fixture/scripts/provider-boundary-allowlist.txt"
+assert_accepted 'equal provider tokens separated by a dot count twice'
+printf 'const VALUE: &str = "aws_Aws";\n' > "$fixture/host/src/lib.rs"
+printf 'host/src/lib.rs | aws_Aws=1 | carina#4766 | Credential wiring\n' > "$fixture/scripts/provider-boundary-allowlist.txt"
 assert_accepted 'multiple HIT matches within one literal token count once'
+printf 'host/src/lib.rs | aws.aws=1 | carina#4766 | Credential wiring\n' > "$fixture/scripts/provider-boundary-allowlist.txt"
 printf 'const VALUE: &str = "awsXaws";\n' > "$fixture/host/src/lib.rs"
 assert_rejected 'literal dots cannot match arbitrary characters' 'host/src/lib.rs:1: awsXaws' "stale allowlist token 'aws.aws'"
 printf 'host/src/lib.rs | aws.*=1 | carina#4766 | Credential wiring\n' > "$fixture/scripts/provider-boundary-allowlist.txt"
@@ -422,6 +448,22 @@ for inclusion in grammar include_str; do
     printf 'word = { "//aws" }\n' > "$fixture/host/src/syntax.pest"
     assert_rejected "$inclusion pest grammar keeps comment markers inside strings" \
         'host/src/syntax.pest:1: aws' 'Total: 1 provider name / AWS identifier violation(s).'
+    cat > "$fixture/host/src/syntax.pest" <<'EOF'
+/* aws
+   AWS Region
+*/ word = { "clean" } /* Aws amazonaws */
+EOF
+    assert_accepted "$inclusion pest grammar ignores multiline and inline block comments"
+    printf 'provider = { "aws" }\n' >> "$fixture/host/src/syntax.pest"
+    assert_rejected "$inclusion pest grammar scans literals after block comments with source line numbers" \
+        'host/src/syntax.pest:4: aws' 'Total: 1 provider name / AWS identifier violation(s).'
+    printf '/* aws /* this opener does not nest */\nword = { "clean" }\n' > "$fixture/host/src/syntax.pest"
+    assert_accepted "$inclusion pest block comments do not nest"
+    printf 'word = { "/*aws*/" }\n' > "$fixture/host/src/syntax.pest"
+    assert_rejected "$inclusion pest grammar keeps block comment markers inside strings" \
+        'host/src/syntax.pest:1: aws' 'Total: 1 provider name / AWS identifier violation(s).'
+    printf '/* aws\n' > "$fixture/host/src/syntax.pest"
+    assert_rejected "$inclusion pest grammar rejects an unterminated block comment" 'unterminated block comment'
     rm "$fixture/host/src/syntax.pest"
     assert_rejected "a missing $inclusion pest grammar target" "$missing_message"
 done
@@ -558,15 +600,15 @@ printf '# aws AWS Region\n' >> "$fixture/host/Cargo.toml"
 printf '// aws AWS Region\n' >> "$fixture/carina-plugin-wit/wit/world.wit"
 assert_accepted 'line, nested block and doc comments; draws/laws; chars versus lifetimes'
 printf 'const URL: &str = "https://service.amazonaws.com";\n' >> "$fixture/host/src/lib.rs"
-assert_rejected 'comment markers inside a string' 'service.amazonaws.com'
+assert_rejected 'comment markers inside a string' 'host/src/lib.rs:7: amazonaws'
 
-for token in MAX_DRAWS OUTLAWS; do
+for token in LAWS DRAWS MAX_DRAWS OUTLAWS; do
     reset_fixture
     printf 'const %s: usize = 1;\n' "$token" > "$fixture/host/src/lib.rs"
     assert_accepted "the $token identifier containing AWS after a letter"
 done
 
-for token in Region AWS_REGION MY_AWS AWS_ACCESS_KEY_ID Aws AwsCredentials AwsccProvider awscc amazonaws; do
+for token in Region AWS_REGION MY_AWS AWS_ACCESS_KEY_ID DefaultAWSConfig fromAWS ProviderAWS Aws AwsCredentials AwsccProvider awscc amazonaws; do
     reset_fixture
     printf 'struct %s;\n' "$token" > "$fixture/host/src/lib.rs"
     assert_rejected "the $token identifier" "host/src/lib.rs:1: $token"
@@ -695,6 +737,25 @@ for name in carina-provider-foo carina-provider-protocol carina-provider-resolve
 done
 
 reset_fixture
+cat >> "$fixture/carina-plugin-wit/wit/world.wit" <<'EOF'
+/* aws
+   /* Aws Region */
+   AWS
+*/ interface clean {} /* amazonaws */
+EOF
+assert_accepted 'WIT ignores nested multiline and inline block comments'
+printf 'interface aws-credentials {}\n' >> "$fixture/carina-plugin-wit/wit/world.wit"
+assert_rejected 'WIT scans identifiers after block comments with source line numbers' \
+    'carina-plugin-wit/wit/world.wit:7: aws-credentials' 'Total: 1 provider name / AWS identifier violation(s).'
+reset_fixture
+printf '@unstable(feature = "/*aws*/")\ninterface clean {}\n' >> "$fixture/carina-plugin-wit/wit/world.wit"
+assert_rejected 'WIT keeps block comment markers inside strings' \
+    'carina-plugin-wit/wit/world.wit:3: aws' 'Total: 1 provider name / AWS identifier violation(s).'
+reset_fixture
+printf '/* aws\n' >> "$fixture/carina-plugin-wit/wit/world.wit"
+assert_rejected 'WIT rejects an unterminated block comment' 'unterminated block comment'
+
+reset_fixture
 printf 'interface aws-credentials {}\n' >> "$fixture/carina-plugin-wit/wit/world.wit"
 assert_rejected 'a WIT provider identifier' 'carina-plugin-wit/wit/world.wit:3: aws-credentials'
 rm -rf "$fixture/carina-plugin-wit/wit"
@@ -737,11 +798,11 @@ for invalid in fields empty-token padded-token missing-count empty-count padded-
         empty-token) entry='host/src/lib.rs | aws=1, | carina#4766 | Credential wiring'; message='non-empty literal tokens' ;;
         padded-token) entry='host/src/lib.rs | aws=1, awscc=1 | carina#4766 | Credential wiring'; message='without surrounding whitespace' ;;
         missing-count) entry='host/src/lib.rs | aws | carina#4766 | Credential wiring'; message='tokens must use token=count' ;;
-        empty-count) entry='host/src/lib.rs | aws= | carina#4766 | Credential wiring'; message='must be a non-negative integer' ;;
-        padded-count) entry='host/src/lib.rs | aws= 1 | carina#4766 | Credential wiring'; message='must be a non-negative integer' ;;
-        negative) entry='host/src/lib.rs | aws=-1 | carina#4766 | Credential wiring'; message='must be a non-negative integer' ;;
-        fraction) entry='host/src/lib.rs | aws=1.0 | carina#4766 | Credential wiring'; message='must be a non-negative integer' ;;
-        count-text) entry='host/src/lib.rs | aws=one | carina#4766 | Credential wiring'; message='must be a non-negative integer' ;;
+        empty-count) entry='host/src/lib.rs | aws= | carina#4766 | Credential wiring'; message='must be a positive integer' ;;
+        padded-count) entry='host/src/lib.rs | aws= 1 | carina#4766 | Credential wiring'; message='must be a positive integer' ;;
+        negative) entry='host/src/lib.rs | aws=-1 | carina#4766 | Credential wiring'; message='must be a positive integer' ;;
+        fraction) entry='host/src/lib.rs | aws=1.0 | carina#4766 | Credential wiring'; message='must be a positive integer' ;;
+        count-text) entry='host/src/lib.rs | aws=one | carina#4766 | Credential wiring'; message='must be a positive integer' ;;
         owner) entry='host/src/lib.rs | aws=1 | untracked | Credential wiring'; message='invalid owner' ;;
         arbitrary-issue) entry='host/src/lib.rs | aws=1 | carina#9999 | Credential wiring'; message='invalid owner' ;;
         other-wit-issue) entry='host/src/lib.rs | aws=1 | carina-plugin-wit#48 | Credential wiring'; message='invalid owner' ;;

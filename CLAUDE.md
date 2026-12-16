@@ -480,8 +480,9 @@ changed before declaring a PR complete.
 **Host code does not name providers** (carina#4768). `scripts/check-provider-boundaries.sh`
 scans the production code of every workspace crate except providers
 (`carina-provider-*` other than protocol and resolver) and the WIT for `aws`,
-`Aws`, `AWS`, `amazonaws` and `Region`, following the module tree, path
-dependencies, `include!` and pest grammars. Test-only code (cfg-gated by
+`Aws`, `AWS`, `amazonaws` and `Region` (not inside longer words such as
+`draws` or `LAWS`), following the module tree, path dependencies, `include!`,
+`include_str!` and pest grammars. Test-only code (cfg-gated by
 `test`, `doctest`, `test-utils`, `test-shutdown`), comments, dev-dependencies,
 embedded Markdown and binary assets are not scanned. Every existing hit is
 listed in `scripts/provider-boundary-allowlist.txt` as literal tokens, each
