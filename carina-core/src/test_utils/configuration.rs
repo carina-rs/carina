@@ -104,10 +104,15 @@ impl ProviderFactory for ConfigFactory {
         session: &ProviderSession,
         _: InitializeOutcomeMint,
     ) -> BoxFuture<'_, ProviderResult<ProviderInitialization>> {
-        crate::assert_differ_eq!(
-            self.seen.lock().unwrap().last().unwrap(),
-            session.configuration().attributes()
-        );
+        {
+            let seen = self.seen.lock().unwrap();
+            let left = seen.last().unwrap();
+            let right = session.configuration().attributes();
+            assert!(
+                crate::resource::DifferEq::differ_eq(left, right),
+                "assertion `left.differ_eq(right)` failed\n  left: {left:?}\n right: {right:?}"
+            );
+        }
         self.initialized.fetch_add(1, Ordering::SeqCst);
         Box::pin(async {
             #[cfg(not(target_arch = "wasm32"))]
