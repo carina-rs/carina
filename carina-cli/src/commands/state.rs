@@ -3360,6 +3360,49 @@ mod tests {
             "backend s3 { bucket = 'state-bucket' key = 'state.json' }\n",
         )
         .unwrap();
+        std::fs::write(
+            directory.path().join("providers.crn"),
+            "provider unavailable { source = 'example.test/fixtures/unavailable' version = '^2.0.0' }\n",
+        )
+        .unwrap();
+        std::fs::write(directory.path().join("main.crn"), "let example = 'value'\n").unwrap();
+        // No provider artifact is installed. A stale provider pin makes the full
+        // loader fail before bucket selection, instead of only collecting a
+        // missing-provider diagnostic for later validation.
+        use carina_core::provider_source::{ProviderSource, RemoteSource};
+        use carina_provider_resolver::{LockEntry, LockEntryKind, LockFile};
+        let ProviderSource::Remote(RemoteSource::Registry(source)) =
+            "example.test/fixtures/unavailable".parse().unwrap()
+        else {
+            panic!("fixture must name a registry provider");
+        };
+        let mut lock = LockFile::default();
+        lock.upsert(LockEntry {
+            name: "unavailable".into(),
+            kind: LockEntryKind::Version {
+                source,
+                version: "1.0.0".into(),
+                constraint: Some("^1.0.0".into()),
+            },
+            sha256: "0".repeat(64),
+            registry: None,
+        });
+        lock.save(&directory.path().join("carina-providers.lock"))
+            .unwrap();
+        let project = carina_core::paths::ResolvedPath::new(directory.path()).unwrap();
+        let provider_error = match ProviderLoad::load_configuration(
+            &runtime,
+            &project,
+            &ProviderContext::new(carina_core::EnvironmentSnapshot::empty()),
+            &mut crate::commands::human_provider_notices(runtime.color_mode()),
+        ) {
+            Ok(_) => panic!("the fixture provider must not be loadable"),
+            Err(error) => error,
+        };
+        assert!(matches!(provider_error,
+            AppError::LockConstraint(carina_provider_resolver::LockConstraintError::ConstraintMismatch { provider, .. })
+                if provider == "unavailable"
+        ));
         // A mismatched target reaches selection without ever opening a client.
         let error = run_state_bucket_delete(&runtime, "different-bucket", true, directory.path())
             .await

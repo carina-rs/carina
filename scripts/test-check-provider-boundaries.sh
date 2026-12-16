@@ -815,7 +815,7 @@ for invalid in fields empty-token padded-token missing-count empty-count padded-
     assert_rejected "invalid allowlist $invalid" "$message"
 done
 
-for owner in carina#4759 carina#4762 carina#4763 carina#4764 carina#4765 carina#4766 carina#4775 carina-plugin-wit#47; do
+for owner in carina#4759 carina#4762 carina#4764 carina#4765 carina#4766 carina#4775 carina-plugin-wit#47; do
     reset_fixture
     printf 'const VALUE: &str = "aws";\n' > "$fixture/host/src/lib.rs"
     printf 'host/src/lib.rs | aws=1 | %s | Tracked removal\n' "$owner" > "$fixture/scripts/provider-boundary-allowlist.txt"

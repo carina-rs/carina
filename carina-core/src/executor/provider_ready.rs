@@ -718,8 +718,6 @@ impl ProviderReadyDataSource {
 pub enum ProviderPreparationError {
     #[error(transparent)]
     FinalInput(#[from] crate::validation::admission::final_input::FinalInputError),
-    #[error("input discharge failed")] // error-chain: caller-renders-sources
-    InputDischarge(#[source] super::EffectFailureKind),
     /// The complete provider input has no wire representation.
     #[error("{0}")]
     Wire(Box<ProviderWireError>),

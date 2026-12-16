@@ -5484,9 +5484,6 @@ fn plan_s3_storage_bootstrap(
                 .to_string(),
         ));
     }
-    storage
-        .check_auto_create()
-        .map_err(|disabled| AppError::Config(disabled.to_string()))?;
     Ok(storage)
 }
 
@@ -5561,41 +5558,6 @@ mod storage_readiness_tests {
     }
 
     #[tokio::test]
-    async fn state_bucket_plan_disabled_auto_create_rejects_matching_declared_resource() {
-        let directory = tempfile::tempdir().unwrap();
-        std::fs::write(
-            directory.path().join("main.crn"),
-            "provider mock {}\nmock.s3.Bucket { bucket = 'state-bucket' }\n",
-        )
-        .unwrap();
-        std::fs::write(
-            directory.path().join("backend.crn"),
-            "backend s3 { bucket = 'state-bucket' key = 'state.json' auto_create = false }\n",
-        )
-        .unwrap();
-        let project = ResolvedPath::new(directory.path()).unwrap();
-        let loaded = load_configuration_with_config(
-            &project,
-            &ProviderContext::new(carina_core::EnvironmentSnapshot::empty()),
-            &carina_core::schema::SchemaRegistry::new(),
-        )
-        .unwrap();
-        let (backend, _) = crate::test_support::missing_s3_backend(false).await;
-        assert_eq!(loaded.parsed.iter_all_resources().count(), 1);
-        let error = load_plan_storage(
-            backend.storage_readiness().await.unwrap().into_status(),
-            carina_state::ObservationStateAuthority::load(backend.as_ref()),
-            false,
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(
-            error.to_string(),
-            "Backend bucket 'state-bucket' not found and auto_create is disabled"
-        );
-    }
-
-    #[tokio::test]
     async fn storage_readiness_unavailable_stops_plan_before_state_read() {
         for migration_pending in [false, true] {
             let message = "state storage requires an external repair";
@@ -5633,26 +5595,36 @@ mod storage_readiness_tests {
 
     #[tokio::test]
     async fn storage_readiness_bootstrap_plan_preserves_auto_create_policy() {
-        for auto_create in [true, false] {
-            let storage = missing_storage(auto_create).await;
-            let result = plan_s3_storage_bootstrap(storage, false);
-            if auto_create {
-                assert_eq!(result.unwrap().settings().bucket(), "state-bucket");
-            } else {
-                let error = result.unwrap_err();
-                let AppError::Config(message) = error else {
-                    panic!("disabled auto-create must retain its configuration error")
-                };
-                assert_eq!(
-                    message,
-                    "Backend bucket 'state-bucket' not found and auto_create is disabled"
-                );
-            }
+        let storage = missing_storage(true).await;
+        assert_eq!(
+            plan_s3_storage_bootstrap(storage, false)
+                .unwrap()
+                .settings()
+                .bucket(),
+            "state-bucket"
+        );
+        for migration_pending in [false, true] {
+            let (backend, _) = crate::test_support::missing_s3_backend(false).await;
+            let error = load_plan_storage(
+                backend.storage_readiness().await.unwrap().into_status(),
+                carina_state::ObservationStateAuthority::load(backend.as_ref()),
+                migration_pending,
+            )
+            .await
+            .unwrap_err();
+            assert!(matches!(
+                &error,
+                AppError::Backend(carina_state::BackendError::AutoCreateDisabled(_))
+            ));
+            assert_eq!(
+                error.to_string(),
+                "Backend bucket 'state-bucket' not found and auto_create is disabled"
+            );
         }
     }
 
     #[tokio::test]
-    async fn storage_readiness_auto_create_environment_diagnostic_and_precedence() {
+    async fn storage_readiness_auto_create_environment_diagnostic() {
         let context = ProviderContext::new(carina_core::EnvironmentSnapshot::new([(
             "STATE_BUCKET".into(),
             "private-bucket-name".into(),
@@ -5668,24 +5640,20 @@ mod storage_readiness_tests {
             carina_state::BackendConfig::try_from(parsed.backend.as_ref().unwrap()).unwrap();
         let (backend, requests) =
             crate::test_support::missing_s3_backend_with_settings(config.as_s3().unwrap()).await;
-        let StorageReadinessStatus::Provisionable(storage) =
-            backend.storage_readiness().await.unwrap().into_status()
-        else {
-            panic!("fixture bucket must be missing")
-        };
-
-        let policy_error = plan_s3_storage_bootstrap(storage.clone(), false).unwrap_err();
-        assert!(matches!(&policy_error, AppError::Config(_)));
-        assert_eq!(
-            policy_error.to_string(),
-            "Backend bucket 'private-bucket-name' not found and auto_create is disabled"
-        );
-        let error = plan_s3_storage_bootstrap(storage.clone(), true).unwrap_err();
+        let error = load_plan_storage(
+            backend.storage_readiness().await.unwrap().into_status(),
+            carina_state::ObservationStateAuthority::load(backend.as_ref()),
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            &error,
+            AppError::Backend(carina_state::BackendError::AutoCreateDisabled(_))
+        ));
         assert_eq!(
             error.to_string(),
-            "Locked backend recorded in carina-backend.lock no longer exists. \
-                 Restore the old state backend or revert backend.crn to match the lock before \
-                 planning this migration."
+            "Backend bucket 'private-bucket-name' not found and auto_create is disabled"
         );
         assert_eq!(
             requests
@@ -5700,19 +5668,16 @@ mod storage_readiness_tests {
 
     #[tokio::test]
     async fn storage_readiness_missing_locked_backend_keeps_migration_error() {
-        for auto_create in [true, false] {
-            let error =
-                plan_s3_storage_bootstrap(missing_storage(auto_create).await, true).unwrap_err();
-            let AppError::Config(message) = error else {
-                panic!("missing locked storage must retain its configuration error")
-            };
-            assert_eq!(
-                message,
-                "Locked backend recorded in carina-backend.lock no longer exists. \
+        let error = plan_s3_storage_bootstrap(missing_storage(true).await, true).unwrap_err();
+        let AppError::Config(message) = error else {
+            panic!("missing locked storage must retain its configuration error")
+        };
+        assert_eq!(
+            message,
+            "Locked backend recorded in carina-backend.lock no longer exists. \
                      Restore the old state backend or revert backend.crn to match the lock before \
                      planning this migration."
-            );
-        }
+        );
     }
 }
 

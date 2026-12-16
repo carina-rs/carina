@@ -8604,14 +8604,14 @@ fn retained_write_only_previous_hash_cannot_prove_plaintext_equality() {
     assert!(selected.encoded.get("computed") == Some(&previous_value));
 }
 
-fn dropped_key_create_rows(secret: bool, nested: bool) -> [ResourceState; 3] {
+async fn dropped_key_create_rows(secret: bool, nested: bool) -> [ResourceState; 3] {
     use carina_core::executor::{
-        ModuleConstraintGate, ProviderPreparationContext, prepare_initial_create_for_test,
+        Applied, ExecutionCheckpointSink, ExecutionOutcome, LiveExecutionInput,
+        NoopExecutionObserver, ProviderCheckInputs, execute_live_plan_for_test,
     };
     use carina_core::provider::{
-        AppliedIdentifier, BoxFuture, HostCreateFailureKind, Observation, PendingToken,
-        ProviderError, ProviderNormalizer, ProviderResult, ReadOutcome, SavedAttrs,
-        StateTransformMap, ready_noop,
+        AppliedIdentifier, BoxFuture, Observation, PendingToken, ProviderError, ProviderNormalizer,
+        ProviderResult, ReadOutcome, SavedAttrs, StateTransformMap, ready_noop,
     };
     use carina_core::resource::ProviderResource;
 
@@ -8687,62 +8687,84 @@ fn dropped_key_create_rows(secret: bool, nested: bool) -> [ResourceState; 3] {
         .unwrap();
     let mut schemas = carina_core::schema::SchemaRegistry::new();
     schemas.insert("mock", schema.clone());
-    let mut configuration = carina_core::parser::ExpandedInferredFile::default();
-    configuration.resources.push(resource.clone()); // allow: direct — fixture test inspection
-    let graph = carina_core::resolved_graph::resolve_expanded_graph(configuration.into()).unwrap();
-    let checked = graph
-        .initial_create_plan_for_test(resource.clone(), &schemas)
-        .unwrap()
-        .check_inputs_with_types(
-            &schemas,
-            &carina_core::input_rules::InputTypeContext::empty(),
-        )
+    let graph = carina_core::resolved_graph::ExpandedBindingIndex::for_test_resources(
+        std::slice::from_ref(&resource),
+    )
+    .unwrap();
+    let mut plan = carina_core::plan::Plan::new();
+    plan.add(carina_core::effect::Effect::Create(
+        graph.resolve_resource(resource.clone(), &schemas).unwrap(),
+    ));
+    let checked = carina_core::input_rules::finalize_plan_for_test(plan)
+        .check_inputs(&schemas, &HashMap::new())
         .unwrap();
-    let bindings = carina_core::binding_index::ResolvedBindings::default();
-    let gate = ModuleConstraintGate::from_live_compositions(&[]);
     let normalizer =
         crate::provider_text_fixtures::normalizer("mock", Box::new(DroppingNormalizer));
-    let prepare = || {
-        carina_core::validation::deferred_types::with_session_for_test(
-            &carina_core::parser::LoadedProviderContext::empty_for_test(),
-            |type_checks| {
-                let context = ProviderPreparationContext::for_test(
-                    &bindings,
-                    &gate,
-                    &[],
-                    &normalizer,
-                    &schemas,
-                    type_checks,
-                );
-                ready_for_test(prepare_initial_create_for_test(&checked, &context))
-                    .expect("normalized create passes preparation")
-                    .expect("create is ready")
+    let execute = async |provider: Box<dyn carina_core::provider::Provider>| {
+        let boundary = crate::provider_text_fixtures::boundary(provider);
+        let outcome = execute_live_plan_for_test(
+            &boundary,
+            LiveExecutionInput {
+                plan: &checked,
+                provider_check_inputs: ProviderCheckInputs::Authored,
+                compositions: &[],
+                bindings: Default::default(),
+                managed_current: HashMap::new(),
+                data_source_values:
+                    carina_core::data_source_value::ExecutableDataSourceValues::empty(),
+                normalizer: &normalizer,
+                provider_configs: &carina_core::test_utils::resolved_provider_configs(&[]),
+                provider_context: carina_core::parser::ProviderContext::clone(
+                    &carina_core::parser::LoadedProviderContext::empty_for_test(),
+                ),
+                factories: &[],
+                schemas: &schemas,
+                parallelism: std::num::NonZeroUsize::new(1).unwrap(),
+                precompleted_success_count: 0,
+                checkpoint_sink: ExecutionCheckpointSink::noop(),
             },
+            &NoopExecutionObserver,
+            carina_core::shutdown::ShutdownToken::running(),
         )
+        .await;
+        let ExecutionOutcome::Completed(mut result) = outcome else {
+            panic!("fixture execution must finish");
+        };
+        result
+            .applied_states
+            .remove(&resource.id)
+            .expect("create must reach provider dispatch")
     };
-
-    let prepared = prepare();
-    let accepted = AcceptedRequest::from_create_permit_for_test(&prepared);
+    let completed_provider = create_fixture_provider("mock", |attempt| {
+        Box::pin(std::future::ready(Ok(attempt
+            .issued(
+                AppliedIdentifier::new("normalized-id").unwrap(),
+                Sent::AllRequestAttributes,
+            )
+            .succeeded(HashMap::from([(
+                "name".into(),
+                Value::Concrete(ConcreteValue::String("retained".into())),
+            )])))))
+    });
+    let Applied::Complete {
+        state: observed,
+        request: accepted,
+    } = execute(Box::new(completed_provider)).await
+    else {
+        panic!("fixture must complete its create");
+    };
     assert!(
         accepted
             .resolved_desired_attributes()
             .values()
             .contains_key("dropped")
     );
-    assert!(
-        !prepared
-            .request()
-            .resource()
-            .attributes
-            .contains_key("dropped")
-    );
     assert!(accepted.sent_attributes().contains("name"));
     assert!(!accepted.sent_attributes().contains("dropped"));
-    // Row builders receive the normalized request. The prepared writeback
-    // retains the dropped key for secret protection, but it is not send evidence.
-    let transport = prepared.request().resource().as_inner().clone();
-    let observed = State::existing(transport.id.clone(), transport.attributes.clone())
-        .with_identifier("normalized-id");
+    // Row builders consume the normalized desired inputs, while the execution
+    // receipt retains original values for writeback without treating them as sent.
+    let mut transport = resource.clone();
+    transport.attributes.shift_remove("dropped");
     let pending_provider = create_fixture_provider("mock", |attempt| {
         Box::pin(std::future::ready(Err(attempt
             .pending(
@@ -8752,15 +8774,10 @@ fn dropped_key_create_rows(secret: bool, nested: bool) -> [ResourceState; 3] {
             )
             .preserve(ProviderError::internal("create remains in flight")))))
     });
-    let boundary = crate::provider_text_fixtures::boundary(Box::new(pending_provider));
-    let (create, _cancellation) = carina_core::executor::dispatch_create(&boundary, prepared);
-    let Err(failure) = ready_for_test(create) else {
-        panic!("fixture must return an in-flight create");
-    };
-    let HostCreateFailureKind::InFlight { pending, .. } = failure.into_kind() else {
+    let Applied::CreateInFlight(pending) = execute(Box::new(pending_provider)).await else {
         panic!("fixture must retain its continuation");
     };
-    let observed_id = transport.id.clone();
+    let observed_id = resource.id.clone();
     let identified_provider = create_fixture_provider("mock", move |attempt| {
         Box::pin(std::future::ready(Err(attempt
             .issued(
@@ -8772,15 +8789,10 @@ fn dropped_key_create_rows(secret: bool, nested: bool) -> [ResourceState; 3] {
                 ProviderError::internal("create observation failed"),
             ))))
     });
-    let boundary = crate::provider_text_fixtures::boundary(Box::new(identified_provider));
-    let (create, _cancellation) = carina_core::executor::dispatch_create(&boundary, prepare());
-    let Err(failure) = ready_for_test(create) else {
-        panic!("fixture must return an identified failure");
-    };
-    let HostCreateFailureKind::IdentifierReported { identified, .. } = failure.into_kind() else {
+    let Applied::Observed(identified) = execute(Box::new(identified_provider)).await else {
         panic!("fixture must retain its identifier");
     };
-    let resource = transport;
+    let resource = graph.resolve_resource(transport, &schemas).unwrap();
     let in_flight = ResourceState::from_in_flight(
         &resource,
         &pending,
@@ -8811,12 +8823,12 @@ fn dropped_key_create_rows(secret: bool, nested: bool) -> [ResourceState; 3] {
     [in_flight, identified, applied]
 }
 
-#[test]
-fn create_rows_agree_on_sent_membership_after_normalizer_drops_attribute() {
+#[tokio::test]
+async fn create_rows_agree_on_sent_membership_after_normalizer_drops_attribute() {
     let mut failures = Vec::new();
     for secret in [false, true] {
         for nested in [false, true] {
-            let [in_flight, identified, applied] = dropped_key_create_rows(secret, nested);
+            let [in_flight, identified, applied] = dropped_key_create_rows(secret, nested).await;
             assert_explicit_struct_keys(
                 &applied.stored_explicit.authored_for_assertion(),
                 &["name"],

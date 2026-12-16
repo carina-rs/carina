@@ -342,51 +342,6 @@ pub struct ExpandedBindingIndex {
     upstream_bindings: HashSet<AbsoluteBindingAddress>,
 }
 
-/// A test create plan resolved against its own graph.
-/// The graph remains private through input admission and scheduling.
-#[cfg(any(test, feature = "test-utils"))]
-#[derive(Debug)]
-pub struct ResolvedInitialCreatePlan {
-    graph: ExpandedBindingIndex,
-    plan: crate::input_rules::FinalizedPlan,
-}
-
-/// Input-checked test create retaining the graph that resolved its target.
-///
-/// The readiness graph cannot be replaced after admission:
-///
-/// ```compile_fail,E0616
-/// use carina_core::resolved_graph::{InputCheckedInitialCreatePlan, ExpandedBindingIndex};
-/// fn swap_graph(plan: &mut InputCheckedInitialCreatePlan, other: ExpandedBindingIndex) {
-///     plan.graph = other;
-/// }
-/// ```
-#[cfg(any(test, feature = "test-utils"))]
-#[derive(Debug)]
-pub struct InputCheckedInitialCreatePlan {
-    pub(crate) graph: ExpandedBindingIndex,
-    pub(crate) checked: crate::input_rules::InputCheckedPlan,
-}
-
-#[cfg(any(test, feature = "test-utils"))]
-impl ResolvedInitialCreatePlan {
-    /// Admit the resolved effects and retain their input obligations together
-    /// with the graph that will judge readiness at dispatch.
-    pub fn check_inputs_with_types(
-        self,
-        schemas: &SchemaRegistry,
-        types: &crate::input_rules::InputTypeContext,
-    ) -> Result<InputCheckedInitialCreatePlan, crate::input_rules::InputAdmissionFailure> {
-        let checked = self
-            .plan
-            .check_inputs_with_types(schemas, &HashMap::new(), types)?;
-        Ok(InputCheckedInitialCreatePlan {
-            graph: self.graph,
-            checked,
-        })
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ResolvedHandleTarget {
     id: ResolvedResourceId,
@@ -564,44 +519,6 @@ fn rewrite_handle_output_refs<P: PlaceholderKind>(
 }
 
 impl ExpandedBindingIndex {
-    #[cfg(any(test, feature = "test-utils"))]
-    #[doc(hidden)]
-    pub fn initial_create_plan_for_test(
-        &self,
-        resource: Resource,
-        schemas: &SchemaRegistry,
-    ) -> Result<ResolvedInitialCreatePlan, ExpandedGraphResolutionError> {
-        self.initial_create_plan(resource, schemas)
-    }
-
-    /// Resolve and finalize one test create, retaining this exact graph
-    /// for the executor's dependency-ready release. No resolved plan can be
-    /// attached by the caller after this transition.
-    #[cfg(any(test, feature = "test-utils"))]
-    pub(crate) fn initial_create_plan(
-        &self,
-        resource: Resource,
-        schemas: &SchemaRegistry,
-    ) -> Result<ResolvedInitialCreatePlan, ExpandedGraphResolutionError> {
-        let target = self.resolve_resource(resource, schemas)?;
-        let mut plan = crate::plan::Plan::new();
-        plan.add(crate::effect::Effect::Create(target));
-        Ok(ResolvedInitialCreatePlan {
-            graph: self.clone(),
-            plan: crate::input_rules::FinalizedPlan::new(plan),
-        })
-    }
-
-    /// Declared inputs outside a subset plan remain known graph targets. This
-    /// catalog never removes edges to endpoints present in that plan.
-    pub(crate) fn scheduler_target_ids(&self) -> impl Iterator<Item = &ResolvedResourceId> {
-        self.targets
-            .bindings
-            .values()
-            .chain(self.targets.identities.values().flatten())
-            .map(ExpandedTarget::id)
-    }
-
     fn managed_target(
         &self,
         reference: &AbsoluteBindingAddress,
@@ -3114,35 +3031,6 @@ mod tests {
             .unwrap();
         assert_eq!(
             dependencies.iter().cloned().collect::<HashSet<_>>(),
-            expected
-        );
-    }
-
-    #[test]
-    fn scheduler_target_catalog_preserves_managed_identity_precedence_for_unbound_rows() {
-        let mut resources = Vec::new();
-        let mut expected = HashSet::new();
-        for resource_type in ["test.First", "test.Second"] {
-            let resource = Resource::with_provider("mock", resource_type, "shared", None);
-            expected.insert(ResolvedResourceId::new(resource.id.clone()));
-            resources.push(resource);
-        }
-        let mut parsed =
-            crate::parser::ExpandedInferredFile::default().with_resources_for_test(resources);
-        let unbound = DataSource::with_provider("mock", "test.Unbound", "shared", None);
-        let mut bound = DataSource::with_provider("mock", "test.Bound", "shared", None);
-        bound.binding = Some(absolute("lookup"));
-        let distinct = DataSource::with_provider("mock", "test.Distinct", "distinct", None);
-        expected.insert(ResolvedResourceId::new(bound.id.clone()));
-        expected.insert(ResolvedResourceId::new(distinct.id.clone()));
-        parsed.data_sources.extend([unbound, bound, distinct]);
-
-        let (_, index) = resolve_expanded_graph(parsed.into()).unwrap().into_parts();
-        assert_eq!(
-            index
-                .scheduler_target_ids()
-                .cloned()
-                .collect::<HashSet<_>>(),
             expected
         );
     }

@@ -2493,53 +2493,6 @@ mod tests {
         .await
     }
 
-    #[test]
-    fn round2_input_discharge_cli_wrappers_render_diagnostics_once() {
-        let preparation = carina_core::executor::ProviderPreparationError::InputDischarge(
-            carina_core::executor::EffectFailureKind::UnresolvedInputRule {
-                path: carina_core::schema::InputPath::new("name").unwrap().into(),
-                code: carina_core::schema::InputRuleCode::new("test.name.not_ipv4").unwrap(),
-            },
-        );
-        let error = AppError::from_resource_preparation(
-            ResourceId::with_identity("test", "example"),
-            preparation,
-        );
-        let rendered = format_error_with_source_chain(&error);
-        assert_eq!(
-            rendered.matches("test.name.not_ipv4").count(),
-            1,
-            "{rendered}"
-        );
-        assert!(rendered.contains("could not be discharged"), "{rendered}");
-    }
-
-    #[test]
-    fn round3_input_discharge_cli_wrappers_expose_typed_sources() {
-        use carina_core::executor::{EffectFailureKind, ProviderPreparationError};
-        let preparation =
-            ProviderPreparationError::InputDischarge(EffectFailureKind::UnresolvedInputRule {
-                path: carina_core::schema::InputPath::new("name").unwrap().into(),
-                code: carina_core::schema::InputRuleCode::new("test.name.not_ipv4").unwrap(),
-            });
-        let error = AppError::from_resource_preparation(
-            ResourceId::with_identity("test", "example"),
-            preparation,
-        );
-        assert!(!error.to_string().contains("test.name.not_ipv4"));
-        let source = std::error::Error::source(&error).expect("wrapper exposes preparation source");
-        assert!(matches!(
-            source.downcast_ref::<ProviderPreparationError>(),
-            Some(ProviderPreparationError::InputDischarge(_))
-        ));
-        assert!(matches!(
-            source
-                .source()
-                .and_then(|source| source.downcast_ref::<EffectFailureKind>()),
-            Some(EffectFailureKind::UnresolvedInputRule { .. })
-        ));
-    }
-
     fn dependency_analysis_failure() -> carina_core::effect::deps::DependencyAnalysisFailure {
         use carina_core::effect::deps::{ScheduleInputs, build_effect_dependency_analysis};
         use carina_core::effect::{Effect, EffectGeneration};

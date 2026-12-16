@@ -40,9 +40,6 @@ pub use delete::{
 pub use import::{ImportOutcome, execute_import};
 pub use input_discharge::{DeletePermit, PreparedCreateWriteback, PreparedWrite};
 pub use parallel::classify_stalled_effects;
-#[cfg(any(test, feature = "test-utils"))]
-#[doc(hidden)]
-pub use scheduler::prepare_initial_create_for_test;
 pub use wait::StartMarker;
 
 pub use crate::data_source_value::UnresolvedDataSourceInput;

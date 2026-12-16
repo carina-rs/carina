@@ -129,6 +129,17 @@ async fn state_bucket_apply_bootstrap_without_provider_preserves_multifile_confi
         .send()
         .await
         .unwrap();
+    let response = client
+        .get_public_access_block()
+        .bucket("state-bucket")
+        .send()
+        .await
+        .unwrap();
+    let block = response.public_access_block_configuration().unwrap();
+    assert_eq!(block.block_public_acls(), Some(true));
+    assert_eq!(block.block_public_policy(), Some(true));
+    assert_eq!(block.ignore_public_acls(), Some(true));
+    assert_eq!(block.restrict_public_buckets(), Some(true));
     assert_eq!(
         std::fs::read(temp.path().join("backend.crn")).unwrap(),
         authored.as_bytes()
@@ -195,7 +206,10 @@ async fn state_bucket_apply_bootstrap_disabled_rejects_missing_bucket() {
     let error = prepare_apply_storage(&runtime, backend.as_ref(), &shutdown)
         .await
         .unwrap_err();
-    assert!(matches!(&error, AppError::Config(_)));
+    assert!(matches!(
+        &error,
+        AppError::Backend(carina_state::BackendError::AutoCreateDisabled(_))
+    ));
     assert_eq!(
         error.to_string(),
         "Backend bucket 'state-bucket' not found and auto_create is disabled"

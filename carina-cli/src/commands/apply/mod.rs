@@ -1819,9 +1819,7 @@ async fn prepare_apply_storage(
                 .yellow(color_mode)
                 .bold(color_mode)
         );
-        let auto_create = bootstrap
-            .auto_create()
-            .map_err(|disabled| AppError::Config(disabled.to_string()))?;
+        let auto_create = bootstrap.auto_create();
         println!(
             "Auto-creating state bucket: {}",
             bucket_name.cyan(color_mode)

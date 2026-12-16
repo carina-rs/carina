@@ -124,7 +124,7 @@ Each resource object has these fields:
 | `identity` | Stable Carina resource identity stored in state. |
 | `provider` | Provider name, such as `awscc`. |
 | `resource_type` | Provider resource type, such as `ec2.Vpc`. |
-| `protected` | Whether Carina protects the resource from deletion. |
+| `protected` | Legacy field kept for state-file compatibility; ignored. |
 | `current` | Current-generation status, identifier, and attributes. |
 | `deposed` | One object per older replacement generation still pending deletion. Each object contains its provider-side `identifier`. |
 

@@ -166,19 +166,9 @@ impl S3BootstrapInfo {
     pub fn settings(&self) -> &S3BackendSettings {
         &self.settings
     }
-
-    /// Check the policy for a read-only bootstrap preview, without granting
-    /// storage-creation authority.
-    pub fn check_auto_create(&self) -> Result<(), S3AutoCreateDisabled> {
-        if self.settings.auto_create() {
-            Ok(())
-        } else {
-            Err(S3AutoCreateDisabled::new(&self.settings))
-        }
-    }
 }
 
-/// Missing S3 storage whose automatic creation requires the backend policy.
+/// Missing S3 storage whose backend policy permits automatic creation.
 pub struct S3Bootstrap {
     client: Client,
     region: String,
@@ -233,9 +223,8 @@ impl S3Bootstrap {
     }
 
     /// Consume bootstrap metadata to authorize automatic bucket creation.
-    pub fn auto_create(self) -> Result<S3AutoCreate, S3AutoCreateDisabled> {
-        self.info.check_auto_create()?;
-        Ok(S3AutoCreate { bootstrap: self })
+    pub fn auto_create(self) -> S3AutoCreate {
+        S3AutoCreate { bootstrap: self }
     }
 }
 
@@ -363,16 +352,12 @@ impl S3Backend {
         use aws_sdk_s3::types::{Delete, ObjectIdentifier};
 
         let bucket = self.settings.bucket();
-        let mut key_marker = None;
-        let mut version_id_marker = None;
         loop {
             let page = self
                 .client
                 .list_object_versions()
                 .bucket(bucket)
                 .max_keys(1000)
-                .set_key_marker(key_marker)
-                .set_version_id_marker(version_id_marker)
                 .send()
                 .await
                 .map_err(|error| {
@@ -401,6 +386,9 @@ impl S3Backend {
                         })
                 })
                 .collect::<BackendResult<Vec<_>>>()?;
+            if objects.is_empty() {
+                break;
+            }
             for batch in objects.chunks(1000) {
                 let delete = Delete::builder()
                     .set_objects(Some(batch.to_vec()))
@@ -435,11 +423,6 @@ impl S3Backend {
                     return Err(BackendError::Aws(Box::new(error)));
                 }
             }
-            if page.is_truncated() != Some(true) {
-                break;
-            }
-            key_marker = page.next_key_marker().map(str::to_owned);
-            version_id_marker = page.next_version_id_marker().map(str::to_owned);
         }
         self.client
             .delete_bucket()
@@ -961,7 +944,6 @@ impl S3Backend {
     pub(super) async fn create_bucket(&self) -> BackendResult<()> {
         S3Bootstrap::new(self)
             .auto_create()
-            .map_err(|error| BackendError::configuration(error.to_string()))?
             .create(&carina_core::shutdown::testing::cleanup_section())
             .await
     }
@@ -1198,11 +1180,15 @@ impl StateBackend for S3Backend {
             Ok(_) => Ok(StorageReadiness::Ready),
             Err(err) => {
                 if is_missing_head_bucket_response(&err) {
-                    // Missing S3 storage remains provisionable even when
-                    // auto-create is disabled: an authored bucket resource
-                    // may still be created by the provider. The CLI applies
-                    // that policy after checking for a matching declaration.
-                    Ok(StorageReadiness::Provisionable(S3Bootstrap::new(self)))
+                    if self.settings.auto_create() {
+                        Ok(StorageReadiness::Provisionable(S3Bootstrap::new(self)))
+                    } else {
+                        Ok(StorageReadiness::Unavailable(
+                            crate::StorageUnavailable::new(
+                                S3AutoCreateDisabled::new(&self.settings).into(),
+                            ),
+                        ))
+                    }
                 } else {
                     Err(BackendError::Aws(Box::new(
                         AwsError::from_sdk_error("s3.HeadBucket", err)

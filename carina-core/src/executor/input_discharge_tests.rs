@@ -299,98 +299,52 @@ struct ChangingNormalizer {
     first: &'static str,
 }
 
-async fn round2_initial_create_after_normalization(
-    retain_runtime_rule: bool,
-) -> Result<Option<crate::replacement::CreatePermit>, ProviderPreparationError> {
+#[tokio::test]
+async fn input_discharge_create_retains_original_obligations_after_normalization() {
     let admission_schemas = schemas(InputRuleScope::CreateOnly);
-    let resource = Resource::new("test", "consumer").with_attribute("name", string("valid-name"));
-    let mut parsed = crate::parser::ExpandedInferredFile::default();
-    parsed.resources.push(resource.clone()); // allow: direct — fixture test inspection
-    let graph = crate::resolved_graph::resolve_expanded_graph(parsed.into()).unwrap();
-    let checked = graph
-        .initial_create_plan(resource, &admission_schemas)
-        .unwrap()
-        .check_inputs_with_types(
-            &admission_schemas,
-            &crate::input_rules::InputTypeContext::empty(),
-        )
+    let resource = resolved_fixture_resources(vec![
+        Resource::new("test", "consumer").with_attribute("name", string("valid-name")),
+    ])
+    .remove(0);
+    let mut plan = Plan::new();
+    plan.add(Effect::Create(resource));
+    let checked = FinalizedPlan::new(plan)
+        .check_inputs(&admission_schemas, &HashMap::new())
         .unwrap();
-    let mut runtime_schemas = admission_schemas;
-    if !retain_runtime_rule {
-        // Discharge must retain the admitted declarations, even when the
-        // provider-preparation catalog has no input rules for this resource.
-        runtime_schemas.insert(
-            "",
-            PatternResourceSchema::new("test")
-                .attribute(
-                    PatternAttributeSchema::optional("name", PatternAttributeType::string())
-                        .build(),
-                )
-                .validate()
-                .unwrap(),
-        );
-    }
-    let bindings = ResolvedBindings::default();
-    let gate = ModuleConstraintGate::from_live_compositions(&[]);
+    // Provider preparation may use a catalog without the admitted input rule.
+    let mut runtime_schemas = SchemaRegistry::new();
+    runtime_schemas.insert(
+        "",
+        PatternResourceSchema::new("test")
+            .attribute(
+                PatternAttributeSchema::optional("name", PatternAttributeType::string()).build(),
+            )
+            .validate()
+            .unwrap(),
+    );
+    let provider = MockProvider::new();
     let normalizer = ChangingNormalizer {
         calls: AtomicUsize::new(0),
         first: "192.168.1.1",
     };
-    crate::validation::deferred_types::with_session_for_test_async(
-        &crate::parser::LoadedProviderContext::empty_for_test(),
-        async |session| {
-            let host_normalizer = crate::provider::ConfiguredNormalizer::fixture(&normalizer);
-            let context = ProviderPreparationContext::for_test(
-                &bindings,
-                &gate,
-                &[],
-                &host_normalizer,
-                &runtime_schemas,
-                session,
-            );
-            prepare_initial_create_for_test(&checked, &context).await
-        },
+    let (result, events) = run_checked(
+        &provider,
+        checked,
+        &runtime_schemas,
+        HashMap::new(),
+        Default::default(),
+        &normalizer,
+        &[],
     )
-    .await
-}
-
-#[tokio::test]
-async fn round2_initial_create_discharges_the_original_plan_obligations() {
-    let result = round2_initial_create_after_normalization(false).await;
+    .await;
+    assert_eq!(result.failure_count(), 1, "{events:?}");
     assert!(
-        matches!(result, Err(ProviderPreparationError::InputDischarge(EffectFailureKind::InputRule { ref violation, .. })) if violation.code().as_str() == "test.name.not_ipv4"),
-        "the original admitted rule must reject the normalized request: {result:?}"
+        matches!(result.failures()[0].kind(), EffectFailureKind::InputRule { violation }
+        if violation.code().as_str() == "test.name.not_ipv4")
     );
-}
-
-#[tokio::test]
-async fn round2_initial_create_discharge_exposes_its_error_source() {
-    let error = round2_initial_create_after_normalization(true)
-        .await
-        .unwrap_err();
-    let source = std::error::Error::source(&error)
-        .expect("provider preparation must expose its input failure source");
-    assert!(matches!(
-        source.downcast_ref::<EffectFailureKind>(),
-        Some(EffectFailureKind::InputRule { .. })
-    ));
-    assert!(
-        source.to_string().contains("test.name.not_ipv4"),
-        "{source}"
-    );
-}
-
-#[tokio::test]
-async fn round2_initial_create_discharge_renders_diagnostics_on_the_generic_error_path() {
-    let error = round2_initial_create_after_normalization(true)
-        .await
-        .unwrap_err();
-    let mut rendered = error.to_string();
-    let mut source = std::error::Error::source(&error);
-    while let Some(error) = source {
-        rendered.push_str(&format!("\n{error}"));
-        source = error.source();
-    }
+    assert!(provider.calls().is_empty());
+    let error = result.failures()[0].kind();
+    let rendered = error.to_string();
     assert!(rendered.contains("test.name.not_ipv4"), "{rendered}");
     assert!(rendered.contains("name"), "{rendered}");
     assert!(!rendered.contains("192.168.1.1"), "{rendered}");
@@ -600,6 +554,21 @@ async fn run_with_configs(
     let checked = FinalizedPlan::new(plan)
         .check_inputs(schemas, &current)
         .unwrap();
+    run_checked(
+        provider, checked, schemas, current, bindings, normalizer, configs,
+    )
+    .await
+}
+
+async fn run_checked(
+    provider: &MockProvider,
+    checked: crate::input_rules::InputCheckedPlan,
+    schemas: &SchemaRegistry,
+    current: HashMap<ResourceId, Current>,
+    bindings: ResolvedBindings,
+    normalizer: &dyn crate::provider::ProviderNormalizer,
+    configs: &[crate::parser::ExpandedProviderConfig],
+) -> (ExecutionResult, Vec<String>) {
     let mut origins = HashMap::from([(
         ResolvedResourceId::new(source().id.clone()),
         UnresolvedResource::from_pre_resolve(source()),
@@ -2216,65 +2185,53 @@ async fn conditional_rules_recheck_normalized_guards_at_create_and_update_dispat
     }
 }
 
-async fn prepared_pending_prefix_initial_create() -> crate::replacement::CreatePermit {
-    let schemas = schemas(InputRuleScope::CreateOnly);
+fn pending_prefix_resource() -> Resource {
     let pending: Value = serde_json::from_value(serde_json::json!({
         "Unknown": { "PendingPrefixName": { "prefix": "a-" } }
     }))
     .unwrap();
     let mut resource = Resource::new("test", "consumer").with_attribute("name", pending);
     resource.prefixes.insert("name".into(), "a-".into());
-    let mut parsed = crate::parser::ExpandedInferredFile::default();
-    parsed.resources.push(resource.clone()); // allow: direct — fixture test inspection
-    let graph = crate::resolved_graph::resolve_expanded_graph(parsed.into()).unwrap();
-    let checked = graph
-        .initial_create_plan(resource, &schemas)
-        .unwrap()
-        .check_inputs_with_types(&schemas, &crate::input_rules::InputTypeContext::empty())
-        .unwrap();
-    let bindings = ResolvedBindings::default();
-    let gate = ModuleConstraintGate::from_live_compositions(&[]);
-    crate::validation::deferred_types::with_session_for_test_async(
-        &crate::parser::LoadedProviderContext::empty_for_test(),
-        async |session| {
-            let host = crate::provider::ConfiguredNormalizer::fixture(&NoopNormalizer);
-            let context = ProviderPreparationContext::for_test(
-                &bindings,
-                &gate,
-                &[],
-                &host,
-                &schemas,
-                session,
-            );
-            let permit = prepare_initial_create_for_test(&checked, &context)
-                .await
-                .unwrap()
-                .unwrap();
-            let Value::Concrete(ConcreteValue::String(name)) = permit
-                .request()
-                .resource()
-                .as_resource()
-                .get_attr("name")
-                .unwrap()
-            else {
-                panic!("provider request must contain a concrete name");
-            };
-            assert!(name.expose_plaintext().starts_with("a-"));
-            assert_eq!(name.expose_plaintext().len(), 10);
-            permit
-        },
-    )
-    .await
+    resource
 }
 
 #[tokio::test]
 async fn pending_prefix_initial_create_is_materialized_before_input_discharge() {
-    prepared_pending_prefix_initial_create().await;
+    let schemas = schemas(InputRuleScope::CreateOnly);
+    let resource = resolved_fixture_resources(vec![pending_prefix_resource()]).remove(0);
+    let provider = MockProvider::new();
+    provider.push_create(Ok(ok_state(&resource.id)));
+    let mut plan = Plan::new();
+    plan.add(Effect::Create(resource));
+    let (result, events) = run(
+        &provider,
+        plan,
+        &schemas,
+        HashMap::new(),
+        Default::default(),
+        &NoopNormalizer,
+    )
+    .await;
+    assert_eq!(
+        (result.success_count, result.failure_count()),
+        (1, 0),
+        "{events:?}"
+    );
+    let resources = provider.captured_create_resources();
+    let Value::Concrete(ConcreteValue::String(name)) = resources[0].get_attr("name").unwrap()
+    else {
+        panic!("provider request must contain a concrete name");
+    };
+    assert!(name.expose_plaintext().starts_with("a-"));
+    assert_eq!(name.expose_plaintext().len(), 10);
 }
 
 #[tokio::test]
 async fn prefix_request_retry_and_resume_reuse_value() {
-    let permit = prepared_pending_prefix_initial_create().await;
+    let permit = crate::test_utils::prepared_write::create_permit_with_schemas(
+        &pending_prefix_resource(),
+        &schemas(InputRuleScope::CreateOnly),
+    );
     let original = permit
         .request()
         .resource()

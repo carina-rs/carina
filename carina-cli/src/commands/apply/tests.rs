@@ -9823,12 +9823,14 @@ fn saved_plan_reloaded_resolved_data_source_retains_folded_module_dependency() {
 #[tokio::test]
 async fn auto_create_backend_bucket_disabled_policy_keeps_configuration_error() {
     let (backend, requests) = crate::test_support::missing_s3_backend(false).await;
-    let StorageReadiness::Provisionable(bootstrap) = backend.storage_readiness().await.unwrap()
-    else {
-        panic!("fixture bucket must be missing")
-    };
-
-    let error = bootstrap.auto_create().unwrap_err();
+    let runtime = crate::test_support::TestCommandRuntime::new();
+    let error = prepare_apply_storage(&runtime, backend.as_ref(), &ShutdownToken::running())
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        &error,
+        AppError::Backend(carina_state::BackendError::AutoCreateDisabled(_))
+    ));
     assert_eq!(
         error.to_string(),
         "Backend bucket 'state-bucket' not found and auto_create is disabled"
@@ -9860,13 +9862,14 @@ async fn auto_create_backend_bucket_apply_shows_env_bucket_like_plan() {
     let config = carina_state::BackendConfig::try_from(parsed.backend.as_ref().unwrap()).unwrap();
     let (backend, requests) =
         crate::test_support::missing_s3_backend_with_settings(config.as_s3().unwrap()).await;
-    let StorageReadiness::Provisionable(bootstrap) = backend.storage_readiness().await.unwrap()
-    else {
-        panic!("fixture bucket must be missing")
-    };
-
-    let error = bootstrap.auto_create().unwrap_err();
-    // The disabled-policy message is shared with plan, including the ordinary env() value.
+    let runtime = crate::test_support::TestCommandRuntime::new();
+    let error = prepare_apply_storage(&runtime, backend.as_ref(), &ShutdownToken::running())
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        &error,
+        AppError::Backend(carina_state::BackendError::AutoCreateDisabled(_))
+    ));
     assert_eq!(
         error.to_string(),
         "Backend bucket 'private-bucket-name' not found and auto_create is disabled"
@@ -9904,7 +9907,7 @@ async fn auto_create_backend_bucket_does_not_require_provider_schema() {
         StorageReadiness::Provisionable(bootstrap) => bootstrap,
         StorageReadiness::Unavailable(error) => panic!("S3 storage must be provisionable: {error}"),
     };
-    let auto_create = bootstrap.auto_create().unwrap();
+    let auto_create = bootstrap.auto_create();
     auto_create
         .create(&carina_core::shutdown::testing::cleanup_section())
         .await
@@ -9947,7 +9950,6 @@ async fn auto_create_backend_bucket_is_outside_provider_input_admission() {
     };
     bootstrap
         .auto_create()
-        .unwrap()
         .create(&carina_core::shutdown::testing::cleanup_section())
         .await
         .unwrap();

@@ -385,6 +385,15 @@ async fn provisionable_storage(backend: &S3Backend) -> crate::S3Bootstrap {
     }
 }
 
+async fn unavailable_storage(backend: &S3Backend) -> BackendError {
+    let crate::StorageReadiness::Unavailable(unavailable) =
+        backend.storage_readiness().await.unwrap()
+    else {
+        panic!("missing storage with auto-create disabled must be unavailable")
+    };
+    unavailable.into_error()
+}
+
 #[tokio::test]
 async fn storage_readiness_is_ready_for_existing_s3_bucket() {
     let backend = mock_backend().await;
@@ -427,12 +436,11 @@ async fn storage_readiness_missing_s3_bucket_with_auto_create_off() {
         false,
         false,
     );
-    let bootstrap = provisionable_storage(&backend).await;
-    let storage = bootstrap.info();
-
-    assert!(!storage.settings().auto_create());
-    assert_eq!(storage.settings().bucket(), TEST_BUCKET);
-    let error = bootstrap.auto_create().unwrap_err();
+    let error = unavailable_storage(&backend).await;
+    assert!(
+        matches!(&error, BackendError::AutoCreateDisabled(_)),
+        "disabled auto-create must retain its typed reason"
+    );
     assert_eq!(
         error.to_string(),
         format!("Backend bucket '{TEST_BUCKET}' not found and auto_create is disabled")
@@ -487,7 +495,6 @@ async fn storage_readiness_capability_creates_bucket_with_public_access_blocked(
     provisionable_storage(&backend)
         .await
         .auto_create()
-        .unwrap()
         .create(&carina_core::shutdown::testing::cleanup_section())
         .await
         .unwrap();
@@ -512,10 +519,8 @@ async fn storage_readiness_url_origin_cannot_auto_create() {
         crate::S3BackendSettings::from_url_parts(TEST_BUCKET.into(), TEST_KEY.into()).unwrap();
     let backend = S3Backend::from_client(client.clone(), &settings, TEST_REGION.into());
 
-    let bootstrap = provisionable_storage(&backend).await;
-    assert_eq!(bootstrap.info().settings(), &settings);
     assert_eq!(
-        bootstrap.auto_create().unwrap_err().to_string(),
+        unavailable_storage(&backend).await.to_string(),
         format!("Backend bucket '{TEST_BUCKET}' not found and auto_create is disabled")
     );
     assert!(
@@ -543,18 +548,8 @@ async fn storage_readiness_auto_create_diagnostic_shows_environment_bucket() {
     carina_core::parser::resolve_resource_refs_with_config(&mut parsed, &context).unwrap();
     let config = crate::BackendConfig::try_from(parsed.backend.as_ref().unwrap()).unwrap();
     let backend = S3Backend::from_client(client, config.as_s3().unwrap(), TEST_REGION.into());
-    let bootstrap = provisionable_storage(&backend).await;
-
     assert_eq!(
-        bootstrap
-            .info()
-            .check_auto_create()
-            .unwrap_err()
-            .to_string(),
-        format!("Backend bucket '{TEST_BUCKET}' not found and auto_create is disabled")
-    );
-    assert_eq!(
-        bootstrap.auto_create().unwrap_err().to_string(),
+        unavailable_storage(&backend).await.to_string(),
         format!("Backend bucket '{TEST_BUCKET}' not found and auto_create is disabled")
     );
 }
@@ -1492,6 +1487,7 @@ type DeleteRequestLog = Arc<Mutex<Vec<String>>>;
 struct RecordingBucketDeletion {
     inner: S3Service,
     deletes: DeleteRequestLog,
+    listings: Arc<AtomicUsize>,
     pause_second: bool,
     paused: Arc<Notify>,
 }
@@ -1507,6 +1503,15 @@ impl MockService for RecordingBucketDeletion {
         &self,
         request: MockRequest,
     ) -> Pin<Box<dyn Future<Output = MockResponse> + Send + '_>> {
+        if request.method == "GET" && request.uri.contains("versions") {
+            self.listings.fetch_add(1, Ordering::SeqCst);
+            assert!(!request.uri.contains("key-marker"), "{}", request.uri);
+            assert!(
+                !request.uri.contains("version-id-marker"),
+                "{}",
+                request.uri
+            );
+        }
         if request.method == "POST" && request.uri.contains("delete") {
             let pause = {
                 let mut deletes = self.deletes.lock().unwrap();
@@ -1525,13 +1530,17 @@ impl MockService for RecordingBucketDeletion {
     }
 }
 
-async fn bucket_deletion_client(pause_second: bool) -> (Client, DeleteRequestLog, Arc<Notify>) {
+async fn bucket_deletion_client(
+    pause_second: bool,
+) -> (Client, DeleteRequestLog, Arc<Notify>, Arc<AtomicUsize>) {
     let deletes = Arc::new(Mutex::new(Vec::new()));
+    let listings = Arc::new(AtomicUsize::new(0));
     let paused = Arc::new(Notify::new());
     let mock = MockAws::builder()
         .with_service(RecordingBucketDeletion {
             inner: S3Service::new(),
             deletes: deletes.clone(),
+            listings: listings.clone(),
             pause_second,
             paused: paused.clone(),
         })
@@ -1540,6 +1549,7 @@ async fn bucket_deletion_client(pause_second: bool) -> (Client, DeleteRequestLog
         Client::new(&mock.sdk_config(TEST_REGION).await),
         deletes,
         paused,
+        listings,
     )
 }
 
@@ -1557,7 +1567,7 @@ fn bucket_delete_selection() -> crate::BucketDeleteBackendSelection {
 #[tokio::test]
 async fn state_bucket_delete_selection_empties_versioned_bucket_across_pages() {
     use aws_sdk_s3::types::{BucketVersioningStatus, VersioningConfiguration};
-    let (client, deletes, _) = bucket_deletion_client(false).await;
+    let (client, deletes, _, listings) = bucket_deletion_client(false).await;
     let backend = backend_with_client(
         client.clone(),
         TEST_BUCKET.into(),
@@ -1608,6 +1618,8 @@ async fn state_bucket_delete_selection_empties_versioned_bucket_across_pages() {
         .empty_and_delete_with_client(client.clone(), TEST_REGION.into())
         .await
         .unwrap();
+    // One fixture inspection plus two deletion rounds and the final empty listing.
+    assert_eq!(listings.load(Ordering::SeqCst), 4);
     let deletes = deletes.lock().unwrap().clone();
     assert_eq!(
         deletes
@@ -1676,7 +1688,6 @@ async fn state_bucket_auto_create_leaves_state_unwritten() {
     provisionable_storage(&backend)
         .await
         .auto_create()
-        .unwrap()
         .create(&carina_core::shutdown::testing::cleanup_section())
         .await
         .unwrap();
@@ -1773,7 +1784,7 @@ async fn state_bucket_delete_selection_preserves_key_error_and_can_be_retried() 
 
 #[tokio::test]
 async fn state_bucket_delete_selection_restarts_after_interrupted_page() {
-    let (client, deletes, paused) = bucket_deletion_client(true).await;
+    let (client, deletes, paused, _) = bucket_deletion_client(true).await;
     client
         .create_bucket()
         .bucket(TEST_BUCKET)

@@ -134,6 +134,40 @@ pub async fn run_destroy(
     provider_context: &ProviderContext,
     cancel: ShutdownToken,
 ) -> Result<(), AppError> {
+    run_destroy_using(
+        runtime,
+        path,
+        auto_approve,
+        lock,
+        refresh,
+        force,
+        parallelism,
+        provider_context,
+        cancel,
+        async |selection, shutdown| selection.resolve(shutdown).await,
+    )
+    .await
+}
+
+// Keep configuration verification and lock handling in the command path while
+// allowing in-process tests to supply storage without opening a cloud client.
+#[allow(clippy::too_many_arguments)]
+async fn run_destroy_using(
+    runtime: &crate::runtime::CommandRuntime,
+    path: &Path,
+    auto_approve: bool,
+    lock: bool,
+    refresh: bool,
+    force: bool,
+    parallelism: NonZeroUsize,
+    provider_context: &ProviderContext,
+    cancel: ShutdownToken,
+    resolve_backend: impl AsyncFnOnce(
+        &carina_state::VerifiedMutationBackendSelection,
+        &ShutdownToken,
+    )
+        -> carina_state::BackendResult<carina_state::PublishedBackend>,
+) -> Result<(), AppError> {
     let project = carina_core::paths::ResolvedPath::new(path)
         .map_err(|error| AppError::Config(error.to_string()))?;
     let base_dir = &project;
@@ -163,8 +197,7 @@ pub async fn run_destroy(
     // state file may still need to be destroyed.
 
     // Check for backend configuration - use local backend by default
-    let backend = verified_backend
-        .resolve(&cancel)
+    let backend = resolve_backend(&verified_backend, &cancel)
         .await
         .map_err(AppError::Backend)?;
 
@@ -2895,31 +2928,23 @@ mod tests {
                 .write_state(&state, &carina_core::shutdown::testing::cleanup_section())
                 .await
                 .unwrap();
-            let parsed = load_configuration_with_config(
-                &project,
-                &ProviderContext::new(carina_core::EnvironmentSnapshot::empty()),
-                &carina_core::schema::SchemaRegistry::new(),
-            )
-            .unwrap()
-            .parsed
-            .into_parsed();
-            let lock = backend
-                .acquire_lock("destroy", carina_core::shutdown::testing::cleanup_section())
-                .await
-                .unwrap();
-            run_destroy_locked(
+            let (_trigger, shutdown) = carina_core::shutdown::testing::shutdown_channel();
+            run_destroy_using(
                 &runtime,
-                crate::output_style::ColorMode::Plain,
-                parsed,
+                dir.path(),
                 true,
-                backend.clone(),
-                StateLock::held(lock),
+                true,
                 refresh,
                 false,
-                &project,
-                &ProviderContext::new(carina_core::EnvironmentSnapshot::empty()),
                 NonZeroUsize::new(1).unwrap(),
-                ShutdownToken::running(),
+                &ProviderContext::new(carina_core::EnvironmentSnapshot::empty()),
+                shutdown,
+                async |_, shutdown| {
+                    Ok(carina_state::PublishedBackend::for_test(
+                        backend.clone(),
+                        shutdown,
+                    ))
+                },
             )
             .await
             .unwrap();
