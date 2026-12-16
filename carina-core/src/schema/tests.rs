@@ -9195,67 +9195,6 @@ fn resolve_block_names_recurses_through_ref_inside_struct_field() {
 }
 
 #[test]
-fn block_name_below_provider_output_is_not_resolved() {
-    let mut output = IndexMap::new();
-    output.insert(
-        "item".to_string(),
-        Value::Concrete(ConcreteValue::List(vec![Value::Concrete(
-            ConcreteValue::Map(IndexMap::new()),
-        )])),
-    );
-    let mut resources = vec![{
-        let mut resource = Resource::new("test.Widget", "example");
-        resource.set_attr(
-            "output".to_string(),
-            Value::Concrete(ConcreteValue::Map(output)),
-        );
-        resource
-    }];
-    let mut schemas = SchemaRegistry::new();
-    schemas.insert(
-        "",
-        PatternResourceSchema::new("test.Widget")
-            .attribute(
-                PatternAttributeSchema::provider_populated(
-                    "output",
-                    PatternAttributeType::struct_(
-                        "Output",
-                        vec![
-                            PatternStructField::optional(
-                                "items",
-                                PatternAttributeType::list(PatternAttributeType::struct_(
-                                    "Item",
-                                    vec![],
-                                )),
-                            )
-                            .with_block_name("item")
-                            .build(),
-                        ],
-                    ),
-                )
-                .build(),
-            )
-            .validate()
-            .expect("schema fixture must be valid"),
-    );
-
-    resolve_block_names(&mut resources, &schemas).expect("inert aliases cannot conflict");
-
-    let Value::Concrete(ConcreteValue::Map(output)) = resources[0]
-        .get_attr("output")
-        .expect("output value must remain present")
-    else {
-        panic!("output must remain a map");
-    };
-    assert!(output.contains_key("item"));
-    assert!(!output.contains_key("items"));
-    assert!(
-        !collect_all_block_names(&schemas).contains_key("items"),
-        "an inert alias must not be offered to formatter consumers"
-    );
-}
-
-#[test]
 fn test_operation_config_default() {
     let config = OperationConfig::default();
     assert_eq!(config.delete_timeout_secs, None);

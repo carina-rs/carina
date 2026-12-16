@@ -34,7 +34,7 @@ For a verified, allow-listed `carina-rs` provider, the verified signature is eno
 
 Consent belongs to the canonical source and declaration, not to the provider block's configured name. When explicitly consented hosts are unchanged across a new build of the same source, `init` prints `egress hosts unchanged` and carries the consent forward. When they change, it displays the added and removed patterns and asks again. A `**.` pattern is called out because it permits a host at any depth below its suffix.
 
-Plan, apply, and destroy refuse to create runtime provider instances when the lock has no matching consent record and tell you to run `carina init`. After rebuilding a `file://` provider, run `carina init` so runtime commands use the newly installed copy. On that init, an unchanged declaration carries consent forward without a prompt, while a changed declaration shows the diff and asks again. `validate`, `fmt`, and the LSP validate the section but use a schema-only instance with no network access, so they do not require consent.
+Plan, apply, and destroy refuse to create runtime provider instances when the lock has no matching consent record and tell you to run `carina init`. After rebuilding a `file://` provider, run `carina init` so runtime commands use the newly installed copy. On that init, an unchanged declaration carries consent forward without a prompt, while a changed declaration shows the diff and asks again. `validate` and the LSP validate the section but use a schema-only instance with no network access, so they do not require consent.
 
 ## Flags
 

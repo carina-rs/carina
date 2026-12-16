@@ -292,7 +292,7 @@ mod tests {
         let source = project.path().join("main.crn");
         std::fs::write(&source, "provider other {}\n").unwrap();
         carina_cli::commands::fmt::run_fmt(
-            &runtime,
+            runtime.color_mode(),
             project.path(),
             carina_cli::commands::fmt::FmtMode::Preview,
             false,
@@ -356,7 +356,7 @@ mod tests {
         let source = project.path().join("main.crn");
         std::fs::write(&source, "provider other {}\n").unwrap();
         carina_cli::commands::fmt::run_fmt(
-            &runtime,
+            runtime.color_mode(),
             project.path(),
             carina_cli::commands::fmt::FmtMode::Preview,
             false,

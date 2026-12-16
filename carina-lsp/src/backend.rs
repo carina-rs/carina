@@ -6,7 +6,7 @@ use carina_core::formatter::{self, FormatConfig};
 use carina_core::parser::ProviderContext;
 use carina_core::paths::PathIdentity;
 use carina_core::provider::{self as provider_mod, ProviderFactory};
-use carina_core::schema::{CompletionValue, SchemaRegistry, collect_all_block_names};
+use carina_core::schema::{CompletionValue, SchemaRegistry};
 use carina_provider_resolver::ProviderArtifactFingerprint;
 use dashmap::DashMap;
 use tower_lsp::jsonrpc::Result;
@@ -27,17 +27,9 @@ pub fn document_end_position(text: &str) -> (u32, u32) {
     (end.line, end.character)
 }
 
-fn format_document_with_schemas(
-    text: &str,
-    config: &FormatConfig,
-    schemas: &SchemaRegistry,
-) -> std::result::Result<String, formatter::FormatParseError> {
-    let block_names = collect_all_block_names(schemas);
-    formatter::format_with_block_names(text, config, &block_names)
-}
-
 /// Schema-dependent providers that are rebuilt when provider configs change.
 struct ProviderState {
+    #[cfg(test)]
     schemas: Arc<SchemaRegistry>,
     diagnostic_engine: DiagnosticEngine,
     completion_provider: CompletionProvider,
@@ -146,6 +138,7 @@ impl ProviderState {
             );
         }
         Self {
+            #[cfg(test)]
             schemas: Arc::clone(&schemas),
             diagnostic_engine,
             completion_provider: CompletionProvider::new(
@@ -679,20 +672,8 @@ impl LanguageServer for Backend {
         if let Some(doc) = self.documents.get(uri) {
             let text = doc.text();
             let config = FormatConfig::default();
-            let base_path = uri
-                .to_file_path()
-                .ok()
-                .and_then(|p| p.parent().map(|p| p.to_path_buf()));
-            let schemas = {
-                let providers = self.providers.read().await;
-                let state = base_path
-                    .as_ref()
-                    .map(|p| providers.state_for_path(p))
-                    .unwrap_or(&providers.empty);
-                Arc::clone(&state.schemas)
-            };
 
-            match format_document_with_schemas(&text, &config, &schemas) {
+            match formatter::format(&text, &config) {
                 Ok(formatted) => {
                     if formatted == text {
                         return Ok(None);
@@ -1309,7 +1290,7 @@ mod tests {
             _config: &carina_core::provider::ProviderSession,
             _initialize_outcome: carina_core::provider::InitializeOutcomeMint,
         ) -> BoxFuture<'_, ProviderResult<carina_core::provider::ProviderInitialization>> {
-            Box::pin(async { unreachable!("formatting tests do not instantiate providers") })
+            Box::pin(async { unreachable!("caller-selection tests do not instantiate providers") })
         }
 
         fn schema_witness(&self) -> carina_core::schema::ValidatedProviderSchemaWitness {
@@ -1335,7 +1316,7 @@ mod tests {
                             .build(),
                     )
                     .validate()
-                    .expect("formatting test schema must be valid"),
+                    .expect("caller-selection test schema must be valid"),
             ]
         }
     }
@@ -1477,22 +1458,6 @@ mod tests {
             vec![("mock".to_string(), ProviderArtifactFingerprint::default())],
             carina_core::EnvironmentSnapshot::empty(),
         )
-    }
-
-    #[test]
-    fn formatting_without_eligible_block_names_matches_plain_format() {
-        let input = r#"awscc.ec2.ipam {
-  description="regional IPAM"
-  tags = ["network", "shared"]
-}
-"#;
-        let config = FormatConfig::default();
-        let schemas = SchemaRegistry::new();
-        let expected = formatter::format(input, &config).unwrap();
-
-        let actual = format_document_with_schemas(input, &config, &schemas).unwrap();
-
-        assert_eq!(actual.as_bytes(), expected.as_bytes());
     }
 
     #[test]
@@ -1969,10 +1934,17 @@ let duplicate = mock.test.resource {
         );
 
         let state = states.state_for_path(&module);
-        let block_names = collect_all_block_names(&state.schemas);
+        let schema = state
+            .schemas
+            .get(
+                "mock",
+                "test.resource",
+                carina_core::schema::SchemaKind::Resource,
+            )
+            .unwrap();
 
         assert_eq!(
-            block_names.get("rules").map(String::as_str),
+            schema.as_schema().attributes()["rules"].block_name(),
             Some("first_rule")
         );
     }

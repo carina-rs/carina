@@ -17,9 +17,8 @@
 //! Calling `ProviderLoad::load` twice remains possible. It cannot create the
 //! former divergence: each result must itself be validated or artifact-verified
 //! with the resources it owns before it can reach a downstream consumer.
-//! Production command paths call the loader once; formatting calls its separate
-//! loader once per provider-declaring directory and receives schemas rather
-//! than a context. `carina_core` returns only plain block-name-resolved files;
+//! Production command paths call the loader once.
+//! `carina_core` returns only plain block-name-resolved files;
 //! this module alone can mint their canonical pair, and no planning,
 //! execution, or recording entry point accepts the plain values instead.
 //!
@@ -606,9 +605,7 @@ pub struct StateBlockResolution {
 /// Cached provider factories and schemas owned by provider-load typestate.
 ///
 /// Production commands can borrow this only through a [`ValidatedConfig`]
-/// minted by config validation or saved-plan artifact verification. Formatting
-/// extracts schemas from its private context and never exposes the context
-/// itself.
+/// minted by config validation or saved-plan artifact verification.
 pub struct WiringContext {
     loaded_providers: Arc<LoadedProviderSnapshot>,
     known_providers: HashSet<String>,
@@ -3276,76 +3273,6 @@ impl carina_plugin_host::AwsCredentialProvisioner for CliAwsCredentialProvisione
     }
 }
 
-#[derive(Debug)]
-pub(crate) enum ProviderFactoryDiagnostic {
-    LockConstraint(carina_provider_resolver::LockConstraintError),
-    Message(String),
-}
-
-impl fmt::Display for ProviderFactoryDiagnostic {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::LockConstraint(error) => error.fmt(f),
-            Self::Message(message) => f.write_str(message),
-        }
-    }
-}
-
-impl std::error::Error for ProviderFactoryDiagnostic {}
-
-impl From<String> for ProviderFactoryDiagnostic {
-    fn from(message: String) -> Self {
-        Self::Message(message)
-    }
-}
-
-type FormattingFactoryLoad = (
-    Vec<LoadedProviderFactory>,
-    HashMap<String, ProviderFactoryDiagnostic>,
-);
-
-pub(crate) struct FormattingProviderLoad {
-    schemas: SchemaRegistry,
-    load_errors: HashMap<String, ProviderFactoryDiagnostic>,
-}
-
-impl FormattingProviderLoad {
-    pub(crate) fn load<P: PlaceholderKind, B: BindingAddress>(
-        runtime: &CommandRuntime,
-        providers: &[ProviderConfig<P, B>],
-        base_dir: &ResolvedPath,
-        notices: &mut ProviderNoticeSink,
-    ) -> Result<Self, AppError> {
-        let providers = provider_loading_configs(providers);
-        let (factories, load_errors) =
-            build_factories_from_providers_for_formatting(runtime, &providers, base_dir, notices)?;
-        let context = WiringContext::from_loading(runtime, factories, &providers)?;
-        Ok(Self {
-            schemas: context.schemas().clone(),
-            load_errors,
-        })
-    }
-
-    pub(crate) fn into_parts(self) -> (SchemaRegistry, HashMap<String, ProviderFactoryDiagnostic>) {
-        (self.schemas, self.load_errors)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn for_test<P: PlaceholderKind, B: BindingAddress>(
-        runtime: &CommandRuntime,
-        factories: Vec<LoadedProviderFactory>,
-        provider_configs: &[ProviderConfig<P, B>],
-        load_errors: HashMap<String, ProviderFactoryDiagnostic>,
-    ) -> Self {
-        let context = WiringContext::new(runtime, factories, provider_configs)
-            .expect("test mock inputs must be valid");
-        Self {
-            schemas: context.schemas().clone(),
-            load_errors,
-        }
-    }
-}
-
 /// Return the source for provider configurations that participate in factory loading.
 ///
 /// A source-less named instance reuses its kind's default factory later during
@@ -3674,7 +3601,6 @@ fn build_factories_from_providers(
         runtime,
         providers,
         base_dir,
-        true,
         ProviderFactoryNetwork::Runtime,
         notices,
     )
@@ -3692,57 +3618,15 @@ fn build_schema_factories_from_providers(
         runtime,
         providers,
         base_dir,
-        true,
         ProviderFactoryNetwork::SchemaOnly,
         notices,
     )
-}
-
-/// Best-effort factory loading for schema-aware formatting.
-///
-/// Provider resolution is optional on this path: a missing, invalid, or stale
-/// provider installation must fall back to plain formatting rather than make
-/// `carina fmt` fail or emit a hard provider error.
-/// Suppressed provider and lock-constraint failures are returned as load errors
-/// so `--check` can report degraded conversion without failing formatting.
-fn build_factories_from_providers_for_formatting(
-    runtime: &CommandRuntime,
-    providers: &[ProviderLoadingConfig],
-    base_dir: &ResolvedPath,
-    notices: &mut ProviderNoticeSink,
-) -> Result<FormattingFactoryLoad, AppError> {
-    if let Err(error) = carina_provider_resolver::validate_lock_constraints(base_dir, providers) {
-        return Ok((
-            Vec::new(),
-            HashMap::from([(
-                "carina-providers.lock".to_string(),
-                ProviderFactoryDiagnostic::LockConstraint(error),
-            )]),
-        ));
-    }
-
-    let (factories, load_errors) = build_factories_from_providers_impl(
-        runtime,
-        providers,
-        base_dir,
-        false,
-        ProviderFactoryNetwork::SchemaOnly,
-        notices,
-    )?;
-    Ok((
-        factories,
-        load_errors
-            .into_iter()
-            .map(|(provider, message)| (provider, ProviderFactoryDiagnostic::Message(message)))
-            .collect(),
-    ))
 }
 
 fn build_factories_from_providers_impl(
     runtime: &CommandRuntime,
     providers: &[ProviderLoadingConfig],
     base_dir: &ResolvedPath,
-    report_errors: bool,
     network: ProviderFactoryNetwork,
     notices: &mut ProviderNoticeSink,
 ) -> Result<ProviderFactoryLoad, AppError> {
@@ -3761,7 +3645,6 @@ fn build_factories_from_providers_impl(
             project: base_dir,
             network,
         },
-        report_errors,
         grant_inputs,
         notices,
         move |verified| {
@@ -3811,7 +3694,6 @@ fn build_factories_from_providers_impl_using_for_test<L, Fut>(
     runtime: &CommandRuntime,
     providers: &[ProviderLoadingConfig],
     base_dir: &ResolvedPath,
-    report_errors: bool,
     grant_inputs: &TrustedLocalGrantInputs,
     mut loader: L,
     notices: &mut ProviderNoticeSink,
@@ -3832,7 +3714,6 @@ where
             project: base_dir,
             network: ProviderFactoryNetwork::SchemaOnly,
         },
-        report_errors,
         grant_inputs,
         notices,
         move |verified| {
@@ -3846,7 +3727,6 @@ fn build_factories_from_providers_impl_using<L, Fut>(
     runtime: &CommandRuntime,
     providers: &[ProviderLoadingConfig],
     scope: ProviderFactoryLoadScope<'_>,
-    report_errors: bool,
     grant_inputs: &TrustedLocalGrantInputs,
     notices: &mut ProviderNoticeSink,
     mut loader: L,
@@ -3881,20 +3761,14 @@ where
                 config.name(),
                 config.name()
             );
-            if report_errors {
-                return Err(AppError::Validation(reason));
-            }
-            load_errors.insert(config.name().to_owned(), reason);
-            continue;
+            return Err(AppError::Validation(reason));
         }
 
         let installed = match carina_provider_resolver::find_installed_provider(base_dir, config) {
             Ok(installed) => installed,
             Err(e) => {
                 let reason = format!("Provider '{}' {}", config.name(), e);
-                if report_errors {
-                    notices.emit(ProviderLoadEvent::Failure(reason.clone()));
-                }
+                notices.emit(ProviderLoadEvent::Failure(reason.clone()));
                 load_errors.insert(config.name().to_owned(), reason);
                 continue;
             }
@@ -3949,9 +3823,7 @@ where
                             message.into(),
                         ))
                         .to_string();
-                    if report_errors {
-                        notices.emit(ProviderLoadEvent::Failure(reason.clone()));
-                    }
+                    notices.emit(ProviderLoadEvent::Failure(reason.clone()));
                     load_errors.insert(config.name().to_owned(), reason);
                     continue;
                 }
@@ -3975,9 +3847,8 @@ where
                 {
                     return Err(crate::error::AwsCredentialStartupError::new(error.clone()).into());
                 }
-                if report_errors
-                    && let Some(mismatch) =
-                        source_provider_kind_mismatch_from_load_error(source, &error)
+                if let Some(mismatch) =
+                    source_provider_kind_mismatch_from_load_error(source, &error)
                 {
                     return Err(mismatch);
                 }
@@ -3998,9 +3869,7 @@ where
                 } else {
                     error.to_string()
                 };
-                if report_errors {
-                    notices.emit(ProviderLoadEvent::Failure(reason.clone()));
-                }
+                notices.emit(ProviderLoadEvent::Failure(reason.clone()));
                 load_errors.insert(config.name().to_owned(), reason);
             }
         }

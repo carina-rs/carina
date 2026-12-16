@@ -1,7 +1,7 @@
 //! Main formatting logic
 //!
-//! This module owns the public API (`format`, `format_with_block_names`,
-//! `needs_format`), the [`Formatter`] state struct, the top-level
+//! This module owns the public API (`format`, `needs_format`), the
+//! [`Formatter`] state struct, the top-level
 //! [`Formatter::format_file`] / [`Formatter::format_node`] dispatch, and
 //! shared low-level helpers (`write*`, `is_*`, `format_default`,
 //! `normalize_string_quotes`).
@@ -19,7 +19,7 @@ use super::cst_builder::build_cst;
 use super::parser::{self, FormatParseError};
 use crate::parser::{encode_string_literal, unescape_string};
 
-/// Format a .crn file
+/// Format a .crn file using only its source text and formatting options.
 pub fn format(source: &str, config: &FormatConfig) -> Result<String, FormatParseError> {
     let preprocess_result =
         crate::heredoc::preprocess_heredocs(source).map_err(|e| FormatParseError {
@@ -37,30 +37,6 @@ pub fn format(source: &str, config: &FormatConfig) -> Result<String, FormatParse
     ))
 }
 
-/// Format a .crn file, converting `= [{...}]` to block syntax for attributes
-/// listed in `block_names`. The map key is the attribute name (e.g., "operating_regions")
-/// and the value is the block name to use (e.g., "operating_region").
-pub fn format_with_block_names(
-    source: &str,
-    config: &FormatConfig,
-    block_names: &std::collections::HashMap<String, String>,
-) -> Result<String, FormatParseError> {
-    let preprocess_result =
-        crate::heredoc::preprocess_heredocs(source).map_err(|e| FormatParseError {
-            message: e.to_string(),
-            line: 0,
-            column: 0,
-        })?;
-    let pairs = parser::parse_preprocessed(&preprocess_result)?;
-    let cst = build_cst(preprocess_result.transformed_source(), pairs);
-    let formatter = Formatter::with_block_names(config.clone(), block_names.clone());
-    let formatted = formatter.format(&cst);
-    Ok(crate::heredoc::restore_heredocs(
-        &formatted,
-        preprocess_result.original_heredocs(),
-    ))
-}
-
 /// Check if a file needs formatting
 pub fn needs_format(source: &str, config: &FormatConfig) -> Result<bool, FormatParseError> {
     let formatted = format(source, config)?;
@@ -71,7 +47,6 @@ pub(in crate::formatter) struct Formatter {
     pub(in crate::formatter) config: FormatConfig,
     pub(in crate::formatter) output: String,
     pub(in crate::formatter) current_indent: usize,
-    pub(in crate::formatter) block_names: std::collections::HashMap<String, String>,
     /// Stack of currently-open nested-block names. Top-of-stack is the
     /// immediate enclosing block (e.g. `"directives"`). Pushed in
     /// `format_nested_block`, popped after the body is emitted. Drives
@@ -91,21 +66,6 @@ impl Formatter {
             config,
             output: String::new(),
             current_indent: 0,
-            block_names: std::collections::HashMap::new(),
-            block_stack: Vec::new(),
-            attr_stack: Vec::new(),
-        }
-    }
-
-    fn with_block_names(
-        config: FormatConfig,
-        block_names: std::collections::HashMap<String, String>,
-    ) -> Self {
-        Self {
-            config,
-            output: String::new(),
-            current_indent: 0,
-            block_names,
             block_stack: Vec::new(),
             attr_stack: Vec::new(),
         }
@@ -811,137 +771,12 @@ mod tests {
     }
 
     #[test]
-    fn test_convert_list_literal_to_block_syntax_simple() {
-        // Issue #908: `attr = [{...}]` should be converted to `attr { ... }` block syntax
-        // when the attribute is known to use block syntax (via block_name mapping).
-        let input = r#"awscc.ec2.ipam {
-  operating_regions = [{
-    region_name = "ap-northeast-1"
-  }]
-}
-"#;
-        let expected =
-            "awscc.ec2.ipam {\n  operating_region {\n    region_name = 'ap-northeast-1'\n  }\n}\n";
-        let config = FormatConfig::default();
-        // block_names maps attribute name -> block name for conversion
-        let block_names: std::collections::HashMap<String, String> = [(
-            "operating_regions".to_string(),
-            "operating_region".to_string(),
-        )]
-        .into_iter()
-        .collect();
-        let result = format_with_block_names(input, &config, &block_names).unwrap();
-
-        assert_eq!(
-            result, expected,
-            "List literal `= [{{...}}]` should be converted to block syntax.\nGot:\n{}",
-            result
-        );
-    }
-
-    #[test]
-    fn plain_format_preserves_schema_converted_block_syntax_byte_for_byte() {
-        let input = r#"awscc.ec2.ipam {
-  operating_regions = [{
-    region_name = "ap-northeast-1"
-  }]
-}
-"#;
-        let config = FormatConfig::default();
-        let block_names: std::collections::HashMap<String, String> = [(
-            "operating_regions".to_string(),
-            "operating_region".to_string(),
-        )]
-        .into_iter()
-        .collect();
-
-        let converted = format_with_block_names(input, &config, &block_names).unwrap();
-        let plain = format(&converted, &config).unwrap();
-
-        assert!(converted.contains("  operating_region {\n"));
-        assert_eq!(converted.as_bytes(), plain.as_bytes());
-    }
-
-    #[test]
-    fn test_convert_list_literal_to_block_syntax_multiple_items() {
-        // Multiple items in `= [{...}, {...}]` should become multiple blocks
-        let input = r#"awscc.s3.Bucket {
-  lifecycle_configuration = {
-    rules = [{
-      id     = "expire-old-objects"
-      status = "Enabled"
-    }, {
-      id     = "transition-to-glacier"
-      status = "Enabled"
-    }]
-  }
-}
-"#;
-        let expected = "awscc.s3.Bucket {\n  lifecycle_configuration = {\n    rule {\n      id     = 'expire-old-objects'\n      status = 'Enabled'\n    }\n    rule {\n      id     = 'transition-to-glacier'\n      status = 'Enabled'\n    }\n  }\n}\n";
-        let config = FormatConfig::default();
-        let block_names: std::collections::HashMap<String, String> =
-            [("rules".to_string(), "rule".to_string())]
-                .into_iter()
-                .collect();
-        let result = format_with_block_names(input, &config, &block_names).unwrap();
-
-        assert_eq!(
-            result, expected,
-            "Multiple list items should become multiple blocks.\nGot:\n{}",
-            result
-        );
-    }
-
-    #[test]
-    fn test_convert_list_literal_to_block_syntax_nested() {
-        // Nested `= [{...}]` within a map should also be converted
-        let input = r#"awscc.s3.Bucket {
-  bucket_encryption = {
-    server_side_encryption_configuration = [{
-      bucket_key_enabled                = true
-      server_side_encryption_by_default = {
-        sse_algorithm = "AES256"
-      }
-    }]
-  }
-}
-"#;
-        let expected = "awscc.s3.Bucket {\n  bucket_encryption = {\n    server_side_encryption_configuration {\n      bucket_key_enabled                = true\n      server_side_encryption_by_default = {\n        sse_algorithm = 'AES256'\n      }\n    }\n  }\n}\n";
-        let config = FormatConfig::default();
-        let block_names: std::collections::HashMap<String, String> = [(
-            "server_side_encryption_configuration".to_string(),
-            "server_side_encryption_configuration".to_string(),
-        )]
-        .into_iter()
-        .collect();
-        let result = format_with_block_names(input, &config, &block_names).unwrap();
-
-        assert_eq!(
-            result, expected,
-            "Nested list literal should be converted to block syntax.\nGot:\n{}",
-            result
-        );
-    }
-
-    #[test]
-    fn test_convert_block_syntax_is_idempotent() {
-        // Already in block syntax should remain unchanged
+    fn plain_format_preserves_block_syntax_byte_for_byte() {
         let input =
             "awscc.ec2.ipam {\n  operating_region {\n    region_name = 'ap-northeast-1'\n  }\n}\n";
-        let config = FormatConfig::default();
-        let block_names: std::collections::HashMap<String, String> = [(
-            "operating_regions".to_string(),
-            "operating_region".to_string(),
-        )]
-        .into_iter()
-        .collect();
-        let result = format_with_block_names(input, &config, &block_names).unwrap();
+        let formatted = format(input, &FormatConfig::default()).unwrap();
 
-        assert_eq!(
-            result, input,
-            "Already-converted block syntax should be idempotent.\nGot:\n{}",
-            result
-        );
+        assert_eq!(formatted.as_bytes(), input.as_bytes());
     }
 
     #[test]
