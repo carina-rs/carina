@@ -816,12 +816,9 @@ impl StorageUnavailable {
         Self { error }
     }
 
-    /// Whether inspection confirmed that the storage does not exist.
+    /// Whether the S3 storage is missing and its creation is not permitted.
     pub fn is_missing(&self) -> bool {
-        matches!(
-            &self.error,
-            BackendError::AutoCreateDisabled(_) | BackendError::BucketNotFound(_)
-        )
+        matches!(&self.error, BackendError::AutoCreateDisabled(_))
     }
 
     pub fn into_error(self) -> BackendError {

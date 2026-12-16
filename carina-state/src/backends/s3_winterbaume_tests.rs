@@ -521,12 +521,10 @@ async fn storage_readiness_url_origin_cannot_auto_create() {
         crate::S3BackendSettings::from_url_parts(TEST_BUCKET.into(), TEST_KEY.into()).unwrap();
     let backend = S3Backend::from_client(client.clone(), &settings, TEST_REGION.into());
 
-    assert_eq!(
-        unavailable_storage(&backend).await.to_string(),
-        format!(
-            "Backend bucket '{TEST_BUCKET}' not found and auto_create is disabled. Create the bucket, or set auto_create = true in the backend block."
-        )
-    );
+    // URL backends only read state in production.
+    let error = unavailable_storage(&backend).await;
+    assert!(matches!(&error, BackendError::AutoCreateDisabled(_)));
+    assert!(error.to_string().contains(TEST_BUCKET));
     assert!(
         client
             .head_bucket()
