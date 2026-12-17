@@ -1191,7 +1191,10 @@ fn require_integer_operator_provenance<P: ValueKind, B: BindingAddress>(
                 check(argument.walker_value())?;
             }
         }
-        Value::Deferred(DeferredValue::Secret(value)) => value.try_inspect(check)?,
+        Value::Deferred(DeferredValue::Secret(value)) => match value.value() {
+            Ok(content) => content.try_inspect(check),
+            Err(crate::parser::ProviderFunctionsNotSupported) => Ok(()),
+        }?,
         Value::Deferred(DeferredValue::Coalesce { value, default }) => {
             check(value)?;
             check(default)?;
@@ -1241,9 +1244,12 @@ where
         }
         Value::Deferred(DeferredValue::Secret(inner)) => {
             let first = references.len();
-            inner.try_inspect(|secret_value| {
-                collect_iterable_result_references(secret_value, context, references)
-            })?;
+            match inner.value() {
+                Ok(content) => content.try_inspect(|secret_value| {
+                    collect_iterable_result_references(secret_value, context, references)
+                }),
+                Err(crate::parser::ProviderFunctionsNotSupported) => Ok(()),
+            }?;
             for reference in &mut references[first..] {
                 reference.reference.diagnostic_scope = crate::resource::DiagnosticScope::Secret;
             }

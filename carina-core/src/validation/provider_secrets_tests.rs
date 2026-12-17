@@ -318,13 +318,21 @@ fn secret_coalesce_and_other_forms_are_rejected() {
 }
 #[test]
 fn secret_intrinsics_keep_only_secret_position_error() {
-    for expression in ["secret(env(\"FOO_TOKEN\"))", "decrypt(\"AQID\")"] {
+    for expression in [
+        "secret(env(\"FOO_TOKEN\"))",
+        "secret(acme.decrypt(\"AQID\"))",
+    ] {
         let source = format!("provider acme {{ api_token = {expression} }}");
         let error =
             parse_file_and_resolve(&source, std::path::Path::new("providers.crn"), &context())
                 .unwrap_err();
         let message = error.to_string();
-        assert!(message.contains("[secret-position] secret() and decrypt() cannot be used in provider or backend configuration."), "{message}");
+        assert!(
+            message.contains(
+                "[secret-position] secret() cannot be used in provider or backend configuration."
+            ),
+            "{message}"
+        );
         assert!(!message.contains("provider-secret-form"), "{message}");
     }
 }

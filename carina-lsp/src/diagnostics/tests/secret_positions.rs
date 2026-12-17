@@ -1,17 +1,13 @@
 //! Executable form of the #4589 authored-position and reference case table.
 
-use std::sync::{
-    Arc,
-    atomic::{AtomicUsize, Ordering},
-};
+use std::sync::Arc;
 
 use carina_provider_mock::{ConfiguredBuiltinMock, MockBehavior, MockScope};
 use tower_lsp::lsp_types::{Diagnostic, DiagnosticSeverity, NumberOrString, Position, Range};
 
 use super::{
-    AnalyzedDiagnostic, DiagnosticEngine, DiagnosticProviderContext, Document, ProviderContext,
-    SchemaRegistry, analyzed_position, create_document_at, loaded_providers_from_factories,
-    render_secret_use,
+    AnalyzedDiagnostic, DiagnosticEngine, Document, ProviderContext, SchemaRegistry,
+    analyzed_position, create_document_at, loaded_providers_from_factories, render_secret_use,
 };
 
 #[test]
@@ -117,11 +113,8 @@ fn secret_use_ranges_require_their_own_analyzed_source_and_suppress_stale_buffer
     assert!(render_secret_use(&doc, finding, &[], &empty).is_none());
 }
 
-const SECRET_TOKEN: &str = "PXold9";
-
-// The injection seam is private to diagnostics unit tests. Never send these
-// fixtures to the CLI binary, whose decryptor calls real AWS KMS.
-fn assert_decrypt_position(name: &str, main: &str, module: bool, accepts: bool) {
+// Provider function validation never executes a provider call.
+fn assert_provider_call_position(name: &str, main: &str, module: bool, accepts: bool) {
     let fixture = tempfile::tempdir().unwrap();
     let root = fixture.path();
     let mut files = vec!["backend.crn", "providers.crn", "main.crn"];
@@ -151,22 +144,7 @@ fn assert_decrypt_position(name: &str, main: &str, module: bool, accepts: bool) 
         MockBehavior::default(),
         MockScope::memory(),
     ))]);
-    // Detach the runtime hooks so the test setter owns an unshared context.
-    let context = providers
-        .provider_context()
-        .with_runtime(providers.provider_context());
-    let mut engine = DiagnosticEngine::new(providers, vec!["mock".into()]);
-    engine.provider_context = DiagnosticProviderContext::Loaded(context);
-    let decrypt_calls = Arc::new(AtomicUsize::new(0));
-    let recorded_calls = Arc::clone(&decrypt_calls);
-    engine
-        .provider_context
-        .set_decryptor_for_test(Arc::new(move |ciphertext, key| {
-            recorded_calls.fetch_add(1, Ordering::SeqCst);
-            assert_eq!(ciphertext, "AQICAHh");
-            assert!(key.is_none());
-            Ok(SECRET_TOKEN.to_string())
-        }));
+    let engine = DiagnosticEngine::new(providers, vec!["mock".into()]);
     let context = Arc::new((*engine.provider_context).clone());
     let mut diagnostics = Vec::new();
     for name in files {
@@ -184,83 +162,64 @@ fn assert_decrypt_position(name: &str, main: &str, module: bool, accepts: bool) 
         );
     }
     let rendered = serde_json::to_string(&diagnostics).unwrap();
-    assert!(
-        !rendered
-            .to_ascii_lowercase()
-            .contains(&SECRET_TOKEN.to_ascii_lowercase()),
-        "LSP diagnostics disclosed the decrypted secret token (case-insensitive)"
-    );
     let has_error = diagnostics
         .iter()
         .any(|diagnostic| diagnostic.severity == Some(DiagnosticSeverity::ERROR));
     assert_eq!(
         has_error, !accepts,
-        "LSP must report an Error exactly for reject rows: {rendered}"
+        "{name}: LSP must report an Error exactly for reject rows: {rendered}"
     );
-    if accepts {
-        assert!(
-            decrypt_calls.load(Ordering::SeqCst) > 0,
-            "valid attribute decrypt must execute"
-        );
-    }
-    if !accepts {
-        assert_eq!(
-            decrypt_calls.load(Ordering::SeqCst),
-            0,
-            "{name}: misplaced decrypt must never execute"
-        );
-    }
 }
 
 macro_rules! case {
     ($name:ident, $accepts:literal, $module:literal, $main:literal) => {
         #[test]
         fn $name() {
-            assert_decrypt_position(stringify!($name), $main, $module, $accepts);
+            assert_provider_call_position(stringify!($name), $main, $module, $accepts);
         }
     };
 }
 
 case!(
-    decrypt_attr,
+    provider_call_attr,
     true,
     false,
-    "mock.test.resource {\n  name = \"dst\"\n  comment = decrypt(\"AQICAHh\")\n}\n"
+    "mock.test.resource {\n  name = \"dst\"\n  comment = secret(mock.kms.decrypt(\"AQICAHh\"))\n}\n"
 );
 case!(
-    decrypt_let_rhs,
+    provider_call_let_rhs,
     false,
     false,
-    "let pw = decrypt(\"AQICAHh\")\nmock.test.resource {\n  name = \"dst\"\n  comment = pw\n}\n"
+    "let pw = secret(mock.kms.decrypt(\"AQICAHh\"))\nmock.test.resource {\n  name = \"dst\"\n  comment = pw\n}\n"
 );
 case!(
-    decrypt_module_arg,
+    provider_call_module_arg,
     false,
     true,
-    "let m = use { source = \"./m\" }\nlet inst = m { pw = decrypt(\"AQICAHh\") }\n"
+    "let m = use { source = \"./m\" }\nlet inst = m { pw = secret(mock.kms.decrypt(\"AQICAHh\")) }\n"
 );
 case!(
-    nested_secret_decrypt,
+    nested_secret_provider_call,
     false,
     false,
-    "mock.test.resource {\n  name = \"dst\"\n  comment = secret(decrypt(\"AQICAHh\"))\n}\n"
+    "mock.test.resource {\n  name = \"dst\"\n  comment = secret(secret(mock.kms.decrypt(\"AQICAHh\")))\n}\n"
 );
 
 case!(
-    decrypt_function_default,
+    provider_call_function_default,
     false,
     false,
-    "fn f(x = decrypt(\"AQICAHh\")) { x }\nmock.test.resource { name = \"dst\" }\n"
+    "fn f(x = secret(mock.kms.decrypt(\"AQICAHh\"))) { x }\nmock.test.resource { name = \"dst\" }\n"
 );
 case!(
-    decrypt_unused_function_body,
+    provider_call_unused_function_body,
     false,
     false,
-    "fn f(x) { decrypt(\"AQICAHh\") }\nmock.test.resource { name = \"dst\" }\n"
+    "fn f(x) { secret(mock.kms.decrypt(\"AQICAHh\")) }\nmock.test.resource { name = \"dst\" }\n"
 );
 case!(
-    decrypt_unused_let,
+    provider_call_unused_let,
     false,
     false,
-    "let unused = decrypt(\"AQICAHh\")\nmock.test.resource { name = \"dst\" }\n"
+    "let unused = secret(mock.kms.decrypt(\"AQICAHh\"))\nmock.test.resource { name = \"dst\" }\n"
 );

@@ -61,6 +61,8 @@ impl std::fmt::Display for SerializationContext {
 #[derive(Debug, Clone, Error)]
 pub enum SerializationError {
     #[error(transparent)]
+    ProviderFunction(#[from] crate::parser::ProviderFunctionsNotSupported),
+    #[error(transparent)]
     SecretInPublicPosition(#[from] crate::resource::SecretInPublicPosition),
     #[error("cannot protect observation: expected resource {expected}, actual resource {actual}")]
     ObservationIdentityMismatch {
@@ -198,6 +200,7 @@ impl crate::resource::InsideSecret for SerializationError {
     fn inside_secret(self) -> Self {
         let kind = match self {
             Self::SecretInPublicPosition(error) => return Self::SecretInPublicPosition(error),
+            error @ Self::ProviderFunction(_) => return error,
             Self::InsideSecret { kind } => kind,
             error @ (Self::ObservationIdentityMismatch { .. }
             | Self::MissingObservationResource { .. }
@@ -270,7 +273,7 @@ pub enum SecretRehydrationError {
     #[error("the value containing the secret changed shape")]
     ShapeMismatch,
     /// The expression still depends on an unavailable runtime input (for
-    /// example an unset environment variable or missing decryptor key).
+    /// example an unset environment variable).
     #[error("the current secret expression could not be evaluated")]
     EvaluationUnavailable,
     /// A state-only resource carrying a historical placeholder disappeared
@@ -983,9 +986,13 @@ fn serialize_secret_payload<P: crate::resource::StateValueLeaf>(
     encoding: JsonEncoding,
 ) -> Result<serde_json::Value, SerializationError> {
     if persist_secrets {
-        secret.try_project_plaintext(|value| persist_secret_json(value, previous))
+        secret
+            .value()?
+            .try_project_plaintext(|value| persist_secret_json(value, previous))
     } else {
-        secret.try_project_plaintext(|value| value_to_json_inner(value, None, false, encoding))
+        secret
+            .value()?
+            .try_project_plaintext(|value| value_to_json_inner(value, None, false, encoding))
     }
 }
 
@@ -1001,6 +1008,7 @@ pub(crate) fn persist_secret_json<P: crate::resource::StateValueLeaf>(
     crate::resource::SecretPayload::from_observation(crate::resource::state_value_snapshot(
         plaintext,
     ))
+    .value()?
     .try_inspect(|value| hash_secret_value(&value.to_value_at("secret")?, previous.as_ref()))
     .map(|hash| persisted_secret_json(&hash))
 }
@@ -2450,7 +2458,10 @@ fn merge_secrets_into_provider_json_inner(
 ) -> Result<serde_json::Value, SerializationError> {
     match desired {
         Value::Deferred(DeferredValue::Secret(inner)) => {
-            if !inner.visit(secret_value_requires_provider_material) {
+            if !inner
+                .value()?
+                .visit(secret_value_requires_provider_material)
+            {
                 let previous = previous.and_then(PersistedView::redacted_secret_hash);
                 return Ok(persisted_secret_json(&inner.hash(previous.as_ref())?));
             }
@@ -2552,9 +2563,10 @@ fn secret_value_requires_provider_material(value: &Value) -> bool {
             secret_value_requires_provider_material(value)
                 || secret_value_requires_provider_material(default)
         }
-        Value::Deferred(DeferredValue::Secret(inner)) => {
-            inner.visit(secret_value_requires_provider_material)
-        }
+        Value::Deferred(DeferredValue::Secret(inner)) => match inner.value() {
+            Ok(content) => content.visit(secret_value_requires_provider_material),
+            Err(crate::parser::ProviderFunctionsNotSupported) => true,
+        },
         Value::Concrete(ConcreteValue::List(values)) => {
             values.iter().any(secret_value_requires_provider_material)
         }
@@ -2585,6 +2597,7 @@ fn redact_snapshot_secrets<P: PlaceholderKind>(
 ) -> Result<SnapshotValue<P>, SerializationError> {
     match value {
         Value::Deferred(DeferredValue::Secret(inner)) => inner
+            .value()?
             .try_inspect(|value| hash_secret_value(&value.to_value_at("secret")?, None))
             .map(SnapshotValue::redacted),
         Value::Deferred(DeferredValue::Placeholder(SnapshotLeaf::RedactedSecret { .. })) => {
@@ -2850,9 +2863,9 @@ fn canonical_secret_template<P: PlaceholderKind>(
             );
             tagged("access", JsonValue::Object(encoded))
         }
-        Value::Deferred(DeferredValue::Secret(inner)) => {
-            inner.try_project_plaintext(canonical_secret_template)?
-        }
+        Value::Deferred(DeferredValue::Secret(inner)) => inner
+            .value()?
+            .try_project_plaintext(canonical_secret_template)?,
         Value::Deferred(DeferredValue::Unknown(reason)) => tagged(
             "unknown",
             serde_json::to_value(reason).expect("ApplyTimeUnknown is serializable"),
@@ -3217,14 +3230,17 @@ fn rehydrate_redacted_secrets_impl<P: PlaceholderKind>(
         )
         && let Value::Deferred(DeferredValue::Secret(inner)) = candidate
     {
-        inner.try_inspect(|value| {
-            rehydrate_redacted_secrets_impl(
-                saved,
-                value,
-                SecretRehydrationInput::EvaluatedHashMaterial,
-            )
-            .map(|_| ())
-        })?;
+        inner
+            .value()
+            .map_err(SerializationError::from)?
+            .try_inspect(|value| {
+                rehydrate_redacted_secrets_impl(
+                    saved,
+                    value,
+                    SecretRehydrationInput::EvaluatedHashMaterial,
+                )
+                .map(|_| ())
+            })?;
         return Ok(candidate.clone());
     }
 
@@ -3234,14 +3250,17 @@ fn rehydrate_redacted_secrets_impl<P: PlaceholderKind>(
                 let Value::Deferred(DeferredValue::Secret(inner)) = candidate else {
                     return Err(SecretRehydrationError::ExpectedSecret);
                 };
-                inner.try_inspect(|value| {
-                    rehydrate_redacted_secrets_impl(
-                        saved,
-                        value,
-                        SecretRehydrationInput::EvaluatedHashMaterial,
-                    )
-                    .map(|_| ())
-                })?;
+                inner
+                    .value()
+                    .map_err(SerializationError::from)?
+                    .try_inspect(|value| {
+                        rehydrate_redacted_secrets_impl(
+                            saved,
+                            value,
+                            SecretRehydrationInput::EvaluatedHashMaterial,
+                        )
+                        .map(|_| ())
+                    })?;
                 return Ok(candidate.clone());
             }
             if contains_unavailable(candidate, UnavailableSearchPolicy::SavedCandidate)? {
@@ -6373,6 +6392,8 @@ fn first_enum_identifier_inner<H: ValueKind, B: BindingAddress>(
             .values()
             .find_map(|value| first_enum_identifier_inner(value, scope)),
         Value::Deferred(DeferredValue::Secret(inner)) => inner
+            .value()
+            .ok()?
             .try_project_plaintext(|value| {
                 first_enum_identifier_inner(value, DiagnosticScope::Secret).ok_or(())
             })
@@ -9372,7 +9393,7 @@ mod tests {
             panic!("expected Secret wrapper");
         };
         assert!(matches!(
-            inner.expose_plaintext(),
+            inner.value().unwrap().expose_plaintext(),
             Value::Concrete(ConcreteValue::CanonicalEnum(value))
                 if value.api_value() == "Enabled"
         ));
@@ -13731,7 +13752,7 @@ mod tests {
         match canon {
             Value::Deferred(DeferredValue::Secret(inner)) => {
                 crate::assert_differ_eq!(
-                    inner.expose_plaintext().clone(),
+                    inner.value().unwrap().expose_plaintext().clone(),
                     Value::Concrete(ConcreteValue::StringList(vec!["s".into()]))
                 );
             }

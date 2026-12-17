@@ -35,8 +35,7 @@ callbacks. Without a section entry, Required omission remains an error.
 
 Users supply secret configuration as a direct `env("NAME")`. Literals,
 interpolations, references and other calls are rejected at that attribute's
-position. `env` needs one plain string literal argument. `secret()` and
-`decrypt()` keep their existing prohibition in provider configuration.
+position. `env` needs one plain string literal argument. `secret()`, including provider function payloads, is prohibited in provider configuration.
 Validation and LSP never read the variable. Runtime rejects unset or empty
 values, retains protected payloads on the host and registers them for host
 masking before callbacks. `initialize` receives an ordinary string on the

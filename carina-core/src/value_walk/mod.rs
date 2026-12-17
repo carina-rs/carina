@@ -390,6 +390,8 @@ pub enum LeafKind {
     BindingRef,
     Unknown,
     Placeholder,
+    /// A protected provider invocation with no value child to traverse.
+    ProviderCall,
 }
 
 /// Nonrecursive reference data for an owner-managed binding worklist.
@@ -728,11 +730,19 @@ impl<P: ValueKind, B: BindingAddress> ScopedLeaf<'_, Transform, P, B> {
         }))
     }
     pub fn replace<O: WalkOutput>(self, value: Value<P, B>, output: O) -> Step<Transform, O, P, B> {
-        Step::new(Ok(RewriteProduct {
-            value,
-            output,
-            changed: true,
-        }))
+        match self.input {
+            // Only the owning secret position can replace a provider invocation
+            // with its sealed result. An ordinary leaf rewrite has no such slot.
+            LeafInput::ProviderCall(_) => Step::new(Err(WalkError::Rejected)),
+            LeafInput::ResourceRef(_)
+            | LeafInput::BindingRef(_)
+            | LeafInput::Unknown(_)
+            | LeafInput::Placeholder(_) => Step::new(Ok(RewriteProduct {
+                value,
+                output,
+                changed: true,
+            })),
+        }
     }
 }
 
@@ -835,7 +845,19 @@ impl<P: ValueKind, B: BindingAddress> SecretChild<'_, Inspect, P, B> {
     ) -> SecretStep<Inspect, A::Output, P, B> {
         // The payload's crate-private read is confined here. No cursor exposes it.
         SecretStep {
-            step: Step::new(dispatch(self.payload.expose_plaintext(), self.at, algebra)),
+            step: Step::new(match self.payload.value() {
+                Ok(content) => dispatch(content.expose_plaintext(), self.at, algebra),
+                Err(crate::parser::ProviderFunctionsNotSupported) => {
+                    algebra
+                        .placeholder(
+                            &self.at,
+                            ScopedLeaf {
+                                input: LeafInput::ProviderCall(self.payload),
+                            },
+                        )
+                        .result
+                }
+            }),
         }
     }
 }
@@ -844,6 +866,19 @@ impl<P: ValueKind, B: BindingAddress> SecretChild<'_, Transform, P, B> {
         self,
         algebra: &mut A,
     ) -> SecretStep<Transform, A::Output, P, B> {
+        match self.payload.value() {
+            Ok(_) => {}
+            Err(crate::parser::ProviderFunctionsNotSupported) => {
+                return SecretStep {
+                    step: algebra.placeholder(
+                        &self.at,
+                        ScopedLeaf {
+                            input: LeafInput::ProviderCall(self.payload),
+                        },
+                    ),
+                };
+            }
+        }
         let mut result = None;
         let mapped = self.payload.try_map(|value| {
             engine::dispatch_bound(value.clone(), self.at, algebra).map(|product| {

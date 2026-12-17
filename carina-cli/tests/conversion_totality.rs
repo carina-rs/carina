@@ -42,7 +42,8 @@ fn assert_secret_operand_rejection(
 ) {
     use tower_lsp::lsp_types::{DiagnosticSeverity, NumberOrString, Position, Range};
 
-    let message = "secret() and decrypt() are allowed only as complete attribute or literal field values; their payload cannot be a map or list.";
+    let message =
+        "secret() is allowed only as a complete attribute value or a value inside a map literal.";
     let start = source.find("secret(").unwrap();
     let end = start + source[start..].find(')').unwrap() + 1;
     let errors = json["errors"]
@@ -141,7 +142,9 @@ fn round5_generated_p1_covers_every_grammar_context() {
                     continue;
                 }
             };
-            if context.label == "secret" && !matches!(evaluation, Evaluation::NeverExpanded) {
+            if matches!(context.label, "secret" | "provider-function-argument")
+                && !matches!(evaluation, Evaluation::NeverExpanded)
+            {
                 // `let_unused` in the shared case table checks the rejected
                 // binding. A complete attribute reaches the conversion Judge.
                 let source = fixture.files.get_mut("main.crn").unwrap();
@@ -232,6 +235,9 @@ fn round5_generated_p1_covers_every_grammar_context() {
                         .message()
                         .ends_with("not supported at this position")
                         || matches!(context.label, "secret" | "nested-convert")
+                        || (context.label == "provider-function-argument"
+                            && finding.message()
+                                == "checked conversion failed: (secret) failed validation")
                 }
             });
             if conversions.len() != expected

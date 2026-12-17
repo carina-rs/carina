@@ -1278,7 +1278,7 @@ pub(crate) struct ModuleResolver<'cfg, P = StrictTypeResolution> {
     /// `ExpansionTrace` so plan rendering can label a composition
     /// group with `module "<binding>" (<source_path>)` (carina#3322).
     pub(super) module_paths: HashMap<String, String>,
-    /// Parser configuration (decryptor, custom validators)
+    /// Parser configuration (environment and custom validators)
     pub(super) session: &'cfg dyn crate::validation::deferred_types::ProviderTypeCheckContext,
     /// Schema authority used by the mandatory pre-expansion reference check.
     pub(super) schemas: &'cfg SchemaRegistry,

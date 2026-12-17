@@ -1143,7 +1143,7 @@ impl<P: PlaceholderKind> ProtectedSecret<'_, P, AbsoluteBindingAddress> {
     pub(crate) fn require_known_for_serialization(
         &self,
     ) -> Result<(), crate::value::SerializationError> {
-        self.payload.try_inspect(|value| {
+        self.payload.value()?.try_inspect(|value| {
             super::require_known_classification(
                 value
                     .knowledge(&KnowledgeContext::validation())
@@ -2206,8 +2206,8 @@ impl<'a, P: PlaceholderKind, B: BindingAddress> PlanIterable<'a, P, B> {
                 | KnownView::Bool(_)
                 | KnownView::Duration(_) => None,
             },
-            |secret| {
-                secret.payload.visit(|value| match value.as_concrete() {
+            |secret| match secret.payload.value() {
+                Ok(content) => content.visit(|value| match value.as_concrete() {
                     Some(super::ConcreteValueRef::List(items)) => Some(C::List(items.len())),
                     Some(super::ConcreteValueRef::Map(items)) => Some(C::Map(items.len())),
                     Some(super::ConcreteValueRef::StringList(items)) => {
@@ -2223,7 +2223,8 @@ impl<'a, P: PlaceholderKind, B: BindingAddress> PlanIterable<'a, P, B> {
                         | super::ConcreteValueRef::Duration(_),
                     )
                     | None => None,
-                })
+                }),
+                Err(crate::parser::ProviderFunctionsNotSupported) => None,
             },
         )?;
         Some(Self {
@@ -2929,8 +2930,19 @@ fn classify_value<
             }
         }
         Value::Deferred(DeferredValue::Secret(payload)) => {
-            let SecretClassification(inner) =
-                payload.try_inspect(|inner| classify(inner, cx, pos).map(SecretClassification))?;
+            let inner = match payload.value() {
+                Err(crate::parser::ProviderFunctionsNotSupported) => pending(
+                    value,
+                    WaitOn::Evaluation(EvaluationKind::AuthoredSecret),
+                    Phase::Plan,
+                    PendingReason::Evaluation(EvaluationKind::AuthoredSecret),
+                ),
+                Ok(content) => {
+                    let SecretClassification(inner) = content
+                        .try_inspect(|inner| classify(inner, cx, pos).map(SecretClassification))?;
+                    inner
+                }
+            };
             if let Some(error) = inner.failure() {
                 return Ok(Classification::Failed(AttemptedFailure {
                     source: value,
@@ -3351,12 +3363,15 @@ impl<'a, P: super::ValueKind, B: BindingAddress> OptionalOperand<'a, P, B> {
 
 impl<P: PlaceholderKind, B: BindingAddress> ProtectedSecret<'_, P, B> {
     pub(crate) fn permits_import_identifier(&self) -> bool {
-        self.payload.visit(|value| {
-            matches!(
-                value,
-                Value::Concrete(ConcreteValue::String(_) | ConcreteValue::EnumIdentifier(_))
-            )
-        })
+        match self.payload.value() {
+            Ok(content) => content.visit(|value| {
+                matches!(
+                    value,
+                    Value::Concrete(ConcreteValue::String(_) | ConcreteValue::EnumIdentifier(_))
+                )
+            }),
+            Err(crate::parser::ProviderFunctionsNotSupported) => false,
+        }
     }
 }
 impl KnownValue<'_> {
@@ -3369,15 +3384,19 @@ impl KnownValue<'_> {
         match self.node.as_ref() {
             N::String(value) => crate::provider::AppliedIdentifier::new(value.expose_plaintext()),
             N::EnumIdentifier(value) => crate::provider::AppliedIdentifier::new(value.as_str()),
-            N::Secret(secret) => secret.payload.try_project_plaintext(|value| match value {
-                Value::Concrete(ConcreteValue::String(value)) => {
-                    crate::provider::AppliedIdentifier::new(value.expose_plaintext())
-                }
-                Value::Concrete(ConcreteValue::EnumIdentifier(value)) => {
-                    crate::provider::AppliedIdentifier::new(value.as_str())
-                }
-                _ => Err(crate::provider::EmptyAppliedIdentifier),
-            }),
+            N::Secret(secret) => secret
+                .payload
+                .value()
+                .map_err(|_| crate::provider::EmptyAppliedIdentifier)?
+                .try_project_plaintext(|value| match value {
+                    Value::Concrete(ConcreteValue::String(value)) => {
+                        crate::provider::AppliedIdentifier::new(value.expose_plaintext())
+                    }
+                    Value::Concrete(ConcreteValue::EnumIdentifier(value)) => {
+                        crate::provider::AppliedIdentifier::new(value.as_str())
+                    }
+                    _ => Err(crate::provider::EmptyAppliedIdentifier),
+                }),
             N::CanonicalEnum(_)
             | N::Int(_)
             | N::Float(_)

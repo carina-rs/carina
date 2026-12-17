@@ -4391,7 +4391,7 @@ fn review3_payload_string_marking_preserves_diff_results() {
         crate::resource::NoPlaceholder,
         crate::resource::AbsoluteBindingAddress,
     > = crate::resource::SecretPayload::from_observation(plain.clone());
-    let marked = payload.expose_plaintext();
+    let marked = payload.value().unwrap().expose_plaintext();
     let desired = HashMap::from([("attr".into(), marked.clone())]);
     let current = HashMap::from([("attr".into(), plain.clone())]);
     assert!(type_aware_equal(

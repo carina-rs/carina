@@ -292,9 +292,9 @@ postfix_expr = { primary ~ (index_access | field_access)* ~ (as_keyword ~ conver
 // Function call: func(args)
 function_call = { call_open ~ (expression ~ ("," ~ expression)*)? ~ paren_close }
 
-// One instance identifier followed by one or two lowercase function segments.
+// One instance identifier followed by one or two function identifiers.
 // Keep the dotted name atomic, with ordinary call whitespace allowed before `(`.
-provider_call_name = @{ identifier ~ ("." ~ ASCII_ALPHA_LOWER ~ (ASCII_ALPHA_LOWER | ASCII_DIGIT | "_")*){1,2} }
+provider_call_name = @{ identifier ~ ("." ~ identifier){1,2} }
 provider_call = { provider_call_name ~ paren_open ~ (expression ~ ("," ~ expression)*)? ~ paren_close }
 
 // Primary value

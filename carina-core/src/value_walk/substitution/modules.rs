@@ -399,7 +399,7 @@ impl<B: BindingAddress> ParserRewrite<B> for ModuleArgumentRewrite<'_, B> {
                     },
                 )?
             }
-            LeafInput::Unknown(_) => return Ok(None),
+            LeafInput::Unknown(_) | LeafInput::ProviderCall(_) => return Ok(None),
         };
         validate_substituted_argument(
             &input.cloned_value(),

@@ -273,15 +273,10 @@ mod tests {
 
     #[test]
     fn env_diagnostic_consumers_show_public_strings() {
-        let config = ProviderContext {
-            decryptor: Some(std::sync::Arc::new(|_, _| {
-                Err(crate::parser::DecryptError::Other)
-            })),
-            ..ProviderContext::new(EnvironmentSnapshot::new([
-                ("VALUE".to_string(), "env-diagnostic-value".into()),
-                ("FIELD".to_string(), ".env-diagnostic-field".into()),
-            ]))
-        };
+        let config = ProviderContext::new(EnvironmentSnapshot::new([
+            ("VALUE".to_string(), "env-diagnostic-value".into()),
+            ("FIELD".to_string(), ".env-diagnostic-field".into()),
+        ]));
         let env = |variable: &str| {
             evaluate_builtin(
                 "env",
@@ -338,14 +333,9 @@ mod tests {
                 ],
             ),
         ] {
-            let builtin = if function == "decrypt key" {
-                "decrypt"
-            } else {
-                function
-            };
             actual.push((
                 function,
-                evaluate_builtin(builtin, &args, &config).unwrap_err(),
+                evaluate_builtin(function, &args, &config).unwrap_err(),
             ));
         }
         let inventory = crate::provider_text::RedactionSet::collect([&value]);

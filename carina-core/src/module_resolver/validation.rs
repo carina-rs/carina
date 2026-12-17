@@ -637,7 +637,7 @@ fn evaluate_pending_constraint_views<'a>(
                     }
                     Err(
                         error @ (crate::resolver::ResolutionError::SecretInPublicPosition(_)
-                        | crate::resolver::ResolutionError::Decrypt(_)
+                        | crate::resolver::ResolutionError::ProviderFunction(_)
                         | crate::resolver::ResolutionError::CollectionPayload(_)
                         | crate::resolver::ResolutionError::MissingUpstreamExport { .. }
                         | crate::resolver::ResolutionError::InsideSecret { .. }
@@ -741,7 +741,7 @@ fn resolve_bound_constraint_values(
             Err(crate::resolver::ResolutionError::UnavailableSecret(error)) => Err(error),
             Err(
                 error @ (crate::resolver::ResolutionError::SecretInPublicPosition(_)
-                | crate::resolver::ResolutionError::Decrypt(_)
+                | crate::resolver::ResolutionError::ProviderFunction(_)
                 | crate::resolver::ResolutionError::CollectionPayload(_)
                 | crate::resolver::ResolutionError::MissingUpstreamExport { .. }
                 | crate::resolver::ResolutionError::InsideSecret { .. }
@@ -954,18 +954,18 @@ impl<P: PlaceholderKind, B: BindingAddress> EvalValue<P, B> {
     fn bool(self, context: &str) -> Result<bool, ResolutionError> {
         match self {
             Self::Value(Value::Concrete(ConcreteValue::Bool(value))) => Ok(value),
-            Self::Value(Value::Deferred(DeferredValue::Secret(payload))) => {
-                payload.try_inspect(|value| EvalValue::Value(value.clone()).bool(context))
-            }
+            Self::Value(Value::Deferred(DeferredValue::Secret(payload))) => payload
+                .value()?
+                .try_inspect(|value| EvalValue::Value(value.clone()).bool(context)),
             other => Err(format!("{context} must be boolean, got {}", other.kind_name()).into()),
         }
     }
     fn require_int(&self, context: &str) -> Result<(), ResolutionError> {
         match self {
             Self::Value(Value::Concrete(ConcreteValue::Int(_))) => Ok(()),
-            Self::Value(Value::Deferred(DeferredValue::Secret(payload))) => {
-                payload.try_inspect(|value| EvalValue::Value(value.clone()).require_int(context))
-            }
+            Self::Value(Value::Deferred(DeferredValue::Secret(payload))) => payload
+                .value()?
+                .try_inspect(|value| EvalValue::Value(value.clone()).require_int(context)),
             other => Err(format!("{context} must be int, got {}", other.kind_name()).into()),
         }
     }
@@ -1172,7 +1172,7 @@ fn compare_values<P: PlaceholderKind, B: BindingAddress>(
         unreachable!("null values returned above");
     };
     if let Value::Deferred(DeferredValue::Secret(payload)) = left {
-        return payload.try_inspect(|value| {
+        return payload.value()?.try_inspect(|value| {
             compare_values(
                 &EvalValue::Value(value.clone()).known()?,
                 op,
@@ -1181,7 +1181,7 @@ fn compare_values<P: PlaceholderKind, B: BindingAddress>(
         });
     }
     if let Value::Deferred(DeferredValue::Secret(payload)) = right {
-        return payload.try_inspect(|value| {
+        return payload.value()?.try_inspect(|value| {
             compare_values(
                 &EvalValue::Value(left.clone()).known()?,
                 op,

@@ -65,6 +65,7 @@ impl PlacementRole {
             | ExprKind::Interpolation { .. }
             | ExprKind::EmptyInterpolation
             | ExprKind::Call(_)
+            | ExprKind::ProviderCall { .. }
             | ExprKind::Access(_)
             | ExprKind::Integer { .. }
             | ExprKind::Iterable

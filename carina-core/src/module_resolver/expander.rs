@@ -4922,7 +4922,7 @@ mod tests {
                 panic!("expected secret")
             };
             assert!(matches!(
-                inner.expose_plaintext(),
+                inner.value().unwrap().expose_plaintext(),
                 Value::Concrete(ConcreteValue::String(_))
             ));
         }

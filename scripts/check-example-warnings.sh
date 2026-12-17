@@ -16,7 +16,7 @@ DIRS=(
     "carina-provider-awscc/acceptance-tests"
 )
 
-# Files that require runtime environment (env vars, KMS) and cannot be validated in CI
+# Files that require fixture environment variables and cannot be validated in CI
 SKIP_FILES=(
     "carina-provider-awscc/acceptance-tests/secret_env/decrypt_tag.crn"
     "carina-provider-awscc/acceptance-tests/secret_env/env_tag.crn"

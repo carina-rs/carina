@@ -27,7 +27,7 @@ Effects are values you can inspect before anything is executed. Running `carina 
 The workflow is always:
 
 1. **Init** -- `carina init` installs the provider plugins the configuration declares
-2. **Validate** -- `carina validate` checks syntax and schema without provider API calls; configurations that evaluate `decrypt()` also call AWS KMS
+2. **Validate** -- `carina validate` checks syntax and schema without executing provider functions or resource operations
 3. **Plan** -- `carina plan` computes the diff between desired state (`.crn` files) and current state
 4. **Apply** -- `carina apply` executes the plan
 

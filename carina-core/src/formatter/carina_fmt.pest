@@ -285,7 +285,7 @@ function_call = {
 }
 
 // Match the semantic grammar's atomic name and whitespace before `(`.
-provider_call_name = @{ identifier ~ ("." ~ ASCII_ALPHA_LOWER ~ (ASCII_ALPHA_LOWER | ASCII_DIGIT | "_")*){1,2} }
+provider_call_name = @{ identifier ~ ("." ~ identifier){1,2} }
 provider_call = {
     provider_call_name ~ trivia* ~ open_paren ~ (trivia* ~ expression ~ (trivia* ~ comma ~ trivia* ~ expression)*)? ~ trivia* ~ close_paren
 }

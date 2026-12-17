@@ -1730,7 +1730,7 @@ fn inspect_4495_evaluated_body_failure_and_authored_secret_result_pins() {
     let Value::Deferred(DeferredValue::Secret(inner)) = protected else {
         panic!("authored attribute lost protection")
     };
-    crate::assert_differ_eq!(inner.expose_plaintext(), &public);
+    crate::assert_differ_eq!(inner.value().unwrap().expose_plaintext(), &public);
     assert!(!format!("{protected:?}").contains("private-4495"));
     // Binding expansion and saved verification must preserve the evaluated
     // Secret too; use the normal root resolver to cross that phase boundary.

@@ -317,7 +317,7 @@ fn secret_coalesce_and_other_forms_are_rejected() {
 fn secret_intrinsics_keep_only_secret_position_error() {
     validate_cases(
         &["secret_intrinsic", "decrypt_intrinsic"],
-        "secret() and decrypt() cannot be used in provider or backend configuration.",
+        "secret() cannot be used in provider or backend configuration.",
     );
 }
 #[test]

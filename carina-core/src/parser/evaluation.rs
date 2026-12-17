@@ -143,7 +143,7 @@ impl EvaluationSite {
         match &self.scope {
             Scope::Public => evaluate().map_err(|error| EvaluationError(Failure::Public(error))),
             Scope::Protected { positions, anchor } => {
-                // Only source-free position findings and decrypt reasons survive. Other
+                // Only source-free position findings and provider-function failures survive. Other
                 // parser variants are discarded without formatting them.
                 protected_evaluation(evaluate, || {
                     let start = positions.original_position(anchor.start);
@@ -166,8 +166,8 @@ fn protected_evaluation<T>(
     evaluate().map_err(|error| {
         if let Some(report) = error.secret_position_report() {
             ProtectedParseFailure::secret_positions(report.clone())
-        } else if let Some(error) = error.decrypt_error() {
-            failure().with_decrypt(error)
+        } else if let Some(error) = error.provider_function_error() {
+            failure().with_provider_function(error)
         } else {
             failure()
         }
@@ -195,44 +195,46 @@ mod tests {
     use super::*;
 
     #[test]
-    fn protected_evaluation_preserves_fixed_decrypt_reasons_and_anchor_ranges() {
-        for (error, message) in super::super::decrypt_tests::FAILURES {
-            let failure = protected_evaluation::<()>(
-                || {
-                    Err(ParseError::from_resolution(
-                        crate::resolver::ResolutionError::Context {
-                            context: "SDK_MESSAGE_CANARY".into(),
-                            error: Box::new(crate::resolver::ResolutionError::Decrypt(error)),
-                        },
-                        7,
-                    ))
-                },
-                || ProtectedParseFailure::expression((7, 4), (7, 42)),
-            )
-            .unwrap_err();
-            let error = ParseError::from(EvaluationError(Failure::Protected(failure)));
-            let failure = error.protected_failure().unwrap();
-            assert!(matches!(
-                failure.kind(),
-                super::super::ParseFailureKind::Decrypt(_)
-            ));
-            assert_eq!(failure.range().start_line, 7);
-            assert_eq!(failure.range().start_column, 4);
-            assert_eq!(failure.range().end_column, 42);
-            assert_eq!(error.to_string(), message);
-            assert!(!format!("{error:?}").contains("CANARY"));
-            let repeated = protected_evaluation::<()>(
-                || Err(error),
-                || ProtectedParseFailure::expression((7, 4), (7, 42)),
-            )
-            .unwrap_err();
-            assert_eq!(repeated.to_string(), message);
-            let repeated = ParseError::from(EvaluationError(Failure::Protected(repeated)));
-            assert_eq!(
-                crate::resolver::ResolutionError::from(repeated).to_string(),
-                message
-            );
-        }
+    fn protected_evaluation_preserves_provider_function_failure_and_anchor_ranges() {
+        let (error, message) = (
+            super::super::ProviderFunctionsNotSupported,
+            super::super::ProviderFunctionsNotSupported.to_string(),
+        );
+        let failure = protected_evaluation::<()>(
+            || {
+                Err(ParseError::from_resolution(
+                    crate::resolver::ResolutionError::Context {
+                        context: "SDK_MESSAGE_CANARY".into(),
+                        error: Box::new(crate::resolver::ResolutionError::ProviderFunction(error)),
+                    },
+                    7,
+                ))
+            },
+            || ProtectedParseFailure::expression((7, 4), (7, 42)),
+        )
+        .unwrap_err();
+        let error = ParseError::from(EvaluationError(Failure::Protected(failure)));
+        let failure = error.protected_failure().unwrap();
+        assert!(matches!(
+            failure.kind(),
+            super::super::ParseFailureKind::ProviderFunction(_)
+        ));
+        assert_eq!(failure.range().start_line, 7);
+        assert_eq!(failure.range().start_column, 4);
+        assert_eq!(failure.range().end_column, 42);
+        assert_eq!(error.to_string(), message);
+        assert!(!format!("{error:?}").contains("CANARY"));
+        let repeated = protected_evaluation::<()>(
+            || Err(error),
+            || ProtectedParseFailure::expression((7, 4), (7, 42)),
+        )
+        .unwrap_err();
+        assert_eq!(repeated.to_string(), message);
+        let repeated = ParseError::from(EvaluationError(Failure::Protected(repeated)));
+        assert_eq!(
+            crate::resolver::ResolutionError::from(repeated).to_string(),
+            message
+        );
     }
 
     #[test]

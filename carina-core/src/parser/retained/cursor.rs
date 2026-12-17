@@ -430,6 +430,7 @@ impl<'s, B: BindingAddress> AuthoredUse<'s, B> {
             ExprKind::Interpolation { .. }
             | ExprKind::EmptyInterpolation
             | ExprKind::Call(_)
+            | ExprKind::ProviderCall { .. }
             | ExprKind::Function { .. }
             | ExprKind::Access(_)
             | ExprKind::Integer { .. }
@@ -620,6 +621,7 @@ impl<'s, B: BindingAddress> AuthoredUse<'s, B> {
             AuthoredForm::Computed => match self.node.kind() {
                 ExprKind::Interpolation { .. }
                 | ExprKind::Call(_)
+                | ExprKind::ProviderCall { .. }
                 | ExprKind::Integer { .. }
                 | ExprKind::Access(_)
                 | ExprKind::DynamicAccess => AuthoredNavigation::Parts,
@@ -1535,7 +1537,9 @@ impl<B: BindingAddress> ExpressionReport<B> {
                 ExprKind::List => EdgeRole::ListItem,
                 ExprKind::Map(_) => EdgeRole::MapValue,
                 ExprKind::Interpolation { .. } => EdgeRole::InterpolationPart,
-                ExprKind::Call(_) | ExprKind::Function { .. } => EdgeRole::CallArgument,
+                ExprKind::Call(_) | ExprKind::ProviderCall { .. } | ExprKind::Function { .. } => {
+                    EdgeRole::CallArgument
+                }
                 ExprKind::Integer { .. } => EdgeRole::ArithmeticOperand,
                 ExprKind::Access(_) | ExprKind::DynamicAccess => EdgeRole::AccessBase,
                 ExprKind::If => EdgeRole::IfBranch,

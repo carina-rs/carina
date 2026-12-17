@@ -43,9 +43,10 @@ pub(crate) fn contains_comparison_expression(value: &Value) -> bool {
             | ConcreteValue::Duration(_)
             | ConcreteValue::StringList(_),
         ) => false,
-        Value::Deferred(DeferredValue::Secret(inner)) => {
-            inner.visit(contains_comparison_expression)
-        }
+        Value::Deferred(DeferredValue::Secret(inner)) => match inner.value() {
+            Ok(content) => content.visit(contains_comparison_expression),
+            Err(crate::parser::ProviderFunctionsNotSupported) => false,
+        },
         Value::Deferred(DeferredValue::Placeholder(SnapshotLeaf::RedactedSecret { .. })) => false,
         Value::Deferred(DeferredValue::Placeholder(SnapshotLeaf::Expression(never))) => {
             match *never {}
@@ -904,16 +905,18 @@ pub(super) fn pairing_hashes<R: ReferenceEquality>(
             // hashes cover plaintext (including schema normalizations); the
             // fixed tag deliberately admits every state-secret spelling for
             // exact verification by `similarity_score`.
-            hashes.extend(
-                inner
-                    .try_project_plaintext(|value| {
-                        Ok::<_, std::convert::Infallible>(pairing_hashes(
-                            value, attr_type, defs, context,
-                        ))
-                    })
-                    .unwrap(),
-            );
-            hashes.push(secret_state_pairing_hash());
+            if let Ok(content) = inner.value() {
+                hashes.extend(
+                    content
+                        .try_project_plaintext(|value| {
+                            Ok::<_, std::convert::Infallible>(pairing_hashes(
+                                value, attr_type, defs, context,
+                            ))
+                        })
+                        .unwrap(),
+                );
+                hashes.push(secret_state_pairing_hash());
+            }
         }
         // Arithmetic has its own canonical hash above. A nested Secret is
         // normalized to an outer Secret by the evaluator before comparison,

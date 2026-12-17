@@ -461,6 +461,8 @@ fn unresolved_attribute_diagnostic(
             .values()
             .find_map(|item| unresolved_attribute_diagnostic(item, attribute_key, bindings)),
         Value::Deferred(DeferredValue::Secret(inner)) => inner
+            .value()
+            .ok()?
             .try_inspect(|value| {
                 match unresolved_attribute_diagnostic(value, attribute_key, bindings) {
                     Some(error) => Err(error),

@@ -1030,13 +1030,19 @@ fn check_protected_value<'s, P: PlaceholderKind, B: BindingAddress>(
     let Value::Deferred(DeferredValue::Secret(inner)) = value else {
         return check(value);
     };
-    let checked =
-        inner.try_project_plaintext(
-            |value| match check_protected_value(expected, value, check) {
-                Mismatch(_) => Err(()),
-                checked => Ok(checked),
-            },
-        );
+    let content = match inner.value() {
+        Ok(content) => content,
+        // No provider return declaration or value exists yet.
+        Err(crate::parser::ProviderFunctionsNotSupported) => {
+            return deferred_provider_check(expected, value);
+        }
+    };
+    let checked = content.try_project_plaintext(|value| {
+        match check_protected_value(expected, value, check) {
+            Mismatch(_) => Err(()),
+            checked => Ok(checked),
+        }
+    });
     match checked {
         Err(()) => Mismatch(mismatch(expected, value)),
         Ok(TypeExprValueCheck::Deferred(mut deferred)) => {

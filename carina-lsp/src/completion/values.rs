@@ -2630,7 +2630,7 @@ fn return_type_fits(
                     Shape::Int { .. } | Shape::List { .. } | Shape::Map { .. }
                 )
         }
-        R::Argument(_) | R::SecretString => false,
+        R::Argument(_) => false,
     }
 }
 

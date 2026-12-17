@@ -687,19 +687,20 @@ fn deps_upstream_syntax_error_preserves_loader_diagnostic() {
 
 // D-decrypt
 #[test]
-fn deps_skips_decrypt_in_resource_tags() {
+fn deps_skips_provider_call_in_resource_tags() {
     let f = Fixture::new();
     f.source_only_project(
         r#"let up = upstream_state { source = "../up" }
 mock.test.Thing {
   name = "a"
-  tags = { T = decrypt("Y2lwaGVy") }
+  tags = { T = secret(mock.kms.decrypt("Y2lwaGVy")) }
 }
 "#,
     );
     let output = f.run(&["deps", "project", "--json"]);
     assert!(
-        !String::from_utf8_lossy(&output.stderr).contains("decrypt() requires"),
+        !String::from_utf8_lossy(&output.stderr)
+            .contains("provider functions are not supported yet"),
         "{}",
         text(&output)
     );
@@ -792,7 +793,7 @@ fn deps_skips_unrelated_evaluation_and_duplicates_in_transitive_directories() {
         "provider unavailable { source = nofunc('x') version = env('DEPS_UNUSED_VALUE') }\n",
         "provider unavailable { region = nofunc('x') }\n",
         "backend local { path = 1 + 'x' }\n",
-        "backend local { path = decrypt('Y2lwaGVy') }\n",
+        "backend local { path = secret(mock.kms.decrypt('Y2lwaGVy')) }\n",
         "let unused = secret('text')\nexports { unused = nofunc('x') }\n",
     ] {
         fs::write(f.root().join("up/unrelated.crn"), source).unwrap();
@@ -823,7 +824,7 @@ fn deps_skips_imported_module_directories() {
 
 // D-upstream-decrypt
 #[test]
-fn deps_skips_decrypt_in_upstream_resource_tags() {
+fn deps_skips_provider_call_in_upstream_resource_tags() {
     let f = Fixture::new();
     f.source_only_project("let up = upstream_state { source = \"../up\" }\n");
     fs::write(
@@ -832,13 +833,14 @@ fn deps_skips_decrypt_in_upstream_resource_tags() {
 provider mock {}
 exports { s = "text" }
 mock.test.Thing { name = "a"
- tags = { T = decrypt("Y2lwaGVy") } }
+ tags = { T = secret(mock.kms.decrypt("Y2lwaGVy")) } }
 "#,
     )
     .unwrap();
     let output = f.run(&["deps", "project", "--json"]);
     assert!(
-        !String::from_utf8_lossy(&output.stderr).contains("decrypt() requires"),
+        !String::from_utf8_lossy(&output.stderr)
+            .contains("provider functions are not supported yet"),
         "{}",
         text(&output)
     );

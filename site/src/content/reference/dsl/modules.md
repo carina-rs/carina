@@ -54,7 +54,7 @@ cross a state boundary. Export an identity value such as
 
 ## Secrets in Modules and Exports
 
-Write `secret()` or `decrypt()` at the resource attribute that consumes the
+Write `secret()` or `secret(instance.function(...))` at the resource attribute that consumes the
 input, including literal map/struct fields along that attribute's literal path.
 Calls at module arguments, argument defaults, module `attributes` outputs or
 root `exports` are validation errors. Reading an attribute authored with either

@@ -1,7 +1,7 @@
-//! Provider context for provider-injected validators and decryptor
+//! Provider context for provider-injected validators
 //!
 //! `ProviderContext` allows CLI/providers to inject custom type validators
-//! and a decryptor function into the parser without using global mutable state.
+//! into the parser without using global mutable state.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
@@ -1740,34 +1740,10 @@ impl CustomTypeResolver for ProviderCustomTypes {
     }
 }
 
-/// A decryption failure that cannot retain ciphertext, plaintext, or SDK causes.
+/// The temporary execution gate for provider function payloads until protocol support lands.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
-pub enum DecryptError {
-    #[error("decrypt() failed: AWS credentials are not available for KMS")]
-    CredentialsUnavailable,
-    #[error("decrypt() failed: KMS denied access to the key")]
-    AccessDenied,
-    #[error("decrypt() failed: KMS key not found or disabled")]
-    KeyNotFoundOrDisabled,
-    #[error("decrypt() failed: ciphertext is not valid base64")]
-    InvalidBase64,
-    #[error("decrypt() failed: the decrypted value is not valid UTF-8")]
-    InvalidUtf8,
-    #[error("decrypt() failed: KMS request failed (other)")]
-    Other,
-}
-
-impl crate::resource::InsideSecret for DecryptError {
-    fn inside_secret(self) -> Self {
-        self
-    }
-}
-
-/// Signature for a decryptor function.
-///
-/// Takes `(ciphertext, optional_key)` and returns the decrypted plaintext or an error.
-pub type DecryptorFn =
-    std::sync::Arc<dyn Fn(&str, Option<&str>) -> Result<String, DecryptError> + Send + Sync>;
+#[error("provider functions are not supported yet")]
+pub struct ProviderFunctionsNotSupported;
 
 /// One configuration declaration retains its validated schema and agreed descriptions.
 ///
@@ -1814,15 +1790,13 @@ pub enum CredentialDefaultsError {
 
 /// Configuration for the parser, allowing providers to inject behavior.
 ///
-/// This replaces the global `Mutex`-based decryptor registration and enables
+/// Enables
 /// provider-specific validators (e.g., ARN, availability_zone) to be injected
 /// from provider crates while being callable during parsing.
 #[derive(Clone)]
 pub struct ProviderContext {
     /// Owned environment for the `env()` built-in function.
     pub environment: crate::EnvironmentSnapshot,
-    /// Optional decryptor for the `decrypt()` built-in function.
-    pub decryptor: Option<DecryptorFn>,
     /// The catalog is unloaded, fully loaded, or partial with explicit failed owners.
     /// Recognition and validation share one snapshot. Missing names defer only
     /// when they may belong to an unavailable owner.
@@ -1837,7 +1811,6 @@ impl ProviderContext {
     pub fn new(environment: crate::EnvironmentSnapshot) -> Self {
         Self {
             environment,
-            decryptor: None,
             custom_types: ProviderCustomTypes::default(),
             resource_types: HashSet::new(),
             provider_config_schemas: BTreeMap::new(),
@@ -1943,7 +1916,6 @@ impl LoadedProviderContext {
     pub fn with_runtime(&self, runtime: &ProviderContext) -> Self {
         let mut catalog = self.as_provider_context().clone();
         catalog.environment = runtime.environment.clone();
-        catalog.decryptor = runtime.decryptor.clone();
         Self::new(catalog)
     }
 
@@ -1997,13 +1969,6 @@ impl LoadedProviderContext {
             ..crate::parser::ProviderContext::new(crate::EnvironmentSnapshot::empty())
         })
     }
-
-    #[cfg(any(test, feature = "test-utils"))]
-    pub fn set_decryptor_for_test(&mut self, decryptor: DecryptorFn) {
-        std::sync::Arc::get_mut(&mut self.0)
-            .expect("test fixture must not mutate a cloned LoadedProviderContext")
-            .decryptor = Some(decryptor);
-    }
 }
 
 impl std::ops::Deref for LoadedProviderContext {
@@ -2027,7 +1992,6 @@ impl std::fmt::Debug for ProviderContext {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ProviderContext")
             .field("environment", &self.environment)
-            .field("decryptor", &self.decryptor.as_ref().map(|_| "..."))
             .field("custom_types", &self.custom_types)
             .field("resource_types", &self.resource_types)
             .finish()

@@ -79,7 +79,30 @@ pub(crate) fn evaluate(
             None
         };
         let mut parts = call.into_inner();
-        let name = next_pair(&mut parts, "intrinsic name", "attribute intrinsic")?;
+        let _name = next_pair(&mut parts, "intrinsic name", "attribute intrinsic")?;
+        let arguments = parts.collect::<Vec<_>>();
+        if !piped && arguments.len() == 1 {
+            let payload = literal_root(arguments[0].clone());
+            if payload.as_rule() == Rule::provider_call {
+                let mut call = payload.into_inner();
+                let name = next_pair(&mut call, "provider function name", "secret payload")?;
+                let (instance, function) = name
+                    .as_str()
+                    .split_once('.')
+                    .expect("qualified provider call");
+                let args = call
+                    .map(|argument| public_argument(argument, ctx, line))
+                    .collect::<Result<Vec<_>, _>>()?;
+                return Ok(ParsedSinkValue::Ready(Value::Deferred(
+                    DeferredValue::Secret(position.provider_call(
+                        instance.to_owned(),
+                        function.to_owned(),
+                        args,
+                    )),
+                )));
+            }
+        }
+        let parts = arguments.into_iter();
         let mut args = parts
             .map(|arg| {
                 let expression = crate::parser::parse_expression(arg, ctx)?;
@@ -111,21 +134,16 @@ pub(crate) fn evaluate(
                     .map_err(|error| ParseError::from_resolution(error.into(), line))?,
             );
         }
-        let payload = if name.as_str() == "decrypt" {
-            position.decrypt(args, ctx.config)
-        } else {
-            if args.len() != 1 {
-                return Err(ParseError::Leaf(ParseErrorLeaf::InvalidExpression {
-                    line,
-                    message: "secret() expects one argument".into(),
-                })
-                .at(&location));
-            }
-            position
-                .prepare(args.into_iter().next().expect("one argument"))
-                .map_err(Into::into)
+        if args.len() != 1 {
+            return Err(ParseError::Leaf(ParseErrorLeaf::InvalidExpression {
+                line,
+                message: "secret() expects one argument".into(),
+            })
+            .at(&location));
         }
-        .map_err(|error| ParseError::from_resolution(error, line).at(&location))?;
+        let payload = position
+            .prepare(args.into_iter().next().expect("one argument"))
+            .map_err(|error| ParseError::from_resolution(error.into(), line).at(&location))?;
         return Ok(ParsedSinkValue::Ready(Value::Deferred(
             DeferredValue::Secret(payload),
         )));
@@ -210,4 +228,29 @@ pub(crate) fn evaluate(
             .into_sink_value()
             .map_err(|error| ParseError::from_eval_value(error, line)),
     }
+}
+
+/// Only public arguments are evaluated. The provider call itself has no
+/// ordinary-expression evaluation arm and never produces a PublicValue.
+fn public_argument(
+    pair: Pair<'_, Rule>,
+    ctx: &ParseContext,
+    line: usize,
+) -> Result<
+    PublicValue<crate::resource::ParserPlaceholder, crate::resource::RelativeBindingName>,
+    ParseError,
+> {
+    let expression = crate::parser::parse_expression(pair, ctx)?;
+    let value = expression
+        .projection()
+        .ok_or_else(|| {
+            ParseError::Leaf(ParseErrorLeaf::InvalidExpression {
+                line,
+                message: "expected a public provider function argument".into(),
+            })
+        })?
+        .clone();
+    let value =
+        crate::parser::functions::try_evaluate_fn_value(value.clone(), ctx, line).unwrap_or(value);
+    PublicValue::admit(value).map_err(|error| ParseError::from_resolution(error.into(), line))
 }

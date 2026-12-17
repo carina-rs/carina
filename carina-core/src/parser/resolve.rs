@@ -1539,6 +1539,21 @@ impl RootInputFailure {
             Self::Backend(error) | Self::Value(error) => error,
         }
     }
+
+    pub(crate) fn with_authored_secret_read(self, syntax: &super::SyntaxInventory) -> Self {
+        if let Self::Value(error) = &self
+            && error.is_public_secret_failure()
+        {
+            let report = syntax.judge_failed_public_evaluation();
+            if !report.findings().is_empty() {
+                return ParseError::Leaf(ParseErrorLeaf::ProtectedFile(Box::new(
+                    super::ProtectedParseFailure::secret_positions(report),
+                )))
+                .into();
+            }
+        }
+        self
+    }
 }
 impl From<ParseError> for RootInputFailure {
     fn from(error: ParseError) -> Self {
@@ -1552,6 +1567,7 @@ pub(crate) fn resolve_resource_refs_with_backend_failure<E: ExportParamLike>(
     session: Option<&dyn crate::validation::deferred_types::ProviderTypeCheckContext>,
     resolution: ResolutionContext,
 ) -> Result<(), RootInputFailure> {
+    let syntax = parsed.parser_binding_metadata.syntax().clone();
     #[cfg(feature = "test-utils")]
     if crate::test_utils::resolver_kind::is_observing() {
         assert!(
@@ -1559,9 +1575,11 @@ pub(crate) fn resolve_resource_refs_with_backend_failure<E: ExportParamLike>(
             "resolver-kind observation requires a None session; live session checks must not be replayed"
         );
         if crate::test_utils::resolver_kind::is_plain_capture() {
-            return oracle::collect_plain_invocation(parsed, config, resolution);
+            return oracle::collect_plain_invocation(parsed, config, resolution)
+                .map_err(|error| error.with_authored_secret_read(&syntax));
         }
-        return oracle::compare_invocation(parsed, config, session, resolution);
+        return oracle::compare_invocation(parsed, config, session, resolution)
+            .map_err(|error| error.with_authored_secret_read(&syntax));
     }
     resolve_resource_refs_output::<ParserPlaceholder, E>(
         parsed,
@@ -1570,6 +1588,7 @@ pub(crate) fn resolve_resource_refs_with_backend_failure<E: ExportParamLike>(
         resolution,
         &mut |_, _, _, value| value,
     )
+    .map_err(|error| error.with_authored_secret_read(&syntax))
 }
 
 fn resolve_resource_refs_output<P: ResolveKind, E: ExportParamLike>(
@@ -1808,7 +1827,7 @@ fn resolve_resource_refs_output<P: ResolveKind, E: ExportParamLike>(
     // their iterable is still unknown, but function calls in the template
     // can nevertheless have fully-known arguments. Evaluate those calls at
     // the same semantic seam as ordinary resources. In particular this turns
-    // `secret(...)`, `decrypt(...)`, and expressions derived from them into
+    // `secret(...)` and expressions derived from it into
     // `DeferredValue::Secret` before saved-plan redaction; leaving the raw
     // call here would serialize its plaintext arguments from a deferred plan
     // effect. Keep resource references deferred so apply-time expansion still
@@ -2866,7 +2885,7 @@ fn for_each_resolution_child<'a, B: BindingAddress>(
         GenericValue::Deferred(DeferredValue::Secret(secret)) => {
             // Protection travels with every queued descendant.
             // Mask errors even if a child fails before Secret finishes.
-            secret.visit(|child| enqueue(child, DiagnosticScope::Secret));
+            secret.visit_plaintext_reference_inventory(enqueue);
         }
         GenericValue::Concrete(
             ConcreteValue::String(_)
@@ -4158,7 +4177,7 @@ let item = mock.test.resource {
         assert!(matches!(
             comment(&parsed),
             Value::Deferred(DeferredValue::Secret(inner))
-                if matches!(inner.expose_plaintext(), Value::Deferred(DeferredValue::Unavailable {
+                if matches!(inner.value().unwrap().expose_plaintext(), Value::Deferred(DeferredValue::Unavailable {
                     name: crate::builtins::BuiltinFunction::env,
                     ..
                 }))

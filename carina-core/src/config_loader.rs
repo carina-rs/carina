@@ -166,7 +166,7 @@ impl DuplicateDeclaration {
             }
             parser::ParseErrorLeaf::ProviderSecret(_)
             | parser::ParseErrorLeaf::RetainedEvidence(_)
-            | parser::ParseErrorLeaf::Decrypt { .. }
+            | parser::ParseErrorLeaf::ProviderFunction { .. }
             | parser::ParseErrorLeaf::InsideSecret { .. }
             | parser::ParseErrorLeaf::SecretInConstraint { .. }
             | parser::ParseErrorLeaf::InterpolationInConstraintString { .. }
@@ -1270,7 +1270,7 @@ pub fn load_deps_configuration_report(
 }
 
 /// Read provider headers and evaluate only the backend's checked reference
-/// closure. There is no schema catalog, decryptor, module or upstream loader.
+/// closure. There is no schema catalog, module or upstream loader.
 pub fn load_init_configuration_report(
     path: &ResolvedPath,
     environment: &crate::EnvironmentSnapshot,

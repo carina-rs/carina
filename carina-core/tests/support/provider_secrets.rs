@@ -128,12 +128,12 @@ pub const CASES: &[(&str, &str, &str)] = &[
     (
         "secret_intrinsic",
         "secret-position",
-        "secret() and decrypt() cannot be used in provider or backend configuration.",
+        "secret() cannot be used in provider or backend configuration.",
     ),
     (
         "decrypt_intrinsic",
         "secret-position",
-        "secret() and decrypt() cannot be used in provider or backend configuration.",
+        "secret() cannot be used in provider or backend configuration.",
     ),
 ];
 

@@ -1006,11 +1006,13 @@ impl RedactionSet {
         ) {
             match value {
                 Value::Deferred(DeferredValue::Secret(payload)) => {
-                    let _: Result<(), std::convert::Infallible> =
-                        payload.try_project_plaintext(|value| {
-                            visit(value, true, out);
-                            Ok(())
-                        });
+                    if let Ok(content) = payload.value() {
+                        let _: Result<(), std::convert::Infallible> = content
+                            .try_project_plaintext(|value| {
+                                visit(value, true, out);
+                                Ok(())
+                            });
+                    }
                 }
                 Value::Concrete(ConcreteValue::List(values)) => {
                     for value in values {

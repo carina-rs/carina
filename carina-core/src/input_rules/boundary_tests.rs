@@ -498,9 +498,12 @@ fn check_shared_alias_walker(protected: bool) {
                     map.contains_key("rule") || map.values().any(contains_alias)
                 }
                 Value::Concrete(ConcreteValue::List(items)) => items.iter().any(contains_alias),
-                Value::Deferred(DeferredValue::Secret(payload)) => {
-                    contains_alias(payload.plaintext_for_test())
-                }
+                Value::Deferred(DeferredValue::Secret(payload)) => contains_alias(
+                    payload
+                        .value()
+                        .expect("value-bearing secret")
+                        .plaintext_for_test(),
+                ),
                 _ => false,
             }
         }

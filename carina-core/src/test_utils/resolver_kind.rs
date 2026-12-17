@@ -568,7 +568,7 @@ pub(crate) fn same_parse_error(
         // Presentation and typed identity above already compare these leaves.
         ParseErrorLeaf::ProviderSecret(_)
         | ParseErrorLeaf::RetainedEvidence(_)
-        | ParseErrorLeaf::Decrypt { .. }
+        | ParseErrorLeaf::ProviderFunction { .. }
         | ParseErrorLeaf::InsideSecret { .. }
         | ParseErrorLeaf::SecretInConstraint { .. }
         | ParseErrorLeaf::ValueWalk(_)

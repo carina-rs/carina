@@ -524,6 +524,7 @@ fn rejection<B: BindingAddress>(
             | ExprKind::EmptyInterpolation
             | ExprKind::Secret
             | ExprKind::Call(_)
+            | ExprKind::ProviderCall { .. }
             | ExprKind::Function { .. }
             | ExprKind::Sequence
             | ExprKind::Access(_)
@@ -932,6 +933,7 @@ pub(crate) fn check<K: AssignmentKind, P: crate::resource::PlaceholderKind, B: B
         | ExprKind::EmptyInterpolation
         | ExprKind::Secret
         | ExprKind::Call(_)
+        | ExprKind::ProviderCall { .. }
         | ExprKind::Function { .. }
         | ExprKind::Sequence
         | ExprKind::Access(_)

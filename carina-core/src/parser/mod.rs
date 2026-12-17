@@ -151,10 +151,10 @@ pub(crate) use ast::{
 pub(crate) use config::ProviderCustomTypeSource;
 pub use config::{
     CredentialDefaultsError, CustomTypeResolver, CustomTypeValidationError,
-    CustomTypeValidationTarget, CustomTypeValidatorFn, DecryptError, DecryptorFn,
-    IdentifiedCustomTypeDeclaration, LoadedProviderContext, NonEmptySchemaTypeOwners,
-    OwnedTypeIdentity, ProviderConfigDeclaration, ProviderContext, ProviderCustomTypes,
-    ResolvedSchemaType, SchemaTypeOwner, unavailable_provider_kinds, validate_custom_type_value,
+    CustomTypeValidationTarget, CustomTypeValidatorFn, IdentifiedCustomTypeDeclaration,
+    LoadedProviderContext, NonEmptySchemaTypeOwners, OwnedTypeIdentity, ProviderConfigDeclaration,
+    ProviderContext, ProviderCustomTypes, ProviderFunctionsNotSupported, ResolvedSchemaType,
+    SchemaTypeOwner, unavailable_provider_kinds, validate_custom_type_value,
 };
 #[cfg(test)]
 pub(crate) use config::{fixture_custom_type_rejection, fixture_invalid_custom_type_value};
@@ -240,8 +240,6 @@ pub use expressions::validate_expr::CompareOp;
 pub(crate) use let_binding::{LetBindingKind, LetBindingRhs, if_structural_handle};
 pub(crate) use static_eval::{decide_if_condition, evaluate_static_value, is_static_eval};
 
-#[cfg(test)]
-mod decrypt_tests;
 #[cfg(test)]
 mod tests;
 

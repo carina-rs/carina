@@ -130,9 +130,6 @@ fn validate_and_plan_reject_secret_export_shapes_without_plaintext() {
             );
             let expected = if position {
                 carina_core::validation::secret_uses::SecretUseCode::SecretPosition.message()
-            } else if assignment.starts_with("builtin:") || assignment.starts_with("interpolated:")
-            {
-                "secret-reference: a protected value cannot be used in a public expression"
             } else {
                 carina_core::validation::secret_uses::SecretUseCode::SecretReference.message()
             };
@@ -365,7 +362,7 @@ exports {
     let rendered = output_text(&output);
     assert!(!output.status.success(), "validate unexpectedly passed");
     assert!(
-        rendered.contains("Cannot read an attribute or leaf containing secret() or decrypt()"),
+        rendered.contains("Cannot read an attribute or leaf containing secret()"),
         "missing secret export error:\n{rendered}",
     );
     assert!(

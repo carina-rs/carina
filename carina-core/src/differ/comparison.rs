@@ -430,7 +430,15 @@ impl<R: ReferenceEquality> ComparisonContext<'_, R> {
         >,
         state: &Value,
     ) -> bool {
-        match payload.try_inspect(|value| secret_matches_state(value, state)) {
+        let content = match payload.value() {
+            Ok(content) => content,
+            Err(error) => {
+                self.errors
+                    .retain(crate::value::SerializationError::from(error).into());
+                return false;
+            }
+        };
+        match content.try_inspect(|value| secret_matches_state(value, state)) {
             Ok(equal) => equal,
             Err(error) => {
                 self.errors.retain(error.into());
@@ -1599,7 +1607,10 @@ fn contains_pending_reread(value: &Value) -> bool {
             .iter()
             .any(|argument| contains_pending_reread(argument.walker_value())),
         Value::Deferred(DeferredValue::Access(access)) => contains_pending_reread(access.base()),
-        Value::Deferred(DeferredValue::Secret(inner)) => inner.visit(contains_pending_reread),
+        Value::Deferred(DeferredValue::Secret(inner)) => match inner.value() {
+            Ok(content) => content.visit(contains_pending_reread),
+            Err(crate::parser::ProviderFunctionsNotSupported) => false,
+        },
         Value::Deferred(DeferredValue::Coalesce { value, default }) => {
             contains_pending_reread(value) || contains_pending_reread(default)
         }
@@ -1847,7 +1858,10 @@ fn has_observable_content(value: &Value) -> bool {
         }
         Value::Concrete(ConcreteValue::List(items)) => items.iter().any(has_observable_content),
         Value::Concrete(ConcreteValue::StringList(items)) => !items.is_empty(),
-        Value::Deferred(DeferredValue::Secret(inner)) => inner.visit(has_observable_content),
+        Value::Deferred(DeferredValue::Secret(inner)) => match inner.value() {
+            Ok(content) => content.visit(has_observable_content),
+            Err(crate::parser::ProviderFunctionsNotSupported) => false,
+        },
         Value::Deferred(DeferredValue::ModuleIf(_)) => true,
         Value::Concrete(ConcreteValue::String(_))
         | Value::Concrete(ConcreteValue::EnumIdentifier(_))

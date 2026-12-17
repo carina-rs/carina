@@ -327,41 +327,11 @@ fn classify_apply_input(path: &Path) -> Result<ApplyInput, error::AppError> {
     }
 }
 
-/// Create the parser configuration with AWS KMS decryptor.
-///
-/// Uses the tokio runtime to call KMS synchronously from within the parse-time
-/// builtin evaluation. AWS credentials are loaded lazily on the first
-/// `decrypt()` call from the default chain (environment variables, profiles,
-/// instance metadata, etc.) and cached in a process-wide `OnceCell` so the
-/// SDK is never initialised for commands that do not use `decrypt()`.
-///
-/// The per-call body (base64 → `KMS:Decrypt` → UTF-8) lives in
-/// [`carina_cli::kms::decrypt_one`] so an integration test can drive it
-/// with a mock client (#3227).
+/// Capture the command's immutable environment for public expressions.
 fn create_provider_context(
     environment: carina_core::EnvironmentSnapshot,
 ) -> carina_core::parser::ProviderContext {
-    static KMS_CLIENT: tokio::sync::OnceCell<aws_sdk_kms::Client> =
-        tokio::sync::OnceCell::const_new();
-
-    let mut context = carina_core::parser::ProviderContext::new(environment);
-    context.decryptor = Some(std::sync::Arc::new(|ciphertext, key| {
-        let ciphertext = ciphertext.to_string();
-        let key = key.map(|k| k.to_string());
-        tokio::task::block_in_place(|| {
-            tokio::runtime::Handle::current().block_on(async {
-                let client = KMS_CLIENT
-                    .get_or_init(|| async {
-                        let config =
-                            aws_config::load_defaults(aws_config::BehaviorVersion::latest()).await;
-                        aws_sdk_kms::Client::new(&config)
-                    })
-                    .await;
-                carina_cli::kms::decrypt_one(client, &ciphertext, key.as_deref()).await
-            })
-        })
-    }));
-    context
+    carina_core::parser::ProviderContext::new(environment)
 }
 
 #[allow(clippy::result_large_err)]

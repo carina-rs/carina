@@ -40,7 +40,7 @@ Provider-block settings remain separate. In particular, `region` and each block'
 
 ## Commands that need credentials
 
-LSP diagnostics and ordinary schema validation do not resolve AWS credentials. CLI `validate` needs KMS credentials when the configuration evaluates `decrypt()`. Runtime loading for `plan`, `apply`, and `destroy` checks credentials before starting the first AWS guest, so a missing or expired source fails before an API operation begins.
+LSP diagnostics and ordinary schema validation do not resolve AWS credentials. Provider function syntax, such as `secret(aws.kms.decrypt('...'))`, is checked without calling KMS. Runtime loading for `plan`, `apply`, and `destroy` checks credentials before starting the first AWS guest, so a missing or expired source fails before an API operation begins.
 
 When no source is found, the error suggests `AWS_PROFILE`, `aws sso login`, or the static environment keys. In CI, provide the same environment or workload credential source that an AWS SDK application would use. Do not copy profile files or credentials into a provider component.
 

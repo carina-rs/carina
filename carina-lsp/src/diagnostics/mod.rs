@@ -778,18 +778,6 @@ impl DiagnosticProviderContext {
             Self::Unloaded(_) => None,
         }
     }
-
-    #[cfg(test)]
-    fn set_decryptor_for_test(&mut self, decryptor: carina_core::parser::DecryptorFn) {
-        match self {
-            Self::Loaded(context) => context.set_decryptor_for_test(decryptor),
-            Self::Unloaded(context) => {
-                Arc::get_mut(context)
-                    .expect("unshared test context")
-                    .decryptor = Some(decryptor)
-            }
-        }
-    }
 }
 
 impl std::ops::Deref for DiagnosticProviderContext {

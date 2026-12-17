@@ -3016,13 +3016,15 @@ fn visit_computed_accesses_with_sink<'a, B: BindingAddress, E: InsideSecret>(
         }
         GenericValue::Deferred(DeferredValue::Secret(inner)) => {
             findings.extend(
-                inner
-                    .try_inspect(|value| {
+                match inner.value() {
+                    Ok(content) => content.try_inspect(|value| {
                         Err::<(), _>(visit_computed_accesses_with_sink(value, sink, f))
-                    })
-                    .err()
-                    .into_iter()
-                    .flatten(),
+                    }),
+                    Err(crate::parser::ProviderFunctionsNotSupported) => Ok(()),
+                }
+                .err()
+                .into_iter()
+                .flatten(),
             );
         }
         GenericValue::Deferred(DeferredValue::Coalesce { value, default }) => {
@@ -3383,9 +3385,12 @@ fn prove_integer_operand<B: BindingAddress>(
         }
         GenericValue::Deferred(crate::resource::DeferredValue::Secret(inner)) => {
             return {
-                inner.try_inspect(|secret_value| {
-                    prove_integer_operand(secret_value, expression, side, report, binding_index)
-                })
+                match inner.value() {
+                    Ok(content) => content.try_inspect(|secret_value| {
+                        prove_integer_operand(secret_value, expression, side, report, binding_index)
+                    }),
+                    Err(crate::parser::ProviderFunctionsNotSupported) => Ok(()),
+                }
             };
         }
         GenericValue::Deferred(crate::resource::DeferredValue::Coalesce { value, default }) => {
@@ -4843,18 +4848,21 @@ mod user_function_refs {
                 }
             }
             crate::resource::Value::Deferred(crate::resource::DeferredValue::Secret(inner)) => {
-                let result = inner.try_inspect(|value| {
-                    let mut local = Vec::new();
-                    check_function_calls(
-                        value,
-                        result_sink,
-                        context,
-                        bindings,
-                        unknown_policy,
-                        &mut local,
-                    );
-                    Err::<(), _>(local)
-                });
+                let result = match inner.value() {
+                    Ok(content) => content.try_inspect(|value| {
+                        let mut local = Vec::new();
+                        check_function_calls(
+                            value,
+                            result_sink,
+                            context,
+                            bindings,
+                            unknown_policy,
+                            &mut local,
+                        );
+                        Err::<(), _>(local)
+                    }),
+                    Err(crate::parser::ProviderFunctionsNotSupported) => Ok(()),
+                };
                 errors.extend(result.err().into_iter().flatten());
             }
             crate::resource::Value::Deferred(crate::resource::DeferredValue::Access(access)) => {
@@ -8074,7 +8082,7 @@ impl<'a> TypeResolutionParserError<'a> {
                             }
                             ParseErrorLeaf::ProviderSecret(_)
                             | ParseErrorLeaf::RetainedEvidence(_)
-                            | ParseErrorLeaf::Decrypt { .. }
+                            | ParseErrorLeaf::ProviderFunction { .. }
                             | ParseErrorLeaf::InsideSecret { .. }
                             | ParseErrorLeaf::SecretInConstraint { .. }
                             | ParseErrorLeaf::InterpolationInConstraintString { .. }
@@ -10630,7 +10638,10 @@ fn module_call_value_is_context_free(value: &Value) -> bool {
             })
         }
         crate::resource::Value::Deferred(crate::resource::DeferredValue::Secret(inner)) => {
-            inner.visit(module_call_value_is_context_free)
+            match inner.value() {
+                Ok(content) => content.visit(module_call_value_is_context_free),
+                Err(crate::parser::ProviderFunctionsNotSupported) => false,
+            }
         }
         crate::resource::Value::Deferred(crate::resource::DeferredValue::Coalesce {
             value,

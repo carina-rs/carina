@@ -56,7 +56,6 @@ impl TestClient {
 
         let (service, socket) = LspService::new(|client| {
             let provider_context = ProviderContext {
-                decryptor: None,
                 resource_types: Default::default(),
                 ..carina_core::parser::ProviderContext::new(
                     carina_core::EnvironmentSnapshot::empty(),

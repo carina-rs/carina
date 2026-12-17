@@ -2803,7 +2803,6 @@ EOT
         let names = [
             "cidr_subnet",
             "concat",
-            "decrypt",
             "env",
             "flatten",
             "join",

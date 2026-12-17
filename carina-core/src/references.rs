@@ -1436,12 +1436,16 @@ impl ReferenceValidation<'_> {
             }));
         }
         if let Value::Deferred(crate::resource::DeferredValue::Secret(inner)) = value {
-            return inner
-                .try_inspect(|value| self.walk(value, ty, path, true, depth + 1, visit))
-                .map_err(|mut error| {
-                    error.path = path.to_string();
-                    error
-                });
+            return match inner.value() {
+                Ok(content) => {
+                    content.try_inspect(|value| self.walk(value, ty, path, true, depth + 1, visit))
+                }
+                Err(crate::parser::ProviderFunctionsNotSupported) => Ok(()),
+            }
+            .map_err(|mut error| {
+                error.path = path.to_string();
+                error
+            });
         }
         match ty.shape() {
             Shape::Reference { identity, .. } => visit(value, identity, path, secret)?,

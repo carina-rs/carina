@@ -97,7 +97,7 @@ mod secret_predicate_tests {
             };
             assert_eq!(
                 violation.message().to_string(),
-                "must be a secret value (for example `secret(...)` or `decrypt(...)`) when type equals \"secure_string\""
+                "must be a secret value (for example `secret(...)` or `secret(instance.function(...))`) when type equals \"secure_string\""
             );
             assert!(!format!("{violation:?} {violation}").contains("DO-NOT-PRINT"));
         }
@@ -166,11 +166,10 @@ mod secret_predicate_tests {
     }
 
     fn authored_report(expression: &str) -> AuthoredInputReport {
-        let mut config = crate::parser::ProviderContext::new(crate::EnvironmentSnapshot::new([(
+        let config = crate::parser::ProviderContext::new(crate::EnvironmentSnapshot::new([(
             "CARINA_4440_PUBLIC_VALUE".into(),
             "DO-NOT-PRINT".into(),
         )]));
-        config.decryptor = Some(std::sync::Arc::new(|_, _| Ok("DO-NOT-PRINT".into())));
         let source = format!(
             "provider mock {{}}\nlet clear = 'DO-NOT-PRINT'\nlet example = mock.Review {{ type = 'secure_string' value = {expression} }}\n"
         );
@@ -281,7 +280,7 @@ mod secret_predicate_tests {
             &failure.errors()[0].kind,
             PlanErrorKind::InputRule { path, code, reason, context: InputWriteContext::Update }
                 if path == "value" && code == "review.rule"
-                && reason == "must be a secret value (for example `secret(...)` or `decrypt(...)`) when type equals \"secure_string\""
+                && reason == "must be a secret value (for example `secret(...)` or `secret(instance.function(...))`) when type equals \"secure_string\""
         ));
         assert!(!format!("{:?}", failure.errors()).contains("DO-NOT-PRINT"));
     }

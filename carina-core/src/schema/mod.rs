@@ -6211,6 +6211,8 @@ fn inspect_value_structure_on_path_snapshot<'a, P: PlaceholderKind, B: BindingAd
     }
     if let Value::Deferred(DeferredValue::Secret(inner)) = value {
         let inner = inner
+            .value()
+            .ok()?
             .try_project_plaintext(|value| {
                 inspect_value_structure_on_path_snapshot(
                     attr,
@@ -12834,7 +12836,11 @@ fn project_write_only_leaves<'schema, R: PatternForm, P: crate::resource::ValueK
     leaves: &mut Vec<(LeafPath, Value<P>, &'schema PatternAttributeType<R>)>,
 ) {
     if let Value::Deferred(DeferredValue::Secret(inner)) = value {
-        inner
+        let content = match inner.value() {
+            Ok(content) => content,
+            Err(crate::parser::ProviderFunctionsNotSupported) => return,
+        };
+        content
             .try_project_plaintext(|value| {
                 project_write_only_leaves(
                     attr_type,
@@ -13698,7 +13704,7 @@ fn block_authored_value<P: PlaceholderKind, B: BindingAddress>(
     mut value: Option<&Value<P, B>>,
 ) -> Option<&Value<P, B>> {
     while let Some(Value::Deferred(DeferredValue::Secret(payload))) = value {
-        value = Some(payload.expose_plaintext());
+        value = Some(payload.value().ok()?.expose_plaintext());
     }
     value
 }
@@ -14232,7 +14238,7 @@ fn find_block_name_alias_in_value<'schema, P: PlaceholderKind, B: BindingAddress
         let old_scope = path.secret;
         path.secret = true;
         let found = find_block_name_alias_in_value(
-            payload.expose_plaintext(),
+            payload.value().ok()?.expose_plaintext(),
             attr_type,
             ancestry,
             context,

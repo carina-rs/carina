@@ -13,8 +13,8 @@ mod scalar_read {
 }
 pub(crate) use scalar_read::Sealed as SealedSecretReadResult;
 
-/// Scalar and protected results permitted by [`SecretPayload::visit`] and
-/// [`SecretPayload::try_inspect`]. Plaintext requires a named projection.
+/// Scalar and protected results permitted by [`SecretValueRef::visit`] and
+/// [`SecretValueRef::try_inspect`]. Plaintext requires a named projection.
 pub trait SecretReadResult: scalar_read::Sealed {}
 impl SecretReadResult for () {}
 impl SecretReadResult for bool {}
@@ -58,25 +58,7 @@ pub struct SecretPayload<P: ValueShape, B: BindingAddress> {
 
 impl<P: ValueKind, B: BindingAddress> crate::resource::DifferEq for SecretPayload<P, B> {
     fn differ_eq(&self, other: &Self) -> bool {
-        let Self {
-            content: a,
-            provider_variable: _a_variable,
-        } = self;
-        let Self {
-            content: b,
-            provider_variable: _b_variable,
-        } = other;
-        fn value<P: ValueShape, B: BindingAddress>(content: &SecretContent<P, B>) -> &Value<P, B> {
-            match content {
-                SecretContent::Sealed(value) => value.as_ref(),
-                SecretContent::Pending(PendingSecretPayload {
-                    value,
-                    position: _position,
-                    intrinsic: _intrinsic,
-                }) => value.as_ref(),
-            }
-        }
-        value(a).differ_eq(value(b))
+        self.compare_content(other, crate::resource::DifferEq::differ_eq)
     }
 }
 
@@ -184,21 +166,44 @@ impl<P: ValueKind, B: BindingAddress> ProviderEnvSecret<P, B> {
 enum SecretContent<P: ValueShape, B: BindingAddress> {
     Sealed(Box<Value<P, B>>),
     Pending(PendingSecretPayload<P, B>),
+    ProviderCall(PendingProviderCall),
 }
 
-/// An authored payload whose own type has not yet been resolved. Its position
-/// authority survives all structural rewrites until the resolver seals it.
+/// An ordinary authored value awaiting its position's scalar check.
 #[derive(Clone)]
 struct PendingSecretPayload<P: ValueShape, B: BindingAddress> {
     value: Box<Value<P, B>>,
     position: crate::validation::secret_uses::AllowedSecretPosition,
-    intrinsic: PendingIntrinsic,
 }
 
-#[derive(Clone, Copy)]
-enum PendingIntrinsic {
-    Secret,
-    Decrypt,
+/// A provider invocation has no result slot or ordinary Value representation.
+#[derive(Clone)]
+struct PendingProviderCall {
+    position: crate::validation::secret_uses::AllowedSecretPosition,
+    instance: String,
+    function: String,
+    args: Vec<super::PublicValue<super::ParserPlaceholder, super::RelativeBindingName>>,
+}
+
+impl PendingProviderCall {
+    fn same_operation(&self, other: &Self) -> bool {
+        self.instance == other.instance
+            && self.function == other.function
+            && self.args.len() == other.args.len()
+            && self
+                .args
+                .iter()
+                .zip(&other.args)
+                .all(|(a, b)| crate::resource::DifferEq::differ_eq(a.as_value(), b.as_value()))
+    }
+}
+
+/// A value-bearing secret read capability. Unresolved provider calls cannot
+/// produce this handle; readers must handle that alternative before inspecting.
+pub struct SecretValueRef<'a, P: ValueShape, B: BindingAddress> {
+    value: &'a Value<P, B>,
+    position: Option<&'a crate::validation::secret_uses::AllowedSecretPosition>,
+    provider_variable: Option<&'a String>,
 }
 
 /// No payload or value description can escape a failed authored mint.
@@ -236,7 +241,6 @@ impl crate::validation::secret_uses::AllowedSecretPosition {
             content: SecretContent::Pending(PendingSecretPayload {
                 value: Box::new(value),
                 position: self.clone(),
-                intrinsic: PendingIntrinsic::Secret,
             }),
         })
     }
@@ -273,7 +277,6 @@ impl crate::validation::secret_uses::AllowedSecretPosition {
                 SecretContent::Pending(PendingSecretPayload {
                     value: Box::new(value),
                     position: self.clone(),
-                    intrinsic: PendingIntrinsic::Secret,
                 })
             } else {
                 SecretContent::Sealed(Box::new(value))
@@ -283,63 +286,57 @@ impl crate::validation::secret_uses::AllowedSecretPosition {
 }
 
 impl crate::validation::secret_uses::AllowedSecretPosition {
-    pub(crate) fn decrypt<P: super::PlaceholderKind, B: BindingAddress>(
+    pub(crate) fn provider_call(
         &self,
-        args: Vec<super::PublicValue<P, B>>,
-        config: &crate::parser::ProviderContext,
-    ) -> Result<SecretPayload<P, B>, crate::resolver::ResolutionError> {
-        use super::ConcreteValue;
-        if !(1..=2).contains(&args.len()) {
-            return Err("decrypt() expects 1 or 2 arguments".into());
+        instance: String,
+        function: String,
+        args: Vec<super::PublicValue<super::ParserPlaceholder, super::RelativeBindingName>>,
+    ) -> SecretPayload<super::ParserPlaceholder, super::RelativeBindingName> {
+        SecretPayload {
+            provider_variable: None,
+            content: SecretContent::ProviderCall(PendingProviderCall {
+                position: self.clone(),
+                instance,
+                function,
+                args,
+            }),
         }
-        if args.iter().any(|arg| {
-            arg.knowledge(&super::knowledge::KnowledgeContext::validation())
-                .map(|proof| proof.into_classification())
-                .is_ok_and(|known| !known.permits_static_evaluation())
-        }) {
-            let mut value = Value::Concrete(ConcreteValue::List(
-                args.into_iter()
-                    .map(super::PublicValue::into_value)
-                    .collect(),
-            ));
-            mark_strings(&mut value);
-            return Ok(SecretPayload {
-                provider_variable: None,
-                content: SecretContent::Pending(PendingSecretPayload {
-                    value: Box::new(value),
-                    position: self.clone(),
-                    intrinsic: PendingIntrinsic::Decrypt,
-                }),
-            });
-        }
-        let strings = args
-            .iter()
-            .map(|arg| match arg.as_value() {
-                Value::Concrete(ConcreteValue::String(text)) => Ok(text.expose_plaintext()),
-                _ => Err(crate::resolver::ResolutionError::from(
-                    "decrypt() arguments must be strings",
-                )),
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        let decryptor = config.decryptor.as_ref().ok_or_else(|| {
-            crate::resolver::ResolutionError::from(
-                "decrypt() requires a configured provider with encryption support",
-            )
-        })?;
-        let plaintext = decryptor(strings[0], strings.get(1).copied())
-            .map_err(crate::resolver::ResolutionError::Decrypt)?;
-        self.seal(super::PublicValue::admit(Value::Concrete(
-            ConcreteValue::String(plaintext.into()),
-        ))?)
-        .map_err(Into::into)
     }
 }
 
 impl<P: ValueShape, B: BindingAddress> SecretPayload<P, B> {
-    fn value(&self) -> &Value<P, B> {
-        match &self.content {
-            SecretContent::Sealed(value) => value,
-            SecretContent::Pending(pending) => &pending.value,
+    /// Narrow to a value-bearing secret. A provider call has no value to read.
+    pub fn value(
+        &self,
+    ) -> Result<SecretValueRef<'_, P, B>, crate::parser::ProviderFunctionsNotSupported> {
+        let (value, position) = match &self.content {
+            SecretContent::Sealed(value) => (value.as_ref(), None),
+            SecretContent::Pending(pending) => (pending.value.as_ref(), Some(&pending.position)),
+            SecretContent::ProviderCall(_) => {
+                return Err(crate::parser::ProviderFunctionsNotSupported);
+            }
+        };
+        Ok(SecretValueRef {
+            value,
+            position,
+            provider_variable: self.provider_variable.as_ref(),
+        })
+    }
+
+    pub(super) fn compare_content(
+        &self,
+        other: &Self,
+        compare: impl FnOnce(&Value<P, B>, &Value<P, B>) -> bool,
+    ) -> bool {
+        use SecretContent::{Pending, ProviderCall, Sealed};
+        match (&self.content, &other.content) {
+            (ProviderCall(a), ProviderCall(b)) => a.same_operation(b),
+            (ProviderCall(_), Sealed(_) | Pending(_))
+            | (Sealed(_) | Pending(_), ProviderCall(_)) => false,
+            (Sealed(a), Sealed(b)) => compare(a, b),
+            (Pending(a), Pending(b)) => compare(&a.value, &b.value),
+            (Sealed(a), Pending(b)) => compare(a, &b.value),
+            (Pending(a), Sealed(b)) => compare(&a.value, b),
         }
     }
 }
@@ -404,66 +401,60 @@ impl<P: ValueKind, B: BindingAddress> SecretPayload<P, B> {
     }
 
     pub(crate) fn is_pending(&self) -> bool {
-        matches!(self.content, SecretContent::Pending(_))
-    }
-
-    fn value_mut(&mut self) -> &mut Value<P, B> {
-        match &mut self.content {
-            SecretContent::Sealed(value) => value,
-            SecretContent::Pending(pending) => &mut pending.value,
+        match &self.content {
+            SecretContent::Sealed(_) => false,
+            SecretContent::Pending(_) | SecretContent::ProviderCall(_) => true,
         }
     }
+}
 
+impl<P: ValueKind, B: BindingAddress> SecretValueRef<'_, P, B> {
     fn preserve<Q: ValueKind, C: BindingAddress>(
         &self,
         mut value: Value<Q, C>,
     ) -> SecretPayload<Q, C> {
         mark_strings(&mut value);
-        SecretPayload {
-            provider_variable: self.provider_variable.clone(),
-            content: match &self.content {
-                SecretContent::Pending(pending) => SecretContent::Pending(PendingSecretPayload {
+        let mut mapped = match self.position {
+            Some(position) => SecretPayload {
+                content: SecretContent::Pending(PendingSecretPayload {
                     value: Box::new(value),
-                    position: pending.position.clone(),
-                    intrinsic: pending.intrinsic,
+                    position: position.clone(),
                 }),
-                SecretContent::Sealed(_) => {
-                    let mut mapped = SecretPayload::raw(value);
-                    if self.provider_variable.is_some() {
-                        mapped.provider_variable = self.provider_variable.clone();
-                    }
-                    return mapped;
-                }
+                provider_variable: None,
             },
+            None => SecretPayload::raw(value),
+        };
+        if let Some(variable) = self.provider_variable {
+            mapped.provider_variable = Some(variable.clone());
         }
+        mapped
     }
 }
 
 impl<P: super::PlaceholderKind, B: BindingAddress> SecretPayload<P, B> {
     pub(crate) fn resolve(
         &self,
-        config: &crate::parser::ProviderContext,
+        _config: &crate::parser::ProviderContext,
         resolve: impl FnOnce(&Value<P, B>) -> Result<Value<P, B>, crate::resolver::ResolutionError>,
     ) -> Result<Self, crate::resolver::ResolutionError> {
-        let resolved = resolve(self.value()).map_err(InsideSecret::inside_secret)?;
         match &self.content {
-            SecretContent::Pending(pending) => match pending.intrinsic {
-                PendingIntrinsic::Secret => pending
+            // Part B resolves this descriptor through its own position authority,
+            // sealing the result directly. No ordinary value resolver is called.
+            SecretContent::ProviderCall(call) => {
+                let _position = &call.position;
+                Err(crate::parser::ProviderFunctionsNotSupported.into())
+            }
+            SecretContent::Pending(pending) => {
+                let resolved = resolve(&pending.value).map_err(InsideSecret::inside_secret)?;
+                pending
                     .position
                     .seal(super::PublicValue::admit(resolved)?)
-                    .map_err(Into::into),
-                PendingIntrinsic::Decrypt => {
-                    let Value::Concrete(super::ConcreteValue::List(args)) = resolved else {
-                        unreachable!("decrypt argument tuple")
-                    };
-                    let args = args
-                        .into_iter()
-                        .map(super::PublicValue::admit)
-                        .collect::<Result<Vec<_>, _>>()?;
-                    pending.position.decrypt(args, config)
-                }
-            },
-            SecretContent::Sealed(_) => Ok(self.preserve(resolved)),
+                    .map_err(Into::into)
+            }
+            SecretContent::Sealed(value) => {
+                let resolved = resolve(value).map_err(InsideSecret::inside_secret)?;
+                Ok(self.value()?.preserve(resolved))
+            }
         }
     }
 }
@@ -580,18 +571,41 @@ impl<P: ValueKind, B: BindingAddress> SecretPayload<P, B> {
         &mut self,
         canonicalize: impl FnOnce(&mut Value<P, B>),
     ) {
-        canonicalize(self.value_mut());
+        match &mut self.content {
+            SecretContent::Sealed(value) => canonicalize(value),
+            SecretContent::Pending(pending) => canonicalize(&mut pending.value),
+            SecretContent::ProviderCall(_) => {}
+        }
     }
     /// Transform the inner value, protecting errors and collapsing repeated wrappers.
     pub fn try_map<Q: ValueKind, C: BindingAddress, E: InsideSecret>(
         &self,
         map: impl FnOnce(&Value<P, B>) -> Result<Value<Q, C>, E>,
     ) -> Result<SecretPayload<Q, C>, E> {
-        map(self.value())
-            .map(|value| self.preserve(value))
-            .map_err(InsideSecret::inside_secret)
+        let map_value = |value, position| {
+            let content = SecretValueRef {
+                value,
+                position,
+                provider_variable: self.provider_variable.as_ref(),
+            };
+            map(value)
+                .map(|mapped| content.preserve(mapped))
+                .map_err(InsideSecret::inside_secret)
+        };
+        match &self.content {
+            SecretContent::Sealed(value) => map_value(value.as_ref(), None),
+            SecretContent::Pending(pending) => {
+                map_value(pending.value.as_ref(), Some(&pending.position))
+            }
+            SecretContent::ProviderCall(call) => Ok(SecretPayload {
+                content: SecretContent::ProviderCall(call.clone()),
+                provider_variable: self.provider_variable.clone(),
+            }),
+        }
     }
+}
 
+impl<'v, P: ValueKind, B: BindingAddress> SecretValueRef<'v, P, B> {
     /// Inspect a value, protecting every error at the boundary.
     ///
     /// Plaintext cannot leave through the success channel, either borrowed or owned.
@@ -599,28 +613,28 @@ impl<P: ValueKind, B: BindingAddress> SecretPayload<P, B> {
     /// ```compile_fail
     /// use carina_core::resource::{SecretPayload, NoPlaceholder, AbsoluteBindingAddress};
     /// fn extract(payload: &SecretPayload<NoPlaceholder, AbsoluteBindingAddress>) {
-    ///     let _ = payload.try_inspect(|value| Ok::<_, std::convert::Infallible>(value));
+    ///     let _ = payload.value().unwrap().try_inspect(|value| Ok::<_, std::convert::Infallible>(value));
     /// }
     /// ```
     ///
     /// ```compile_fail
     /// use carina_core::resource::{SecretPayload, NoPlaceholder, AbsoluteBindingAddress};
     /// fn extract(payload: &SecretPayload<NoPlaceholder, AbsoluteBindingAddress>) {
-    ///     let _ = payload.try_inspect(|value| Ok::<_, std::convert::Infallible>(value.clone()));
+    ///     let _ = payload.value().unwrap().try_inspect(|value| Ok::<_, std::convert::Infallible>(value.clone()));
     /// }
     /// ```
     ///
     /// ```compile_fail
     /// use carina_core::resource::{SecretPayload, NoPlaceholder, AbsoluteBindingAddress};
     /// fn extract(payload: &SecretPayload<NoPlaceholder, AbsoluteBindingAddress>) {
-    ///     let _ = payload.try_inspect(|_| Ok::<_, std::convert::Infallible>("plaintext".to_owned()));
+    ///     let _ = payload.value().unwrap().try_inspect(|_| Ok::<_, std::convert::Infallible>("plaintext".to_owned()));
     /// }
     /// ```
     ///
     /// ```compile_fail
     /// use carina_core::resource::{SecretPayload, NoPlaceholder, AbsoluteBindingAddress};
     /// fn extract(payload: &SecretPayload<NoPlaceholder, AbsoluteBindingAddress>) {
-    ///     let _ = payload.try_inspect(|_| Ok::<_, std::convert::Infallible>(serde_json::json!("plaintext")));
+    ///     let _ = payload.value().unwrap().try_inspect(|_| Ok::<_, std::convert::Infallible>(serde_json::json!("plaintext")));
     /// }
     /// ```
     ///
@@ -628,14 +642,14 @@ impl<P: ValueKind, B: BindingAddress> SecretPayload<P, B> {
     /// use carina_core::resource::{SecretPayload, NoPlaceholder, AbsoluteBindingAddress};
     /// struct UnprotectedError(String);
     /// fn walk(payload: &SecretPayload<NoPlaceholder, AbsoluteBindingAddress>) {
-    ///     let _ = payload.try_inspect(|value| Err::<(), _>(UnprotectedError(format!("{value:?}"))));
+    ///     let _ = payload.value().unwrap().try_inspect(|value| Err::<(), _>(UnprotectedError(format!("{value:?}"))));
     /// }
     /// ```
-    pub fn try_inspect<'a, R: SecretReadResult, E: InsideSecret>(
-        &'a self,
-        inspect: impl FnOnce(&'a Value<P, B>) -> Result<R, E>,
+    pub fn try_inspect<R: SecretReadResult, E: InsideSecret>(
+        &self,
+        inspect: impl FnOnce(&'v Value<P, B>) -> Result<R, E>,
     ) -> Result<R, E> {
-        inspect(self.value()).map_err(InsideSecret::inside_secret)
+        inspect(self.value).map_err(InsideSecret::inside_secret)
     }
 
     /// Project plaintext JSON for a transport boundary, protecting conversion errors.
@@ -649,11 +663,11 @@ impl<P: ValueKind, B: BindingAddress> SecretPayload<P, B> {
 
     /// Explicit plaintext boundary for core serialization, evaluation and schema proofs.
     /// Each caller owns the resulting material and its protection or rewrapping.
-    pub(crate) fn try_project_plaintext<'a, R, E: InsideSecret>(
-        &'a self,
-        project: impl FnOnce(&'a Value<P, B>) -> Result<R, E>,
+    pub(crate) fn try_project_plaintext<R, E: InsideSecret>(
+        &self,
+        project: impl FnOnce(&'v Value<P, B>) -> Result<R, E>,
     ) -> Result<R, E> {
-        project(self.value()).map_err(InsideSecret::inside_secret)
+        project(self.value).map_err(InsideSecret::inside_secret)
     }
 
     /// Read a scalar without exposing an error channel.
@@ -661,24 +675,11 @@ impl<P: ValueKind, B: BindingAddress> SecretPayload<P, B> {
     /// ```compile_fail
     /// use carina_core::resource::{SecretPayload, NoPlaceholder, AbsoluteBindingAddress};
     /// fn walk(payload: &SecretPayload<NoPlaceholder, AbsoluteBindingAddress>) {
-    ///     payload.visit(|value| Err::<(), _>(format!("{value:?}")));
+    ///     payload.value().unwrap().visit(|value| Err::<(), _>(format!("{value:?}")));
     /// }
     /// ```
-    pub fn visit<'a, R: SecretReadResult>(&'a self, visit: impl FnOnce(&'a Value<P, B>) -> R) -> R {
-        visit(self.value())
-    }
-
-    /// Populate a reference inventory with the scope required by each finding.
-    pub(crate) fn visit_plaintext_reference_inventory<'a>(
-        &'a self,
-        visit: impl FnOnce(&'a Value<P, B>, DiagnosticScope),
-    ) {
-        visit(self.value(), DiagnosticScope::Secret);
-    }
-
-    /// Feed plaintext into the internal comparison hasher without exposing a value.
-    pub(crate) fn hash_plaintext_into(&self, hasher: &mut impl std::hash::Hasher) {
-        self.value().hash_into(hasher);
+    pub fn visit<R: SecretReadResult>(&self, visit: impl FnOnce(&'v Value<P, B>) -> R) -> R {
+        visit(self.value)
     }
 
     /// Explicit escape hatch for transport and persistence.
@@ -686,17 +687,46 @@ impl<P: ValueKind, B: BindingAddress> SecretPayload<P, B> {
     /// ```compile_fail
     /// use carina_core::resource::{SecretPayload, NoPlaceholder, AbsoluteBindingAddress};
     /// fn extract(payload: &SecretPayload<NoPlaceholder, AbsoluteBindingAddress>) {
-    ///     let _ = payload.expose_plaintext();
+    ///     let _ = payload.value().unwrap().expose_plaintext();
     /// }
     /// ```
-    pub(crate) fn expose_plaintext(&self) -> &Value<P, B> {
-        self.value()
+    pub(crate) fn expose_plaintext(&self) -> &'v Value<P, B> {
+        self.value
     }
 
     /// Inspect runtime shapes in cross-crate test fixtures.
     #[cfg(any(test, feature = "test-utils"))]
-    pub fn plaintext_for_test(&self) -> &Value<P, B> {
+    pub fn plaintext_for_test(&self) -> &'v Value<P, B> {
         self.expose_plaintext()
+    }
+}
+
+impl<P: ValueKind, B: BindingAddress> SecretPayload<P, B> {
+    pub(crate) fn visit_plaintext_reference_inventory<'a>(
+        &'a self,
+        visit: impl FnOnce(&'a Value<P, B>, DiagnosticScope),
+    ) {
+        match &self.content {
+            SecretContent::Sealed(value) => visit(value, DiagnosticScope::Secret),
+            SecretContent::Pending(pending) => visit(&pending.value, DiagnosticScope::Secret),
+            SecretContent::ProviderCall(_) => {}
+        }
+    }
+
+    pub(crate) fn hash_content_into(&self, hasher: &mut impl std::hash::Hasher) {
+        use std::hash::Hash;
+        match &self.content {
+            SecretContent::Sealed(value) => value.hash_into(hasher),
+            SecretContent::Pending(pending) => pending.value.hash_into(hasher),
+            SecretContent::ProviderCall(call) => {
+                "pending provider call".hash(hasher);
+                call.instance.hash(hasher);
+                call.function.hash(hasher);
+                for arg in &call.args {
+                    arg.as_value().hash_into(hasher);
+                }
+            }
+        }
     }
 }
 
@@ -708,7 +738,7 @@ impl<P: super::PlaceholderKind> SecretPayload<P, super::AbsoluteBindingAddress> 
     ) -> Result<super::RedactedSecretHash, crate::value::SerializationError> {
         #[cfg(feature = "test-utils")]
         let _recording = crate::identity_recording::payload_hash_context();
-        self.try_inspect(|value| {
+        self.value()?.try_inspect(|value| {
             crate::value::canonical_secret_hash_material(value)
                 .map(|material| super::RedactedSecretHash::reuse_or_generate(&material, previous))
         })
@@ -719,7 +749,7 @@ impl<P: super::PlaceholderKind> SecretPayload<P, super::AbsoluteBindingAddress> 
         &self,
         hash: &super::RedactedSecretHash,
     ) -> Result<bool, crate::value::SerializationError> {
-        self.try_inspect(|value| {
+        self.value()?.try_inspect(|value| {
             crate::value::canonical_secret_hash_material(value)
                 .map(|material| hash.verify(material))
         })
@@ -738,6 +768,7 @@ impl<P: ValueShape, B: BindingAddress> SecretPayload<P, B> {
         match &self.content {
             SecretContent::Sealed(value) => visit(value),
             SecretContent::Pending(pending) => visit(&pending.value),
+            SecretContent::ProviderCall(_) => {}
         }
     }
 
@@ -750,8 +781,8 @@ impl<P: ValueShape, B: BindingAddress> SecretPayload<P, B> {
             SecretContent::Pending(pending) => SecretContent::Pending(PendingSecretPayload {
                 value: Box::new(map(&pending.value)),
                 position: pending.position.clone(),
-                intrinsic: pending.intrinsic,
             }),
+            SecretContent::ProviderCall(call) => SecretContent::ProviderCall(call.clone()),
         };
         SecretPayload {
             content,
@@ -764,7 +795,7 @@ impl<P: ValueShape, B: BindingAddress> SecretPayload<P, B> {
         other: &Self,
         compare: impl FnOnce(&Value<P, B>, &Value<P, B>) -> bool,
     ) -> bool {
-        compare(self.value(), other.value())
+        self.compare_content(other, compare)
     }
 }
 
@@ -774,7 +805,7 @@ impl std::fmt::Display for CollectionPayload {
             self.location.clone(),
             format!(
                 "secret-position: {}",
-                crate::validation::secret_uses::SecretUseCode::SecretPosition.message()
+                crate::validation::secret_uses::SecretPositionKind::CollectionPayload.message()
             ),
         )
         .fmt(f)
@@ -786,6 +817,67 @@ impl std::error::Error for CollectionPayload {}
 mod tests {
     use super::*;
     use crate::resource::{AbsoluteBindingAddress, ConcreteValue, DeferredValue, NoPlaceholder};
+    #[test]
+    fn provider_call_payload_never_enters_ordinary_resolution() {
+        let inventory = crate::parser::parse_syntax_inventory(
+            "provider mock {} mock.Resource { value = secret(mock.kms.decrypt('ciphertext')) }",
+            std::path::Path::new("provider-call.crn"),
+        )
+        .unwrap();
+        let position = &inventory.syntax().secret_uses().allowed_positions()[0];
+        let argument = super::super::PublicValue::admit(Value::Concrete(ConcreteValue::String(
+            "ciphertext".into(),
+        )))
+        .unwrap();
+        let payload = position.provider_call("mock".into(), "kms.decrypt".into(), vec![argument]);
+        let config = crate::parser::ProviderContext::new(crate::EnvironmentSnapshot::empty());
+        let failure = payload.resolve(&config, |_| {
+            panic!("a provider call must not enter ordinary resolution")
+        });
+        assert_eq!(
+            failure.unwrap_err(),
+            crate::parser::ProviderFunctionsNotSupported.into()
+        );
+        let other = position.provider_call("other".into(), "kms.decrypt".into(), vec![]);
+        assert!(!payload.same_storage(&other, |_, _| true));
+        assert!(crate::builtins::Builtin::from_name("mock.kms.decrypt").is_none());
+    }
+
+    #[test]
+    fn provider_calls_have_no_value_and_mapping_cannot_read_one() {
+        use crate::resource::{DifferEq, ParserPlaceholder, RelativeBindingName};
+        let inventory = crate::parser::parse_syntax_inventory(
+            "provider mock {} mock.Resource { value = secret(mock.kms.decrypt('ciphertext')) }",
+            std::path::Path::new("no-provider-result.crn"),
+        )
+        .unwrap();
+        let position = &inventory.syntax().secret_uses().allowed_positions()[0];
+        let payload = position.provider_call("mock".into(), "kms.decrypt".into(), vec![]);
+        assert!(matches!(
+            payload.value(),
+            Err(crate::parser::ProviderFunctionsNotSupported)
+        ));
+        let empty: SecretPayload<ParserPlaceholder, RelativeBindingName> =
+            SecretPayload::from_observation(Value::Concrete(ConcreteValue::String("".into())));
+        assert!(!payload.differ_eq(&empty));
+        assert!(payload.same_storage(&payload.clone(), |_, _| panic!(
+            "a call has no comparison payload"
+        )));
+        let mapped: SecretPayload<NoPlaceholder, AbsoluteBindingAddress> = payload
+            .try_map(|_| -> Result<Value, std::convert::Infallible> {
+                panic!("a call has no value to map")
+            })
+            .unwrap();
+        assert!(matches!(
+            mapped.value(),
+            Err(crate::parser::ProviderFunctionsNotSupported)
+        ));
+        assert!(matches!(
+            mapped.hash(None),
+            Err(crate::value::SerializationError::ProviderFunction(_))
+        ));
+    }
+
     #[test]
     fn authored_pending_payloads_seal_only_after_runtime_resolution() {
         let inventory = crate::parser::parse_syntax_inventory(
@@ -827,6 +919,8 @@ mod tests {
                 ConcreteValue::String("private-transport".into()),
             ));
         let protected: SecretPayload<NoPlaceholder, AbsoluteBindingAddress> = payload
+            .value()
+            .unwrap()
             .try_inspect(|value| {
                 Ok::<_, std::convert::Infallible>(crate::resource::SecretPayload::from_observation(
                     value.clone(),
@@ -837,6 +931,8 @@ mod tests {
         assert_eq!(format!("{protected:?}"), "(secret)");
         assert!(
             payload
+                .value()
+                .unwrap()
                 .try_inspect(|value| Ok::<_, String>(matches!(
                     (value)
                         .knowledge(&crate::resource::knowledge::KnowledgeContext::validation())
@@ -847,17 +943,23 @@ mod tests {
         );
         assert_eq!(
             payload
+                .value()
+                .unwrap()
                 .try_inspect(|_| Ok::<_, String>(Some(2_usize)))
                 .unwrap(),
             Some(2)
         );
         assert_eq!(
             payload
+                .value()
+                .unwrap()
                 .project_plaintext_json_for_transport(crate::value::value_to_json)
                 .unwrap(),
             serde_json::json!("private-transport")
         );
         let error = payload
+            .value()
+            .unwrap()
             .project_plaintext_json_for_transport(|_| {
                 Err::<serde_json::Value, _>("private-error".to_string())
             })
@@ -879,7 +981,7 @@ mod tests {
         ])));
         let payload: SecretPayload<NoPlaceholder, AbsoluteBindingAddress> =
             crate::resource::SecretPayload::from_observation(plain.clone());
-        let marked = payload.expose_plaintext();
+        let marked = payload.value().unwrap().expose_plaintext();
         crate::assert_differ_eq!(marked, &plain);
         let Value::Concrete(ConcreteValue::Map(marked_map)) = marked else {
             panic!("map")
@@ -952,7 +1054,7 @@ mod tests {
         ]));
         let payload: SecretPayload<NoPlaceholder, AbsoluteBindingAddress> =
             crate::resource::SecretPayload::from_observation(value.clone());
-        let exposed = payload.expose_plaintext();
+        let exposed = payload.value().unwrap().expose_plaintext();
         crate::assert_differ_eq!(exposed, &value);
         assert!(!format!("{exposed:?}").contains("private-"));
         assert!(exposed.contains_diagnostic_sensitive_string());
@@ -966,11 +1068,11 @@ mod tests {
         let wrapped = Value::Deferred(DeferredValue::Secret(payload.clone()));
         let constructed: SecretPayload<NoPlaceholder, AbsoluteBindingAddress> =
             crate::resource::SecretPayload::from_observation(wrapped.clone());
-        crate::assert_differ_eq!(constructed.expose_plaintext(), &value);
+        crate::assert_differ_eq!(constructed.value().unwrap().expose_plaintext(), &value);
         let mapped = payload
             .try_map(|_| Ok::<_, std::convert::Infallible>(wrapped))
             .unwrap();
-        crate::assert_differ_eq!(mapped.expose_plaintext(), &value);
+        crate::assert_differ_eq!(mapped.value().unwrap().expose_plaintext(), &value);
         // origin/main hashes the canonical JSON string, without wrapper tags.
         let hash = payload.hash(None).unwrap();
         assert!(hash.verify(br#""t""#));
@@ -996,19 +1098,30 @@ mod tests {
             .try_map(|value| Ok::<_, std::convert::Infallible>(value.clone()))
             .unwrap();
         assert!(matches!(
-            mapped.expose_plaintext(),
+            mapped.value().unwrap().expose_plaintext(),
             Value::Concrete(ConcreteValue::String(_))
         ));
         payload.visit_plaintext_reference_inventory(|_, scope| {
             assert_eq!(scope, DiagnosticScope::Secret)
         });
         let error = payload
+            .value()
+            .unwrap()
             .try_inspect(|value| Err::<(), _>(format!("{value:?} private-error")))
             .unwrap_err();
         assert_eq!(error, crate::resource::INSIDE_SECRET_MESSAGE);
-        assert!(payload.visit(|value| matches!(value, Value::Concrete(ConcreteValue::String(_)))));
+        assert!(
+            payload
+                .value()
+                .unwrap()
+                .visit(|value| matches!(value, Value::Concrete(ConcreteValue::String(_))))
+        );
         assert_eq!(
-            payload.try_inspect(|_| Ok::<_, String>(42_i64)).unwrap(),
+            payload
+                .value()
+                .unwrap()
+                .try_inspect(|_| Ok::<_, String>(42_i64))
+                .unwrap(),
             42
         );
     }

@@ -526,7 +526,10 @@ fn closure_checks_duplicates_and_secrets_even_in_unselected_syntax() {
                     "backend.crn",
                     &format!("backend local {{ path = {expression} }}"),
                 ),
-                ("values.crn", "let protected = decrypt('PRIVATE_CANARY')"),
+                (
+                    "values.crn",
+                    "let protected = secret(mock.kms.decrypt('PRIVATE_CANARY'))",
+                ),
             ],
             "[secret-position]",
         );
@@ -804,7 +807,10 @@ fn function_defaults_do_not_select_unrelated_root_lets() {
             ("a.crn", "let duplicate = 'a'"),
             ("b.crn", "let duplicate = 'b'"),
         ],
-        vec![("values.crn", "let duplicate = decrypt('PRIVATE_CANARY')")],
+        vec![(
+            "values.crn",
+            "let duplicate = secret(mock.kms.decrypt('PRIVATE_CANARY'))",
+        )],
     ] {
         let mut files = vec![
             (
@@ -945,15 +951,15 @@ fn header_secret_findings_exclude_unrelated_let_payloads() {
 fn secret_checks_include_provider_and_selected_function_bodies() {
     for (source, kind) in [
         (
-            "provider mock { ordinary = decrypt('PRIVATE_CANARY') }",
+            "provider mock { ordinary = secret(mock.kms.decrypt('PRIVATE_CANARY')) }",
             ConfigurationLoadFailureKind::Configuration,
         ),
         (
-            "let named = provider mock { ordinary = decrypt('PRIVATE_CANARY') }",
+            "let named = provider mock { ordinary = secret(mock.kms.decrypt('PRIVATE_CANARY')) }",
             ConfigurationLoadFailureKind::Configuration,
         ),
         (
-            "fn location(): String { decrypt('PRIVATE_CANARY') } backend local { path = location() }",
+            "fn location(): String { secret(mock.kms.decrypt('PRIVATE_CANARY')) } backend local { path = location() }",
             ConfigurationLoadFailureKind::BackendInput,
         ),
     ] {
@@ -1019,7 +1025,7 @@ fn last_backend_in_one_file_wins_but_backends_across_files_conflict() {
     assert_backend_error(
         &[(
             "backend.crn",
-            "backend local { path = decrypt('PRIVATE_CANARY') } backend local { path = 'last.json' }",
+            "backend local { path = secret(mock.kms.decrypt('PRIVATE_CANARY')) } backend local { path = 'last.json' }",
         )],
         "[secret-position]",
     );

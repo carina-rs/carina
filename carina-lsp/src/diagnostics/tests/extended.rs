@@ -65,12 +65,15 @@ fn parsed_secret_schema_candidates_preserve_wrapper_diagnostics() {
             .map(|d| d.message)
             .collect::<Vec<_>>();
         assert!(!format!("{messages:?}").contains("CANARY_4410_SECRET"));
-        if body.contains("modes = [secret(")
-            || body.contains("values = [secret(")
-            || body.contains("values = secret(")
-        {
+        if body.contains("modes = [secret(") || body.contains("values = [secret(") {
             assert!(messages.iter().any(|message| message
                 == carina_core::validation::secret_uses::SecretUseCode::SecretPosition.message()));
+        } else if body.contains("values = secret(") {
+            assert!(messages.iter().any(|message| {
+                message
+                    == carina_core::validation::secret_uses::SecretPositionKind::CollectionPayload
+                        .message()
+            }));
         } else {
             assert_eq!(messages, expected);
         }
@@ -14597,26 +14600,23 @@ exports {
     assert!(
         diagnostics
             .iter()
-            .all(|diagnostic| !diagnostic.message.contains("decrypted-marker")),
-        "decrypted secret leaked: {diagnostics:#?}",
+            .all(|diagnostic| !diagnostic.message.contains("ciphertext-marker")),
+        "provider function argument leaked: {diagnostics:#?}",
     );
 }
 
 #[test]
-fn secret_valued_exports_are_rejected_for_inline_and_decrypted_positions() {
+fn secret_valued_exports_are_rejected_for_inline_and_provider_call_positions() {
     let source = r#"
 exports {
   inline_interpolated = "x-${secret("topsecretXYZ")}"
-  decrypted: String = decrypt("ciphertext-marker")
+  decrypted: String = secret(mock.kms.decrypt("ciphertext-marker"))
 }
 "#;
     let temp = write_tag_key_fixture(&[("main.crn", source)]);
 
     let mut engine = test_engine();
     engine.schemas = authored_binding_regression_schemas().into();
-    engine
-        .provider_context
-        .set_decryptor_for_test(Arc::new(|_, _| Ok("decrypted-marker".to_string())));
     let diagnostics = analyze_with_buffer(&engine, temp.path(), "main.crn", source);
 
     for name in ["inline_interpolated", "decrypted"] {
@@ -14648,8 +14648,8 @@ exports {
     assert!(
         diagnostics
             .iter()
-            .all(|diagnostic| !diagnostic.message.contains("decrypted-marker")),
-        "decrypted secret leaked: {diagnostics:#?}",
+            .all(|diagnostic| !diagnostic.message.contains("ciphertext-marker")),
+        "provider function argument leaked: {diagnostics:#?}",
     );
 }
 

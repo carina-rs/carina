@@ -308,7 +308,7 @@ mock.test.resource {
 Protects one scalar resource input. The provider receives its plaintext, plan
 output displays `(secret)`, and state stores an Argon2id hash.
 
-`secret()` and `decrypt()` may appear only as the complete value of a resource
+`secret()` may appear only as the complete value of a resource
 attribute, or of a literal map/struct field reached through that attribute's
 literal maps, structs and lists. A field in a literal list of structs is allowed;
 a bare list element is not. An intervening function call, conditional,
@@ -316,7 +316,7 @@ interpolation or other expression ends that literal path.
 
 The argument inside `secret()` may be an ordinary expression, such as
 `upper(env('DOC_SECRET'))` or `upper(producer.identifier)`. It cannot itself
-contain `secret()` or `decrypt()`, or read an attribute authored with either call.
+contain another `secret()` or read a secret-authored attribute. A provider function call may instead be the whole payload, as described below.
 
 The examples in this section use `provider mock {}` in `providers.crn` and an
 environment variable named `DOC_SECRET`. Rejected examples are independent
@@ -411,8 +411,7 @@ mock.test.resource {
 }
 ```
 
-Nesting calls is rejected. `secret(secret(...))` and `secret(decrypt(...))` are
-both errors:
+Nested secrets are rejected. `secret(secret(...))` and a `secret(...)` inside a provider function's arguments are errors:
 
 ```crn
 mock.test.resource {
@@ -432,7 +431,7 @@ mock.test.resource {
   name = "example"
   tags = secret({ private = env("DOC_SECRET") })
 }
-# carina validate: secret() and decrypt() are allowed only as complete attribute or literal field values; their payload cannot be a map or list.
+# carina validate: secret() payload cannot be a map or list.
 ```
 
 ```crn
@@ -440,7 +439,7 @@ mock.test.resource {
   name = "example"
   domain_validation_options = secret([env("DOC_SECRET")])
 }
-# carina validate: secret() and decrypt() are allowed only as complete attribute or literal field values; their payload cannot be a map or list.
+# carina validate: secret() payload cannot be a map or list.
 ```
 
 A scalar list element is not a literal field value:
@@ -519,33 +518,53 @@ verifies that the secret is unchanged, and only then restores the plaintext
 for the provider. Change a secret by creating a new saved plan; an existing
 saved plan will refuse to apply it.
 
-### `decrypt`
+### Provider functions
 
-Decrypts base64 ciphertext through host-side AWS KMS and protects the resulting
-scalar resource input. The optional key is unnecessary when the ciphertext
-includes its key identifier. It obeys exactly the same authored-position and
-read restrictions as `secret()`.
+A default instance call is written as `secret(aws.kms.decrypt('...'))`.
+A named instance selects that instance's configuration and credentials.
 
-```
-decrypt(ciphertext: String, key?: String)
-```
+Provider functions use an instance name followed by one or two function words.
+A provider call must be the whole payload of `secret()` at a complete resource
+attribute value or a value inside a literal map. Carina does not recognize
+function names itself; providers supply their declarations in the later
+provider protocol update.
 
 ```crn
-# Ciphertext and key are placeholders; these examples are not executed.
-mock.test.resource {
-  name = "database"
-  password = decrypt("BASE64_CIPHERTEXT_PLACEHOLDER")
-  oidc_config = {
-    issuer = "https://example.invalid"
-    client_secret = decrypt("BASE64_CIPHERTEXT_PLACEHOLDER", "alias/example")
+provider aws { region = aws.Region.ap_northeast_1 }
+let us = provider aws { region = aws.Region.us_east_1 }
+
+# Configure the resource provider in providers.crn as usual.
+awscc.ec2.Vpc {
+  cidr_block = '10.0.0.0/16'
+  tags = {
+    B = secret(us.kms.decrypt('AQICAH...', 'alias/example'))
   }
 }
 ```
 
-Plans display `(secret)`, providers receive plaintext, and state stores a hash.
-Assigning `decrypt()` to a `let`, using it in another expression, or nesting it
-inside `secret()` is a validation error.
+A provider may use a one-word function name, for example
+`secret(acme.decrypt('AQID'))`. The first word must name a default provider
+instance or a `let name = provider kind { ... }` alias declared in the directory.
+A plain `let` binding cannot shadow the default instance used by a call.
+Modules use the same provider-instance routing as their resources.
 
-CLI evaluation, including `carina validate`, can contact real AWS KMS and
-requires suitable credentials and key permissions. The mock provider does not
-replace the decryptor; the placeholder examples above must not be run as fixtures.
+Arguments must be public and known at validate time. Literals, public `let`
+values, `env(...)`, interpolation and pure built-in functions of those values
+are allowed. Resource outputs known only after apply, data-source attributes
+and upstream-state exports are rejected, including through a `let` and even
+when a data-source or upstream value is already available.
+
+Calls cannot be unwrapped, interpolated, transformed, coalesced or used in a
+conditional inside `secret()`. Encrypt the complete value instead. Nested
+provider calls, secrets in arguments, and the provider-call pipe form are
+also rejected. Function calls cannot be used in provider/backend configuration,
+ordinary value bindings, exports, module arguments or user function bodies.
+
+Validation never calls a provider function. This release accepts valid syntax
+but plan and apply report `provider functions are not supported yet`.
+Declarations and execution arrive with the provider protocol update.
+
+The old `decrypt(...)` built-in has been removed in every position, including
+pipes and calls inside `secret(...)`. Write `secret(aws.kms.decrypt('...'))`
+using the instance whose configuration and credentials should be used.
+The function name `decrypt` remains reserved and cannot be defined with `fn`.

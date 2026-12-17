@@ -42,7 +42,9 @@ pub use secret_diagnostic::{
     DiagnosticPath, DiagnosticScope, INSIDE_SECRET_MESSAGE, InsideSecret, SecretDiagnosticError,
 };
 pub(crate) use secret_payload::SealedSecretReadResult;
-pub use secret_payload::{CollectionPayload, ProviderEnvSecret, SecretPayload, SecretReadResult};
+pub use secret_payload::{
+    CollectionPayload, ProviderEnvSecret, SecretPayload, SecretReadResult, SecretValueRef,
+};
 pub use value_eq::{DifferEq, SameContent};
 
 use std::borrow::Borrow;
@@ -5489,9 +5491,10 @@ impl<P: ValueKind, B: BindingAddress> Value<P, B> {
                 expression.lhs().contains_diagnostic_sensitive_string()
                     || expression.rhs().contains_diagnostic_sensitive_string()
             }
-            Value::Deferred(DeferredValue::Secret(inner)) => {
-                inner.visit(|secret_value| secret_value.contains_diagnostic_sensitive_string())
-            }
+            Value::Deferred(DeferredValue::Secret(inner)) => match inner.value() {
+                Ok(content) => content.visit(|value| value.contains_diagnostic_sensitive_string()),
+                Err(crate::parser::ProviderFunctionsNotSupported) => true,
+            },
             Value::Concrete(
                 ConcreteValue::EnumIdentifier(_)
                 | ConcreteValue::CanonicalEnum(_)
@@ -7804,9 +7807,10 @@ pub fn value_contains_unknown<P: ValueKind, B: BindingAddress>(value: &Value<P, 
             .iter()
             .any(|argument| value_contains_unknown(argument.walker_value())),
         Value::Deferred(DeferredValue::Access(access)) => value_contains_unknown(access.base()),
-        Value::Deferred(DeferredValue::Secret(inner)) => {
-            inner.visit(|secret_value| value_contains_unknown(secret_value))
-        }
+        Value::Deferred(DeferredValue::Secret(inner)) => match inner.value() {
+            Ok(content) => content.visit(value_contains_unknown),
+            Err(crate::parser::ProviderFunctionsNotSupported) => true,
+        },
         Value::Deferred(DeferredValue::Coalesce { value, default }) => {
             value_contains_unknown(value) || value_contains_unknown(default)
         }
@@ -7952,7 +7956,7 @@ impl<P: ValueKind, B: BindingAddress> Value<P, B> {
                 access.step().hash(hasher);
             }
             Value::Deferred(DeferredValue::Secret(inner)) => {
-                inner.hash_plaintext_into(hasher);
+                inner.hash_content_into(hasher);
             }
 
             Value::Deferred(DeferredValue::Unknown(reason)) => {
@@ -11068,7 +11072,7 @@ fn unresolved_value_error<P: PlaceholderKind>(
         Value::Deferred(DeferredValue::ModuleIf(_)) => {
             Err(crate::value::SerializationError::UnexpandedModuleIf { context })
         }
-        Value::Deferred(DeferredValue::Secret(inner)) => inner.try_inspect(|value| {
+        Value::Deferred(DeferredValue::Secret(inner)) => inner.value()?.try_inspect(|value| {
             require_known_classification(
                 value
                     .knowledge(&knowledge::KnowledgeContext::validation())

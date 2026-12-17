@@ -2044,13 +2044,10 @@ fn handle_mismatches_use_the_same_type_formatter_and_preserve_handle_wording() {
 // resolved-value checker as an equivalent mixed interpolation.
 fn constructed_builtin_at_named_field(expression: &str, sink: DraftType) -> Result<(), String> {
     let loaded = snapshot(vec![("p", vec![sink])]);
-    let runtime = ProviderContext {
-        decryptor: Some(Arc::new(|_, _| Ok("abc".into()))),
-        ..ProviderContext::new(crate::EnvironmentSnapshot::new([(
-            "ISSUE_4282".into(),
-            "abc".into(),
-        )]))
-    };
+    let runtime = ProviderContext::new(crate::EnvironmentSnapshot::new([(
+        "ISSUE_4282".into(),
+        "abc".into(),
+    )]));
     let context = loaded.provider_context().with_runtime(&runtime);
     let mut parsed = crate::parser::parse(
         &format!("let result = {expression}\nlet target = p.Values {{ value0 = result }}"),

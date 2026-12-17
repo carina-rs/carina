@@ -622,6 +622,17 @@ pub const CONTEXTS: &[Context] = &[
         parser_rejection: None,
     },
     Context {
+        label: "provider-function-argument",
+        rules: &["provider_call"],
+        placement: Placement::Computed,
+        prefix: "",
+        expression: "secret(mock.kms.decrypt(VALUE))",
+        structural: true,
+        statement: false,
+        operand: "'ok'",
+        parser_rejection: None,
+    },
+    Context {
         label: "nested-convert",
         rules: &[],
         placement: Placement::Computed,
@@ -855,6 +866,10 @@ pub const CONTEXTS: &[Context] = &[
 
 /// Closed grammar audit: entries have no independently admissible value child.
 pub const NON_CONTEXT_RULES: &[(&str, &str)] = &[
+    (
+        "provider_call_name",
+        "qualified instance and function token; its public argument expressions are classified by provider_call",
+    ),
     (
         "file",
         "lexical/type/address token or structural envelope; its expression children are classified separately",

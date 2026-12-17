@@ -7538,6 +7538,7 @@ pub(crate) fn merge_default_tags_with_placeholders<S, D, P: crate::resource::Pla
                 | SerializationError::UnresolvedEnumIdentifier { .. }
                 | SerializationError::UnexpandedModuleIf { .. }
                 | SerializationError::UnavailableSecret(_)
+                | SerializationError::ProviderFunction(_)
                 | SerializationError::InsideSecret { .. }),
             ) => {
                 return Err(HostError::invalid_input_caused_by(
@@ -9356,7 +9357,6 @@ impl LoadedProviderSnapshot {
                         )
                     })
                     .collect(),
-                decryptor: None,
                 custom_types: provider_custom_types_from_factories(std::sync::Arc::clone(
                     &factories,
                 )),
@@ -10328,7 +10328,6 @@ pub fn loaded_provider_snapshot_from_factories(
                 .iter()
                 .map(|factory| (factory.name.clone(), factory.config.clone()))
                 .collect(),
-            decryptor: None,
             custom_types,
             resource_types: crate::parser::ProviderContext::resource_types_from_schema_registry(
                 &schemas,

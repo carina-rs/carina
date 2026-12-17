@@ -304,7 +304,7 @@ fn same_deferred<P: ValueKind + Eq, B: BindingAddress>(
             let DeferredValue::Secret(b) = b else {
                 return false;
             };
-            same_value(a.expose_plaintext(), b.expose_plaintext())
+            a.compare_content(b, same_value)
         }
     }
 }

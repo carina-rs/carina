@@ -124,7 +124,11 @@ fn value_depends_on_module_output<'a>(
             }
             Value::Deferred(DeferredValue::Access(access)) => pending.push(access.base()),
             Value::Deferred(DeferredValue::Secret(inner)) => {
-                inner.visit(|value| pending.push(value))
+                let content = match inner.value() {
+                    Ok(content) => content,
+                    Err(carina_core::parser::ProviderFunctionsNotSupported) => continue,
+                };
+                content.visit(|value| pending.push(value));
             }
             Value::Deferred(DeferredValue::Coalesce { value, default }) => {
                 pending.push(default);
@@ -247,7 +251,7 @@ impl<'a> ContextFreeValue<'a> {
                     matches!(part, carina_core::resource::InterpolationPart::Literal(_))
                         || matches!(part, carina_core::resource::InterpolationPart::Expr(value) if is_context_free(value))
                 }),
-                Value::Deferred(DeferredValue::Secret(inner)) => inner.visit(is_context_free),
+                Value::Deferred(DeferredValue::Secret(inner)) => match inner.value() { Ok(content) => content.visit(is_context_free), Err(carina_core::parser::ProviderFunctionsNotSupported) => false },
                 Value::Deferred(DeferredValue::Coalesce { value, default }) => {
                     is_context_free(value) && is_context_free(default)
                 }
@@ -372,9 +376,12 @@ fn contains_matching_function_call(value: &Value, matches_name: &impl Fn(&str) -
                     if contains_matching_function_call(value, matches_name)
             )
         }),
-        Value::Deferred(DeferredValue::Secret(inner)) => {
-            inner.visit(|value| contains_matching_function_call(value, matches_name))
-        }
+        Value::Deferred(DeferredValue::Secret(inner)) => match inner.value() {
+            Ok(content) => {
+                content.visit(|value| contains_matching_function_call(value, matches_name))
+            }
+            Err(carina_core::parser::ProviderFunctionsNotSupported) => false,
+        },
         Value::Deferred(DeferredValue::Coalesce { value, default }) => {
             contains_matching_function_call(value, matches_name)
                 || contains_matching_function_call(default, matches_name)

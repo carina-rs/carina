@@ -8,7 +8,7 @@ use std::{fs, process::Output};
 use fixture::{Project, output_text};
 
 const SECRET_POSITION: &str =
-    "[secret-position] secret() and decrypt() cannot be used in provider or backend configuration.";
+    "[secret-position] secret() cannot be used in provider or backend configuration.";
 
 fn assert_initialized(output: &Output) {
     assert!(output.status.success(), "{}", output_text(output));
@@ -18,7 +18,8 @@ fn assert_initialized(output: &Output) {
         output_text(output),
     );
     assert!(
-        !String::from_utf8_lossy(&output.stderr).contains("decrypt() requires"),
+        !String::from_utf8_lossy(&output.stderr)
+            .contains("provider functions are not supported yet"),
         "{}",
         output_text(output),
     );
@@ -233,49 +234,58 @@ fn assert_backend_lock_path(project: &Project, expected: &str) {
 }
 
 #[test]
-fn u1_init_skips_decrypt_in_resource_tags() {
+fn u1_init_skips_provider_call_in_resource_tags() {
     init_project(&[
         ("providers.crn", "provider mock {}\n"),
         (
             "main.crn",
-            "mock.test.Thing {\n  name = \"a\"\n  tags = { T = decrypt(\"Y2lwaGVy\") }\n}\n",
+            "mock.test.Thing {\n  name = \"a\"\n  tags = { T = secret(mock.kms.decrypt(\"Y2lwaGVy\")) }\n}\n",
         ),
     ]);
 }
 
 #[test]
-fn u2_init_skips_decrypt_in_exports() {
+fn u2_init_skips_provider_call_in_exports() {
     init_project(&[
         ("providers.crn", "provider mock {}\n"),
-        ("exports.crn", "exports { t = decrypt(\"Y2lwaGVy\") }\n"),
+        (
+            "exports.crn",
+            "exports { t = secret(mock.kms.decrypt(\"Y2lwaGVy\")) }\n",
+        ),
     ]);
 }
 
 #[test]
-fn u3_init_skips_decrypt_in_module_arguments() {
+fn u3_init_skips_provider_call_in_module_arguments() {
     init_project(&[
         ("providers.crn", "provider mock {}\n"),
         ("m/main.crn", "arguments { x: String }\n"),
         (
             "main.crn",
-            "let mod = use { source = \"./m\" }\nmod { x = decrypt(\"Y2lwaGVy\") }\n",
+            "let mod = use { source = \"./m\" }\nmod { x = secret(mock.kms.decrypt(\"Y2lwaGVy\")) }\n",
         ),
     ]);
 }
 
 #[test]
-fn u4_init_skips_decrypt_in_unused_let() {
+fn u4_init_skips_provider_call_in_unused_let() {
     init_project(&[
         ("providers.crn", "provider mock {}\n"),
-        ("main.crn", "let unused = decrypt(\"Y2lwaGVy\")\n"),
+        (
+            "main.crn",
+            "let unused = secret(mock.kms.decrypt(\"Y2lwaGVy\"))\n",
+        ),
     ]);
 }
 
 #[test]
-fn u5_init_skips_decrypt_in_unused_function() {
+fn u5_init_skips_provider_call_in_unused_function() {
     init_project(&[
         ("providers.crn", "provider mock {}\n"),
-        ("main.crn", "fn unused() { decrypt(\"Y2lwaGVy\") }\n"),
+        (
+            "main.crn",
+            "fn unused() { secret(mock.kms.decrypt(\"Y2lwaGVy\")) }\n",
+        ),
     ]);
 }
 
@@ -312,18 +322,18 @@ fn u9_init_skips_invalid_arithmetic_in_unused_let() {
 }
 
 #[test]
-fn s8_init_skips_decrypt_referenced_by_ordinary_provider_attribute() {
+fn s8_init_skips_provider_call_referenced_by_ordinary_provider_attribute() {
     init_project(&[(
         "main.crn",
-        "let c = decrypt(\"Y2lwaGVy\")\nprovider mock { x = c }\n",
+        "let c = secret(mock.kms.decrypt(\"Y2lwaGVy\"))\nprovider mock { x = c }\n",
     )]);
 }
 
 #[test]
-fn s9_init_skips_decrypt_function_in_ordinary_provider_attribute() {
+fn s9_init_skips_provider_call_function_in_ordinary_provider_attribute() {
     init_project(&[(
         "main.crn",
-        "fn c() { decrypt(\"Y2lwaGVy\") }\nprovider mock { x = c() }\n",
+        "fn c() { secret(mock.kms.decrypt(\"Y2lwaGVy\")) }\nprovider mock { x = c() }\n",
     )]);
 }
 
@@ -508,11 +518,11 @@ fn e1_init_rejects_missing_backend_environment_variable() {
 
 // guard: unchanged by case C
 #[test]
-fn s1_init_rejects_direct_decrypt_in_provider_configuration() {
+fn s1_init_rejects_direct_provider_call_in_provider_configuration() {
     assert_init_rejected(
         &[(
             "providers.crn",
-            "provider mock { x = decrypt(\"Y2lwaGVy\") }\n",
+            "provider mock { x = secret(mock.kms.decrypt(\"Y2lwaGVy\")) }\n",
         )],
         &[SECRET_POSITION],
     );
@@ -545,13 +555,13 @@ fn init_reports_provider_secret_position_before_multiple_backends() {
 
 // guard: unchanged by case C
 #[test]
-fn s5_init_rejects_direct_decrypt_in_backend_configuration() {
+fn s5_init_rejects_direct_provider_call_in_backend_configuration() {
     assert_init_rejected(
         &[
             ("providers.crn", "provider mock {}\n"),
             (
                 "backend.crn",
-                "backend local { path = decrypt(\"Y2lwaGVy\") }\n",
+                "backend local { path = secret(mock.kms.decrypt(\"Y2lwaGVy\")) }\n",
             ),
         ],
         &[SECRET_POSITION],
@@ -564,7 +574,7 @@ fn s7_init_rejects_secret_let_referenced_by_backend_path() {
     assert_init_rejected(
         &[(
             "main.crn",
-            "let p = decrypt(\"Y2lwaGVy\")\nbackend local { path = p }\nprovider mock {}\n",
+            "let p = secret(mock.kms.decrypt(\"Y2lwaGVy\"))\nbackend local { path = p }\nprovider mock {}\n",
         )],
         &["[secret-position]"],
     );

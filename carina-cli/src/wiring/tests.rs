@@ -348,23 +348,18 @@ fn absolute_binding(name: &str) -> carina_core::resource::AbsoluteBindingAddress
 }
 
 #[test]
-fn upstream_metadata_retains_the_command_environment_and_decryptor() {
+fn upstream_metadata_retains_the_command_environment() {
     let runtime = crate::test_support::TestCommandRuntime::new();
     let ctx = WiringContext::new_for_test(&runtime, vec![], &[]);
-    let mut ambient = carina_core::parser::ProviderContext::new(
-        carina_core::EnvironmentSnapshot::new([("UPSTREAM_VALUE".into(), "captured-value".into())]),
-    );
-    ambient.decryptor = Some(Arc::new(|_, _| Ok("decrypted-value".into())));
+    let ambient = carina_core::parser::ProviderContext::new(carina_core::EnvironmentSnapshot::new(
+        [("UPSTREAM_VALUE".into(), "captured-value".into())],
+    ));
     let enriched = ctx.provider_context().with_runtime(&ambient);
 
     assert_eq!(
         enriched.environment.get("UPSTREAM_VALUE"),
         ambient.environment.get("UPSTREAM_VALUE")
     );
-    assert!(Arc::ptr_eq(
-        enriched.decryptor.as_ref().unwrap(),
-        ambient.decryptor.as_ref().unwrap()
-    ));
     assert_eq!(
         enriched.known_custom_types(),
         ctx.provider_context().known_custom_types()

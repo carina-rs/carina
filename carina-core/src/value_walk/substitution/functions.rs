@@ -112,6 +112,7 @@ impl<B: BindingAddress> ParserRewrite<B> for FunctionParameterRewrite<'_, B> {
             }
             LeafInput::BindingRef(_)
             | LeafInput::Unknown(_)
+            | LeafInput::ProviderCall(_)
             | LeafInput::Placeholder(
                 ParserPlaceholder::ModuleArgument {
                     name: _,

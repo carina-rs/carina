@@ -38,6 +38,10 @@ visits, path copying and map sorting, independently of definition graph size.
 Inspect borrows operands and folds restricted summaries through Algebra<Inspect>.
 The six arms include a required secret arm. Successful Secret completion enters
 its child through the kernel; rejection is allowed. There is no successful skip.
+A pending provider invocation has a protected ProviderCall leaf instead of a
+result value child. Inspection visits that opaque leaf; rewriting preserves the
+invocation, and ordinary leaf replacement is rejected. Neither operation calls
+the provider or constructs a result value.
 Cursors expose engine operations rather than raw child values. WalkMode and
 WalkOutput are sealed. Approved outputs are (), bool, usize, i64, Option/Vec of
 approved outputs, and Evidence of approved outputs. Strings, Values and arbitrary

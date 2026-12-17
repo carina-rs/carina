@@ -268,7 +268,7 @@ impl AuthoredParse<'_> {
 
 /// Parse a .crn file with the given configuration.
 ///
-/// The config allows injecting a decryptor function for `decrypt()` calls
+/// The config supplies the environment and provider schema catalog
 /// and custom type validators from provider crates.
 ///
 /// **Single-file API.** Sibling-defined names (a `let` in another `.crn`,
@@ -1094,6 +1094,33 @@ fn parse_with_seeded_bindings_inner(
     source_file: &std::path::Path,
     provider_scope: ProviderParseScope,
 ) -> Result<ParsedFile, super::resolve::RootInputFailure> {
+    let result = lower_file_with_seeded_bindings(
+        input,
+        config,
+        seeds,
+        seeded_user_functions,
+        bindings_fully_classified,
+        source_file,
+        provider_scope,
+    );
+    result.map_err(|failure| {
+        if let Ok(metadata) = parse_syntax_inventory(input, source_file) {
+            failure.with_authored_secret_read(metadata.syntax())
+        } else {
+            failure
+        }
+    })
+}
+
+fn lower_file_with_seeded_bindings(
+    input: &str,
+    config: &ProviderContext,
+    seeds: &[BindingSeed<'_>],
+    seeded_user_functions: &FunctionParseScope,
+    bindings_fully_classified: bool,
+    source_file: &std::path::Path,
+    provider_scope: ProviderParseScope,
+) -> Result<ParsedFile, super::resolve::RootInputFailure> {
     let preprocessed_file = Arc::new(super::preprocess_file(input)?);
     let pairs = preprocessed_file.parse()?;
     let (mut syntax, directive_findings) =
@@ -1105,6 +1132,15 @@ fn parse_with_seeded_bindings_inner(
         ProviderParseScope::Buffer => ProviderDeclarationScope::Unclassified,
     };
     syntax.classify_provider_scope(scope);
+    // Authored position and removed-spelling findings are independent of
+    // evaluation. Reject them before any payload or argument is lowered.
+    let secret_uses = syntax.judge_before_evaluation();
+    if !secret_uses.findings().is_empty() {
+        return Err(ParseError::Leaf(ParseErrorLeaf::ProtectedFile(Box::new(
+            super::ProtectedParseFailure::secret_positions(secret_uses),
+        )))
+        .into());
+    }
     crate::validation::provider_secrets::check_inventory(&syntax, config)?;
     // Bootstrap passes use provisional sibling names and exist only to
     // classify declarations. The final pass both emits source warnings and

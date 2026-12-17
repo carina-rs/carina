@@ -26,7 +26,6 @@
 
 mod cidr_subnet;
 mod concat;
-pub mod decrypt;
 mod env;
 mod flatten;
 mod join;
@@ -59,7 +58,6 @@ use crate::resource::{BindingAddress, ConcreteValue, DeferredValue, NoPlaceholde
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Builtin {
     Secret,
-    Decrypt,
     Function(BuiltinFunction),
 }
 
@@ -90,7 +88,7 @@ impl Builtin {
         line: usize,
     ) -> crate::parser::ParseError {
         match self {
-            Self::Secret | Self::Decrypt => error.inside_secret_at(line),
+            Self::Secret => error.inside_secret_at(line),
             Self::Function(_) => error,
         }
     }
@@ -313,8 +311,6 @@ pub enum BuiltinResultTyping {
     Argument(usize),
     /// Returns an existing string, without construction evidence.
     String,
-    /// Returns a secret external string, without construction evidence.
-    SecretString,
     /// Constructs a string, with the same evidence as mixed interpolation.
     ConstructedString,
     /// Returns a `Value::Concrete(ConcreteValue::Int)`.
@@ -547,11 +543,6 @@ register_builtins! {
         description: "Appends items to a list. Data-last: base_list |> concat(items).",
         result_typing: BuiltinResultTyping::List,
     },
-    intrinsic decrypt(Decrypt, arity: 1) {
-        signature: "decrypt(ciphertext: String, key?: String) -> Secret",
-        description: "Decrypts ciphertext using the configured provider's encryption service (e.g., AWS KMS) and marks the result as secret. Key is optional when embedded in ciphertext.",
-        result_typing: BuiltinResultTyping::SecretString,
-    },
     env(env::builtin_env, arity: 1) {
         signature: "env(name: String) -> String",
         description: "Reads an environment variable as an ordinary string that can appear in diagnostics and plan output. Use `secret(env('NAME'))` to keep a variable hidden. Errors if the variable is not set.",
@@ -638,7 +629,7 @@ register_builtins! {
 ///
 /// Merges `new_args` into the closure's captured args. If enough arguments
 /// are now present, evaluates the underlying built-in function (routing
-/// `decrypt` and `env` through the config-aware path). Otherwise returns a new
+/// `env` through the config-aware path). Otherwise returns a new
 /// `EvalValue::Closure` with updated captured args and remaining arity.
 pub(crate) fn apply_closure_with_config<B: BindingAddress>(
     name: &str,

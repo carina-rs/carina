@@ -596,6 +596,7 @@ impl<P: ValueKind, B: BindingAddress> AuthoredExpr<P, B> {
             | ExprKind::EmptyInterpolation
             | ExprKind::Secret
             | ExprKind::Call(_)
+            | ExprKind::ProviderCall { .. }
             | ExprKind::Function { .. }
             | ExprKind::Sequence
             | ExprKind::Access(_)
@@ -697,6 +698,10 @@ pub(crate) enum ExprKind<B: BindingAddress> {
     Coalesce,
     Secret,
     Call(String),
+    ProviderCall {
+        instance: String,
+        function: String,
+    },
     Function {
         name: String,
         signature: Arc<FunctionSignature>,
@@ -857,6 +862,9 @@ impl<P: ValueKind, B: BindingAddress> ExprValue<P, B> {
             ExprKind::Coalesce => ExprKind::Coalesce,
             ExprKind::Secret => ExprKind::Secret,
             ExprKind::Call(name) => ExprKind::Call(name),
+            ExprKind::ProviderCall { instance, function } => {
+                ExprKind::ProviderCall { instance, function }
+            }
             ExprKind::Function { name, signature } => ExprKind::Function { name, signature },
             ExprKind::Sequence => ExprKind::Sequence,
             ExprKind::Access(step) => ExprKind::Access(step),
@@ -1870,6 +1878,7 @@ fn node_at_with_roles(
         ExprKind::Convert { .. } => ParseOwnership::Conversion,
         ExprKind::Interpolation { .. }
         | ExprKind::Call(_)
+        | ExprKind::ProviderCall { .. }
         | ExprKind::Integer { .. }
         | ExprKind::Access(_)
         | ExprKind::DynamicAccess
@@ -2961,6 +2970,26 @@ fn compile_remaining_form(
                 source,
             )
         }
+        Rule::provider_call => {
+            let mut parts = pair.clone().into_inner();
+            let name = parts.next().expect("provider function name");
+            let (instance, function) = name
+                .as_str()
+                .split_once('.')
+                .expect("qualified provider call");
+            node(
+                &pair,
+                ExprKind::ProviderCall {
+                    instance: instance.into(),
+                    function: function.into(),
+                },
+                parts
+                    .map(|child| compile(child, file, source, scope, captures))
+                    .collect(),
+                file,
+                source,
+            )
+        }
         Rule::function_call | Rule::validate_function_call => {
             let mut parts = pair.clone().into_inner();
             let name = parts.next().expect("function name").as_str().to_string();
@@ -3266,7 +3295,6 @@ fn compile_remaining_form(
         | Rule::multiply_op
         | Rule::numeric_tail
         | Rule::plus_op
-        | Rule::provider_call
         | Rule::provider_call_name
         | Rule::remainder_op
         | Rule::single_quoted_char
@@ -6695,7 +6723,10 @@ mod judgement {
                 (Self::ResourceSlot | Self::IterableType, ExprKind::Element) => Self::IterableType,
                 (
                     Self::ResourceSlot,
-                    ExprKind::Convert { .. } | ExprKind::Call(_) | ExprKind::Boolean,
+                    ExprKind::Convert { .. }
+                    | ExprKind::Call(_)
+                    | ExprKind::ProviderCall { .. }
+                    | ExprKind::Boolean,
                 ) => Self::Value,
                 (Self::ResourceSlot, ExprKind::If)
                     if parent
@@ -7137,6 +7168,7 @@ mod judgement {
                 | ExprKind::Coalesce
                 | ExprKind::Secret
                 | ExprKind::Call(_)
+                | ExprKind::ProviderCall { .. }
                 | ExprKind::Function { .. }
                 | ExprKind::Access(_)
                 | ExprKind::Integer { .. }
@@ -7593,6 +7625,7 @@ mod judgement {
                 | ExprKind::Coalesce
                 | ExprKind::Secret
                 | ExprKind::Call(_)
+                | ExprKind::ProviderCall { .. }
                 | ExprKind::Access(_)
                 | ExprKind::Integer { .. }
                 | ExprKind::Alias
@@ -8736,6 +8769,9 @@ mod judgement {
                 ExprKind::Sequence => {
                     authored_child(root.result_index().and_then(|index| children.get(index)))
                 }
+                ExprKind::ProviderCall { .. } => {
+                    value_dependent("provider function return type requires its declaration")
+                }
                 ExprKind::Secret => {
                     builtin_result(crate::builtins::Builtin::Secret.result_typing(), children)
                 }
@@ -9487,7 +9523,7 @@ mod judgement {
                 .get(index)
                 .map(InferredExpr::from)
                 .unwrap_or_else(|| incomplete("builtin argument")),
-            R::String | R::SecretString => declared(Ok(TypeExpr::String), concrete),
+            R::String => declared(Ok(TypeExpr::String), concrete),
             R::ConstructedString => declared(Ok(TypeExpr::String), concrete)
                 .with_kind(InferredKind::BuiltinConstruction),
             R::Int => declared(Ok(TypeExpr::Int), concrete),

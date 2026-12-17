@@ -79,9 +79,10 @@ A newly hidden container has no stored digest to reuse, so its hash receives a
 fresh random salt on every plan. This protection also applies to values selected
 by `ignore_changes`; their normal text change rows remain omitted.
 
+Provider function calls use `secret(instance.function(...))`. This release validates their syntax and configuration, but plan and apply report `provider functions are not supported yet`; execution follows the provider protocol update.
+
 Saved plans never contain secret plaintext. Carina stores each secret as a
-typed placeholder containing only an Argon2id hash. Authored `secret()` and
-`decrypt()` calls are allowed only as complete resource attribute values or
+typed placeholder containing only an Argon2id hash. Authored `secret()` calls are allowed only as complete resource attribute values or
 literal map/struct field values along the attribute's literal path, including
 fields in lists of structs. The payload must be a scalar: known map/list types
 fail validation; unresolved types are checked during planning before any

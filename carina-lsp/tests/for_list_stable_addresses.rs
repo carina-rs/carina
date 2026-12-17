@@ -5,7 +5,8 @@ use carina_core::provider::{ProviderFactory, loaded_provider_snapshot_from_facto
 use carina_lsp::{diagnostics::DiagnosticEngine, document::Document};
 use tower_lsp::lsp_types::{DiagnosticSeverity, Position, Range};
 
-const SECRET_POSITION_MESSAGE: &str = "secret() and decrypt() are allowed only as complete attribute or literal field values; their payload cannot be a map or list.";
+const SECRET_POSITION_MESSAGE: &str =
+    "secret() is allowed only as a complete attribute value or a value inside a map literal.";
 
 fn snapshot() -> carina_core::provider::LoadedProviderSnapshot {
     let factories: Vec<Box<dyn ProviderFactory>> =

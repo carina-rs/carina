@@ -2,7 +2,7 @@
 title: validate
 ---
 
-Validate configuration syntax, types, schemas, and module resolution without provider resource operations. Configurations using `decrypt()` can still contact AWS KMS during expression evaluation.
+Validate configuration syntax, types, schemas, and module resolution without provider resource operations. Provider functions are checked without executing them. The old `decrypt()` spelling is rejected before evaluation.
 
 ## Usage
 
@@ -20,7 +20,9 @@ carina validate [PATH]
 4. **Module resolution** -- Resolves `let module_name = use { source = "..." }` module declarations and validates module-call arguments.
 5. **Unused bindings** -- Warns about unused resource bindings that can safely become anonymous resources. Ordinary value bindings and bindings required for structural expressions or stable resource identities are excluded. A binding named as the `to` of an `import` or `moved` block counts as referenced, since those blocks match the resource by its binding.
 6. **Duplicate attributes** -- Warns when the same attribute key appears multiple times in a resource block. The last value wins, but this is likely unintentional. Duplicate keys inside an invalid `secret(...)` collection payload are redacted and the warning points to the outer `secret` token.
-7. **Secret positions and reads** -- Allows `secret()` and `decrypt()` only as complete resource attribute values or literal map/struct field values along the attribute's literal path, including fields in lists of structs. Calls defining ordinary let values, or inside module value arguments/outputs, functions, enclosing expressions, exports, provider configuration or backend configuration, are errors. Reading a secret-authored attribute or any node containing one is an error; move reusable public parts into a `let`. Known map/list payload types fail validation. Unresolved payload types are checked during planning before any provider mutation in live or saved-plan apply. See [allowed and rejected examples with validation errors](/reference/dsl/built-in-functions/#secret).
+7. **Secret positions and reads** -- Allows `secret()` only as complete resource attribute values or literal map/struct field values along the attribute's literal path, including fields in lists of structs. Calls defining ordinary let values, or inside module value arguments/outputs, functions, enclosing expressions, exports, provider configuration or backend configuration, are errors. Reading a secret-authored attribute or any node containing one is an error; move reusable public parts into a `let`. Known map/list payload types fail validation. Unresolved payload types are checked during planning before any provider mutation in live or saved-plan apply. See [allowed and rejected examples with validation errors](/reference/dsl/built-in-functions/#secret).
+
+8. **Provider functions** -- Requires `secret(instance.function(...))` as the whole secret payload, a declared provider instance, and arguments known at validate time. Resource outputs, data-source attributes and upstream-state exports are rejected, including through a `let`. Function declarations, arity and parameter types are checked in the later provider protocol update.
 
 ## Output
 

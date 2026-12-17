@@ -334,8 +334,8 @@ mod tests {
             "fn location() { 'a' } fn location() { 'b' } backend local { path = location() }",
             "let target = mock.test.Thing { name = 'literal' } backend local { path = target.name }",
             "backend local { path = missing }",
-            "backend local { path = decrypt('PRIVATE_CANARY') }",
-            "fn location() { decrypt('PRIVATE_CANARY') } backend local { path = location() }",
+            "backend local { path = secret(mock.kms.decrypt('PRIVATE_CANARY')) }",
+            "fn location() { secret(mock.kms.decrypt('PRIVATE_CANARY')) } backend local { path = location() }",
         ] {
             for mode in [LockMode::Normal, LockMode::Upgrade, LockMode::Locked] {
                 let project = tempfile::tempdir().unwrap();

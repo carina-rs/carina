@@ -610,7 +610,7 @@ Treat "already gone" as success. Carina does not special-case a `NotFound` error
 ## Secrets
 
 Create, update and data-source input attributes reach the provider in plain text,
-including scalars authored with `secret(...)` or `decrypt(...)` directly at a
+including scalars authored with `secret(...)` directly at a
 resource attribute or a literal map/struct field along its literal path. These
 calls cannot appear in ordinary expressions or provider configuration, and
 cannot wrap a map/list payload. See the

@@ -3216,7 +3216,6 @@ fn builtin_functions_filtered_out_for_custom_semantic_value_position() {
     for builtin in [
         "concat",
         "cidr_subnet",
-        "decrypt",
         "env",
         "flatten",
         "join",

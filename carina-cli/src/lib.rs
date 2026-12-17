@@ -6,7 +6,6 @@ pub mod display;
 pub mod error;
 #[cfg(any(test, feature = "test-utils"))]
 pub mod fixture_plan;
-pub mod kms;
 pub mod moved_hint;
 pub mod output_style;
 pub mod plan_image;

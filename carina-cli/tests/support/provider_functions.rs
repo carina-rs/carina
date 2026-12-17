@@ -33,10 +33,6 @@ impl Availability {
             // Match the explicit, unavailable provider used by other CLI tests.
             // Never run init for this fixture: validate must work without a plugin.
             Self::Missing => source
-                .replace(
-                    "provider mock {",
-                    "provider absent {\n  source = 'github.com/example/carina-provider-absent'\n  version = '=1.0.0'\n",
-                )
                 .replace("mock", "absent")
                 // Keep destination/source schemas available. Only the provider
                 // whose function is called is missing; resource knowledge and
@@ -90,6 +86,15 @@ impl Fixture {
     pub fn file(mut self, relative: &str, source: &str) -> Self {
         let mut source = self.availability.rewrite(source);
         if matches!(self.availability, Availability::Missing) && relative == "providers.crn" {
+            source = source
+                .split_inclusive('\n')
+                .map(|line| match line.strip_prefix("provider absent {") {
+                    Some(body) => format!(
+                        "provider absent {{\n  source = 'github.com/example/carina-provider-absent'\n  version = '=1.0.0'\n{body}"
+                    ),
+                    None => line.to_owned(),
+                })
+                .collect();
             source.insert_str(0, "provider mock {}\n");
         }
         let path = self.path().join(relative);

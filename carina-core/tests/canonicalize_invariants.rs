@@ -86,9 +86,13 @@ fn check_value<P: PlaceholderKind, B: BindingAddress>(v: &Value<P, B>, path: &st
                 check_value(vv, &format!("{}.{}", path, k));
             }
         }
-        Value::Deferred(DeferredValue::Secret(inner)) => {
-            check_value(inner.plaintext_for_test(), &format!("{}/<secret>", path))
-        }
+        Value::Deferred(DeferredValue::Secret(inner)) => check_value(
+            inner
+                .value()
+                .expect("value-bearing secret")
+                .plaintext_for_test(),
+            &format!("{}/<secret>", path),
+        ),
         Value::Deferred(DeferredValue::FunctionCall { name, args, .. }) => {
             for (i, a) in args.iter().enumerate() {
                 check_value(

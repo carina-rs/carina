@@ -1050,6 +1050,7 @@ pub struct SyntaxInventory<
     type_annotations: Vec<Located<crate::validation::TypeResolutionContext>>,
     attribute_keys: Vec<AttributeKeyLocation>,
     providers: Vec<Located<ProviderDeclaration>>,
+    provider_scope: crate::validation::provider_secrets::ProviderDeclarationScope,
     upstream_sources: Vec<Located<B>>,
     configuration_blocks: Vec<Located<ConfigurationBlock>>,
     backend_keys: Vec<Located<super::AttributeKey>>,
@@ -1067,6 +1068,8 @@ impl<B: crate::resource::BindingAddress> Default for SyntaxInventory<B> {
             type_annotations: Vec::new(),
             attribute_keys: Vec::new(),
             providers: Vec::new(),
+            provider_scope:
+                crate::validation::provider_secrets::ProviderDeclarationScope::Unclassified,
             upstream_sources: Vec::new(),
             configuration_blocks: Vec::new(),
             backend_keys: Vec::new(),
@@ -1117,10 +1120,18 @@ impl<B: crate::resource::BindingAddress> SyntaxInventory<B> {
         &mut self,
         scope: crate::validation::provider_secrets::ProviderDeclarationScope,
     ) {
+        self.provider_scope = scope;
         for declaration in &mut self.providers {
             declaration.detail_mut().scope = scope;
         }
     }
+    pub(crate) fn inherits_provider_instances(&self) -> bool {
+        matches!(
+            self.provider_scope,
+            crate::validation::provider_secrets::ProviderDeclarationScope::Module
+        )
+    }
+
     pub(crate) fn provider_declarations(&self) -> &[Located<ProviderDeclaration>] {
         &self.providers
     }
@@ -1198,6 +1209,12 @@ impl<B: crate::resource::BindingAddress> SyntaxInventory<B> {
         &self.upstream_sources
     }
     pub(crate) fn extend(&mut self, other: Self) {
+        use crate::validation::provider_secrets::ProviderDeclarationScope;
+        if self.provider_scope != ProviderDeclarationScope::Root
+            && other.provider_scope != ProviderDeclarationScope::Unclassified
+        {
+            self.provider_scope = other.provider_scope;
+        }
         self.expressions.extend(other.expressions);
         self.secret_uses.extend(other.secret_uses);
         self.declarations.extend(other.declarations);
@@ -1224,6 +1241,7 @@ impl<B: crate::resource::BindingAddress> SyntaxInventory<B> {
             type_annotations: self.type_annotations,
             attribute_keys: self.attribute_keys,
             providers: self.providers,
+            provider_scope: self.provider_scope,
             configuration_blocks: self.configuration_blocks,
             backend_keys: self.backend_keys,
             anonymous_headers: self.anonymous_headers,

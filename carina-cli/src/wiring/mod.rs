@@ -3467,7 +3467,6 @@ impl WiringContext {
         let loaded = self.provider_context();
         carina_core::parser::ProviderContext {
             environment: self.runtime.environment().clone(),
-            decryptor: None,
             custom_types: loaded.custom_types.with_failed_providers(unavailable),
             resource_types: loaded.resource_types.clone(),
             provider_config_schemas: loaded.provider_config_schemas.clone(),
