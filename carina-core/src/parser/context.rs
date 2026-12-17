@@ -246,6 +246,7 @@ pub(crate) struct ParseContext<'cfg, Source = AuthoredDiagnosticSource> {
     pub(super) bindings: IndexMap<String, ParseBinding>,
     pub(super) allowed_secret_positions:
         Arc<Vec<crate::validation::secret_uses::AllowedSecretPosition>>,
+    provider_argument_scope: Option<Arc<super::SyntaxInventory>>,
     /// Dot addressing authority for function bodies; bare names and
     /// subscripts retain their existing isolated-function interpretation.
     function_body_loops: FunctionBodyLoopHeaders,
@@ -412,6 +413,33 @@ impl<'cfg> ParseContext<'cfg, AuthoredDiagnosticSource> {
         declaration
     }
 
+    pub(super) fn set_provider_argument_scope(&mut self, syntax: Arc<super::SyntaxInventory>) {
+        if let Some(local) = self.diagnostic_source.syntax.as_mut() {
+            Arc::make_mut(local).set_provider_argument_judgements(Arc::clone(
+                syntax.provider_argument_judgements(),
+            ));
+        }
+        self.allowed_secret_positions = Arc::new(syntax.secret_uses().allowed_positions().to_vec());
+        self.provider_argument_scope = Some(syntax);
+    }
+
+    pub(super) fn provider_argument_syntax(
+        &self,
+        location: &super::DeclarationLocation,
+    ) -> Result<crate::validation::secret_uses::KnownProviderArgumentSyntax, super::ParseError>
+    {
+        self.provider_argument_scope
+            .as_ref()
+            .or(self.diagnostic_source.syntax.as_ref())
+            .ok_or_else(|| {
+                super::ParseError::Leaf(super::ParseErrorLeaf::InternalError {
+                    expected: "retained syntax".into(),
+                    context: "provider arguments".into(),
+                })
+            })?
+            .provider_argument_syntax(location)
+    }
+
     pub(super) fn secret_position_report(&self) -> crate::validation::secret_uses::SecretUseReport {
         self.authored_secret_report(
             &self.diagnostic_source.secret_positions,
@@ -468,6 +496,8 @@ impl<'cfg> ParseContext<'cfg, AuthoredDiagnosticSource> {
         );
         context.session = self.session;
         context.authored_nodes = self.authored_nodes.clone();
+        context.allowed_secret_positions = Arc::clone(&self.allowed_secret_positions);
+        context.provider_argument_scope = self.provider_argument_scope.clone();
         context.evaluation_scopes = self.evaluation_scopes.clone();
         context
     }
@@ -716,6 +746,7 @@ impl<'cfg, Source: EvaluationSource> ParseContext<'cfg, Source> {
         Self {
             bindings: IndexMap::new(),
             allowed_secret_positions: Arc::default(),
+            provider_argument_scope: None,
             function_body_loops: FunctionBodyLoopHeaders::default(),
             resource_bindings: Arc::default(),
             imported_modules: HashMap::new(),

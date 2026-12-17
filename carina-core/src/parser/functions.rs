@@ -465,7 +465,7 @@ pub(in crate::parser) fn contains_deferred_user_function_call(value: &Value) -> 
         }),
         Value::Deferred(DeferredValue::Secret(value)) => match value.value() {
             Ok(content) => content.visit(contains_deferred_user_function_call),
-            Err(crate::parser::ProviderFunctionsNotSupported) => false,
+            Err(crate::resource::PendingProviderCall) => false,
         },
         Value::Deferred(DeferredValue::Access(access)) => {
             contains_deferred_user_function_call(access.base())
@@ -584,7 +584,7 @@ pub(crate) fn contains_module_argument_matching<B: BindingAddress>(
             matches!(part, crate::resource::InterpolationPart::Expr(value) if contains_module_argument_matching(value, predicate))
         }),
         GenericValue::Deferred(DeferredValue::Secret(inner)) => {
-            match inner.value() { Ok(content) => content.visit(|secret_value| { contains_module_argument_matching(secret_value, predicate) }), Err(crate::parser::ProviderFunctionsNotSupported) => false }
+            match inner.value() { Ok(content) => content.visit(|secret_value| { contains_module_argument_matching(secret_value, predicate) }), Err(crate::resource::PendingProviderCall) => false }
         }
         GenericValue::Deferred(DeferredValue::Coalesce { value, default }) => {
             contains_module_argument_matching(value, predicate)
@@ -1634,7 +1634,7 @@ pub fn contains_function_call(value: &Value) -> bool {
         Value::Deferred(DeferredValue::Interpolation(parts)) => parts.iter().any(|part| {
             matches!(part, crate::resource::InterpolationPart::Expr(value) if contains_function_call(value))
         }),
-        Value::Deferred(DeferredValue::Secret(inner)) => { match inner.value() { Ok(content) => content.visit(|secret_value| { contains_function_call(secret_value) }), Err(crate::parser::ProviderFunctionsNotSupported) => false } },
+        Value::Deferred(DeferredValue::Secret(inner)) => { match inner.value() { Ok(content) => content.visit(|secret_value| { contains_function_call(secret_value) }), Err(crate::resource::PendingProviderCall) => false } },
         Value::Deferred(DeferredValue::IntegerArithmetic(expression)) => {
             contains_function_call(expression.lhs()) || contains_function_call(expression.rhs())
         }

@@ -3020,7 +3020,7 @@ fn visit_computed_accesses_with_sink<'a, B: BindingAddress, E: InsideSecret>(
                     Ok(content) => content.try_inspect(|value| {
                         Err::<(), _>(visit_computed_accesses_with_sink(value, sink, f))
                     }),
-                    Err(crate::parser::ProviderFunctionsNotSupported) => Ok(()),
+                    Err(crate::resource::PendingProviderCall) => Ok(()),
                 }
                 .err()
                 .into_iter()
@@ -3389,7 +3389,7 @@ fn prove_integer_operand<B: BindingAddress>(
                     Ok(content) => content.try_inspect(|secret_value| {
                         prove_integer_operand(secret_value, expression, side, report, binding_index)
                     }),
-                    Err(crate::parser::ProviderFunctionsNotSupported) => Ok(()),
+                    Err(crate::resource::PendingProviderCall) => Ok(()),
                 }
             };
         }
@@ -4861,7 +4861,7 @@ mod user_function_refs {
                         );
                         Err::<(), _>(local)
                     }),
-                    Err(crate::parser::ProviderFunctionsNotSupported) => Ok(()),
+                    Err(crate::resource::PendingProviderCall) => Ok(()),
                 };
                 errors.extend(result.err().into_iter().flatten());
             }
@@ -10640,7 +10640,7 @@ fn module_call_value_is_context_free(value: &Value) -> bool {
         crate::resource::Value::Deferred(crate::resource::DeferredValue::Secret(inner)) => {
             match inner.value() {
                 Ok(content) => content.visit(module_call_value_is_context_free),
-                Err(crate::parser::ProviderFunctionsNotSupported) => false,
+                Err(crate::resource::PendingProviderCall) => false,
             }
         }
         crate::resource::Value::Deferred(crate::resource::DeferredValue::Coalesce {

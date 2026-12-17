@@ -7538,7 +7538,7 @@ pub(crate) fn merge_default_tags_with_placeholders<S, D, P: crate::resource::Pla
                 | SerializationError::UnresolvedEnumIdentifier { .. }
                 | SerializationError::UnexpandedModuleIf { .. }
                 | SerializationError::UnavailableSecret(_)
-                | SerializationError::ProviderFunction(_)
+                | SerializationError::PendingProviderCall(_)
                 | SerializationError::InsideSecret { .. }),
             ) => {
                 return Err(HostError::invalid_input_caused_by(

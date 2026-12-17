@@ -355,6 +355,7 @@ struct AuthoredExpr<P: ValueKind, B: BindingAddress> {
     kind: ExprKind<B>,
     roles: AuthoredChildRoles,
     pipe_call: bool,
+    lexical_name: Option<String>,
     module_arguments: Vec<(String, NodeId)>,
     module_output: Option<String>,
     operator_location: Option<DeclarationLocation>,
@@ -372,6 +373,7 @@ impl<P: ValueKind, B: BindingAddress> crate::resource::DifferEq for AuthoredExpr
             kind: left_kind,
             roles: _left_roles,
             pipe_call: _left_pipe_call,
+            lexical_name: _left_lexical_name,
             module_arguments: _left_module_arguments,
             module_output: _left_module_output,
             operator_location: _left_operator_location,
@@ -386,6 +388,7 @@ impl<P: ValueKind, B: BindingAddress> crate::resource::DifferEq for AuthoredExpr
             kind: right_kind,
             roles: _right_roles,
             pipe_call: _right_pipe_call,
+            lexical_name: _right_lexical_name,
             module_arguments: _right_module_arguments,
             module_output: _right_module_output,
             operator_location: _right_operator_location,
@@ -763,6 +766,14 @@ impl<P: ValueKind, B: BindingAddress> ExprValue<P, B> {
         self.authored.id
     }
 
+    pub(crate) fn authored_pipe_call(&self) -> bool {
+        self.authored.pipe_call
+    }
+
+    pub(crate) fn authored_lexical_name(&self) -> Option<&str> {
+        self.authored.lexical_name.as_deref()
+    }
+
     pub(crate) fn authored_kind(&self) -> &ExprKind<B> {
         &self.authored.kind
     }
@@ -910,6 +921,7 @@ impl<P: ValueKind, B: BindingAddress> ExprValue<P, B> {
             kind,
             roles: authored.roles.clone(),
             pipe_call: authored.pipe_call,
+            lexical_name: authored.lexical_name.clone(),
             module_arguments: authored.module_arguments.clone(),
             module_output: authored.module_output.clone(),
             operator_location: authored.operator_location.clone(),
@@ -1946,6 +1958,7 @@ fn node_at_with_roles(
             kind,
             roles,
             pipe_call: false,
+            lexical_name: None,
             module_arguments: Vec::new(),
             module_output: None,
             operator_location: None,
@@ -1982,6 +1995,7 @@ fn lower_blocks(children: Vec<ExprValue>) -> Vec<ExprValue> {
                     kind: ExprKind::List,
                     roles: AuthoredChildRoles::Positional,
                     pipe_call: false,
+                    lexical_name: None,
                     module_arguments: Vec::new(),
                     module_output: None,
                     operator_location: None,
@@ -2014,6 +2028,7 @@ fn lower_blocks(children: Vec<ExprValue>) -> Vec<ExprValue> {
                             placement: SinkPlacement::Value,
                         },
                         pipe_call: false,
+                        lexical_name: None,
                         module_arguments: Vec::new(),
                         module_output: None,
                         operator_location: None,
@@ -2721,6 +2736,7 @@ fn compile_remaining_form(
                     source,
                 ),
             };
+            Arc::make_mut(&mut value.authored).lexical_name = Some(name.as_str().to_owned());
             for step in parts {
                 let operand = step
                     .clone()
@@ -2753,6 +2769,7 @@ fn compile_remaining_form(
                     file,
                     source,
                 );
+                Arc::make_mut(&mut value.authored).lexical_name = Some(binding.as_str().to_owned());
                 for step in std::iter::once(PathSegment::Field { name: attribute }).chain(segments)
                 {
                     value = node(&pair, ExprKind::Access(step), vec![value], file, source);

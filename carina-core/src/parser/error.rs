@@ -700,6 +700,23 @@ impl ParseError {
         self.secret_position_report().is_some() || self.provider_secret_finding().is_some()
     }
 
+    /// A buffer's argument finding must be retried with its sibling bindings.
+    /// The failure stays protected while the directory supplies that context.
+    pub fn needs_directory_context(&self) -> bool {
+        match self.layer() {
+            ParseErrorLayer::Located { inner, .. }
+            | ParseErrorLayer::AtElement { inner, .. }
+            | ParseErrorLayer::DeferredForBodyTemplate { inner, .. } => {
+                inner.needs_directory_context()
+            }
+            ParseErrorLayer::Leaf(ParseErrorLeaf::ProtectedFile(failure)) => matches!(
+                failure.kind(),
+                super::ParseFailureKind::ProviderArguments(_)
+            ),
+            ParseErrorLayer::Leaf(_) => false,
+        }
+    }
+
     pub fn provider_secret_finding(
         &self,
     ) -> Option<&crate::validation::provider_secrets::ProviderSecretFinding> {
@@ -991,7 +1008,8 @@ impl ParseError {
                 Self::Leaf(ParseErrorLeaf::UnavailableSecret(error))
             }
             ResolutionError::InsideSecret {} => Self::Leaf(ParseErrorLeaf::InsideSecret { line }),
-            error @ (ResolutionError::SecretInPublicPosition(_)
+            error @ (ResolutionError::PendingProviderCall(_)
+            | ResolutionError::SecretInPublicPosition(_)
             | ResolutionError::CollectionPayload(_)
             | ResolutionError::MissingUpstreamExport { .. }
             | ResolutionError::Knowledge(_)

@@ -1609,7 +1609,7 @@ fn contains_pending_reread(value: &Value) -> bool {
         Value::Deferred(DeferredValue::Access(access)) => contains_pending_reread(access.base()),
         Value::Deferred(DeferredValue::Secret(inner)) => match inner.value() {
             Ok(content) => content.visit(contains_pending_reread),
-            Err(crate::parser::ProviderFunctionsNotSupported) => false,
+            Err(crate::resource::PendingProviderCall) => false,
         },
         Value::Deferred(DeferredValue::Coalesce { value, default }) => {
             contains_pending_reread(value) || contains_pending_reread(default)
@@ -1860,7 +1860,7 @@ fn has_observable_content(value: &Value) -> bool {
         Value::Concrete(ConcreteValue::StringList(items)) => !items.is_empty(),
         Value::Deferred(DeferredValue::Secret(inner)) => match inner.value() {
             Ok(content) => content.visit(has_observable_content),
-            Err(crate::parser::ProviderFunctionsNotSupported) => false,
+            Err(crate::resource::PendingProviderCall) => false,
         },
         Value::Deferred(DeferredValue::ModuleIf(_)) => true,
         Value::Concrete(ConcreteValue::String(_))

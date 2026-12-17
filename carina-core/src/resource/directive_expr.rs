@@ -657,7 +657,7 @@ fn loop_expression_is_local<P: PlaceholderKind, B: BindingAddress>(value: &Value
         Value::Deferred(DeferredValue::Access(access)) => loop_expression_is_local(access.base()),
         Value::Deferred(DeferredValue::Secret(inner)) => match inner.value() {
             Ok(content) => content.visit(|secret_value| loop_expression_is_local(secret_value)),
-            Err(crate::parser::ProviderFunctionsNotSupported) => false,
+            Err(crate::resource::PendingProviderCall) => false,
         },
         Value::Deferred(DeferredValue::Interpolation(parts)) => {
             parts.iter().all(|part| match part {

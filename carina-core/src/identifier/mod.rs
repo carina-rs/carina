@@ -316,7 +316,7 @@ fn value_has_authored_plan_time_expression<P: PlaceholderKind, B: BindingAddress
                 secret_has_reference_expression(value)
                     && value_has_authored_plan_time_expression(value)
             }),
-            Err(crate::parser::ProviderFunctionsNotSupported) => false,
+            Err(crate::resource::PendingProviderCall) => false,
         },
         Value::Deferred(
             DeferredValue::Unavailable { .. }
@@ -2070,7 +2070,7 @@ fn deterministic_value_string<P: crate::resource::ValueKind, B: BindingAddress>(
             access.step().to_plaintext_dot_string()
         ),
         Value::Deferred(DeferredValue::Secret(inner)) => match inner.value() {
-            Err(crate::parser::ProviderFunctionsNotSupported) => "PendingProviderCall".into(),
+            Err(crate::resource::PendingProviderCall) => "PendingProviderCall".into(),
             Ok(content) => content
                 .try_project_plaintext(|value| {
                     let material = if secret_has_reference_expression(value) {
@@ -3975,6 +3975,7 @@ fn resolve_deferred_create_only_value(
         | Err(
             crate::resolver::ResolutionError::Message(_)
             | crate::resolver::ResolutionError::SecretInPublicPosition(_)
+            | crate::resolver::ResolutionError::PendingProviderCall(_)
             | crate::resolver::ResolutionError::ProviderFunction(_)
             | crate::resolver::ResolutionError::CollectionPayload(_)
             | crate::resolver::ResolutionError::MissingUpstreamExport { .. }

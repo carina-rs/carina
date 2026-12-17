@@ -2,6 +2,9 @@
 //! evaluates expressions, or invokes a provider function.
 
 mod provider_functions;
+pub(crate) use provider_functions::{
+    KnownProviderArgumentSyntax, KnownProviderArguments, ProviderArgumentJudgements,
+};
 
 pub const OLD_DECRYPT_MESSAGE: &str = "decrypt() is no longer a built-in function. Use the provider's function through the instance whose credentials should be used, for example secret(<provider>.kms.decrypt(ciphertext)).";
 pub const RESERVED_DECRYPT_MESSAGE: &str = "function name 'decrypt' is reserved: decrypt() is no longer a built-in function; choose another name";
@@ -305,9 +308,7 @@ impl<B: BindingAddress> crate::parser::SyntaxInventory<B> {
             || uses.positions.iter().any(|finding| {
                 matches!(
                     finding.kind,
-                    SecretUseKind::LegacyDecrypt
-                        | SecretUseKind::ReservedDecrypt
-                        | SecretUseKind::Position(SecretPositionKind::CollectionPayload)
+                    SecretUseKind::LegacyDecrypt | SecretUseKind::ReservedDecrypt
                 )
             })
         {
@@ -1068,8 +1069,8 @@ impl Collector {
                 };
                 match node.authored_kind() {
                     ExprKind::Secret => {
-                        next.secret_payload = true;
-                        next.provider_payload = children.len() == 1;
+                        next.secret_payload = !node.authored_pipe_call();
+                        next.provider_payload = children.len() == 1 && !node.authored_pipe_call();
                         next.authorized_provider_payload = context.position;
                     }
                     ExprKind::ProviderCall { .. } => next.secret_payload = false,
@@ -1079,6 +1080,9 @@ impl Collector {
                     ExprKind::Alias | ExprKind::Parens => {
                         next = context.clone();
                         next.selected_operand = true;
+                        if matches!(node.authored_kind(), ExprKind::Parens) {
+                            next.provider_payload = false;
+                        }
                     }
                     ExprKind::Access(_) | ExprKind::DynamicAccess if index == 0 => {
                         next.selected_operand = true

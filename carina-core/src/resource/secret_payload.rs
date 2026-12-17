@@ -166,7 +166,7 @@ impl<P: ValueKind, B: BindingAddress> ProviderEnvSecret<P, B> {
 enum SecretContent<P: ValueShape, B: BindingAddress> {
     Sealed(Box<Value<P, B>>),
     Pending(PendingSecretPayload<P, B>),
-    ProviderCall(PendingProviderCall),
+    ProviderCall(ProviderCallDescriptor),
 }
 
 /// An ordinary authored value awaiting its position's scalar check.
@@ -178,25 +178,26 @@ struct PendingSecretPayload<P: ValueShape, B: BindingAddress> {
 
 /// A provider invocation has no result slot or ordinary Value representation.
 #[derive(Clone)]
-struct PendingProviderCall {
+struct ProviderCallDescriptor {
     position: crate::validation::secret_uses::AllowedSecretPosition,
     instance: String,
     function: String,
-    args: Vec<super::PublicValue<super::ParserPlaceholder, super::RelativeBindingName>>,
+    args: crate::validation::secret_uses::KnownProviderArguments,
 }
 
-impl PendingProviderCall {
+impl ProviderCallDescriptor {
     fn same_operation(&self, other: &Self) -> bool {
         self.instance == other.instance
             && self.function == other.function
-            && self.args.len() == other.args.len()
-            && self
-                .args
-                .iter()
-                .zip(&other.args)
-                .all(|(a, b)| crate::resource::DifferEq::differ_eq(a.as_value(), b.as_value()))
+            && self.args.same_content(&other.args)
     }
 }
+
+/// An unresolved provider invocation has no value to inspect. This marker
+/// describes the state; it does not decide whether execution is supported.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("provider function result is pending")]
+pub struct PendingProviderCall;
 
 /// A value-bearing secret read capability. Unresolved provider calls cannot
 /// produce this handle; readers must handle that alternative before inspecting.
@@ -290,11 +291,11 @@ impl crate::validation::secret_uses::AllowedSecretPosition {
         &self,
         instance: String,
         function: String,
-        args: Vec<super::PublicValue<super::ParserPlaceholder, super::RelativeBindingName>>,
+        args: crate::validation::secret_uses::KnownProviderArguments,
     ) -> SecretPayload<super::ParserPlaceholder, super::RelativeBindingName> {
         SecretPayload {
             provider_variable: None,
-            content: SecretContent::ProviderCall(PendingProviderCall {
+            content: SecretContent::ProviderCall(ProviderCallDescriptor {
                 position: self.clone(),
                 instance,
                 function,
@@ -306,14 +307,12 @@ impl crate::validation::secret_uses::AllowedSecretPosition {
 
 impl<P: ValueShape, B: BindingAddress> SecretPayload<P, B> {
     /// Narrow to a value-bearing secret. A provider call has no value to read.
-    pub fn value(
-        &self,
-    ) -> Result<SecretValueRef<'_, P, B>, crate::parser::ProviderFunctionsNotSupported> {
+    pub fn value(&self) -> Result<SecretValueRef<'_, P, B>, PendingProviderCall> {
         let (value, position) = match &self.content {
             SecretContent::Sealed(value) => (value.as_ref(), None),
             SecretContent::Pending(pending) => (pending.value.as_ref(), Some(&pending.position)),
             SecretContent::ProviderCall(_) => {
-                return Err(crate::parser::ProviderFunctionsNotSupported);
+                return Err(PendingProviderCall);
             }
         };
         Ok(SecretValueRef {
@@ -722,8 +721,8 @@ impl<P: ValueKind, B: BindingAddress> SecretPayload<P, B> {
                 "pending provider call".hash(hasher);
                 call.instance.hash(hasher);
                 call.function.hash(hasher);
-                for arg in &call.args {
-                    arg.as_value().hash_into(hasher);
+                for argument in call.args.values() {
+                    argument.hash_into(hasher);
                 }
             }
         }
@@ -829,7 +828,13 @@ mod tests {
             "ciphertext".into(),
         )))
         .unwrap();
-        let payload = position.provider_call("mock".into(), "kms.decrypt".into(), vec![argument]);
+        let payload = position.provider_call(
+            "mock".into(),
+            "kms.decrypt".into(),
+            inventory
+                .syntax()
+                .provider_arguments_for_test(vec![argument]),
+        );
         let config = crate::parser::ProviderContext::new(crate::EnvironmentSnapshot::empty());
         let failure = payload.resolve(&config, |_| {
             panic!("a provider call must not enter ordinary resolution")
@@ -838,7 +843,8 @@ mod tests {
             failure.unwrap_err(),
             crate::parser::ProviderFunctionsNotSupported.into()
         );
-        let other = position.provider_call("other".into(), "kms.decrypt".into(), vec![]);
+        let other =
+            position.provider_call("other".into(), "kms.decrypt".into(), Default::default());
         assert!(!payload.same_storage(&other, |_, _| true));
         assert!(crate::builtins::Builtin::from_name("mock.kms.decrypt").is_none());
     }
@@ -852,10 +858,11 @@ mod tests {
         )
         .unwrap();
         let position = &inventory.syntax().secret_uses().allowed_positions()[0];
-        let payload = position.provider_call("mock".into(), "kms.decrypt".into(), vec![]);
+        let payload =
+            position.provider_call("mock".into(), "kms.decrypt".into(), Default::default());
         assert!(matches!(
             payload.value(),
-            Err(crate::parser::ProviderFunctionsNotSupported)
+            Err(crate::resource::PendingProviderCall)
         ));
         let empty: SecretPayload<ParserPlaceholder, RelativeBindingName> =
             SecretPayload::from_observation(Value::Concrete(ConcreteValue::String("".into())));
@@ -870,11 +877,11 @@ mod tests {
             .unwrap();
         assert!(matches!(
             mapped.value(),
-            Err(crate::parser::ProviderFunctionsNotSupported)
+            Err(crate::resource::PendingProviderCall)
         ));
         assert!(matches!(
             mapped.hash(None),
-            Err(crate::value::SerializationError::ProviderFunction(_))
+            Err(crate::value::SerializationError::PendingProviderCall(_))
         ));
     }
 

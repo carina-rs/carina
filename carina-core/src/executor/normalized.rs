@@ -366,7 +366,7 @@ impl RestoredSecrets {
                     } else if let Value::Deferred(DeferredValue::Secret(payload)) = value {
                         let content = match payload.value() {
                             Ok(content) => content,
-                            Err(crate::parser::ProviderFunctionsNotSupported) => return,
+                            Err(crate::resource::PendingProviderCall) => return,
                         };
                         *value = content.expose_plaintext().clone();
                     }
@@ -416,7 +416,7 @@ pub(super) fn unwrap_secret(value: &Value) -> Value {
     match value {
         Value::Deferred(DeferredValue::Secret(payload)) => match payload.value() {
             Ok(content) => unwrap_secret(content.expose_plaintext()),
-            Err(crate::parser::ProviderFunctionsNotSupported) => value.clone(),
+            Err(crate::resource::PendingProviderCall) => value.clone(),
         },
         Value::Deferred(DeferredValue::Coalesce { value, default }) => {
             Value::Deferred(DeferredValue::Coalesce {

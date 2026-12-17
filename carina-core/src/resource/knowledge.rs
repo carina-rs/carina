@@ -2224,7 +2224,7 @@ impl<'a, P: PlaceholderKind, B: BindingAddress> PlanIterable<'a, P, B> {
                     )
                     | None => None,
                 }),
-                Err(crate::parser::ProviderFunctionsNotSupported) => None,
+                Err(crate::resource::PendingProviderCall) => None,
             },
         )?;
         Some(Self {
@@ -2931,7 +2931,7 @@ fn classify_value<
         }
         Value::Deferred(DeferredValue::Secret(payload)) => {
             let inner = match payload.value() {
-                Err(crate::parser::ProviderFunctionsNotSupported) => pending(
+                Err(crate::resource::PendingProviderCall) => pending(
                     value,
                     WaitOn::Evaluation(EvaluationKind::AuthoredSecret),
                     Phase::Plan,
@@ -3370,7 +3370,7 @@ impl<P: PlaceholderKind, B: BindingAddress> ProtectedSecret<'_, P, B> {
                     Value::Concrete(ConcreteValue::String(_) | ConcreteValue::EnumIdentifier(_))
                 )
             }),
-            Err(crate::parser::ProviderFunctionsNotSupported) => false,
+            Err(crate::resource::PendingProviderCall) => false,
         }
     }
 }

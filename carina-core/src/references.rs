@@ -1440,7 +1440,7 @@ impl ReferenceValidation<'_> {
                 Ok(content) => {
                     content.try_inspect(|value| self.walk(value, ty, path, true, depth + 1, visit))
                 }
-                Err(crate::parser::ProviderFunctionsNotSupported) => Ok(()),
+                Err(crate::resource::PendingProviderCall) => Ok(()),
             }
             .map_err(|mut error| {
                 error.path = path.to_string();

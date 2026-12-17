@@ -455,8 +455,11 @@ fn environment_plaintext_is_shown_across_cli_directory_typecheck_paths() {
                 // cover these rejected positions before the progress event.
                 assert_eq!(&*stdout, "", "{label}");
                 assert!(
-                    stderr.contains("allowed only as complete attribute"),
-                    "{label}: shared position finding required"
+                    stderr.contains(
+                        carina_core::validation::secret_uses::SecretUseCode::SecretPosition
+                            .message()
+                    ),
+                    "{label}: shared position finding required; stderr={stderr:?}"
                 );
             } else {
                 assert!(

@@ -290,7 +290,8 @@ impl ParseError {
                 return vec![ParseDiagnostic::ProviderSecret((**finding).clone())];
             }
             ParseErrorLeaf::ProtectedFile(failure) => match failure.kind() {
-                ParseFailureKind::SecretPositions(report) => {
+                ParseFailureKind::SecretPositions(report)
+                | ParseFailureKind::ProviderArguments(report) => {
                     return report
                         .findings()
                         .iter()

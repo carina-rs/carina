@@ -182,6 +182,7 @@ impl DeclarationLocation {
                 | Rule::if_expr
                 | Rule::resource_address
                 | Rule::function_call
+                | Rule::provider_call
                 | Rule::nested_block
                 | Rule::attribute
                 | Rule::map_entry
@@ -1193,7 +1194,7 @@ fn require_integer_operator_provenance<P: ValueKind, B: BindingAddress>(
         }
         Value::Deferred(DeferredValue::Secret(value)) => match value.value() {
             Ok(content) => content.try_inspect(check),
-            Err(crate::parser::ProviderFunctionsNotSupported) => Ok(()),
+            Err(crate::resource::PendingProviderCall) => Ok(()),
         }?,
         Value::Deferred(DeferredValue::Coalesce { value, default }) => {
             check(value)?;
@@ -1248,7 +1249,7 @@ where
                 Ok(content) => content.try_inspect(|secret_value| {
                     collect_iterable_result_references(secret_value, context, references)
                 }),
-                Err(crate::parser::ProviderFunctionsNotSupported) => Ok(()),
+                Err(crate::resource::PendingProviderCall) => Ok(()),
             }?;
             for reference in &mut references[first..] {
                 reference.reference.diagnostic_scope = crate::resource::DiagnosticScope::Secret;

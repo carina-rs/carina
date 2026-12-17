@@ -43,7 +43,8 @@ pub use secret_diagnostic::{
 };
 pub(crate) use secret_payload::SealedSecretReadResult;
 pub use secret_payload::{
-    CollectionPayload, ProviderEnvSecret, SecretPayload, SecretReadResult, SecretValueRef,
+    CollectionPayload, PendingProviderCall, ProviderEnvSecret, SecretPayload, SecretReadResult,
+    SecretValueRef,
 };
 pub use value_eq::{DifferEq, SameContent};
 
@@ -5493,7 +5494,7 @@ impl<P: ValueKind, B: BindingAddress> Value<P, B> {
             }
             Value::Deferred(DeferredValue::Secret(inner)) => match inner.value() {
                 Ok(content) => content.visit(|value| value.contains_diagnostic_sensitive_string()),
-                Err(crate::parser::ProviderFunctionsNotSupported) => true,
+                Err(crate::resource::PendingProviderCall) => true,
             },
             Value::Concrete(
                 ConcreteValue::EnumIdentifier(_)
@@ -7809,7 +7810,7 @@ pub fn value_contains_unknown<P: ValueKind, B: BindingAddress>(value: &Value<P, 
         Value::Deferred(DeferredValue::Access(access)) => value_contains_unknown(access.base()),
         Value::Deferred(DeferredValue::Secret(inner)) => match inner.value() {
             Ok(content) => content.visit(value_contains_unknown),
-            Err(crate::parser::ProviderFunctionsNotSupported) => true,
+            Err(crate::resource::PendingProviderCall) => true,
         },
         Value::Deferred(DeferredValue::Coalesce { value, default }) => {
             value_contains_unknown(value) || value_contains_unknown(default)

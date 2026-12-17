@@ -45,7 +45,7 @@ pub(crate) fn contains_comparison_expression(value: &Value) -> bool {
         ) => false,
         Value::Deferred(DeferredValue::Secret(inner)) => match inner.value() {
             Ok(content) => content.visit(contains_comparison_expression),
-            Err(crate::parser::ProviderFunctionsNotSupported) => false,
+            Err(crate::resource::PendingProviderCall) => false,
         },
         Value::Deferred(DeferredValue::Placeholder(SnapshotLeaf::RedactedSecret { .. })) => false,
         Value::Deferred(DeferredValue::Placeholder(SnapshotLeaf::Expression(never))) => {

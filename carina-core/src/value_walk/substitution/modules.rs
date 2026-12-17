@@ -296,14 +296,14 @@ impl<B: BindingAddress> ParserRewrite<B> for ModuleArgumentRewrite<'_, B> {
 
     fn leaf(
         &mut self,
-        input: &LeafInput<'_, Transform, ParserPlaceholder, B>,
+        input: &ValueLeafInput<'_, Transform, ParserPlaceholder, B>,
         position: ArgumentSubstitutionPosition,
     ) -> Result<Option<crate::resource::Value<ParserPlaceholder, B>>, Self::Error> {
         use crate::resource::{DeferredValue, Value};
         let arguments = self.arguments;
         let mut error_location = (None, arguments.default_line);
         let substituted = match input {
-            LeafInput::Placeholder(ParserPlaceholder::ModuleArgument { name, diagnostic }) => {
+            ValueLeafInput::Placeholder(ParserPlaceholder::ModuleArgument { name, diagnostic }) => {
                 let Some(argument) = arguments.arguments.get(name) else {
                     return Ok(None);
                 };
@@ -353,7 +353,7 @@ impl<B: BindingAddress> ParserRewrite<B> for ModuleArgumentRewrite<'_, B> {
                     }
                 }
             }
-            LeafInput::Placeholder(
+            ValueLeafInput::Placeholder(
                 ParserPlaceholder::FnParam { name: _ }
                 | ParserPlaceholder::FnLocal { name: _ }
                 | ParserPlaceholder::Loop(LoopSlot::Key)
@@ -361,7 +361,7 @@ impl<B: BindingAddress> ParserRewrite<B> for ModuleArgumentRewrite<'_, B> {
                 | ParserPlaceholder::Loop(LoopSlot::Value)
                 | ParserPlaceholder::EmptyInterpolation { source: _ },
             ) => return Ok(None),
-            LeafInput::BindingRef(binding) => {
+            ValueLeafInput::BindingRef(binding) => {
                 let Some(argument) = arguments.arguments.get(binding.as_str()) else {
                     return Ok(None);
                 };
@@ -377,7 +377,7 @@ impl<B: BindingAddress> ParserRewrite<B> for ModuleArgumentRewrite<'_, B> {
                     .value()
                     .clone()
             }
-            LeafInput::ResourceRef(path) => {
+            ValueLeafInput::ResourceRef(path) => {
                 let Some(argument) = arguments.arguments.get(path.binding()) else {
                     return Ok(None);
                 };
@@ -399,7 +399,7 @@ impl<B: BindingAddress> ParserRewrite<B> for ModuleArgumentRewrite<'_, B> {
                     },
                 )?
             }
-            LeafInput::Unknown(_) | LeafInput::ProviderCall(_) => return Ok(None),
+            ValueLeafInput::Unknown(_) => return Ok(None),
         };
         validate_substituted_argument(
             &input.cloned_value(),

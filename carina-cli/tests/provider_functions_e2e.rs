@@ -319,6 +319,12 @@ mod provider_functions {
                 "{args:?}: {}",
                 output_text(&output)
             );
+            assert!(
+                std::fs::read_to_string(fixture.path().join("mock-operations.log"))
+                    .unwrap_or_default()
+                    .is_empty(),
+                "plan/apply must reject provider calls before provider operations: {args:?}"
+            );
             assert!(!fixture.path().join("carina.state.json").exists());
             assert!(!fixture.path().join("plan.json").exists());
         }

@@ -1043,6 +1043,7 @@ pub struct SyntaxInventory<
 > {
     expressions: super::retained::Expressions<B>,
     secret_uses: crate::validation::secret_uses::SecretUses<B>,
+    provider_argument_judgements: Arc<crate::validation::secret_uses::ProviderArgumentJudgements>,
     declarations: Vec<Located<DeclarationRecord>>,
     // Keep authored names for declaration diagnostics, and scope membership
     // in the binding phase so module expansion cannot leak private names.
@@ -1063,6 +1064,7 @@ impl<B: crate::resource::BindingAddress> Default for SyntaxInventory<B> {
         Self {
             expressions: Default::default(),
             secret_uses: Default::default(),
+            provider_argument_judgements: Arc::default(),
             declarations: Vec::new(),
             binding_names: Vec::new(),
             type_annotations: Vec::new(),
@@ -1083,6 +1085,18 @@ impl<B: crate::resource::BindingAddress> SyntaxInventory<B> {
     pub fn expressions(&self) -> &super::retained::Expressions<B> {
         &self.expressions
     }
+    pub(crate) fn provider_argument_judgements(
+        &self,
+    ) -> &Arc<crate::validation::secret_uses::ProviderArgumentJudgements> {
+        &self.provider_argument_judgements
+    }
+    pub(crate) fn set_provider_argument_judgements(
+        &mut self,
+        judgements: Arc<crate::validation::secret_uses::ProviderArgumentJudgements>,
+    ) {
+        self.provider_argument_judgements = judgements;
+    }
+
     pub(crate) fn secret_uses(&self) -> &crate::validation::secret_uses::SecretUses<B> {
         &self.secret_uses
     }
@@ -1217,6 +1231,8 @@ impl<B: crate::resource::BindingAddress> SyntaxInventory<B> {
         }
         self.expressions.extend(other.expressions);
         self.secret_uses.extend(other.secret_uses);
+        Arc::make_mut(&mut self.provider_argument_judgements)
+            .extend(&other.provider_argument_judgements);
         self.declarations.extend(other.declarations);
         self.binding_names.extend(other.binding_names);
         self.type_annotations.extend(other.type_annotations);
@@ -1236,6 +1252,7 @@ impl<B: crate::resource::BindingAddress> SyntaxInventory<B> {
         SyntaxInventory {
             expressions: self.expressions.map_bindings(map),
             secret_uses: self.secret_uses.map_bindings(map),
+            provider_argument_judgements: self.provider_argument_judgements,
             declarations: self.declarations,
             binding_names: self.binding_names.into_iter().map(&mut *map).collect(),
             type_annotations: self.type_annotations,

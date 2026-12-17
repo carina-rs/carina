@@ -12838,7 +12838,7 @@ fn project_write_only_leaves<'schema, R: PatternForm, P: crate::resource::ValueK
     if let Value::Deferred(DeferredValue::Secret(inner)) = value {
         let content = match inner.value() {
             Ok(content) => content,
-            Err(crate::parser::ProviderFunctionsNotSupported) => return,
+            Err(crate::resource::PendingProviderCall) => return,
         };
         content
             .try_project_plaintext(|value| {

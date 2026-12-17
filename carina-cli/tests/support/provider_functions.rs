@@ -17,6 +17,7 @@ pub const COMBINED_MESSAGE: &str = "secret() must contain mock.kms.decrypt(...) 
 pub const LATE_ARGUMENT_MESSAGE: &str = "mock.kms.decrypt(): arguments must be known at plan time; src.identifier is known only after apply";
 pub const DATA_ARGUMENT_MESSAGE: &str = "mock.kms.decrypt(): arguments must be known at plan time; roles.names[0] is not known at validate";
 pub const UPSTREAM_ARGUMENT_MESSAGE: &str = "mock.kms.decrypt(): arguments must be known at plan time; up.ciphertext is not known at validate";
+pub const MODULE_ARGUMENT_MESSAGE: &str = "mock.kms.decrypt(): arguments must be known at plan time; v is a module argument, which is not known at validate";
 pub const COLLISION_MESSAGE: &str =
     "mock is both a let binding and a provider instance; rename the let binding";
 
@@ -229,6 +230,74 @@ macro_rules! provider_function_cases {
         $case!(row41_data_source_argument, |a| Fixture::resource(a, "comment = secret(mock.kms.decrypt(roles.names[0]))")
             .file("data.crn", "let roles = read mock.iam.Roles { name_regex = 'x' }\n").reject(DATA_ARGUMENT_MESSAGE));
         $case!(row41_upstream_export_argument, upstream_argument);
+
+        $case!(review_for_resource_argument, |a| Fixture::resource(a, "comment = secret(mock.kms.decrypt(rs[0].identifier))")
+            .file("locals.crn", "let rs = for i in [1, 2] { mock.test.resource { name = \"r-${i}\" } }\n")
+            .reject("mock.kms.decrypt(): arguments must be known at plan time; rs[0].identifier is known only after apply"));
+        $case!(review_for_resource_alias_argument, |a| Fixture::resource(a, "comment = secret(mock.kms.decrypt(alias[0].identifier))")
+            .file("locals.crn", "let rs = for i in [1, 2] { mock.test.resource { name = \"r-${i}\" } }\nlet alias = rs\n")
+            .reject("mock.kms.decrypt(): arguments must be known at plan time; alias[0].identifier is known only after apply"));
+        $case!(review_if_resource_argument, |a| Fixture::resource(a, "comment = secret(mock.kms.decrypt(r.identifier))")
+            .file("locals.crn", "let c = true\nlet r = if c { mock.test.resource { name = 'yes' } } else { mock.test.resource { name = 'no' } }\n")
+            .reject("mock.kms.decrypt(): arguments must be known at plan time; r.identifier is known only after apply"));
+        $case!(review_module_output_argument, |a| Fixture::new(a,
+            "let m = use { source = './m' }\nlet child = m {}\n".to_owned() + &resource("comment = secret(mock.kms.decrypt(child.arn))"))
+            .file("m/main.crn", "let dst = mock.test.resource { name = 'child' }\n")
+            .file("m/attributes.crn", "attributes { arn: String = dst.identifier }\n")
+            .reject("mock.kms.decrypt(): arguments must be known at plan time; child.arn is not known at validate"));
+        $case!(review_module_parameter_argument, |a| Fixture::new(a,
+            "let m = use { source = './m' }\nlet child = m { v = 'AQID' }\n")
+            .file("m/arguments.crn", "arguments { v: String }\n")
+            .file("m/main.crn", "let dst = mock.test.resource { name = 'child' comment = secret(mock.kms.decrypt(v)) }\n")
+            .reject(MODULE_ARGUMENT_MESSAGE));
+        $case!(review_deferred_loop_slot_argument, |a| Fixture::new(a,
+            "let src = mock.test.resource { name = 'src' }\nlet rs = for x in src.names { mock.test.resource { name = 'dst' comment = secret(mock.kms.decrypt(x)) } }\n")
+            .reject("mock.kms.decrypt(): arguments must be known at plan time; x is not known at validate"));
+        $case!(review_function_parameter_argument, |a| Fixture::new(a,
+            "fn build(p: String) { mock.test.resource { name = 'fn' comment = secret(mock.kms.decrypt(p)) } }\n")
+            .reject("mock.kms.decrypt(): arguments must be known at plan time; p is not known at validate"));
+        $case!(review_resource_condition_argument, |a| Fixture::new(a, with_source(
+            "comment = secret(mock.kms.decrypt(if src.identifier { 'AQID' } else { 'other' }))"))
+            .reject(LATE_ARGUMENT_MESSAGE));
+        $case!(review_pure_user_function_argument, |a| Fixture::resource(a, "comment = secret(mock.kms.decrypt(ciphertext('aqid')))")
+            .file("functions.crn", "fn ciphertext(c: String): String { upper(c) }\n"));
+        $case!(review2_builtin_resource_argument, |a| Fixture::new(a, with_source(
+            "comment = secret(mock.kms.decrypt(upper(src.identifier)))"))
+            .reject(LATE_ARGUMENT_MESSAGE));
+        $case!(review2_user_function_resource_capture, |a| Fixture::new(a, with_source(
+            "comment = secret(mock.kms.decrypt(ciphertext('AQID')))"))
+            .file("functions.crn", "fn ciphertext(c: String): String { src.identifier }\n")
+            .reject(LATE_ARGUMENT_MESSAGE));
+        $case!(review2_user_function_data_capture, |a| Fixture::resource(a,
+            "comment = secret(mock.kms.decrypt(ciphertext('AQID')))")
+            .file("data.crn", "let roles = read mock.iam.Roles { name_regex = 'x' }\n")
+            .file("functions.crn", "fn ciphertext(c: String): String { roles.names[0] }\n")
+            .reject(DATA_ARGUMENT_MESSAGE));
+        $case!(review2_user_function_upstream_capture, |a| upstream_argument(a)
+            .file("main.crn", &("let up = upstream_state { source = './up' }\n".to_owned()
+                + &resource("comment = secret(mock.kms.decrypt(ciphertext('AQID')))")))
+            .file("functions.crn", "fn ciphertext(c: String): String { up.ciphertext }\n"));
+        $case!(review2_module_parameter_resource_caller, |a| Fixture::new(a,
+            "let src = mock.test.resource { name = 'src' }\nlet m = use { source = './m' }\nlet child = m { v = src.identifier }\n")
+            .file("m/arguments.crn", "arguments { v: String }\n")
+            .file("m/main.crn", "let dst = mock.test.resource { name = 'child' comment = secret(mock.kms.decrypt(v)) }\n")
+            .reject(MODULE_ARGUMENT_MESSAGE));
+        $case!(review_static_conditional_argument, |a| Fixture::resource(a, "comment = secret(mock.kms.decrypt(if true { 'AQID' } else { 'other' }))"));
+        $case!(review_pure_user_default_argument, |a| Fixture::resource(a, "comment = secret(mock.kms.decrypt(ciphertext()))")
+            .file("functions.crn", "fn ciphertext(c: String = 'aqid'): String { upper(c) }\n"));
+        $case!(review_provider_call_piped_into_secret, |a| Fixture::resource(a, "comment = mock.kms.decrypt('AQID') |> secret()")
+            .reject(UNWRAPPED_MESSAGE));
+        $case!(review_parenthesized_provider_payload, |a| Fixture::resource(a, "comment = secret((mock.kms.decrypt('AQID')))")
+            .reject(COMBINED_MESSAGE));
+        $case!(review_require_provider_call, |a| Fixture::new(a,
+            "arguments { require mock.kms.decrypt('AQID') == 'ready', 'guard' }\n")
+            .reject(UNWRAPPED_MESSAGE));
+        $case!(review_validation_provider_call, |a| Fixture::new(a,
+            "arguments { v: String { validation { condition = mock.kms.decrypt('AQID') == 'ready' error_message = 'guard' } } }\n")
+            .reject(UNWRAPPED_MESSAGE));
+        $case!(review_wait_provider_call, |a| Fixture::new(a,
+            "let src = mock.test.resource { name = 'src' }\nlet ready = wait src { until = mock.kms.decrypt('AQID') == 'ready' }\n")
+            .reject(UNWRAPPED_MESSAGE));
 
         // Declaration checks belong to B. A accepts arbitrary function names,
         // argument counts/types, and resource-shaped names without a schema.

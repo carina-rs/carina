@@ -55,6 +55,7 @@ pub enum ParseFailureKind {
     InvalidExpression,
     ProviderFunction(super::ProviderFunctionsNotSupported),
     SecretPositions(crate::validation::secret_uses::SecretUseReport),
+    ProviderArguments(crate::validation::secret_uses::SecretUseReport),
 }
 /// Protected failures retain only a static kind, parser coordinates, or fixed
 /// position findings. They never retain source or payload text.
@@ -87,7 +88,8 @@ impl ProtectedParseFailure {
             ParseFailureKind::Syntax
             | ParseFailureKind::UnterminatedHeredoc
             | ParseFailureKind::InvalidExpression
-            | ParseFailureKind::SecretPositions(_) => None,
+            | ParseFailureKind::SecretPositions(_)
+            | ParseFailureKind::ProviderArguments(_) => None,
         }
     }
 
@@ -109,6 +111,14 @@ impl ProtectedParseFailure {
                 end_column: span.end_column(),
             },
         }
+    }
+
+    pub(crate) fn provider_arguments(
+        report: crate::validation::secret_uses::SecretUseReport,
+    ) -> Self {
+        let mut failure = Self::secret_positions(report.clone());
+        failure.kind = ParseFailureKind::ProviderArguments(report);
+        failure
     }
 
     pub(super) fn expression(start: (usize, usize), end: (usize, usize)) -> Self {
@@ -158,7 +168,8 @@ impl ProtectedParseFailure {
         &self,
     ) -> Option<&crate::validation::secret_uses::SecretUseReport> {
         match &self.kind {
-            ParseFailureKind::SecretPositions(report) => Some(report),
+            ParseFailureKind::SecretPositions(report)
+            | ParseFailureKind::ProviderArguments(report) => Some(report),
             ParseFailureKind::Syntax
             | ParseFailureKind::ProviderFunction(_)
             | ParseFailureKind::UnterminatedHeredoc
@@ -169,7 +180,7 @@ impl ProtectedParseFailure {
 impl std::fmt::Display for ProtectedParseFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let label = match &self.kind {
-            ParseFailureKind::SecretPositions(_) => {
+            ParseFailureKind::SecretPositions(_) | ParseFailureKind::ProviderArguments(_) => {
                 let error =
                     super::ParseError::Leaf(ParseErrorLeaf::ProtectedFile(Box::new(self.clone())));
                 for (index, diagnostic) in error

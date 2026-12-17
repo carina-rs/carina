@@ -83,12 +83,12 @@ impl<B: BindingAddress> ParserRewrite<B> for FunctionParameterRewrite<'_, B> {
 
     fn leaf(
         &mut self,
-        input: &LeafInput<'_, Transform, ParserPlaceholder, B>,
+        input: &ValueLeafInput<'_, Transform, ParserPlaceholder, B>,
         position: RewritePosition,
     ) -> Result<Option<ParserStageValue<B>>, ParseError> {
         let source_line = self.source_line;
         match input {
-            LeafInput::Placeholder(
+            ValueLeafInput::Placeholder(
                 ParserPlaceholder::FnParam { name } | ParserPlaceholder::FnLocal { name },
             ) => self
                 .substitutions
@@ -97,7 +97,7 @@ impl<B: BindingAddress> ParserRewrite<B> for FunctionParameterRewrite<'_, B> {
                     substituted_function_argument(name, argument, position, source_line)
                 })
                 .transpose(),
-            LeafInput::ResourceRef(path) => {
+            ValueLeafInput::ResourceRef(path) => {
                 let Some(base) = self.substitutions.get(path.binding()) else {
                     return Ok(None);
                 };
@@ -110,10 +110,9 @@ impl<B: BindingAddress> ParserRewrite<B> for FunctionParameterRewrite<'_, B> {
                         })
                     })
             }
-            LeafInput::BindingRef(_)
-            | LeafInput::Unknown(_)
-            | LeafInput::ProviderCall(_)
-            | LeafInput::Placeholder(
+            ValueLeafInput::BindingRef(_)
+            | ValueLeafInput::Unknown(_)
+            | ValueLeafInput::Placeholder(
                 ParserPlaceholder::ModuleArgument {
                     name: _,
                     diagnostic: _,

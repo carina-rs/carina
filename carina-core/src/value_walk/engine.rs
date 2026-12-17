@@ -65,41 +65,70 @@ impl ScalarInput<'_, Transform> {
     }
 }
 
+/// Provider invocations are opaque protected state, never substitution inputs.
 pub(super) enum LeafInput<'v, M: WalkMode, P: ValueKind + 'v, B: BindingAddress> {
+    Value(ValueLeafInput<'v, M, P, B>),
+    ProviderCall(M::Input<'v, SecretPayload<P, B>>),
+}
+impl<M: WalkMode, P: ValueKind, B: BindingAddress> LeafInput<'_, M, P, B> {
+    pub(super) fn kind(&self) -> LeafKind {
+        match self {
+            Self::Value(value) => value.kind(),
+            Self::ProviderCall(_) => LeafKind::ProviderCall,
+        }
+    }
+    pub(super) fn reference(&self) -> Option<ReferenceRef<'_, B>> {
+        match self {
+            Self::Value(value) => value.reference(),
+            Self::ProviderCall(_) => None,
+        }
+    }
+    pub(super) fn placeholder(&self) -> Option<&P> {
+        match self {
+            Self::Value(value) => value.placeholder(),
+            Self::ProviderCall(_) => None,
+        }
+    }
+}
+impl<P: ValueKind, B: BindingAddress> LeafInput<'_, Transform, P, B> {
+    pub(super) fn into_value(self) -> Value<P, B> {
+        match self {
+            Self::Value(value) => value.into_value(),
+            Self::ProviderCall(payload) => Value::Deferred(DeferredValue::Secret(payload)),
+        }
+    }
+}
+
+pub(super) enum ValueLeafInput<'v, M: WalkMode, P: ValueKind + 'v, B: BindingAddress> {
     ResourceRef(M::Input<'v, crate::resource::AccessPath<B>>),
     BindingRef(M::Input<'v, B>),
     Unknown(M::Input<'v, crate::resource::ApplyTimeUnknown>),
     Placeholder(M::Input<'v, P>),
-    ProviderCall(M::Input<'v, SecretPayload<P, B>>),
 }
-impl<M: WalkMode, P: ValueKind, B: BindingAddress> LeafInput<'_, M, P, B> {
+impl<M: WalkMode, P: ValueKind, B: BindingAddress> ValueLeafInput<'_, M, P, B> {
     pub(super) fn kind(&self) -> LeafKind {
         match self {
             Self::ResourceRef(_) => LeafKind::ResourceRef,
             Self::BindingRef(_) => LeafKind::BindingRef,
             Self::Unknown(_) => LeafKind::Unknown,
             Self::Placeholder(_) => LeafKind::Placeholder,
-            Self::ProviderCall(_) => LeafKind::ProviderCall,
         }
     }
     pub(super) fn reference(&self) -> Option<ReferenceRef<'_, B>> {
         match self {
             Self::ResourceRef(path) => Some(ReferenceRef::Resource(M::borrow(path))),
             Self::BindingRef(binding) => Some(ReferenceRef::Binding(M::borrow(binding))),
-            Self::Unknown(_) | Self::Placeholder(_) | Self::ProviderCall(_) => None,
+            Self::Unknown(_) | Self::Placeholder(_) => None,
         }
     }
     pub(super) fn placeholder(&self) -> Option<&P> {
         match self {
             Self::Placeholder(slot) => Some(M::borrow(slot)),
-            Self::ResourceRef(_)
-            | Self::BindingRef(_)
-            | Self::Unknown(_)
-            | Self::ProviderCall(_) => None,
+            Self::ResourceRef(_) | Self::BindingRef(_) | Self::Unknown(_) => None,
         }
     }
 }
-impl<P: ValueKind, B: BindingAddress> LeafInput<'_, Transform, P, B> {
+impl<P: ValueKind, B: BindingAddress> ValueLeafInput<'_, Transform, P, B> {
     pub(super) fn cloned_value(&self) -> Value<P, B> {
         Value::Deferred(match self {
             Self::ResourceRef(path) => DeferredValue::ResourceRef { path: path.clone() },
@@ -108,7 +137,6 @@ impl<P: ValueKind, B: BindingAddress> LeafInput<'_, Transform, P, B> {
             },
             Self::Unknown(reason) => DeferredValue::Unknown(reason.clone()),
             Self::Placeholder(slot) => DeferredValue::Placeholder(slot.clone()),
-            Self::ProviderCall(payload) => DeferredValue::Secret(payload.clone()),
         })
     }
     pub(super) fn into_value(self) -> Value<P, B> {
@@ -117,7 +145,6 @@ impl<P: ValueKind, B: BindingAddress> LeafInput<'_, Transform, P, B> {
             Self::BindingRef(binding) => DeferredValue::BindingRef { binding },
             Self::Unknown(reason) => DeferredValue::Unknown(reason),
             Self::Placeholder(slot) => DeferredValue::Placeholder(slot),
-            Self::ProviderCall(payload) => DeferredValue::Secret(payload),
         })
     }
 }
@@ -231,7 +258,7 @@ macro_rules! dispatch_variants {
                     .placeholder(
                         &$at,
                         ScopedLeaf {
-                            input: LeafInput::<$mode, $p, $b>::$kind($value),
+                            input: LeafInput::Value(ValueLeafInput::<$mode, $p, $b>::$kind($value)),
                         },
                     )
                     .result

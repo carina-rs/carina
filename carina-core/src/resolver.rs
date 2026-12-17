@@ -38,6 +38,8 @@ pub enum ResolutionError {
     #[error(transparent)]
     ProviderFunction(#[from] crate::parser::ProviderFunctionsNotSupported),
     #[error(transparent)]
+    PendingProviderCall(#[from] crate::resource::PendingProviderCall),
+    #[error(transparent)]
     SecretInPublicPosition(#[from] crate::resource::SecretInPublicPosition),
     #[error(transparent)]
     CollectionPayload(#[from] crate::resource::CollectionPayload),
@@ -91,7 +93,8 @@ impl ResolutionError {
                 | crate::parser::DeferredForExpansionError::ValueAccess { .. }
                 | crate::parser::DeferredForExpansionError::Resolution { .. } => None,
             },
-            Self::SecretInPublicPosition(_)
+            Self::PendingProviderCall(_)
+            | Self::SecretInPublicPosition(_)
             | Self::CollectionPayload(_)
             | Self::InsideSecret {}
             | Self::UnavailableSecret(_)
@@ -178,7 +181,9 @@ impl crate::resource::InsideSecret for ResolutionError {
         match self {
             Self::ProviderFunction(error) => Self::ProviderFunction(error),
             Self::UnavailableSecret(error) => Self::UnavailableSecret(error.inside_secret()),
-            error @ (Self::SecretInPublicPosition(_) | Self::CollectionPayload(_)) => error,
+            error @ (Self::PendingProviderCall(_)
+            | Self::SecretInPublicPosition(_)
+            | Self::CollectionPayload(_)) => error,
             error @ Self::Context { .. } if error.is_public_boundary_error() => error,
             Self::AdmissionConstraints(findings) => {
                 Self::AdmissionConstraints(Box::new((*findings).inside_secret()))
@@ -258,7 +263,8 @@ impl From<crate::parser::ParseError> for ResolutionError {
                     Self::Message(message) => {
                         Self::Message(format!("{}: {message}", path.display()))
                     }
-                    error @ (Self::SecretInPublicPosition(_)
+                    error @ (Self::PendingProviderCall(_)
+                    | Self::SecretInPublicPosition(_)
                     | Self::CollectionPayload(_)
                     | Self::MissingUpstreamExport { .. }
                     | Self::Knowledge(_)
@@ -276,7 +282,8 @@ impl From<crate::parser::ParseError> for ResolutionError {
                     Self::Message(message) => {
                         Self::Message(crate::parser::Located::new(location, message).to_string())
                     }
-                    error @ (Self::SecretInPublicPosition(_)
+                    error @ (Self::PendingProviderCall(_)
+                    | Self::SecretInPublicPosition(_)
                     | Self::CollectionPayload(_)
                     | Self::MissingUpstreamExport { .. }
                     | Self::Knowledge(_)
@@ -769,7 +776,8 @@ pub fn resolve_value_for_plan(
             return Err(error);
         }
         Err(
-            error @ (ResolutionError::ProviderFunction(_)
+            error @ (ResolutionError::PendingProviderCall(_)
+            | ResolutionError::ProviderFunction(_)
             | ResolutionError::UnavailableSecret(_)
             | ResolutionError::SecretInPublicPosition(_)
             | ResolutionError::CollectionPayload(_)

@@ -2031,6 +2031,7 @@ impl DeferredForExpansionError {
                 error,
             },
             error @ (crate::resolver::ResolutionError::SecretInPublicPosition(_)
+            | crate::resolver::ResolutionError::PendingProviderCall(_)
             | crate::resolver::ResolutionError::ProviderFunction(_)
             | crate::resolver::ResolutionError::CollectionPayload(_)
             | crate::resolver::ResolutionError::MissingUpstreamExport { .. }

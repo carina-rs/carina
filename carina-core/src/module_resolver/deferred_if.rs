@@ -133,7 +133,7 @@ fn value_contains_module_if_inner<P: ModuleIfAuditPlaceholder, B: BindingAddress
             Ok(content) => content.visit(|secret_value| {
                 value_contains_module_if_inner(secret_value, functions, function_scopes)
             }),
-            Err(crate::parser::ProviderFunctionsNotSupported) => false,
+            Err(crate::resource::PendingProviderCall) => false,
         },
         Value::Deferred(DeferredValue::Coalesce { value, default }) => {
             value_contains_module_if_inner(value, functions, function_scopes)

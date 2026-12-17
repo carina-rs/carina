@@ -1033,7 +1033,7 @@ fn check_protected_value<'s, P: PlaceholderKind, B: BindingAddress>(
     let content = match inner.value() {
         Ok(content) => content,
         // No provider return declaration or value exists yet.
-        Err(crate::parser::ProviderFunctionsNotSupported) => {
+        Err(crate::resource::PendingProviderCall) => {
             return deferred_provider_check(expected, value);
         }
     };

@@ -452,7 +452,9 @@ fn pending_provider_calls_are_protected_opaque_walk_leaves() {
     let payload = position.provider_call(
         "mock".into(),
         "kms.decrypt".into(),
-        vec![PublicValue::admit(Value::Concrete(ConcreteValue::Int(7))).unwrap()],
+        inventory.syntax().provider_arguments_for_test(vec![
+            PublicValue::admit(Value::Concrete(ConcreteValue::Int(7))).unwrap(),
+        ]),
     );
     let replacement = ScopedLeaf {
         input: LeafInput::<Transform, _, _>::ProviderCall(payload.clone()),
@@ -2635,7 +2637,7 @@ fn parser_policy_selection_preserves_secret_and_does_not_evaluate_inactive_opera
         }
         fn leaf(
             &mut self,
-            _: &LeafInput<'_, Transform, ParserPlaceholder, RelativeBindingName>,
+            _: &ValueLeafInput<'_, Transform, ParserPlaceholder, RelativeBindingName>,
             _: RewritePosition,
         ) -> Result<Option<AuthoredValue>, ParseError> {
             Err(ParseError::Leaf(ParseErrorLeaf::UserFunctionError(

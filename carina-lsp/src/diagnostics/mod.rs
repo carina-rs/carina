@@ -1728,10 +1728,9 @@ impl DiagnosticRun<'_> {
         doc: &Document,
         current_file_path: Option<&Path>,
     ) -> Vec<Diagnostic> {
-        if doc
-            .parse_error()
-            .is_some_and(ParseError::is_secret_position_failure)
-        {
+        if doc.parse_error().is_some_and(|error| {
+            error.is_secret_position_failure() && !error.needs_directory_context()
+        }) {
             return buffer::render_document_parse_errors(doc);
         }
         let mut conversion_validation: carina_core::validation::ConversionValidation<

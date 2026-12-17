@@ -54,6 +54,7 @@ pub(crate) struct BindingSeed<'a> {
 pub(crate) struct FunctionParseScope {
     functions: IndexMap<String, UserFunction>,
     loop_headers: FunctionBodyLoopHeaders,
+    provider_argument_syntax: Arc<super::SyntaxInventory>,
 }
 
 #[derive(Clone, Copy)]
@@ -884,10 +885,13 @@ fn resolve_top_level_user_functions(
     // definitions own the seed, while same-file duplicates are errors.
     let mut owners = IndexMap::new();
     let mut loop_headers = FunctionBodyLoopHeaders::default();
+    let mut provider_argument_syntax = super::SyntaxInventory::default();
     for (path, file) in &files {
         let pairs = file
             .parse()
             .map_err(|error| locate_function_error(error, path))?;
+        let (syntax, _) = super::SyntaxInventory::from_pairs(pairs.clone(), file, path);
+        provider_argument_syntax.extend(syntax);
         loop_headers.extend(
             FunctionBodyLoopHeaders::collect(pairs.clone())
                 .map_err(|error| locate_function_error(error, path))?,
@@ -926,13 +930,40 @@ fn resolve_top_level_user_functions(
             );
         }
     }
+    provider_argument_syntax.retain_provider_argument_judgements();
+    // Position findings take precedence over argument checks, so a nested
+    // secret or a combined provider payload keeps its authored diagnostic.
+    let positions = provider_argument_syntax.judge_before_evaluation();
+    let needs_directory_context = positions.findings().is_empty();
+    let argument_findings = if needs_directory_context {
+        provider_argument_syntax.judge_provider_arguments()
+    } else {
+        positions
+    };
+    if let Some(first) = argument_findings.findings().first() {
+        let source = first.location().file().path().to_path_buf();
+        let failure = if needs_directory_context {
+            super::ProtectedParseFailure::provider_arguments(argument_findings)
+        } else {
+            super::ProtectedParseFailure::secret_positions(argument_findings)
+        };
+        return Err(ParseError::Located {
+            path: source,
+            error: Box::new(ParseError::Leaf(ParseErrorLeaf::ProtectedFile(Box::new(
+                failure,
+            )))),
+        });
+    }
+    let provider_argument_syntax = Arc::new(provider_argument_syntax);
     let Some((initial_path, initial_file)) = files.first() else {
         return Ok(FunctionParseScope {
             functions: IndexMap::new(),
             loop_headers,
+            provider_argument_syntax,
         });
     };
     let mut ctx = ParseContext::new(config, initial_path, Arc::clone(initial_file));
+    ctx.set_provider_argument_scope(Arc::clone(&provider_argument_syntax));
     let names = owners.keys().cloned().collect::<Vec<_>>();
     let mut declarations = owners.into_values().collect::<Vec<_>>();
     // Parse in the original source/statement order, including when a later
@@ -959,6 +990,7 @@ fn resolve_top_level_user_functions(
     Ok(FunctionParseScope {
         functions,
         loop_headers,
+        provider_argument_syntax,
     })
 }
 
@@ -1153,6 +1185,11 @@ fn lower_file_with_seeded_bindings(
 
     let mut ctx = ParseContext::new(config, source_file, Arc::clone(&preprocessed_file));
     ctx.set_syntax_inventory(syntax);
+    if matches!(provider_scope, ProviderParseScope::Directory(_)) {
+        ctx.set_provider_argument_scope(Arc::clone(
+            &seeded_user_functions.provider_argument_syntax,
+        ));
+    }
     ctx.defer_provisional_static_conditions = !bindings_fully_classified;
     ctx.extend_warnings(single_quote_warnings);
     seed_bindings(&mut ctx, seeds);

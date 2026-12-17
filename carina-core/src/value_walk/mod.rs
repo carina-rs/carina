@@ -30,7 +30,7 @@ mod engine;
 pub(crate) use engine::DefinitionMemo;
 #[cfg(test)]
 pub(crate) use engine::with_function_definition_inspect_count;
-use engine::{LeafInput, Parts, ScalarInput, dispatch};
+use engine::{LeafInput, Parts, ScalarInput, ValueLeafInput, dispatch};
 mod bound_transform;
 use bound_transform::{BoundTransform, TransformOutput};
 
@@ -734,10 +734,7 @@ impl<P: ValueKind, B: BindingAddress> ScopedLeaf<'_, Transform, P, B> {
             // Only the owning secret position can replace a provider invocation
             // with its sealed result. An ordinary leaf rewrite has no such slot.
             LeafInput::ProviderCall(_) => Step::new(Err(WalkError::Rejected)),
-            LeafInput::ResourceRef(_)
-            | LeafInput::BindingRef(_)
-            | LeafInput::Unknown(_)
-            | LeafInput::Placeholder(_) => Step::new(Ok(RewriteProduct {
+            LeafInput::Value(_) => Step::new(Ok(RewriteProduct {
                 value,
                 output,
                 changed: true,
@@ -847,7 +844,7 @@ impl<P: ValueKind, B: BindingAddress> SecretChild<'_, Inspect, P, B> {
         SecretStep {
             step: Step::new(match self.payload.value() {
                 Ok(content) => dispatch(content.expose_plaintext(), self.at, algebra),
-                Err(crate::parser::ProviderFunctionsNotSupported) => {
+                Err(crate::resource::PendingProviderCall) => {
                     algebra
                         .placeholder(
                             &self.at,
@@ -868,7 +865,7 @@ impl<P: ValueKind, B: BindingAddress> SecretChild<'_, Transform, P, B> {
     ) -> SecretStep<Transform, A::Output, P, B> {
         match self.payload.value() {
             Ok(_) => {}
-            Err(crate::parser::ProviderFunctionsNotSupported) => {
+            Err(crate::resource::PendingProviderCall) => {
                 return SecretStep {
                     step: algebra.placeholder(
                         &self.at,

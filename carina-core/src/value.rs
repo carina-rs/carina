@@ -61,7 +61,7 @@ impl std::fmt::Display for SerializationContext {
 #[derive(Debug, Clone, Error)]
 pub enum SerializationError {
     #[error(transparent)]
-    ProviderFunction(#[from] crate::parser::ProviderFunctionsNotSupported),
+    PendingProviderCall(#[from] crate::resource::PendingProviderCall),
     #[error(transparent)]
     SecretInPublicPosition(#[from] crate::resource::SecretInPublicPosition),
     #[error("cannot protect observation: expected resource {expected}, actual resource {actual}")]
@@ -200,7 +200,7 @@ impl crate::resource::InsideSecret for SerializationError {
     fn inside_secret(self) -> Self {
         let kind = match self {
             Self::SecretInPublicPosition(error) => return Self::SecretInPublicPosition(error),
-            error @ Self::ProviderFunction(_) => return error,
+            error @ Self::PendingProviderCall(_) => return error,
             Self::InsideSecret { kind } => kind,
             error @ (Self::ObservationIdentityMismatch { .. }
             | Self::MissingObservationResource { .. }
@@ -2565,7 +2565,7 @@ fn secret_value_requires_provider_material(value: &Value) -> bool {
         }
         Value::Deferred(DeferredValue::Secret(inner)) => match inner.value() {
             Ok(content) => content.visit(secret_value_requires_provider_material),
-            Err(crate::parser::ProviderFunctionsNotSupported) => true,
+            Err(crate::resource::PendingProviderCall) => true,
         },
         Value::Concrete(ConcreteValue::List(values)) => {
             values.iter().any(secret_value_requires_provider_material)
