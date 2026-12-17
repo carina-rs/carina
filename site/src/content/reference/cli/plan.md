@@ -79,7 +79,7 @@ A newly hidden container has no stored digest to reuse, so its hash receives a
 fresh random salt on every plan. This protection also applies to values selected
 by `ignore_changes`; their normal text change rows remain omitted.
 
-Provider function calls use `secret(instance.function(...))`. This release validates their syntax and configuration, but plan and apply report `provider functions are not supported yet`; execution follows the provider protocol update.
+Provider function calls use `secret(instance.function(...))`. Plan checks the provider's declaration, argument count and types, then calls the authored instance after initialization, including aliases and module calls. Text shows `(secret)`; JSON and saved plans contain the existing secret hash. Live apply calls the function, and saved-plan apply calls it again during secret-hash verification. Validate, destroy, state refresh and state bucket deletion never execute provider functions.
 
 Saved plans never contain secret plaintext. Carina stores each secret as a
 typed placeholder containing only an Argon2id hash. Authored `secret()` calls are allowed only as complete resource attribute values or

@@ -742,6 +742,7 @@ pub fn provider_schema_to_protocol(
 ) -> Result<protocol::ProviderSchemaEnvelope, ProtocolConvertError> {
     let crate::schema::ProviderSchemaWitnessParts {
         resources,
+        functions,
         config: _config_exported_separately,
         reference_forms,
         assignability_edges,
@@ -764,6 +765,10 @@ pub fn provider_schema_to_protocol(
         .collect();
     Ok(protocol::ProviderSchemaEnvelope {
         resources,
+        functions: functions
+            .iter()
+            .map(function_to_protocol)
+            .collect::<Result<_, _>>()?,
         reference_forms,
         assignability_edges: assignability_edges
             .iter()
@@ -807,6 +812,7 @@ pub fn protocol_to_provider_schema_witness(
 ) -> Result<ValidatedProviderSchemaWitness, SchemaDecodeError> {
     let protocol::ProviderSchemaEnvelope {
         resources,
+        functions,
         reference_forms,
         assignability_edges,
     } = envelope;
@@ -828,7 +834,11 @@ pub fn protocol_to_provider_schema_witness(
         .iter()
         .map(protocol_to_assignability_edge)
         .collect::<Result<_, _>>()?;
-    ValidatedProviderSchemaWitness::new(resources, config, forms, edges)
+    let functions = functions
+        .iter()
+        .map(protocol_to_function)
+        .collect::<Result<_, _>>()?;
+    ValidatedProviderSchemaWitness::new_with_functions(resources, config, forms, edges, functions)
         .map_err(SchemaDecodeError::InvalidProviderSchema)
 }
 
@@ -2270,6 +2280,8 @@ pub(crate) fn require_known_for_protocol<'a>(
 
 fn deferred_value_variant<P: crate::resource::ValueKind>(value: &DeferredValue<P>) -> &'static str {
     match value {
+        DeferredValue::ProviderFunction(_) => "ProviderFunction",
+
         DeferredValue::ModuleIf(_) => "ModuleIf",
         DeferredValue::ResourceRef { path: _path } => "ResourceRef",
         DeferredValue::BindingRef { binding: _binding } => "BindingRef",
@@ -3661,6 +3673,7 @@ mod tests {
         schema: Option<ValidatedResourceSchema>,
     ) -> protocol::ProviderSchemaEnvelope {
         protocol::ProviderSchemaEnvelope {
+            functions: vec![],
             resources: schema
                 .iter()
                 .map(resource_schema_to_protocol)
@@ -5624,4 +5637,65 @@ fn public_config_schema_for_test(
             })
             .collect(),
     )
+}
+
+fn function_to_protocol(
+    function: &crate::schema::FunctionDeclaration<Compiled>,
+) -> Result<protocol::FunctionDeclaration, ProtocolConvertError> {
+    let crate::schema::FunctionDeclaration {
+        name,
+        params,
+        returns,
+    } = function;
+    Ok(protocol::FunctionDeclaration {
+        name: name.clone(),
+        params: params
+            .iter()
+            .map(|parameter| {
+                let crate::schema::FunctionParameter {
+                    name,
+                    attr_type,
+                    optional,
+                } = parameter;
+                Ok(protocol::FunctionParameter {
+                    name: name.clone(),
+                    attr_type: attribute_type_to_protocol(attr_type)?,
+                    optional: *optional,
+                })
+            })
+            .collect::<Result<_, ProtocolConvertError>>()?,
+        returns: protocol::FunctionReturn::Secret {
+            attr_type: attribute_type_to_protocol(returns)?,
+        },
+    })
+}
+
+fn protocol_to_function(
+    function: &protocol::FunctionDeclaration,
+) -> Result<crate::schema::FunctionDeclaration, SchemaDecodeError> {
+    let protocol::FunctionDeclaration {
+        name,
+        params,
+        returns,
+    } = function;
+    let protocol::FunctionReturn::Secret { attr_type } = returns;
+    Ok(crate::schema::FunctionDeclaration {
+        name: name.clone(),
+        params: params
+            .iter()
+            .map(|parameter| {
+                let protocol::FunctionParameter {
+                    name,
+                    attr_type,
+                    optional,
+                } = parameter;
+                Ok(crate::schema::FunctionParameter {
+                    name: name.clone(),
+                    attr_type: protocol_to_attribute_type(attr_type)?,
+                    optional: *optional,
+                })
+            })
+            .collect::<Result<_, SchemaDecodeError>>()?,
+        returns: protocol_to_attribute_type(attr_type)?,
+    })
 }

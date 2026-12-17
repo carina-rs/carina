@@ -436,7 +436,7 @@ fn transform_restores_secret_wrapper() {
     .value;
     assert!(matches!(result,
         Value::Deferred(DeferredValue::Secret(payload))
-            if crate::resource::DifferEq::differ_eq(&(payload.value().unwrap().plaintext_for_test()), &(&int(41)))
+            if crate::resource::DifferEq::differ_eq(&(payload.value().plaintext_for_test()), &(&int(41)))
     ));
 }
 
@@ -457,11 +457,15 @@ fn pending_provider_calls_are_protected_opaque_walk_leaves() {
         ]),
     );
     let replacement = ScopedLeaf {
-        input: LeafInput::<Transform, _, _>::ProviderCall(payload.clone()),
+        input: LeafInput::<
+            Transform,
+            crate::resource::ParserPlaceholder,
+            crate::resource::RelativeBindingName,
+        >::ProviderCall(payload.clone()),
     }
     .replace(Value::Concrete(ConcreteValue::Int(9)), ());
     assert!(matches!(replacement.result, Err(WalkError::Rejected)));
-    let value: AuthoredValue = Value::Deferred(DeferredValue::Secret(payload));
+    let value: AuthoredValue = Value::Deferred(DeferredValue::ProviderFunction(payload));
     let mut counter = Count::default();
     assert_eq!(inspect(WalkRoot::syntactic(), &value, &mut counter), Ok(2));
     assert_eq!(counter.secrets, 1);
@@ -2602,7 +2606,7 @@ fn parser_substitution_preserves_captured_lexical_scopes_and_arc_identity() {
     ));
     if let Value::Deferred(DeferredValue::Secret(payload)) = &rewritten {
         assert!(matches!(
-            payload.value().unwrap().plaintext_for_test(),
+            payload.value().plaintext_for_test(),
             Value::Deferred(DeferredValue::ResolvedFunctionCall { .. })
         ));
         if let Value::Deferred(DeferredValue::ResolvedFunctionCall {
@@ -2610,7 +2614,7 @@ fn parser_substitution_preserves_captured_lexical_scopes_and_arc_identity() {
             functions: scope,
             args,
             ..
-        }) = payload.value().unwrap().plaintext_for_test()
+        }) = payload.value().plaintext_for_test()
         {
             assert!(Arc::ptr_eq(callee, &function));
             assert!(Arc::ptr_eq(scope, &functions));

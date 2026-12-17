@@ -843,6 +843,7 @@ pub(super) fn create_enum_shadow_document(content: &str) -> Document {
     Document::new(
         content.to_string(),
         Arc::new(ProviderContext {
+            function_runtime: Default::default(),
             environment: carina_core::EnvironmentSnapshot::empty(),
             provider_config_schemas: Default::default(),
             custom_types,

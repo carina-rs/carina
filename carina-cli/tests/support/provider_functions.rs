@@ -49,6 +49,7 @@ impl Availability {
 pub enum Expected {
     Accept,
     Message(String),
+    SingleMessage(String),
     SyntaxError,
     MissingResourceSchema(String),
 }
@@ -123,7 +124,10 @@ impl Fixture {
 
     pub fn reject_resource_when_schema_available(mut self, message: &str, instance: &str) -> Self {
         match self.availability {
-            Availability::Installed => self.reject(message),
+            Availability::Installed => {
+                self.expected = Expected::SingleMessage(message.into());
+                self
+            }
             Availability::Missing => {
                 self.expected =
                     Expected::MissingResourceSchema(self.availability.rewrite(instance));
@@ -394,7 +398,8 @@ macro_rules! provider_function_cases {
 
         $case!(pure_builtin_arguments, |a| Fixture::resource(a, "comment = secret(mock.kms.decrypt(upper(p), \"alias/${lower('K')}\"))")
             .file("locals.crn", "let p = 'aqid'\n"));
-        $case!(uppercase_function_segments, |a| Fixture::resource(a, "comment = secret(mock.kms.Key('AQID'))"));
+        $case!(uppercase_function_segments, |a| Fixture::resource(a, "comment = secret(mock.kms.Key('AQID'))")
+            .reject_when_schema_available("provider mock declares no function kms.Key"));
         $case!(authored_alias_in_unwrapped_message, |a| Fixture::resource(a, "comment = us.kms.decrypt('AQID')")
             .file("aliases.crn", "let us = provider mock {}\n")
             .reject("us.kms.decrypt() returns a secret value; write it as secret(us.kms.decrypt(...))"));

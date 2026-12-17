@@ -989,14 +989,36 @@ impl RedactionSet {
     }
 
     /// The collector is crate-private; public capabilities below supply only
-    /// checked provider inputs. The controlled SecretPayload projection is
-    /// the sole place where secret contents enter this inventory.
+    /// checked provider inputs. Returned function transport values enter
+    /// through collect_secret before their authored position seals them.
     pub(crate) fn collect<
         'a,
         P: crate::resource::ValueKind + 'a,
         B: crate::resource::BindingAddress + 'a,
     >(
         values: impl IntoIterator<Item = &'a crate::resource::Value<P, B>>,
+    ) -> Self {
+        Self::collect_scoped(values, false)
+    }
+
+    /// Inventory a returned transport value before its authored secret mint.
+    pub(crate) fn collect_secret<
+        'a,
+        P: crate::resource::ValueKind + 'a,
+        B: crate::resource::BindingAddress + 'a,
+    >(
+        values: impl IntoIterator<Item = &'a crate::resource::Value<P, B>>,
+    ) -> Self {
+        Self::collect_scoped(values, true)
+    }
+
+    fn collect_scoped<
+        'a,
+        P: crate::resource::ValueKind + 'a,
+        B: crate::resource::BindingAddress + 'a,
+    >(
+        values: impl IntoIterator<Item = &'a crate::resource::Value<P, B>>,
+        secret: bool,
     ) -> Self {
         use crate::resource::{ConcreteValue, DeferredValue, Value};
         fn visit<P: crate::resource::ValueKind, B: crate::resource::BindingAddress>(
@@ -1006,13 +1028,12 @@ impl RedactionSet {
         ) {
             match value {
                 Value::Deferred(DeferredValue::Secret(payload)) => {
-                    if let Ok(content) = payload.value() {
-                        let _: Result<(), std::convert::Infallible> = content
-                            .try_project_plaintext(|value| {
-                                visit(value, true, out);
-                                Ok(())
-                            });
-                    }
+                    let content = payload.value();
+                    let _: Result<(), std::convert::Infallible> =
+                        content.try_project_plaintext(|value| {
+                            visit(value, true, out);
+                            Ok(())
+                        });
                 }
                 Value::Concrete(ConcreteValue::List(values)) => {
                     for value in values {
@@ -1060,7 +1081,7 @@ impl RedactionSet {
         }
         let mut result = Self::before_request();
         for value in values {
-            visit(value, false, &mut result);
+            visit(value, secret, &mut result);
         }
         result.sort();
         result

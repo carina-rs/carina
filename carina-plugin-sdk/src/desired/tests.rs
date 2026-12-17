@@ -129,13 +129,8 @@ fn assert_structure(left: &Value, right: &Value) {
             Value::Deferred(DeferredValue::Secret(left)),
             Value::Deferred(DeferredValue::Secret(right)),
         ) => assert_structure(
-            left.value()
-                .expect("value-bearing secret")
-                .plaintext_for_test(),
-            right
-                .value()
-                .expect("value-bearing secret")
-                .plaintext_for_test(),
+            left.value().plaintext_for_test(),
+            right.value().plaintext_for_test(),
         ),
         (
             Value::Deferred(DeferredValue::Unknown(left)),
@@ -1055,13 +1050,7 @@ async fn provider_ready_inputs_preserve_dispatched_secret_strings() {
             // split resolves to sensitive strings without secret envelopes.
             (
                 "string_list".into(),
-                list(vec![
-                    split_input
-                        .value()
-                        .expect("value-bearing secret")
-                        .plaintext_for_test()
-                        .clone(),
-                ]),
+                list(vec![split_input.value().plaintext_for_test().clone()]),
             ),
         ]);
         let bindings = carina_core::binding_index::ResolvedBindings::default();

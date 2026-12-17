@@ -113,6 +113,8 @@ fn visit_unknowns(
 ) {
     use crate::resource::{ConcreteValue, DeferredValue, InterpolationPart, Value};
     match value {
+        Value::Deferred(DeferredValue::ProviderFunction(_)) => {}
+
         Value::Deferred(DeferredValue::Unknown(reason)) => f(reason, scope),
         Value::Concrete(ConcreteValue::List(items)) => {
             for item in items {

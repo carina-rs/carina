@@ -1436,11 +1436,9 @@ impl ReferenceValidation<'_> {
             }));
         }
         if let Value::Deferred(crate::resource::DeferredValue::Secret(inner)) = value {
-            return match inner.value() {
-                Ok(content) => {
-                    content.try_inspect(|value| self.walk(value, ty, path, true, depth + 1, visit))
-                }
-                Err(crate::resource::PendingProviderCall) => Ok(()),
+            return {
+                let content = inner.value();
+                content.try_inspect(|value| self.walk(value, ty, path, true, depth + 1, visit))
             }
             .map_err(|mut error| {
                 error.path = path.to_string();

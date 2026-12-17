@@ -1,4 +1,4 @@
-//! Provider calls are judged from their retained syntax, before provider loading.
+//! Position, argument availability and declaration judgements share retained syntax.
 use super::*;
 
 const MODULE_ARGUMENT_REASON: &str = "is a module argument, which is not known at validate";
@@ -14,6 +14,132 @@ impl SecretUseFinding {
 }
 
 impl<B: BindingAddress> crate::parser::SyntaxInventory<B> {
+    /// Resolve an authored default or alias to the schema's provider kind.
+    pub fn provider_kind_for_instance(&self, instance: &str) -> Option<&str> {
+        self.providers()
+            .iter()
+            .find(|provider| provider.binding.as_deref() == Some(instance))
+            .or_else(|| {
+                self.providers()
+                    .iter()
+                    .find(|provider| provider.binding.is_none() && provider.name == instance)
+            })
+            .map(|provider| provider.name.as_str())
+    }
+
+    /// Classify a name in the same authored namespace as declaration checks.
+    pub fn provider_name_kind(
+        &self,
+        schemas: &SchemaRegistry,
+        instance: &str,
+        name: &str,
+    ) -> crate::schema::ProviderNameKind {
+        schemas.provider_name_kind(
+            self.provider_kind_for_instance(instance)
+                .unwrap_or(instance),
+            name,
+        )
+    }
+
+    /// The one declaration judgement used by CLI and editor analysis. An
+    /// unavailable owner's table supplies no evidence about its names.
+    pub(super) fn judge_provider_declarations(
+        &self,
+        types: Option<&ExpressionReport<B>>,
+        schemas: &SchemaRegistry,
+    ) -> Vec<SecretUseFinding> {
+        let mut findings = Vec::new();
+        let mut pending = self.expressions().roots().iter().collect::<Vec<_>>();
+        let mut seen = HashSet::new();
+        while let Some(node) = pending.pop() {
+            if !seen.insert((node.authored_instance().clone(), node.node_id())) {
+                continue;
+            }
+            pending.extend(node.authored_children());
+            let (instance, name, call) = match node.authored_kind() {
+                ExprKind::ProviderCall { instance, function } => {
+                    (instance.as_str(), function.as_str(), true)
+                }
+                ExprKind::Resource {
+                    provider,
+                    resource_type,
+                    read: _,
+                } => (provider.as_str(), resource_type.as_str(), false),
+                _ => continue,
+            };
+            let provider = self
+                .provider_kind_for_instance(instance)
+                // Resource blocks use provider type names even without an
+                // authored instance. Calls still require an authored instance.
+                .or_else(|| (!call).then_some(instance));
+            let Some(provider) = provider else {
+                continue;
+            };
+            let Some(functions) = schemas.functions(provider) else {
+                continue;
+            };
+            let full_name = format!("{instance}.{name}");
+            let declaration = functions.iter().find(|function| function.name == name);
+            let message = if !call {
+                declaration.map(|_| format!("{full_name} is a function, not a resource type; write it as secret({full_name}(...)) in an attribute value"))
+            } else if let Err(message) = schemas.judge_function_name(provider, instance, name) {
+                Some(message)
+            } else if let Some(declaration) = declaration {
+                declaration
+                    .check_arity(&full_name, node.authored_children().len())
+                    .err()
+                    .or_else(|| {
+                        let types = types?;
+                        declaration
+                            .params
+                            .iter()
+                            .zip(node.authored_children())
+                            .find_map(|(parameter, argument)| {
+                                let actual = types
+                                    .expression(argument.location())
+                                    .ok()?
+                                    .static_type()
+                                    .ok()?;
+                                let expected =
+                                    crate::validation::inference::attribute_type_to_type_expr(
+                                        &parameter.attr_type,
+                                        provider,
+                                    );
+                                let catalog = crate::parser::ProviderCustomTypes::default();
+                                if matches!(
+                                    crate::validation::typecheck::inferred_type_assignment(
+                                        &expected, actual, &catalog
+                                    ),
+                                    crate::schema::TypeAssignability::Mismatch
+                                ) {
+                                    let got = if actual.is_string_shaped() {
+                                        "String".into()
+                                    } else {
+                                        actual.to_string()
+                                    };
+                                    Some(format!(
+                                        "{full_name}(): argument {} expects {}, got {got}",
+                                        parameter.name,
+                                        parameter.attr_type.type_name()
+                                    ))
+                                } else {
+                                    None
+                                }
+                            })
+                    })
+            } else {
+                None
+            };
+            if let Some(message) = message {
+                findings.push(SecretUseFinding::provider_function(
+                    node.location().clone(),
+                    message,
+                ));
+            }
+        }
+        findings
+    }
+
     pub(super) fn judge_provider_functions(&self) -> Vec<SecretUseFinding> {
         let mut findings = Vec::new();
         let mut pending = self.expressions().roots().iter().collect::<Vec<_>>();

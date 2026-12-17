@@ -105,7 +105,7 @@ let vpcs = for (i, env) in ['dev', 'stg'] {
 |----------|-----------|-------------|
 | `env` | `env(name) -> String` | Reads an environment variable as an ordinary string |
 | `secret` | `secret(value)` | Protects a scalar resource attribute or literal map/struct field; state stores a hash |
-| Provider functions | `secret(instance.function(arguments...))` | Protects a provider function result; syntax validates now, while execution awaits provider protocol support |
+| Provider functions | `secret(instance.function(arguments...))` | Calls a declared provider function and protects its result |
 
 `env()` returns an ordinary string that can appear in diagnostics and plan output.
 An environment variable that must stay hidden is written `secret(env('NAME'))`
@@ -130,7 +130,7 @@ saved-plan apply can mutate a provider.
 See the [security function reference](/reference/dsl/built-in-functions/#secret)
 for allowed and rejected `.crn` examples with measured validation errors.
 
-Provider function calls, for example `secret(aws.kms.decrypt('...'))`, must be the whole payload of `secret()`. Their arguments must be public and known at validate time; data-source attributes and upstream-state exports are rejected even if a value is available. `decrypt()` is no longer built in, and the name remains reserved for function definitions. Plan and apply currently report `provider functions are not supported yet`. See [provider functions](/reference/dsl/built-in-functions/#provider-functions).
+Provider function calls, for example `secret(aws.kms.decrypt('...'))`, must be the whole payload of `secret()`. Their arguments must be public and known at validate time; data-source attributes and upstream-state exports are rejected even if a value is available. `decrypt()` is no longer built in, and the name remains reserved for function definitions. Carina checks the declaration, argument count and types when the provider schema is available. Plan and live apply call the initialized instance; applying a saved plan calls it again and verifies the saved secret hash. Validate, destroy and state refresh do not execute provider functions. See [provider functions](/reference/dsl/built-in-functions/#provider-functions).
 
 ## User-defined functions
 

@@ -441,6 +441,28 @@ mod version_checked_bindings {
             }
         }
 
+        pub(super) async fn call_function(
+            &self,
+            store: &mut Store<HostState>,
+            name: &str,
+            args: &[wit_types::Value],
+        ) -> wasmtime::Result<Result<wit_types::Value, wit_types::ProviderError>> {
+            match &self.raw {
+                RawWasmBindings::Basic(bindings) => {
+                    bindings
+                        .carina_provider_provider()
+                        .call_call_function(store, name, args)
+                        .await
+                }
+                RawWasmBindings::Http(bindings) => {
+                    bindings
+                        .carina_provider_provider()
+                        .call_call_function(store, name, args)
+                        .await
+                }
+            }
+        }
+
         pub(super) async fn call_resolve_references(
             &self,
             store: &mut Store<HostState>,
@@ -3561,6 +3583,33 @@ impl WasmProvider {
 }
 
 impl Provider for WasmProvider {
+    fn call_function(
+        &self,
+        request: carina_core::provider::ProviderFunctionRequest<'_>,
+    ) -> ProviderResult<carina_core::resource::ProviderFunctionOutput> {
+        let name = request.name();
+        let args = request.arguments();
+        tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current().block_on(async {
+                let args = args
+                    .iter()
+                    .map(wasm_convert::core_to_wit_value)
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|_| ProviderError::invalid_input("invalid function arguments"))?;
+                let locked = self.instance.acquire("call_function").await?;
+                let result = locked
+                    .call("call_function", async |bindings, store| {
+                        bindings.call_function(store, name, &args).await
+                    })
+                    .await?
+                    .map_err(wasm_convert::wit_to_core_provider_error)?;
+                let result = wasm_convert::wit_to_core_value(&result)
+                    .map_err(|_| ProviderError::invalid_input("invalid function result"))?;
+                Ok(carina_core::resource::ProviderFunctionOutput::new(result))
+            })
+        })
+    }
+
     fn name(&self) -> &str {
         &self.name
     }

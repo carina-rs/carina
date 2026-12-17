@@ -62,11 +62,18 @@ impl<P: ValueKind + PartialEq, B: BindingAddress> DifferEq for Value<P, B> {
 
         match (self, other) {
             (
+                Value::Deferred(DeferredValue::ProviderFunction(a)),
+                Value::Deferred(DeferredValue::ProviderFunction(b)),
+            ) => a.same_operation(b),
+            (
                 Value::Deferred(DeferredValue::Placeholder(a)),
                 Value::Deferred(DeferredValue::Placeholder(b)),
             ) if a.parser_token_eq(b) => true,
             // Constraint: Unknown is never equal to anything.
-            (Value::Deferred(DeferredValue::Unknown(_)), _)
+            (
+                Value::Deferred(DeferredValue::ProviderFunction(_) | DeferredValue::Unknown(_)),
+                _,
+            )
             | (_, Value::Deferred(DeferredValue::Unknown(_)))
             | (Value::Deferred(DeferredValue::Placeholder(_)), _)
             | (_, Value::Deferred(DeferredValue::Placeholder(_))) => false,

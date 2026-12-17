@@ -155,8 +155,8 @@ use carina_core::resource::{
 #[cfg(any(test, feature = "test-utils"))]
 use carina_core::schema::ValidatedResourceSchema;
 use carina_core::schema::{
-    CompiledResourceSchema as ResourceSchema, OwnerBoundResourceSchema, SchemaKind, SchemaRegistry,
-    TypeError, ValidatedProviderSchemaWitness, resolve_file_block_names_with_schemas,
+    CompiledResourceSchema as ResourceSchema, OwnerBoundResourceSchema, SchemaRegistry, TypeError,
+    resolve_file_block_names_with_schemas,
 };
 use carina_core::shutdown::{ShutdownPhase, ShutdownToken};
 use carina_core::validation;
@@ -3082,15 +3082,20 @@ impl<E> ValidatedConfig<ExpandedCanonicalResources<E>> {
     /// this owner.
     pub(crate) async fn prepare_desired_side_for_plan(
         &mut self,
-        provider_configs: &[ExpandedProviderConfig],
+        provider_configs: &ResolvedProviderConfigs,
         normalizer: &dyn HostNormalizer,
-    ) -> carina_core::provider::HostResult<()> {
+    ) -> Result<(), AppError> {
         let Self {
             wiring, resources, ..
         } = self;
         resources
             .inner
-            .prepare_desired_side_for_plan(provider_configs, normalizer, wiring.context().schemas())
+            .prepare_desired_side_for_plan(
+                provider_configs,
+                normalizer,
+                wiring.context().schemas(),
+                wiring.context().provider_context(),
+            )
             .await
     }
 }
@@ -3301,25 +3306,11 @@ impl WiringContext {
             .map(LoadedProviderFactory::into_factory)
             .collect::<Vec<_>>();
         if uses_builtin_mock {
-            let builtin = carina_provider_mock::builtin_schema_witness();
-            let missing = builtin.resources().iter().filter(|schema| {
-                let parts = schema.parts();
-                let already_registered = if matches!(parts.kind, SchemaKind::DataSource) {
-                    schemas.has_data_source(BUILTIN_PROVIDER_NAME, parts.resource_type)
-                } else {
-                    schemas.has_managed(BUILTIN_PROVIDER_NAME, parts.resource_type)
-                };
-                !already_registered
-            });
-            let missing = ValidatedProviderSchemaWitness::new(
-                missing.cloned().collect(),
-                builtin.config().clone(),
-                builtin.reference_forms().clone(),
-                Vec::new(),
-            )
-            .expect("the filtered built-in mock schemas remain a valid aggregate witness");
             schemas
-                .insert_provider_witness(BUILTIN_PROVIDER_NAME, &missing)
+                .supplement_provider_witness(
+                    BUILTIN_PROVIDER_NAME,
+                    &carina_provider_mock::builtin_schema_witness(),
+                )
                 .expect("the built-in mock exposes one consistent schema witness");
         }
         let mut known_providers = factories
@@ -3466,6 +3457,7 @@ impl WiringContext {
         let unavailable = self.unavailable_provider_kinds(providers, load_errors);
         let loaded = self.provider_context();
         carina_core::parser::ProviderContext {
+            function_runtime: Default::default(),
             environment: self.runtime.environment().clone(),
             custom_types: loaded.custom_types.with_failed_providers(unavailable),
             resource_types: loaded.resource_types.clone(),
@@ -5748,7 +5740,9 @@ pub(crate) async fn get_provider_with_ctx(
     progress_sink: ProgressSink,
     plan: &provider_mod::ProviderPlan,
 ) -> Result<ProviderRouter, AppError> {
-    build_provider_router(ctx, configs, progress_sink, plan).await
+    let router = build_provider_router(ctx, configs, progress_sink, plan).await?;
+    configs.enable_provider_functions(ctx.provider_context(), &router);
+    Ok(router)
 }
 
 pub(crate) async fn get_read_only_provider_with_ctx(
@@ -5987,7 +5981,11 @@ pub(crate) async fn create_providers_from_configs_with_ctx<S>(
     inputs: &crate::commands::apply::saved_plan::VerifiedSavedPlanProviderInputs<S>,
     plan: &provider_mod::ProviderPlan,
 ) -> Result<ProviderRouter, AppError> {
-    build_provider_router(ctx, inputs.configs(), ProgressSink::Human, plan).await
+    let router = build_provider_router(ctx, inputs.configs(), ProgressSink::Human, plan).await?;
+    inputs
+        .configs()
+        .enable_provider_functions(ctx.provider_context(), &router);
+    Ok(router)
 }
 
 /// Reproduce plan-time normalization using verified recorded configuration.
@@ -7216,12 +7214,13 @@ impl<E> ExpandedCanonicalResources<E> {
 
     async fn prepare_desired_side_for_plan(
         &mut self,
-        provider_configs: &[ExpandedProviderConfig],
+        provider_configs: &ResolvedProviderConfigs,
         normalizer: &dyn HostNormalizer,
         schemas: &SchemaRegistry,
-    ) -> carina_core::provider::HostResult<()> {
+        context: &ProviderContext,
+    ) -> Result<(), AppError> {
         self.resources
-            .prepare_desired_side_for_plan(provider_configs, normalizer, schemas)
+            .prepare_desired_side_for_plan(provider_configs, normalizer, schemas, context)
             .await
     }
 }
@@ -8977,6 +8976,7 @@ async fn create_plan_from_parsed_with_upstream_with_ctx_inner<
     // create-only matching needs each owning instance's comparison scope.
     let provider =
         build_provider_router(ctx, provider_configs, progress_sink, provider_plan).await?;
+    provider_configs.enable_provider_functions(ctx.provider_context(), &provider);
     let expansion_prelude = DeferredForExpansionPrelude::new(
         &canonical_resources,
         &resolved_state_block_targets.removed_from,

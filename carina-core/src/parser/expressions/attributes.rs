@@ -100,7 +100,7 @@ pub(crate) fn evaluate(
                     .collect::<Result<Vec<_>, _>>()?;
                 let args = arguments_authority.lower(args)?;
                 return Ok(ParsedSinkValue::Ready(Value::Deferred(
-                    DeferredValue::Secret(position.provider_call(
+                    DeferredValue::ProviderFunction(position.provider_call(
                         instance.to_owned(),
                         function.to_owned(),
                         args,

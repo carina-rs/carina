@@ -1740,11 +1740,6 @@ impl CustomTypeResolver for ProviderCustomTypes {
     }
 }
 
-/// The temporary execution gate for provider function payloads until protocol support lands.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
-#[error("provider functions are not supported yet")]
-pub struct ProviderFunctionsNotSupported;
-
 /// One configuration declaration retains its validated schema and agreed descriptions.
 ///
 /// ```compile_fail,E0308
@@ -1795,6 +1790,7 @@ pub enum CredentialDefaultsError {
 /// from provider crates while being callable during parsing.
 #[derive(Clone)]
 pub struct ProviderContext {
+    pub function_runtime: crate::resource::ProviderFunctionContext,
     /// Owned environment for the `env()` built-in function.
     pub environment: crate::EnvironmentSnapshot,
     /// The catalog is unloaded, fully loaded, or partial with explicit failed owners.
@@ -1810,6 +1806,7 @@ pub struct ProviderContext {
 impl ProviderContext {
     pub fn new(environment: crate::EnvironmentSnapshot) -> Self {
         Self {
+            function_runtime: Default::default(),
             environment,
             custom_types: ProviderCustomTypes::default(),
             resource_types: HashSet::new(),

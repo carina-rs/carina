@@ -191,6 +191,57 @@ pub struct ProviderSchemaCache {
     custom_type_dispatch: carina_core::provider::CustomTypeDispatchTable,
 }
 
+/// The export registers every returned string before releasing the result to
+/// the host, including a malformed collection result that the host must reject.
+pub fn register_function_result(
+    diagnostics: &ProviderDiagnostics,
+    value: &types::Value,
+) -> Result<(), Box<ProviderError>> {
+    match value {
+        types::Value::String(value) => {
+            diagnostics
+                .register_secret(protected_material::SecretMaterial::new(value.clone()))
+                .map_err(|_| ProviderError::internal("function result protection failed"))?;
+        }
+        types::Value::StringList(values) => {
+            for value in values {
+                diagnostics
+                    .register_secret(protected_material::SecretMaterial::new(value.clone()))
+                    .map_err(|_| ProviderError::internal("function result protection failed"))?;
+            }
+        }
+        types::Value::List(values) => {
+            for value in values {
+                register_function_result(diagnostics, value)?;
+            }
+        }
+        types::Value::Map(values) => {
+            for (key, value) in values {
+                diagnostics
+                    .register_secret(protected_material::SecretMaterial::new(key.clone()))
+                    .map_err(|_| ProviderError::internal("function result protection failed"))?;
+                register_function_result(diagnostics, value)?;
+            }
+        }
+        types::Value::Int(value) => {
+            diagnostics
+                .register_secret(protected_material::SecretMaterial::new(value.to_string()))
+                .map_err(|_| ProviderError::internal("function result protection failed"))?;
+        }
+        types::Value::Float(value) => {
+            diagnostics
+                .register_secret(protected_material::SecretMaterial::new(value.to_string()))
+                .map_err(|_| ProviderError::internal("function result protection failed"))?;
+        }
+        types::Value::Bool(value) => {
+            diagnostics
+                .register_secret(protected_material::SecretMaterial::new(value.to_string()))
+                .map_err(|_| ProviderError::internal("function result protection failed"))?;
+        }
+    }
+    Ok(())
+}
+
 impl ProviderSchemaCache {
     pub fn from_provider<P: CarinaProvider + ?Sized>(
         provider: &P,
@@ -199,11 +250,12 @@ impl ProviderSchemaCache {
         let config = provider.provider_config_attribute_types();
         let reference_forms = provider.reference_forms();
         let assignability_edges = provider.assignability_edges();
-        let witness = ValidatedProviderSchemaWitness::new(
+        let witness = ValidatedProviderSchemaWitness::new_with_functions(
             resources,
             config,
             reference_forms,
             assignability_edges,
+            provider.functions(),
         )?;
         let custom_type_dispatch =
             carina_core::provider::CustomTypeDispatchTable::from_provider_schema(&witness);
@@ -1229,6 +1281,23 @@ pub trait CarinaProvider {
 
     /// Return all resource schemas this provider supports.
     fn schemas(&self) -> Vec<ValidatedResourceSchema>;
+
+    /// Declare read-only secret functions. The cache admits these with schemas.
+    fn functions(&self) -> Vec<carina_core::schema::FunctionDeclaration> {
+        Vec::new()
+    }
+
+    /// Dispatch only names and arguments admitted by the cached declaration.
+    /// Errors must never contain argument or result material.
+    fn call_function(
+        &self,
+        name: &str,
+        _args: Vec<types::Value>,
+    ) -> Result<types::Value, ProviderError> {
+        Err(ProviderError::invalid_input(format!(
+            "provider declares no function named '{name}'"
+        )))
+    }
 
     /// Return provider-wide reference forms keyed by refined String identity.
     /// Resource schemas, config, and this table are admitted together before

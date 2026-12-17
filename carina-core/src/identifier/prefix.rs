@@ -739,6 +739,7 @@ pub(crate) struct CanonicalSchemaInputs<
     B: BindingAddress,
 > {
     pub is_module_definition: bool,
+    pub syntax: &'f crate::parser::SyntaxInventory<B>,
     pub resources: Vec<CanonicalSchemaResource<'f, P, T, B>>,
 }
 
@@ -841,6 +842,7 @@ where
     }
     Ok(CanonicalSchemaInputs {
         is_module_definition: crate::validation::is_module_definition(file),
+        syntax: file.parser_binding_metadata.syntax(),
         resources,
     })
 }
@@ -1074,6 +1076,7 @@ pub struct CanonicalAnalysisTree<'f, X, D, B: BindingAddress>
 where
     D: DeferredForPhaseTraversal<ParserPlaceholder, ParserPlaceholder, B>,
 {
+    syntax: &'f crate::parser::SyntaxInventory<B>,
     resources: Vec<CanonicalItem<'f, X, D, B>>,
     top_level_resource_count: usize,
 }
@@ -1081,6 +1084,10 @@ impl<'f, X, D, B: BindingAddress> CanonicalAnalysisTree<'f, X, D, B>
 where
     D: DeferredForPhaseTraversal<ParserPlaceholder, ParserPlaceholder, B>,
 {
+    pub fn syntax(&self) -> &'f crate::parser::SyntaxInventory<B> {
+        self.syntax
+    }
+
     pub fn resources(&self) -> impl Iterator<Item = &CanonicalResource<'f, X, D, B>> {
         self.resources.iter().filter_map(|item| match item {
             CanonicalItem::Bound(resource) => Some(resource),
@@ -1247,6 +1254,7 @@ where
             })
             .collect::<Result<Vec<_>, AnalysisTreeError>>()?;
         Ok(CanonicalAnalysisTree {
+            syntax: file.parser_binding_metadata.syntax(),
             resources,
             top_level_resource_count,
         })

@@ -68,7 +68,7 @@ impl ScalarInput<'_, Transform> {
 /// Provider invocations are opaque protected state, never substitution inputs.
 pub(super) enum LeafInput<'v, M: WalkMode, P: ValueKind + 'v, B: BindingAddress> {
     Value(ValueLeafInput<'v, M, P, B>),
-    ProviderCall(M::Input<'v, SecretPayload<P, B>>),
+    ProviderCall(M::Input<'v, crate::resource::ProviderFunctionCall>),
 }
 impl<M: WalkMode, P: ValueKind, B: BindingAddress> LeafInput<'_, M, P, B> {
     pub(super) fn kind(&self) -> LeafKind {
@@ -94,7 +94,7 @@ impl<P: ValueKind, B: BindingAddress> LeafInput<'_, Transform, P, B> {
     pub(super) fn into_value(self) -> Value<P, B> {
         match self {
             Self::Value(value) => value.into_value(),
-            Self::ProviderCall(payload) => Value::Deferred(DeferredValue::Secret(payload)),
+            Self::ProviderCall(call) => Value::Deferred(DeferredValue::ProviderFunction(call)),
         }
     }
 }
@@ -303,6 +303,21 @@ macro_rules! dispatch_variants {
             Value::Deferred(DeferredValue::BindingRef { binding }) => leaf!(BindingRef, binding),
             Value::Deferred(DeferredValue::Unknown(reason)) => leaf!(Unknown, reason),
             Value::Deferred(DeferredValue::Placeholder(slot)) => leaf!(Placeholder, slot),
+            Value::Deferred(DeferredValue::ProviderFunction(call)) => {
+                let protected = $at.protected();
+                $algebra
+                    .secret(
+                        &SecretAt {
+                            at: protected.clone(),
+                        },
+                        SecretChild::<$mode, $p, $b> {
+                            input: super::SecretChildInput::ProviderCall(call),
+                            at: protected.secret_child(),
+                        },
+                    )
+                    .step
+                    .result
+            }
             Value::Deferred(DeferredValue::Secret(payload)) => {
                 let protected = $at.protected();
                 $algebra
@@ -311,7 +326,7 @@ macro_rules! dispatch_variants {
                             at: protected.clone(),
                         },
                         SecretChild::<$mode, $p, $b> {
-                            payload,
+                            input: super::SecretChildInput::Payload(payload),
                             at: protected.secret_child(),
                         },
                     )

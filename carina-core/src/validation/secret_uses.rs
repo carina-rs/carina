@@ -406,6 +406,9 @@ impl<B: BindingAddress> crate::parser::SyntaxInventory<B> {
         }
         let mut findings = self.judge_failed_parse().findings;
         findings.extend(self.judge_provider_functions());
+        if let SecretUseSchemaSource::Available(schemas) = schemas {
+            findings.extend(self.judge_provider_declarations(types, schemas));
+        }
         if let Some(types) = types {
             let collections = types.collection_node_ids();
             findings.extend(

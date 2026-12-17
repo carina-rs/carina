@@ -153,8 +153,8 @@ pub use config::{
     CredentialDefaultsError, CustomTypeResolver, CustomTypeValidationError,
     CustomTypeValidationTarget, CustomTypeValidatorFn, IdentifiedCustomTypeDeclaration,
     LoadedProviderContext, NonEmptySchemaTypeOwners, OwnedTypeIdentity, ProviderConfigDeclaration,
-    ProviderContext, ProviderCustomTypes, ProviderFunctionsNotSupported, ResolvedSchemaType,
-    SchemaTypeOwner, unavailable_provider_kinds, validate_custom_type_value,
+    ProviderContext, ProviderCustomTypes, ResolvedSchemaType, SchemaTypeOwner,
+    unavailable_provider_kinds, validate_custom_type_value,
 };
 #[cfg(test)]
 pub(crate) use config::{fixture_custom_type_rejection, fixture_invalid_custom_type_value};
@@ -311,3 +311,5 @@ pub(crate) fn observed_expression_for_test(expression: &str) -> crate::resource:
         .into_expanded()
         .unwrap()
 }
+
+pub use crate::resource::ProviderFunctionFailure;

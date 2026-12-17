@@ -471,24 +471,36 @@ impl<E> CanonicalResourcePair<E> {
     /// evaluated resources and data sources.
     pub async fn prepare_desired_side_for_plan(
         &mut self,
-        provider_configs: &[carina_core::parser::ProviderConfig<
-            NoPlaceholder,
-            AbsoluteBindingAddress,
-        >],
+        provider_configs: &carina_core::parser::ResolvedProviderConfigs,
         normalizer: &dyn carina_core::provider::HostNormalizer,
         schemas: &carina_core::schema::SchemaRegistry,
-    ) -> carina_core::provider::HostResult<()> {
+        context: &carina_core::parser::ProviderContext,
+    ) -> Result<(), crate::error::AppError> {
+        provider_configs.resolve_desired_functions(
+            self.parsed
+                .resources
+                .iter_mut()
+                .flat_map(|resource| resource.attributes.values_mut())
+                .chain(
+                    self.parsed
+                        .data_sources
+                        .iter_mut()
+                        .flat_map(|source| source.attributes.values_mut()),
+                ),
+            context,
+        )?;
         carina_core::value::canonicalize_data_sources_with_schemas(
             &mut self.parsed.data_sources,
             schemas,
         )?;
         carina_core::executor::normalized::apply_host_desired_normalization_slice(
             &mut self.parsed.resources,
-            provider_configs,
+            provider_configs.as_provider_configs(),
             normalizer,
             schemas,
         )
         .await
+        .map_err(crate::error::AppError::Provider)
     }
 
     fn resources_for_build(&self) -> Result<(Vec<Resource>, Vec<Resource>), String> {

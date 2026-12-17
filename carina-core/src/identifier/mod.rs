@@ -311,15 +311,16 @@ fn value_has_authored_plan_time_expression<P: PlaceholderKind, B: BindingAddress
         // Main retained secret(<ref>) as a FunctionCall until resolution. Its
         // authored reference expression was complete, while literal secrets
         // remained opaque. Keep that addressing rule at the intrinsic arm.
-        Value::Deferred(DeferredValue::Secret(payload)) => match payload.value() {
-            Ok(content) => content.visit(|value| {
+        Value::Deferred(DeferredValue::Secret(payload)) => {
+            let content = payload.value();
+            content.visit(|value| {
                 secret_has_reference_expression(value)
                     && value_has_authored_plan_time_expression(value)
-            }),
-            Err(crate::resource::PendingProviderCall) => false,
-        },
+            })
+        }
         Value::Deferred(
             DeferredValue::Unavailable { .. }
+            | DeferredValue::ProviderFunction(_)
             | DeferredValue::Unknown(_)
             | DeferredValue::Placeholder(_),
         ) => false,
@@ -1976,6 +1977,8 @@ fn deterministic_value_string<P: crate::resource::ValueKind, B: BindingAddress>(
     value: &Value<P, B>,
 ) -> String {
     match value {
+        Value::Deferred(DeferredValue::ProviderFunction(call)) => call.identity_label(),
+
         Value::Deferred(DeferredValue::ModuleIf(deferred)) => format!(
             "ModuleIf({}, {}, {})",
             deterministic_value_string(deferred.condition().value()),
@@ -2069,9 +2072,9 @@ fn deterministic_value_string<P: crate::resource::ValueKind, B: BindingAddress>(
             deterministic_value_string(access.base()),
             access.step().to_plaintext_dot_string()
         ),
-        Value::Deferred(DeferredValue::Secret(inner)) => match inner.value() {
-            Err(crate::resource::PendingProviderCall) => "PendingProviderCall".into(),
-            Ok(content) => content
+        Value::Deferred(DeferredValue::Secret(inner)) => {
+            let content = inner.value();
+            content
                 .try_project_plaintext(|value| {
                     let material = if secret_has_reference_expression(value) {
                         format!(
@@ -2083,8 +2086,8 @@ fn deterministic_value_string<P: crate::resource::ValueKind, B: BindingAddress>(
                     };
                     Ok::<_, std::convert::Infallible>(material)
                 })
-                .unwrap(),
-        },
+                .unwrap()
+        }
         Value::Deferred(DeferredValue::Unknown(reason)) => {
             use crate::resource::ApplyTimeUnknown;
             // Variant labels feed identity hashes; keep them stable across Rust renames.
@@ -3975,7 +3978,6 @@ fn resolve_deferred_create_only_value(
         | Err(
             crate::resolver::ResolutionError::Message(_)
             | crate::resolver::ResolutionError::SecretInPublicPosition(_)
-            | crate::resolver::ResolutionError::PendingProviderCall(_)
             | crate::resolver::ResolutionError::ProviderFunction(_)
             | crate::resolver::ResolutionError::CollectionPayload(_)
             | crate::resolver::ResolutionError::MissingUpstreamExport { .. }

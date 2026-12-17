@@ -83,6 +83,7 @@ fn value_depends_on_module_output<'a>(
     let mut pending = vec![value];
     while let Some(value) = pending.pop() {
         match value {
+            Value::Deferred(DeferredValue::ProviderFunction(_)) => {}
             Value::Deferred(DeferredValue::ModuleIf(deferred)) => {
                 pending.extend(deferred.values().into_iter().rev());
             }
@@ -124,10 +125,7 @@ fn value_depends_on_module_output<'a>(
             }
             Value::Deferred(DeferredValue::Access(access)) => pending.push(access.base()),
             Value::Deferred(DeferredValue::Secret(inner)) => {
-                let content = match inner.value() {
-                    Ok(content) => content,
-                    Err(carina_core::resource::PendingProviderCall) => continue,
-                };
+                let content = inner.value();
                 content.visit(|value| pending.push(value));
             }
             Value::Deferred(DeferredValue::Coalesce { value, default }) => {
@@ -220,6 +218,7 @@ impl<'a> ContextFreeValue<'a> {
     fn new(value: &'a Value) -> Option<Self> {
         fn is_context_free(value: &Value) -> bool {
             match value {
+                Value::Deferred(DeferredValue::ProviderFunction(_)) => false,
                 Value::Concrete(ConcreteValue::String(_))
                 | Value::Concrete(ConcreteValue::CanonicalEnum(_))
                 | Value::Concrete(ConcreteValue::Int(_))
@@ -251,7 +250,7 @@ impl<'a> ContextFreeValue<'a> {
                     matches!(part, carina_core::resource::InterpolationPart::Literal(_))
                         || matches!(part, carina_core::resource::InterpolationPart::Expr(value) if is_context_free(value))
                 }),
-                Value::Deferred(DeferredValue::Secret(inner)) => match inner.value() { Ok(content) => content.visit(is_context_free), Err(carina_core::resource::PendingProviderCall) => false },
+                Value::Deferred(DeferredValue::Secret(inner)) => { let content = inner.value(); content.visit(is_context_free) },
                 Value::Deferred(DeferredValue::Coalesce { value, default }) => {
                     is_context_free(value) && is_context_free(default)
                 }
@@ -376,12 +375,10 @@ fn contains_matching_function_call(value: &Value, matches_name: &impl Fn(&str) -
                     if contains_matching_function_call(value, matches_name)
             )
         }),
-        Value::Deferred(DeferredValue::Secret(inner)) => match inner.value() {
-            Ok(content) => {
-                content.visit(|value| contains_matching_function_call(value, matches_name))
-            }
-            Err(carina_core::resource::PendingProviderCall) => false,
-        },
+        Value::Deferred(DeferredValue::Secret(inner)) => {
+            let content = inner.value();
+            content.visit(|value| contains_matching_function_call(value, matches_name))
+        }
         Value::Deferred(DeferredValue::Coalesce { value, default }) => {
             contains_matching_function_call(value, matches_name)
                 || contains_matching_function_call(default, matches_name)

@@ -1083,6 +1083,7 @@ fn binding_value_assignable_to_enum<B: BindingAddress>(
             }
             | crate::resource::DeferredValue::Access(_)
             | crate::resource::DeferredValue::Secret(_)
+            | crate::resource::DeferredValue::ProviderFunction(_)
             | crate::resource::DeferredValue::Unknown(_)
             | crate::resource::DeferredValue::Placeholder(_),
         ) => crate::schema::validate_attr_with_defs(
@@ -1357,6 +1358,7 @@ fn deferred_value_mismatch<B: BindingAddress>(
             }
             | crate::resource::DeferredValue::Access(_)
             | crate::resource::DeferredValue::Secret(_)
+            | crate::resource::DeferredValue::ProviderFunction(_)
             | crate::resource::DeferredValue::Unknown(_)
             | crate::resource::DeferredValue::Placeholder(_),
         ) => check_deferred_access_type(value, target, expression, bindings)
@@ -2658,7 +2660,10 @@ fn visit_refs_with_sink_inner<'a, P: PlaceholderKind, B: BindingAddress>(
         | GenericValue::Concrete(crate::resource::ConcreteValue::Bool(_))
         | GenericValue::Concrete(crate::resource::ConcreteValue::Duration(_))
         | GenericValue::Concrete(crate::resource::ConcreteValue::StringList(_))
-        | GenericValue::Deferred(crate::resource::DeferredValue::Unknown(_)) => {}
+        | GenericValue::Deferred(
+            crate::resource::DeferredValue::ProviderFunction(_)
+            | crate::resource::DeferredValue::Unknown(_),
+        ) => {}
         crate::resource::Value::Reference(never) => {
             match *<P as crate::resource::ValueKind>::no_reference_payload::<B>(never) {}
         }
@@ -3016,11 +3021,11 @@ fn visit_computed_accesses_with_sink<'a, B: BindingAddress, E: InsideSecret>(
         }
         GenericValue::Deferred(DeferredValue::Secret(inner)) => {
             findings.extend(
-                match inner.value() {
-                    Ok(content) => content.try_inspect(|value| {
+                {
+                    let content = inner.value();
+                    content.try_inspect(|value| {
                         Err::<(), _>(visit_computed_accesses_with_sink(value, sink, f))
-                    }),
-                    Err(crate::resource::PendingProviderCall) => Ok(()),
+                    })
                 }
                 .err()
                 .into_iter()
@@ -3053,6 +3058,7 @@ fn visit_computed_accesses_with_sink<'a, B: BindingAddress, E: InsideSecret>(
         | GenericValue::Deferred(
             DeferredValue::ResourceRef { .. }
             | DeferredValue::BindingRef { .. }
+            | DeferredValue::ProviderFunction(_)
             | DeferredValue::Unknown(_)
             | DeferredValue::Placeholder(_),
         ) => {}
@@ -3385,11 +3391,11 @@ fn prove_integer_operand<B: BindingAddress>(
         }
         GenericValue::Deferred(crate::resource::DeferredValue::Secret(inner)) => {
             return {
-                match inner.value() {
-                    Ok(content) => content.try_inspect(|secret_value| {
+                {
+                    let content = inner.value();
+                    content.try_inspect(|secret_value| {
                         prove_integer_operand(secret_value, expression, side, report, binding_index)
-                    }),
-                    Err(crate::resource::PendingProviderCall) => Ok(()),
+                    })
                 }
             };
         }
@@ -3433,6 +3439,7 @@ fn prove_integer_operand<B: BindingAddress>(
             | crate::resource::DeferredValue::Unavailable { .. }
             | crate::resource::DeferredValue::ResolvedFunctionCall { .. }
             | crate::resource::DeferredValue::Access(_)
+            | crate::resource::DeferredValue::ProviderFunction(_)
             | crate::resource::DeferredValue::Unknown(_),
         ) => None,
         crate::resource::Value::Reference(never) | crate::resource::Value::Conversion(never) => {
@@ -4848,8 +4855,9 @@ mod user_function_refs {
                 }
             }
             crate::resource::Value::Deferred(crate::resource::DeferredValue::Secret(inner)) => {
-                let result = match inner.value() {
-                    Ok(content) => content.try_inspect(|value| {
+                let result = {
+                    let content = inner.value();
+                    content.try_inspect(|value| {
                         let mut local = Vec::new();
                         check_function_calls(
                             value,
@@ -4860,8 +4868,7 @@ mod user_function_refs {
                             &mut local,
                         );
                         Err::<(), _>(local)
-                    }),
-                    Err(crate::resource::PendingProviderCall) => Ok(()),
+                    })
                 };
                 errors.extend(result.err().into_iter().flatten());
             }
@@ -4930,7 +4937,10 @@ mod user_function_refs {
             | crate::resource::Value::Deferred(crate::resource::DeferredValue::BindingRef {
                 ..
             })
-            | crate::resource::Value::Deferred(crate::resource::DeferredValue::Unknown(_))
+            | crate::resource::Value::Deferred(
+                crate::resource::DeferredValue::ProviderFunction(_)
+                | crate::resource::DeferredValue::Unknown(_),
+            )
             | crate::resource::Value::Deferred(crate::resource::DeferredValue::Placeholder(_)) => {}
             crate::resource::Value::Reference(never)
             | crate::resource::Value::Conversion(never) => match *never {},
@@ -5375,18 +5385,26 @@ pub fn validate_anonymous_resource_schemas<'a, P: PlaceholderKind + 'a, B: Bindi
     registry: &SchemaRegistry,
     known_providers: &HashSet<String>,
 ) -> Vec<AnonymousResourceSchemaError> {
-    group_anonymous_resource_schema_errors(
-        resources.into_iter().filter_map(|resource| {
-            anonymous_resource_schema_key(resource, registry, known_providers)
-        }),
-    )
+    group_anonymous_resource_schema_errors(resources.into_iter().filter_map(|resource| {
+        anonymous_resource_schema_key(
+            resource,
+            registry,
+            known_providers,
+            registry.provider_name_kind(&resource.id.provider, &resource.id.resource_type),
+        )
+    }))
 }
 
 fn anonymous_resource_schema_key<P: PlaceholderKind, B: BindingAddress>(
     resource: &GenericResource<ModuleSource, P, B>,
     registry: &SchemaRegistry,
     known_providers: &HashSet<String>,
+    name_kind: crate::schema::ProviderNameKind,
 ) -> Option<AnonymousResourceSchemaKey> {
+    match name_kind {
+        crate::schema::ProviderNameKind::Function => return None,
+        crate::schema::ProviderNameKind::Resource | crate::schema::ProviderNameKind::Unknown => {}
+    }
     (resource.binding.is_none()
         && resource.id.identity_str().is_none()
         && registry.get_for(resource).is_none()
@@ -5761,6 +5779,14 @@ fn validate_resource_values<P: PlaceholderKind, B: BindingAddress>(
             let provider = id.provider.as_str();
             let resource_type = id.resource_type.as_str();
 
+            match context.registry.provider_name_kind(provider, resource_type) {
+                // The retained-syntax judgement owns the located wrong-role
+                // finding. This declaration is known, so it is not missing.
+                crate::schema::ProviderNameKind::Function => return,
+                crate::schema::ProviderNameKind::Resource
+                | crate::schema::ProviderNameKind::Unknown => {}
+            }
+
             // No matching-kind entry. Skip if provider is not loaded —
             // schemas are simply not available, not a configuration error.
             if !provider.is_empty() && !context.known_providers.contains(provider) {
@@ -5885,10 +5911,28 @@ fn resource_values_report<P: PlaceholderKind, T: PlaceholderKind, B: BindingAddr
                 .iter()
                 .filter_map(|resource| match resource {
                     CanonicalSchemaResource::Resource(resource, _) => {
-                        anonymous_resource_schema_key(resource, registry, known_providers)
+                        anonymous_resource_schema_key(
+                            resource,
+                            registry,
+                            known_providers,
+                            inputs.syntax.provider_name_kind(
+                                registry,
+                                &resource.id.provider,
+                                &resource.id.resource_type,
+                            ),
+                        )
                     }
                     CanonicalSchemaResource::Deferred(resource, _) => {
-                        anonymous_resource_schema_key(resource, registry, known_providers)
+                        anonymous_resource_schema_key(
+                            resource,
+                            registry,
+                            known_providers,
+                            inputs.syntax.provider_name_kind(
+                                registry,
+                                &resource.id.provider,
+                                &resource.id.resource_type,
+                            ),
+                        )
                     }
                     CanonicalSchemaResource::DataSource(_, _) => None,
                 }),
@@ -10576,6 +10620,10 @@ pub(crate) fn module_call_label<B: BindingAddress>(
 
 fn module_call_value_is_context_free(value: &Value) -> bool {
     match value {
+        crate::resource::Value::Deferred(crate::resource::DeferredValue::ProviderFunction(_)) => {
+            false
+        }
+
         crate::resource::Value::Deferred(crate::resource::DeferredValue::ModuleIf(_)) => false,
         crate::resource::Value::Concrete(crate::resource::ConcreteValue::String(_string)) => true,
         crate::resource::Value::Concrete(crate::resource::ConcreteValue::CanonicalEnum(
@@ -10638,10 +10686,8 @@ fn module_call_value_is_context_free(value: &Value) -> bool {
             })
         }
         crate::resource::Value::Deferred(crate::resource::DeferredValue::Secret(inner)) => {
-            match inner.value() {
-                Ok(content) => content.visit(module_call_value_is_context_free),
-                Err(crate::resource::PendingProviderCall) => false,
-            }
+            let content = inner.value();
+            content.visit(module_call_value_is_context_free)
         }
         crate::resource::Value::Deferred(crate::resource::DeferredValue::Coalesce {
             value,
@@ -11265,6 +11311,7 @@ fn attribute_value_findings_from<S: ExportSource, P: PlaceholderKind, B: Binding
                             | crate::resource::DeferredValue::ResolvedFunctionCall { .. }
                             | crate::resource::DeferredValue::Interpolation(_)
                             | crate::resource::DeferredValue::Secret(_)
+                            | crate::resource::DeferredValue::ProviderFunction(_)
                             | crate::resource::DeferredValue::Unknown(_)
                             | crate::resource::DeferredValue::Coalesce { .. }
                             | crate::resource::DeferredValue::ModuleIf(_)

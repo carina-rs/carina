@@ -1030,13 +1030,7 @@ fn check_protected_value<'s, P: PlaceholderKind, B: BindingAddress>(
     let Value::Deferred(DeferredValue::Secret(inner)) = value else {
         return check(value);
     };
-    let content = match inner.value() {
-        Ok(content) => content,
-        // No provider return declaration or value exists yet.
-        Err(crate::resource::PendingProviderCall) => {
-            return deferred_provider_check(expected, value);
-        }
-    };
+    let content = inner.value();
     let checked = content.try_project_plaintext(|value| {
         match check_protected_value(expected, value, check) {
             Mismatch(_) => Err(()),
@@ -1311,6 +1305,7 @@ fn check_constraint_value<'s, P: PlaceholderKind, B: BindingAddress>(
             DeferredValue::FunctionCall { .. }
             | DeferredValue::ResolvedFunctionCall { .. }
             | DeferredValue::Unavailable { .. }
+            | DeferredValue::ProviderFunction(_)
             | DeferredValue::Unknown(_)
             | DeferredValue::Placeholder(_),
         ) => return Assignable,
@@ -1665,7 +1660,9 @@ pub(crate) fn value_kind_name<P: PlaceholderKind, B: BindingAddress>(
         Value::Deferred(DeferredValue::ModuleIf(_)) => "conditional value",
         Value::Deferred(DeferredValue::IntegerArithmetic(_)) => "Int",
         Value::Deferred(DeferredValue::Secret(_)) => "secret value",
-        Value::Deferred(DeferredValue::Unknown(_)) => "unknown value",
+        Value::Deferred(DeferredValue::ProviderFunction(_) | DeferredValue::Unknown(_)) => {
+            "unknown value"
+        }
         Value::Deferred(DeferredValue::Placeholder(_)) => "module argument value",
         crate::resource::Value::Reference(never) => {
             match *<P as crate::resource::ValueKind>::no_reference_payload::<B>(never) {}

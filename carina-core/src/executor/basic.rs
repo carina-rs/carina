@@ -454,6 +454,7 @@ fn unresolved_attribute_diagnostic(
     bindings: &ResolvedBindings,
 ) -> Option<ReportedError> {
     match value {
+        Value::Deferred(DeferredValue::ProviderFunction(_)) => None,
         Value::Concrete(ConcreteValue::List(items)) => items
             .iter()
             .find_map(|item| unresolved_attribute_diagnostic(item, attribute_key, bindings)),
@@ -462,7 +463,6 @@ fn unresolved_attribute_diagnostic(
             .find_map(|item| unresolved_attribute_diagnostic(item, attribute_key, bindings)),
         Value::Deferred(DeferredValue::Secret(inner)) => inner
             .value()
-            .ok()?
             .try_inspect(|value| {
                 match unresolved_attribute_diagnostic(value, attribute_key, bindings) {
                     Some(error) => Err(error),
@@ -731,7 +731,7 @@ fn collect_unresolved_bindings<'a>(
             collect_unresolved_bindings(expression.lhs(), scope, out);
             collect_unresolved_bindings(expression.rhs(), scope, out);
         }
-        Value::Deferred(DeferredValue::Unknown(_)) => {}
+        Value::Deferred(DeferredValue::ProviderFunction(_) | DeferredValue::Unknown(_)) => {}
         Value::Deferred(DeferredValue::Placeholder(never)) => match *never {},
         Value::Concrete(ConcreteValue::List(items)) => {
             for v in items {

@@ -53,7 +53,7 @@ pub enum ParseFailureKind {
     Syntax,
     UnterminatedHeredoc,
     InvalidExpression,
-    ProviderFunction(super::ProviderFunctionsNotSupported),
+    ProviderFunction(super::ProviderFunctionFailure),
     SecretPositions(crate::validation::secret_uses::SecretUseReport),
     ProviderArguments(crate::validation::secret_uses::SecretUseReport),
 }
@@ -66,7 +66,7 @@ pub struct ProtectedParseFailure {
 }
 impl ProtectedParseFailure {
     pub(super) fn provider_function(
-        error: super::ProviderFunctionsNotSupported,
+        error: super::ProviderFunctionFailure,
         range: ParseWarningSpan,
     ) -> Self {
         Self {
@@ -75,16 +75,13 @@ impl ProtectedParseFailure {
         }
     }
 
-    pub(super) fn with_provider_function(
-        self,
-        error: super::ProviderFunctionsNotSupported,
-    ) -> Self {
+    pub(super) fn with_provider_function(self, error: super::ProviderFunctionFailure) -> Self {
         Self::provider_function(error, self.range)
     }
 
-    pub(crate) fn provider_function_error(&self) -> Option<super::ProviderFunctionsNotSupported> {
+    pub(crate) fn provider_function_error(&self) -> Option<super::ProviderFunctionFailure> {
         match self.kind() {
-            ParseFailureKind::ProviderFunction(error) => Some(*error),
+            ParseFailureKind::ProviderFunction(error) => Some(error.clone()),
             ParseFailureKind::Syntax
             | ParseFailureKind::UnterminatedHeredoc
             | ParseFailureKind::InvalidExpression
@@ -216,7 +213,9 @@ mod tests {
     fn protected_provider_function_failure_retains_only_the_reason_and_coordinates() {
         use std::error::Error;
         {
-            let error = super::super::ProviderFunctionsNotSupported;
+            let error = super::super::ProviderFunctionFailure::from(
+                crate::provider::HostError::internal("provider function failed"),
+            );
             let message = error.to_string();
             let range = ParseWarningSpan {
                 start_line: 3,
@@ -224,7 +223,7 @@ mod tests {
                 end_line: 3,
                 end_column: 29,
             };
-            let failure = ProtectedParseFailure::provider_function(error, range.clone());
+            let failure = ProtectedParseFailure::provider_function(error.clone(), range.clone());
             assert_eq!(failure.provider_function_error(), Some(error));
             assert_eq!(failure.to_string(), message);
             assert_eq!(failure.range(), &range);

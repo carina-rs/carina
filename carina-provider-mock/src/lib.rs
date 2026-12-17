@@ -796,16 +796,18 @@ pub fn generated_attribute(
 
 /// Aggregate schema witness exposed by Carina's built-in mock provider.
 pub fn builtin_schema_witness() -> ValidatedProviderSchemaWitness {
-    ValidatedProviderSchemaWitness::new(
+    ValidatedProviderSchemaWitness::new_with_functions(
         builtin_schemas(),
         ValidatedConfigSchema::default(),
         Default::default(),
         Vec::new(),
+        function_declarations(),
     )
     .expect("built-in mock schemas form a valid provider-wide witness")
 }
 
 pub struct MockProvider {
+    function_instance: String,
     behavior: MockBehavior,
     scope: MockScope,
     telemetry: Arc<scope::UpdateTelemetry>,
@@ -830,6 +832,7 @@ impl ConfiguredBuiltinMock {
     }
     pub fn create_provider(&self) -> MockProvider {
         MockProvider {
+            function_instance: "mock".into(),
             behavior: self.behavior.clone(),
             scope: self.scope.clone(),
             telemetry: self.telemetry.clone(),
@@ -864,10 +867,11 @@ impl carina_core::provider::ProviderFactory for ConfiguredBuiltinMock {
     }
     fn create_provider(
         &self,
-        _: &carina_core::provider::ProviderSession,
+        session: &carina_core::provider::ProviderSession,
         _: carina_core::provider::InitializeOutcomeMint,
     ) -> BoxFuture<'_, ProviderResult<carina_core::provider::ProviderInitialization>> {
-        let provider = self.create_provider();
+        let mut provider = self.create_provider();
+        provider.function_instance = session.binding().unwrap_or("mock").to_owned();
         Box::pin(async move {
             Ok(carina_core::provider::InitializeOutcome::unavailable()
                 .with_provider(Box::new(provider)))
@@ -1842,6 +1846,45 @@ impl ProviderNormalizer for MockNormalizer {
 }
 
 impl Provider for MockProvider {
+    fn call_function(
+        &self,
+        request: carina_core::provider::ProviderFunctionRequest<'_>,
+    ) -> ProviderResult<carina_core::resource::ProviderFunctionOutput> {
+        let name = request.name();
+        let args = request.arguments();
+        if let Some(path) = &self.behavior.observations.operation_log {
+            Self::append_op_log(
+                path.clone(),
+                "call_function",
+                &format!("{}.{}", self.function_instance, name),
+            )
+            .map_err(|error| {
+                ProviderError::internal_caused_by("Failed to append operation log", error)
+            })?;
+        }
+        if self.behavior.function_fail {
+            return Err(ProviderError::internal("intentional mock function failure"));
+        }
+        let value = if let Some(json) = &self.behavior.function_result_json {
+            let value: carina_plugin_sdk::types::Value =
+                serde_json::from_str(json).map_err(|_| {
+                    ProviderError::invalid_input("invalid mock function result control")
+                })?;
+            carina_core::protocol_convert::protocol_to_core_value(&value)
+                .map_err(|_| ProviderError::invalid_input("invalid mock function result control"))?
+        } else {
+            let carina_core::resource::Value::Concrete(
+                carina_core::resource::ConcreteValue::String(ciphertext),
+            ) = &args[0]
+            else {
+                unreachable!("admitted function arguments")
+            };
+            carina_core::resource::Value::Concrete(carina_core::resource::ConcreteValue::String(
+                format!("mock-decrypted:{}", ciphertext.expose_plaintext()).into(),
+            ))
+        };
+        Ok(carina_core::resource::ProviderFunctionOutput::new(value))
+    }
     fn name(&self) -> &str {
         "mock"
     }
@@ -4414,3 +4457,27 @@ mod tests {
 #[cfg(test)]
 #[path = "../../carina-core/tests/support/provider_text.rs"]
 mod provider_text_fixtures;
+
+/// Shared native/WASM mock function declarations.
+pub fn function_declarations() -> Vec<carina_core::schema::FunctionDeclaration> {
+    use carina_core::schema::{AttributeType, FunctionDeclaration, FunctionParameter};
+    ["kms.decrypt", "decrypt"]
+        .into_iter()
+        .map(|name| FunctionDeclaration {
+            name: name.into(),
+            params: vec![
+                FunctionParameter {
+                    name: "ciphertext".into(),
+                    attr_type: AttributeType::string(),
+                    optional: false,
+                },
+                FunctionParameter {
+                    name: "key_id".into(),
+                    attr_type: AttributeType::string(),
+                    optional: true,
+                },
+            ],
+            returns: AttributeType::string(),
+        })
+        .collect()
+}

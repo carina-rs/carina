@@ -60,6 +60,39 @@ fn provider_functions_schema_emits_an_explicit_empty_table() {
 }
 
 #[test]
+fn provider_functions_supplement_retains_the_complete_function_table() {
+    let mut registry = carina_core::schema::SchemaRegistry::new();
+    let declared = admit(envelope(json!([function("kms.decrypt")]))).unwrap();
+    registry
+        .supplement_provider_witness("example", &declared)
+        .unwrap();
+    assert_eq!(
+        registry.functions("example").unwrap()[0].name,
+        "kms.decrypt"
+    );
+    registry
+        .supplement_provider_witness("example", &admit(envelope(json!([]))).unwrap())
+        .unwrap();
+    assert_eq!(
+        registry.functions("example").unwrap()[0].name,
+        "kms.decrypt"
+    );
+}
+
+#[test]
+fn provider_functions_supplement_preserves_an_existing_explicit_empty_table() {
+    let mut registry = carina_core::schema::SchemaRegistry::new();
+    registry
+        .insert_provider_witness("example", &admit(envelope(json!([]))).unwrap())
+        .unwrap();
+    let declared = admit(envelope(json!([function("kms.decrypt")]))).unwrap();
+    registry
+        .supplement_provider_witness("example", &declared)
+        .unwrap();
+    assert!(registry.functions("example").unwrap().is_empty());
+}
+
+#[test]
 fn provider_functions_schema_round_trip_preserves_names_params_optionality_and_returns() {
     let functions = json!([
         function("kms.decrypt"),

@@ -197,8 +197,13 @@ mod tests {
     #[test]
     fn protected_evaluation_preserves_provider_function_failure_and_anchor_ranges() {
         let (error, message) = (
-            super::super::ProviderFunctionsNotSupported,
-            super::super::ProviderFunctionsNotSupported.to_string(),
+            super::super::ProviderFunctionFailure::from(crate::provider::HostError::internal(
+                "provider function failed",
+            )),
+            super::super::ProviderFunctionFailure::from(crate::provider::HostError::internal(
+                "provider function failed",
+            ))
+            .to_string(),
         );
         let failure = protected_evaluation::<()>(
             || {

@@ -32,7 +32,8 @@ mod fixture {
         }
 
         fn schemas() -> String {
-            r#"{"resources":[],"reference_forms":[],"assignability_edges":[]}"#.into()
+            r#"{"resources":[],"reference_forms":[],"assignability_edges":[],"functions":[]}"#
+                .into()
         }
         fn provider_config_attribute_types() -> String {
             "{}".into()

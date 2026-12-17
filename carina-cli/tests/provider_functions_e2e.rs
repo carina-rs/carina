@@ -50,8 +50,11 @@ fn assert_report(fixture: &Fixture, output: &Output) {
                 }
             }
         }
-        Expected::Message(expected) => {
+        Expected::Message(expected) | Expected::SingleMessage(expected) => {
             assert_eq!(output.status.code(), Some(1), "{text}");
+            if matches!(fixture.expected, Expected::SingleMessage(_)) {
+                assert_eq!(errors.len(), 1, "{text}");
+            }
             let finding = errors
                 .iter()
                 .find(|finding| finding["message"].as_str() == Some(expected.as_str()))
@@ -121,6 +124,13 @@ mod provider_functions {
     use super::*;
 
     fixtures::provider_function_cases!(case);
+
+    #[test]
+    fn anonymous_alias_function_block_has_only_its_role_diagnostic() {
+        assert_validate(Fixture::new(Availability::Installed, "us.kms.decrypt { name = 'dst' }\n")
+            .file("aliases.crn", "let us = provider mock {}\n")
+            .reject_resource_when_schema_available("us.kms.decrypt is a function, not a resource type; write it as secret(us.kms.decrypt(...)) in an attribute value", "us"));
+    }
 
     #[test]
     fn row01_row02_anonymous_resource_goal_forms() {
@@ -248,9 +258,7 @@ mod provider_functions {
     }
 
     #[test]
-    fn valid_provider_function_plan_and_apply_fail_with_temporary_message() {
-        // Initialize the built-in mock before adding the new syntax, so this
-        // test isolates the execution gate from init's loading slice.
+    fn valid_provider_function_plan_and_apply_execute_as_secrets() {
         for args in [
             vec!["plan", "."],
             vec!["plan", "--json", "."],
@@ -265,25 +273,29 @@ mod provider_functions {
                 &resource("comment = secret(mock.kms.decrypt('AQID'))"),
             );
             let output = command(&fixture).args(&args).output().unwrap();
+            assert!(
+                output.status.success(),
+                "{args:?}: {}",
+                output_text(&output)
+            );
+            assert!(!output_text(&output).contains("mock-decrypted:AQID"));
+            let operations =
+                std::fs::read_to_string(fixture.path().join("mock-operations.log")).unwrap();
             assert_eq!(
-                output.status.code(),
-                Some(1),
-                "{args:?}: {}",
-                output_text(&output)
+                operations
+                    .lines()
+                    .filter(|line| line.starts_with("call_function "))
+                    .collect::<Vec<_>>(),
+                ["call_function mock.kms.decrypt"]
             );
-            assert!(
-                output_text(&output).contains("provider functions are not supported yet"),
-                "{args:?}: {}",
-                output_text(&output)
+            assert_eq!(
+                fixture.path().join("carina.state.json").exists(),
+                args[0] == "apply"
             );
-            assert!(
-                std::fs::read_to_string(fixture.path().join("mock-operations.log"))
-                    .unwrap_or_default()
-                    .is_empty(),
-                "plan/apply must reject provider calls before provider operations: {args:?}"
+            assert_eq!(
+                fixture.path().join("plan.json").exists(),
+                args.contains(&"--out")
             );
-            assert!(!fixture.path().join("carina.state.json").exists());
-            assert!(!fixture.path().join("plan.json").exists());
         }
     }
 

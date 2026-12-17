@@ -43,10 +43,10 @@ pub(crate) fn contains_comparison_expression(value: &Value) -> bool {
             | ConcreteValue::Duration(_)
             | ConcreteValue::StringList(_),
         ) => false,
-        Value::Deferred(DeferredValue::Secret(inner)) => match inner.value() {
-            Ok(content) => content.visit(contains_comparison_expression),
-            Err(crate::resource::PendingProviderCall) => false,
-        },
+        Value::Deferred(DeferredValue::Secret(inner)) => {
+            let content = inner.value();
+            content.visit(contains_comparison_expression)
+        }
         Value::Deferred(DeferredValue::Placeholder(SnapshotLeaf::RedactedSecret { .. })) => false,
         Value::Deferred(DeferredValue::Placeholder(SnapshotLeaf::Expression(never))) => {
             match *never {}
@@ -62,6 +62,7 @@ pub(crate) fn contains_comparison_expression(value: &Value) -> bool {
             | DeferredValue::Unavailable { .. }
             | DeferredValue::ResolvedFunctionCall { .. }
             | DeferredValue::Access(_)
+            | DeferredValue::ProviderFunction(_)
             | DeferredValue::Unknown(_),
         ) => true,
         crate::resource::Value::Reference(never) | crate::resource::Value::Conversion(never) => {
@@ -905,7 +906,8 @@ pub(super) fn pairing_hashes<R: ReferenceEquality>(
             // hashes cover plaintext (including schema normalizations); the
             // fixed tag deliberately admits every state-secret spelling for
             // exact verification by `similarity_score`.
-            if let Ok(content) = inner.value() {
+            {
+                let content = inner.value();
                 hashes.extend(
                     content
                         .try_project_plaintext(|value| {

@@ -471,9 +471,21 @@ impl ProviderConfigurations for ResolvedProviderConfigs {
 /// saved-plan serialization or desired-input dispatch.
 pub trait PlanProviderConfigurations: ProviderConfigurations {
     fn plan_provider_configs(&self) -> &[RuntimeProviderConfig];
+    fn enable_provider_functions(
+        &self,
+        context: &ProviderContext,
+        router: &crate::provider::ProviderRouter,
+    );
 }
 
 impl PlanProviderConfigurations for ResolvedProviderConfigs {
+    fn enable_provider_functions(
+        &self,
+        context: &ProviderContext,
+        router: &crate::provider::ProviderRouter,
+    ) {
+        self.enable_provider_functions(context, router);
+    }
     fn plan_provider_configs(&self) -> &[RuntimeProviderConfig] {
         self.as_provider_configs()
     }
@@ -2309,7 +2321,7 @@ fn collect_reference_roots(
             | ConcreteValue::CanonicalEnum(_)
             | ConcreteValue::StringList(_),
         )
-        | Value::Deferred(DeferredValue::Unknown(_))
+        | Value::Deferred(DeferredValue::ProviderFunction(_) | DeferredValue::Unknown(_))
         | Value::Deferred(DeferredValue::Placeholder(_)) => {}
         crate::resource::Value::Reference(never) | crate::resource::Value::Conversion(never) => {
             match *never {}
@@ -2651,6 +2663,7 @@ fn resolve_value_with_binding_lookup<P: ResolveKind, B: ProviderAttributeBinding
                         | DeferredValue::Access(_)
                         | DeferredValue::Secret(_)
                         | DeferredValue::BindingRef { .. }
+                        | DeferredValue::ProviderFunction(_)
                         | DeferredValue::Unknown(_)
                         | DeferredValue::Placeholder(_),
                     ) => {}
@@ -2902,6 +2915,7 @@ fn for_each_resolution_child<'a, B: BindingAddress>(
             | DeferredValue::ResourceRef { .. }
             | DeferredValue::Unavailable { .. }
             | DeferredValue::BindingRef { .. }
+            | DeferredValue::ProviderFunction(_)
             | DeferredValue::Unknown(_)
             | DeferredValue::Placeholder(_),
         ) => {}
@@ -3147,6 +3161,7 @@ fn resolve_value_node<P: ResolveKind, B: ProviderAttributeBindingPhase>(
         )
         | GenericValue::Deferred(
             DeferredValue::BindingRef { .. }
+            | DeferredValue::ProviderFunction(_)
             | DeferredValue::Unknown(_)
             | DeferredValue::Placeholder(_),
         ) => Ok(P::embed_plain(value.clone())),
@@ -3317,6 +3332,7 @@ fn resolve_function_calls_only<P: ResolveKind, B: ProviderAttributeBindingPhase>
         | GenericValue::Deferred(
             DeferredValue::ResourceRef { .. }
             | DeferredValue::BindingRef { .. }
+            | DeferredValue::ProviderFunction(_)
             | DeferredValue::Unknown(_)
             | DeferredValue::Placeholder(_),
         ) => Ok(P::embed_plain(value.clone())),
@@ -4177,7 +4193,7 @@ let item = mock.test.resource {
         assert!(matches!(
             comment(&parsed),
             Value::Deferred(DeferredValue::Secret(inner))
-                if matches!(inner.value().unwrap().expose_plaintext(), Value::Deferred(DeferredValue::Unavailable {
+                if matches!(inner.value().expose_plaintext(), Value::Deferred(DeferredValue::Unavailable {
                     name: crate::builtins::BuiltinFunction::env,
                     ..
                 }))

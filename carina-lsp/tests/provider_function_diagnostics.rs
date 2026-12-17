@@ -73,7 +73,15 @@ fn assert_diagnostics(fixture: Fixture) {
                 "{errors:#?}"
             );
         }
-        Expected::Message(expected) => {
+        Expected::Message(expected) | Expected::SingleMessage(expected) => {
+            if matches!(fixture.expected, Expected::SingleMessage(_)) {
+                assert!(
+                    errors
+                        .iter()
+                        .all(|(_, finding)| finding.message == *expected),
+                    "{errors:#?}"
+                );
+            }
             let matching = errors
                 .iter()
                 .filter(|(_, finding)| finding.message == *expected)
@@ -127,4 +135,11 @@ mod provider_functions {
     use super::*;
 
     fixtures::provider_function_cases!(case);
+
+    #[test]
+    fn anonymous_alias_function_block_has_only_its_role_diagnostic() {
+        assert_diagnostics(Fixture::new(Availability::Installed, "us.kms.decrypt { name = 'dst' }\n")
+            .file("aliases.crn", "let us = provider mock {}\n")
+            .reject_resource_when_schema_available("us.kms.decrypt is a function, not a resource type; write it as secret(us.kms.decrypt(...)) in an attribute value", "us"));
+    }
 }

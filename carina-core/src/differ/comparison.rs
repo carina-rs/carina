@@ -430,14 +430,7 @@ impl<R: ReferenceEquality> ComparisonContext<'_, R> {
         >,
         state: &Value,
     ) -> bool {
-        let content = match payload.value() {
-            Ok(content) => content,
-            Err(error) => {
-                self.errors
-                    .retain(crate::value::SerializationError::from(error).into());
-                return false;
-            }
-        };
+        let content = payload.value();
         match content.try_inspect(|value| secret_matches_state(value, state)) {
             Ok(equal) => equal,
             Err(error) => {
@@ -1589,6 +1582,8 @@ pub(crate) enum LeafProvenance<'a> {
 
 fn contains_pending_reread(value: &Value) -> bool {
     match value {
+        Value::Deferred(DeferredValue::ProviderFunction(_)) => false,
+
         Value::Deferred(DeferredValue::Unknown(ApplyTimeUnknown::PendingReRead(_))) => true,
         Value::Deferred(DeferredValue::Unknown(ApplyTimeUnknown::PendingPrefixName(_))) => false,
         Value::Concrete(ConcreteValue::List(items)) => items.iter().any(contains_pending_reread),
@@ -1607,10 +1602,10 @@ fn contains_pending_reread(value: &Value) -> bool {
             .iter()
             .any(|argument| contains_pending_reread(argument.walker_value())),
         Value::Deferred(DeferredValue::Access(access)) => contains_pending_reread(access.base()),
-        Value::Deferred(DeferredValue::Secret(inner)) => match inner.value() {
-            Ok(content) => content.visit(contains_pending_reread),
-            Err(crate::resource::PendingProviderCall) => false,
-        },
+        Value::Deferred(DeferredValue::Secret(inner)) => {
+            let content = inner.value();
+            content.visit(contains_pending_reread)
+        }
         Value::Deferred(DeferredValue::Coalesce { value, default }) => {
             contains_pending_reread(value) || contains_pending_reread(default)
         }
@@ -1858,10 +1853,10 @@ fn has_observable_content(value: &Value) -> bool {
         }
         Value::Concrete(ConcreteValue::List(items)) => items.iter().any(has_observable_content),
         Value::Concrete(ConcreteValue::StringList(items)) => !items.is_empty(),
-        Value::Deferred(DeferredValue::Secret(inner)) => match inner.value() {
-            Ok(content) => content.visit(has_observable_content),
-            Err(crate::resource::PendingProviderCall) => false,
-        },
+        Value::Deferred(DeferredValue::Secret(inner)) => {
+            let content = inner.value();
+            content.visit(has_observable_content)
+        }
         Value::Deferred(DeferredValue::ModuleIf(_)) => true,
         Value::Concrete(ConcreteValue::String(_))
         | Value::Concrete(ConcreteValue::EnumIdentifier(_))
@@ -1878,7 +1873,7 @@ fn has_observable_content(value: &Value) -> bool {
         | Value::Deferred(DeferredValue::FunctionCall { .. })
         | Value::Deferred(DeferredValue::ResolvedFunctionCall { .. })
         | Value::Deferred(DeferredValue::Access(_))
-        | Value::Deferred(DeferredValue::Unknown(_))
+        | Value::Deferred(DeferredValue::ProviderFunction(_) | DeferredValue::Unknown(_))
         | Value::Deferred(DeferredValue::Unavailable { .. }) => true,
         Value::Deferred(DeferredValue::Placeholder(_)) => true,
         crate::resource::Value::Reference(never) | crate::resource::Value::Conversion(never) => {

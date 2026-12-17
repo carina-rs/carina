@@ -364,10 +364,7 @@ impl RestoredSecrets {
                             crate::resource::SecretPayload::from_observation(value.clone()),
                         ));
                     } else if let Value::Deferred(DeferredValue::Secret(payload)) = value {
-                        let content = match payload.value() {
-                            Ok(content) => content,
-                            Err(crate::resource::PendingProviderCall) => return,
-                        };
+                        let content = payload.value();
                         *value = content.expose_plaintext().clone();
                     }
                 }
@@ -414,10 +411,10 @@ pub(super) fn unwrap_secret(value: &Value) -> Value {
         }
     });
     match value {
-        Value::Deferred(DeferredValue::Secret(payload)) => match payload.value() {
-            Ok(content) => unwrap_secret(content.expose_plaintext()),
-            Err(crate::resource::PendingProviderCall) => value.clone(),
-        },
+        Value::Deferred(DeferredValue::Secret(payload)) => {
+            let content = payload.value();
+            unwrap_secret(content.expose_plaintext())
+        }
         Value::Deferred(DeferredValue::Coalesce { value, default }) => {
             Value::Deferred(DeferredValue::Coalesce {
                 value: Box::new(unwrap_secret(value)),
@@ -681,7 +678,7 @@ fn record_plaintext_copy(value: &Value) {
             values.iter().for_each(record_plaintext_copy)
         }
         Value::Deferred(DeferredValue::Secret(payload)) => {
-            record_plaintext_copy(payload.value().unwrap().expose_plaintext())
+            record_plaintext_copy(payload.value().expose_plaintext())
         }
         Value::Deferred(DeferredValue::Coalesce { value, default }) => {
             record_plaintext_copy(value);
@@ -749,7 +746,7 @@ mod correspondence_tests {
         assert!(matches!(
             &tags["SecretTag"],
             Value::Deferred(DeferredValue::Secret(payload))
-                if crate::resource::DifferEq::differ_eq(&(payload.value().unwrap().expose_plaintext()), &(&Value::Concrete(ConcreteValue::String("issue-4745-secret-plaintext".into()))))
+                if crate::resource::DifferEq::differ_eq(&(payload.value().expose_plaintext()), &(&Value::Concrete(ConcreteValue::String("issue-4745-secret-plaintext".into()))))
         ));
     }
 

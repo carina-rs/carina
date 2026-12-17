@@ -1749,6 +1749,7 @@ fn source_argument_name<B: BindingAddress, C: BindingAddress>(
                 }
                 | DeferredValue::Access(_)
                 | DeferredValue::Secret(_)
+                | DeferredValue::ProviderFunction(_)
                 | DeferredValue::Unknown(_)
                 | DeferredValue::Placeholder(
                     ParserPlaceholder::FnParam { name: _ }
@@ -2105,6 +2106,7 @@ fn authored_value_reference_path(value: &Value) -> Option<crate::resource::Autho
             }
             | DeferredValue::Access(_)
             | DeferredValue::Secret(_)
+            | DeferredValue::ProviderFunction(_)
             | DeferredValue::Unknown(_)
             | DeferredValue::Placeholder(
                 ParserPlaceholder::FnParam { name: _ }
@@ -2245,6 +2247,7 @@ pub(crate) fn module_parameter_postfix<B: BindingAddress>(
                     source_line: _,
                 }
                 | DeferredValue::Secret(_)
+                | DeferredValue::ProviderFunction(_)
                 | DeferredValue::Unknown(_)
                 | DeferredValue::Placeholder(
                     ParserPlaceholder::FnParam { name: _ }
@@ -3680,6 +3683,7 @@ fn expand_module_composition(
                             }
                             | DeferredValue::Access(_)
                             | DeferredValue::Secret(_)
+                            | DeferredValue::ProviderFunction(_)
                             | DeferredValue::Unknown(_)
                             | DeferredValue::Placeholder(
                                 ParserPlaceholder::FnParam { name: _ }
@@ -4922,7 +4926,7 @@ mod tests {
                 panic!("expected secret")
             };
             assert!(matches!(
-                inner.value().unwrap().expose_plaintext(),
+                inner.value().expose_plaintext(),
                 Value::Concrete(ConcreteValue::String(_))
             ));
         }

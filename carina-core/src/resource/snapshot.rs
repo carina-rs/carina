@@ -272,7 +272,6 @@ impl<P: PlaceholderKind, B: BindingAddress> SnapshotValue<P, B> {
                 .find_map(|(i, value)| value.first_secret_path(&format!("{path}[{i}]"))),
             Self::Deferred(DeferredValue::Secret(value)) => value
                 .value()
-                .ok()?
                 .try_inspect(|value| value.first_secret_path(path).map_or(Ok(()), Err))
                 .err(),
             Self::Deferred(DeferredValue::Coalesce { value, default }) => value

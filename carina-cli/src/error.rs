@@ -2047,11 +2047,16 @@ mod tests {
         let error = carina_core::parser::ParseError::Leaf(
             carina_core::parser::ParseErrorLeaf::ProviderFunction {
                 line: 1,
-                error: carina_core::parser::ProviderFunctionsNotSupported,
+                error: carina_core::parser::ProviderFunctionFailure::from(
+                    carina_core::provider::HostError::internal("provider function failed"),
+                ),
             },
         );
         assert!(std::error::Error::source(&error).is_none());
-        let expected = carina_core::parser::ProviderFunctionsNotSupported.to_string();
+        let expected = carina_core::parser::ProviderFunctionFailure::from(
+            carina_core::provider::HostError::internal("provider function failed"),
+        )
+        .to_string();
         assert_eq!(error.to_string(), expected);
         let diagnostics = error.diagnostics(None, ParseDiagnosticStyle::Machine);
         assert_eq!(diagnostics[0].message(), expected);

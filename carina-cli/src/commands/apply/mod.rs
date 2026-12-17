@@ -2973,12 +2973,8 @@ async fn prepare_saved_plan_secret_candidates(
         )
         .await?;
     validated_expansion
-        .prepare_desired_side_for_plan(
-            verified_inputs.configs().as_provider_configs(),
-            &normalizers,
-        )
-        .await
-        .map_err(AppError::Provider)?;
+        .prepare_desired_side_for_plan(verified_inputs.configs(), &normalizers)
+        .await?;
 
     let candidates = SavedPlanSecretCandidates::from_expansion(
         validated_expansion,

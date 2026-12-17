@@ -6212,7 +6212,6 @@ fn inspect_value_structure_on_path_snapshot<'a, P: PlaceholderKind, B: BindingAd
     if let Value::Deferred(DeferredValue::Secret(inner)) = value {
         let inner = inner
             .value()
-            .ok()?
             .try_project_plaintext(|value| {
                 inspect_value_structure_on_path_snapshot(
                     attr,
@@ -8793,7 +8792,9 @@ impl<P: crate::resource::ValueKind, B: BindingAddress> Value<P, B> {
             Value::Deferred(DeferredValue::Access(_)) => "Access".to_string(),
             Value::Deferred(DeferredValue::Secret(_)) => "Secret".to_string(),
 
-            Value::Deferred(DeferredValue::Unknown(_)) => "Unknown".to_string(),
+            Value::Deferred(DeferredValue::ProviderFunction(_) | DeferredValue::Unknown(_)) => {
+                "Unknown".to_string()
+            }
             Value::Deferred(DeferredValue::Placeholder(placeholder)) => placeholder.to_string(),
             crate::resource::Value::Reference(never) => {
                 match *<P as crate::resource::ValueKind>::no_reference_payload::<B>(never) {}
@@ -11230,6 +11231,9 @@ impl fmt::Display for IdentifiedDeclarationKind {
 /// Failure to build one provider's aggregate schema witness.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProviderSchemaValidationError {
+    FunctionDeclaration {
+        message: String,
+    },
     BuiltinTypeCollision {
         identity: TypeIdentity,
     },
@@ -11284,6 +11288,7 @@ pub enum ProviderSchemaValidationError {
 impl fmt::Display for ProviderSchemaValidationError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::FunctionDeclaration { message } => formatter.write_str(message),
             Self::BuiltinTypeCollision { identity } => write!(
                 formatter,
                 "custom type `{identity}` conflicts with the built-in declaration; use the core types constructor (including its scalar kind and validator) or choose a different identity",
@@ -11382,12 +11387,16 @@ impl fmt::Display for ProviderSchemaValidationError {
 
 impl std::error::Error for ProviderSchemaValidationError {}
 
+mod functions;
+pub use functions::{FunctionDeclaration, FunctionParameter, ProviderNameKind};
+
 /// Resource schemas, config, reference forms, and assignability edges admitted together.
 ///
 /// The fields are private so no consumer can pair a provider's resource
 /// schemas with a separately sourced config or reference-form table.
 #[derive(Debug, Clone)]
 pub struct ValidatedProviderSchemaWitness {
+    functions: Vec<FunctionDeclaration<Compiled>>,
     resources: Vec<ValidatedResourceSchema>,
     config: ValidatedConfigSchema,
     reference_forms: ReferenceForms,
@@ -11397,6 +11406,7 @@ pub struct ValidatedProviderSchemaWitness {
 
 /// Exhaustive borrowed projection used at the protocol boundary.
 pub(crate) struct ProviderSchemaWitnessParts<'a> {
+    pub functions: &'a [FunctionDeclaration<Compiled>],
     pub resources: &'a [ValidatedResourceSchema],
     pub config: &'a ValidatedConfigSchema,
     pub reference_forms: &'a ReferenceForms,
@@ -11413,7 +11423,36 @@ impl ValidatedProviderSchemaWitness {
         reference_forms: ReferenceForms,
         assignability_edges: Vec<AssignabilityEdge>,
     ) -> Result<Self, ProviderSchemaValidationError> {
-        let declarations = identified_declarations_from_witnesses(&resources, &config);
+        Self::new_with_functions(
+            resources,
+            config,
+            reference_forms,
+            assignability_edges,
+            Vec::new(),
+        )
+    }
+
+    pub fn new_with_functions(
+        resources: Vec<ValidatedResourceSchema>,
+        config: ValidatedConfigSchema,
+        reference_forms: ReferenceForms,
+        assignability_edges: Vec<AssignabilityEdge>,
+        functions: Vec<FunctionDeclaration>,
+    ) -> Result<Self, ProviderSchemaValidationError> {
+        let functions = functions::admit_functions(functions, &resources)?;
+        let mut declarations = identified_declarations_from_witnesses(&resources, &config);
+        for function in &functions {
+            for attr_type in function
+                .params
+                .iter()
+                .map(|parameter| &parameter.attr_type)
+                .chain(std::iter::once(&function.returns))
+            {
+                visit_identified_declarations(attr_type, (), &mut |declaration, ()| {
+                    declarations.push(declaration)
+                });
+            }
+        }
         let mut identity_layers =
             BTreeMap::<TypeIdentity, IdentityDefinitionAgreement<'_, ()>>::new();
         let mut scalar_kinds = BTreeMap::<TypeIdentity, RefinedScalarKind>::new();
@@ -11520,12 +11559,17 @@ impl ValidatedProviderSchemaWitness {
         let assignability_closure =
             AssignabilityClosure::validate(&assignability_edges, &scalar_kinds)?;
         Ok(Self {
+            functions,
             resources,
             config,
             reference_forms,
             assignability_edges,
             assignability_closure,
         })
+    }
+
+    pub fn functions(&self) -> &[FunctionDeclaration<Compiled>] {
+        &self.functions
     }
 
     pub fn resources(&self) -> &[ValidatedResourceSchema] {
@@ -11550,6 +11594,7 @@ impl ValidatedProviderSchemaWitness {
 
     pub(crate) fn parts(&self) -> ProviderSchemaWitnessParts<'_> {
         let Self {
+            functions,
             resources,
             config,
             reference_forms,
@@ -11557,6 +11602,7 @@ impl ValidatedProviderSchemaWitness {
             assignability_closure,
         } = self;
         ProviderSchemaWitnessParts {
+            functions,
             resources,
             config,
             reference_forms,
@@ -11566,7 +11612,21 @@ impl ValidatedProviderSchemaWitness {
     }
 
     pub(crate) fn identified_declarations(&self) -> Vec<IdentifiedDeclaration<'_>> {
-        identified_declarations_from_witnesses(&self.resources, &self.config)
+        let mut declarations =
+            identified_declarations_from_witnesses(&self.resources, &self.config);
+        for function in &self.functions {
+            for attr_type in function
+                .params
+                .iter()
+                .map(|parameter| &parameter.attr_type)
+                .chain(std::iter::once(&function.returns))
+            {
+                visit_identified_declarations(attr_type, (), &mut |declaration, ()| {
+                    declarations.push(declaration)
+                });
+            }
+        }
+        declarations
     }
 }
 
@@ -12836,10 +12896,7 @@ fn project_write_only_leaves<'schema, R: PatternForm, P: crate::resource::ValueK
     leaves: &mut Vec<(LeafPath, Value<P>, &'schema PatternAttributeType<R>)>,
 ) {
     if let Value::Deferred(DeferredValue::Secret(inner)) = value {
-        let content = match inner.value() {
-            Ok(content) => content,
-            Err(crate::resource::PendingProviderCall) => return,
-        };
+        let content = inner.value();
         content
             .try_project_plaintext(|value| {
                 project_write_only_leaves(
@@ -13704,7 +13761,7 @@ fn block_authored_value<P: PlaceholderKind, B: BindingAddress>(
     mut value: Option<&Value<P, B>>,
 ) -> Option<&Value<P, B>> {
     while let Some(Value::Deferred(DeferredValue::Secret(payload))) = value {
-        value = Some(payload.value().ok()?.expose_plaintext());
+        value = Some(payload.value().expose_plaintext());
     }
     value
 }
@@ -14238,7 +14295,7 @@ fn find_block_name_alias_in_value<'schema, P: PlaceholderKind, B: BindingAddress
         let old_scope = path.secret;
         path.secret = true;
         let found = find_block_name_alias_in_value(
-            payload.value().ok()?.expose_plaintext(),
+            payload.value().expose_plaintext(),
             attr_type,
             ancestry,
             context,
@@ -16205,6 +16262,7 @@ impl std::ops::Deref for OwnerBoundResourceSchema<'_> {
 /// See `notes/specs/2026-05-02-resource-vs-data-source-design.md` (Decision 1-2).
 #[derive(Debug, Clone, Default)]
 pub struct SchemaRegistry {
+    functions: BTreeMap<String, Vec<FunctionDeclaration<Compiled>>>,
     managed: BTreeMap<(SchemaTypeOwner, String), ValidatedResourceSchema>,
     data_sources: BTreeMap<(SchemaTypeOwner, String), ValidatedResourceSchema>,
     reference_forms: BTreeMap<String, ReferenceForms>,
@@ -16248,7 +16306,16 @@ impl fmt::Display for SchemaRegistryError {
 
 impl std::error::Error for SchemaRegistryError {}
 
+enum ExistingResourceSchemas {
+    Replace,
+    Keep,
+}
+
 impl SchemaRegistry {
+    pub fn functions(&self, provider: &str) -> Option<&[FunctionDeclaration<Compiled>]> {
+        self.functions.get(provider).map(Vec::as_slice)
+    }
+
     pub fn new() -> Self {
         Self::default()
     }
@@ -16292,7 +16359,25 @@ impl SchemaRegistry {
         provider: impl Into<String>,
         witness: &ValidatedProviderSchemaWitness,
     ) -> Result<(), SchemaRegistryError> {
-        let provider = provider.into();
+        self.register_provider_witness(provider.into(), witness, ExistingResourceSchemas::Replace)
+    }
+
+    /// Add missing resources while retaining every provider-wide declaration
+    /// from the complete validated witness. No partial witness is minted.
+    pub fn supplement_provider_witness(
+        &mut self,
+        provider: impl Into<String>,
+        witness: &ValidatedProviderSchemaWitness,
+    ) -> Result<(), SchemaRegistryError> {
+        self.register_provider_witness(provider.into(), witness, ExistingResourceSchemas::Keep)
+    }
+
+    fn register_provider_witness(
+        &mut self,
+        provider: String,
+        witness: &ValidatedProviderSchemaWitness,
+        resources: ExistingResourceSchemas,
+    ) -> Result<(), SchemaRegistryError> {
         let incoming = witness.reference_forms();
         if self.witness_backed_reference_forms.contains(&provider)
             && let Some(existing) = self.reference_forms.get(&provider)
@@ -16310,6 +16395,17 @@ impl SchemaRegistry {
         {
             return Err(SchemaRegistryError::ConflictingAssignabilityEdges { owner: provider });
         }
+        match resources {
+            ExistingResourceSchemas::Replace => {
+                self.functions
+                    .insert(provider.clone(), witness.functions().to_vec());
+            }
+            ExistingResourceSchemas::Keep => {
+                self.functions
+                    .entry(provider.clone())
+                    .or_insert_with(|| witness.functions().to_vec());
+            }
+        }
         self.assignability_closures
             .insert(owner, witness.assignability_closure().clone());
         self.reference_forms
@@ -16320,12 +16416,16 @@ impl SchemaRegistry {
                 SchemaTypeOwner::Provider(provider.clone()),
                 schema.as_schema().resource_type.clone(),
             );
-            match schema.as_schema().kind {
-                SchemaKind::Resource => {
-                    self.managed.insert(key, schema.clone());
+            let target = match schema.as_schema().kind {
+                SchemaKind::Resource => &mut self.managed,
+                SchemaKind::DataSource => &mut self.data_sources,
+            };
+            match resources {
+                ExistingResourceSchemas::Replace => {
+                    target.insert(key, schema.clone());
                 }
-                SchemaKind::DataSource => {
-                    self.data_sources.insert(key, schema.clone());
+                ExistingResourceSchemas::Keep => {
+                    target.entry(key).or_insert_with(|| schema.clone());
                 }
             }
         }
@@ -16337,6 +16437,7 @@ impl SchemaRegistry {
     /// be identical; fixture-only insertions carry no competing declarations.
     pub fn extend(&mut self, other: SchemaRegistry) -> Result<(), SchemaRegistryError> {
         let SchemaRegistry {
+            functions,
             managed,
             data_sources,
             reference_forms,
@@ -16366,6 +16467,7 @@ impl SchemaRegistry {
                 });
             }
         }
+        self.functions.extend(functions);
         self.managed.extend(managed);
         self.data_sources.extend(data_sources);
         for (owner, forms) in reference_forms {

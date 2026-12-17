@@ -824,8 +824,12 @@ impl<P: ValueKind, B: BindingAddress, O: WalkOutput, R: WalkOutput>
         })
     }
 }
+pub(super) enum SecretChildInput<'v, M: WalkMode, P: ValueKind + 'v, B: BindingAddress> {
+    Payload(M::Input<'v, SecretPayload<P, B>>),
+    ProviderCall(M::Input<'v, crate::resource::ProviderFunctionCall>),
+}
 pub struct SecretChild<'v, M: WalkMode, P: ValueKind + 'v, B: BindingAddress> {
-    payload: M::Input<'v, SecretPayload<P, B>>,
+    input: SecretChildInput<'v, M, P, B>,
     at: At<'v>,
 }
 impl<M: WalkMode, P: ValueKind, B: BindingAddress> SecretChild<'_, M, P, B> {
@@ -842,14 +846,16 @@ impl<P: ValueKind, B: BindingAddress> SecretChild<'_, Inspect, P, B> {
     ) -> SecretStep<Inspect, A::Output, P, B> {
         // The payload's crate-private read is confined here. No cursor exposes it.
         SecretStep {
-            step: Step::new(match self.payload.value() {
-                Ok(content) => dispatch(content.expose_plaintext(), self.at, algebra),
-                Err(crate::resource::PendingProviderCall) => {
+            step: Step::new(match self.input {
+                SecretChildInput::Payload(payload) => {
+                    dispatch(payload.value().expose_plaintext(), self.at, algebra)
+                }
+                SecretChildInput::ProviderCall(call) => {
                     algebra
                         .placeholder(
                             &self.at,
-                            ScopedLeaf {
-                                input: LeafInput::ProviderCall(self.payload),
+                            ScopedLeaf::<Inspect, P, B> {
+                                input: LeafInput::ProviderCall(call),
                             },
                         )
                         .result
@@ -863,21 +869,21 @@ impl<P: ValueKind, B: BindingAddress> SecretChild<'_, Transform, P, B> {
         self,
         algebra: &mut A,
     ) -> SecretStep<Transform, A::Output, P, B> {
-        match self.payload.value() {
-            Ok(_) => {}
-            Err(crate::resource::PendingProviderCall) => {
+        let payload = match self.input {
+            SecretChildInput::Payload(payload) => payload,
+            SecretChildInput::ProviderCall(call) => {
                 return SecretStep {
                     step: algebra.placeholder(
                         &self.at,
-                        ScopedLeaf {
-                            input: LeafInput::ProviderCall(self.payload),
+                        ScopedLeaf::<Transform, P, B> {
+                            input: LeafInput::ProviderCall(call),
                         },
                     ),
                 };
             }
-        }
+        };
         let mut result = None;
-        let mapped = self.payload.try_map(|value| {
+        let mapped = payload.try_map(|value| {
             engine::dispatch_bound(value.clone(), self.at, algebra).map(|product| {
                 result = Some((product.output, product.changed));
                 product.value

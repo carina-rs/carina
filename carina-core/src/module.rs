@@ -126,6 +126,8 @@ impl DependencyGraph {
 /// Format a Value for display
 fn format_value(value: &Value) -> String {
     match value {
+        Value::Deferred(DeferredValue::ProviderFunction(_)) => "(secret)".into(),
+
         Value::Deferred(DeferredValue::ModuleIf(deferred)) => format!(
             "if {} {{ {} }} else {{ {} }}",
             format_value(deferred.condition().value()),
@@ -738,7 +740,7 @@ impl RootConfigSignature {
                     )
                 });
             }
-            Value::Deferred(DeferredValue::Unknown(_)) => {
+            Value::Deferred(DeferredValue::ProviderFunction(_) | DeferredValue::Unknown(_)) => {
                 // Unknown is upstream-deferred and carries no resource-binding edge.
             }
 
@@ -1431,7 +1433,7 @@ impl ModuleSignature {
                 | crate::resource::ParserPlaceholder::Loop(_)
                 | crate::resource::ParserPlaceholder::EmptyInterpolation { .. },
             )) => {}
-            Value::Deferred(DeferredValue::Unknown(_)) => {
+            Value::Deferred(DeferredValue::ProviderFunction(_) | DeferredValue::Unknown(_)) => {
                 // Other unknowns are upstream-deferred and carry no
                 // resource-binding edge.
             }

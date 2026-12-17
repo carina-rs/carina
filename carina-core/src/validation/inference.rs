@@ -677,7 +677,7 @@ fn descend_struct_field<'a>(
 ///   validator) → `TypeExpr::SchemaType`, preserving the typed
 ///   identity old CustomEnum-origin schemas carried before enum
 ///   unification.
-pub(super) fn attribute_type_to_type_expr(
+pub(crate) fn attribute_type_to_type_expr(
     attr_type: &AttributeType,
     schema_owner: &str,
 ) -> TypeExpr {

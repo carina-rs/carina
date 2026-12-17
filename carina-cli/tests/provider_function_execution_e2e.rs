@@ -543,7 +543,9 @@ mod declarations_at_plan {
                     initialize(&fixture, &[]);
                 }
                 let output = run(&fixture, &["plan", "."]);
-                let Expected::Message(expected) = &fixture.expected else {
+                let (Expected::Message(expected) | Expected::SingleMessage(expected)) =
+                    &fixture.expected
+                else {
                     panic!("declaration fixture needs a message")
                 };
                 assert!(!output.status.success());

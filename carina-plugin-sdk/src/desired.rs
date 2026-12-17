@@ -698,15 +698,17 @@ fn retain_native_value_metadata(tree: &mut DesiredValue, original: &Value, owner
             };
             retain_native_map_metadata(map, originals, owner);
         }
-        Value::Deferred(DeferredValue::Secret(_)) => match tree {
-            DesiredValue::Deferred(_) => {}
-            DesiredValue::Known(_) | DesiredValue::List(_) | DesiredValue::Map(_) => {
-                *tree = DesiredValue::Deferred(DeferredLeaf {
-                    slot: 0,
-                    owner: Arc::clone(owner),
-                });
+        Value::Deferred(DeferredValue::Secret(_) | DeferredValue::ProviderFunction(_)) => {
+            match tree {
+                DesiredValue::Deferred(_) => {}
+                DesiredValue::Known(_) | DesiredValue::List(_) | DesiredValue::Map(_) => {
+                    *tree = DesiredValue::Deferred(DeferredLeaf {
+                        slot: 0,
+                        owner: Arc::clone(owner),
+                    });
+                }
             }
-        },
+        }
         Value::Concrete(
             ConcreteValue::EnumIdentifier(_)
             | ConcreteValue::CanonicalEnum(_)

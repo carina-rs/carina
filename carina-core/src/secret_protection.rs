@@ -261,7 +261,7 @@ impl SecretProtection {
                 let hash = crate::resource::SecretPayload::from_observation(
                     crate::resource::state_value_snapshot(value),
                 )
-                .value()?
+                .value()
                 .try_project_plaintext(|value| {
                     hash_secret_value(&value.to_value_at("state")?, previous)
                 })?;

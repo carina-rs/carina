@@ -129,12 +129,12 @@ fn value_contains_module_if_inner<P: ModuleIfAuditPlaceholder, B: BindingAddress
         Value::Deferred(DeferredValue::Access(access)) => {
             value_contains_module_if_inner(access.base(), functions, function_scopes)
         }
-        Value::Deferred(DeferredValue::Secret(inner)) => match inner.value() {
-            Ok(content) => content.visit(|secret_value| {
+        Value::Deferred(DeferredValue::Secret(inner)) => {
+            let content = inner.value();
+            content.visit(|secret_value| {
                 value_contains_module_if_inner(secret_value, functions, function_scopes)
-            }),
-            Err(crate::resource::PendingProviderCall) => false,
-        },
+            })
+        }
         Value::Deferred(DeferredValue::Coalesce { value, default }) => {
             value_contains_module_if_inner(value, functions, function_scopes)
                 || value_contains_module_if_inner(default, functions, function_scopes)
@@ -156,7 +156,7 @@ fn value_contains_module_if_inner<P: ModuleIfAuditPlaceholder, B: BindingAddress
         | Value::Deferred(
             DeferredValue::ResourceRef { path: _ } | DeferredValue::BindingRef { binding: _ },
         ) => false,
-        Value::Deferred(DeferredValue::Unknown(_)) => false,
+        Value::Deferred(DeferredValue::ProviderFunction(_) | DeferredValue::Unknown(_)) => false,
         Value::Deferred(DeferredValue::Placeholder(placeholder)) => {
             placeholder.contains_module_if()
         }

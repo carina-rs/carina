@@ -795,7 +795,9 @@ pub(crate) fn value_type_name<B: BindingAddress>(value: &Value<NoPlaceholder, B>
         Value::Deferred(DeferredValue::Access(_)) => "Access",
         Value::Deferred(DeferredValue::Secret(_)) => "Secret",
 
-        Value::Deferred(DeferredValue::Unknown(_)) => "Unknown",
+        Value::Deferred(DeferredValue::ProviderFunction(_) | DeferredValue::Unknown(_)) => {
+            "Unknown"
+        }
         Value::Deferred(DeferredValue::Placeholder(never)) => match *never {},
         crate::resource::Value::Reference(never) | crate::resource::Value::Conversion(never) => {
             match *never {}

@@ -225,8 +225,8 @@ impl std::fmt::Display for ParseError {
 
 impl std::error::Error for ParseError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        // Fixed provider-function diagnostics are terminal, including through location
-        // wrappers. Exposing their Display again would duplicate the reason.
+        // Bound provider failures already own their complete masked cause chain.
+        // Parser location wrappers must not render that diagnostic twice.
         if self.provider_function_error().is_some() {
             return None;
         }
@@ -295,11 +295,11 @@ impl std::fmt::Debug for ParseError {
 /// ```
 #[derive(Debug, thiserror::Error)]
 pub enum ParseErrorLeaf {
-    /// Only the fixed failure and coordinates may cross a secret boundary.
+    /// The initialized provider's already masked failure and authored coordinates.
     #[error("{error}")]
     ProviderFunction {
         line: usize,
-        error: super::ProviderFunctionsNotSupported,
+        error: super::ProviderFunctionFailure,
     },
 
     /// A live parser inventory lost a required authored correspondence.
@@ -780,8 +780,8 @@ impl ParseError {
         }
     }
 
-    /// A source-free provider-function failure through every parser-owned wrapper.
-    pub fn provider_function_error(&self) -> Option<super::ProviderFunctionsNotSupported> {
+    /// A session-bound provider failure through every parser-owned wrapper.
+    pub fn provider_function_error(&self) -> Option<super::ProviderFunctionFailure> {
         match self.layer() {
             ParseErrorLayer::Located { inner, .. }
             | ParseErrorLayer::AtElement { inner, .. }
@@ -789,7 +789,7 @@ impl ParseError {
                 inner.provider_function_error()
             }
             ParseErrorLayer::Leaf(leaf) => match leaf {
-                ParseErrorLeaf::ProviderFunction { error, .. } => Some(*error),
+                ParseErrorLeaf::ProviderFunction { error, .. } => Some(error.clone()),
                 ParseErrorLeaf::ProtectedFile(failure) => failure.provider_function_error(),
                 ParseErrorLeaf::Evaluation { error, .. } => error.provider_function_error(),
                 ParseErrorLeaf::ProviderSecret(_)
@@ -1008,8 +1008,7 @@ impl ParseError {
                 Self::Leaf(ParseErrorLeaf::UnavailableSecret(error))
             }
             ResolutionError::InsideSecret {} => Self::Leaf(ParseErrorLeaf::InsideSecret { line }),
-            error @ (ResolutionError::PendingProviderCall(_)
-            | ResolutionError::SecretInPublicPosition(_)
+            error @ (ResolutionError::SecretInPublicPosition(_)
             | ResolutionError::CollectionPayload(_)
             | ResolutionError::MissingUpstreamExport { .. }
             | ResolutionError::Knowledge(_)
@@ -1378,14 +1377,16 @@ mod tests {
             .location()
             .clone();
         {
-            let failure = super::super::ProviderFunctionsNotSupported;
+            let failure = super::super::ProviderFunctionFailure::from(
+                crate::provider::HostError::internal("provider function failed"),
+            );
             let message = failure.to_string();
             let error = ParseError::Located {
                 path: "main.crn".into(),
                 error: Box::new(ParseError::AtElement(Box::new(super::super::Located::new(
                     location.clone(),
                     ParseError::from_resolution(
-                        crate::resolver::ResolutionError::ProviderFunction(failure),
+                        crate::resolver::ResolutionError::ProviderFunction(failure.clone()),
                         1,
                     ),
                 )))),

@@ -335,10 +335,7 @@ fn review3_secret_reference_origins_retain_scope_after_attribute_removal() {
     let Value::Deferred(DeferredValue::Secret(payload)) = original else {
         panic!("secret reference")
     };
-    for normalized in [
-        None,
-        Some(payload.value().unwrap().expose_plaintext().clone()),
-    ] {
+    for normalized in [None, Some(payload.value().expose_plaintext().clone())] {
         parsed.resources[1].attributes.clear();
         if let Some(value) = normalized {
             parsed.resources[1].attributes.insert("attr".into(), value);

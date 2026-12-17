@@ -42,8 +42,12 @@ pub use secret_diagnostic::{
     DiagnosticPath, DiagnosticScope, INSIDE_SECRET_MESSAGE, InsideSecret, SecretDiagnosticError,
 };
 pub(crate) use secret_payload::SealedSecretReadResult;
+mod provider_function;
+pub use provider_function::{
+    ProviderFunctionCall, ProviderFunctionContext, ProviderFunctionFailure, ProviderFunctionRequest,
+};
 pub use secret_payload::{
-    CollectionPayload, PendingProviderCall, ProviderEnvSecret, SecretPayload, SecretReadResult,
+    CollectionPayload, ProviderEnvSecret, ProviderFunctionOutput, SecretPayload, SecretReadResult,
     SecretValueRef,
 };
 pub use value_eq::{DifferEq, SameContent};
@@ -2795,6 +2799,7 @@ fn select_classified_segment<P: PlaceholderKind, B: BindingAddress>(
                     | DeferredValue::Unavailable { .. }
                     | DeferredValue::ResolvedFunctionCall { .. }
                     | DeferredValue::Access(_)
+                    | DeferredValue::ProviderFunction(_)
                     | DeferredValue::Unknown(_)
                     | DeferredValue::Placeholder(_),
                 ) => deferred_access(base.diagnostic_value().clone(), step, source_line),
@@ -4314,6 +4319,8 @@ pub enum DeferredValue<P: ValueShape = NoPlaceholder, B: BindingAddress = Absolu
     /// A secret value. The inner value is sent to the provider but
     /// stored as an Argon2id hash in state.
     Secret(SecretPayload<P, B>),
+    /// A position-authorized call awaiting its initialized provider instance.
+    ProviderFunction(ProviderFunctionCall),
     /// A value not known at plan time. RFC #2371.
     Unknown(ApplyTimeUnknown),
     /// A stage-specific slot that must be consumed at its phase boundary.
@@ -4341,6 +4348,7 @@ impl<P: ValueKind, B: BindingAddress> DeferredValue<P, B> {
             | Self::ResolvedFunctionCall { .. }
             | Self::Access(_)
             | Self::Secret(_)
+            | Self::ProviderFunction(_)
             | Self::Unknown(_)
             | Self::Placeholder(_) => None,
         }
@@ -4680,6 +4688,10 @@ where
         }
 
         match self {
+            Self::ProviderFunction(_) => Err(serde::ser::Error::custom(
+                "provider function recipe cannot be serialized",
+            )),
+
             Self::ModuleIf(_) => Err(serde::ser::Error::custom(
                 "module-template conditional cannot be serialized before expansion",
             )),
@@ -4997,6 +5009,7 @@ where
 impl<P: ValueShape, B: BindingAddress> fmt::Debug for DeferredValue<P, B> {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         match self {
+            Self::ProviderFunction(_) => f.write_str("ProviderFunction(<protected>)"),
             Self::ModuleIf(deferred) => f.debug_tuple("ModuleIf").field(deferred).finish(),
             Self::ResourceRef { path } => {
                 f.debug_struct("ResourceRef").field("path", path).finish()
@@ -5407,6 +5420,7 @@ pub enum DeferredValueRef<
     P: ValueKind = NoPlaceholder,
     B: BindingAddress = AbsoluteBindingAddress,
 > {
+    ProviderFunction(&'a ProviderFunctionCall),
     ModuleIf(&'a crate::parser::DeferredValueIf<P, B>),
     ResourceRef {
         path: &'a AccessPath<B>,
@@ -5492,10 +5506,10 @@ impl<P: ValueKind, B: BindingAddress> Value<P, B> {
                 expression.lhs().contains_diagnostic_sensitive_string()
                     || expression.rhs().contains_diagnostic_sensitive_string()
             }
-            Value::Deferred(DeferredValue::Secret(inner)) => match inner.value() {
-                Ok(content) => content.visit(|value| value.contains_diagnostic_sensitive_string()),
-                Err(crate::resource::PendingProviderCall) => true,
-            },
+            Value::Deferred(DeferredValue::Secret(inner)) => {
+                let content = inner.value();
+                content.visit(|value| value.contains_diagnostic_sensitive_string())
+            }
             Value::Concrete(
                 ConcreteValue::EnumIdentifier(_)
                 | ConcreteValue::CanonicalEnum(_)
@@ -5507,6 +5521,7 @@ impl<P: ValueKind, B: BindingAddress> Value<P, B> {
             | Value::Deferred(
                 DeferredValue::ResourceRef { .. }
                 | DeferredValue::BindingRef { .. }
+                | DeferredValue::ProviderFunction(_)
                 | DeferredValue::Unknown(_),
             ) => false,
             Value::Deferred(DeferredValue::Placeholder(_)) => false,
@@ -5561,6 +5576,7 @@ impl<P: ValueKind, B: BindingAddress> Value<P, B> {
     pub fn as_deferred(&self) -> Option<DeferredValueRef<'_, P, B>> {
         match self {
             Value::Deferred(d) => Some(match d {
+                DeferredValue::ProviderFunction(call) => DeferredValueRef::ProviderFunction(call),
                 DeferredValue::ModuleIf(deferred) => DeferredValueRef::ModuleIf(deferred),
                 DeferredValue::ResourceRef { path } => DeferredValueRef::ResourceRef { path },
                 DeferredValue::BindingRef { binding } => DeferredValueRef::BindingRef { binding },
@@ -6615,6 +6631,7 @@ impl<P: ValueKind, B: BindingAddress> Value<P, B> {
                     source_line: _,
                 }
                 | DeferredValue::Access(_)
+                | DeferredValue::ProviderFunction(_)
                 | DeferredValue::Unknown(_)
                 | DeferredValue::Placeholder(_),
             ) => None,
@@ -6706,6 +6723,7 @@ impl<P: ValueKind, B: BindingAddress> Value<P, B> {
             | Value::Deferred(
                 DeferredValue::ResourceRef { .. }
                 | DeferredValue::BindingRef { .. }
+                | DeferredValue::ProviderFunction(_)
                 | DeferredValue::Unknown(_),
             ) => {}
             crate::resource::Value::Reference(never) => {
@@ -6734,6 +6752,10 @@ impl<P: ValueKind, B: BindingAddress> Value<P, B> {
         };
 
         Ok(match self {
+            Self::Deferred(DeferredValue::ProviderFunction(call)) => {
+                Value::Deferred(DeferredValue::ProviderFunction(call))
+            }
+
             Self::Deferred(DeferredValue::ModuleIf(deferred)) => {
                 Value::Deferred(DeferredValue::ModuleIf(Box::new(
                     deferred.try_map_stage(|value| value.try_map_placeholder(map))?,
@@ -7057,6 +7079,10 @@ impl<P: ValueKind, B: BindingAddress> Value<P, B> {
         map: &mut BindingMapper<'_, B, T>,
     ) -> Value<P, T> {
         match self {
+            Value::Deferred(DeferredValue::ProviderFunction(call)) => {
+                Value::Deferred(DeferredValue::ProviderFunction(call))
+            }
+
             Value::Concrete(value) => Value::Concrete(value.map_bindings_in(map)),
             Value::Deferred(value) => Value::Deferred(value.map_bindings_in(map)),
             crate::resource::Value::Reference(never) => {
@@ -7183,6 +7209,7 @@ impl<P: ValueKind, B: BindingAddress> DeferredValue<P, B> {
         map: &mut BindingMapper<'_, B, T>,
     ) -> DeferredValue<P, T> {
         match self {
+            DeferredValue::ProviderFunction(call) => DeferredValue::ProviderFunction(call),
             DeferredValue::ModuleIf(deferred) => {
                 DeferredValue::ModuleIf(Box::new(deferred.map_bindings_in(map)))
             }
@@ -7631,7 +7658,7 @@ impl<P: ValueKind, B: BindingAddress> Value<P, B> {
             | Value::Concrete(ConcreteValue::Duration(_))
             | Value::Concrete(ConcreteValue::StringList(_))
             | Value::Deferred(DeferredValue::BindingRef { .. }) => {}
-            Value::Deferred(DeferredValue::Unknown(_)) => {}
+            Value::Deferred(DeferredValue::ProviderFunction(_) | DeferredValue::Unknown(_)) => {}
             Value::Deferred(DeferredValue::Placeholder(_)) => {}
             crate::resource::Value::Reference(never) => {
                 match *<P as crate::resource::ValueKind>::no_reference_payload::<B>(never) {}
@@ -7734,7 +7761,7 @@ impl<P: ValueKind, B: BindingAddress> Value<P, B> {
             // `Value::Unknown` is what a previously-unresolved reference was
             // *replaced with* by stamping passes. It is no longer a live
             // reference to walk.
-            Value::Deferred(DeferredValue::Unknown(_)) => {}
+            Value::Deferred(DeferredValue::ProviderFunction(_) | DeferredValue::Unknown(_)) => {}
             Value::Deferred(DeferredValue::Placeholder(_)) => {}
             crate::resource::Value::Reference(never) => {
                 match *<P as crate::resource::ValueKind>::no_reference_payload::<B>(never) {}
@@ -7808,10 +7835,10 @@ pub fn value_contains_unknown<P: ValueKind, B: BindingAddress>(value: &Value<P, 
             .iter()
             .any(|argument| value_contains_unknown(argument.walker_value())),
         Value::Deferred(DeferredValue::Access(access)) => value_contains_unknown(access.base()),
-        Value::Deferred(DeferredValue::Secret(inner)) => match inner.value() {
-            Ok(content) => content.visit(value_contains_unknown),
-            Err(crate::resource::PendingProviderCall) => true,
-        },
+        Value::Deferred(DeferredValue::Secret(inner)) => {
+            let content = inner.value();
+            content.visit(value_contains_unknown)
+        }
         Value::Deferred(DeferredValue::Coalesce { value, default }) => {
             value_contains_unknown(value) || value_contains_unknown(default)
         }
@@ -7853,6 +7880,8 @@ impl<P: ValueKind, B: BindingAddress> Value<P, B> {
         comparison_work::visit();
         std::mem::discriminant(self).hash(hasher);
         match self {
+            Value::Deferred(DeferredValue::ProviderFunction(call)) => call.hash_into(hasher),
+
             Value::Deferred(DeferredValue::ModuleIf(deferred)) => {
                 deferred
                     .values()
@@ -11070,10 +11099,14 @@ fn unresolved_value_error<P: PlaceholderKind>(
 ) -> Result<(), crate::value::SerializationError> {
     let context = crate::value::SerializationContext::WasmBoundary;
     match value {
+        Value::Deferred(DeferredValue::ProviderFunction(_)) => {
+            Err(crate::value::SerializationError::UnresolvedProviderFunction)
+        }
+
         Value::Deferred(DeferredValue::ModuleIf(_)) => {
             Err(crate::value::SerializationError::UnexpandedModuleIf { context })
         }
-        Value::Deferred(DeferredValue::Secret(inner)) => inner.value()?.try_inspect(|value| {
+        Value::Deferred(DeferredValue::Secret(inner)) => inner.value().try_inspect(|value| {
             require_known_classification(
                 value
                     .knowledge(&knowledge::KnowledgeContext::validation())

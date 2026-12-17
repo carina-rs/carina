@@ -526,8 +526,8 @@ A named instance selects that instance's configuration and credentials.
 Provider functions use an instance name followed by one or two function words.
 A provider call must be the whole payload of `secret()` at a complete resource
 attribute value or a value inside a literal map. Carina does not recognize
-function names itself; providers supply their declarations in the later
-provider protocol update.
+function names itself; providers declare them in their required schema
+`functions` table.
 
 ```crn
 provider aws { region = aws.Region.ap_northeast_1 }
@@ -560,9 +560,30 @@ provider calls, secrets in arguments, and the provider-call pipe form are
 also rejected. Function calls cannot be used in provider/backend configuration,
 ordinary value bindings, exports, module arguments or user function bodies.
 
-Validation never calls a provider function. This release accepts valid syntax
-but plan and apply report `provider functions are not supported yet`.
-Declarations and execution arrive with the provider protocol update.
+Validation checks names, positional argument counts and types when the schema is
+available, and defers those checks if that provider cannot be loaded. It never
+calls a provider function. Plan and live apply call the authored instance after
+initialization, including through aliases and modules. Saved-plan apply calls
+again during secret-hash verification and fails before changes if the result
+changed. Destroy, state refresh and state bucket deletion never call functions.
+
+Results appear as `(secret)` in text and as the existing secret hash in saved
+plans and state. The plaintext is registered for masking before host consumers
+receive it. A map or list result fails the scalar `secret()` payload check.
+
+With a provider declaring `kms.decrypt(ciphertext: String, key_id?: String)`,
+declaration errors include:
+
+```text
+provider mock declares no function kms.decryptt (did you mean kms.decrypt?)
+mock.kms.decrypt() expects 1 to 2 arguments, got 0
+mock.kms.decrypt(): argument ciphertext expects String, got Int
+mock.test.resource is a resource type, not a function; write it as mock.test.resource { ... }
+mock.kms.decrypt is a function, not a resource type; write it as secret(mock.kms.decrypt(...)) in an attribute value
+```
+
+Messages use the authored alias when one is present. A provider declaring no
+functions reports `provider <instance> declares no function kms.decrypt`.
 
 The old `decrypt(...)` built-in has been removed in every position, including
 pipes and calls inside `secret(...)`. Write `secret(aws.kms.decrypt('...'))`

@@ -9,6 +9,63 @@ This page shows how to write schemas with the builder API in `carina-plugin-sdk`
 
 The schema types live in `carina_core::schema`. The SDK re-exports `carina_core` as `carina_plugin_sdk::core`, so a provider depends only on `carina-plugin-sdk`.
 
+## Secret-returning functions
+
+Declare read-only functions with `CarinaProvider::functions` and handle admitted
+positional arguments in `CarinaProvider::call_function`. The SDK admits the
+declarations together with resource and configuration schemas before exporting
+metadata. This example uses the same witness constructor:
+
+```rust
+use carina_plugin_sdk::core::schema::{
+    AttributeType, FunctionDeclaration, FunctionParameter,
+    ValidatedConfigSchema, ValidatedProviderSchemaWitness,
+};
+use std::collections::BTreeMap;
+
+let functions = vec![FunctionDeclaration {
+    name: "kms.decrypt".into(),
+    params: vec![
+        FunctionParameter { name: "ciphertext".into(), attr_type: AttributeType::string(), optional: false },
+        FunctionParameter { name: "key_id".into(), attr_type: AttributeType::string(), optional: true },
+    ],
+    returns: AttributeType::string(),
+}];
+let witness = ValidatedProviderSchemaWitness::new_with_functions(
+    Vec::new(), ValidatedConfigSchema::default(), BTreeMap::new(), Vec::new(), functions,
+).unwrap();
+assert_eq!(witness.functions()[0].name, "kms.decrypt");
+```
+
+Return the declaration vector from `CarinaProvider::functions`. Native factories
+use `ValidatedProviderSchemaWitness::new_with_functions` directly.
+Function names contain one or two lower snake_case words separated by a dot.
+Names must be unique and cannot equal a resource type in the same provider.
+Parameter names must be unique; optional parameters must be trailing.
+
+Protocol 30 requires `functions`, including `"functions": []` for providers with
+none. An entry has this JSON shape (only `secret` is accepted as the return kind):
+
+```json
+{
+  "name": "kms.decrypt",
+  "params": [
+    {"name": "ciphertext", "type": {"type": "String", "identity_layer": {}, "member_layer": {}}, "optional": false},
+    {"name": "key_id", "type": {"type": "String", "identity_layer": {}, "member_layer": {}}, "optional": true}
+  ],
+  "returns": {"kind": "secret", "type": {"type": "String", "identity_layer": {}, "member_layer": {}}}
+}
+```
+
+The SDK checks the cached declaration before dispatching the handler. Unknown
+names and invalid arguments return `invalid-input`, without echoing argument
+values. It registers returned secret material before returning over WIT.
+Handlers must also keep arguments and results out of errors and diagnostics.
+Calls use the initialized instance's configuration and credentials. They must be
+read-only and deterministic: saved-plan verification calls again and compares
+the existing secret hash. See [provider functions](/reference/dsl/built-in-functions/#provider-functions)
+for call syntax and execution timing. Protocol 30 and WIT 0.5.0 are unchanged.
+
 ## Secret provider configuration
 
 Provider configuration carries a type and secrecy for each attribute:

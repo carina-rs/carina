@@ -1402,9 +1402,9 @@ fn rule_violation(rule: &InputRule<Compiled>) -> InputViolation {
 
 fn peel_secret<P: ValueKind>(mut value: &Value<P>) -> &Value<P> {
     while let Value::Deferred(DeferredValue::Secret(secret)) = value {
-        match secret.value() {
-            Ok(content) => value = content.expose_plaintext(),
-            Err(crate::resource::PendingProviderCall) => break,
+        {
+            let content = secret.value();
+            value = content.expose_plaintext()
         }
     }
     value

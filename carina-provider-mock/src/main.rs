@@ -137,6 +137,8 @@ struct DeleteToken {
 }
 
 struct MockProcessProvider {
+    function_behavior: carina_provider_mock::MockBehavior,
+    function_operations: Mutex<Vec<String>>,
     reference_table: carina_provider_mock::references::ReferenceTable,
     states: Mutex<HashMap<String, MockState>>,
     read_back_polls: Mutex<HashMap<String, u32>>,
@@ -161,6 +163,8 @@ impl Default for MockProcessProvider {
         #[cfg(target_arch = "wasm32")]
         raw_output_probe("metadata");
         Self {
+            function_behavior: Default::default(),
+            function_operations: Default::default(),
             reference_table: Default::default(),
             states: Mutex::new(HashMap::new()),
             read_back_polls: Mutex::new(HashMap::new()),
@@ -752,6 +756,44 @@ impl MockProcessProvider {
 }
 
 impl CarinaProvider for MockProcessProvider {
+    fn functions(&self) -> Vec<carina_core::schema::FunctionDeclaration> {
+        carina_provider_mock::function_declarations()
+    }
+    fn call_function(&self, name: &str, args: Vec<Value>) -> Result<Value, ProviderError> {
+        if name != "kms.decrypt" && name != "decrypt" {
+            return Err(ProviderError::invalid_input(format!(
+                "provider declares no function named '{name}'"
+            )));
+        }
+        match args.first() {
+            Some(Value::String(ciphertext)) => {
+                let operation = format!("call_function {name}");
+                self.function_operations
+                    .lock()
+                    .unwrap()
+                    .push(operation.clone());
+                if let Some(path) = &self.function_behavior.observations.operation_log {
+                    use std::io::Write;
+                    let mut file = std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(path)
+                        .map_err(|_| {
+                            ProviderError::internal("failed to append mock function log")
+                        })?;
+                    writeln!(file, "{operation}").map_err(|_| {
+                        ProviderError::internal("failed to append mock function log")
+                    })?;
+                }
+                if self.function_behavior.function_fail {
+                    return Err(ProviderError::internal("intentional mock function failure"));
+                }
+                Ok(Value::String(format!("mock-decrypted:{ciphertext}")))
+            }
+            _ => Err(ProviderError::invalid_input("invalid function arguments")),
+        }
+    }
+
     type CreateToken = CreateToken;
     type UpdateToken = UpdateToken;
     type DeleteToken = DeleteToken;
@@ -955,6 +997,8 @@ impl CarinaProvider for MockProcessProvider {
 
     fn provider_config_attribute_types(&self) -> CoreValidatedConfigSchema {
         let attributes = std::collections::BTreeMap::from([
+            ("__mock_function_log__".into(), CoreAttributeType::string()),
+            ("__mock_function_fail__".into(), CoreAttributeType::bool()),
             (
                 "__mock_reference_scope_region__".into(),
                 CoreAttributeType::string(),
@@ -1031,6 +1075,13 @@ impl CarinaProvider for MockProcessProvider {
         &mut self,
         attrs: &BTreeMap<String, Value>,
     ) -> Result<ReferenceScope, ProviderError> {
+        self.function_behavior.function_fail =
+            matches!(attrs.get("__mock_function_fail__"), Some(Value::Bool(true)));
+        self.function_behavior.observations.operation_log = match attrs.get("__mock_function_log__")
+        {
+            Some(Value::String(path)) => Some(path.into()),
+            _ => None,
+        };
         #[cfg(target_arch = "wasm32")]
         raw_output_probe("initialization");
         if let Some(Value::String(cause)) = attrs.get("__mock_initialize_cause__") {
@@ -2261,5 +2312,53 @@ mod configuration_tests {
             let wrong: CoreValue = CoreValue::Concrete(ConcreteValue::Map(Default::default()));
             assert!(ty.validate(&wrong).is_err(), "{key}");
         }
+    }
+}
+
+#[cfg(test)]
+mod provider_function_tests {
+    use super::*;
+    #[test]
+    fn provider_functions_wasm_mock_records_calls_and_owned_failure_controls() {
+        let temporary = tempfile::tempdir().unwrap();
+        let log = temporary.path().join("functions.log");
+        let mut provider = MockProcessProvider::default();
+        let mut config = BTreeMap::from([(
+            "__mock_function_log__".into(),
+            Value::String(log.to_str().unwrap().into()),
+        )]);
+        provider.initialize(&config).unwrap();
+        assert_eq!(
+            provider
+                .call_function(
+                    "kms.decrypt",
+                    vec![Value::String("FUNCTION_ARG_CANARY".into())]
+                )
+                .unwrap(),
+            Value::String("mock-decrypted:FUNCTION_ARG_CANARY".into())
+        );
+        config.insert("__mock_function_fail__".into(), Value::Bool(true));
+        provider.initialize(&config).unwrap();
+        let error = provider
+            .call_function(
+                "kms.decrypt",
+                vec![Value::String("FUNCTION_ARG_CANARY".into())],
+            )
+            .unwrap_err();
+        let encoded = carina_core::test_utils::provider_text::NativeWireFixture::to_wire(&error);
+        assert!(
+            encoded
+                .message
+                .contains("intentional mock function failure")
+        );
+        assert!(!encoded.message.contains("FUNCTION_ARG_CANARY"));
+        assert_eq!(
+            std::fs::read_to_string(log).unwrap(),
+            "call_function kms.decrypt\ncall_function kms.decrypt\n"
+        );
+        assert_eq!(
+            *provider.function_operations.lock().unwrap(),
+            ["call_function kms.decrypt", "call_function kms.decrypt"]
+        );
     }
 }

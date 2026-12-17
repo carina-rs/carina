@@ -36,9 +36,7 @@ pub(crate) fn with_runtime_function_definition_walk_count<T>(
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ResolutionError {
     #[error(transparent)]
-    ProviderFunction(#[from] crate::parser::ProviderFunctionsNotSupported),
-    #[error(transparent)]
-    PendingProviderCall(#[from] crate::resource::PendingProviderCall),
+    ProviderFunction(#[from] crate::parser::ProviderFunctionFailure),
     #[error(transparent)]
     SecretInPublicPosition(#[from] crate::resource::SecretInPublicPosition),
     #[error(transparent)]
@@ -75,11 +73,9 @@ impl ResolutionError {
         }
     }
 
-    pub(crate) fn provider_function_error(
-        &self,
-    ) -> Option<crate::parser::ProviderFunctionsNotSupported> {
+    pub(crate) fn provider_function_error(&self) -> Option<crate::parser::ProviderFunctionFailure> {
         match self {
-            Self::ProviderFunction(error) => Some(*error),
+            Self::ProviderFunction(error) => Some(error.clone()),
             Self::Context { error, .. } => error.provider_function_error(),
             Self::DeferredForExpansion(error) => match error.as_ref() {
                 crate::parser::DeferredForExpansionError::Evaluation { error, .. } => {
@@ -93,8 +89,7 @@ impl ResolutionError {
                 | crate::parser::DeferredForExpansionError::ValueAccess { .. }
                 | crate::parser::DeferredForExpansionError::Resolution { .. } => None,
             },
-            Self::PendingProviderCall(_)
-            | Self::SecretInPublicPosition(_)
+            Self::SecretInPublicPosition(_)
             | Self::CollectionPayload(_)
             | Self::InsideSecret {}
             | Self::UnavailableSecret(_)
@@ -181,9 +176,7 @@ impl crate::resource::InsideSecret for ResolutionError {
         match self {
             Self::ProviderFunction(error) => Self::ProviderFunction(error),
             Self::UnavailableSecret(error) => Self::UnavailableSecret(error.inside_secret()),
-            error @ (Self::PendingProviderCall(_)
-            | Self::SecretInPublicPosition(_)
-            | Self::CollectionPayload(_)) => error,
+            error @ (Self::SecretInPublicPosition(_) | Self::CollectionPayload(_)) => error,
             error @ Self::Context { .. } if error.is_public_boundary_error() => error,
             Self::AdmissionConstraints(findings) => {
                 Self::AdmissionConstraints(Box::new((*findings).inside_secret()))
@@ -263,8 +256,7 @@ impl From<crate::parser::ParseError> for ResolutionError {
                     Self::Message(message) => {
                         Self::Message(format!("{}: {message}", path.display()))
                     }
-                    error @ (Self::PendingProviderCall(_)
-                    | Self::SecretInPublicPosition(_)
+                    error @ (Self::SecretInPublicPosition(_)
                     | Self::CollectionPayload(_)
                     | Self::MissingUpstreamExport { .. }
                     | Self::Knowledge(_)
@@ -282,8 +274,7 @@ impl From<crate::parser::ParseError> for ResolutionError {
                     Self::Message(message) => {
                         Self::Message(crate::parser::Located::new(location, message).to_string())
                     }
-                    error @ (Self::PendingProviderCall(_)
-                    | Self::SecretInPublicPosition(_)
+                    error @ (Self::SecretInPublicPosition(_)
                     | Self::CollectionPayload(_)
                     | Self::MissingUpstreamExport { .. }
                     | Self::Knowledge(_)
@@ -776,8 +767,7 @@ pub fn resolve_value_for_plan(
             return Err(error);
         }
         Err(
-            error @ (ResolutionError::PendingProviderCall(_)
-            | ResolutionError::ProviderFunction(_)
+            error @ (ResolutionError::ProviderFunction(_)
             | ResolutionError::UnavailableSecret(_)
             | ResolutionError::SecretInPublicPosition(_)
             | ResolutionError::CollectionPayload(_)
@@ -1356,6 +1346,7 @@ fn resolve_ref_value_status_in<P: PlaceholderKind, B: BindingAddress>(
                             | DeferredValue::ResolvedFunctionCall { .. }
                             | DeferredValue::BindingRef { .. }
                             | DeferredValue::Access(_)
+                            | DeferredValue::ProviderFunction(_)
                             | DeferredValue::Unknown(_)
                             | DeferredValue::Placeholder(_)
                             | DeferredValue::Unavailable { .. }
@@ -1442,7 +1433,9 @@ fn resolve_ref_value_status_in<P: PlaceholderKind, B: BindingAddress>(
                 }
             }
         }
-        Value::Deferred(DeferredValue::Unknown(_)) => Ok(ValueResolution::Unknown(value.clone())),
+        Value::Deferred(DeferredValue::ProviderFunction(_) | DeferredValue::Unknown(_)) => {
+            Ok(ValueResolution::Unknown(value.clone()))
+        }
         Value::Deferred(DeferredValue::Unavailable { name, reason, .. }) => {
             Err(format!("{name}(): {reason}").into())
         }
@@ -2024,6 +2017,7 @@ fn resolve_ref_value_in<P: PlaceholderKind, B: BindingAddress>(
             .map(|inner| Value::Deferred(DeferredValue::Secret(inner))),
         // `Value::Unknown` is the result of stamping a previously-
         // unresolved upstream ref; it cannot be resolved further.
+        Value::Deferred(DeferredValue::ProviderFunction(call)) => call.resolve(config.catalog()),
         Value::Deferred(DeferredValue::Unknown(_)) => Ok(value.clone()),
         Value::Concrete(
             ConcreteValue::String(_)
@@ -2058,8 +2052,10 @@ mod tests {
         use crate::resource::InsideSecret;
         use std::error::Error;
         {
-            let failure = crate::parser::ProviderFunctionsNotSupported;
-            let expected = ResolutionError::ProviderFunction(failure);
+            let failure = crate::parser::ProviderFunctionFailure::from(
+                crate::provider::HostError::internal("provider function failed"),
+            );
+            let expected = ResolutionError::ProviderFunction(failure.clone());
             let contextual = ResolutionError::Context {
                 context: "OUTER_CONTEXT_CANARY".into(),
                 error: Box::new(ResolutionError::Context {
