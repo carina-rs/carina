@@ -9381,7 +9381,6 @@ impl LoadedProviderSnapshot {
     ) -> Self {
         let provider_context =
             crate::parser::LoadedProviderContext::new(crate::parser::ProviderContext {
-                function_runtime: Default::default(),
                 environment: crate::EnvironmentSnapshot::empty(),
                 provider_config_schemas: factories
                     .iter()
@@ -10361,7 +10360,6 @@ pub fn loaded_provider_snapshot_from_factories(
         ));
     let provider_context =
         crate::parser::LoadedProviderContext::new(crate::parser::ProviderContext {
-            function_runtime: Default::default(),
             environment,
             provider_config_schemas: snapshot
                 .iter()

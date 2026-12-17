@@ -2028,7 +2028,9 @@ fn resolve_ref_value_in<P: PlaceholderKind, B: BindingAddress>(
             .map(|inner| Value::Deferred(DeferredValue::Secret(inner))),
         // `Value::Unknown` is the result of stamping a previously-
         // unresolved upstream ref; it cannot be resolved further.
-        Value::Deferred(DeferredValue::ProviderFunction(call)) => call.resolve(config.catalog()),
+        // Only desired preparation owns the call capability. General reference
+        // resolution preserves the opaque recipe, including in read-only flows.
+        Value::Deferred(DeferredValue::ProviderFunction(_)) => Ok(value.clone()),
         Value::Deferred(DeferredValue::Unknown(_)) => Ok(value.clone()),
         Value::Concrete(
             ConcreteValue::String(_)

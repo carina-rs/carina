@@ -3090,12 +3090,7 @@ impl<E> ValidatedConfig<ExpandedCanonicalResources<E>> {
         } = self;
         resources
             .inner
-            .prepare_desired_side_for_plan(
-                provider_configs,
-                normalizer,
-                wiring.context().schemas(),
-                wiring.context().provider_context(),
-            )
+            .prepare_desired_side_for_plan(provider_configs, normalizer, wiring.context().schemas())
             .await
     }
 }
@@ -3108,15 +3103,21 @@ impl<E> ValidatedConfig<ExpandedPlanContext<E>> {
 }
 
 impl<E: Clone> ValidatedConfig<CanonicalResourcePair<E>> {
-    pub(crate) fn resolve_desired_functions(
+    pub(crate) fn prepare_desired_expansion<'state>(
         &mut self,
         provider_configs: &ResolvedProviderConfigs,
-    ) -> Result<(), AppError> {
-        self.resources.inner.resolve_desired_functions(
+        provider: &ProviderRouter,
+        removed: &ResolvedRemovedClaims,
+        state_file: &'state Option<StateFile>,
+    ) -> Result<DeferredForExpansionPrelude<'state>, AppError> {
+        DeferredForExpansionPrelude::new_for_desired(
+            &mut self.resources.inner,
             provider_configs,
-            self.wiring.context().provider_context(),
-        )?;
-        Ok(())
+            provider,
+            removed,
+            state_file,
+            self.wiring.context().schemas(),
+        )
     }
 
     /// Consume this validated pair through the shared deferred-`for`
@@ -3468,7 +3469,6 @@ impl WiringContext {
         let unavailable = self.unavailable_provider_kinds(providers, load_errors);
         let loaded = self.provider_context();
         carina_core::parser::ProviderContext {
-            function_runtime: Default::default(),
             environment: self.runtime.environment().clone(),
             custom_types: loaded.custom_types.with_failed_providers(unavailable),
             resource_types: loaded.resource_types.clone(),
@@ -5751,9 +5751,7 @@ pub(crate) async fn get_provider_with_ctx(
     progress_sink: ProgressSink,
     plan: &provider_mod::ProviderPlan,
 ) -> Result<ProviderRouter, AppError> {
-    let router = build_provider_router(ctx, configs, progress_sink, plan).await?;
-    configs.enable_provider_functions(ctx.provider_context(), &router);
-    Ok(router)
+    build_provider_router(ctx, configs, progress_sink, plan).await
 }
 
 pub(crate) async fn get_read_only_provider_with_ctx(
@@ -5992,11 +5990,7 @@ pub(crate) async fn create_providers_from_configs_with_ctx<S>(
     inputs: &crate::commands::apply::saved_plan::VerifiedSavedPlanProviderInputs<S>,
     plan: &provider_mod::ProviderPlan,
 ) -> Result<ProviderRouter, AppError> {
-    let router = build_provider_router(ctx, inputs.configs(), ProgressSink::Human, plan).await?;
-    inputs
-        .configs()
-        .enable_provider_functions(ctx.provider_context(), &router);
-    Ok(router)
+    build_provider_router(ctx, inputs.configs(), ProgressSink::Human, plan).await
 }
 
 /// Reproduce plan-time normalization using verified recorded configuration.
@@ -6383,8 +6377,9 @@ impl DetectedAutomaticMoves {
     }
 }
 
-/// I/O-free state derived from the identity-reconciled configuration/state
-/// view before managed and data-source refreshes run.
+/// State derived from the identity-reconciled configuration/state view before
+/// managed and data-source refreshes run. Desired construction finishes provider
+/// functions before retaining the graph used for move detection and expansion.
 ///
 /// A caller must choose one of two typed transitions before it can obtain a
 /// prepared expansion value:
@@ -6474,15 +6469,18 @@ pub struct PreserveDeferredForExpansionInputs {
 }
 
 impl<'state> DeferredForExpansionPrelude<'state> {
-    /// Build every state/config-derived input used by deferred `for`
-    /// expansion. Call this after prefix/module/anonymous identity
-    /// reconciliation has produced the state view the plan pipeline uses.
-    pub(crate) fn new<E>(
-        resources: &CanonicalResourcePair<E>,
+    /// Prepare desired functions on initialized routes before the prelude
+    /// snapshots resources for move detection or expansion. Plan, live apply
+    /// and saved-plan verification all enter through this constructor.
+    pub(crate) fn new_for_desired<E>(
+        resources: &mut CanonicalResourcePair<E>,
+        provider_configs: &ResolvedProviderConfigs,
+        provider: &ProviderRouter,
         removed: &ResolvedRemovedClaims,
         state_file: &'state Option<StateFile>,
         schemas: &SchemaRegistry,
     ) -> Result<Self, AppError> {
+        resources.resolve_desired_functions(provider_configs, provider)?;
         Self::from_sorted_resources(
             resources.parsed(),
             resources.sorted_resources().map_err(AppError::Validation)?,
@@ -7228,10 +7226,9 @@ impl<E> ExpandedCanonicalResources<E> {
         provider_configs: &ResolvedProviderConfigs,
         normalizer: &dyn HostNormalizer,
         schemas: &SchemaRegistry,
-        context: &ProviderContext,
     ) -> Result<(), AppError> {
         self.resources
-            .prepare_desired_side_for_plan(provider_configs, normalizer, schemas, context)
+            .prepare_desired_side_for_plan(provider_configs, normalizer, schemas)
             .await
     }
 }
@@ -7534,8 +7531,8 @@ pub(crate) async fn prepare_refreshed_desired(
         .map(|(id, current)| (id.clone(), current.clone()))
         .collect();
     let already_refreshed = current.keys().cloned().collect();
-    let prelude = DeferredForExpansionPrelude::new(
-        &source,
+    let prelude = DeferredForExpansionPrelude::new_for_state_refresh(
+        source.parsed(),
         &state_blocks.targets.removed_from,
         state_file,
         context.schemas(),
@@ -8980,16 +8977,16 @@ async fn create_plan_from_parsed_with_upstream_with_ctx_inner<E: Clone>(
     // create-only matching needs each owning instance's comparison scope.
     let provider =
         build_provider_router(ctx, provider_configs, progress_sink, provider_plan).await?;
-    provider_configs.enable_provider_functions(ctx.provider_context(), &provider);
-    canonical_resources.resolve_desired_functions(provider_configs, ctx.provider_context())?;
-    let parsed = canonical_resources.parsed();
-    let expansion_prelude = DeferredForExpansionPrelude::new(
-        &canonical_resources,
+    let expansion_prelude = DeferredForExpansionPrelude::new_for_desired(
+        &mut canonical_resources,
+        provider_configs,
+        &provider,
         &resolved_state_block_targets.removed_from,
         state_file,
         ctx.schemas(),
-    )?
-    .detect_moves(
+    )?;
+    let parsed = canonical_resources.parsed();
+    let expansion_prelude = expansion_prelude.detect_moves(
         ctx,
         &provider,
         &parsed.data_sources,

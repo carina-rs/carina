@@ -358,9 +358,9 @@ impl<E> CanonicalResourcePair<E> {
     pub(super) fn resolve_desired_functions(
         &mut self,
         provider_configs: &carina_core::parser::ResolvedProviderConfigs,
-        context: &carina_core::parser::ProviderContext,
+        provider: &carina_core::provider::ProviderRouter,
     ) -> Result<(), carina_core::resolver::ResolutionError> {
-        provider_configs.resolve_desired_functions(&mut self.parsed, context)
+        provider_configs.resolve_desired_functions(&mut self.parsed, &mut self.unresolved, provider)
     }
 
     pub(super) fn from_resolved_file(
@@ -484,9 +484,7 @@ impl<E> CanonicalResourcePair<E> {
         provider_configs: &carina_core::parser::ResolvedProviderConfigs,
         normalizer: &dyn carina_core::provider::HostNormalizer,
         schemas: &carina_core::schema::SchemaRegistry,
-        context: &carina_core::parser::ProviderContext,
     ) -> Result<(), crate::error::AppError> {
-        self.resolve_desired_functions(provider_configs, context)?;
         carina_core::value::canonicalize_data_sources_with_schemas(
             &mut self.parsed.data_sources,
             schemas,

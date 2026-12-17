@@ -2017,7 +2017,12 @@ async fn run_apply_locked_owned(
                 validated_config.provider_plan(),
             )
             .await?;
-            validated_config.resolve_desired_functions(provider_configs)?;
+            let expansion_prelude = validated_config.prepare_desired_expansion(
+                provider_configs,
+                &provider,
+                &resolved_state_block_targets.removed_from,
+                &state_file,
+            )?;
             let (ctx, canonical_resources) = validated_config.context_and_resources();
             let parsed = canonical_resources.parsed();
 
@@ -2034,13 +2039,7 @@ async fn run_apply_locked_owned(
             // `parsed.data_sources` holds the `read`-keyword resources. Only
             // managed resources are dependency-sorted; data sources are
             // refreshed in a later phase against the populated `managed_current`.
-            let expansion_prelude = crate::wiring::DeferredForExpansionPrelude::new(
-                canonical_resources,
-                &resolved_state_block_targets.removed_from,
-                &state_file,
-                ctx.schemas(),
-            )?
-            .detect_moves(
+            let expansion_prelude = expansion_prelude.detect_moves(
                 ctx,
                 &provider,
                 &parsed.data_sources,
@@ -2918,23 +2917,24 @@ async fn prepare_saved_plan_secret_candidates(
     let (verified_inputs, remote_bindings) =
         pending_plan.verify_provider_inputs(current_candidates, apply_target)?;
 
-    // Reuse the exact I/O-free prelude the plan path uses. `candidate_state`
+    // Reuse the exact desired prelude the plan path uses. `candidate_state`
     // is the identity-reconciled state view produced above; the current-state
     // values come from the saved plan's plan-time snapshots, so verification
     // neither performs provider reads nor observes apply-time drift.
+    let provider = verified_inputs
+        .create_providers(validated_config.context(), validated_config.provider_plan())
+        .await?;
+    pending_plan.verify_provider_scopes(&provider, apply_target)?;
+    let expansion_prelude = validated_config.prepare_desired_expansion(
+        verified_inputs.configs(),
+        &provider,
+        &state_blocks.targets.removed_from,
+        &candidate_state,
+    )?;
     let wiring = validated_config.context();
     let canonical_resources = validated_config.resources();
     let parsed = canonical_resources.parsed();
-    let provider = verified_inputs
-        .create_providers(wiring, validated_config.provider_plan())
-        .await?;
-    let expansion_prelude = crate::wiring::DeferredForExpansionPrelude::new(
-        canonical_resources,
-        &state_blocks.targets.removed_from,
-        &candidate_state,
-        wiring.schemas(),
-    )?
-    .detect_moves(
+    let expansion_prelude = expansion_prelude.detect_moves(
         wiring,
         &provider,
         &parsed.data_sources,
@@ -2948,7 +2948,6 @@ async fn prepare_saved_plan_secret_candidates(
         &candidate_state,
     )?;
     let data_source_values = pending_plan.data_source_values(&parsed.data_sources)?;
-    pending_plan.verify_provider_scopes(&provider, apply_target)?;
     let prepared_expansion = expansion_prelude
         .bind_projected_phase1_state(
             prior_states.managed,

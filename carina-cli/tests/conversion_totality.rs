@@ -235,9 +235,6 @@ fn round5_generated_p1_covers_every_grammar_context() {
                         .message()
                         .ends_with("not supported at this position")
                         || matches!(context.label, "secret" | "nested-convert")
-                        || (context.label == "provider-function-argument"
-                            && finding.message()
-                                == "checked conversion failed: (secret) failed validation")
                 }
             });
             if conversions.len() != expected

@@ -453,8 +453,12 @@ fn provider_functions_error_is_rendered_once_without_arguments_or_result() {
 }
 
 #[test]
-fn provider_functions_runtime_collection_results_still_fail_the_secret_seal() {
-    for value in [json!({"private": PLAINTEXT}), json!([PLAINTEXT])] {
+fn round3_provider_collection_results_violate_the_return_declaration() {
+    for value in [
+        json!(["X"]),
+        json!({"private": PLAINTEXT}),
+        json!([PLAINTEXT]),
+    ] {
         let fixture = project(BODY);
         let output = traced(
             &fixture,
@@ -463,14 +467,207 @@ fn provider_functions_runtime_collection_results_still_fail_the_secret_seal() {
         );
         private_output(&fixture, &output);
         assert!(!output.status.success());
-        assert!(
-            output_text(&output).contains(COLLECTION_MESSAGE),
-            "{}",
-            output_text(&output)
+        let text = output_text(&output);
+        assert_eq!(
+            text.matches("provider function returned a value outside its declared return type")
+                .count(),
+            1,
+            "{text}"
         );
+        assert!(!text.contains(COLLECTION_MESSAGE), "{text}");
+        assert!(text.contains("mock.test.resource.dst.comment"), "{text}");
         assert_eq!(calls(&fixture), ["call_function mock.kms.decrypt"]);
         assert!(!fixture.path().join("carina.state.json").exists());
     }
+}
+
+#[test]
+fn round3_provider_functions_init_does_not_call() {
+    let fixture = Fixture::resource(Availability::Installed, BODY);
+    let output = traced(
+        &fixture,
+        &["init", "."],
+        &[("CARINA_MOCK_FUNCTION_FAIL", "true".into())],
+    );
+    private_output(&fixture, &output);
+    success(&output);
+    assert!(
+        log(&fixture).is_empty(),
+        "init must perform no provider operations"
+    );
+}
+
+#[test]
+fn round3_provider_functions_deps_does_not_call() {
+    let fixture = project(BODY);
+    reset_log(&fixture);
+    let output = traced(
+        &fixture,
+        &["deps", "--json", "."],
+        &[("CARINA_MOCK_FUNCTION_FAIL", "true".into())],
+    );
+    private_output(&fixture, &output);
+    success(&output);
+    assert!(
+        log(&fixture).is_empty(),
+        "deps must perform no provider operations"
+    );
+}
+
+fn saved_apply_matches_create_only_function_move(instance: &str, in_module: bool) {
+    let routing = if instance == "us" {
+        "directives { provider = us }"
+    } else {
+        ""
+    };
+    let expression = format!(
+        "mock.test.deferred_source {{ name = 'function-move' replacement_options = {{ ciphertext = secret({instance}.kms.decrypt('{CIPHERTEXT}')) }} {routing} }}\n"
+    );
+    let mut fixture = project(BODY).file("aliases.crn", "let us = provider mock {}\n");
+    let resource_file = if in_module {
+        fixture = fixture
+            .file(
+                "main.crn",
+                "let m = use { source = './m' }\nlet child = m {}\n",
+            )
+            .file(
+                "m/attributes.crn",
+                "attributes { label: String = 'child' }\n",
+            );
+        "m/main.crn"
+    } else {
+        "main.crn"
+    };
+    fixture = fixture.file(resource_file, &expression);
+    let output = traced(&fixture, &["apply", "--auto-approve", "."], &[]);
+    private_output(&fixture, &output);
+    success(&output);
+    assert_eq!(
+        calls(&fixture),
+        [format!("call_function {instance}.kms.decrypt")]
+    );
+    let before = private_file(&fixture, "carina.state.json");
+    assert_eq!(before["resources"].as_array().unwrap().len(), 1);
+    // Do not pin the anonymous hash: only the resolved create-only values
+    // and their existing move matching behavior matter to verification.
+    fixture = fixture.file(resource_file, &format!("let renamed = {expression}"));
+    reset_log(&fixture);
+    let output = traced(&fixture, &["plan", "--out", "plan.json", "."], &[]);
+    private_output(&fixture, &output);
+    success(&output);
+    assert!(
+        output_text(&output).contains("moved from:"),
+        "{}",
+        output_text(&output)
+    );
+    assert_eq!(
+        calls(&fixture),
+        [format!("call_function {instance}.kms.decrypt")]
+    );
+    private_file(&fixture, "plan.json");
+    reset_log(&fixture);
+    let output = traced(&fixture, &["apply", "plan.json", "--auto-approve"], &[]);
+    private_output(&fixture, &output);
+    success(&output);
+    assert_eq!(
+        calls(&fixture),
+        [format!("call_function {instance}.kms.decrypt")]
+    );
+    let after = private_file(&fixture, "carina.state.json");
+    assert_eq!(after["resources"].as_array().unwrap().len(), 1);
+    let identity = after["resources"][0]["identity"].as_str().unwrap();
+    assert!(
+        identity.ends_with("renamed"),
+        "unexpected moved address: {identity}"
+    );
+    assert!(
+        !log(&fixture).lines().any(|line| line.starts_with("create ")
+            || line.starts_with("update ")
+            || line.starts_with("delete ")),
+        "a verified address move must preserve the provider object"
+    );
+}
+
+#[test]
+fn round3_saved_apply_matches_create_only_function_move() {
+    saved_apply_matches_create_only_function_move("mock", false);
+}
+
+#[test]
+fn round3_saved_apply_matches_module_create_only_function_move() {
+    saved_apply_matches_create_only_function_move("mock", true);
+}
+
+#[test]
+fn round3_saved_apply_matches_alias_create_only_function_move() {
+    saved_apply_matches_create_only_function_move("us", false);
+}
+
+#[test]
+fn round3_saved_apply_verifies_scalar_function_result_before_explicit_move() {
+    let expression = format!(
+        "mock.test.unique_identity {{ name = 'scalar-move' replacement_key = secret(mock.kms.decrypt('{CIPHERTEXT}')) }}\n"
+    );
+    let fixture = project(BODY).file("main.crn", &format!("let before = {expression}"));
+    let output = traced(&fixture, &["apply", "--auto-approve", "."], &[]);
+    private_output(&fixture, &output);
+    success(&output);
+    let fixture = fixture
+        .file("main.crn", &format!("let after = {expression}"))
+        .file("moved.crn", "moved { from = mock.test.unique_identity 'before' to = mock.test.unique_identity 'after' }\n");
+    reset_log(&fixture);
+    let output = traced(&fixture, &["plan", "--out", "plan.json", "."], &[]);
+    private_output(&fixture, &output);
+    success(&output);
+    assert!(
+        output_text(&output).contains("moved from:"),
+        "{}",
+        output_text(&output)
+    );
+    assert_eq!(calls(&fixture), ["call_function mock.kms.decrypt"]);
+    private_file(&fixture, "plan.json");
+    let state_before = fs::read(fixture.path().join("carina.state.json")).unwrap();
+    let provider_before = fs::read(fixture.path().join("mock-state.json")).unwrap();
+    reset_log(&fixture);
+    let output = traced(
+        &fixture,
+        &["apply", "plan.json", "--auto-approve"],
+        &[(
+            "CARINA_MOCK_FUNCTION_RESULT_JSON",
+            json!(CHANGED).to_string(),
+        )],
+    );
+    private_output(&fixture, &output);
+    assert!(!output.status.success(), "{}", output_text(&output));
+    assert_eq!(
+        output_text(&output)
+            .matches("the secret changed since the plan was created")
+            .count(),
+        1
+    );
+    assert_eq!(calls(&fixture), ["call_function mock.kms.decrypt"]);
+    assert_eq!(
+        fs::read(fixture.path().join("carina.state.json")).unwrap(),
+        state_before
+    );
+    assert_eq!(
+        fs::read(fixture.path().join("mock-state.json")).unwrap(),
+        provider_before
+    );
+    assert!(
+        !log(&fixture).lines().any(|line| line.starts_with("create ")
+            || line.starts_with("update ")
+            || line.starts_with("delete "))
+    );
+    reset_log(&fixture);
+    let output = traced(&fixture, &["apply", "plan.json", "--auto-approve"], &[]);
+    private_output(&fixture, &output);
+    success(&output);
+    assert_eq!(calls(&fixture), ["call_function mock.kms.decrypt"]);
+    state_hash_at(&fixture, "replacement_key");
+    let state = private_file(&fixture, "carina.state.json");
+    assert_eq!(state["resources"].as_array().unwrap().len(), 1);
+    assert_eq!(state["resources"][0]["identity"], "after");
 }
 
 fn wasm_project() -> Fixture {

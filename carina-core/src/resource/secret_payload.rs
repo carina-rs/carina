@@ -270,13 +270,19 @@ impl crate::validation::secret_uses::AllowedSecretPosition {
     pub(super) fn seal_provider_result(
         &self,
         output: ProviderFunctionOutput<Bound>,
-    ) -> Result<SecretPayload<super::NoPlaceholder, super::AbsoluteBindingAddress>, CollectionPayload>
-    {
+        declaration: &crate::schema::FunctionDeclaration<crate::schema::Compiled>,
+    ) -> Result<
+        SecretPayload<super::NoPlaceholder, super::AbsoluteBindingAddress>,
+        crate::resolver::ResolutionError,
+    > {
         let mut value = output.value;
         while let Value::Deferred(super::DeferredValue::Secret(payload)) = value {
             value = payload.value().expose_plaintext().clone();
         }
-        self.seal_value(value)
+        declaration.check_result(&value).map_err(|message| {
+            super::ProviderFunctionFailure::from(crate::provider::HostError::invalid_input(message))
+        })?;
+        self.seal_value(value).map_err(Into::into)
     }
 
     fn seal_value<P: super::PlaceholderKind, B: BindingAddress>(
@@ -808,6 +814,18 @@ mod tests {
         )
         .unwrap();
         let position = &inventory.syntax().secret_uses().allowed_positions()[0];
+        let witness = crate::schema::ValidatedProviderSchemaWitness::new_with_functions(
+            Vec::new(),
+            Default::default(),
+            Default::default(),
+            Vec::new(),
+            vec![crate::schema::FunctionDeclaration::new(
+                "kms.decrypt",
+                crate::schema::AttributeType::string(),
+            )],
+        )
+        .unwrap();
+        let declaration = &witness.functions()[0];
         // The result fields are private to this module. Production obtains this
         // stage only through the provider boundary's registration capability.
         let registered = |value| ProviderFunctionOutput::<Bound> {
@@ -817,7 +835,9 @@ mod tests {
         let mut text: super::super::ValueString = "PF4759_PRIVATE_RETURN".into();
         text.diagnostic_sensitive = true;
         let value: Value = Value::Concrete(ConcreteValue::String(text));
-        let payload = position.seal_provider_result(registered(value)).unwrap();
+        let payload = position
+            .seal_provider_result(registered(value), declaration)
+            .unwrap();
         assert!(
             super::super::PublicValue::admit(Value::Deferred(DeferredValue::Secret(
                 payload.clone()
@@ -830,7 +850,10 @@ mod tests {
             Value::Concrete(ConcreteValue::List(Vec::new())),
             Value::Concrete(ConcreteValue::Map(Default::default())),
         ] {
-            assert!(position.seal_provider_result(registered(value)).is_err());
+            assert!(matches!(
+                position.seal_provider_result(registered(value), declaration),
+                Err(crate::resolver::ResolutionError::ProviderFunction(_))
+            ));
         }
     }
 

@@ -553,6 +553,8 @@ values, `env(...)`, interpolation and pure built-in functions of those values
 are allowed. Resource outputs known only after apply, data-source attributes
 and upstream-state exports are rejected, including through a `let` and even
 when a data-source or upstream value is already available.
+Checked conversions (`value as Type`) are unsupported in provider function
+arguments and report `conversion is not supported at this position`.
 
 Calls cannot be unwrapped, interpolated, transformed, coalesced or used in a
 conditional inside `secret()`. Encrypt the complete value instead. Nested

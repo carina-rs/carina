@@ -18,6 +18,7 @@ pub const LATE_ARGUMENT_MESSAGE: &str = "mock.kms.decrypt(): arguments must be k
 pub const DATA_ARGUMENT_MESSAGE: &str = "mock.kms.decrypt(): arguments must be known at plan time; roles.names[0] is not known at validate";
 pub const UPSTREAM_ARGUMENT_MESSAGE: &str = "mock.kms.decrypt(): arguments must be known at plan time; up.ciphertext is not known at validate";
 pub const MODULE_ARGUMENT_MESSAGE: &str = "mock.kms.decrypt(): arguments must be known at plan time; v is a module argument, which is not known at validate";
+pub const CONVERSION_ARGUMENT_MESSAGE: &str = "conversion is not supported at this position";
 pub const COLLISION_MESSAGE: &str =
     "mock is both a let binding and a provider instance; rename the let binding";
 
@@ -402,6 +403,34 @@ macro_rules! provider_function_cases {
         $case!(review_static_conditional_argument, |a| Fixture::resource(a, "comment = secret(mock.kms.decrypt(if true { 'AQID' } else { 'other' }))"));
         $case!(review_pure_user_default_argument, |a| Fixture::resource(a, "comment = secret(mock.kms.decrypt(ciphertext()))")
             .file("functions.crn", "fn ciphertext(c: String = 'aqid'): String { upper(c) }\n"));
+        $case!(row61_conversion_argument_is_computed, |a| Fixture::resource(a,
+            "comment = secret(mock.kms.decrypt(('AQID') as mock.Name))")
+            .reject(CONVERSION_ARGUMENT_MESSAGE));
+        $case!(row61_conversion_of_known_alias_is_computed, |a| Fixture::resource(a,
+            "comment = secret(mock.kms.decrypt(p as mock.Name))")
+            .file("locals.crn", "let p = 'AQID'\n")
+            .reject(CONVERSION_ARGUMENT_MESSAGE));
+        $case!(row61b_conversion_of_resource_argument, |a| Fixture::new(a, with_source(
+            "comment = secret(mock.kms.decrypt(src.identifier as mock.Name))"))
+            .reject(LATE_ARGUMENT_MESSAGE));
+        $case!(row61b_conversion_of_module_argument, |a| Fixture::new(a,
+            "let m = use { source = './m' }\nlet child = m { v = 'AQID' }\n")
+            .file("m/arguments.crn", "arguments { v: String }\n")
+            .file("m/main.crn", "let dst = mock.test.resource { name = 'child' comment = secret(mock.kms.decrypt(v as mock.Name)) }\n")
+            .reject(MODULE_ARGUMENT_MESSAGE));
+        $case!(row61b_conversion_of_data_source_argument, |a| Fixture::resource(a,
+            "comment = secret(mock.kms.decrypt(roles.names[0] as mock.Name))")
+            .file("data.crn", "let roles = read mock.iam.Roles { name_regex = 'x' }\n")
+            .reject(DATA_ARGUMENT_MESSAGE));
+        $case!(row61b_conversion_of_upstream_argument, |a| upstream_argument(a)
+            .file("main.crn", &("let up = upstream_state { source = './up' }\n".to_owned()
+                + &resource("comment = secret(mock.kms.decrypt(up.ciphertext as mock.Name))"))));
+        $case!(row61b_conversion_of_loop_slot_argument, |a| Fixture::new(a,
+            "let src = mock.test.resource { name = 'src' }\nlet rs = for x in src.names { mock.test.resource { name = 'dst' comment = secret(mock.kms.decrypt(x as mock.Name)) } }\n")
+            .reject("mock.kms.decrypt(): arguments must be known at plan time; x is not known at validate"));
+        $case!(row61b_conversion_of_function_parameter, |a| Fixture::new(a,
+            "fn build(p: String) { mock.test.resource { name = 'fn' comment = secret(mock.kms.decrypt(p as mock.Name)) } }\n")
+            .reject("mock.kms.decrypt(): arguments must be known at plan time; p is not known at validate"));
         $case!(review_provider_call_piped_into_secret, |a| Fixture::resource(a, "comment = mock.kms.decrypt('AQID') |> secret()")
             .reject(UNWRAPPED_MESSAGE));
         $case!(review_parenthesized_provider_payload, |a| Fixture::resource(a, "comment = secret((mock.kms.decrypt('AQID')))")

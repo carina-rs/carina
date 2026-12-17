@@ -504,12 +504,18 @@ impl<P: ValueKind, B: BindingAddress> AuthoredExpr<P, B> {
         }
     }
 
+    /// A provider call returns a protected value, but owns public arguments.
+    /// Both dependency evidence and the Judge cross this same scope boundary.
+    fn diagnostic_scope(&self, inherited: DiagnosticScope) -> DiagnosticScope {
+        match &self.kind {
+            ExprKind::ProviderCall { .. } => DiagnosticScope::Public,
+            ExprKind::Secret => DiagnosticScope::Secret,
+            _ => inherited,
+        }
+    }
+
     fn dependency_uses(&self, scope: DiagnosticScope, output: &mut Vec<AuthoredDependency<B>>) {
-        let scope = if matches!(self.kind, ExprKind::Secret) {
-            DiagnosticScope::Secret
-        } else {
-            scope
-        };
+        let scope = self.diagnostic_scope(scope);
         if let Some((identity, authored)) = self.dependency_reference() {
             output.push(AuthoredDependency::Reference {
                 identity,
@@ -7235,12 +7241,7 @@ mod judgement {
             self.scheduling = true;
             while let Some(item) = work.pop() {
                 let id = Arc::as_ptr(&item.node) as usize;
-                let scope = if item.scope.is_secret() || matches!(item.node.kind, ExprKind::Secret)
-                {
-                    DiagnosticScope::Secret
-                } else {
-                    DiagnosticScope::Public
-                };
+                let scope = item.node.diagnostic_scope(item.scope);
                 let key = (id, scope, item.demand);
                 if item.finish {
                     active.remove(&id);
@@ -7414,11 +7415,7 @@ mod judgement {
             root: &Arc<AuthoredExpr<ParserPlaceholder, B>>,
         ) -> Option<&JudgedExpr> {
             let id = Arc::as_ptr(root) as usize;
-            let scope = if self.scope.is_secret() || matches!(root.kind, ExprKind::Secret) {
-                DiagnosticScope::Secret
-            } else {
-                DiagnosticScope::Public
-            };
+            let scope = root.diagnostic_scope(self.scope);
             self.memo.get(&(id, scope, self.demand)).or_else(|| {
                 if self.demand == JudgementDemand::PlacementSyntax {
                     self.memo.get(&(id, scope, JudgementDemand::Value))
@@ -7431,11 +7428,7 @@ mod judgement {
         fn judge_ready(&mut self, expression: &ExprValue<ParserPlaceholder, B>) -> JudgedExpr {
             let root = &expression.authored;
             let id = Arc::as_ptr(root) as usize;
-            let scope = if self.scope.is_secret() || matches!(root.kind, ExprKind::Secret) {
-                DiagnosticScope::Secret
-            } else {
-                DiagnosticScope::Public
-            };
+            let scope = root.diagnostic_scope(self.scope);
             let demand = self.demand;
             if let Some(judged) = self.cached_judgement(root) {
                 return judged.clone();

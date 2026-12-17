@@ -45,7 +45,7 @@ pub(crate) use secret_payload::SealedSecretReadResult;
 mod provider_function;
 pub(crate) use provider_function::ProviderFunctionSite;
 pub use provider_function::{
-    ProviderFunctionCall, ProviderFunctionContext, ProviderFunctionFailure, ProviderFunctionRequest,
+    ProviderFunctionCall, ProviderFunctionFailure, ProviderFunctionRequest,
 };
 pub use secret_payload::{
     CollectionPayload, ProviderEnvSecret, ProviderFunctionOutput, SecretPayload, SecretReadResult,

@@ -524,14 +524,6 @@ where
     if let Some(sf) = state_file.as_mut() {
         sf.remove_legacy_data_source_rows(&data_sources);
     }
-    let expansion_prelude = crate::wiring::DeferredForExpansionPrelude::new(
-        canonical_resources,
-        &resolved_state_block_targets.removed_from,
-        &state_file,
-        wiring.schemas(),
-    )
-    .expect("fixture deferred-for prelude must resolve");
-
     let remote_bindings = crate::commands::plan::load_fixture_upstream_states(
         &parsed.upstream_states,
         base_dir,
@@ -623,6 +615,17 @@ where
             .expect("fixture route initializes through its session");
         provider_router.add_provider_instance(route, initialized);
     }
+    let expansion_prelude = validated_config
+        .prepare_desired_expansion(
+            &resolved_provider_configs,
+            &provider_router,
+            &resolved_state_block_targets.removed_from,
+            &state_file,
+        )
+        .expect("fixture desired deferred-for prelude must resolve");
+    let (wiring, canonical_resources) = validated_config.context_and_resources();
+    let parsed = canonical_resources.parsed();
+    let data_sources: Vec<carina_core::resource::DataSource> = parsed.data_sources.clone();
     let expansion_prelude = expansion_prelude
         .detect_moves(
             wiring,

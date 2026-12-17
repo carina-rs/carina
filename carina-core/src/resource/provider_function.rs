@@ -10,6 +10,15 @@ use std::sync::{Arc, Mutex};
 /// use carina_core::resource::{ProviderFunctionCall, SecretPayload, NoPlaceholder, AbsoluteBindingAddress};
 /// fn bypass(call: ProviderFunctionCall) -> SecretPayload<NoPlaceholder, AbsoluteBindingAddress> { call }
 /// ```
+///
+/// A validation/resolution catalog cannot carry a function dispatch capability.
+///
+/// ```compile_fail,E0609
+/// use carina_core::parser::ProviderContext;
+/// fn dispatch_capability(catalog: &ProviderContext) {
+///     let _runtime = &catalog.function_runtime;
+/// }
+/// ```
 #[derive(Clone)]
 pub struct ProviderFunctionCall {
     position: AllowedSecretPosition,
@@ -82,21 +91,14 @@ impl ProviderFunctionCall {
         }
     }
 
-    pub(crate) fn resolve<P: PlaceholderKind, B: BindingAddress>(
+    fn resolve<P: PlaceholderKind, B: BindingAddress>(
         &self,
-        context: &crate::parser::ProviderContext,
+        runtime: &ProviderFunctionRuntime,
     ) -> Result<Value<P, B>, crate::resolver::ResolutionError> {
-        let runtime = context.function_runtime.0.lock().unwrap().clone();
-        match runtime {
-            Some(runtime) => self
-                .position
-                .call_provider(self, &runtime)
-                .map_err(|error| error.at_provider_function_site(self.site.as_deref()))
-                .map(|payload| Value::Deferred(DeferredValue::Secret(payload))),
-            None => Ok(Value::Deferred(DeferredValue::ProviderFunction(
-                self.clone(),
-            ))),
-        }
+        self.position
+            .call_provider(self, runtime)
+            .map_err(|error| error.at_provider_function_site(self.site.as_deref()))
+            .map(|payload| Value::Deferred(DeferredValue::Secret(payload)))
     }
 }
 
@@ -166,19 +168,9 @@ impl From<HostError> for ProviderFunctionFailure {
     }
 }
 
-/// Command-scoped slot. Its private contents can only be installed by desired
-/// configuration after provider initialization; an empty slot grants no calls.
-/// ```compile_fail,E0599
-/// use carina_core::{parser::{ReadOnlyProviderConfigs, ProviderContext}, provider::ProviderRouter};
-/// fn read_only(configs: &ReadOnlyProviderConfigs, context: &ProviderContext, router: &ProviderRouter) {
-///     configs.enable_provider_functions(context, router);
-/// }
-/// ```
-#[derive(Clone, Default)]
-pub struct ProviderFunctionContext(Arc<Mutex<Option<Arc<ProviderFunctionRuntime>>>>);
-
-/// Only desired configuration can install this initialized call capability.
-pub(crate) struct ProviderFunctionRuntime {
+/// A private capability owned only by the desired preparation below. Catalogs,
+/// ordinary resolvers, and read-only configurations cannot obtain it.
+struct ProviderFunctionRuntime {
     router: ProviderRouter,
     routes: std::collections::BTreeMap<String, ProviderInstanceKey>,
     cache: Mutex<
@@ -189,12 +181,43 @@ pub(crate) struct ProviderFunctionRuntime {
     >,
 }
 
+impl ProviderFunctionRuntime {
+    fn new(configs: &crate::parser::ResolvedProviderConfigs, router: &ProviderRouter) -> Self {
+        let routes = configs
+            .iter()
+            .filter(|config| config.binding().is_none())
+            .chain(configs.iter().filter(|config| config.binding().is_some()))
+            .map(|config| {
+                (
+                    config.binding().unwrap_or(config.name()).to_owned(),
+                    ProviderInstanceKey::new(config.name(), config.binding().map(str::to_owned)),
+                )
+            })
+            .collect();
+        Self {
+            router: router.clone(),
+            routes,
+            cache: Mutex::new(Vec::new()),
+        }
+    }
+}
+
 impl crate::parser::ResolvedProviderConfigs {
     /// Finish every owned desired secret position, including retained loop
     /// templates, before expansion snapshots, normalization and saved hash
     /// verification. Read-only configurations have no such operation.
     /// Nonliteral expressions cannot contain a recipe: public admission and
     /// the authored-position judgement prohibit that shape.
+    /// Both evaluated and authored resource views share this call cache.
+    ///
+    /// ```compile_fail,E0599
+    /// use carina_core::{parser::{ReadOnlyProviderConfigs, ExpandedFile},
+    ///     provider::ProviderRouter, resource::Resource};
+    /// fn read_only(configs: &ReadOnlyProviderConfigs, file: &mut ExpandedFile,
+    ///     authored: &mut [Resource], router: &ProviderRouter) {
+    ///     configs.resolve_desired_functions(file, authored, router);
+    /// }
+    /// ```
     pub fn resolve_desired_functions<
         E,
         P: PlaceholderKind,
@@ -209,20 +232,17 @@ impl crate::parser::ResolvedProviderConfigs {
             crate::parser::ResolvedDeferredForPhase<P, T, B>,
             B,
         >,
-        context: &crate::parser::ProviderContext,
+        authored: &mut [Resource<ModuleSource, P, B>],
+        router: &ProviderRouter,
     ) -> Result<(), crate::resolver::ResolutionError> {
+        let runtime = ProviderFunctionRuntime::new(self, router);
         fn resolve<P: PlaceholderKind, B: BindingAddress>(
             value: &mut Value<P, B>,
             site: &ProviderFunctionSite,
-            context: &crate::parser::ProviderContext,
+            runtime: &ProviderFunctionRuntime,
         ) -> Result<(), crate::resolver::ResolutionError> {
             match value {
                 Value::Deferred(DeferredValue::ProviderFunction(call)) => {
-                    if context.function_runtime.0.lock().unwrap().is_none() {
-                        return Err(crate::resolver::ResolutionError::Message(
-                            "desired provider functions require initialized instances".into(),
-                        ));
-                    }
                     call.site = Some(Arc::new(ProviderFunctionSite::new(
                         site.resource.clone(),
                         // Preserve parser-admitted key presentation while
@@ -232,16 +252,16 @@ impl crate::parser::ResolvedProviderConfigs {
                             |authored| authored.attribute.clone(),
                         ),
                     )));
-                    *value = call.resolve(context)?;
+                    *value = call.resolve(runtime)?;
                 }
                 Value::Concrete(ConcreteValue::Map(values)) => {
                     for value in values.values_mut() {
-                        resolve(value, site, context)?;
+                        resolve(value, site, runtime)?;
                     }
                 }
                 Value::Concrete(ConcreteValue::List(values)) => {
                     for value in values {
-                        resolve(value, site, context)?;
+                        resolve(value, site, runtime)?;
                     }
                 }
                 Value::Concrete(
@@ -274,12 +294,12 @@ impl crate::parser::ResolvedProviderConfigs {
             }
             Ok(())
         }
-        for resource in &mut file.resources {
+        for resource in file.resources.iter_mut().chain(authored) {
             for (attribute, value) in &mut resource.attributes {
                 resolve(
                     value,
                     &ProviderFunctionSite::new(resource.id.clone(), attribute.as_str().into()),
-                    context,
+                    &runtime,
                 )?;
             }
         }
@@ -288,7 +308,7 @@ impl crate::parser::ResolvedProviderConfigs {
                 resolve(
                     value,
                     &ProviderFunctionSite::new(source.id.clone(), attribute.as_str().into()),
-                    context,
+                    &runtime,
                 )?;
             }
         }
@@ -298,34 +318,11 @@ impl crate::parser::ResolvedProviderConfigs {
                 resolve(
                     value,
                     &ProviderFunctionSite::new(id.clone(), attribute.as_str().into()),
-                    context,
+                    &runtime,
                 )?;
             }
         }
         Ok(())
-    }
-
-    pub fn enable_provider_functions(
-        &self,
-        context: &crate::parser::ProviderContext,
-        router: &ProviderRouter,
-    ) {
-        let routes = self
-            .iter()
-            .filter(|config| config.binding().is_none())
-            .chain(self.iter().filter(|config| config.binding().is_some()))
-            .map(|config| {
-                (
-                    config.binding().unwrap_or(config.name()).to_owned(),
-                    ProviderInstanceKey::new(config.name(), config.binding().map(str::to_owned)),
-                )
-            })
-            .collect();
-        *context.function_runtime.0.lock().unwrap() = Some(Arc::new(ProviderFunctionRuntime {
-            router: router.clone(),
-            routes,
-            cache: Mutex::new(Vec::new()),
-        }));
     }
 }
 
@@ -385,14 +382,7 @@ impl AllowedSecretPosition {
                     args: &args,
                 })
                 .map_err(ProviderFunctionFailure::from)?;
-            let payload = self.seal_provider_result(output)?;
-            payload.value().try_inspect(|value| {
-                declaration.check_result(value).map_err(|message| {
-                    crate::resolver::ResolutionError::ProviderFunction(
-                        ProviderFunctionFailure::from(HostError::invalid_input(message)),
-                    )
-                })
-            })?;
+            let payload = self.seal_provider_result(output, declaration)?;
             cache.push((call.clone(), payload.clone()));
             payload
         };
@@ -517,15 +507,50 @@ mod tests {
     fn provider_call_payload_never_enters_ordinary_resolution() {
         let call = recipe("mock");
         let context = crate::parser::ProviderContext::new(crate::EnvironmentSnapshot::empty());
-        let value: AuthoredValue = call.resolve(&context).unwrap();
+        let original: AuthoredValue =
+            Value::Deferred(DeferredValue::ProviderFunction(call.clone()));
+        let value = crate::resolver::project_ref_value_status(
+            &original,
+            &crate::binding_index::ResolvedBindings::default(),
+            &context,
+        )
+        .unwrap();
         assert!(matches!(
             value,
-            Value::Deferred(DeferredValue::ProviderFunction(_))
+            crate::resolver::ValueResolution::Unknown(Value::Deferred(
+                DeferredValue::ProviderFunction(_)
+            ))
         ));
-        assert!(PublicValue::admit(value).is_err());
+        assert!(PublicValue::admit(original).is_err());
         assert!(!call.same_operation(&recipe("other")));
         assert_ne!(call.identity_label(), recipe("other").identity_label());
         assert!(crate::builtins::Builtin::from_name("mock.kms.decrypt").is_none());
+    }
+
+    #[test]
+    fn round3_general_resolver_cannot_dispatch_a_provider_recipe() {
+        let loaded = crate::parser::LoadedProviderContext::empty_for_test();
+        // An initialized desired capability must never become authority for
+        // ordinary reference/projection resolution, even in the same command.
+        let _desired_runtime = ProviderFunctionRuntime {
+            router: ProviderRouter::new(),
+            routes: Default::default(),
+            cache: Mutex::new(Vec::new()),
+        };
+        let value: AuthoredValue = Value::Deferred(DeferredValue::ProviderFunction(recipe("mock")));
+        let resolved =
+            crate::validation::deferred_types::with_session_for_test(&loaded, |session| {
+                crate::resolver::resolve_ref_value(
+                    &value,
+                    &crate::binding_index::ResolvedBindings::default(),
+                    session,
+                )
+            })
+            .expect("ordinary resolution cannot initiate a provider operation");
+        assert!(matches!(
+            resolved,
+            Value::Deferred(DeferredValue::ProviderFunction(_))
+        ));
     }
 
     #[test]

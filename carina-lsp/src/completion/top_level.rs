@@ -444,7 +444,6 @@ impl CompletionProvider {
         let base = base_path?;
         let module_path = base.join(&import_path).ok()?;
         let provider_context = carina_core::parser::ProviderContext {
-            function_runtime: Default::default(),
             environment: provider_ctx.catalog().environment.clone(),
             provider_config_schemas: provider_ctx.catalog().provider_config_schemas.clone(),
             custom_types: carina_core::parser::ProviderCustomTypes::default(),

@@ -305,6 +305,16 @@ impl<B: BindingAddress> crate::parser::SyntaxInventory<B> {
                 {
                     Ok(())
                 }
+                ExprKind::Convert { .. } => {
+                    // Availability belongs to the operand. The existing Judge
+                    // owns the rejection of conversion in function arguments.
+                    match node.authored_children().first() {
+                        Some(operand) => {
+                            self.static_argument(operand, active, parameters, suffix, label.clone())
+                        }
+                        None => Err(unavailable()),
+                    }
+                }
                 ExprKind::Access(segment) => {
                     suffix.insert(0, segment.clone());
                     match node.authored_children().first() {
