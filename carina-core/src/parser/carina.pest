@@ -81,7 +81,8 @@ validate_additive_expr = { validate_multiplicative_expr ~ (add_op ~ validate_mul
 validate_multiplicative_expr = { validate_primary ~ (multiplicative_op ~ validate_primary)* }
 compare_op = { ">=" | "<=" | "!=" | "==" | ">" | "<" }
 validate_primary = {
-    validate_function_call
+    provider_call
+  | validate_function_call
   | null_literal
   | boolean
   | float
@@ -291,6 +292,11 @@ postfix_expr = { primary ~ (index_access | field_access)* ~ (as_keyword ~ conver
 // Function call: func(args)
 function_call = { call_open ~ (expression ~ ("," ~ expression)*)? ~ paren_close }
 
+// One instance identifier followed by one or two lowercase function segments.
+// Keep the dotted name atomic, with ordinary call whitespace allowed before `(`.
+provider_call_name = @{ identifier ~ ("." ~ ASCII_ALPHA_LOWER ~ (ASCII_ALPHA_LOWER | ASCII_DIGIT | "_")*){1,2} }
+provider_call = { provider_call_name ~ paren_open ~ (expression ~ ("," ~ expression)*)? ~ paren_close }
+
 // Primary value
 // Note: `use_expr` is intentionally NOT a primary. It is a meta-statement,
 // not a value, and is only valid as the RHS of a top-level `let` binding
@@ -302,6 +308,7 @@ primary = {
   | upstream_state_expr  // Must come before module_call so "upstream_state { ... }" is not parsed as a module call
   | provider_expr        // Must come before module_call so "provider <kind> { ... }" is not parsed as a module call
   | resource_expr
+  | provider_call
   | for_expr             // Must come before module_call so "for" is not parsed as module name
   | if_expr              // Must come before module_call so "if" is not parsed as module name
   | module_call          // Must come before variable_ref so "name { ... }" is parsed as module call

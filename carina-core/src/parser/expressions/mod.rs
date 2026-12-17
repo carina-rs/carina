@@ -137,6 +137,8 @@ pub(super) fn evaluation_form(rule: super::Rule) -> EvaluationForm {
         | Rule::divide_op
         | Rule::remainder_op
         | Rule::function_call
+        | Rule::provider_call
+        | Rule::provider_call_name
         | Rule::primary
         | Rule::for_expr
         | Rule::for_head

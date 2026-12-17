@@ -3266,6 +3266,8 @@ fn compile_remaining_form(
         | Rule::multiply_op
         | Rule::numeric_tail
         | Rule::plus_op
+        | Rule::provider_call
+        | Rule::provider_call_name
         | Rule::remainder_op
         | Rule::single_quoted_char
         | Rule::single_quoted_content

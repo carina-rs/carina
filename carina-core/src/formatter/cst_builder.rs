@@ -250,7 +250,7 @@ impl<'a> CstBuilder<'a> {
             Rule::postfix_expr => {
                 Some(CstChild::Node(self.build_node(NodeKind::PostfixExpr, pair)))
             }
-            Rule::function_call => Some(CstChild::Node(
+            Rule::function_call | Rule::provider_call => Some(CstChild::Node(
                 self.build_node(NodeKind::FunctionCall, pair),
             )),
             Rule::primary => Some(CstChild::Node(self.build_node(NodeKind::Primary, pair))),
@@ -266,7 +266,7 @@ impl<'a> CstBuilder<'a> {
             )),
 
             // Atoms - these become tokens
-            Rule::namespaced_id => {
+            Rule::namespaced_id | Rule::provider_call_name => {
                 Some(CstChild::Token(Token::new(pair.as_str().to_string(), span)))
             }
             Rule::identifier | Rule::discard_pattern => {
