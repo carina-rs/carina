@@ -14,28 +14,24 @@ const SEND_PHASE_ATTRIBUTE: &str = "send_phase";
 #[derive(Clone, Copy)]
 pub enum ProbeKind {
     HttpWorld,
-    AwsWorld,
 }
 
 impl ProbeKind {
     fn description(self) -> &'static str {
         match self {
             Self::HttpWorld => "WASI HTTP send-phase probe",
-            Self::AwsWorld => "AWS-world WASI HTTP send-phase probe",
         }
     }
 
     fn schema_expectation(self) -> &'static str {
         match self {
             Self::HttpWorld => "mock HTTP probe schema must be valid",
-            Self::AwsWorld => "mock AWS HTTP probe schema must be valid",
         }
     }
 
     fn missing_attribute_message(self, attribute: &str) -> String {
         let probe = match self {
             Self::HttpWorld => "the HTTP probe",
-            Self::AwsWorld => "the AWS HTTP probe",
         };
         format!("{probe} requires a string {attribute} attribute")
     }
@@ -44,7 +40,6 @@ impl ProbeKind {
     fn runtime_components_expectation(self) -> &'static str {
         match self {
             Self::HttpWorld => "HTTP probe runtime components must be valid",
-            Self::AwsWorld => "AWS HTTP probe runtime components must be valid",
         }
     }
 
@@ -52,7 +47,6 @@ impl ProbeKind {
     fn url_expectation(self) -> &'static str {
         match self {
             Self::HttpWorld => "HTTP probe URL must be valid",
-            Self::AwsWorld => "AWS HTTP probe URL must be valid",
         }
     }
 
@@ -60,7 +54,6 @@ impl ProbeKind {
     fn method_expectation(self) -> &'static str {
         match self {
             Self::HttpWorld => "HTTP probe method must be valid",
-            Self::AwsWorld => "AWS HTTP probe method must be valid",
         }
     }
 
@@ -72,14 +65,12 @@ impl ProbeKind {
     fn identifier(self) -> &'static str {
         match self {
             Self::HttpWorld => "send-phase-probe",
-            Self::AwsWorld => "aws-send-phase-probe",
         }
     }
 
     fn identifier_expectation(self) -> &'static str {
         match self {
             Self::HttpWorld => "the probe identifier is non-empty",
-            Self::AwsWorld => "the AWS HTTP probe identifier is non-empty",
         }
     }
 }
@@ -235,27 +226,7 @@ pub fn wasi_http_send_phase(url: &str, method: &str, body: &str, kind: ProbeKind
             // host/guest contract test.
             .read_timeout(Duration::from_secs(1))
             .build();
-        struct ProbeSource;
-        impl carina_plugin_sdk::protected_material::AwsSessionSource for ProbeSource {
-            fn current_session(
-                &self,
-            ) -> carina_plugin_sdk::protected_material::AwsSessionFuture<'_> {
-                Box::pin(async {
-                    Ok(
-                        carina_plugin_sdk::protected_material::AwsSessionMaterial::new(
-                            aws_credential_types::Credentials::new(
-                                "http-probe-access-key",
-                                "http-probe-secret-key",
-                                None,
-                                None,
-                                "mock-http-source",
-                            ),
-                        ),
-                    )
-                })
-            }
-        }
-        let config = AwsSdkParts::new(ProbeSource, carina_plugin_sdk::ProviderDiagnostics::guest())
+        let config = AwsSdkParts::new(carina_plugin_sdk::ProviderDiagnostics::guest())
             .apply(Default::default())
             .build();
         let connector = config

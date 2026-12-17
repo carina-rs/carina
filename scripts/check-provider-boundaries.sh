@@ -27,7 +27,7 @@ PERMANENT = {"carina-state/src/backends/s3.rs", "carina-state/Cargo.toml"}
 # Open child issues of carina#4768, plus the permanent S3 state backend exception.
 OWNERS = {
     "carina#4759", "carina#4762", "carina#4764",
-    "carina#4765", "carina#4766", "carina#4775", "carina-plugin-wit#47", "permanent",
+    "carina#4765", "carina#4766", "carina#4775", "permanent",
 }
 errors = []
 

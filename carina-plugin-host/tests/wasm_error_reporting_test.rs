@@ -4,7 +4,7 @@
 //! must not compete with the real HTTP-path cause.
 
 use carina_plugin_host::{WasmProviderFactory, WasmProviderLoadError};
-use carina_provider_resolver::{ProviderLoadIdentity, ProviderTrustClass, VerifiedLoad};
+use carina_provider_resolver::{ProviderLoadIdentity, VerifiedLoad};
 
 /// Minimal component that imports both wasi:http and a fake interface. The
 /// HTTP-enabled binding path rejects it as an invalid provider component; the
@@ -16,7 +16,7 @@ const HTTP_AND_BOGUS_COMPONENT_WAT: &str = r#"
   (type $bogus (instance (export "missing-function" (func))))
   (import "bogus:fake-3688/iface@99.0.0" (instance (type $bogus)))
   (instance $provider)
-  (export "carina:provider/provider@0.4.0" (instance $provider))
+  (export "carina:provider/provider@0.5.0" (instance $provider))
 )
 "#;
 
@@ -28,7 +28,7 @@ const NON_WASI_BOGUS_COMPONENT_WAT: &str = r#"
   (type $bogus (instance (export "missing-function" (func))))
   (import "bogus:fake-1681/iface@99.0.0" (instance (type $bogus)))
   (instance $provider)
-  (export "carina:provider/provider@0.4.0" (instance $provider))
+  (export "carina:provider/provider@0.5.0" (instance $provider))
 )
 "#;
 
@@ -43,10 +43,7 @@ async fn render_instantiation_error(wat: &str) -> String {
         );
     }
     let err = match WasmProviderFactory::from_bytes_with_cache_dir(
-        VerifiedLoad::for_test(
-            &component,
-            ProviderLoadIdentity::for_test("fixture", ProviderTrustClass::Untrusted),
-        ),
+        VerifiedLoad::for_test(&component, ProviderLoadIdentity::for_test("fixture")),
         cache_dir.path(),
         &mut carina_plugin_host::WasmLoadNoticeSink::new(move |_| {}),
     )

@@ -468,14 +468,6 @@ impl Provider for TestProvider {
     ) -> BoxFuture<'_, ProviderResult<()>> {
         Box::pin(async { Err(ProviderError::internal("unexpected delete")) })
     }
-
-    fn required_permissions(
-        &self,
-        _id: &ResourceId,
-        _op: carina_core::effect::PlanOp,
-    ) -> ProviderResult<Vec<String>> {
-        Ok(Vec::new())
-    }
 }
 
 struct NoopExecutionObserver;

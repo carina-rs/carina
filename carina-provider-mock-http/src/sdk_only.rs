@@ -3,7 +3,6 @@
 // Any new SDK-internal wit-bindgen binding must also be reached from this
 // main, or this fixture will not cover it.
 fn main() {
-    let _ = carina_plugin_sdk::aws_credentials::current();
     #[cfg(target_arch = "wasm32")]
     {
         let diagnostic = carina_plugin_sdk::core::provider_text::ProviderDiagnostic::message(

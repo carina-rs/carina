@@ -152,8 +152,18 @@ mod fixture {
         ) -> Result<DeleteOutcome, ProviderError> {
             unreachable!()
         }
-        fn required_permissions(_id: ResourceId, _operation: PlanOp) -> Vec<String> {
-            vec![]
+        fn call_function(name: String, _args: Vec<Value>) -> Result<Value, ProviderError> {
+            Err(ProviderError::InvalidInput(ErrorDetail {
+                retryability: ErrorRetryability::Unclassified,
+                message: format!("provider declares no function named '{name}'"),
+                resource_id: None,
+                cause: None,
+                provider_name: None,
+                operation: None,
+                status: None,
+                code: None,
+                request_id: None,
+            }))
         }
         fn satisfier_hint(_target_id: ResourceId, _path: Vec<String>) -> Vec<BindingPattern> {
             vec![]

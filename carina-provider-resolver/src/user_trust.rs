@@ -14,15 +14,14 @@ use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
 use crate::provider_resolver::RegistrySignatureProtection;
-use crate::provider_trust::ProviderTrust;
 use crate::verified_artifact::OriginDownloadProof;
 
 const USER_TRUST_RECORD_VERSION: u32 = 1;
 
 /// Permission to reuse machine-local cache bytes for one source and SHA-256.
 ///
-/// The crate-private constructor checks the existing user-owned trust record
-/// for allow-listed sources. Other sources do not require a trust record.
+/// The crate-private constructor checks the existing user-owned origin record
+/// for every source before allowing reuse of machine-local cache bytes.
 /// Private fields prevent callers from bypassing that check.
 #[derive(Debug)]
 pub(crate) struct CacheReusePermit {
@@ -36,9 +35,7 @@ impl CacheReusePermit {
         sha256: &str,
         source: &RemoteSourceKey,
     ) -> Option<Self> {
-        if !ProviderTrust::remote_source_is_allowlisted(source)
-            || user_trust_record_exists(user_dirs, sha256, source)
-        {
+        if user_trust_record_exists(user_dirs, sha256, source) {
             Some(Self {
                 source: source.clone(),
                 sha256: sha256.to_string(),
@@ -118,15 +115,10 @@ impl From<UserTrustRecordSerde> for UserTrustRecord {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct UserVerifiedIdentity {
-    source: RemoteSourceKey,
     signer: Option<RegistrySignatureProtection>,
 }
 
 impl UserVerifiedIdentity {
-    pub(crate) fn source(&self) -> &RemoteSourceKey {
-        &self.source
-    }
-
     pub(crate) fn signer(&self) -> Option<&RegistrySignatureProtection> {
         self.signer.as_ref()
     }
@@ -153,6 +145,7 @@ impl UserTrustRecordError {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn display_chain(&self) -> String {
         let mut rendered = self.to_string();
         let mut source = Error::source(self);
@@ -382,7 +375,6 @@ pub(crate) fn load_user_verified_identity(
     };
     record.validate(sha256, source, &path)?;
     Ok(Some(UserVerifiedIdentity {
-        source: source.clone(),
         signer: record.signer,
     }))
 }

@@ -1814,7 +1814,6 @@ mod tests {
         use crate::error::CommandInputError;
         use crate::output_style::ColorMode;
         use crate::runtime::{BuiltinMockInputs, CommandInputs, InvocationHooks};
-        use crate::wiring::TrustedLocalGrantInputs;
         use carina_provider_mock::{ConfiguredBuiltinMock, MockBehavior, MockScope};
 
         let dirs = carina_core::TestUserDirs::new();
@@ -1832,7 +1831,7 @@ mod tests {
                     })?;
                     Ok(ConfiguredBuiltinMock::new(MockBehavior::default(), scope))
                 }),
-                trusted_local_grants: TrustedLocalGrantInputs::new(Vec::new(), None),
+
                 accepted_egress: Default::default(),
                 accepted_credentials:
                     carina_provider_resolver::AcceptedCredentialSources::parse_os(

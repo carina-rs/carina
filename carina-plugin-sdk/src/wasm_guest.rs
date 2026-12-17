@@ -806,13 +806,6 @@ macro_rules! __carina_egress_json {
 ///     egress: ["**.amazonaws.com", "**.amazonaws.com.cn"],
 /// );
 ///
-/// // AWS-kind provider with host-resolved credentials and HTTP
-/// #[cfg(target_arch = "wasm32")]
-/// carina_plugin_sdk::export_provider!(
-///     MyProvider,
-///     aws,
-///     egress: ["**.amazonaws.com", "**.amazonaws.com.cn"],
-/// );
 /// ```
 #[macro_export]
 macro_rules! export_provider {
@@ -840,30 +833,6 @@ macro_rules! export_provider {
             $crate::wasm_guest::egress_json_bytes($crate::__carina_egress_json!($($host),*));
 
         $crate::export_provider!(@internal $provider_type, http);
-    };
-    ($provider_type:ty, aws, egress: [$($host:literal),* $(,)?] $(,)?) => {
-        const _: () = {
-            $(
-                $crate::wasm_guest::assert_egress_pattern_structure($host);
-            )*
-        };
-
-        #[used]
-        #[unsafe(link_section = "carina:egress")]
-        static __CARINA_EGRESS_DECLARATION: [u8; $crate::__carina_egress_json!($($host),*).len()] =
-            $crate::wasm_guest::egress_json_bytes($crate::__carina_egress_json!($($host),*));
-
-            // Keep the AWS-world import in the component even when the
-            // provider never calls it. The host uses the import itself as the
-            // type-safe proof that an AWS-kind provider selected this world.
-            #[used]
-            static __CARINA_AWS_CREDENTIALS_IMPORT: fn() =
-                __carina_keep_aws_credentials_import;
-
-            fn __carina_keep_aws_credentials_import() {
-                let _ = $crate::aws_credentials::current();
-            }
-        $crate::export_provider!(@internal $provider_type, aws);
     };
     (@internal $provider_type:ty, $world:ident) => {
         mod __carina_wasm_guest {
@@ -2136,16 +2105,6 @@ macro_rules! export_provider {
                 }
             }
 
-            fn wit_to_sdk_plan_op(
-                op: wit_types::PlanOp,
-            ) -> $crate::PlanOp {
-                match op {
-                    wit_types::PlanOp::Create => $crate::PlanOp::Create,
-                    wit_types::PlanOp::Read => $crate::PlanOp::Read,
-                    wit_types::PlanOp::Update => $crate::PlanOp::Update,
-                    wit_types::PlanOp::Delete => $crate::PlanOp::Delete,
-                }
-            }
 
             fn sdk_to_wit_binding_pattern(
                 pattern: &$crate::BindingPattern,
@@ -2534,21 +2493,15 @@ macro_rules! export_provider {
                     }
                 }
 
-                fn required_permissions(
-                    id: wit_types::ResourceId,
-                    operation: wit_types::PlanOp,
-                ) -> Vec<String> {
+
+                fn call_function(
+                    name: String,
+                    _args: Vec<wit_types::Value>,
+                ) -> Result<wit_types::Value, wit_types::ProviderError> {
                     $crate::wasm_guest::enter_export();
-                    let proto_id = wit_to_proto_resource_id(&id);
-                    let result = {
-                        let provider = get_provider().lock().unwrap();
-                        $crate::CarinaProvider::required_permissions(
-                            &*provider,
-                            &proto_id,
-                            wit_to_sdk_plan_op(operation),
-                        )
-                    };
-                    provider_export_or_trap("required_permissions", result)
+                    Err(proto_to_wit_provider_error($crate::types::ProviderError::invalid_input(
+                        format!("provider declares no function named '{name}'"),
+                    )))
                 }
 
                 fn satisfier_hint(

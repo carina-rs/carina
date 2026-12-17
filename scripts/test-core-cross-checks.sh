@@ -15,7 +15,6 @@ import unittest
 REPO = Path(sys.argv.pop(1)).resolve()
 FILTER = (
     'not (binary(=validate_diagnostic_order) | binary(=diagnostic_replay) | test(/reference_visit/)'
-    ' | (binary(=aws_credentials_preflight_e2e) & test(=apply_without_aws_credentials_fails_fast_with_the_typed_startup_error))'
     ' | (binary(=conversion_round3) & test(=r5c_boundary_conversions_stop_before_operational_export_checks))'
     ' | (binary(=conversion_round3) & test(=round3_read_only_commands_accept_the_same_config_with_a_conversion))'
     ')'

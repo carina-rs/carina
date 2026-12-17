@@ -38,15 +38,6 @@ const VERSION: &str = env!("CARINA_VERSION_STRING");
 #[command(version = VERSION)]
 #[command(about = "A functional infrastructure management tool", long_about = None)]
 struct Cli {
-    /// Trust a local provider component as aws for this process
-    #[arg(
-        long,
-        global = true,
-        value_name = "PATH=KIND",
-        action = clap::ArgAction::Append
-    )]
-    trust_local_provider: Vec<String>,
-
     #[command(subcommand)]
     command: Commands,
 }
@@ -388,7 +379,7 @@ async fn main() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
 
     let cli = Cli::parse();
-    let inputs = process_inputs::ProcessInputs::capture(cli.trust_local_provider.clone());
+    let inputs = process_inputs::ProcessInputs::capture();
     let color_mode = inputs.color_mode;
     let cursor = inputs.cursor.clone();
     install_panic_restore_hook(&cursor);
@@ -1208,24 +1199,6 @@ mod error_format_tests {
                 .expect("removed flag must be rejected");
             assert_eq!(error.kind(), clap::error::ErrorKind::UnknownArgument);
         }
-    }
-
-    #[test]
-    fn trust_local_provider_is_repeatable_and_global() {
-        let cli = Cli::try_parse_from([
-            "carina",
-            "plan",
-            "--trust-local-provider",
-            "/tmp/aws.wasm=aws",
-            "--trust-local-provider",
-            "/tmp/awscc.wasm=aws",
-        ])
-        .unwrap();
-
-        assert_eq!(
-            cli.trust_local_provider,
-            ["/tmp/aws.wasm=aws", "/tmp/awscc.wasm=aws"]
-        );
     }
 
     #[test]

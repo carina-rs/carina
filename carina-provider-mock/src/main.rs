@@ -1926,17 +1926,6 @@ impl CarinaProvider for MockProcessProvider {
         Ok(DeleteOutcome::Deleted)
     }
 
-    fn required_permissions(
-        &self,
-        id: &ResourceId,
-        _op: carina_plugin_sdk::PlanOp,
-    ) -> Result<Vec<String>, ProviderError> {
-        if id.identity == "__mock_required_permissions_trap__" {
-            panic!("intentional mock required_permissions trap");
-        }
-        Ok(Vec::new())
-    }
-
     fn satisfier_hint(
         &self,
         target_id: &ResourceId,

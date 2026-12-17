@@ -4,7 +4,7 @@ use carina_plugin_sdk::core::schema::{ValidatedConfigSchema, ValidatedResourceSc
 use carina_plugin_sdk::types::*;
 use carina_plugin_sdk::{
     CarinaProvider, CreateAttempt, CreateStep, CreateVerdict, DeleteOutcome, Never, Pending,
-    PendingDelete, PlanOp, Poll, PollRequest, PollVerdict, Resume, ResumeStep, ResumeVerdict,
+    PendingDelete, Poll, PollRequest, PollVerdict, Resume, ResumeStep, ResumeVerdict,
     UpdateOutcome,
 };
 use std::collections::BTreeMap;
@@ -114,13 +114,6 @@ impl CarinaProvider for SafeProvider {
         _: PendingDelete<Never>,
     ) -> Result<DeleteOutcome<Never>, ProviderError> {
         unreachable!()
-    }
-    fn required_permissions(
-        &self,
-        _: &ResourceId,
-        _: PlanOp,
-    ) -> Result<Vec<String>, ProviderError> {
-        Ok(Vec::new())
     }
 }
 

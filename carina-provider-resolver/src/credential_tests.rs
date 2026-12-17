@@ -1,5 +1,5 @@
 use crate::{
-    AcceptedCredentialSources, ConsentedCredentialNames, ProviderLoadIdentity, ProviderTrustClass,
+    AcceptedCredentialSources, ConsentedCredentialNames, ProviderLoadIdentity,
     VerifiedCredentialDeclaration, VerifiedLoad, read_declared_secret,
 };
 use carina_core::{EnvironmentSnapshot, paths::ResolvedPath};
@@ -16,10 +16,7 @@ fn load(sections: &[&[u8]]) -> VerifiedLoad {
             data: Cow::Borrowed(bytes),
         });
     }
-    VerifiedLoad::for_test(
-        component.finish(),
-        ProviderLoadIdentity::for_test("acme", ProviderTrustClass::Untrusted),
-    )
+    VerifiedLoad::for_test(component.finish(), ProviderLoadIdentity::for_test("acme"))
 }
 
 #[test]
@@ -235,7 +232,10 @@ fn signed_credential_load_for(source: &str, name: &str) -> VerifiedLoad {
     let source = source.source_key();
     let digest = format!("{:x}", Sha256::digest(bytes));
     crate::verified_artifact::record_test_github_origin_download(
-        &user_dirs, &source, &digest, None,
+        &user_dirs,
+        &source,
+        &digest,
+        Some(&crate::provider_trust::current_signer_for_test("260157389")),
     )
     .unwrap();
     let verified = crate::user_trust::load_user_verified_identity(&user_dirs, &digest, &source)
@@ -269,10 +269,6 @@ fn signed_credential_record_requires_verified_identity() {
 fn signed_github_load_retains_both_consent_witnesses() {
     let source = "github.com/carina-rs/carina-provider-github";
     let load = signed_credential_load_for(source, "ordinary-provider-name");
-    assert_eq!(
-        load.identity().trust().class(),
-        ProviderTrustClass::Untrusted
-    );
     let signed = load
         .carina_rs_signed()
         .expect("verified official source remains signed");

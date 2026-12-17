@@ -3290,13 +3290,6 @@ mod historical_display_tests {
         {
             unreachable!()
         }
-        fn required_permissions(
-            &self,
-            _: &ResourceId,
-            _: carina_core::effect::PlanOp,
-        ) -> carina_core::provider::ProviderResult<Vec<String>> {
-            Ok(Vec::new())
-        }
     }
 
     struct HistoricalOperandFixture {

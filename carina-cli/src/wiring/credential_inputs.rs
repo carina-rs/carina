@@ -126,7 +126,7 @@ pub(crate) fn pre_read_declared_provider_secrets<E>(
 
 #[cfg(test)]
 pub(crate) fn test_catalog() -> RuntimeCredentialCatalog {
-    use carina_provider_resolver::{ProviderLoadIdentity, ProviderTrustClass};
+    use carina_provider_resolver::ProviderLoadIdentity;
     const JSON: &[u8] = br#"{"version":1,"attributes":{"api_token":{"env":["ACME_TOKEN","ACME_TOKEN_FALLBACK"]},"opt_token":{"env":["OPT_TOKEN"]}}}"#;
     fn leb(output: &mut Vec<u8>, mut n: usize) {
         loop {
@@ -146,10 +146,7 @@ pub(crate) fn test_catalog() -> RuntimeCredentialCatalog {
     bytes.push(0);
     leb(&mut bytes, section.len());
     bytes.extend(section);
-    let load = VerifiedLoad::for_test(
-        bytes,
-        ProviderLoadIdentity::for_test("acme", ProviderTrustClass::Untrusted),
-    );
+    let load = VerifiedLoad::for_test(bytes, ProviderLoadIdentity::for_test("acme"));
     let declaration = VerifiedCredentialDeclaration::read(&load).unwrap();
     let directory = tempfile::tempdir().unwrap();
     let project = carina_core::paths::ResolvedPath::new(directory.path()).unwrap();

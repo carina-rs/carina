@@ -1,5 +1,5 @@
 use carina_core::{parser::ProviderLoadingConfig, provider_source::ProviderSource};
-use carina_provider_resolver::{InstalledProvider, TrustedLocalGrants};
+use carina_provider_resolver::InstalledProvider;
 use std::path::{Path, PathBuf};
 
 /// Same accepted layouts and flat-name ambiguity rule as PR 0's identity probe.
@@ -108,19 +108,4 @@ pub fn installed(
                 .map_err(|error| error.to_string())
         }
     }
-}
-
-pub fn grants(configs: &[(PathBuf, ProviderLoadingConfig)]) -> Result<TrustedLocalGrants, String> {
-    let mut values = Vec::new();
-    for (_, config) in configs {
-        if let Some(ProviderSource::File(source)) = config.source() {
-            let kind = match config.name() {
-                "aws" | "awscc" => "aws",
-                "github" => "github",
-                _ => continue,
-            };
-            values.push(format!("{}={kind}", source.path()));
-        }
-    }
-    TrustedLocalGrants::parse(&values, None).map_err(|error| error.to_string())
 }

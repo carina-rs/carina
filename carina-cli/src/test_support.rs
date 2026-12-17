@@ -2,7 +2,6 @@
 use crate::cursor::CursorState;
 use crate::output_style::ColorMode;
 use crate::runtime::{BuiltinMockInputs, CommandInputs, CommandRuntime, InvocationHooks};
-use crate::wiring::TrustedLocalGrantInputs;
 use carina_core::{EnvironmentSnapshot, TestUserDirs};
 use carina_provider_mock::{ConfiguredBuiltinMock, MockBehavior, MockScope};
 use std::sync::{Arc, OnceLock};
@@ -347,7 +346,7 @@ impl TestCommandRuntime {
             CommandInputs {
                 environment: self.environment.clone(),
                 builtin_mock: BuiltinMockInputs::deferred(move || Ok(configured)),
-                trusted_local_grants: TrustedLocalGrantInputs::new(Vec::new(), None),
+
                 accepted_egress: Default::default(),
                 accepted_credentials:
                     carina_provider_resolver::AcceptedCredentialSources::parse_os(

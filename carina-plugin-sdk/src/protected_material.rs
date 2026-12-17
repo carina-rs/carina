@@ -25,16 +25,6 @@ impl std::error::Error for RequestPreparationError {
     }
 }
 
-#[cfg(feature = "aws")]
-// Native builds without the WASI transport expose source definitions only.
-#[cfg_attr(
-    not(any(target_arch = "wasm32", test, feature = "test-utils")),
-    allow(dead_code, reason = "AWS material is consumed by the WASI transport")
-)]
-mod aws;
-#[cfg(feature = "aws")]
-pub use aws::{AwsSessionFuture, AwsSessionMaterial, AwsSessionSource};
-
 /// A service secret awaiting acknowledged diagnostic registration.
 pub struct SecretMaterial(String);
 impl SecretMaterial {

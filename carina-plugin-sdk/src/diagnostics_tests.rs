@@ -240,8 +240,7 @@ fn invalid_authorization_is_a_preparation_error_without_a_credential_echo() {
 
 #[cfg(feature = "aws")]
 #[tokio::test]
-async fn apply_replaces_credentials_and_preserves_remaining_settings() {
-    use crate::protected_material::AwsSessionMaterial;
+async fn apply_installs_http_client_and_preserves_provider_credentials() {
     use crate::wasi_http::AwsSdkParts;
     use aws_credential_types::{
         Credentials,
@@ -250,15 +249,6 @@ async fn apply_replaces_credentials_and_preserves_remaining_settings() {
     use aws_types::{SdkConfig, region::Region};
 
     let session = ProviderPlan::state_only().test_session("aws", None, None);
-    let source = super::aws_session_tests::StaticSource(AwsSessionMaterial::new(
-        aws_credential_types::Credentials::new(
-            "registered-access",
-            "registered-secret",
-            Some("registered-token".into()),
-            None,
-            "pairing-test-source",
-        ),
-    ));
     let builder = SdkConfig::builder()
         .region(Region::new("us-west-2"))
         .credentials_provider(SharedCredentialsProvider::new(Credentials::new(
@@ -268,7 +258,7 @@ async fn apply_replaces_credentials_and_preserves_remaining_settings() {
             None,
             "previous-builder-provider",
         )));
-    let config = AwsSdkParts::new(source, ProviderDiagnostics::from_session(&session))
+    let config = AwsSdkParts::new(ProviderDiagnostics::from_session(&session))
         .apply(builder.build().into_builder())
         .build();
     let credentials = config
@@ -277,9 +267,9 @@ async fn apply_replaces_credentials_and_preserves_remaining_settings() {
         .provide_credentials()
         .await
         .unwrap();
-    assert_eq!(credentials.access_key_id(), "registered-access");
-    assert_eq!(credentials.secret_access_key(), "registered-secret");
-    assert_eq!(credentials.session_token(), Some("registered-token"));
+    assert_eq!(credentials.access_key_id(), "unregistered-access");
+    assert_eq!(credentials.secret_access_key(), "unregistered-secret");
+    assert_eq!(credentials.session_token(), None);
     assert_eq!(config.region().unwrap().as_ref(), "us-west-2");
     assert!(config.http_client().is_some());
 }

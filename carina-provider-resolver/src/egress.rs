@@ -860,9 +860,7 @@ mod tests {
     };
     use crate::user_trust::load_user_verified_identity;
     use crate::verified_artifact::record_test_github_origin_download;
-    use crate::{
-        ProviderLoadIdentity, ProviderLoadSource, ProviderTrust, ProviderTrustClass, VerifiedLoad,
-    };
+    use crate::{ProviderLoadIdentity, ProviderLoadSource, ProviderTrust, VerifiedLoad};
 
     const VALID_DECLARATION: &[u8] = br#"{"version":1,"hosts":["api.example.com"]}"#;
 
@@ -890,11 +888,11 @@ mod tests {
     }
 
     fn load(bytes: &[u8]) -> VerifiedLoad {
-        load_named(bytes, "mock", ProviderTrustClass::Untrusted)
+        load_named(bytes, "mock")
     }
 
-    fn load_named(bytes: &[u8], name: &str, class: ProviderTrustClass) -> VerifiedLoad {
-        VerifiedLoad::for_test(bytes, ProviderLoadIdentity::for_test(name, class))
+    fn load_named(bytes: &[u8], name: &str) -> VerifiedLoad {
+        VerifiedLoad::for_test(bytes, ProviderLoadIdentity::for_test(name))
     }
 
     fn classified_signed_remote_load(bytes: &[u8]) -> VerifiedLoad {
@@ -908,7 +906,13 @@ mod tests {
             carina_core::provider_source::ProviderSource::File(_) => unreachable!(),
         };
         let sha256 = format!("{:x}", Sha256Hasher::digest(bytes));
-        record_test_github_origin_download(&user_dirs, &source, &sha256, None).unwrap();
+        record_test_github_origin_download(
+            &user_dirs,
+            &source,
+            &sha256,
+            Some(&crate::provider_trust::current_signer_for_test("260157389")),
+        )
+        .unwrap();
         let verified_identity = load_user_verified_identity(&user_dirs, &sha256, &source)
             .unwrap()
             .unwrap();
@@ -1048,19 +1052,16 @@ mod tests {
         let first = VerifiedEgressDeclaration::read(&load_named(
             &component_with_declaration_and_build_id(VALID_DECLARATION, 1),
             "first",
-            ProviderTrustClass::Untrusted,
         ))
         .unwrap();
         let same_source = VerifiedEgressDeclaration::read(&load_named(
             &component_with_declaration_and_build_id(VALID_DECLARATION, 2),
             "first",
-            ProviderTrustClass::Untrusted,
         ))
         .unwrap();
         let other_source = VerifiedEgressDeclaration::read(&load_named(
             &component_with_declaration_and_build_id(VALID_DECLARATION, 2),
             "second",
-            ProviderTrustClass::Untrusted,
         ))
         .unwrap();
 
@@ -1079,13 +1080,11 @@ mod tests {
         let first = VerifiedEgressDeclaration::read(&load_named(
             &component_with_sections(&[VALID_DECLARATION]),
             "first",
-            ProviderTrustClass::Untrusted,
         ))
         .unwrap();
         let other = VerifiedEgressDeclaration::read(&load_named(
             &component_with_sections(&[VALID_DECLARATION]),
             "other",
-            ProviderTrustClass::Untrusted,
         ))
         .unwrap();
         let locked = LockedEgress::new(
@@ -1102,12 +1101,8 @@ mod tests {
     }
 
     #[test]
-    fn trusted_local_classification_cannot_back_a_signed_lock_record() {
-        let load = load_named(
-            &component_with_sections(&[VALID_DECLARATION]),
-            "aws",
-            ProviderTrustClass::Aws,
-        );
+    fn local_artifact_cannot_back_a_signed_lock_record() {
+        let load = load_named(&component_with_sections(&[VALID_DECLARATION]), "aws");
         let signed = load.carina_rs_signed();
         let declaration = VerifiedEgressDeclaration::read(&load).unwrap();
         let locked = LockedEgress::new(

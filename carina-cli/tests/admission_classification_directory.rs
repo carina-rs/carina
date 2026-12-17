@@ -19,8 +19,7 @@ impl Editor {
     async fn load(root: &Path) -> Self {
         let home = tempfile::tempdir().unwrap();
         let dirs = UserDirs::under(home.path());
-        let builder: FactoryBuilder =
-            Arc::new(move |configs| build_factories(Ok(&dirs), configs, &Default::default()));
+        let builder: FactoryBuilder = Arc::new(move |configs| build_factories(Ok(&dirs), configs));
         let states = tokio::sync::RwLock::new(ProviderStates::new(EnvironmentSnapshot::empty()));
         let reload = reload_provider_states(root, &builder, Some(&install_prober()), &states).await;
         assert!(reload.warnings.is_empty(), "{:?}", reload.warnings);

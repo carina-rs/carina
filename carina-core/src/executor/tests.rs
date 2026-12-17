@@ -1258,14 +1258,6 @@ impl Provider for MockProvider {
         let result = self.delete_results.lock().unwrap().remove(0);
         Box::pin(async move { result })
     }
-
-    fn required_permissions(
-        &self,
-        _id: &ResourceId,
-        _op: crate::effect::PlanOp,
-    ) -> ProviderResult<Vec<String>> {
-        Ok(Vec::new())
-    }
 }
 
 fn call_position(calls: &[(String, String)], op: &str, id: &str) -> usize {
@@ -2021,14 +2013,6 @@ impl Provider for DelayedCountingProvider {
             Ok(())
         })
     }
-
-    fn required_permissions(
-        &self,
-        _id: &ResourceId,
-        _op: crate::effect::PlanOp,
-    ) -> ProviderResult<Vec<String>> {
-        Ok(Vec::new())
-    }
 }
 
 struct PendingWaitProvider {
@@ -2111,14 +2095,6 @@ impl Provider for PendingWaitProvider {
         _attempt: crate::provider::DeleteAttempt,
     ) -> BoxFuture<'_, ProviderResult<()>> {
         Box::pin(async { Err(ProviderError::internal("delete not used")) })
-    }
-
-    fn required_permissions(
-        &self,
-        _id: &ResourceId,
-        _op: crate::effect::PlanOp,
-    ) -> ProviderResult<Vec<String>> {
-        Ok(Vec::new())
     }
 }
 
@@ -2348,14 +2324,6 @@ impl Provider for PendingRefreshProvider {
     ) -> BoxFuture<'_, ProviderResult<()>> {
         Box::pin(async { Err(ProviderError::internal("delete not used")) })
     }
-
-    fn required_permissions(
-        &self,
-        _id: &ResourceId,
-        _op: crate::effect::PlanOp,
-    ) -> ProviderResult<Vec<String>> {
-        Ok(Vec::new())
-    }
 }
 
 struct PrioritizeCleanupOnRefresh {
@@ -2439,14 +2407,6 @@ impl Provider for CheckpointBlockingProvider {
     ) -> BoxFuture<'_, ProviderResult<()>> {
         Box::pin(async { Err(ProviderError::internal("delete not used")) })
     }
-
-    fn required_permissions(
-        &self,
-        _id: &ResourceId,
-        _op: crate::effect::PlanOp,
-    ) -> ProviderResult<Vec<String>> {
-        Ok(Vec::new())
-    }
 }
 
 impl ControlledReadyCreateProvider {
@@ -2527,14 +2487,6 @@ impl Provider for ControlledReadyCreateProvider {
         _attempt: crate::provider::DeleteAttempt,
     ) -> BoxFuture<'_, ProviderResult<()>> {
         Box::pin(async { Err(ProviderError::internal("delete not used")) })
-    }
-
-    fn required_permissions(
-        &self,
-        _id: &ResourceId,
-        _op: crate::effect::PlanOp,
-    ) -> ProviderResult<Vec<String>> {
-        Ok(Vec::new())
     }
 }
 
@@ -9343,14 +9295,6 @@ async fn test_fine_grained_scheduling_starts_dependent_before_slow_peer_complete
         ) -> BoxFuture<'_, ProviderResult<()>> {
             Box::pin(async { Err(ProviderError::internal("not implemented")) })
         }
-
-        fn required_permissions(
-            &self,
-            _id: &ResourceId,
-            _op: crate::effect::PlanOp,
-        ) -> ProviderResult<Vec<String>> {
-            Ok(Vec::new())
-        }
     }
 
     let call_log = Arc::new(Mutex::new(Vec::new()));
@@ -9509,14 +9453,6 @@ impl Provider for YieldingUpdateProvider {
         _attempt: crate::provider::DeleteAttempt,
     ) -> BoxFuture<'_, ProviderResult<()>> {
         Box::pin(async { Err(ProviderError::internal("not implemented")) })
-    }
-
-    fn required_permissions(
-        &self,
-        _id: &ResourceId,
-        _op: crate::effect::PlanOp,
-    ) -> ProviderResult<Vec<String>> {
-        Ok(Vec::new())
     }
 }
 
@@ -10396,14 +10332,6 @@ impl Provider for RecordingMockProvider {
     ) -> BoxFuture<'_, ProviderResult<()>> {
         Box::pin(async { Err(ProviderError::internal("not implemented")) })
     }
-
-    fn required_permissions(
-        &self,
-        _id: &ResourceId,
-        _op: crate::effect::PlanOp,
-    ) -> ProviderResult<Vec<String>> {
-        Ok(Vec::new())
-    }
 }
 
 struct CascadeReplaceProvider {
@@ -10520,14 +10448,6 @@ impl Provider for CascadeReplaceProvider {
             .unwrap()
             .push(("delete".to_string(), id.to_string()));
         Box::pin(async { Ok(()) })
-    }
-
-    fn required_permissions(
-        &self,
-        _id: &ResourceId,
-        _op: crate::effect::PlanOp,
-    ) -> ProviderResult<Vec<String>> {
-        Ok(Vec::new())
     }
 }
 
@@ -11719,14 +11639,6 @@ impl Provider for IdentifierAwareProvider {
     ) -> BoxFuture<'_, ProviderResult<()>> {
         Box::pin(async move { Ok(()) })
     }
-
-    fn required_permissions(
-        &self,
-        _id: &ResourceId,
-        _op: crate::effect::PlanOp,
-    ) -> ProviderResult<Vec<String>> {
-        Ok(Vec::new())
-    }
 }
 
 /// Regression for carina#3119: a resource created *in the same apply run*
@@ -12669,14 +12581,6 @@ async fn deferred_replace_delete_runs_in_flight_after_completed_sibling_wakes_no
             let id = attempt.id();
             let id = id.clone();
             Box::pin(async move { self.delete_id(&id).await })
-        }
-
-        fn required_permissions(
-            &self,
-            _id: &ResourceId,
-            _op: crate::effect::PlanOp,
-        ) -> ProviderResult<Vec<String>> {
-            Ok(Vec::new())
         }
     }
 

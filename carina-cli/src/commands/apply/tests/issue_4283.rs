@@ -228,13 +228,6 @@ impl Provider for Mock {
         cloud.live.remove(identifier.as_str());
         Box::pin(async { Ok(()) })
     }
-    fn required_permissions(
-        &self,
-        _: &ResourceId,
-        _: carina_core::effect::PlanOp,
-    ) -> ProviderResult<Vec<String>> {
-        Ok(Vec::new())
-    }
 }
 fn write_config(fixture: &ApplyCancellationFixture, generation: &str) {
     std::fs::write(

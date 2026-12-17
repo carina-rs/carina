@@ -139,13 +139,6 @@ where
         fn delete(&self, _: DeleteAttempt) -> BoxFuture<'_, ProviderResult<()>> {
             panic!("unexpected fixture delete")
         }
-        fn required_permissions(
-            &self,
-            _: &ResourceId,
-            _: carina_core::effect::PlanOp,
-        ) -> ProviderResult<Vec<String>> {
-            panic!("unexpected fixture permissions")
-        }
     }
 
     WritebackFixture {

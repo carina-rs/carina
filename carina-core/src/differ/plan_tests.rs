@@ -1255,14 +1255,6 @@ impl crate::provider::Provider for HintProvider {
         Box::pin(async { panic!("unexpected delete") })
     }
 
-    fn required_permissions(
-        &self,
-        _id: &ResourceId,
-        _op: crate::effect::PlanOp,
-    ) -> crate::provider::ProviderResult<Vec<String>> {
-        Ok(Vec::new())
-    }
-
     fn satisfier_hint(
         &self,
         _target_id: &ResourceId,

@@ -13,7 +13,7 @@ use carina_plugin_sdk::core::schema::{
 use carina_plugin_sdk::types::*;
 use carina_plugin_sdk::{
     CarinaProvider, CreateAttempt, CreateStep, CreateVerdict, DeleteOutcome, Never, Pending,
-    PendingDelete, PhasedToken, PlanOp, Poll, PollVerdict, Resume, ResumeStep, ResumeVerdict,
+    PendingDelete, PhasedToken, Poll, PollVerdict, Resume, ResumeStep, ResumeVerdict,
     UpdateOutcome,
 };
 use carina_provider_mock::pattern_mode_schema;
@@ -264,14 +264,6 @@ impl CarinaProvider for MockHttpProvider {
         pending: PendingDelete<Self::DeleteToken>,
     ) -> Result<DeleteOutcome<Self::DeleteToken>, ProviderError> {
         match pending.token {}
-    }
-
-    fn required_permissions(
-        &self,
-        _id: &ResourceId,
-        _op: PlanOp,
-    ) -> Result<Vec<String>, ProviderError> {
-        Ok(Vec::new())
     }
 }
 

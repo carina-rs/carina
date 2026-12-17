@@ -751,7 +751,7 @@ type each bullet names; read that type's rustdoc for the details.
   Unproven regex containment defers to the value check. At annotated sinks,
   declaration equality and display-name equality do not replace identity
   admission; mismatch names expose differing constraints or scalar kinds.
-- **Provider configuration secrets** (carina#4737): protocol 29 config records
+- **Provider configuration secrets** (carina#4737): protocol 30 config records
   pair `attr_type` with mandatory `ConfigSecrecy::Public` or
   `Secret(SecretRequirement::{Required, Optional})`, without a serde default.
   Validated schema compilation and witness walks preserve both. The syntax-only
@@ -774,7 +774,9 @@ type each bullet names; read that type's rustdoc for the details.
   The reader seals selected nonempty values; core receives explicit PreReadProviderSecrets
   batches and merges only omitted declared-secret slots. Missing Required defaults
   fail before provider construction; authored env never falls back. Candidate reorder
-  is consent drift. WIT 0.4.0 uses generic guest secret registration; state stays 22.
+  is consent drift. WIT 0.5.0 registers generic secrets only; state stays 22.
+  All providers obtain credentials through this declared route. Guests receive
+  only HOME and RUST_LOG from the host environment.
 - **Schema field transport**: `StructField` and `AttributeSchema` cross the
   WASM boundary as JSON via the `schemas: func() -> string` WIT export. The
   sole typed core/protocol boundary is `carina_core::protocol_convert`: the SDK
@@ -935,14 +937,15 @@ type each bullet names; read that type's rustdoc for the details.
   rejected before any guest code runs. The typed event channel
   (`ProviderEvent`, `BoundProviderEvent`), host-side masking, discard-only raw
   WASI stdio, host config-secret masking before callbacks, registered protected
-  material (AWS session credentials and generic secrets: `AwsSessionMaterial`,
-  `AwsSdkParts`, `SecretMaterial`, opaque `RegisteredSecret`), the buffered-body WASI HTTP transport, per-call
+  material (`SecretMaterial`, opaque `RegisteredSecret`), the buffered-body WASI HTTP transport, per-call
   budgets and the consumed `ProviderSessionBuilder` are held by private
   fields, compile_fail doctests and the provider diagnostics tests. Generic
   guest `register_secret` remains idempotent with host config masking; only its
   acknowledgement mints `RegisteredSecret`, whose `authorize_bearer` and
-  `authorize_header` produce `RegisteredRequest`. WIT 0.4.0 removes the GitHub
-  token variant and runtime environment partition; AWS imports stay unchanged. The
+  `authorize_header` produce `RegisteredRequest`. `AwsSdkParts::new(diagnostics)`
+  installs only the SDK HTTP client; providers configure their own credentials.
+  WIT 0.5.0 uses the ordinary or HTTP world and has no credential import.
+  Its mandatory function export rejects undeclared names without echoing arguments. The
   `provider-host` feature boundary, including the wasm32 `compile_error!`, is
   held by the provider-diagnostic-host-api fixtures of
   `scripts/check-provider-cause-test-api.sh` and by the manifest check in

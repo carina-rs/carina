@@ -230,14 +230,6 @@ impl Provider for NoopProvider {
     ) -> BoxFuture<'_, ProviderResult<()>> {
         Box::pin(async { Ok(()) })
     }
-
-    fn required_permissions(
-        &self,
-        _id: &carina_core::resource::ResourceId,
-        _op: carina_core::effect::PlanOp,
-    ) -> ProviderResult<Vec<String>> {
-        Ok(Vec::new())
-    }
 }
 
 fn factories() -> Vec<carina_cli::wiring::LoadedProviderFactory> {

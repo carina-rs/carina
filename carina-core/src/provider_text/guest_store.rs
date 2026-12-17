@@ -2,7 +2,10 @@
 
 use std::ops::{Deref, DerefMut};
 
-use super::{GuestCredentialHandoff, GuestInputInventory};
+#[cfg(test)]
+use super::GuestCredentialHandoff;
+use super::GuestInputInventory;
+#[cfg(test)]
 use crate::resource::{AbsoluteBindingAddress, NoPlaceholder, SecretPayload};
 
 /// Delegate an enclosing error's captured rendering to an existing diagnostic.
@@ -88,6 +91,7 @@ impl<T> GuestStoreData<T> {
         self.inputs = inputs;
     }
 
+    #[cfg(test)]
     pub fn credential_handoff<'a>(
         &'a self,
         secret: &'a SecretPayload<NoPlaceholder, AbsoluteBindingAddress>,

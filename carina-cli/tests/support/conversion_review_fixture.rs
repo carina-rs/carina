@@ -352,13 +352,6 @@ impl Provider for MeasuringProvider {
         self.events.lock().unwrap().push(json!({"op":"delete", "id":attempt.id().to_string(), "identifier":attempt.identifier().to_string(), "directives":format!("{:?}", attempt.request().directives())}));
         self.inner.delete(attempt)
     }
-    fn required_permissions(
-        &self,
-        id: &ResourceId,
-        op: carina_core::effect::PlanOp,
-    ) -> ProviderResult<Vec<String>> {
-        self.inner.required_permissions(id, op)
-    }
 }
 
 struct Fixture {

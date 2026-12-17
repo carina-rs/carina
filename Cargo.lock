@@ -1018,7 +1018,6 @@ dependencies = [
  "base64 0.22.1",
  "carina-cli",
  "carina-core",
- "carina-credentials-aws",
  "carina-lsp",
  "carina-plugin-host",
  "carina-provider-mock",
@@ -1098,23 +1097,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "carina-credentials-aws"
-version = "0.20.0"
-dependencies = [
- "aws-config",
- "aws-credential-types",
- "carina-core",
- "carina-plugin-host",
- "carina-provider-protocol",
- "log",
- "rustls 0.23.36",
- "rustls-native-certs",
- "sha1",
- "tempfile",
- "tokio",
-]
-
-[[package]]
 name = "carina-lsp"
 version = "0.20.0"
 dependencies = [
@@ -1138,23 +1120,6 @@ dependencies = [
  "tempfile",
  "tokio",
  "tower-lsp",
-]
-
-[[package]]
-name = "carina-plugin-bindings-aws"
-version = "0.20.0"
-dependencies = [
- "carina-plugin-bindings-aws-credentials",
- "carina-plugin-bindings-diagnostics",
- "wasi 0.14.7+wasi-0.2.4",
- "wit-bindgen 0.54.0",
-]
-
-[[package]]
-name = "carina-plugin-bindings-aws-credentials"
-version = "0.20.0"
-dependencies = [
- "wit-bindgen 0.54.0",
 ]
 
 [[package]]
@@ -1231,8 +1196,6 @@ dependencies = [
  "aws-smithy-types",
  "aws-types",
  "carina-core",
- "carina-plugin-bindings-aws",
- "carina-plugin-bindings-aws-credentials",
  "carina-plugin-bindings-diagnostics",
  "carina-plugin-bindings-http",
  "carina-plugin-bindings-provider",
@@ -1265,7 +1228,6 @@ dependencies = [
 name = "carina-provider-mock-http"
 version = "0.20.0"
 dependencies = [
- "aws-credential-types",
  "aws-smithy-runtime-api",
  "carina-plugin-sdk",
  "carina-provider-mock",

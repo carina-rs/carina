@@ -173,15 +173,6 @@ fn error_to_wit(error: protocol::ProviderError) -> types::ProviderError {
 
 pub(super) fn register(material: wire::ProtectedMaterial) -> Result<(), wire::RegistrationError> {
     let material = match material {
-        wire::ProtectedMaterial::AwsSession(wire::AwsSession {
-            access_key_id,
-            secret_access_key,
-            session_token,
-        }) => protection::Material::AwsSession(protection::AwsSession {
-            access_key_id,
-            secret_access_key,
-            session_token,
-        }),
         wire::ProtectedMaterial::Secret(token) => protection::Material::Secret(token),
     };
     protection::register(&material).map_err(|error| match error {

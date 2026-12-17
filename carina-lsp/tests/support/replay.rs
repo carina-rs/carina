@@ -260,23 +260,6 @@ fn replay_once(manifest: &Manifest, output: &Path) {
                 }
             }
             let dirs = UserDirs::under(&home);
-            let grants = match artifacts
-                .as_ref()
-                .map_or_else(|| Ok(Default::default()), |_| artifacts::grants(&projected))
-            {
-                Ok(grants) => grants,
-                Err(error) => {
-                    loads.lock().unwrap().errors.push(error.clone());
-                    return (
-                        vec![],
-                        configs
-                            .iter()
-                            .map(|(_, config)| (config.name().to_owned(), error.clone()))
-                            .collect(),
-                        vec![],
-                    );
-                }
-            };
             let observed = Arc::clone(&loads);
             let load_directory = configs.first().map(|(directory, _)| directory.clone());
             let loader: Box<carina_lsp::factories::VerifiedFactoryLoader> = Box::new(
@@ -307,8 +290,7 @@ fn replay_once(manifest: &Manifest, output: &Path) {
                     })
                 },
             );
-            let result =
-                build_factories_with_loader(Ok(&dirs), &projected, &grants, loader.as_ref());
+            let result = build_factories_with_loader(Ok(&dirs), &projected, loader.as_ref());
             for (name, error) in &result.1 {
                 loads
                     .lock()

@@ -542,14 +542,6 @@ impl Provider for OutputMock {
     ) -> BoxFuture<'_, ProviderResult<()>> {
         Box::pin(async { unreachable!("this fixture never deletes") })
     }
-
-    fn required_permissions(
-        &self,
-        _: &ResourceId,
-        _: carina_core::effect::PlanOp,
-    ) -> ProviderResult<Vec<String>> {
-        Ok(Vec::new())
-    }
 }
 
 struct Observer;

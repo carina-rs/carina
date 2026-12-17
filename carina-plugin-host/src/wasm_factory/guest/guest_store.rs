@@ -194,7 +194,6 @@ impl GuestStore {
         let provider_name = label.name.clone();
         let diagnostic_inputs = ProviderValidationInputs::for_schema(&provider_name);
         let inputs = diagnostic_inputs.guest_inventory();
-        let capabilities = network.runtime_capabilities().cloned();
         let mut http_hooks = AllowListHttpHooks::with_test_route(label, network, http_test_route);
         http_hooks.stderr = stderr.clone();
         let host_state = HostRuntimeState {
@@ -207,10 +206,7 @@ impl GuestStore {
             stderr: stderr.clone(),
         };
         let mut store = GuestStoreData::new_store(engine, host_state, inputs);
-        let wasi_ctx =
-            super::build_sandboxed_wasi_ctx_for_capabilities(capabilities.as_ref(), |key| {
-                std::env::var(key).ok()
-            });
+        let wasi_ctx = super::build_sandboxed_wasi_ctx_with_env(|key| std::env::var(key).ok());
         store.data_mut().wasi_ctx = wasi_ctx;
         store.limiter(|state| &mut state.limits);
         store.call_hook(|mut store, transition| {
@@ -408,17 +404,17 @@ impl GuestStore {
     }
 }
 
-// confinement-allow-return: Outbound credential wire handoff; only opaque SecretPayload inputs reach this adapter.
+#[cfg(test)]
 pub(in crate::wasm_factory) fn handoff_credential(
     store: &HostState,
-    value: &super::super::GuestCredential,
+    value: &carina_core::resource::SecretPayload<
+        carina_core::resource::NoPlaceholder,
+        carina_core::resource::AbsoluteBindingAddress,
+    >,
 ) -> String {
-    super::super::handoff_credential(store, value)
-}
-
-impl HostRuntimeState {
-    pub(in crate::wasm_factory) fn network(&self) -> &GuestNetwork {
-        &self.http_hooks.network
+    match store.input_inventory().handoff_for_test(value).unwrap() {
+        carina_provider_protocol::types::Value::String(value) => value,
+        _ => unreachable!("the test passes a string credential"),
     }
 }
 

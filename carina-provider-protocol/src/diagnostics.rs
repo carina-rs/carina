@@ -73,31 +73,14 @@ pub struct Event {
     pub body: Payload,
 }
 
-#[derive(Clone)]
-pub struct AwsSession {
-    pub access_key_id: String,
-    pub secret_access_key: String,
-    pub session_token: Option<String>,
-}
 pub enum ProtectedMaterial {
-    AwsSession(AwsSession),
     Secret(String),
 }
 impl ProtectedMaterial {
     pub fn values(&self) -> impl Iterator<Item = &str> {
-        let values = match self {
-            Self::AwsSession(AwsSession {
-                access_key_id,
-                secret_access_key,
-                session_token,
-            }) => [
-                Some(access_key_id.as_str()),
-                Some(secret_access_key.as_str()),
-                session_token.as_deref(),
-            ],
-            Self::Secret(token) => [Some(token.as_str()), None, None],
-        };
-        values.into_iter().flatten()
+        match self {
+            Self::Secret(token) => std::iter::once(token.as_str()),
+        }
     }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -123,14 +106,5 @@ mod tests {
     fn protected_material_is_generic_secret() {
         let secret = ProtectedMaterial::Secret("any-service-secret".into());
         assert_eq!(secret.values().collect::<Vec<_>>(), ["any-service-secret"]);
-        let aws = ProtectedMaterial::AwsSession(AwsSession {
-            access_key_id: "access".into(),
-            secret_access_key: "secret".into(),
-            session_token: Some("session".into()),
-        });
-        assert_eq!(
-            aws.values().collect::<Vec<_>>(),
-            ["access", "secret", "session"]
-        );
     }
 }

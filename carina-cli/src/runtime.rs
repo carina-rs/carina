@@ -2,7 +2,6 @@
 use crate::cursor::CursorState;
 use crate::error::{AppError, CommandInputError};
 use crate::output_style::ColorMode;
-use crate::wiring::TrustedLocalGrantInputs;
 use carina_core::paths::{CanonicalPath, ResolvedPath};
 use carina_core::upstream_exports::{
     ResolvedUpstreamSource, UpstreamSourceIdentity, UpstreamTypeAuthority,
@@ -58,7 +57,6 @@ pub struct InvocationHooks {
 pub struct CommandInputs {
     pub environment: EnvironmentSnapshot,
     pub builtin_mock: BuiltinMockInputs,
-    pub trusted_local_grants: TrustedLocalGrantInputs,
     pub accepted_egress: carina_provider_resolver::AcceptedEgressSources,
     pub accepted_credentials: carina_provider_resolver::AcceptedCredentialSources,
     pub color_mode: ColorMode,
@@ -137,9 +135,6 @@ impl CommandRuntime {
     }
     pub(crate) fn builtin_mock(&self) -> Result<&ConfiguredBuiltinMock, AppError> {
         self.state.inputs.builtin_mock.resolve()
-    }
-    pub(crate) fn grants(&self) -> &TrustedLocalGrantInputs {
-        &self.state.inputs.trusted_local_grants
     }
     pub(crate) fn accepted_credentials(
         &self,

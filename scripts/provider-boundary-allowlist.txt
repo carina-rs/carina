@@ -3,48 +3,20 @@
 # Counts are exact per-token occurrences (including repeats on one line) and must be positive.
 # Remove stale entries and tokens as code is removed.
 # Owners are fixed in the checker (or permanent for the S3 state backend).
-Cargo.toml | carina-credentials-aws=1,carina-plugin-bindings-aws=1,carina-plugin-bindings-aws-credentials=1 | carina#4766 | host-side AWS credential resolution; aws world bindings and SDK aws feature
 carina-cli/Cargo.toml | aws-config=1,aws-credential-types=1,aws-sdk-kms=1 | carina#4759 | built-in decrypt() calls KMS from the CLI; replaced by provider-declared aws.kms.decrypt
 carina-cli/Cargo.toml | aws-sdk-s3=1 | carina#4775 | S3 SDK used only by test-utils code
-carina-cli/Cargo.toml | carina-credentials-aws=2 | carina#4766 | host-side AWS credential resolution
 carina-cli/src/commands/mod.rs | aws=1 | carina#4775 | Provider-specific hints and examples
 carina-cli/src/commands/state.rs | awscc=1 | carina#4775 | Provider-specific hints and examples
 carina-cli/src/display/mod.rs | AWS=1 | carina#4775 | Provider-specific hints and examples
-carina-cli/src/error.rs | AWS=1,AWS_ACCESS_KEY_ID=1,AWS_PROFILE=1,AWS_SECRET_ACCESS_KEY=1,AWS_SESSION_TOKEN=1,AwsCredentialError=4,AwsCredentialStartupError=5,AwsCredentials=2,aws=1 | carina#4766 | host AWS credential startup errors and advice
 carina-cli/src/kms.rs | aws_credential_types=1,aws_sdk_kms=4 | carina#4759 | built-in decrypt() calls KMS from the CLI; replaced by provider-declared aws.kms.decrypt
 carina-cli/src/main.rs | aws_config=2,aws_sdk_kms=2 | carina#4759 | built-in decrypt() calls KMS from the CLI; replaced by provider-declared aws.kms.decrypt
-carina-cli/src/wiring/mod.rs | AwsCredentialError=1,AwsCredentialProvisioner=1,AwsCredentialSource=3,AwsCredentialStartupError=1,AwsCredentials=2,AwsCredentialsImportMissing=1,AwsCredentialsRequired=1,AwsSdkCredentialSource=1,CliAwsCredentialProvisioner=4,aws=4,carina_credentials_aws=1 | carina#4766 | host-side AWS credential resolution
 carina-core/src/builtins/mod.rs | AWS=1 | carina#4759 | built-in decrypt() calls KMS from the CLI; replaced by provider-declared aws.kms.decrypt
 carina-core/src/parser/config.rs | AWS=1 | carina#4759 | built-in decrypt() calls KMS from the CLI; replaced by provider-declared aws.kms.decrypt
-carina-credentials-aws/Cargo.toml | aws-config=1,aws-credential-types=1,carina-credentials-aws=1 | carina#4766 | host-side AWS credential resolution
-carina-credentials-aws/src/lib.rs | AWS=4,AwsCredentialError=12,AwsCredentialSource=2,AwsCredentials=7,AwsSdkCredentialSource=5,aws=2,aws_config=2,aws_credential_types=2 | carina#4766 | host-side AWS credential resolution
-carina-plugin-bindings-aws-credentials/Cargo.toml | carina-plugin-bindings-aws-credentials=1 | carina#4766 | aws world bindings and SDK aws feature
-carina-plugin-bindings-aws-credentials/src/lib.rs | aws-credentials=2,aws-credentials-client=2,carina-plugin-sdk-aws-credentials=1 | carina#4766 | aws world bindings and SDK aws feature
-carina-plugin-bindings-aws/Cargo.toml | carina-plugin-bindings-aws=1,carina-plugin-bindings-aws-credentials=2 | carina#4766 | aws world bindings and SDK aws feature
-carina-plugin-bindings-aws/src/lib.rs | aws-credentials=1,aws_credentials=1,carina-provider-aws=1,carina_plugin_bindings_aws_credentials=1 | carina#4766 | aws world bindings and SDK aws feature
-carina-plugin-host/src/lib.rs | AwsCredentialError=1,AwsCredentialProvisioner=1,AwsCredentialSource=1,AwsCredentials=1 | carina#4766 | host-side AWS credential resolution
-carina-plugin-host/src/wasm_factory.rs | AWS=2,AWS-kind=2,AWS_CREDENTIALS_INTERFACE=3,AWS_DEFAULT_REGION=1,AWS_ENDPOINT_URL=1,AWS_ENV_ALLOWLIST=2,AWS_REGION=1,Aws=15,AwsCredentialError=8,AwsCredentialProvisioner=4,AwsCredentialSource=3,AwsCredentials=9,AwsCredentialsImportMissing=4,AwsCredentialsRequired=4,add_aws_credentials_to_linker=1,aws=7,aws-credentials=1,imports_aws_credentials=5 | carina#4766 | host-side AWS credential resolution; Aws trust class and aws/awscc source matching
-carina-plugin-host/src/wasm_factory/guest.rs | AWS=2,Aws=2,AwsCredentialError=5,AwsCredentials=2,add_aws_credentials_to_linker=1,aws=4,aws_credentials=6,carina-provider-aws=1 | carina#4766 | host-side AWS credential resolution; aws world bindings and SDK aws feature
-carina-plugin-host/src/wasm_factory/guest/diagnostic_imports.rs | AwsSession=4 | carina#4766 | aws-session protected material
-carina-plugin-sdk/Cargo.toml | aws-smithy-runtime-api=2,aws-smithy-types=2,aws-types=2 | carina#4775 | AWS SDK HTTP adapter; moves to the providers in stage 3
-carina-plugin-sdk/Cargo.toml | aws=2,aws-credential-types=2,carina-plugin-bindings-aws=3,carina-plugin-bindings-aws-credentials=3 | carina#4766 | aws world bindings and SDK aws feature
-carina-plugin-sdk/src/__private.rs | aws=2,carina_plugin_bindings_aws=1 | carina#4766 | aws world bindings and SDK aws feature
-carina-plugin-sdk/src/aws_credentials.rs | AWS=3,AWS-kind=1,AwsCredentialError=11,AwsCredentials=7,aws_credentials=1,carina_plugin_bindings_aws_credentials=1 | carina#4766 | aws world bindings and SDK aws feature
-carina-plugin-sdk/src/diagnostics/guest.rs | AwsSession=4 | carina#4766 | aws-session protected material
-carina-plugin-sdk/src/lib.rs | aws=1,aws_credentials=1 | carina#4766 | aws world bindings and SDK aws feature
-carina-plugin-sdk/src/protected_material.rs | AWS=1,AwsSessionFuture=1,AwsSessionMaterial=1,AwsSessionSource=1,aws=4 | carina#4766 | aws-session protected material
-carina-plugin-sdk/src/protected_material/aws.rs | AWS=1,AwsSession=2,AwsSessionFuture=2,AwsSessionMaterial=6,AwsSessionSource=1,RegisteredAwsSession=4,aws_credential_types=1,register_aws_session=1 | carina#4766 | aws-session protected material
-carina-plugin-sdk/src/wasi_http.rs | AWS=1,AwsSdkParts=2,AwsSessionSource=4,RegisteredAwsCredentials=5,aws=29,aws_credential_types=1,register_aws_session=1 | carina#4766 | aws world bindings and SDK aws feature; aws-session protected material
-carina-plugin-sdk/src/wasi_http.rs | aws_smithy_runtime_api=6,aws_smithy_types=1,aws_types=2 | carina#4775 | AWS SDK HTTP adapter; moves to the providers in stage 3
+carina-plugin-sdk/Cargo.toml | aws=2,aws-smithy-runtime-api=2,aws-smithy-types=2,aws-types=2 | carina#4775 | AWS SDK HTTP adapter; moves to the providers in stage 3
+carina-plugin-sdk/src/wasi_http.rs | AwsSdkParts=2,aws=22,aws_smithy_runtime_api=6,aws_smithy_types=1,aws_types=2 | carina#4775 | AWS SDK HTTP adapter; moves to the providers in stage 3
 carina-plugin-sdk/src/wasi_http_body.rs | AWS=1,aws=4,aws_smithy_types=2 | carina#4775 | AWS SDK HTTP adapter; moves to the providers in stage 3
-carina-plugin-sdk/src/wasm_guest.rs | __CARINA_AWS_CREDENTIALS_IMPORT=1,__carina_keep_aws_credentials_import=2,aws=2,aws_credentials=1 | carina#4766 | aws world bindings and SDK aws feature
-carina-plugin-wit/wit/diagnostics.wit | aws-session=3 | carina-plugin-wit#47 | Remove aws-credentials interface, carina-provider-aws world, and aws-session material
-carina-plugin-wit/wit/world.wit | aws-credential-error=2,aws-credentials=4,carina-provider-aws=1 | carina-plugin-wit#47 | Remove aws-credentials interface, carina-provider-aws world, and aws-session material
-carina-provider-protocol/src/diagnostics.rs | AwsSession=5 | carina#4766 | aws-session protected material
 carina-provider-protocol/src/types.rs | Region=7 | carina#4775 | reference templates fixed to partition/region/account
 carina-provider-resolver/src/provider_resolver.rs | aws=2 | carina#4775 | display-sample data for define_lock_file_error!, used only by tests but not cfg-gated
-carina-provider-resolver/src/provider_trust.rs | Aws=4,AwsFamily=4,aws=4,awscc=4,carina-provider-aws=1,carina-provider-awscc=1,trusted_local_aws=1 | carina#4766 | Aws trust class and aws/awscc source matching
-carina-provider-resolver/src/trusted_local.rs | aws=3,trusted_local_aws=1 | carina#4766 | Aws trust class and aws/awscc source matching
 carina-state/Cargo.toml | aws-config=1,aws-sdk-s3=1 | permanent | S3 state backend
 carina-state/src/backend.rs | AWS=1,Aws=2,AwsError=4,aws_err_display=2,aws_message=7,aws_request_id=1,aws_sdk_s3=7,with_aws_message=1 | carina#4775 | S3 error variant lives in the shared backend module
 carina-state/src/backends/s3.rs | AWS_REGION=1,Aws=18,AwsError=19,Region=1,aws_config=6,aws_message=1,aws_sdk_s3=19 | permanent | S3 state backend

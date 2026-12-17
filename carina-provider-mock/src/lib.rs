@@ -5,7 +5,6 @@ use std::io::{self, ErrorKind, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use carina_core::effect::PlanOp;
 use carina_core::parser::ProviderLoadingConfig;
 use carina_core::provider::{
     AppliedIdentifier, AppliedState, BoxFuture, CreateAttempt, CreateFailure, CreateOutcome,
@@ -2320,10 +2319,6 @@ impl Provider for MockProvider {
             Ok(())
         })
     }
-
-    fn required_permissions(&self, _id: &ResourceId, _op: PlanOp) -> ProviderResult<Vec<String>> {
-        Ok(Vec::new())
-    }
 }
 
 #[cfg(test)]
@@ -3911,19 +3906,6 @@ mod tests {
         });
 
         carina_core::assert_differ_eq!(read.attributes.get("mode"), Some(&canonical));
-    }
-
-    #[test]
-    fn required_permissions_returns_empty_vec() {
-        let provider = ConfiguredBuiltinMock::new(MockBehavior::default(), MockScope::memory())
-            .create_provider();
-        let id = ResourceId::with_provider_identity("mock", "foo", "example", None);
-        assert_eq!(
-            provider
-                .required_permissions(&id, carina_core::effect::PlanOp::Create)
-                .expect("mock permissions should succeed"),
-            Vec::<String>::new()
-        );
     }
 
     #[test]

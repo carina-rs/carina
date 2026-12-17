@@ -6,7 +6,6 @@ use carina_core::schema::ValidatedResourceSchema as CoreValidatedResourceSchema;
 use std::collections::{BTreeMap, HashMap};
 
 use super::super::MetadataDiagnostic;
-use carina_core::effect::PlanOp as CorePlanOp;
 use carina_core::provider::{
     AppliedIdentifier as CoreAppliedIdentifier, AppliedState as CoreAppliedState,
     CreateRequest as CoreCreateRequest, DeleteRequest as CoreDeleteRequest,
@@ -46,7 +45,7 @@ use carina_core::wait::predicate::{AttrPath as CoreAttrPath, AttrPathError};
 
 use carina_provider_protocol::types as proto;
 
-use super::version_checked_bindings::{WitPlanOp, wit_types as wit};
+use super::version_checked_bindings::wit_types as wit;
 
 pub use super::super::diagnostics::SchemaDecodeError;
 pub(super) use super::super::diagnostics::WasmAppliedStateDecodeError;
@@ -425,15 +424,6 @@ fn wit_to_core_persisted_value(
             let ordinary = wit::Value::StringListVal(json.clone());
             wit_to_core_value(&ordinary).map(|value| value.to_snapshot())
         }
-    }
-}
-
-pub(crate) fn core_to_wit_plan_op(op: CorePlanOp) -> WitPlanOp {
-    match op {
-        CorePlanOp::Create => WitPlanOp::Create,
-        CorePlanOp::Read => WitPlanOp::Read,
-        CorePlanOp::Update => WitPlanOp::Update,
-        CorePlanOp::Delete => WitPlanOp::Delete,
     }
 }
 

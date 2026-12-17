@@ -161,8 +161,7 @@ impl Fixture {
     async fn editor_inventory_for_files(&self, files: &[String]) -> serde_json::Value {
         let home = tempfile::tempdir().unwrap();
         let dirs = UserDirs::under(home.path());
-        let builder: FactoryBuilder =
-            Arc::new(move |configs| build_factories(Ok(&dirs), configs, &Default::default()));
+        let builder: FactoryBuilder = Arc::new(move |configs| build_factories(Ok(&dirs), configs));
         let states = tokio::sync::RwLock::new(ProviderStates::new(EnvironmentSnapshot::empty()));
         let reload =
             reload_provider_states(self.root(), &builder, Some(&install_prober()), &states).await;

@@ -12,7 +12,6 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::time::SystemTime;
 
 use hmac::{Hmac, Mac};
 use indexmap::IndexMap;
@@ -33,7 +32,6 @@ use wasmtime_wasi_http::WasiHttpCtx;
 
 use crate::AgreedCredentialDeclaration;
 use carina_core::UserDirs;
-use carina_core::effect::PlanOp;
 use carina_core::provider::{
     AppliedIdentifier, AppliedState, BoxFuture, CallEgressRecorder, CanonicalCustomTypeValue,
     CanonicalProviderConfigAttributes, CreateAttempt, CreateFailure, CreateOutcome, CreateRequest,
@@ -63,7 +61,7 @@ use carina_core::wait::BindingPattern;
 use carina_core::wait::predicate::AttrPath;
 use carina_provider_resolver::{
     ArtifactSha256, ConsentedEgress, EgressSectionError, LockedEgress, ProviderArtifactBytes,
-    ProviderLoadSource, ProviderTrustClass, VerifiedEgressDeclaration, VerifiedLoad,
+    ProviderLoadSource, VerifiedEgressDeclaration, VerifiedLoad,
 };
 
 #[cfg(test)]
@@ -76,116 +74,6 @@ pub use guest_store::GuestCallBudget;
 #[cfg(not(any(test, feature = "test-utils")))]
 use guest_store::GuestCallBudget;
 use guest_store::{EPOCH_TICK_INTERVAL, GuestStore, HostState, WallBudgetExceeded};
-
-/// Base AWS credentials resolved by the host for an AWS-kind guest.
-///
-/// Secret fields are held in a private redacting type and are never included
-/// in this value's `Debug` output.
-///
-/// Credentials cannot be obtained as plain strings for guest input.
-///
-/// ```compile_fail,E0308
-/// use carina_plugin_host::AwsCredentials;
-/// fn plain(credentials: &AwsCredentials) {
-///     let _: &str = credentials.secret_access_key();
-/// }
-/// ```
-#[derive(Clone)]
-pub struct AwsCredentials {
-    access_key_id: GuestCredential,
-    secret_access_key: GuestCredential,
-    session_token: Option<GuestCredential>,
-    expires_at: Option<SystemTime>,
-}
-
-type GuestCredential = carina_core::resource::SecretPayload<
-    carina_core::resource::NoPlaceholder,
-    carina_core::resource::AbsoluteBindingAddress,
->;
-fn guest_credential(value: impl Into<String>) -> GuestCredential {
-    carina_core::resource::SecretPayload::from_observation(carina_core::resource::Value::Concrete(
-        carina_core::resource::ConcreteValue::String(value.into().into()),
-    ))
-}
-impl AwsCredentials {
-    pub fn new(
-        access_key_id: impl Into<String>,
-        secret_access_key: impl Into<String>,
-        session_token: Option<String>,
-        expires_at: Option<SystemTime>,
-    ) -> Self {
-        Self {
-            access_key_id: guest_credential(access_key_id),
-            secret_access_key: guest_credential(secret_access_key),
-            session_token: session_token.map(guest_credential),
-            expires_at,
-        }
-    }
-    pub fn access_key_id(&self) -> &GuestCredential {
-        &self.access_key_id
-    }
-    pub fn secret_access_key(&self) -> &GuestCredential {
-        &self.secret_access_key
-    }
-    pub fn session_token(&self) -> Option<&GuestCredential> {
-        self.session_token.as_ref()
-    }
-    pub fn expires_at(&self) -> Option<SystemTime> {
-        self.expires_at
-    }
-    /// Retain opaque credential material when adjusting host cache metadata.
-    pub fn with_expiry(mut self, expires_at: Option<SystemTime>) -> Self {
-        self.expires_at = expires_at;
-        self
-    }
-}
-impl fmt::Debug for AwsCredentials {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("AwsCredentials")
-            .field("access_key_id", &self.access_key_id)
-            .field("secret_access_key", &self.secret_access_key)
-            .field("session_token", &self.session_token)
-            .field("expires_at", &self.expires_at)
-            .finish()
-    }
-}
-
-/// Failure to obtain the host's current base AWS credentials.
-///
-/// Implementations must ensure payloads are free of access keys, secret keys,
-/// session tokens, and other secret material.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum AwsCredentialError {
-    NotFound(String),
-    ProviderFailed(String),
-}
-
-impl fmt::Display for AwsCredentialError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::NotFound(message) | Self::ProviderFailed(message) => formatter.write_str(message),
-        }
-    }
-}
-
-impl std::error::Error for AwsCredentialError {}
-
-/// Refreshing source of base credentials for AWS-kind runtime guests.
-///
-/// Error payloads must be rendered without secret material.
-pub trait AwsCredentialSource: Send + Sync + 'static {
-    fn current(&self) -> BoxFuture<'_, Result<AwsCredentials, AwsCredentialError>>;
-}
-
-/// Supplies the run-scoped credential source for an AWS-kind runtime load.
-///
-/// The host calls this only after resolver-owned trust has classified the
-/// verified artifact as AWS. Implementations may lazily construct the source
-/// and preflight it before returning.
-pub trait AwsCredentialProvisioner: Send + Sync {
-    fn provision(&self) -> BoxFuture<'_, Result<Arc<dyn AwsCredentialSource>, AwsCredentialError>>;
-}
 
 #[derive(Debug)]
 struct WasmOperationError<E> {
@@ -328,7 +216,6 @@ pub const WASI_HTTP_HOST_VERSION: &str = "0.2.6";
 /// The `wasmtime-wasi-http` crate release whose WIT was inspected when
 /// [`WASI_HTTP_HOST_VERSION`] was set.
 const WASMTIME_WASI_HTTP_CRATE_VERSION_WITH_KNOWN_WIT: &str = "43.0.0";
-const AWS_CREDENTIALS_INTERFACE: &str = "carina:provider/aws-credentials";
 
 #[cfg_attr(test, derive(Clone))]
 #[derive(Debug)]
@@ -369,16 +256,6 @@ impl ComponentImports {
 
     fn is_empty(&self) -> bool {
         self.names.is_empty()
-    }
-
-    fn imports_aws_credentials(&self) -> bool {
-        self.iter().any(|name| {
-            let name = name.as_str();
-            name == AWS_CREDENTIALS_INTERFACE
-                || name
-                    .strip_prefix(AWS_CREDENTIALS_INTERFACE)
-                    .is_some_and(|suffix| suffix.starts_with('@'))
-        })
     }
 }
 
@@ -737,12 +614,6 @@ pub enum WasmProviderLoadError {
         configured: DiagnosticText,
         reported: DiagnosticText,
     },
-    /// Host-side AWS credential provisioning failed before guest instantiation.
-    AwsCredentials(AwsCredentialError),
-    /// An AWS-kind runtime component did not import the AWS credential interface.
-    AwsCredentialsImportMissing,
-    /// A non-AWS runtime component imported the AWS credential interface.
-    AwsCredentialsRequired,
     /// A provider metadata export trapped or returned malformed data.
     Metadata(Box<MetadataLoadDiagnostic>),
     /// Any other engine, component-load, or provider bring-up failure.
@@ -768,13 +639,6 @@ impl fmt::Display for WasmProviderLoadError {
                 f,
                 "configured provider name '{configured}' does not match artifact-reported name '{reported}'"
             ),
-            WasmProviderLoadError::AwsCredentials(error) => error.fmt(f),
-            WasmProviderLoadError::AwsCredentialsImportMissing => f.write_str(
-                "an AWS-kind provider must be built with the `aws` world (`export_provider!(T, aws, egress: [..])`)",
-            ),
-            WasmProviderLoadError::AwsCredentialsRequired => f.write_str(
-                "this provider requires AWS credentials, which only an AWS-kind provider can receive",
-            ),
             WasmProviderLoadError::Metadata(source) => source.fmt(f),
             WasmProviderLoadError::Other(message) => f.write_str(message),
         }
@@ -795,9 +659,6 @@ impl std::error::Error for WasmProviderLoadError {
             | Self::PrecompiledDeserialization(_)
             | Self::Instantiation(_)
             | Self::ProviderNameMismatch { .. }
-            | Self::AwsCredentials(_)
-            | Self::AwsCredentialsImportMissing
-            | Self::AwsCredentialsRequired
             | Self::Other(_) => None,
         }
     }
@@ -866,12 +727,6 @@ impl From<carina_provider_resolver::LockedEgressLoadError> for WasmProviderLoadE
 impl From<carina_provider_resolver::EgressConsentError> for WasmProviderLoadError {
     fn from(error: carina_provider_resolver::EgressConsentError) -> Self {
         Self::EgressConsent(error)
-    }
-}
-
-impl From<AwsCredentialError> for WasmProviderLoadError {
-    fn from(error: AwsCredentialError) -> Self {
-        Self::AwsCredentials(error)
     }
 }
 
@@ -1100,40 +955,7 @@ fn component_versions_linker_compatible(left: &semver::Version, right: &semver::
 #[derive(Debug, Clone)]
 enum GuestNetwork {
     SchemaOnly,
-    Runtime {
-        capabilities: RuntimeCapabilities,
-        egress: ConsentedEgress,
-    },
-}
-
-enum GuestNetworkRequest<'a> {
-    SchemaOnly,
-    Runtime {
-        egress: ConsentedEgress,
-        aws: &'a dyn AwsCredentialProvisioner,
-    },
-}
-
-impl GuestNetwork {
-    fn kind(&self) -> Option<ProviderKind> {
-        match self {
-            Self::SchemaOnly => None,
-            Self::Runtime {
-                capabilities,
-                egress: _,
-            } => Some(capabilities.kind()),
-        }
-    }
-
-    fn runtime_capabilities(&self) -> Option<&RuntimeCapabilities> {
-        match self {
-            Self::SchemaOnly => None,
-            Self::Runtime {
-                capabilities,
-                egress: _,
-            } => Some(capabilities),
-        }
-    }
+    Runtime { egress: ConsentedEgress },
 }
 
 #[cfg(test)]
@@ -1165,8 +987,7 @@ fn test_explicit_egress(declaration: &VerifiedEgressDeclaration) -> LockedEgress
 
 /// Every metadata address withheld from ordinary resolved destinations.
 ///
-/// Alibaba and Azure metadata are deliberately not owned by any
-/// [`ProviderKind`], so they remain withheld even from AWS-kind providers.
+/// Metadata is withheld independently of the private-address policy.
 const METADATA_ENDPOINTS: [IpAddr; 5] = [
     IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254)),
     IpAddr::V4(Ipv4Addr::new(169, 254, 170, 2)),
@@ -1276,7 +1097,7 @@ impl fmt::Display for DestinationDenied {
             }
             DestinationDenied::PrivateAddressDenied(address) => write!(
                 f,
-                "private resolved address {address} is not available to this provider"
+                "the destination host resolved to a private address ({address}), so the request was denied (private ranges: 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10, fc00::/7). This happens when a private DNS zone answers for the service's host name, for example a service endpoint inside a private network."
             ),
         }
     }
@@ -1285,21 +1106,14 @@ impl fmt::Display for DestinationDenied {
 #[derive(Debug)]
 struct EgressDenied {
     label: Arc<ProviderLabel>,
-    kind: Option<ProviderKind>,
     destination: String,
     reason: DestinationDenied,
 }
 
 impl EgressDenied {
-    fn new(
-        label: Arc<ProviderLabel>,
-        kind: Option<ProviderKind>,
-        destination: String,
-        reason: DestinationDenied,
-    ) -> Self {
+    fn new(label: Arc<ProviderLabel>, destination: String, reason: DestinationDenied) -> Self {
         Self {
             label,
-            kind,
             destination,
             reason,
         }
@@ -1308,25 +1122,14 @@ impl EgressDenied {
 
 impl fmt::Display for EgressDenied {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match (self.kind, &self.label.source, &self.reason) {
-            (
-                None | Some(ProviderKind::Aws) | Some(ProviderKind::Untrusted),
-                ProviderLoadSource::LocalFile { .. } | ProviderLoadSource::Remote { source: _ },
-                DestinationDenied::HostNotAllowed
-                | DestinationDenied::MetadataWithheld(_)
-                | DestinationDenied::LoopbackAddressDenied(_)
-                | DestinationDenied::UnspecifiedAddressDenied(_)
-                | DestinationDenied::LinkLocalAddressDenied(_)
-                | DestinationDenied::PrivateAddressDenied(_),
-            ) => write!(
-                formatter,
-                "{}",
-                DiagnosticText::new(format!(
-                    "provider '{}' ({}) request to {} was denied: {}",
-                    self.label.name, self.label.source, self.destination, self.reason
-                ))
-            ),
-        }
+        write!(
+            formatter,
+            "{}",
+            DiagnosticText::new(format!(
+                "provider '{}' ({}) request to {} was denied: {}",
+                self.label.name, self.label.source, self.destination, self.reason
+            ))
+        )
     }
 }
 
@@ -1359,7 +1162,6 @@ impl std::error::Error for EgressDeniedCall {}
 /// Its fields are private so only [`check_host`] can create it. Resolution is
 /// still required before this value can become a [`VettedDestination`].
 struct AllowedHost {
-    private_address_policy: Option<PrivateAddressPolicy>,
     host: String,
 }
 
@@ -1543,9 +1345,6 @@ impl ResolvedAddressClass {
 }
 
 fn check_host(network: &GuestNetwork, host: &str) -> Result<AllowedHost, DestinationDenied> {
-    let private_address_policy = network
-        .runtime_capabilities()
-        .map(RuntimeCapabilities::private_address_policy);
     let target = match ip_literal(host) {
         Some(address) => {
             let canonical_address = canonical_policy_address(address);
@@ -1564,23 +1363,14 @@ fn check_host(network: &GuestNetwork, host: &str) -> Result<AllowedHost, Destina
         }
         None => match network {
             GuestNetwork::SchemaOnly => return Err(DestinationDenied::HostNotAllowed),
-            GuestNetwork::Runtime {
-                capabilities: _,
-                egress,
-            } if egress.allows(host) => host.to_string(),
-            GuestNetwork::Runtime {
-                capabilities: _,
-                egress: _,
-            } => {
+            GuestNetwork::Runtime { egress } if egress.allows(host) => host.to_string(),
+            GuestNetwork::Runtime { egress: _ } => {
                 return Err(DestinationDenied::HostNotAllowed);
             }
         },
     };
 
-    Ok(AllowedHost {
-        private_address_policy,
-        host: target,
-    })
+    Ok(AllowedHost { host: target })
 }
 
 fn vet_resolved_destination(
@@ -1588,11 +1378,7 @@ fn vet_resolved_destination(
     first: SocketAddr,
     rest: &[SocketAddr],
 ) -> Result<VettedDestination, (DestinationDenied, String)> {
-    let AllowedHost {
-        private_address_policy,
-        host,
-    } = allowed_host;
-    let private_address_policy = private_address_policy.unwrap_or(PrivateAddressPolicy::Deny);
+    let AllowedHost { host } = allowed_host;
     for address in std::iter::once(&first).chain(rest) {
         let canonical_ip = canonical_policy_address(address.ip());
         match ResolvedAddressClass::classify(canonical_ip) {
@@ -1614,12 +1400,9 @@ fn vet_resolved_destination(
                     host,
                 ));
             }
-            ResolvedAddressClass::Private => match private_address_policy {
-                PrivateAddressPolicy::Allow => {}
-                PrivateAddressPolicy::Deny => {
-                    return Err((DestinationDenied::PrivateAddressDenied(canonical_ip), host));
-                }
-            },
+            ResolvedAddressClass::Private => {
+                return Err((DestinationDenied::PrivateAddressDenied(canonical_ip), host));
+            }
             ResolvedAddressClass::Public => {}
         }
     }
@@ -1732,11 +1515,9 @@ impl wasmtime_wasi_http::p2::WasiHttpHooks for AllowListHttpHooks {
             .uri()
             .port_u16()
             .unwrap_or(if config.use_tls { 443 } else { 80 });
-        let kind = self.network.kind();
         let allowed_host = check_host(&self.network, host).map_err(|reason| {
             wasmtime_wasi_http::p2::HttpError::trap(EgressDenied::new(
                 Arc::clone(&self.label),
-                kind,
                 host.to_string(),
                 reason,
             ))
@@ -1803,7 +1584,6 @@ impl wasmtime_wasi_http::p2::WasiHttpHooks for AllowListHttpHooks {
             let result = match vetted {
                 Err((reason, destination)) => Err(wasmtime::Error::new(EgressDenied::new(
                     label,
-                    kind,
                     destination,
                     reason,
                 ))),
@@ -2161,13 +1941,8 @@ fn add_wasi_sans_sockets_to_linker<T: WasiView>(linker: &mut Linker<T>) -> wasmt
 }
 
 /// Register host imports in one place for runtime and metadata-only loads.
-///
-/// Linking an interface does not grant its capabilities: schema-only stores
-/// use the same typed credential import, but its host implementation returns
-/// the no-credentials error without consulting a credential source.
 fn create_linker(
     engine: &Engine,
-    network: &GuestNetwork,
     world: InstantiationWorld,
 ) -> Result<Linker<HostState>, WasmBindingCreationError> {
     let mut linker = Linker::new(engine);
@@ -2191,11 +1966,6 @@ fn create_linker(
             )?;
         }
     }
-    add_aws_credentials_to_linker(&mut linker, network).map_err(|error| {
-        WasmBindingCreationError::Instantiation(
-            error.context("Failed to add AWS credentials to linker"),
-        )
-    })?;
     Ok(linker)
 }
 
@@ -2207,7 +1977,7 @@ async fn create_instance(
     budget: GuestCallBudget,
     text: Option<carina_core::provider::ProviderValidationInputs>,
 ) -> Result<(GuestStore, WasmBindings), WasmBindingCreationError> {
-    let linker = create_linker(engine, &network, InstantiationWorld::Basic)?;
+    let linker = create_linker(engine, InstantiationWorld::Basic)?;
     let mut store = GuestStore::new(engine, label, network, None, build_store_limits(), budget);
     if let Some(text) = text {
         store.set_configuration_secrets(text);
@@ -2220,17 +1990,8 @@ async fn create_instance(
     Ok((store, bindings))
 }
 
-/// Environment variables exposed to **every** WASM guest, regardless of
-/// provider kind.
-///
-/// Service credentials arrive through protected provider configuration. AWS
-/// credential discovery remains in the host behind its typed import.
+/// Environment variables exposed to every guest, including metadata instances.
 const SHARED_ENV_ALLOWLIST: &[&str] = &["HOME", "RUST_LOG"];
-
-/// Region and endpoint variables exposed only to the AWS providers (`aws`,
-/// `awscc`). Credential discovery runs in the host and no credential-source
-/// configuration crosses into the guest environment.
-const AWS_ENV_ALLOWLIST: &[&str] = &["AWS_REGION", "AWS_DEFAULT_REGION", "AWS_ENDPOINT_URL"];
 
 #[derive(Debug)]
 struct ProviderLabel {
@@ -2240,7 +2001,6 @@ struct ProviderLabel {
 
 struct ConfiguredProvider {
     label: Arc<ProviderLabel>,
-    kind: ProviderKind,
     credentials: carina_provider_resolver::VerifiedCredentialDeclaration,
 }
 
@@ -2248,172 +2008,24 @@ impl ConfiguredProvider {
     fn new(load: &VerifiedLoad) -> Result<Self, WasmProviderLoadError> {
         let identity = load.identity();
         let credentials = carina_provider_resolver::VerifiedCredentialDeclaration::read(load)?;
-        let kind = match identity.trust().class() {
-            ProviderTrustClass::Aws => ProviderKind::Aws,
-            ProviderTrustClass::Untrusted => ProviderKind::Untrusted,
-        };
         let label = Arc::new(ProviderLabel {
             name: identity.configured_name().to_string(),
             source: identity.source().clone(),
         });
-        Ok(Self {
-            label,
-            kind,
-            credentials,
-        })
+        Ok(Self { label, credentials })
     }
+
     #[cfg(test)]
     fn for_test(identity: ProviderLoadIdentity) -> Self {
         Self::new(&VerifiedLoad::for_test(b"\0asm\x0d\0\x01\0", identity)).unwrap()
     }
 }
 
-async fn runtime_network(
-    configured: &ConfiguredProvider,
-    component_imports: &ComponentImports,
-    egress: ConsentedEgress,
-    aws: &dyn AwsCredentialProvisioner,
-) -> Result<GuestNetwork, WasmProviderLoadError> {
-    let imports_aws_credentials = component_imports.imports_aws_credentials();
-    match configured.kind {
-        ProviderKind::Aws if !imports_aws_credentials => {
-            return Err(WasmProviderLoadError::AwsCredentialsImportMissing);
-        }
-        ProviderKind::Untrusted if imports_aws_credentials => {
-            return Err(WasmProviderLoadError::AwsCredentialsRequired);
-        }
-        ProviderKind::Aws | ProviderKind::Untrusted => {}
-    }
-
-    let capabilities = match configured.kind {
-        ProviderKind::Aws => RuntimeCapabilities::Aws {
-            credentials: aws.provision().await?,
-        },
-        ProviderKind::Untrusted => RuntimeCapabilities::Untrusted,
-    };
-    Ok(GuestNetwork::Runtime {
-        capabilities,
-        egress,
-    })
-}
-
-/// A provider kind whose credential imports, guest environment, metadata access,
-/// and private-address policy the host knows about. It is classified only from
-/// the resolver-owned verified-source identity, never from configured or
-/// guest-reported names.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ProviderKind {
-    /// AWS native-SDK and Cloud Control providers. Their guests receive the
-    /// public settings in `AWS_ENV_ALLOWLIST` plus shared utilities; credentials
-    /// come from the typed host import.
-    Aws,
-    /// Other providers receive no credential environment, only shared utilities.
-    Untrusted,
-}
-
-/// Runtime-only capabilities granted according to resolver-owned provider
-/// trust. The AWS variant cannot be constructed without a credential source.
-#[derive(Clone)]
-pub(crate) enum RuntimeCapabilities {
-    Aws {
-        credentials: Arc<dyn AwsCredentialSource>,
-    },
-    Untrusted,
-}
-
-impl fmt::Debug for RuntimeCapabilities {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Aws { credentials: _ } => formatter
-                .debug_struct("Aws")
-                .field("credentials", &"<credential source>")
-                .finish(),
-            Self::Untrusted => formatter.write_str("Untrusted"),
-        }
-    }
-}
-
-/// Whether a provider kind may connect to a resolved private address.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PrivateAddressPolicy {
-    Allow,
-    Deny,
-}
-
-impl RuntimeCapabilities {
-    fn kind(&self) -> ProviderKind {
-        match self {
-            Self::Aws { credentials: _ } => ProviderKind::Aws,
-            Self::Untrusted => ProviderKind::Untrusted,
-        }
-    }
-
-    /// Public AWS settings are the only capability-specific guest environment.
-    fn environment_variables(&self) -> &'static [&'static str] {
-        match self {
-            Self::Aws { credentials: _ } => AWS_ENV_ALLOWLIST,
-            Self::Untrusted => &[],
-        }
-    }
-
-    /// Private-address policy for this kind. Metadata is withheld
-    /// unconditionally before this kind-specific policy is considered.
-    fn private_address_policy(&self) -> PrivateAddressPolicy {
-        match self {
-            Self::Aws { credentials: _ } => PrivateAddressPolicy::Allow,
-            Self::Untrusted => PrivateAddressPolicy::Deny,
-        }
-    }
-}
-
-/// Resolve the set of allowlisted env-var names a given provider's guest
-/// may receive: shared utilities plus public AWS settings when permitted.
-///
-/// `None` is the kind-less info/schemas instance, which calls neither
-/// `initialize` nor any credentialed operation and therefore gets the shared
-/// group only.
-#[cfg(test)]
-fn env_keys_for_capabilities(capabilities: Option<&RuntimeCapabilities>) -> Vec<&'static str> {
-    let mut keys: Vec<&'static str> = SHARED_ENV_ALLOWLIST.to_vec();
-    if let Some(capabilities) = capabilities {
-        keys.extend(capabilities.environment_variables());
-    }
-    keys
-}
-
-/// Build a WASI context that only exposes the env vars allowlisted for
-/// runtime capabilities (public AWS settings plus the shared utilities).
-///
-/// Service credentials never enter this environment.
-#[cfg(test)]
-fn build_sandboxed_wasi_ctx(capabilities: Option<&RuntimeCapabilities>) -> WasiCtx {
-    build_sandboxed_wasi_ctx_for_capabilities(capabilities, |key| std::env::var(key).ok())
-}
-
-fn handoff_credential<T>(
-    store: &carina_core::provider_text::GuestStoreData<T>,
-    value: &GuestCredential,
-) -> String {
-    match store
-        .input_inventory()
-        .handoff(store.credential_handoff(value))
-        .expect("host credentials are concrete strings")
-    {
-        carina_provider_protocol::types::Value::String(value) => value,
-        _ => unreachable!("host credentials are constructed as strings"),
-    }
-}
-fn build_sandboxed_wasi_ctx_for_capabilities(
-    capabilities: Option<&RuntimeCapabilities>,
-    mut env_value: impl FnMut(&str) -> Option<String>,
-) -> WasiCtx {
+fn build_sandboxed_wasi_ctx_with_env(mut env_value: impl FnMut(&str) -> Option<String>) -> WasiCtx {
     let mut builder = WasiCtxBuilder::new();
     builder.stdout(wasmtime_wasi::p2::pipe::SinkOutputStream);
     builder.stderr(wasmtime_wasi::p2::pipe::SinkOutputStream);
-    let public = capabilities
-        .map(RuntimeCapabilities::environment_variables)
-        .unwrap_or(&[]);
-    for key in SHARED_ENV_ALLOWLIST.iter().chain(public) {
+    for key in SHARED_ENV_ALLOWLIST {
         if let Some(value) = env_value(key) {
             builder.env(key, &value);
         }
@@ -2430,7 +2042,7 @@ async fn create_instance_with_http(
     http_test_route: Option<HttpTestRoute>,
     text: Option<carina_core::provider::ProviderValidationInputs>,
 ) -> Result<(GuestStore, WasmBindings), WasmBindingCreationError> {
-    let linker = create_linker(engine, &network, InstantiationWorld::HttpEnabled)?;
+    let linker = create_linker(engine, InstantiationWorld::HttpEnabled)?;
 
     let mut store = GuestStore::new_with_http_test_route(
         engine,
@@ -2468,10 +2080,9 @@ async fn create_schema_only_bindings(
 ) -> Result<(GuestStore, SchemaOnlyBindings), WasmProviderLoadError> {
     let budget = GuestCallBudget::PRODUCTION;
     let network = GuestNetwork::SchemaOnly;
-    let linker =
-        create_linker(engine, &network, InstantiationWorld::HttpEnabled).map_err(|failure| {
-            single_attempt_load_error(engine, component, InstantiationWorld::HttpEnabled, failure)
-        })?;
+    let linker = create_linker(engine, InstantiationWorld::HttpEnabled).map_err(|failure| {
+        single_attempt_load_error(engine, component, InstantiationWorld::HttpEnabled, failure)
+    })?;
     let inputs = notices.validation_inputs(&label.name);
     let mut store = GuestStore::new_with_http_test_route(
         engine,
@@ -3848,7 +3459,7 @@ impl WasmProviderFactory {
                     &wasm_bytes,
                     &cache_dir,
                     configured,
-                    GuestNetworkRequest::SchemaOnly,
+                    GuestNetwork::SchemaOnly,
                     notices,
                 )
                 .await
@@ -3871,7 +3482,7 @@ impl WasmProviderFactory {
                 load.bytes(),
                 cache_dir,
                 configured,
-                GuestNetworkRequest::SchemaOnly,
+                GuestNetwork::SchemaOnly,
                 notices,
             )
             .await
@@ -3885,7 +3496,6 @@ impl WasmProviderFactory {
         load: VerifiedLoad,
         user_dirs: &UserDirs,
         locked_egress: Option<&LockedEgress>,
-        aws: &dyn AwsCredentialProvisioner,
         notices: &mut WasmLoadNoticeSink,
     ) -> Result<Self, WasmProviderLoadError> {
         (async {
@@ -3899,7 +3509,7 @@ impl WasmProviderFactory {
                 &wasm_bytes,
                 &cache_dir,
                 configured,
-                GuestNetworkRequest::Runtime { egress, aws },
+                GuestNetwork::Runtime { egress },
                 notices,
             )
             .await
@@ -3913,7 +3523,6 @@ impl WasmProviderFactory {
         load: VerifiedLoad,
         cache_dir: &Path,
         locked_egress: Option<&LockedEgress>,
-        aws: &dyn AwsCredentialProvisioner,
         notices: &mut WasmLoadNoticeSink,
     ) -> Result<Self, WasmProviderLoadError> {
         (async {
@@ -3925,7 +3534,7 @@ impl WasmProviderFactory {
                 load.bytes(),
                 cache_dir,
                 configured,
-                GuestNetworkRequest::Runtime { egress, aws },
+                GuestNetwork::Runtime { egress },
                 notices,
             )
             .await
@@ -3937,7 +3546,7 @@ impl WasmProviderFactory {
         artifact: &ProviderArtifactBytes,
         cache_dir: &Path,
         configured: ConfiguredProvider,
-        network_request: GuestNetworkRequest<'_>,
+        network_request: GuestNetwork,
         notices: &mut WasmLoadNoticeSink,
     ) -> Result<Self, WasmProviderLoadError> {
         let wasm_bytes = artifact.as_bytes();
@@ -4000,7 +3609,6 @@ impl WasmProviderFactory {
     async fn new_uncached(
         wasm_bytes: &[u8],
         identity: ProviderLoadIdentity,
-        aws: &dyn AwsCredentialProvisioner,
     ) -> Result<Self, WasmProviderLoadError> {
         let load = VerifiedLoad::for_test(wasm_bytes, identity);
         let declaration = VerifiedEgressDeclaration::read(&load)?;
@@ -4012,7 +3620,7 @@ impl WasmProviderFactory {
             Self::create_engine()?,
             load.bytes().as_bytes(),
             configured,
-            GuestNetworkRequest::Runtime { egress, aws },
+            GuestNetwork::Runtime { egress },
             &mut WasmLoadNoticeSink::new(|_| {}),
         )
         .await
@@ -4022,7 +3630,7 @@ impl WasmProviderFactory {
         engine: Engine,
         wasm_bytes: &[u8],
         configured: ConfiguredProvider,
-        network_request: GuestNetworkRequest<'_>,
+        network_request: GuestNetwork,
         notices: &mut WasmLoadNoticeSink,
     ) -> Result<Self, WasmProviderLoadError> {
         let component = Self::load_component_from_bytes(&engine, wasm_bytes)?;
@@ -4122,7 +3730,7 @@ impl WasmProviderFactory {
                 component,
                 epoch_ticker,
                 ConfiguredProvider::new(&load)?,
-                GuestNetworkRequest::SchemaOnly,
+                GuestNetwork::SchemaOnly,
                 notices,
             )
             .await

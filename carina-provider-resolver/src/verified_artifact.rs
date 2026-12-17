@@ -20,7 +20,7 @@ use crate::provider_resolver::{
     LockEntry, LockEntryKind, LockFile, LockedProviderPin, RegistryLock,
     RegistrySignatureProtection, WasmArtifactPath, cache_path_github_release, cache_path_wasm,
 };
-use crate::provider_trust::{ProviderLoadIdentity, ProviderTrust};
+use crate::provider_trust::ProviderLoadIdentity;
 use crate::revision_resolver::cache_path_revision;
 use crate::signing::VerifiedSignerIdentity;
 use crate::user_trust::{CacheReusePermit, UserTrustRecord};
@@ -819,9 +819,6 @@ fn record_verified_origin_download(
     signer: Option<&RegistrySignatureProtection>,
 ) -> Result<(), RecordVerifiedOriginDownloadError> {
     let source = origin.source().clone();
-    if !ProviderTrust::remote_source_is_allowlisted(&source) {
-        return Ok(());
-    }
     UserTrustRecord::from_origin_download(OriginDownloadProof::new(
         origin,
         sha256.to_string(),

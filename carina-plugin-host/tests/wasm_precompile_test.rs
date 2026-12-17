@@ -9,12 +9,12 @@ use carina_core::UserDirs;
 use carina_core::provider::ProviderFactory;
 use carina_plugin_host::test_utils::engine;
 use carina_plugin_host::{WasmProviderFactory, WasmProviderLoadError};
-use carina_provider_resolver::{ProviderLoadIdentity, ProviderTrustClass, VerifiedLoad};
+use carina_provider_resolver::{ProviderLoadIdentity, VerifiedLoad};
 use wit_component::{ComponentEncoder, StringEncoding};
 use wit_parser::{ManglingAndAbi, Resolve};
 
 fn test_identity(name: &str) -> ProviderLoadIdentity {
-    ProviderLoadIdentity::for_test(name, ProviderTrustClass::Untrusted)
+    ProviderLoadIdentity::for_test(name)
 }
 
 fn test_load(bytes: &[u8], name: &str) -> VerifiedLoad {
@@ -25,15 +25,12 @@ fn test_load(bytes: &[u8], name: &str) -> VerifiedLoad {
 async fn provider_load_hashes_wasm_once() {
     use carina_core::parser::ProviderConfig;
     use carina_core::paths::ResolvedPath;
-    use carina_provider_resolver::{
-        LockFile, TrustedLocalGrants, artifact_hash_test_support, find_installed_provider,
-    };
+    use carina_provider_resolver::{LockFile, artifact_hash_test_support, find_installed_provider};
     use sha2::{Digest, Sha256};
     use wasm_encoder::Encode;
 
     let fixture = std::fs::read(wasm_path().expect("mock WASM fixture must be built")).unwrap();
     let user_dirs = carina_core::TestUserDirs::new();
-    let grants = TrustedLocalGrants::parse(&[], None).unwrap();
     for (mode, source, pin, cache_path, revision) in [
         (
             "release",
@@ -114,20 +111,15 @@ async fn provider_load_hashes_wasm_once() {
         let before = artifact_hash_test_support::count(&digest);
         let installed = find_installed_provider(&root, &config.loading_projection()).unwrap();
         let factory = installed
-            .load_with(
-                &user_dirs,
-                &grants,
-                |_| {},
-                |load| async {
-                    assert_eq!(load.sha256().as_bytes(), &digest);
-                    WasmProviderFactory::from_bytes_with_cache_dir(
-                        load,
-                        &cache,
-                        &mut carina_plugin_host::WasmLoadNoticeSink::new(|_| {}),
-                    )
-                    .await
-                },
-            )
+            .load_with(&user_dirs, |load| async {
+                assert_eq!(load.sha256().as_bytes(), &digest);
+                WasmProviderFactory::from_bytes_with_cache_dir(
+                    load,
+                    &cache,
+                    &mut carina_plugin_host::WasmLoadNoticeSink::new(|_| {}),
+                )
+                .await
+            })
             .await
             .unwrap();
         assert_eq!(factory.name(), "mock");
@@ -759,12 +751,9 @@ async fn protocol_v2_is_rejected_before_current_world_binding() {
         matches!(error, WasmProviderLoadError::Other(_)),
         "protocol rejection must not be classified as typed instantiation failure: {rendered}"
     );
-    let expected = format!(
-        "Incompatible provider WIT package carina:provider@0.1.0; host requires carina:provider@0.4.0 (protocol {}); rebuild the provider against the current carina protocol",
-        carina_provider_protocol::PROTOCOL_VERSION,
-    );
+    let expected = "Incompatible provider WIT package carina:provider@0.1.0; host requires carina:provider@0.5.0 (protocol 30); rebuild the provider against the current carina protocol";
     assert!(
-        rendered.contains(&expected),
+        rendered.contains(expected),
         "component type preflight must reject legacy WIT before executing info: {rendered}"
     );
     assert!(

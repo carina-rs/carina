@@ -25,15 +25,6 @@ impl protected::Host for HostState {
         material: protected::Material,
     ) -> Result<(), protected::RegistrationError> {
         let material = match material {
-            protected::Material::AwsSession(protected::AwsSession {
-                access_key_id,
-                secret_access_key,
-                session_token,
-            }) => wire::ProtectedMaterial::AwsSession(wire::AwsSession {
-                access_key_id,
-                secret_access_key,
-                session_token,
-            }),
             protected::Material::Secret(token) => wire::ProtectedMaterial::Secret(token),
         };
         self.input_inventory()
@@ -285,17 +276,15 @@ mod tests {
             store.set_configuration_secrets(session.guest_inputs());
             store
                 .call(|store| async move {
-                    assert!(
-                        protected::Host::register(
-                            store.data_mut(),
-                            protected::Material::AwsSession(protected::AwsSession {
-                                access_key_id: "prior-call-access".into(),
-                                secret_access_key: "prior-call-key".into(),
-                                session_token: Some("prior-call-session".into()),
-                            })
-                        )
-                        .is_ok()
-                    );
+                    for secret in ["prior-call-access", "prior-call-key", "prior-call-session"] {
+                        assert!(
+                            protected::Host::register(
+                                store.data_mut(),
+                                protected::Material::Secret(secret.into())
+                            )
+                            .is_ok()
+                        );
+                    }
                     assert!(
                         protected::Host::register(
                             store.data_mut(),

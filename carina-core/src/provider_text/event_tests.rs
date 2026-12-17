@@ -636,16 +636,15 @@ fn oversized_and_deep_masked_values_are_rejected_before_binding() {
 
 #[test]
 fn registration_limit_failure_is_atomic_and_does_not_echo_input() {
-    use carina_provider_protocol::diagnostics::{AwsSession, ProtectedMaterial, RegistrationError};
+    use carina_provider_protocol::diagnostics::{ProtectedMaterial, RegistrationError};
     let (session, _events) =
         captured_session(ProviderPlan::state_only().test_session_builder("mock", None, None));
     let error = session
         .diagnostics()
-        .register_protected(ProtectedMaterial::AwsSession(AwsSession {
-            access_key_id: "atomic-registration-canary".into(),
-            secret_access_key: "x".repeat(300_000),
-            session_token: None,
-        }))
+        .register_protected(ProtectedMaterial::Secret(format!(
+            "atomic-registration-canary{}",
+            "x".repeat(300_000),
+        )))
         .unwrap_err();
     assert_eq!(error, RegistrationError::LimitExceeded);
     assert!(!error.to_string().contains("atomic-registration-canary"));

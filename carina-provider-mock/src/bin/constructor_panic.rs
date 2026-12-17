@@ -4,8 +4,8 @@ mod fixture {
     use carina_plugin_sdk::types::*;
     use carina_plugin_sdk::{
         CarinaProvider, CreateAttempt, CreateStep, CreateVerdict, DeleteOutcome, Never, Pending,
-        PendingDelete, PlanOp, Poll, PollRequest, PollVerdict, ProviderDiagnostics, Resume,
-        ResumeStep, ResumeVerdict, UpdateOutcome,
+        PendingDelete, Poll, PollRequest, PollVerdict, ProviderDiagnostics, Resume, ResumeStep,
+        ResumeVerdict, UpdateOutcome,
     };
     use std::collections::BTreeMap;
     struct ConstructorPanic;
@@ -123,13 +123,6 @@ mod fixture {
             _pending: PendingDelete<Never>,
         ) -> Result<DeleteOutcome<Never>, ProviderError> {
             unreachable!()
-        }
-        fn required_permissions(
-            &self,
-            _id: &ResourceId,
-            _op: PlanOp,
-        ) -> Result<Vec<String>, ProviderError> {
-            Ok(vec![])
         }
     }
     carina_plugin_sdk::export_provider!(ConstructorPanic);

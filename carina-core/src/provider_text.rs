@@ -32,10 +32,8 @@ mod event_tests;
 mod guest_inputs;
 #[cfg(feature = "guest-runtime")]
 mod guest_store;
-mod permissions;
 #[cfg(test)]
 mod round7_tests;
-pub use permissions::{InvalidRequiredPermission, RequiredPermission};
 mod saved_configuration;
 pub use guest_inputs::{GuestCredentialHandoff, GuestInputCall, GuestInputInventory};
 #[cfg(feature = "guest-runtime")]
@@ -187,7 +185,6 @@ pub trait TextState:
     type Message: From<String> + for<'a> From<&'a str>;
     type Context;
     type PartialReadReason;
-    type Permission;
 }
 /// Provider-owned text, with no host display/storage authority.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -218,14 +215,12 @@ impl TextState for Unbound {
     type Message = ProviderText;
     type Context = ProviderContext;
     type PartialReadReason = ProviderDiagnostic;
-    type Permission = String;
 }
 impl TextState for Bound {
     const BOUND: bool = true;
     type Message = String;
     type Context = &'static str;
     type PartialReadReason = String;
-    type Permission = RequiredPermission;
 }
 
 pub type ProviderErrorText = ErrorText<Unbound>;
@@ -1934,7 +1929,6 @@ macro_rules! host_sources {
 }
 host_sources!(
     crate::provider::HostError,
-    InvalidRequiredPermission,
     crate::input_rules::AuthoredInputUnavailable,
     crate::provider::UpdatePatchError
 );

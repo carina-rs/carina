@@ -57,22 +57,6 @@ fn root_resource_ref(binding: &str, attribute: &str) -> carina_core::resource::V
         .resolve_root_for_test()
 }
 
-struct UnusedAwsCredentialProvisioner;
-
-impl carina_plugin_host::AwsCredentialProvisioner for UnusedAwsCredentialProvisioner {
-    fn provision(
-        &self,
-    ) -> BoxFuture<
-        '_,
-        Result<
-            Arc<dyn carina_plugin_host::AwsCredentialSource>,
-            carina_plugin_host::AwsCredentialError,
-        >,
-    > {
-        Box::pin(async { panic!("an untrusted test provider must not provision AWS credentials") })
-    }
-}
-
 fn validate_with_test_factories(
     parsed: &carina_core::parser::InferredFile,
     base_dir: &Path,
@@ -448,10 +432,7 @@ async fn wasm_trap_after_egress_writeback_preserves_fresh_and_replacement_recove
     let wasm_bytes = std::fs::read(wasm_path).expect("read mock HTTP WASM provider");
     let fresh_verified = carina_provider_resolver::VerifiedLoad::for_test(
         &wasm_bytes,
-        carina_provider_resolver::ProviderLoadIdentity::for_test(
-            "mock_http",
-            carina_provider_resolver::ProviderTrustClass::Untrusted,
-        ),
+        carina_provider_resolver::ProviderLoadIdentity::for_test("mock_http"),
     );
     let locked_egress = mock_http_test_egress(&fresh_verified, cache.path());
     let fresh_factory =
@@ -459,7 +440,6 @@ async fn wasm_trap_after_egress_writeback_preserves_fresh_and_replacement_recove
             fresh_verified,
             cache.path(),
             Some(&locked_egress),
-            &UnusedAwsCredentialProvisioner,
             &mut carina_plugin_host::WasmLoadNoticeSink::new(move |_| {}),
         )
         .await
@@ -533,17 +513,13 @@ async fn wasm_trap_after_egress_writeback_preserves_fresh_and_replacement_recove
     // not the poisoned instance's fail-fast path.
     let replacement_verified = carina_provider_resolver::VerifiedLoad::for_test(
         &wasm_bytes,
-        carina_provider_resolver::ProviderLoadIdentity::for_test(
-            "mock_http",
-            carina_provider_resolver::ProviderTrustClass::Untrusted,
-        ),
+        carina_provider_resolver::ProviderLoadIdentity::for_test("mock_http"),
     );
     let replacement_factory =
         carina_plugin_host::WasmProviderFactory::from_bytes_with_cache_dir_and_egress(
             replacement_verified,
             cache.path(),
             Some(&locked_egress),
-            &UnusedAwsCredentialProvisioner,
             &mut carina_plugin_host::WasmLoadNoticeSink::new(move |_| {}),
         )
         .await
@@ -2480,14 +2456,6 @@ impl Provider for FailBCreateProvider {
         let id = id.clone();
         Box::pin(async move { Err(ProviderError::internal("unexpected delete").for_resource(id)) })
     }
-
-    fn required_permissions(
-        &self,
-        _id: &ResourceId,
-        _op: carina_core::effect::PlanOp,
-    ) -> ProviderResult<Vec<String>> {
-        Ok(Vec::new())
-    }
 }
 
 #[derive(Clone, Default)]
@@ -3049,14 +3017,6 @@ impl Provider for ApplyCascadeProvider {
             }
         })
     }
-
-    fn required_permissions(
-        &self,
-        _id: &ResourceId,
-        _op: carina_core::effect::PlanOp,
-    ) -> ProviderResult<Vec<String>> {
-        Ok(Vec::new())
-    }
 }
 
 fn string_value(value: &str) -> Value {
@@ -3511,14 +3471,6 @@ impl Provider for ApplyTimeReadProvider {
                 Err(ProviderError::internal("unexpected delete").for_resource(id))
             }
         })
-    }
-
-    fn required_permissions(
-        &self,
-        _id: &ResourceId,
-        _op: carina_core::effect::PlanOp,
-    ) -> ProviderResult<Vec<String>> {
-        Ok(Vec::new())
     }
 }
 

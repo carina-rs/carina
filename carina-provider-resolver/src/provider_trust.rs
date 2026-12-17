@@ -1,100 +1,41 @@
 use std::fmt;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
-use carina_core::hint::ProjectCommand;
 use carina_core::paths::{CanonicalPath, DisplayPath, PersistedPath};
 use carina_core::provider_source::RemoteSourceKey;
 
 use crate::provider_resolver::RegistrySignatureProtection;
-use crate::user_trust::{UserTrustRecordError, UserVerifiedIdentity};
+use crate::user_trust::UserVerifiedIdentity;
 
 const CARINA_RS_GITHUB_ORG_ID: &str = "260157389";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ProviderTrustClass {
-    Aws,
-    Untrusted,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProviderTrust {
-    class: ProviderTrustClass,
-    name_requirement: ProviderNameRequirement,
     carina_rs_signed: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum ProviderNameRequirement {
-    Any,
-    Exact(&'static str),
-    AwsFamily,
-}
-
 impl ProviderTrust {
-    pub fn class(&self) -> ProviderTrustClass {
-        self.class
-    }
-
     pub(crate) fn is_carina_rs_signed(&self) -> bool {
         self.carina_rs_signed
     }
 
     pub(crate) fn from_verified_remote(identity: &UserVerifiedIdentity) -> Option<Self> {
-        classify_verified_remote(identity.source(), identity.signer())
-    }
-
-    pub(crate) fn remote_source_is_allowlisted(source: &RemoteSourceKey) -> bool {
-        remote_trust_shape(source).is_some()
-    }
-
-    pub(crate) fn trusted_local_aws() -> Self {
-        Self {
-            class: ProviderTrustClass::Aws,
-            name_requirement: ProviderNameRequirement::AwsFamily,
-            carina_rs_signed: false,
-        }
+        classify_verified_remote(identity.signer())
     }
 
     pub(crate) fn untrusted() -> Self {
         Self {
-            class: ProviderTrustClass::Untrusted,
-            name_requirement: ProviderNameRequirement::Any,
             carina_rs_signed: false,
         }
     }
 }
 
 fn classify_verified_remote(
-    source: &RemoteSourceKey,
     signature: Option<&RegistrySignatureProtection>,
 ) -> Option<ProviderTrust> {
-    if !signer_is_carina_rs(signature) {
-        return None;
-    }
-    remote_trust_shape(source).map(|(class, name_requirement)| ProviderTrust {
-        class,
-        name_requirement,
+    signer_is_carina_rs(signature).then_some(ProviderTrust {
         carina_rs_signed: true,
     })
-}
-
-fn remote_trust_shape(
-    source: &RemoteSourceKey,
-) -> Option<(ProviderTrustClass, ProviderNameRequirement)> {
-    match source.as_str() {
-        "github.com/carina-rs/carina-provider-aws" | "carina-rs/aws" => Some((
-            ProviderTrustClass::Aws,
-            ProviderNameRequirement::Exact("aws"),
-        )),
-        "github.com/carina-rs/carina-provider-awscc" | "carina-rs/awscc" => Some((
-            ProviderTrustClass::Aws,
-            ProviderNameRequirement::Exact("awscc"),
-        )),
-        "github.com/carina-rs/carina-provider-github" | "carina-rs/github" => {
-            Some((ProviderTrustClass::Untrusted, ProviderNameRequirement::Any))
-        }
-        _ => None,
-    }
 }
 
 #[derive(Debug, Clone, Eq)]
@@ -187,25 +128,6 @@ impl ProviderLoadIdentity {
         trust: ProviderTrust,
         source: ProviderLoadSource,
     ) -> Result<Self, ProviderLoadIdentityError> {
-        let expected = match trust.name_requirement {
-            ProviderNameRequirement::Any => None,
-            ProviderNameRequirement::Exact(expected) if configured_name != expected => {
-                Some(expected)
-            }
-            ProviderNameRequirement::Exact(_) => None,
-            ProviderNameRequirement::AwsFamily
-                if !matches!(configured_name.as_str(), "aws" | "awscc") =>
-            {
-                Some("aws or awscc")
-            }
-            ProviderNameRequirement::AwsFamily => None,
-        };
-        if let Some(expected) = expected {
-            return Err(ProviderLoadIdentityError::ConfiguredNameMismatch {
-                configured_name,
-                expected,
-            });
-        }
         Ok(Self {
             configured_name,
             trust,
@@ -214,7 +136,7 @@ impl ProviderLoadIdentity {
     }
 
     #[cfg(any(test, feature = "test-utils"))]
-    pub fn for_test(configured_name: impl Into<String>, class: ProviderTrustClass) -> Self {
+    pub fn for_test(configured_name: impl Into<String>) -> Self {
         let configured_name = configured_name.into();
         let source = ProviderLoadSource::local_file(
             &carina_core::paths::ResolvedPath::new(format!(
@@ -225,117 +147,11 @@ impl ProviderLoadIdentity {
         );
         Self {
             configured_name,
-            trust: ProviderTrust {
-                class,
-                name_requirement: ProviderNameRequirement::Any,
-                carina_rs_signed: false,
-            },
+            trust: ProviderTrust::untrusted(),
             source,
         }
     }
 }
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum UnverifiedOfficialProviderReason {
-    MissingRecord,
-    InvalidRecord,
-    SignerNotCarinaRs,
-}
-
-#[derive(Debug)]
-enum UnverifiedOfficialProviderFailure {
-    MissingRecord,
-    InvalidRecord(UserTrustRecordError),
-    SignerNotCarinaRs,
-}
-
-/// An allow-listed provider source whose user-owned verification is absent or
-/// unusable. This state never produces a [`ProviderLoadIdentity`].
-#[derive(Debug)]
-pub struct UnverifiedOfficialProviderError {
-    source: RemoteSourceKey,
-    project_dir: PathBuf,
-    failure: UnverifiedOfficialProviderFailure,
-}
-
-impl UnverifiedOfficialProviderError {
-    pub fn source_key(&self) -> &RemoteSourceKey {
-        &self.source
-    }
-
-    pub fn reason(&self) -> UnverifiedOfficialProviderReason {
-        match &self.failure {
-            UnverifiedOfficialProviderFailure::MissingRecord => {
-                UnverifiedOfficialProviderReason::MissingRecord
-            }
-            UnverifiedOfficialProviderFailure::InvalidRecord(_) => {
-                UnverifiedOfficialProviderReason::InvalidRecord
-            }
-            UnverifiedOfficialProviderFailure::SignerNotCarinaRs => {
-                UnverifiedOfficialProviderReason::SignerNotCarinaRs
-            }
-        }
-    }
-
-    fn missing_record(source: &RemoteSourceKey, project_dir: &Path) -> Self {
-        Self {
-            source: source.clone(),
-            project_dir: project_dir.to_path_buf(),
-            failure: UnverifiedOfficialProviderFailure::MissingRecord,
-        }
-    }
-
-    fn invalid_record(
-        source: &RemoteSourceKey,
-        project_dir: &Path,
-        error: UserTrustRecordError,
-    ) -> Self {
-        Self {
-            source: source.clone(),
-            project_dir: project_dir.to_path_buf(),
-            failure: UnverifiedOfficialProviderFailure::InvalidRecord(error),
-        }
-    }
-
-    fn signer_not_carina_rs(source: &RemoteSourceKey, project_dir: &Path) -> Self {
-        Self {
-            source: source.clone(),
-            project_dir: project_dir.to_path_buf(),
-            failure: UnverifiedOfficialProviderFailure::SignerNotCarinaRs,
-        }
-    }
-}
-
-impl fmt::Display for UnverifiedOfficialProviderError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let command = ProjectCommand::new("init", &self.project_dir);
-        match &self.failure {
-            UnverifiedOfficialProviderFailure::MissingRecord => write!(
-                formatter,
-                "{} is a carina-rs provider but this user hasn't verified it; run `{command}`",
-                self.source
-            ),
-            UnverifiedOfficialProviderFailure::InvalidRecord(error) => {
-                let record_problem = error.display_chain();
-                write!(
-                    formatter,
-                    "{} is a carina-rs provider but this user's verification record is unusable: {record_problem}; run `{command}`",
-                    self.source
-                )
-            }
-            UnverifiedOfficialProviderFailure::SignerNotCarinaRs => write!(
-                formatter,
-                "{} is a carina-rs provider but this user's verification record signer is not carina-rs; run `{command}`",
-                self.source
-            ),
-        }
-    }
-}
-
-// `Display` embeds the complete trust-record failure chain so CLI and LSP
-// callers receive one self-contained diagnostic. Exposing the same child via
-// `source()` would make standard chain walkers render it again.
-impl std::error::Error for UnverifiedOfficialProviderError {}
 
 #[derive(Debug)]
 pub enum ProviderLoadIdentityError {
@@ -343,63 +159,6 @@ pub enum ProviderLoadIdentityError {
         path: PathBuf,
         source: std::io::Error,
     },
-    ConfiguredNameMismatch {
-        configured_name: String,
-        expected: &'static str,
-    },
-    UnverifiedOfficial(UnverifiedOfficialProviderError),
-}
-
-impl ProviderLoadIdentityError {
-    pub(crate) fn missing_official_record(source: &RemoteSourceKey, project_dir: &Path) -> Self {
-        Self::UnverifiedOfficial(UnverifiedOfficialProviderError::missing_record(
-            source,
-            project_dir,
-        ))
-    }
-
-    pub(crate) fn invalid_official_record(
-        source: &RemoteSourceKey,
-        project_dir: &Path,
-        error: UserTrustRecordError,
-    ) -> Self {
-        Self::UnverifiedOfficial(UnverifiedOfficialProviderError::invalid_record(
-            source,
-            project_dir,
-            error,
-        ))
-    }
-
-    pub(crate) fn non_carina_official_signer(source: &RemoteSourceKey, project_dir: &Path) -> Self {
-        Self::UnverifiedOfficial(UnverifiedOfficialProviderError::signer_not_carina_rs(
-            source,
-            project_dir,
-        ))
-    }
-
-    pub fn name_mismatch(&self) -> Option<(&str, &str)> {
-        match self {
-            Self::ConfiguredNameMismatch {
-                configured_name,
-                expected,
-            } => Some((configured_name, expected)),
-            Self::UnverifiedOfficial(_) | Self::Absolutize { .. } => None,
-        }
-    }
-
-    pub fn unverified_official(&self) -> Option<&UnverifiedOfficialProviderError> {
-        match self {
-            Self::ConfiguredNameMismatch { .. } | Self::Absolutize { .. } => None,
-            Self::UnverifiedOfficial(error) => Some(error),
-        }
-    }
-
-    pub fn into_unverified_official(self) -> Result<UnverifiedOfficialProviderError, Self> {
-        match self {
-            Self::UnverifiedOfficial(error) => Ok(error),
-            other => Err(other),
-        }
-    }
 }
 
 impl fmt::Display for ProviderLoadIdentityError {
@@ -410,14 +169,6 @@ impl fmt::Display for ProviderLoadIdentityError {
                 "failed to make local provider path {} absolute",
                 path.display()
             ),
-            Self::ConfiguredNameMismatch {
-                configured_name,
-                expected,
-            } => write!(
-                formatter,
-                "configured provider name '{configured_name}' does not match trusted provider identity {expected}"
-            ),
-            Self::UnverifiedOfficial(error) => error.fmt(formatter),
         }
     }
 }
@@ -425,9 +176,7 @@ impl fmt::Display for ProviderLoadIdentityError {
 impl std::error::Error for ProviderLoadIdentityError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::ConfiguredNameMismatch { .. } => None,
             Self::Absolutize { source, .. } => Some(source),
-            Self::UnverifiedOfficial(error) => Some(error),
         }
     }
 }
@@ -435,14 +184,26 @@ impl std::error::Error for ProviderLoadIdentityError {
 fn signer_is_carina_rs(signature: Option<&RegistrySignatureProtection>) -> bool {
     use crate::provider_resolver::SignerPinState;
 
-    match signature {
-        None
-        | Some(RegistrySignatureProtection::NotRequired)
-        | Some(RegistrySignatureProtection::Required(SignerPinState::Unpinned)) => true,
-        Some(RegistrySignatureProtection::Required(SignerPinState::Current(pins))) => {
-            pins.source.repository_owner_id == CARINA_RS_GITHUB_ORG_ID
-        }
-    }
+    matches!(
+        signature,
+        Some(RegistrySignatureProtection::Required(SignerPinState::Current(pins)))
+            if pins.source.repository_owner_id == CARINA_RS_GITHUB_ORG_ID
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn current_signer_for_test(owner_id: &str) -> RegistrySignatureProtection {
+    use crate::provider_resolver::{
+        CurrentSignerPins, SignerPinState, SourcePin, WorkflowPin, WorkflowPins,
+    };
+    RegistrySignatureProtection::Required(SignerPinState::Current(CurrentSignerPins {
+        source: SourcePin {
+            oidc_issuer: "https://token.actions.githubusercontent.com".into(),
+            repository_owner_id: owner_id.into(),
+            repository_id: "123".into(),
+        },
+        workflows: WorkflowPins::Stable(WorkflowPin("release.yml".into())),
+    }))
 }
 
 #[cfg(test)]
@@ -450,9 +211,7 @@ mod tests {
     use carina_core::provider_source::{ProviderSource, RemoteSource};
 
     use super::*;
-    use crate::provider_resolver::{
-        CurrentSignerPins, SignerPinState, SourcePin, WorkflowPin, WorkflowPins,
-    };
+    use crate::provider_resolver::SignerPinState;
 
     fn source_key(source: &str) -> RemoteSourceKey {
         match source.parse::<ProviderSource>().unwrap() {
@@ -461,103 +220,63 @@ mod tests {
         }
     }
 
-    fn current_signer(owner_id: &str) -> RegistrySignatureProtection {
-        RegistrySignatureProtection::Required(SignerPinState::Current(CurrentSignerPins {
-            source: SourcePin {
-                oidc_issuer: "https://token.actions.githubusercontent.com".into(),
-                repository_owner_id: owner_id.into(),
-                repository_id: "123".into(),
-            },
-            workflows: WorkflowPins::Stable(WorkflowPin("release.yml".into())),
-        }))
-    }
-
     #[test]
-    fn evil_github_aws_source_has_no_official_classification() {
-        let trust = classify_verified_remote(&source_key("github.com/evil/aws"), None);
-
-        assert!(trust.is_none());
-    }
-
-    #[test]
-    fn non_official_registry_aws_sources_have_no_official_classification() {
+    fn current_carina_rs_signer_is_trusted_for_every_remote_source() {
         for source in [
-            "registry.example.com/carina-rs/aws",
-            "registry.carina-rs.dev/evil/aws",
-            "carina-rs/Aws",
-            "github.com/Carina-rs/carina-provider-aws",
-            "github.com/carina-rs/Carina-provider-aws",
-        ] {
-            let trust = classify_verified_remote(&source_key(source), None);
-            assert!(trust.is_none(), "source {source} must fail closed");
-        }
-    }
-
-    #[test]
-    fn official_github_and_registry_aws_sources_are_trusted() {
-        for source in [
-            "github.com/carina-rs/carina-provider-aws",
-            "github.com/carina-rs/carina-provider-awscc",
             "carina-rs/aws",
-            "registry.carina-rs.dev/carina-rs/awscc",
-        ] {
-            let trust = classify_verified_remote(&source_key(source), None).unwrap();
-            assert_eq!(
-                trust.class(),
-                ProviderTrustClass::Aws,
-                "source {source} should be trusted as AWS"
-            );
-        }
-    }
-
-    #[test]
-    fn official_github_provider_source_has_generic_runtime_trust() {
-        for source in [
-            "github.com/carina-rs/carina-provider-github",
+            "carina-rs/awscc",
             "carina-rs/github",
+            "example/widget",
+            "registry.example.com/vendor/database",
+            "github.com/carina-rs/carina-provider-aws",
+            "github.com/example/provider-widget",
         ] {
-            let trust = classify_verified_remote(&source_key(source), None).unwrap();
-            assert_eq!(trust.class(), ProviderTrustClass::Untrusted);
-            assert!(trust.is_carina_rs_signed());
+            let trust =
+                classify_verified_remote(Some(&current_signer_for_test(CARINA_RS_GITHUB_ORG_ID)))
+                    .unwrap_or_else(|| panic!("Current carina-rs signer must classify {source}"));
+            let identity = ProviderLoadIdentity::new(
+                "configured-name".into(),
+                trust,
+                ProviderLoadSource::Remote {
+                    source: source_key(source),
+                },
+            )
+            .unwrap();
+            assert!(identity.trust().is_carina_rs_signed(), "{source}");
         }
     }
 
     #[test]
-    fn official_source_with_non_carina_signer_pin_has_no_loadable_trust() {
-        let source = source_key("carina-rs/aws");
-        let signatures = [current_signer("999")];
-
-        for signature in &signatures {
-            let trust = classify_verified_remote(&source, Some(signature));
-            assert!(trust.is_none());
+    fn remote_sources_without_current_carina_rs_signer_are_untrusted() {
+        for source in [
+            "carina-rs/aws",
+            "example/widget",
+            "github.com/carina-rs/carina-provider-aws",
+        ] {
+            for signature in [
+                None,
+                Some(RegistrySignatureProtection::NotRequired),
+                Some(RegistrySignatureProtection::Required(
+                    SignerPinState::Unpinned,
+                )),
+                Some(current_signer_for_test("999")),
+            ] {
+                let trust = classify_verified_remote(signature.as_ref())
+                    .unwrap_or_else(ProviderTrust::untrusted);
+                let identity = ProviderLoadIdentity::new(
+                    "configured-name".into(),
+                    trust,
+                    ProviderLoadSource::Remote {
+                        source: source_key(source),
+                    },
+                )
+                .unwrap();
+                assert!(
+                    !identity.trust().is_carina_rs_signed(),
+                    "{source} with {signature:?} must not auto-consent"
+                );
+            }
         }
-    }
-
-    #[test]
-    fn official_source_with_carina_signer_pins_remains_trusted() {
-        let source = source_key("carina-rs/aws");
-        let signatures = [
-            current_signer("260157389"),
-            RegistrySignatureProtection::Required(SignerPinState::Unpinned),
-            RegistrySignatureProtection::NotRequired,
-        ];
-
-        for signature in &signatures {
-            let trust = classify_verified_remote(&source, Some(signature)).unwrap();
-            assert_eq!(trust.class(), ProviderTrustClass::Aws);
-        }
-    }
-
-    #[test]
-    fn trusted_remote_identity_rejects_disagreeing_configured_name() {
-        let source = source_key("github.com/carina-rs/carina-provider-aws");
-        let trust = classify_verified_remote(&source, None).unwrap();
-
-        let error =
-            ProviderLoadIdentity::new("foo".into(), trust, ProviderLoadSource::Remote { source })
-                .unwrap_err();
-
-        assert_eq!(error.name_mismatch(), Some(("foo", "aws")));
     }
 
     #[test]
@@ -606,7 +325,7 @@ mod tests {
         .unwrap();
 
         assert_eq!(identity.configured_name(), "aws");
-        assert_eq!(identity.trust().class(), ProviderTrustClass::Untrusted);
+        assert!(!identity.trust().is_carina_rs_signed());
     }
 
     #[test]
@@ -627,14 +346,18 @@ mod tests {
             "github.com/carina-rs/carina-provider-github",
             "carina-rs/github",
         ] {
-            let trust = classify_verified_remote(
-                &source_key(source),
-                Some(&current_signer(CARINA_RS_GITHUB_ORG_ID)),
+            let trust =
+                classify_verified_remote(Some(&current_signer_for_test(CARINA_RS_GITHUB_ORG_ID)))
+                    .unwrap();
+            let identity = ProviderLoadIdentity::new(
+                "configured-name".into(),
+                trust,
+                ProviderLoadSource::Remote {
+                    source: source_key(source),
+                },
             )
             .unwrap();
-            assert_eq!(trust.class(), ProviderTrustClass::Untrusted);
-            assert!(trust.is_carina_rs_signed());
-            assert_eq!(trust.name_requirement, ProviderNameRequirement::Any);
+            assert!(identity.trust().is_carina_rs_signed());
         }
     }
 }

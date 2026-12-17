@@ -55,18 +55,10 @@ fn resolving_unchanged_file_provider_twice_leaves_only_final_artifact() {
         &install_lock,
         std::slice::from_ref(&provider),
         LockMode::Normal,
-        &mut |_| {},
     )
     .unwrap();
     let destination = first["test"].as_path().to_path_buf();
-    resolve_all(
-        &user_dirs,
-        &install_lock,
-        &[provider],
-        LockMode::Normal,
-        &mut |_| {},
-    )
-    .unwrap();
+    resolve_all(&user_dirs, &install_lock, &[provider], LockMode::Normal).unwrap();
 
     let entries = fs::read_dir(destination.parent().unwrap())
         .unwrap()
@@ -96,14 +88,7 @@ fn concurrent_resolutions_preserve_both_lock_entries() {
                 &carina_core::paths::ResolvedPath::new(&project_dir).unwrap(),
             )
             .unwrap();
-            resolve_all(
-                &user_dirs,
-                &install_lock,
-                &[provider],
-                LockMode::Normal,
-                &mut |_| {},
-            )
-            .unwrap();
+            resolve_all(&user_dirs, &install_lock, &[provider], LockMode::Normal).unwrap();
         })
     });
     start.wait();

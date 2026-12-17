@@ -313,14 +313,6 @@ impl Provider for MockProvider {
     ) -> BoxFuture<'_, ProviderResult<()>> {
         Box::pin(async move { Ok(()) })
     }
-
-    fn required_permissions(
-        &self,
-        _id: &ResourceId,
-        _op: carina_core::effect::PlanOp,
-    ) -> ProviderResult<Vec<String>> {
-        Ok(Vec::new())
-    }
 }
 
 struct CollectingObserver {

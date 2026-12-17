@@ -119,7 +119,6 @@ owned = subtree(entry)
 # Only host-authored deterministic schema names may cross as ordinary strings.
 # Every exception must also carry its reason at the function declaration.
 allow_returns = {
-    ('wasm_factory/guest/guest_store.rs', 'handoff_credential'): 'Outbound credential wire handoff; only opaque SecretPayload inputs reach this adapter.',
     ('wasm_factory/guest/wasm_convert.rs', 'core_saved_attrs_to_wit'): 'Outbound structured saved attributes; strings are wire keys, never diagnostic text.',
     ('wasm_factory/guest/wasm_convert.rs', 'wit_to_core_value_map'): 'Decoded structured attribute map; keys remain schema-addressed data inside confinement.',
     ('wasm_factory/guest/wasm_convert.rs', 'wit_to_core_persisted_value_map'): 'Decoded structured persisted attributes; keys remain data inside confinement.',

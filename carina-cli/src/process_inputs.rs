@@ -11,7 +11,6 @@ use carina_cli::plan_image::{
     resolve_plan_image_options,
 };
 use carina_cli::runtime::{BuiltinMockInputs, CommandInputs, CommandRuntime, InvocationHooks};
-use carina_cli::wiring::TrustedLocalGrantInputs;
 use carina_core::EnvironmentSnapshot;
 use carina_provider_mock::{
     ConfiguredBuiltinMock, DecodedMockControls, MockScope, decode_controls,
@@ -20,7 +19,6 @@ use carina_provider_mock::{
 pub(super) struct ProcessInputs {
     environment: EnvironmentSnapshot,
     cwd: Arc<dyn Fn() -> std::io::Result<PathBuf> + Send + Sync>,
-    cli_grants: Vec<String>,
     stdout_is_terminal: bool,
     pub color_mode: ColorMode,
     pub cursor: CursorState,
@@ -31,13 +29,12 @@ impl ProcessInputs {
         &self.environment
     }
 
-    pub fn capture(cli_grants: Vec<String>) -> Self {
+    pub fn capture() -> Self {
         #[expect(clippy::disallowed_methods)]
         let environment = EnvironmentSnapshot::capture_process();
         Self::from_environment(
             environment,
             std::env::current_dir,
-            cli_grants,
             std::io::stdout().is_terminal(),
         )
     }
@@ -65,7 +62,6 @@ impl ProcessInputs {
     fn from_environment(
         environment: EnvironmentSnapshot,
         cwd: impl Fn() -> std::io::Result<PathBuf> + Send + Sync + 'static,
-        cli_grants: Vec<String>,
         terminal: bool,
     ) -> Self {
         let color_mode = ColorMode::resolve(
@@ -77,7 +73,6 @@ impl ProcessInputs {
         Self {
             environment,
             cwd: Arc::new(cwd),
-            cli_grants,
             stdout_is_terminal: terminal,
             color_mode,
             cursor: CursorState::new(),
@@ -168,12 +163,6 @@ impl ProcessInputs {
             CommandInputs {
                 environment: self.environment.clone(),
                 builtin_mock,
-                trusted_local_grants: TrustedLocalGrantInputs::new(
-                    self.cli_grants.clone(),
-                    self.environment
-                        .get("CARINA_TRUST_LOCAL_PROVIDER")
-                        .map(std::ffi::OsStr::to_os_string),
-                ),
                 accepted_egress,
                 accepted_credentials,
                 color_mode: self.color_mode,
@@ -207,10 +196,9 @@ mod tests {
         fn from_values(
             values: BTreeMap<String, OsString>,
             cwd: impl Fn() -> std::io::Result<PathBuf> + Send + Sync + 'static,
-            cli_grants: Vec<String>,
             terminal: bool,
         ) -> Self {
-            Self::from_environment(EnvironmentSnapshot::new(values), cwd, cli_grants, terminal)
+            Self::from_environment(EnvironmentSnapshot::new(values), cwd, terminal)
         }
     }
 
@@ -219,7 +207,6 @@ mod tests {
         let inputs = ProcessInputs::from_values(
             [("CARINA_ENV_SNAPSHOT".to_owned(), OsString::from("captured"))].into(),
             || panic!("environment evaluation does not need startup cwd"),
-            Vec::new(),
             false,
         );
         let dirs = carina_core::TestUserDirs::new();
@@ -246,7 +233,6 @@ mod tests {
             ProcessInputs::from_values(
                 [("TERM_PROGRAM".to_owned(), OsString::from(program))].into(),
                 || panic!("plan image options do not need startup cwd"),
-                Vec::new(),
                 terminal,
             )
         };
@@ -281,7 +267,6 @@ mod tests {
                     "startup directory removed",
                 ))
             },
-            Vec::new(),
             false,
         );
         let dirs = carina_core::TestUserDirs::new();
@@ -339,7 +324,6 @@ mod tests {
             )]
             .into(),
             || panic!("absolute mock storage does not need startup cwd"),
-            Vec::new(),
             false,
         );
         let dirs = carina_core::TestUserDirs::new();
@@ -360,7 +344,6 @@ mod tests {
         let inputs = ProcessInputs::from_values(
             [("CARINA_MOCK_STATE_FILE".to_owned(), OsString::from("/"))].into(),
             || Ok(PathBuf::from("/supplied/start")),
-            Vec::new(),
             false,
         );
         let dirs = carina_core::TestUserDirs::new();
@@ -418,7 +401,6 @@ mod tests {
                     .map(|(key, value)| ((*key).to_owned(), OsString::from(value)))
                     .collect(),
                 || Ok(PathBuf::from("/supplied/start")),
-                Vec::new(),
                 terminal,
             )
             .color_mode
@@ -442,12 +424,8 @@ mod tests {
             ("CLICOLOR_FORCE".to_owned(), invalid),
         ]
         .into();
-        let inputs = ProcessInputs::from_values(
-            values,
-            || Ok(PathBuf::from("/supplied/start")),
-            Vec::new(),
-            true,
-        );
+        let inputs =
+            ProcessInputs::from_values(values, || Ok(PathBuf::from("/supplied/start")), true);
         assert_eq!(inputs.color_mode, ColorMode::Ansi);
     }
 }
