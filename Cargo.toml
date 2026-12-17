@@ -1,11 +1,8 @@
 [workspace]
 members = [
     "carina-cli",
-    "carina-credentials-aws",
     "carina-core",
     "carina-lsp",
-    "carina-plugin-bindings-aws",
-    "carina-plugin-bindings-aws-credentials",
     "carina-plugin-bindings-diagnostics",
     "carina-plugin-bindings-http",
     "carina-plugin-bindings-provider",

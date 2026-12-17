@@ -40,11 +40,6 @@ bash scripts/require-wasm-fixtures.sh
 # CI still runs every excluded test; none of the 84 PR CI failures observed
 # during 2026-11-16..23 was in an excluded test.
 FILTER='not (binary(=validate_diagnostic_order) | binary(=diagnostic_replay) | test(/reference_visit/)'
-# Asserts apply exits within its own 30 s wall-clock hang guard. heavy-slot's
-# taskpolicy -b uses efficiency cores only: apply took 71 s (53 s on a second
-# run), versus 15 s at normal priority, failing every local run. Test totals:
-# local 62 s alone (fails); CI 14 s (passes).
-FILTER+=' | (binary(=aws_credentials_preflight_e2e) & test(=apply_without_aws_credentials_fails_fast_with_the_typed_startup_error))'
 # Starts carina several times, each loading the mock WASM provider; under
 # taskpolicy -b it hits the 600 s per-test limit in the 4-thread run. Measured:
 # local 381 s alone; parallel run timed out at 600 s; CI 26 s.

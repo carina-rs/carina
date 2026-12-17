@@ -194,7 +194,6 @@ impl GuestStore {
         let provider_name = label.name.clone();
         let diagnostic_inputs = ProviderValidationInputs::for_schema(&provider_name);
         let inputs = diagnostic_inputs.guest_inventory();
-        let capabilities = network.runtime_capabilities().cloned();
         let mut http_hooks = AllowListHttpHooks::with_test_route(label, network, http_test_route);
         http_hooks.stderr = stderr.clone();
         let host_state = HostRuntimeState {
@@ -207,10 +206,7 @@ impl GuestStore {
             stderr: stderr.clone(),
         };
         let mut store = GuestStoreData::new_store(engine, host_state, inputs);
-        let wasi_ctx =
-            super::build_sandboxed_wasi_ctx_for_capabilities(capabilities.as_ref(), |key| {
-                std::env::var(key).ok()
-            });
+        let wasi_ctx = super::build_sandboxed_wasi_ctx_with_env(|key| std::env::var(key).ok());
         store.data_mut().wasi_ctx = wasi_ctx;
         store.limiter(|state| &mut state.limits);
         store.call_hook(|mut store, transition| {
@@ -405,20 +401,6 @@ impl GuestStore {
     #[cfg(test)]
     pub(in crate::wasm_factory) fn set_epoch_deadline_for_test(&mut self, ticks: u64) {
         self.store.set_epoch_deadline(ticks);
-    }
-}
-
-// confinement-allow-return: Outbound credential wire handoff; only opaque SecretPayload inputs reach this adapter.
-pub(in crate::wasm_factory) fn handoff_credential(
-    store: &HostState,
-    value: &super::super::GuestCredential,
-) -> String {
-    super::super::handoff_credential(store, value)
-}
-
-impl HostRuntimeState {
-    pub(in crate::wasm_factory) fn network(&self) -> &GuestNetwork {
-        &self.http_hooks.network
     }
 }
 

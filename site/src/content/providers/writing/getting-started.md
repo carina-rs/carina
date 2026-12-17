@@ -262,14 +262,6 @@ impl CarinaProvider for HelloProvider {
     ) -> Result<DeleteOutcome<Never>, ProviderError> {
         match pending.token {}
     }
-
-    fn required_permissions(
-        &self,
-        _id: &ResourceId,
-        _op: carina_plugin_sdk::PlanOp,
-    ) -> Result<Vec<String>, ProviderError> {
-        Ok(vec![])
-    }
 }
 
 #[cfg(target_arch = "wasm32")]

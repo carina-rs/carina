@@ -9,8 +9,6 @@ mod diagnostics;
 mod diagnostics_contract;
 pub use carina_core::provider_text::{EventLevel, ProviderValueDiagnostic, ValueOrigin};
 pub use diagnostics::{ProviderDiagnostics, ProviderEvent, expect_diagnostic, panic_diagnostic};
-#[cfg(all(test, feature = "aws"))]
-mod aws_session_tests;
 #[cfg(test)]
 mod diagnostics_tests;
 pub mod protected_material;
@@ -26,9 +24,6 @@ pub use carina_provider_protocol::{FiniteF64, NonFiniteFloatError};
 
 #[cfg(test)]
 use carina_core::test_utils::provider_text as provider_text_fixtures;
-
-#[cfg(feature = "aws")]
-pub mod aws_credentials;
 
 mod desired;
 pub use desired::{
@@ -248,14 +243,6 @@ pub fn dispatch_custom_type_validation(
     cache
         .custom_type_dispatch
         .dispatch(&core_identity, canonical_text)
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum PlanOp {
-    Create,
-    Read,
-    Update,
-    Delete,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -1451,14 +1438,6 @@ pub trait CarinaProvider {
         pending: PendingDelete<Self::DeleteToken>,
     ) -> Result<DeleteOutcome<Self::DeleteToken>, ProviderError>;
 
-    /// Permissions this provider needs to perform `op` on `id`.
-    /// Empty vec means the provider declares no permissions for this resource/op pair.
-    fn required_permissions(
-        &self,
-        id: &ResourceId,
-        op: PlanOp,
-    ) -> Result<Vec<String>, ProviderError>;
-
     /// Binding-name patterns for resources that can satisfy a wait on `target_id.attr_path`.
     /// Empty vec means the provider declares no satisfier hint for this target attribute.
     fn satisfier_hint(
@@ -1884,14 +1863,6 @@ mod tests {
             _pending: PendingDelete<Self::DeleteToken>,
         ) -> Result<DeleteOutcome<Self::DeleteToken>, ProviderError> {
             unimplemented!("schema-only provider")
-        }
-
-        fn required_permissions(
-            &self,
-            _id: &ResourceId,
-            _op: PlanOp,
-        ) -> Result<Vec<String>, ProviderError> {
-            Ok(Vec::new())
         }
     }
 

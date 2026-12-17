@@ -595,11 +595,7 @@ fn assert_lsp_load_error(fixture: &Fixture, expected: &str) {
         let dirs = carina_core::UserDirs::under(&std::path::PathBuf::from(
             std::env::var_os("CARINA_TEST_HOME").unwrap(),
         ));
-        let (factories, errors, _) = carina_lsp::factories::build_factories(
-            Ok(&dirs),
-            &providers,
-            &carina_provider_resolver::TrustedLocalGrants::default(),
-        );
+        let (factories, errors, _) = carina_lsp::factories::build_factories(Ok(&dirs), &providers);
         assert!(factories.is_empty());
         assert!(errors["acme"].contains(expected), "{errors:?}");
     });

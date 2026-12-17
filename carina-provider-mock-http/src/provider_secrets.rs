@@ -10,7 +10,7 @@ use carina_plugin_sdk::core::schema::{
 use carina_plugin_sdk::types::*;
 use carina_plugin_sdk::{
     CarinaProvider, CreateAttempt, CreateStep, CreateVerdict, DeleteOutcome, Never, Pending,
-    PendingDelete, PlanOp, Poll, PollVerdict, Resume, ResumeStep, ResumeVerdict, UpdateOutcome,
+    PendingDelete, Poll, PollVerdict, Resume, ResumeStep, ResumeVerdict, UpdateOutcome,
 };
 use std::collections::BTreeMap;
 
@@ -299,12 +299,5 @@ impl CarinaProvider for SecretProvider {
         pending: PendingDelete<Never>,
     ) -> Result<DeleteOutcome<Never>, ProviderError> {
         match pending.token {}
-    }
-    fn required_permissions(
-        &self,
-        _: &ResourceId,
-        _: PlanOp,
-    ) -> Result<Vec<String>, ProviderError> {
-        Ok(vec![])
     }
 }

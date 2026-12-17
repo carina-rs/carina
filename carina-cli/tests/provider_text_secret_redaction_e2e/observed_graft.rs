@@ -182,13 +182,6 @@ impl Provider for Fixture {
     ) -> BoxFuture<'_, Result<ResumeOutcome, ResumeFailure>> {
         unreachable!()
     }
-    fn required_permissions(
-        &self,
-        _: &ResourceId,
-        _: carina_core::effect::PlanOp,
-    ) -> ProviderResult<Vec<String>> {
-        Ok(Vec::new())
-    }
     fn create(
         &self,
         _: &ResourceId,

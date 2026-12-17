@@ -418,14 +418,6 @@ impl carina_core::provider::Provider for FixtureCreateProvider {
             ))
         })
     }
-
-    fn required_permissions(
-        &self,
-        _id: &carina_core::resource::ResourceId,
-        _op: carina_core::effect::PlanOp,
-    ) -> carina_core::provider::ProviderResult<Vec<String>> {
-        Ok(Vec::new())
-    }
 }
 
 #[cfg(test)]

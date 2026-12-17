@@ -9,8 +9,7 @@
 //!   use with a `RegisteredRequest` prepared by an acknowledged
 //!   `RegisteredSecret` (`authorize_bearer` or `authorize_header`),
 //!   without an AWS SDK dependency.
-//! - `AwsSdkParts` (with feature `aws`) — installs the registered AWS credentials provider and its
-//!   `WasiHttpClient` on one config builder. The client implements `HttpClient` by
+//! - `AwsSdkParts` (with feature `aws`) — installs its `WasiHttpClient` on one config builder. The client implements `HttpClient` by
 //!   translating its `HttpRequest`/`SdkBody` into the same neutral core,
 //!   so AWS SDK operations work inside a WASM component too.
 //!
@@ -36,13 +35,7 @@ use std::fmt;
 use std::time::Duration;
 use std::time::Instant;
 
-#[cfg(feature = "aws")]
-use crate::protected_material::AwsSessionSource;
 use crate::protected_material::RegisteredRequest;
-#[cfg(feature = "aws")]
-use aws_credential_types::provider::{
-    ProvideCredentials, SharedCredentialsProvider, error::CredentialsError, future,
-};
 #[cfg(feature = "aws")]
 use aws_smithy_runtime_api::client::http::{
     HttpClient, HttpConnector, HttpConnectorFuture, HttpConnectorSettings, SharedHttpClient,
@@ -58,8 +51,6 @@ use aws_smithy_runtime_api::client::runtime_components::RuntimeComponents;
 use aws_smithy_runtime_api::http::Response;
 #[cfg(feature = "aws")]
 use aws_smithy_types::body::SdkBody;
-#[cfg(feature = "aws")]
-use std::sync::Arc;
 
 use wasi::http::outgoing_handler;
 use wasi::http::types::{
@@ -250,85 +241,9 @@ pub fn send_phase_of(error: &ConnectorError) -> Option<SendPhase> {
         .map(TransportFailure::phase)
 }
 
-#[cfg(feature = "aws")]
-struct RegisteredAwsCredentials {
-    source: Arc<dyn AwsSessionSource>,
-    diagnostics: crate::ProviderDiagnostics,
-}
-#[cfg(feature = "aws")]
-impl RegisteredAwsCredentials {
-    fn new(source: impl AwsSessionSource, diagnostics: crate::ProviderDiagnostics) -> Self {
-        Self {
-            source: Arc::new(source),
-            diagnostics,
-        }
-    }
-}
-#[cfg(feature = "aws")]
-impl std::fmt::Debug for RegisteredAwsCredentials {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("<registered AWS credential source>")
-    }
-}
-#[cfg(feature = "aws")]
-impl ProvideCredentials for RegisteredAwsCredentials {
-    fn provide_credentials<'a>(&'a self) -> future::ProvideCredentials<'a>
-    where
-        Self: 'a,
-    {
-        future::ProvideCredentials::new(async move {
-            let material = self.source.current_session().await?;
-            let registered = self
-                .diagnostics
-                .register_aws_session(material)
-                .map_err(CredentialsError::provider_error)?;
-            Ok(registered.into_credentials())
-        })
-    }
-}
-
-/// Installs an HTTP client paired with its registered credentials provider on
-/// one AWS config builder. Neither component is exposed independently by this API.
-/// Subsequent changes through the AWS builder remain the caller's responsibility.
+/// Install the WASI HTTP client on an SDK config builder.
+/// Providers configure and register their own credentials separately.
 ///
-/// A fixed registered snapshot cannot be installed as a credentials provider.
-///
-/// ```compile_fail,E0277
-/// use aws_credential_types::provider::SharedCredentialsProvider;
-/// use carina_plugin_sdk::{ProviderDiagnostics, protected_material::AwsSessionMaterial};
-/// fn snapshot_provider(diagnostics: &ProviderDiagnostics, material: AwsSessionMaterial) {
-///     let snapshot = diagnostics.register_aws_session(material).unwrap();
-///     let _ = SharedCredentialsProvider::new(snapshot);
-/// }
-/// ```
-/// AWS registration is internal to the refreshing credentials provider.
-///
-/// ```compile_fail,E0624
-/// use carina_plugin_sdk::{ProviderDiagnostics, protected_material::AwsSessionMaterial};
-/// fn register_snapshot(diagnostics: &ProviderDiagnostics, material: AwsSessionMaterial) {
-///     let _ = diagnostics.register_aws_session(material);
-/// }
-/// ```
-/// The acknowledged snapshot type is not part of the public API.
-///
-/// ```compile_fail,E0432
-/// use carina_plugin_sdk::protected_material::RegisteredAwsSession;
-/// fn snapshot(_: RegisteredAwsSession) {}
-/// ```
-/// A snapshot cannot prepare an unsigned AWS request.
-///
-/// ```compile_fail,E0599
-/// use carina_plugin_sdk::{ProviderDiagnostics, protected_material::AwsSessionMaterial};
-/// fn unsigned_request(diagnostics: &ProviderDiagnostics, material: AwsSessionMaterial) {
-///     let snapshot = diagnostics.register_aws_session(material).unwrap();
-///     let _ = snapshot.prepare_request(http::Request::new(Vec::new()));
-/// }
-/// ```
-///
-/// ```compile_fail,E0616
-/// use carina_plugin_sdk::wasi_http::AwsSdkParts;
-/// fn extract_credentials(parts: AwsSdkParts) { let _ = parts.credentials; }
-/// ```
 /// ```compile_fail,E0616
 /// use carina_plugin_sdk::wasi_http::AwsSdkParts;
 /// use aws_smithy_runtime_api::client::http::SharedHttpClient;
@@ -337,52 +252,28 @@ impl ProvideCredentials for RegisteredAwsCredentials {
 ///
 /// ```
 /// use carina_core::provider::ProviderValidationInputs;
-/// use carina_plugin_sdk::{ProviderDiagnostics, protected_material::{AwsSessionFuture, AwsSessionMaterial, AwsSessionSource}};
-/// use carina_plugin_sdk::wasi_http::AwsSdkParts;
-/// use aws_types::{SdkConfig, region::Region};
-/// struct Current;
-/// impl AwsSessionSource for Current {
-///     fn current_session(&self) -> AwsSessionFuture<'_> {
-///         Box::pin(async {
-///             let credentials = aws_credential_types::Credentials::new(
-///                 "access", "secret", None, None, "example-source",
-///             );
-///             Ok(AwsSessionMaterial::new(credentials))
-///         })
-///     }
-/// }
-/// let inputs = ProviderValidationInputs::for_schema("aws");
-/// let loaded = SdkConfig::builder().region(Region::new("us-east-1")).build();
-/// let config = AwsSdkParts::new(Current, ProviderDiagnostics::for_validation(&inputs))
-///     .apply(loaded.into_builder()).build();
-/// assert_eq!(config.region().unwrap().as_ref(), "us-east-1");
-/// assert!(config.credentials_provider().is_some());
+/// use carina_plugin_sdk::{ProviderDiagnostics, wasi_http::AwsSdkParts};
+/// let inputs = ProviderValidationInputs::for_schema("example");
+/// let config = AwsSdkParts::new(ProviderDiagnostics::for_validation(&inputs))
+///     .apply(Default::default()).build();
 /// assert!(config.http_client().is_some());
+/// assert!(config.credentials_provider().is_none());
 /// ```
 #[cfg(feature = "aws")]
 pub struct AwsSdkParts {
-    credentials: SharedCredentialsProvider,
     http_client: SharedHttpClient,
 }
 #[cfg(feature = "aws")]
 impl AwsSdkParts {
-    pub fn new(source: impl AwsSessionSource, diagnostics: crate::ProviderDiagnostics) -> Self {
-        let credentials = SharedCredentialsProvider::new(RegisteredAwsCredentials::new(
-            source,
-            diagnostics.clone(),
-        ));
-        let http_client = WasiHttpClient::shared(diagnostics);
+    pub fn new(diagnostics: crate::ProviderDiagnostics) -> Self {
         Self {
-            credentials,
-            http_client,
+            http_client: WasiHttpClient::shared(diagnostics),
         }
     }
 
-    /// Consume the pair, replacing both components on the same builder.
+    /// Replace the HTTP client, preserving the provider's other configuration.
     pub fn apply(self, builder: aws_types::sdk_config::Builder) -> aws_types::sdk_config::Builder {
-        builder
-            .credentials_provider(self.credentials)
-            .http_client(self.http_client)
+        builder.http_client(self.http_client)
     }
 }
 
@@ -391,7 +282,7 @@ impl AwsSdkParts {
 /// This is intended to be used as the HTTP client for the AWS SDK when running
 /// inside a WASM component. The host (via wasmtime-wasi-http) provides the
 /// actual HTTP implementation.
-/// Clients are obtained together with their registered signing credentials.
+/// Providers configure signing credentials on their SDK builders.
 ///
 /// ```compile_fail,E0624
 /// use carina_plugin_sdk::{ProviderDiagnostics, wasi_http::WasiHttpClient};
@@ -1150,8 +1041,8 @@ mod tests {
     #[cfg(all(feature = "aws", not(target_arch = "wasm32")))]
     #[tokio::test]
     async fn two_thousand_signed_requests_do_not_grow_the_inventory() {
-        use crate::protected_material::{AwsSessionMaterial, SecretMaterial};
-        use crate::{ProviderDiagnostics, aws_session_tests::StaticSource};
+        use crate::ProviderDiagnostics;
+        use crate::protected_material::SecretMaterial;
         use aws_credential_types::provider::ProvideCredentials;
         use aws_sigv4::{
             http_request::{SignableBody, SignableRequest, SigningSettings, sign},
@@ -1168,20 +1059,24 @@ mod tests {
 
         let session = ProviderPlan::state_only().test_session("native", None, None);
         let diagnostics = ProviderDiagnostics::from_session(&session);
-        let config = super::AwsSdkParts::new(
-            StaticSource(AwsSessionMaterial::new(
-                aws_credential_types::Credentials::new(
-                    "long-lived-access",
-                    "long-lived-key",
-                    Some("long-lived-session".into()),
-                    None,
-                    "example-source",
+        for secret in ["long-lived-access", "long-lived-key", "long-lived-session"] {
+            diagnostics
+                .register_secret(SecretMaterial::new(secret.into()))
+                .unwrap();
+        }
+        let config = super::AwsSdkParts::new(diagnostics.clone())
+            .apply(aws_types::SdkConfig::builder().credentials_provider(
+                aws_credential_types::provider::SharedCredentialsProvider::new(
+                    aws_credential_types::Credentials::new(
+                        "long-lived-access",
+                        "long-lived-key",
+                        Some("long-lived-session".into()),
+                        None,
+                        "example-source",
+                    ),
                 ),
-            )),
-            diagnostics.clone(),
-        )
-        .apply(Default::default())
-        .build();
+            ))
+            .build();
         let components = RuntimeComponentsBuilder::for_tests().build().unwrap();
         let connector = config
             .http_client()

@@ -32,8 +32,7 @@ fn control() -> tempfile::TempDir {
 
 async fn states(root: &Path) -> ProviderStates {
     let dirs = UserDirs::under(&root.join("replay-home"));
-    let builder: FactoryBuilder =
-        Arc::new(move |configs| build_factories(Ok(&dirs), configs, &Default::default()));
+    let builder: FactoryBuilder = Arc::new(move |configs| build_factories(Ok(&dirs), configs));
     let states = tokio::sync::RwLock::new(ProviderStates::new(EnvironmentSnapshot::empty()));
     reload_provider_states(root, &builder, Some(&install_prober()), &states).await;
     states.into_inner()

@@ -10,8 +10,7 @@ async fn secret_session(
 ) {
     let wasm = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../target/wasm32-wasip2/debug/carina-provider-mock-http-secret-explicit.wasm");
-    let (factory, _cache) =
-        load_http_factory_with_name_and_class(&wasm, "acme", ProviderTrustClass::Untrusted).await;
+    let (factory, _cache) = load_http_factory_with_name(&wasm, "acme").await;
     let context = carina_core::parser::ProviderContext::new(carina_core::EnvironmentSnapshot::new(
         [("FOO_TOKEN".into(), "tok-PLAINTEXT-123".into())],
     ))

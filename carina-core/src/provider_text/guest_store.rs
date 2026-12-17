@@ -1,9 +1,8 @@
-//! Store-owned credential handoff authority for the native guest runtime.
+//! Guest stores with shared input inventories for the native guest runtime.
 
 use std::ops::{Deref, DerefMut};
 
-use super::{GuestCredentialHandoff, GuestInputInventory};
-use crate::resource::{AbsoluteBindingAddress, NoPlaceholder, SecretPayload};
+use super::GuestInputInventory;
 
 /// Delegate an enclosing error's captured rendering to an existing diagnostic.
 ///
@@ -51,7 +50,7 @@ pub struct GuestStoreData<T> {
 }
 
 /// Owns the live store. Only borrowed store access is exposed, so callers
-/// cannot use `Store::into_data` to detach its credential capability.
+/// cannot use `Store::into_data` to detach its input inventory.
 ///
 /// ```compile_fail,E0507
 /// use carina_core::provider_text::GuestInputStore;
@@ -64,7 +63,7 @@ pub struct GuestInputStore<T: 'static> {
 }
 
 impl<T> GuestStoreData<T> {
-    /// Install the inventory before any credential can cross the guest wire.
+    /// Install the inventory together with the guest's host state.
     pub fn new_store(
         engine: &wasmtime::Engine,
         state: T,
@@ -82,20 +81,10 @@ impl<T> GuestStoreData<T> {
         &self.inputs
     }
 
-    /// Preserve credentials retained by the instance when adopting call inputs.
+    /// Preserve secrets retained by the instance when adopting call inputs.
     pub fn set_input_inventory(&mut self, inputs: GuestInputInventory) {
         inputs.join(&self.inputs);
         self.inputs = inputs;
-    }
-
-    pub fn credential_handoff<'a>(
-        &'a self,
-        secret: &'a SecretPayload<NoPlaceholder, AbsoluteBindingAddress>,
-    ) -> GuestCredentialHandoff<'a> {
-        GuestCredentialHandoff {
-            inputs: &self.inputs,
-            secret,
-        }
     }
 }
 
@@ -138,51 +127,5 @@ impl<T: wasmtime_wasi_http::p2::WasiHttpView> wasmtime_wasi_http::p2::WasiHttpVi
 {
     fn http(&mut self) -> wasmtime_wasi_http::p2::WasiHttpCtxView<'_> {
         self.state.http()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::provider::ProviderPlan;
-    use crate::resource::{ConcreteValue, Value};
-
-    #[test]
-    fn handoff_registers_with_the_installed_store_and_publishes_to_the_call() {
-        let engine = wasmtime::Engine::default();
-        let session = ProviderPlan::state_only().test_session("", None, None);
-        let source = session.guest_inputs();
-        let store = GuestStoreData::new_store(&engine, (), session.guest_inventory());
-        let call = store.data().input_inventory().observe(&source);
-        let payload = crate::resource::SecretPayload::from_observation(Value::Concrete(
-            ConcreteValue::String("credential-sentinel".into()),
-        ));
-        {
-            let receiver = ProviderPlan::state_only()
-                .test_session("", None, None)
-                .guest_inventory();
-            let wire = receiver
-                .handoff(store.data().credential_handoff(&payload))
-                .unwrap();
-            assert_eq!(
-                wire,
-                carina_provider_protocol::types::Value::String("credential-sentinel".into())
-            );
-        }
-        let mut output = Vec::new();
-        {
-            let mut stderr = store.data().input_inventory().line_writer(&mut output);
-            stderr.push_str("guest credential-sentinel\n").unwrap();
-            stderr.finish().unwrap();
-        }
-        assert_eq!(output, b"guest (secret)\n");
-        drop(call);
-        assert_eq!(
-            source
-                .redaction_set()
-                .redact(&super::super::ProviderText::new("credential-sentinel"))
-                .as_str(),
-            "(secret)"
-        );
     }
 }

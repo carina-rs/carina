@@ -329,7 +329,6 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use carina_core::data_source_value::{DataSourceValue, DataSourceValues};
-use carina_core::effect::PlanOp;
 use carina_core::executor::{
     ExecutionEvent, ExecutionObserver, ExecutionOutcome, LiveExecutionInput, ProviderCheckInputs,
     UnresolvedResource,
@@ -672,7 +671,7 @@ fn non_mock_validation_does_not_resolve_invalid_mock_storage() {
                 })?;
                 Ok(ConfiguredBuiltinMock::new(MockBehavior::default(), scope))
             }),
-            trusted_local_grants: TrustedLocalGrantInputs::new(Vec::new(), None),
+
             accepted_egress: Default::default(),
             accepted_credentials: carina_provider_resolver::AcceptedCredentialSources::parse_os(
                 &[],
@@ -1196,10 +1195,6 @@ impl Provider for RawEnumStateProvider {
         _attempt: carina_core::provider::DeleteAttempt,
     ) -> BoxFuture<'_, ProviderResult<()>> {
         Box::pin(async { panic!("raw enum test must not delete") })
-    }
-
-    fn required_permissions(&self, _id: &ResourceId, _op: PlanOp) -> ProviderResult<Vec<String>> {
-        Ok(Vec::new())
     }
 }
 
@@ -2452,112 +2447,6 @@ fn hard_reporting_load_returns_schema_only_diagnostics() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn factory_building_parses_grants_lazily_and_threads_matching_trust() {
-    let user_dirs = crate::test_support::TestCommandRuntime::new();
-    let tmp = tempfile::tempdir().unwrap();
-    let source_path = tmp.path().join("mock-provider.wasm");
-    let installed_path = tmp
-        .path()
-        .join(".carina/providers/file/mock-provider/mock-provider.wasm");
-    std::fs::create_dir_all(installed_path.parent().unwrap()).unwrap();
-    std::fs::write(&source_path, b"mock fixture").unwrap();
-    std::fs::write(&installed_path, b"mock fixture").unwrap();
-    let config: carina_core::parser::ExpandedProviderConfig = ProviderConfig {
-        name: "aws".into(),
-        source: Some(format!("file://{}", source_path.display()).parse().unwrap()),
-        version: None,
-        revision: None,
-        unresolved_attributes: Default::default(),
-        binding: None,
-        attributes: Default::default(),
-        default_tags: Default::default(),
-    };
-
-    let invalid = TrustedLocalGrantInputs::new(Vec::new(), Some("not-a-grant".into()));
-    let loader_called = Arc::new(AtomicBool::new(false));
-    let called = Arc::clone(&loader_called);
-    let (factories, errors) = build_factories_from_providers_impl_using_for_test(
-        &user_dirs,
-        &provider_loading_configs(&[] as &[carina_core::parser::ExpandedProviderConfig]),
-        &carina_core::paths::ResolvedPath::new(tmp.path()).unwrap(),
-        &invalid,
-        move |_verified| {
-            called.store(true, Ordering::SeqCst);
-            async {
-                Err(carina_plugin_host::WasmProviderLoadError::Other(
-                    "unexpected load".into(),
-                ))
-            }
-        },
-        &mut crate::wiring::ProviderNoticeSink::new(move |_| {}),
-    )
-    .unwrap();
-    assert!(factories.is_empty());
-    assert!(errors.is_empty());
-    assert!(invalid.parsed.get().is_none());
-
-    let called = Arc::clone(&loader_called);
-    let result = build_factories_from_providers_impl_using_for_test(
-        &user_dirs,
-        &provider_loading_configs(std::slice::from_ref(&config)),
-        &carina_core::paths::ResolvedPath::new(tmp.path()).unwrap(),
-        &invalid,
-        move |_verified| {
-            called.store(true, Ordering::SeqCst);
-            async {
-                Err(carina_plugin_host::WasmProviderLoadError::Other(
-                    "unexpected load".into(),
-                ))
-            }
-        },
-        &mut crate::wiring::ProviderNoticeSink::new(move |_| {}),
-    );
-    let Err(error) = result else {
-        panic!("invalid grants must fail when the first provider load begins")
-    };
-    assert!(matches!(
-        error,
-        AppError::TrustedLocalGrant(
-            carina_provider_resolver::GrantParseError::MissingSeparator { .. }
-        )
-    ));
-    assert!(!loader_called.load(Ordering::SeqCst));
-
-    let valid = TrustedLocalGrantInputs::new(vec![format!("{}=aws", source_path.display())], None);
-    let saw_aws = Arc::new(AtomicBool::new(false));
-    let observed = Arc::clone(&saw_aws);
-    let (factories, errors) = build_factories_from_providers_impl_using_for_test(
-        &user_dirs,
-        &provider_loading_configs(&[config]),
-        &carina_core::paths::ResolvedPath::new(tmp.path()).unwrap(),
-        &valid,
-        move |verified| {
-            observed.store(
-                verified.identity().trust().class()
-                    == carina_provider_resolver::ProviderTrustClass::Aws,
-                Ordering::SeqCst,
-            );
-            async {
-                Err(carina_plugin_host::WasmProviderLoadError::Other(
-                    "stop after trust observation".into(),
-                ))
-            }
-        },
-        &mut crate::wiring::ProviderNoticeSink::new(move |_| {}),
-    )
-    .unwrap();
-
-    assert!(factories.is_empty());
-    assert!(
-        errors
-            .get("aws")
-            .is_some_and(|message| message.contains("stop after trust observation")),
-        "the injected loader error should prove the production path was reached: {errors:?}"
-    );
-    assert!(saw_aws.load(Ordering::SeqCst));
-}
-
-#[tokio::test(flavor = "multi_thread")]
 async fn duplicate_sourced_default_provider_kind_stops_before_a_second_load() {
     let user_dirs = crate::test_support::TestCommandRuntime::new();
     let tmp = tempfile::tempdir().unwrap();
@@ -2579,7 +2468,7 @@ async fn duplicate_sourced_default_provider_kind_stops_before_a_second_load() {
         default_tags: Default::default(),
     };
     let configs = [config.clone(), config];
-    let inputs = TrustedLocalGrantInputs::new(Vec::new(), None);
+
     let hard_loads = Arc::new(AtomicUsize::new(0));
     let observed = Arc::clone(&hard_loads);
 
@@ -2587,7 +2476,6 @@ async fn duplicate_sourced_default_provider_kind_stops_before_a_second_load() {
         &user_dirs,
         &provider_loading_configs(&configs),
         &carina_core::paths::ResolvedPath::new(tmp.path()).unwrap(),
-        &inputs,
         move |_verified| {
             observed.fetch_add(1, Ordering::SeqCst);
             async {
@@ -2607,76 +2495,6 @@ async fn duplicate_sourced_default_provider_kind_stops_before_a_second_load() {
     };
     assert!(message.contains("duplicate"), "{message}");
     assert_eq!(hard_loads.load(Ordering::SeqCst), 1);
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn aws_credential_load_error_maps_to_typed_startup_error() {
-    let user_dirs = crate::test_support::TestCommandRuntime::new();
-    let tmp = tempfile::tempdir().unwrap();
-    let source_path = tmp.path().join("aws-provider.wasm");
-    let installed_path = tmp
-        .path()
-        .join(".carina/providers/file/aws-provider/aws-provider.wasm");
-    std::fs::create_dir_all(installed_path.parent().unwrap()).unwrap();
-    std::fs::write(&source_path, b"AWS fixture").unwrap();
-    std::fs::write(&installed_path, b"AWS fixture").unwrap();
-    let config: carina_core::parser::ExpandedProviderConfig = ProviderConfig {
-        name: "aws".into(),
-        source: Some(format!("file://{}", source_path.display()).parse().unwrap()),
-        version: None,
-        revision: None,
-        unresolved_attributes: Default::default(),
-        binding: None,
-        attributes: Default::default(),
-        default_tags: Default::default(),
-    };
-    let grants = TrustedLocalGrantInputs::new(vec![format!("{}=aws", source_path.display())], None);
-    let result = build_factories_from_providers_impl_using_for_test(
-        &user_dirs,
-        &provider_loading_configs(&[config]),
-        &carina_core::paths::ResolvedPath::new(tmp.path()).unwrap(),
-        &grants,
-        |verified| {
-            assert_eq!(
-                verified.identity().trust().class(),
-                carina_provider_resolver::ProviderTrustClass::Aws
-            );
-            async move {
-                Err(carina_plugin_host::WasmProviderLoadError::AwsCredentials(
-                    carina_plugin_host::AwsCredentialError::NotFound(
-                        "CLI credential preflight sentinel".to_string(),
-                    ),
-                ))
-            }
-        },
-        &mut crate::wiring::ProviderNoticeSink::new(move |_| {}),
-    );
-
-    let Err(AppError::AwsCredentials(error)) = result else {
-        panic!("AWS preflight must retain its typed AppError")
-    };
-    assert!(matches!(
-        error.credential_error(),
-        carina_plugin_host::AwsCredentialError::NotFound(_)
-    ));
-    let rendered = error.to_string();
-    assert!(rendered.contains("CLI credential preflight sentinel"));
-    assert!(rendered.contains("AWS_PROFILE"));
-    assert!(rendered.contains("aws sso login"));
-    assert!(rendered.contains("AWS_ACCESS_KEY_ID"));
-}
-
-#[test]
-fn first_provider_load_surfaces_invalid_trusted_local_inputs() {
-    let inputs = TrustedLocalGrantInputs::new(Vec::new(), Some("not-a-grant".into()));
-
-    let error = inputs.get().unwrap_err();
-
-    assert!(matches!(
-        error,
-        carina_provider_resolver::GrantParseError::MissingSeparator { .. }
-    ));
-    assert!(inputs.parsed.get().is_none());
 }
 
 fn parse(
@@ -3242,40 +3060,16 @@ async fn typed_provider_name_mismatches_map_to_fatal_source_errors() {
         )
     );
 
-    let grants = carina_provider_resolver::TrustedLocalGrants::parse(
-        &[format!("{}=aws", wasm_path.display())],
-        None,
-    )
-    .unwrap();
-    let identity_mismatch = installed
-        .load_with(
-            user_dirs.user_dirs(),
-            &grants,
-            &mut |_| {},
-            |_verified| async { Ok::<_, carina_plugin_host::WasmProviderLoadError>(()) },
-        )
-        .await
-        .unwrap_err();
-    let identity = source_provider_kind_mismatch_from_load_error(&source, &identity_mismatch)
-        .expect("a trusted-identity name mismatch must be fatal");
-    assert_eq!(
-        identity.to_string(),
-        format!(
-            "Provider block kind 'configured' does not match trusted provider identity 'aws or awscc' from source '{source}'."
-        )
-    );
-
     let installed_path = tmp
         .path()
         .join(".carina/providers/file/provider/provider.wasm");
     std::fs::create_dir_all(installed_path.parent().unwrap()).unwrap();
     std::fs::write(&installed_path, b"fixture").unwrap();
-    let inputs = TrustedLocalGrantInputs::new(Vec::new(), None);
+
     let result = build_factories_from_providers_impl_using_for_test(
         &user_dirs,
         &provider_loading_configs(std::slice::from_ref(&config)),
         &carina_core::paths::ResolvedPath::new(tmp.path()).unwrap(),
-        &inputs,
         |_verified| async {
             Err(
                 carina_plugin_host::WasmProviderLoadError::ProviderNameMismatch {
@@ -3290,36 +3084,18 @@ async fn typed_provider_name_mismatches_map_to_fatal_source_errors() {
         panic!("artifact-reported provider kind mismatch must be fatal")
     };
     assert!(matches!(error, AppError::SourceProviderKindMismatch { .. }));
-
-    let trusted_inputs =
-        TrustedLocalGrantInputs::new(vec![format!("{}=aws", wasm_path.display())], None);
-    let result = build_factories_from_providers_impl_using_for_test(
-        &user_dirs,
-        &provider_loading_configs(std::slice::from_ref(&config)),
-        &carina_core::paths::ResolvedPath::new(tmp.path()).unwrap(),
-        &trusted_inputs,
-        |_verified| async { panic!("trusted identity mismatch must fail before the WASM loader") },
-        &mut crate::wiring::ProviderNoticeSink::new(move |_| {}),
-    );
-    let Err(error) = result else {
-        panic!("trusted provider kind mismatch must be fatal")
-    };
-    assert!(matches!(
-        error,
-        AppError::SourceProviderTrustMismatch { .. }
-    ));
 }
 
 #[test]
-fn unverified_official_factory_load_is_fatal_before_loader() {
+fn unsigned_github_factory_load_uses_explicit_consent_error() {
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .unwrap()
-        .block_on(unverified_official_factory_load_case());
+        .block_on(unsigned_github_factory_load_case());
 }
 
-async fn unverified_official_factory_load_case() {
+async fn unsigned_github_factory_load_case() {
     let user_dirs = crate::test_support::TestCommandRuntime::new();
     let project = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(user_dirs.user_dirs().trust_record_dir()).unwrap();
@@ -3366,47 +3142,42 @@ async fn unverified_official_factory_load_case() {
     };
     let loader_called = Arc::new(AtomicBool::new(false));
     let called = Arc::clone(&loader_called);
-    let inputs = TrustedLocalGrantInputs::new(Vec::new(), None);
 
     let result = build_factories_from_providers_impl_using_for_test(
         &user_dirs,
         &provider_loading_configs(std::slice::from_ref(&config)),
         &carina_core::paths::ResolvedPath::new(project.path()).unwrap(),
-        &inputs,
-        move |_verified| {
+        move |verified| {
+            assert!(verified.carina_rs_signed().is_none());
             called.store(true, Ordering::SeqCst);
             async {
-                Err(carina_plugin_host::WasmProviderLoadError::Other(
-                    "loader must not run".into(),
+                Err(carina_plugin_host::WasmProviderLoadError::EgressConsent(
+                    carina_provider_resolver::EgressConsentError::MissingConsent,
                 ))
             }
         },
         &mut crate::wiring::ProviderNoticeSink::new(move |_| {}),
     );
 
-    assert!(!loader_called.load(Ordering::SeqCst));
-    let Err(error) = result else {
-        panic!("unverified official providers must be fatal")
-    };
-    let rendered = error.to_string();
+    let (factories, errors) = result.unwrap_or_else(|error| {
+        panic!("unsigned GitHub sources must use the ordinary loader path: {error}")
+    });
+    assert!(loader_called.load(Ordering::SeqCst));
+    assert!(factories.is_empty());
+    let rendered = errors
+        .get("aws")
+        .expect("missing explicit consent must be reported");
     assert!(
-        rendered.starts_with(&format!(
-            "{source} is a carina-rs provider but this user hasn't verified it; run `carina init {}`",
-            project.path().display()
-        )),
+        rendered
+            .starts_with("the provider declares egress hosts but has no consented egress record"),
         "{rendered}"
     );
-    assert!(
-        std::error::Error::source(&error).is_none(),
-        "the transparent AppError must not re-expose the self-contained diagnostic"
-    );
-    assert!(matches!(error, AppError::UnverifiedOfficialProvider(_)));
     assert!(
         std::fs::read_dir(user_dirs.user_dirs().trust_record_dir())
             .unwrap()
             .next()
             .is_none(),
-        "a rejected artifact must not write a trust record"
+        "loading must not manufacture an origin proof"
     );
 }
 
@@ -4865,10 +4636,6 @@ impl Provider for CascadeCreateProvider {
     ) -> BoxFuture<'_, ProviderResult<()>> {
         Box::pin(async { Ok(()) })
     }
-
-    fn required_permissions(&self, _id: &ResourceId, _op: PlanOp) -> ProviderResult<Vec<String>> {
-        Ok(Vec::new())
-    }
 }
 
 impl ReadWithRetryProvider {
@@ -4984,10 +4751,6 @@ impl Provider for ReadWithRetryProvider {
         _attempt: carina_core::provider::DeleteAttempt,
     ) -> BoxFuture<'_, ProviderResult<()>> {
         Box::pin(async move { Ok(()) })
-    }
-
-    fn required_permissions(&self, _id: &ResourceId, _op: PlanOp) -> ProviderResult<Vec<String>> {
-        Ok(Vec::new())
     }
 }
 
@@ -12888,14 +12651,6 @@ mod read_with_retry_identifier_tests {
         ) -> BoxFuture<'_, ProviderResult<()>> {
             Box::pin(async { Ok(()) })
         }
-
-        fn required_permissions(
-            &self,
-            _id: &ResourceId,
-            _op: carina_core::effect::PlanOp,
-        ) -> ProviderResult<Vec<String>> {
-            Ok(Vec::new())
-        }
     }
 
     #[tokio::test]
@@ -14704,13 +14459,11 @@ async fn installed_revision_instantiation_error_includes_lock_provenance() {
     };
     let cache = tempfile::tempdir().unwrap();
     let cache_path = cache.path().to_path_buf();
-    let inputs = TrustedLocalGrantInputs::new(Vec::new(), None);
 
     let (factories, errors) = build_factories_from_providers_impl_using_for_test(
         &user_dirs,
         &provider_loading_configs(&[config]),
         &carina_core::paths::ResolvedPath::new(base).unwrap(),
-        &inputs,
         move |verified| {
             let cache_path = cache_path.clone();
             async move {
@@ -15115,7 +14868,6 @@ mod resolved_value_constraint_gate {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use carina_core::binding_index::LivePreApplyInputs;
-    use carina_core::effect::PlanOp;
     use carina_core::parser::{CompareOp, ValidateExpr};
     use carina_core::plan::PlanErrorKind;
     use carina_core::provider::{
@@ -15393,14 +15145,6 @@ mod resolved_value_constraint_gate {
             _attempt: carina_core::provider::DeleteAttempt,
         ) -> BoxFuture<'_, ProviderResult<()>> {
             Box::pin(async { Err(ProviderError::internal("unexpected delete")) })
-        }
-
-        fn required_permissions(
-            &self,
-            _id: &ResourceId,
-            _op: PlanOp,
-        ) -> ProviderResult<Vec<String>> {
-            Ok(Vec::new())
         }
     }
 

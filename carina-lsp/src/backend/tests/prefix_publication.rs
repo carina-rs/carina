@@ -19,8 +19,7 @@ const EXPECTED: &str =
 async fn states(root: &Path) -> (ProviderStates, tempfile::TempDir) {
     let home = tempfile::tempdir().unwrap();
     let dirs = UserDirs::under(home.path());
-    let builder: FactoryBuilder =
-        Arc::new(move |configs| build_factories(Ok(&dirs), configs, &Default::default()));
+    let builder: FactoryBuilder = Arc::new(move |configs| build_factories(Ok(&dirs), configs));
     let states = tokio::sync::RwLock::new(ProviderStates::new(EnvironmentSnapshot::empty()));
     let loaded = reload_provider_states(root, &builder, Some(&install_prober()), &states).await;
     assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);

@@ -628,31 +628,6 @@ impl Provider<super::Bound> for ProviderBoundary<'_> {
         Box::pin(async move { call.await.map_err(|error| error.with_secrets(&secrets)) })
     }
 
-    fn required_permissions(
-        &self,
-        id: &ResourceId,
-        op: crate::effect::PlanOp,
-    ) -> HostResult<Vec<super::RequiredPermission>> {
-        self.diagnostics
-            .dispatch_sync(|| self.provider.required_permissions(id, op))
-            .map_err(|e| e.with_secrets(&self.secrets))
-            .and_then(|actions| {
-                actions
-                    .into_iter()
-                    .enumerate()
-                    .map(|(index, action)| {
-                        super::RequiredPermission::admit(action, index, &self.secrets).map_err(
-                            |error| {
-                                HostError::invalid_input_caused_by(
-                                    "invalid provider permissions",
-                                    error,
-                                )
-                            },
-                        )
-                    })
-                    .collect()
-            })
-    }
     fn satisfier_hint(
         &self,
         id: &ResourceId,

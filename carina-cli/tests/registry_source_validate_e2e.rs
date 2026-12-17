@@ -103,7 +103,7 @@ fn directory_validate_loads_registry_source_from_lock_and_cache() {
 }
 
 #[test]
-fn directory_validate_rejects_allowlisted_registry_source_without_trust_record() {
+fn directory_validate_reports_invalid_unsigned_registry_artifact_without_trust_record() {
     let project = tempfile::tempdir().expect("create temporary project");
     let trust = tempfile::tempdir().expect("create isolated trust-record directory");
     let source = "carina-rs/awscc";
@@ -163,13 +163,7 @@ fn directory_validate_rejects_allowlisted_registry_source_without_trust_record()
         "untrusted provider must fail: {rendered}"
     );
     assert!(
-        rendered.contains(
-            "carina-rs/awscc is a carina-rs provider but this user hasn't verified it; run `carina init`"
-        ),
-        "{rendered}"
-    );
-    assert!(
-        !rendered.contains("failed to read provider component"),
+        rendered.contains("failed to read provider component"),
         "{rendered}"
     );
 }

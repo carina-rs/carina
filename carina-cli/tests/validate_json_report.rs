@@ -1124,72 +1124,58 @@ fn resource_inventory_helper_runs_the_production_upstream_preflight() {
 }
 
 #[test]
-fn local_trust_and_unwritable_cache_notices_belong_to_the_report() {
+fn unwritable_cache_notices_belong_to_the_report() {
     let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
     let wasm = ["carina_provider_mock.wasm", "carina-provider-mock.wasm"]
         .into_iter()
         .map(|name| workspace.join("target/wasm32-wasip2/debug").join(name))
         .find(|path| path.is_file())
         .expect("the mock WASM fixture must be built");
-    for trusted in [false, true] {
-        let fixture = tempfile::tempdir().unwrap();
-        let home = tempfile::tempdir().unwrap();
-        let kind = if trusted { "aws" } else { "mock" };
-        let source = fixture.path().join("local.wasm");
-        std::fs::copy(&wasm, &source).unwrap();
-        let installed = fixture
-            .path()
-            .join(".carina/providers/file/local/local.wasm");
-        std::fs::create_dir_all(installed.parent().unwrap()).unwrap();
-        std::fs::copy(&source, &installed).unwrap();
-        std::fs::create_dir_all(home.path().join(".carina")).unwrap();
-        std::fs::write(home.path().join(".carina/cache"), "cache is a file").unwrap();
-        std::fs::write(
-            fixture.path().join("main.crn"),
-            format!("provider {kind} {{ source = 'file://local.wasm' }}\n"),
-        )
-        .unwrap();
-        let run = |json| {
-            let mut command = Command::new(env!("CARGO_BIN_EXE_carina"));
-            command
-                .current_dir(fixture.path())
-                .args(["validate", "."])
-                .env("HOME", home.path())
-                .env("USERPROFILE", home.path())
-                .env("CARINA_TEST_HOME", home.path())
-                .env(
-                    "CARINA_PLUGIN_CACHE_DIR",
-                    home.path().join(".carina/plugin-cache"),
-                )
-                .env("CARINA_TRUST_RECORD_DIR", home.path().join(".carina/trust"))
-                .env_remove("CARINA_TRUST_LOCAL_PROVIDER")
-                .env("NO_COLOR", "1")
-                .env_remove("CLICOLOR_FORCE");
-            if trusted {
-                command
-                    .arg("--trust-local-provider")
-                    .arg(format!("{}=aws", source.display()));
-            }
-            if json {
-                command.arg("--json");
-            }
-            crate::command_output::output(&mut command)
-        };
-        let human = run(false);
-        let stderr = String::from_utf8(human.stderr).unwrap();
-        assert!(
-            stderr.contains("Failed to write precompile cache, loading directly:"),
-            "{stderr}"
-        );
-        assert_eq!(
-            stderr.contains("carina: trusting local provider"),
-            trusted,
-            "{stderr}"
-        );
-        let json = run(true);
-        assert_eq!(json.status, human.status);
-        report(&json, if trusted { 2 } else { 0 }, 0);
-    }
+    let fixture = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let source = fixture.path().join("local.wasm");
+    std::fs::copy(&wasm, &source).unwrap();
+    let installed = fixture
+        .path()
+        .join(".carina/providers/file/local/local.wasm");
+    std::fs::create_dir_all(installed.parent().unwrap()).unwrap();
+    std::fs::copy(&source, &installed).unwrap();
+    std::fs::create_dir_all(home.path().join(".carina")).unwrap();
+    std::fs::write(home.path().join(".carina/cache"), "cache is a file").unwrap();
+    std::fs::write(
+        fixture.path().join("main.crn"),
+        "provider mock { source = 'file://local.wasm' }\n",
+    )
+    .unwrap();
+    let run = |json| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_carina"));
+        command
+            .current_dir(fixture.path())
+            .args(["validate", "."])
+            .env("HOME", home.path())
+            .env("USERPROFILE", home.path())
+            .env("CARINA_TEST_HOME", home.path())
+            .env(
+                "CARINA_PLUGIN_CACHE_DIR",
+                home.path().join(".carina/plugin-cache"),
+            )
+            .env("CARINA_TRUST_RECORD_DIR", home.path().join(".carina/trust"))
+            .env("NO_COLOR", "1")
+            .env_remove("CLICOLOR_FORCE");
+        if json {
+            command.arg("--json");
+        }
+        crate::command_output::output(&mut command)
+    };
+    let human = run(false);
+    let stderr = String::from_utf8(human.stderr).unwrap();
+    assert!(
+        stderr.contains("Failed to write precompile cache, loading directly:"),
+        "{stderr}"
+    );
+    let json = run(true);
+    assert_eq!(json.status, human.status);
+    report(&json, 0, 0);
 }
 
 #[test]

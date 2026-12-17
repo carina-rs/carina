@@ -167,13 +167,6 @@ impl Provider for OutputProvider {
     fn delete(&self, _: carina_core::provider::DeleteAttempt) -> BoxFuture<'_, ProviderResult<()>> {
         Box::pin(async { unreachable!("create-only fixture") })
     }
-    fn required_permissions(
-        &self,
-        _: &ResourceId,
-        _: carina_core::effect::PlanOp,
-    ) -> ProviderResult<Vec<String>> {
-        Ok(Vec::new())
-    }
 }
 
 pub struct RuntimeInfraFactory {

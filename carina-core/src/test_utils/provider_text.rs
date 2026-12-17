@@ -238,13 +238,6 @@ enum Payload {
 }
 struct Fixture(Mutex<Option<Payload>>);
 impl Provider for Fixture {
-    fn required_permissions(
-        &self,
-        _: &ResourceId,
-        _: crate::effect::PlanOp,
-    ) -> ProviderResult<Vec<String>> {
-        Ok(Vec::new())
-    }
     fn name(&self) -> &str {
         "text-fixture"
     }

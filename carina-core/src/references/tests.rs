@@ -1,5 +1,4 @@
 use super::*;
-use crate::effect::PlanOp;
 use crate::provider::*;
 use crate::resource::{ApplyTimeUnknown, ConcreteValue, DeferredValue, Resource, State};
 use crate::schema::{AttributeSchema, ValidatedResourceSchema};
@@ -230,9 +229,6 @@ impl Provider for TableProvider {
         _attempt: crate::provider::DeleteAttempt,
     ) -> BoxFuture<'_, ProviderResult<()>> {
         unimplemented!()
-    }
-    fn required_permissions(&self, _: &ResourceId, _: PlanOp) -> ProviderResult<Vec<String>> {
-        Ok(Vec::new())
     }
 }
 

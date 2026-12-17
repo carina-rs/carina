@@ -1,8 +1,6 @@
 use carina_core::schema::{AttributeType, SecretRequirement, ValidatedConfigSchema};
 use carina_plugin_host::AgreedCredentialDeclaration;
-use carina_provider_resolver::{
-    ProviderLoadIdentity, ProviderTrustClass, VerifiedCredentialDeclaration, VerifiedLoad,
-};
+use carina_provider_resolver::{ProviderLoadIdentity, VerifiedCredentialDeclaration, VerifiedLoad};
 use std::borrow::Cow;
 use wasm_encoder::{Component, CustomSection};
 
@@ -17,10 +15,7 @@ fn declaration(attribute: &str) -> VerifiedCredentialDeclaration {
             .unwrap(),
         ),
     });
-    let load = VerifiedLoad::for_test(
-        component.finish(),
-        ProviderLoadIdentity::for_test("acme", ProviderTrustClass::Untrusted),
-    );
+    let load = VerifiedLoad::for_test(component.finish(), ProviderLoadIdentity::for_test("acme"));
     VerifiedCredentialDeclaration::read(&load).unwrap()
 }
 fn schema() -> ValidatedConfigSchema {

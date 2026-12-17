@@ -31,7 +31,6 @@ pub use carina_provider_protocol::types::{
 };
 
 use crate::binding_index::SecretPreservingAttributes;
-use crate::effect::PlanOp;
 use crate::executor::PreparedCreateWriteback;
 use crate::parser::{ProviderConfig, StateBlockAddress};
 #[cfg(test)]
@@ -6999,14 +6998,6 @@ pub trait Provider<S: TextState = Unbound>: Send + Sync {
     /// ```
     fn delete(&self, attempt: DeleteAttempt) -> BoxFuture<'_, ProviderResult<(), S>>;
 
-    /// Permissions this provider needs to perform `op` on `id`.
-    /// Empty vec means the provider declares no permissions for this resource/op pair.
-    fn required_permissions(
-        &self,
-        id: &ResourceId,
-        op: PlanOp,
-    ) -> ProviderResult<Vec<S::Permission>, S>;
-
     /// Binding-name patterns for resources that can satisfy a wait on `target_id.attr_path`.
     /// Empty vec means the provider declares no satisfier hint for this target attribute.
     fn satisfier_hint(
@@ -8405,10 +8396,6 @@ impl Provider for ComparisonFixtureProvider {
     ) -> BoxFuture<'_, ProviderResult<()>> {
         Box::pin(async { panic!("comparison fixture must not dispatch delete") })
     }
-
-    fn required_permissions(&self, _id: &ResourceId, _op: PlanOp) -> ProviderResult<Vec<String>> {
-        panic!("comparison fixture must not dispatch permission lookup")
-    }
 }
 
 impl Default for ProviderRouter {
@@ -8680,16 +8667,6 @@ impl Provider<Bound> for ProviderRouter {
             Ok(provider) => provider.delete(attempt),
             Err(e) => Box::pin(async move { Err(e) }),
         }
-    }
-
-    fn required_permissions(
-        &self,
-        id: &ResourceId,
-        op: PlanOp,
-    ) -> HostResult<Vec<crate::provider_text::RequiredPermission>> {
-        self.get_provider_or_error(id)?
-            .required_permissions(id, op)
-            .map_err(|error| error.for_provider(id.provider.clone()))
     }
 
     fn satisfier_hint(
@@ -10571,10 +10548,6 @@ impl<P: Provider + ?Sized> Provider for Box<P> {
         (**self).delete(attempt)
     }
 
-    fn required_permissions(&self, id: &ResourceId, op: PlanOp) -> ProviderResult<Vec<String>> {
-        (**self).required_permissions(id, op)
-    }
-
     fn satisfier_hint(
         &self,
         target_id: &ResourceId,
@@ -10647,10 +10620,6 @@ impl<P: Provider + ?Sized> Provider for Arc<P> {
         (**self).delete(attempt)
     }
 
-    fn required_permissions(&self, id: &ResourceId, op: PlanOp) -> ProviderResult<Vec<String>> {
-        (**self).required_permissions(id, op)
-    }
-
     fn satisfier_hint(
         &self,
         target_id: &ResourceId,
@@ -10721,10 +10690,6 @@ impl<P: Provider + ?Sized> Provider for &P {
 
     fn delete(&self, attempt: crate::provider::DeleteAttempt) -> BoxFuture<'_, ProviderResult<()>> {
         (**self).delete(attempt)
-    }
-
-    fn required_permissions(&self, id: &ResourceId, op: PlanOp) -> ProviderResult<Vec<String>> {
-        (**self).required_permissions(id, op)
     }
 
     fn satisfier_hint(
@@ -14008,9 +13973,6 @@ mod tests {
         fn delete(&self, attempt: DeleteAttempt) -> BoxFuture<'_, ProviderResult<()>> {
             self.inner.delete(attempt)
         }
-        fn required_permissions(&self, id: &ResourceId, op: PlanOp) -> ProviderResult<Vec<String>> {
-            self.inner.required_permissions(id, op)
-        }
     }
     fn captured_async_flood(
         emission: DiagnosticEmission,
@@ -14189,9 +14151,6 @@ mod tests {
         fn delete(&self, attempt: DeleteAttempt) -> BoxFuture<'_, ProviderResult<()>> {
             self.inner.delete(attempt)
         }
-        fn required_permissions(&self, id: &ResourceId, op: PlanOp) -> ProviderResult<Vec<String>> {
-            self.inner.required_permissions(id, op)
-        }
     }
 
     #[tokio::test]
@@ -14309,14 +14268,6 @@ mod tests {
             _attempt: crate::provider::DeleteAttempt,
         ) -> BoxFuture<'_, ProviderResult<()>> {
             Box::pin(async { Ok(()) })
-        }
-
-        fn required_permissions(
-            &self,
-            _id: &ResourceId,
-            _op: PlanOp,
-        ) -> ProviderResult<Vec<String>> {
-            Ok(Vec::new())
         }
     }
 
@@ -14646,14 +14597,6 @@ mod tests {
             _attempt: crate::provider::DeleteAttempt,
         ) -> BoxFuture<'_, ProviderResult<()>> {
             Box::pin(async { Ok(()) })
-        }
-
-        fn required_permissions(
-            &self,
-            _id: &ResourceId,
-            _op: PlanOp,
-        ) -> ProviderResult<Vec<String>> {
-            Ok(Vec::new())
         }
     }
 
@@ -16605,14 +16548,6 @@ mod tests {
         ) -> BoxFuture<'_, ProviderResult<()>> {
             Box::pin(async { Ok(()) })
         }
-
-        fn required_permissions(
-            &self,
-            _id: &ResourceId,
-            _op: PlanOp,
-        ) -> ProviderResult<Vec<String>> {
-            Ok(Vec::new())
-        }
     }
 
     #[tokio::test]
@@ -17261,14 +17196,6 @@ mod tests {
                 _attempt: crate::provider::DeleteAttempt,
             ) -> BoxFuture<'_, ProviderResult<()>> {
                 Box::pin(async { Ok(()) })
-            }
-
-            fn required_permissions(
-                &self,
-                _id: &ResourceId,
-                _op: PlanOp,
-            ) -> ProviderResult<Vec<String>> {
-                Ok(Vec::new())
             }
         }
 

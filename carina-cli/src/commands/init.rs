@@ -68,7 +68,6 @@ pub async fn run_init(
                 mode,
                 runtime.accepted_egress(),
                 runtime.accepted_credentials(),
-                &mut |notice| eprintln!("{notice}"),
             )
             .map(|resolved| resolved.len())
         },
@@ -256,7 +255,7 @@ mod tests {
     use carina_core::provider_source::{ProviderSource, RemoteSource};
     use carina_provider_resolver::{
         AssetId, FixtureGithubHttp, FixtureRegistryHttp, LockEntry, LockEntryKind, LockFile,
-        ProviderTrustClass, ReleaseTag, TrustedLocalGrants,
+        ReleaseTag,
     };
     use std::fs;
 
@@ -393,7 +392,6 @@ mod tests {
                     providers,
                     mode,
                     http,
-                    &mut |notice| eprintln!("{notice}"),
                 )
                 .map(|resolved| resolved.len())
             },
@@ -426,7 +424,6 @@ mod tests {
                     mode,
                     registry_http,
                     github_http,
-                    &mut |notice| eprintln!("{notice}"),
                 )
                 .map(|resolved| resolved.len())
             },
@@ -435,7 +432,11 @@ mod tests {
         .unwrap();
     }
 
-    async fn assert_installed_provider_loads_as_aws(user_dirs: &UserDirs, project: &Path) {
+    async fn assert_installed_provider_loads(
+        user_dirs: &UserDirs,
+        project: &Path,
+        expected_signed: bool,
+    ) {
         let loaded = load_configuration_with_config(
             &carina_core::paths::ResolvedPath::new(project).unwrap(),
             &ProviderContext::new(carina_core::EnvironmentSnapshot::empty()),
@@ -448,19 +449,13 @@ mod tests {
             &config.loading_projection(),
         )
         .unwrap();
-        let grants = TrustedLocalGrants::parse(&[], None).unwrap();
-        let class = installed
-            .load_with(
-                user_dirs,
-                &grants,
-                &mut |notice| eprintln!("{notice}"),
-                |verified| async move {
-                    Ok::<_, std::convert::Infallible>(verified.identity().trust().class())
-                },
-            )
+        installed
+            .load_with(user_dirs, |verified| async move {
+                assert_eq!(verified.carina_rs_signed().is_some(), expected_signed);
+                Ok::<_, std::convert::Infallible>(())
+            })
             .await
             .unwrap();
-        assert_eq!(class, ProviderTrustClass::Aws);
     }
 
     #[test]
@@ -564,7 +559,7 @@ mod tests {
         );
         assert!(tree_contains_file(user_dirs.trust_record_dir()));
         assert_eq!(fs::read(&lock_path).unwrap(), lock_before);
-        assert_installed_provider_loads_as_aws(&user_dirs, project.path()).await;
+        assert_installed_provider_loads(&user_dirs, project.path(), false).await;
 
         run_init_with_fixtures(
             color_mode,
@@ -648,7 +643,7 @@ mod tests {
             "warm shared global cache must contain {}",
             global_wasm.display()
         );
-        assert_installed_provider_loads_as_aws(&first_user_dirs, project.path()).await;
+        assert_installed_provider_loads(&first_user_dirs, project.path(), true).await;
 
         assert!(!tree_contains_file(fresh_user_dirs.trust_record_dir()));
 
@@ -660,7 +655,7 @@ mod tests {
         );
         assert!(tree_contains_file(fresh_user_dirs.trust_record_dir()));
         assert_eq!(fs::read(&lock_path).unwrap(), lock_before);
-        assert_installed_provider_loads_as_aws(&fresh_user_dirs, project.path()).await;
+        assert_installed_provider_loads(&fresh_user_dirs, project.path(), true).await;
 
         run_init_with_fixture(color_mode, &fresh_user_dirs, project.path(), &http).await;
 
@@ -704,7 +699,6 @@ mod tests {
                     providers,
                     mode,
                     &http,
-                    &mut |notice| eprintln!("{notice}"),
                 )
                 .map(|resolved| resolved.len())
             },

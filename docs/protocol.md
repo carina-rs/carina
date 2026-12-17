@@ -1,9 +1,11 @@
 # Provider protocol versions
 
-The current protocol and minimum supported provider protocol are both **29**.
+The current protocol and minimum supported provider protocol are both **30**.
 
-Carina v0.20.0 is the first release with protocol 29 (WIT
-`carina:provider@0.4.0`). Providers built for protocol 28 must rebuild.
+Protocol 30 (WIT `carina:provider@0.5.0`) is unreleased; Carina v0.21.0 is
+planned as the first release with it. Providers built for protocol 29 or earlier
+must rebuild. Carina v0.20.0 is the first release with protocol 29 (WIT
+`carina:provider@0.4.0`).
 
 Protocol 28 adds typed provider error retryability after protocol 27's
 refinement layers and protocol 26's conditional input rules. Carina v0.14.0 is
@@ -14,6 +16,7 @@ snapshots. Carina v0.13.1 speaks protocol **24**, with minimum provider protocol
 
 | Protocol version | Minimum provider protocol | Change |
 |------------------|---------------------------|--------|
+| 30 | 30 | WIT `carina:provider@0.5.0`; generic provider function calls; removed AWS credential interfaces/material and plan permission declarations. |
 | 29 | 29 | Required configuration type/secrecy records; protected explicit environment values and SecretEnv saved-plan markers. Requires WIT `carina:provider@0.4.0`; WIT 0.3.0 components are rejected. |
 | 28 | 28 | WIT 0.3.0 required exclusive provider error retryability; removed the redundant reference-error variant. |
 | 27 | 27 | Required separate String/Int identity and member records, strict layer decoding and reusable within-provider identities. |
@@ -30,6 +33,26 @@ snapshots. Carina v0.13.1 speaks protocol **24**, with minimum provider protocol
 | 16 | 16 | Required identity mode field; declared identity hashing and nested create-only diffing. |
 | 15 | 15 | Create-progress variants, poll finality, and separate read-back budgets. |
 | 14 | 14 | Host-resolved AWS credentials through the typed AWS world. |
+
+## Version 30
+
+Protocol 30 requires WIT `carina:provider@0.5.0`. It removes the
+`aws-credentials` interface, the `carina-provider-aws` world, the `aws-session`
+protected material, `plan-op`, and `required-permissions`.
+
+The SDK removes `AwsSessionSource`, `AwsSessionMaterial`, and `AwsSessionFuture`.
+`AwsSdkParts::new(source, diagnostics)` becomes `AwsSdkParts::new(diagnostics)`
+and installs only the HTTP client. Providers must configure their SDK credentials
+provider themselves from their declared credential attributes. They must call
+`register_secret` for any credential derived in the guest, such as a session token
+returned by an STS call, so it remains masked in diagnostics.
+
+The provider interface adds
+`call-function(name, args) -> result<value, provider-error>`. No host caller exists
+yet in this version; a later change will call it. Callers will invoke it only after
+initialize succeeds, pass positional arguments, and register the result as secret.
+Errors must never contain arguments or results, and unknown names must return
+`invalid-input`.
 
 ## Version 29
 
@@ -59,7 +82,7 @@ authority to read an environment variable. Destroy, state refresh and bucket
 deletion use the same protected resolution. Provider configuration stays out
 of human plan displays and state documents.
 
-Protocol 28 providers must rebuild. The current WIT package is
+Protocol 28 providers must rebuild for version 29. Its WIT package is
 `carina:provider@0.4.0`; older packages are rejected before guest execution.
 WIT 0.4.0 replaces `github-token(string)` with generic `secret(string)`.
 The SDK exposes `SecretMaterial`, `register_secret`, and opaque `RegisteredSecret`
@@ -72,7 +95,7 @@ There is no GitHub runtime trust class or credential environment partition.
 New services receive credentials through protected config and optional consented
 defaults. Verified official carina-rs sources retain signed egress and credential
 consent without a prompt. AWS material, worlds, credential imports and egress
-restrictions are unchanged. Protocol remains 29, provider lock 6, saved-plan 54
+restrictions are unchanged in version 29, which uses provider lock 6, saved-plan 54
 and state 22.
 
 ## Declared credential defaults
@@ -409,6 +432,7 @@ later redaction. Per-request signing fields are masked structurally by the host;
 ordinary query values do not enter the credential inventory. Value origin is
 advisory and cannot weaken host schema or secret classification.
 
+The paired AWS credential/HTTP API described below is superseded by Version 30.
 AWS providers enable the SDK's `aws` feature and implement `AwsSessionSource`.
 Each source returns `AwsSessionMaterial::new(credentials)` with the complete AWS
 SDK `Credentials` value. Registration reads its key, secret and token; the same
@@ -472,7 +496,7 @@ schema-fingerprint verification.
 
 Every resource schema requires an `input_rules` array, including `[]` when
 no rules are declared. Each rule requires a `scope`, a typed `target`, a stable
-lowercase dotted diagnostic `code`, and a tagged `predicate`. Current protocol-29
+lowercase dotted diagnostic `code`, and a tagged `predicate`. Current protocol-30
 examples also include the required `condition`:
 
 ```json

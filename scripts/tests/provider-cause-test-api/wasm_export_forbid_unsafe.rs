@@ -4,7 +4,7 @@ use carina_plugin_sdk::core::schema::{ValidatedConfigSchema, ValidatedResourceSc
 use carina_plugin_sdk::types::*;
 use carina_plugin_sdk::{
     CarinaProvider, CreateAttempt, CreateStep, CreateVerdict, DeleteOutcome, Never, Pending,
-    PendingDelete, PlanOp, Poll, PollRequest, PollVerdict, Resume, ResumeStep, ResumeVerdict,
+    PendingDelete, Poll, PollRequest, PollVerdict, Resume, ResumeStep, ResumeVerdict,
     UpdateOutcome,
 };
 use std::collections::BTreeMap;
@@ -115,18 +115,9 @@ impl CarinaProvider for SafeProvider {
     ) -> Result<DeleteOutcome<Never>, ProviderError> {
         unreachable!()
     }
-    fn required_permissions(
-        &self,
-        _: &ResourceId,
-        _: PlanOp,
-    ) -> Result<Vec<String>, ProviderError> {
-        Ok(Vec::new())
-    }
 }
 
-#[cfg(not(any(feature = "export-http", feature = "export-aws")))]
+#[cfg(not(feature = "export-http"))]
 carina_plugin_sdk::export_provider!(SafeProvider);
 #[cfg(feature = "export-http")]
 carina_plugin_sdk::export_provider!(SafeProvider, http, egress: ["api.example.com"]);
-#[cfg(feature = "export-aws")]
-carina_plugin_sdk::export_provider!(SafeProvider, aws, egress: ["api.example.com"]);

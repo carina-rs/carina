@@ -1662,7 +1662,7 @@ where
 
     // As in version mode, machine-local artifacts are never first-use trust
     // anchors. Reuse requires this exact revision pin and cache permission;
-    // allow-listed sources need a user-owned trust record for the same bytes.
+    // every remote source needs a user-owned trust record for the same bytes.
     let wasm_path = cache_path_revision(base_dir, source, &sha);
     if mode != LockMode::Upgrade
         && let Some((lock_entry, pin)) = artifact_pin.lock_pin()
@@ -3234,7 +3234,7 @@ mod tests {
         let trust = user_dirs.trust_record_dir();
         std::fs::create_dir_all(trust).unwrap();
         let source = test_source();
-        let wasm = b"cached allow-listed revision provider";
+        let wasm = b"cached revision provider";
         let sha = test_sha();
         let global_wasm = global_cache_path_revision(&user_dirs, &source, &sha).unwrap();
         std::fs::create_dir_all(global_wasm.as_path().parent().unwrap()).unwrap();

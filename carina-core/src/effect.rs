@@ -54,14 +54,6 @@ fn absolute_binding(binding: &str) -> AbsoluteBindingAddress {
     crate::resource::RootScope::new().resolve(crate::resource::RelativeBindingName::new(binding))
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum PlanOp {
-    Create,
-    Read,
-    Update,
-    Delete,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ScheduleEdge {
     /// This effect must wait for the typed scheduler key to complete.
@@ -3441,7 +3433,6 @@ mod tests {
 
     use super::*;
     use crate::resource::ConcreteValue;
-    use std::collections::HashSet;
 
     type Value = crate::resource::ExpandedValue;
     type DeferredValue = crate::resource::ExpandedDeferredValue;
@@ -3807,17 +3798,6 @@ mod tests {
     #[test]
     fn every_effect_variant_covers_all_effect_variants() {
         assert_eq!(every_effect_variant().len(), EFFECT_VARIANT_COUNT);
-    }
-
-    #[test]
-    fn plan_op_supports_debug_eq_and_hash() {
-        let op = PlanOp::Create;
-        assert_eq!(op, PlanOp::Create);
-        assert_eq!(format!("{op:?}"), "Create");
-
-        let mut ops = HashSet::new();
-        ops.insert(op);
-        assert!(ops.contains(&PlanOp::Create));
     }
 
     #[test]

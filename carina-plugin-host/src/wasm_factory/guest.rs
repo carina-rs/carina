@@ -20,9 +20,6 @@ pub(super) use version_checked_bindings::SchemaOnlyBindings;
 pub(super) use version_checked_bindings::WasmBindings;
 use version_checked_bindings::wit_types;
 
-// Raw permission text stays opaque until core admits it at ProviderBoundary.
-struct UnboundPermissions(Vec<String>);
-
 mod version_checked_bindings {
     use super::*;
 
@@ -52,37 +49,16 @@ mod version_checked_bindings {
         });
     }
 
-    mod aws {
-        wasmtime::component::bindgen!({
-            path: "../carina-plugin-wit/wit",
-            world: "carina-provider-aws",
-            require_store_data_send: true,
-            imports: { default: async },
-            exports: { default: async },
-            with: {
-                "carina:provider/types": super::basic::carina::provider::types,
-                "carina:provider/diagnostics": super::basic::carina::provider::diagnostics,
-                "carina:provider/protected-material": super::basic::carina::provider::protected_material,
-                "carina:provider/provider": super::basic::exports::carina::provider::provider,
-                "wasi:http": wasmtime_wasi_http::p2::bindings::http,
-                "wasi:io": wasmtime_wasi::p2::bindings::io,
-            },
-        });
-    }
-
-    pub(crate) use aws::carina::provider::aws_credentials;
     pub(crate) use basic::carina::provider::types as wit_types;
     pub(super) use basic::carina::provider::{
         diagnostics as wit_diagnostics, protected_material as wit_protected_material,
     };
-    pub(crate) use basic::exports::carina::provider::provider::{
-        DesiredResource as WitDesiredResource, PlanOp as WitPlanOp,
-    };
+    pub(crate) use basic::exports::carina::provider::provider::DesiredResource as WitDesiredResource;
 
     use basic::CarinaProvider;
     use http::CarinaProviderWithHttp;
 
-    const WIT_PACKAGE_VERSION: semver::Version = semver::Version::new(0, 4, 0);
+    const WIT_PACKAGE_VERSION: semver::Version = semver::Version::new(0, 5, 0);
     fn provider_interface_export() -> String {
         [
             "carina:provider/provider@",
@@ -94,16 +70,6 @@ mod version_checked_bindings {
     // Wasmtime 43 generates types owned by an exported interface separately
     // for each world, even when `with` shares that interface for referenced
     // types. Keep the unavoidable world-to-world conversion private here.
-    fn http_plan_op(operation: WitPlanOp) -> http::exports::carina::provider::provider::PlanOp {
-        use http::exports::carina::provider::provider::PlanOp as HttpPlanOp;
-
-        match operation {
-            WitPlanOp::Create => HttpPlanOp::Create,
-            WitPlanOp::Read => HttpPlanOp::Read,
-            WitPlanOp::Update => HttpPlanOp::Update,
-            WitPlanOp::Delete => HttpPlanOp::Delete,
-        }
-    }
 
     /// Raw typed bindings are private to this module. The parent module can
     /// obtain [`WasmBindings`] only through `instantiate_basic` or
@@ -730,28 +696,6 @@ mod version_checked_bindings {
             }
         }
 
-        pub(super) async fn call_required_permissions(
-            &self,
-            store: &mut Store<HostState>,
-            id: &wit_types::ResourceId,
-            operation: PlanOp,
-        ) -> wasmtime::Result<UnboundPermissions> {
-            let operation = wasm_convert::core_to_wit_plan_op(operation);
-            match &self.raw {
-                RawWasmBindings::Basic(b) => {
-                    b.carina_provider_provider()
-                        .call_required_permissions(store, id, operation)
-                        .await
-                }
-                RawWasmBindings::Http(b) => {
-                    b.carina_provider_provider()
-                        .call_required_permissions(store, id, http_plan_op(operation))
-                        .await
-                }
-            }
-            .map(UnboundPermissions)
-        }
-
         pub(super) async fn call_satisfier_hint(
             &self,
             store: &mut Store<HostState>,
@@ -840,97 +784,55 @@ mod version_checked_bindings {
             }
         }
     }
-}
 
-impl version_checked_bindings::aws_credentials::Host for HostState {
-    async fn current_credentials(
-        &mut self,
-    ) -> Result<
-        version_checked_bindings::aws_credentials::AwsCredentials,
-        version_checked_bindings::aws_credentials::AwsCredentialError,
-    > {
-        use version_checked_bindings::aws_credentials::{
-            AwsCredentialError as WitError, AwsCredentials as WitCredentials,
-        };
+    #[cfg(test)]
+    mod function_export_tests {
+        use super::*;
 
-        let source = match self.network() {
-            GuestNetwork::SchemaOnly => {
-                return Err(WitError::ProviderFailed(
-                    "credentials are not available while loading schemas".to_string(),
-                ));
-            }
-            GuestNetwork::Runtime {
-                capabilities: RuntimeCapabilities::Aws { credentials },
-                egress: _,
-            } => Arc::clone(credentials),
-            GuestNetwork::Runtime {
-                capabilities: RuntimeCapabilities::Untrusted,
-                egress: _,
-            } => {
-                return Err(WitError::ProviderFailed(
-                    "AWS credentials are not available to this provider kind".to_string(),
-                ));
-            }
-        };
-
-        source
-            .current()
+        #[tokio::test]
+        async fn mock_call_function_rejects_unknown_name_without_arguments() {
+            let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../target/wasm32-wasip2/debug/carina-provider-mock.wasm");
+            let bytes = std::fs::read(path).expect("build the mock WASM fixture");
+            let engine = WasmProviderFactory::create_engine().unwrap();
+            let component = Component::new(&engine, bytes).unwrap();
+            let identity = ProviderLoadIdentity::for_test("mock");
+            let label = Arc::new(ProviderLabel {
+                name: identity.configured_name().into(),
+                source: identity.source().clone(),
+            });
+            let (mut store, bindings) = create_instance(
+                &engine,
+                &component,
+                label,
+                GuestNetwork::SchemaOnly,
+                GuestCallBudget::PRODUCTION,
+                None,
+            )
             .await
-            .and_then(|credentials| {
-                let expires_at = credentials
-                    .expires_at()
-                    .map(|expires_at| {
-                        expires_at
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .map(|duration| duration.as_secs())
-                            .map_err(|_| {
-                                AwsCredentialError::ProviderFailed(
-                                    "AWS credential expiry predates the Unix epoch".to_string(),
-                                )
-                            })
-                    })
-                    .transpose()?;
-                Ok(WitCredentials {
-                    access_key_id: guest_store::handoff_credential(
-                        self,
-                        credentials.access_key_id(),
-                    ),
-                    secret_access_key: guest_store::handoff_credential(
-                        self,
-                        credentials.secret_access_key(),
-                    ),
-                    session_token: credentials
-                        .session_token()
-                        .map(|value| guest_store::handoff_credential(self, value)),
-                    expires_at,
+            .unwrap_or_else(|_| panic!("mock provider should instantiate"));
+            let RawWasmBindings::Basic(bindings) = bindings.raw else {
+                panic!("expected the basic world")
+            };
+            let arguments = [wit_types::Value::StrVal(
+                "argument-must-stay-private".into(),
+            )];
+            let result = store
+                .call(|store| {
+                    bindings
+                        .carina_provider_provider()
+                        .call_call_function(store, "x", &arguments)
                 })
-            })
-            .map_err(|error| match error {
-                AwsCredentialError::NotFound(message) => WitError::NotFound(message),
-                AwsCredentialError::ProviderFailed(message) => WitError::ProviderFailed(message),
-            })
+                .await
+                .unwrap()
+                .unwrap();
+            let error = result.expect_err("mock providers declare no functions");
+            let wit_types::ProviderError::InvalidInput(detail) = error else {
+                panic!("expected invalid-input")
+            };
+            assert_eq!(detail.message, "provider declares no function named 'x'");
+        }
     }
-}
-
-pub(super) fn add_aws_credentials_to_linker(
-    linker: &mut Linker<HostState>,
-    network: &GuestNetwork,
-) -> wasmtime::Result<()> {
-    let should_link = matches!(
-        network,
-        GuestNetwork::SchemaOnly
-            | GuestNetwork::Runtime {
-                capabilities: RuntimeCapabilities::Aws { credentials: _ },
-                egress: _,
-            }
-    );
-    if should_link {
-        version_checked_bindings::aws_credentials::add_to_linker::<
-            _,
-            wasmtime::component::HasSelf<_>,
-        >(linker, |state| state)?;
-    }
-    Ok(())
 }
 
 impl ValidationContextFingerprint {
@@ -1256,17 +1158,11 @@ impl WasmProviderFactory {
         component: Component,
         epoch_ticker: EpochTicker,
         configured: ConfiguredProvider,
-        network_request: GuestNetworkRequest<'_>,
+        network_request: GuestNetwork,
         notices: &mut WasmLoadNoticeSink,
     ) -> Result<Self, WasmProviderLoadError> {
         let budget = GuestCallBudget::PRODUCTION;
-        let component_imports = ComponentImports::from_component(&engine, &component);
-        let runtime_network = match network_request {
-            GuestNetworkRequest::SchemaOnly => GuestNetwork::SchemaOnly,
-            GuestNetworkRequest::Runtime { egress, aws } => {
-                runtime_network(&configured, &component_imports, egress, aws).await?
-            }
-        };
+        let runtime_network = network_request;
         let mut rebuild = RebuildContext::new(
             engine.clone(),
             component.clone(),
@@ -1355,9 +1251,8 @@ impl WasmProviderFactory {
         text: Option<carina_core::provider::ProviderValidationInputs>,
     ) -> Result<InitializedWasmInstance, WasmProviderInstanceError> {
         // This is the credentialed runtime instance (it calls
-        // `initialize` and then read/create/update/delete). The kind was
-        // classified from resolver-owned source identity before
-        // guest metadata was read, so the guest receives only that partition.
+        // `initialize` and then read/create/update/delete) with the same
+        // shared environment and address policy as every provider.
         let world = if self.enable_http {
             InstantiationWorld::HttpEnabled
         } else {
@@ -1367,11 +1262,7 @@ impl WasmProviderFactory {
             GuestNetwork::SchemaOnly => {
                 return Err(WasmProviderInstanceError::MissingEgressConsent);
             }
-            GuestNetwork::Runtime {
-                capabilities,
-                egress,
-            } => GuestNetwork::Runtime {
-                capabilities: capabilities.clone(),
+            GuestNetwork::Runtime { egress } => GuestNetwork::Runtime {
                 egress: egress.clone(),
             },
         };
@@ -3637,21 +3528,6 @@ impl Provider for WasmProvider {
         })
     }
 
-    fn required_permissions(&self, id: &ResourceId, op: PlanOp) -> ProviderResult<Vec<String>> {
-        let wit_id = wasm_convert::core_to_wit_resource_id(id);
-        tokio::task::block_in_place(|| {
-            tokio::runtime::Handle::current().block_on(async {
-                let locked = self.instance.acquire("required_permissions").await?;
-                locked
-                    .call("required_permissions", async |bindings, store| {
-                        bindings.call_required_permissions(store, &wit_id, op).await
-                    })
-                    .await
-                    .map(|permissions| permissions.0)
-            })
-        })
-    }
-
     fn satisfier_hint(
         &self,
         target_id: &ResourceId,
@@ -4241,114 +4117,6 @@ pub(super) mod tests {
             );
         }
 
-        const ROUND6_SESSION: &str = "round6/aws+session=token";
-        const ROUND6_CONFIG: &str = "round6/service+credential=token";
-        struct Round6Credentials;
-        impl AwsCredentialSource for Round6Credentials {
-            fn current(&self) -> BoxFuture<'_, Result<AwsCredentials, AwsCredentialError>> {
-                Box::pin(async {
-                    Ok(AwsCredentials::new(
-                        "ROUND6PUBLICID",
-                        "round6/private+key=value",
-                        Some(ROUND6_SESSION.into()),
-                        None,
-                    ))
-                })
-            }
-        }
-
-        fn round6_credential_child(config_secret: bool) {
-            use wasmtime_wasi::cli::WasiCliView as _;
-            use wasmtime_wasi::p2::bindings::cli::environment::Host as _;
-            use wasmtime_wasi::p2::bindings::cli::stderr::Host as _;
-            tokio::runtime::Runtime::new().unwrap().block_on(async {
-            let context = crate::provider_text_fixtures::context(&[]);
-            let engine = Engine::new(&wasmtime::Config::new()).unwrap();
-            let mut network = amazonaws_network(ProviderKind::Untrusted);
-            if let GuestNetwork::Runtime { capabilities, .. } = &mut network {
-                *capabilities = if config_secret { RuntimeCapabilities::Untrusted } else { RuntimeCapabilities::Aws { credentials: Arc::new(Round6Credentials) } };
-            }
-            let mut store = GuestStore::new(&engine, local_provider_label("round6"), network, None, build_store_limits(), GuestCallBudget::PRODUCTION);
-            store.set_configuration_secrets(context.session().guest_inputs());
-            let error = store.call(|store| async move {
-                let token = if config_secret {
-                    assert!(store.data_mut().cli().get_environment().unwrap().into_iter().all(|(key, _)| key != "SERVICE_TOKEN" && key != "GITHUB_TOKEN"));
-                    let protected: carina_core::parser::ResolvedProviderConfigValue = carina_core::parser::ResolvedProviderConfigValue::secret(carina_core::resource::SecretPayload::from_provider_env("SERVICE_TOKEN".into(), ROUND6_CONFIG.into()));
-                    guest_store::handoff_credential(store.data(), protected.secret_payload().unwrap())
-                } else {
-                    <HostState as version_checked_bindings::aws_credentials::Host>::current_credentials(store.data_mut()).await.unwrap().session_token.unwrap()
-                };
-                let mut cli = store.data_mut().cli();
-                let handle = cli.get_stderr().unwrap();
-                let stderr = cli.table.get_mut(&handle).unwrap();
-                let line = format!("guest stderr credential={token}; public=visible\n");
-                assert!(stderr.check_write().unwrap() >= line.len());
-                stderr.write(hyper::body::Bytes::from(line)).unwrap();
-                stderr.flush().unwrap();
-                let diagnostic = ProviderError::api_error(format!("credential={token}; public=visible"));
-                store.data().input_inventory().diagnostics().emit(ProviderEvent::failure(
-                    EventLevel::Warn,
-                    "guest typed credential".into(),
-                    &diagnostic,
-                ));
-                ProviderError::api_error(format!("guest error credential={token}; public=visible"))
-            }).await.unwrap();
-            let error = error.with_secrets_for_test(&context);
-            eprintln!("{error}");
-        });
-        }
-        fn round6_credential_parent(config_secret: bool) {
-            const CHILD: &str = "CARINA_4305_ROUND6_CREDENTIAL_CHILD";
-            if std::env::var_os(CHILD).is_some() {
-                round6_credential_child(config_secret);
-                return;
-            }
-            let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    std::thread::current().name().unwrap(),
-                    "--nocapture",
-                ])
-                .env(CHILD, "1")
-                .output()
-                .unwrap();
-            let stderr = String::from_utf8(output.stderr).unwrap();
-            assert!(
-                output.status.success(),
-                "{stderr}\n{}",
-                String::from_utf8_lossy(&output.stdout)
-            );
-            let secret = if config_secret {
-                ROUND6_CONFIG
-            } else {
-                ROUND6_SESSION
-            };
-            assert!(
-                !stderr.contains(secret),
-                "host credential leaked through guest store: {stderr}"
-            );
-            assert!(
-                !stderr.contains("guest stderr credential="),
-                "raw guest stderr was forwarded: {stderr}"
-            );
-            assert!(
-                stderr.contains("guest typed credential: credential=(secret); public=visible"),
-                "{stderr}"
-            );
-            assert!(
-                stderr.contains("guest error credential=(secret); public=visible"),
-                "{stderr}"
-            );
-        }
-        #[test]
-        fn review_round6_guest_store_never_leaks_session_token() {
-            round6_credential_parent(false);
-        }
-        #[test]
-        fn review_round6_guest_store_never_leaks_config_secret() {
-            round6_credential_parent(true);
-        }
-
         #[test]
         fn review_round6_guest_stderr_and_message_mask_percent_encoding() {
             const SECRET: &str = "round6/path+private=value";
@@ -4781,49 +4549,8 @@ pub(super) mod tests {
         );
     }
 
-    struct UnusedAwsCredentialSource;
-
-    impl AwsCredentialSource for UnusedAwsCredentialSource {
-        fn current(&self) -> BoxFuture<'_, Result<AwsCredentials, AwsCredentialError>> {
-            Box::pin(async {
-                panic!("this source is only a capability marker for network policy tests")
-            })
-        }
-    }
-
-    struct UnusedAwsCredentialProvisioner;
-
-    impl AwsCredentialProvisioner for UnusedAwsCredentialProvisioner {
-        fn provision(
-            &self,
-        ) -> BoxFuture<'_, Result<Arc<dyn AwsCredentialSource>, AwsCredentialError>> {
-            let source: Arc<dyn AwsCredentialSource> = Arc::new(UnusedAwsCredentialSource);
-            Box::pin(async move { Ok(source) })
-        }
-    }
-
-    struct FailingAwsCredentialProvisioner;
-
-    impl AwsCredentialProvisioner for FailingAwsCredentialProvisioner {
-        fn provision(
-            &self,
-        ) -> BoxFuture<'_, Result<Arc<dyn AwsCredentialSource>, AwsCredentialError>> {
-            Box::pin(async {
-                Err(AwsCredentialError::NotFound(
-                    "host provisioning failed before instantiation".to_string(),
-                ))
-            })
-        }
-    }
-
-    fn aws_capabilities() -> RuntimeCapabilities {
-        RuntimeCapabilities::Aws {
-            credentials: Arc::new(UnusedAwsCredentialSource),
-        }
-    }
-
     fn test_load_identity(name: &str) -> ProviderLoadIdentity {
-        ProviderLoadIdentity::for_test(name, ProviderTrustClass::Untrusted)
+        ProviderLoadIdentity::for_test(name)
     }
 
     fn test_artifact_bytes(bytes: &[u8]) -> ProviderArtifactBytes {
@@ -4857,7 +4584,7 @@ pub(super) mod tests {
         })
     }
 
-    fn test_network(kind: ProviderKind, hosts: &[&str]) -> GuestNetwork {
+    fn test_network(hosts: &[&str]) -> GuestNetwork {
         let declaration_json = serde_json::json!({
             "version": 1,
             "hosts": hosts,
@@ -4868,31 +4595,20 @@ pub(super) mod tests {
             name: Cow::Borrowed("carina:egress"),
             data: Cow::Owned(declaration_json.into_bytes()),
         });
-        let class = match kind {
-            ProviderKind::Aws => ProviderTrustClass::Aws,
-            ProviderKind::Untrusted => ProviderTrustClass::Untrusted,
-        };
         let load = VerifiedLoad::for_test(
             component.finish(),
-            ProviderLoadIdentity::for_test("network-test", class),
+            ProviderLoadIdentity::for_test("network-test"),
         );
         let declaration = VerifiedEgressDeclaration::read(&load).unwrap();
         let locked = test_explicit_egress(&declaration);
         let egress =
             ConsentedEgress::from_lock(Some(&locked), declaration, load.carina_rs_signed())
                 .unwrap();
-        let capabilities = match kind {
-            ProviderKind::Aws => aws_capabilities(),
-            ProviderKind::Untrusted => RuntimeCapabilities::Untrusted,
-        };
-        GuestNetwork::Runtime {
-            capabilities,
-            egress,
-        }
+        GuestNetwork::Runtime { egress }
     }
 
-    fn amazonaws_network(kind: ProviderKind) -> GuestNetwork {
-        test_network(kind, &["**.amazonaws.com", "**.amazonaws.com.cn"])
+    fn amazonaws_network() -> GuestNetwork {
+        test_network(&["**.amazonaws.com", "**.amazonaws.com.cn"])
     }
 
     #[tokio::test]
@@ -4912,13 +4628,13 @@ pub(super) mod tests {
         };
         let first = VerifiedLoad::for_test(
             component_with_host("first.example.com"),
-            ProviderLoadIdentity::for_test("network-test", ProviderTrustClass::Untrusted),
+            ProviderLoadIdentity::for_test("network-test"),
         );
         let first_declaration = VerifiedEgressDeclaration::read(&first).unwrap();
         let first_lock = test_explicit_egress(&first_declaration);
         let second = VerifiedLoad::for_test(
             component_with_host("second.example.com"),
-            ProviderLoadIdentity::for_test("network-test", ProviderTrustClass::Untrusted),
+            ProviderLoadIdentity::for_test("network-test"),
         );
         let cache = tempfile::tempdir().unwrap();
 
@@ -4926,7 +4642,6 @@ pub(super) mod tests {
             second,
             cache.path(),
             Some(&first_lock),
-            &UnusedAwsCredentialProvisioner,
             &mut crate::WasmLoadNoticeSink::new(move |_| {}),
         )
         .await;
@@ -4937,51 +4652,6 @@ pub(super) mod tests {
                 carina_provider_resolver::EgressConsentError::DeclarationMismatch
             ))
         ));
-    }
-
-    #[tokio::test]
-    async fn aws_runtime_without_credential_import_stops_before_provisioning() {
-        let declaration_json = serde_json::json!({
-            "version": 1,
-            "hosts": [],
-        })
-        .to_string();
-        let mut component = EncoderComponent::new();
-        component.section(&CustomSection {
-            name: Cow::Borrowed("carina:egress"),
-            data: Cow::Owned(declaration_json.into_bytes()),
-        });
-        let load = VerifiedLoad::for_test(
-            component.finish(),
-            ProviderLoadIdentity::for_test("aws", ProviderTrustClass::Aws),
-        );
-        let declaration = VerifiedEgressDeclaration::read(&load).unwrap();
-        let locked = test_explicit_egress(&declaration);
-        let cache = tempfile::tempdir().unwrap();
-
-        let result = WasmProviderFactory::from_bytes_with_cache_dir_and_egress(
-            load,
-            cache.path(),
-            Some(&locked),
-            &FailingAwsCredentialProvisioner,
-            &mut crate::WasmLoadNoticeSink::new(move |_| {}),
-        )
-        .await;
-
-        assert!(matches!(
-            result,
-            Err(WasmProviderLoadError::AwsCredentialsImportMissing)
-        ));
-    }
-
-    #[test]
-    fn aws_credential_load_error_is_a_terminal_diagnostic() {
-        let error = WasmProviderLoadError::AwsCredentials(AwsCredentialError::NotFound(
-            "credential diagnostic".to_string(),
-        ));
-
-        assert_eq!(error.to_string(), "credential diagnostic");
-        assert!(std::error::Error::source(&error).is_none());
     }
 
     async fn rebuildable_state_test_factory() -> Option<WasmProviderFactory> {
@@ -5008,7 +4678,6 @@ pub(super) mod tests {
                 load,
                 &cache,
                 Some(&locked),
-                &UnusedAwsCredentialProvisioner,
                 &mut crate::WasmLoadNoticeSink::new(move |notice| match notice {
                     WasmLoadNotice::ValidationRebuilt(_) => {
                         log::warn!(target: "carina_plugin_host::wasm_factory", "{notice}")
@@ -5376,14 +5045,6 @@ pub(super) mod tests {
                     "delete is not used by this fixture",
                 ))
             })
-        }
-
-        fn required_permissions(
-            &self,
-            _id: &ResourceId,
-            _op: PlanOp,
-        ) -> ProviderResult<Vec<String>> {
-            Ok(Vec::new())
         }
     }
 
@@ -6461,7 +6122,6 @@ pub(super) mod tests {
     fn shared_trap_mapper_preserves_typed_egress_denial_without_timeout_or_generic_wording() {
         let denial = EgressDenied::new(
             local_provider_label("mock_http"),
-            Some(ProviderKind::Untrusted),
             "169.254.169.254".to_string(),
             DestinationDenied::MetadataWithheld(IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254))),
         );
@@ -6524,25 +6184,23 @@ pub(super) mod tests {
             .into_iter()
             .map(|name| workspace_root.join("target/wasm32-wasip2/debug").join(name))
             .find(|path| path.exists());
-        let Some(wasm_path) = wasm_path else {
-            eprintln!(
-                "SKIP: WASM binary not found. Build with: cargo build -p \
-                 carina-provider-mock --target wasm32-wasip2"
-            );
-            return;
-        };
+        let wasm_path =
+            wasm_path.expect("mock WASM fixture must be built before running this test");
 
         let wasm_bytes = std::fs::read(wasm_path).expect("read mock WASM provider");
         let error = match WasmProviderFactory::new_uncached(
             &wasm_bytes,
-            ProviderLoadIdentity::for_test("aws", ProviderTrustClass::Untrusted),
-            &UnusedAwsCredentialProvisioner,
+            ProviderLoadIdentity::for_test("aws"),
         )
         .await
         {
             Ok(_) => panic!("a guest-reported name must not override the configured name"),
             Err(error) => error,
         };
+        assert_eq!(
+            error.to_string(),
+            "configured provider name 'aws' does not match artifact-reported name 'mock'"
+        );
         match error {
             WasmProviderLoadError::ProviderNameMismatch {
                 configured,
@@ -6571,13 +6229,9 @@ pub(super) mod tests {
         };
 
         let wasm_bytes = std::fs::read(wasm_path).expect("read mock WASM provider");
-        let factory = WasmProviderFactory::new_uncached(
-            &wasm_bytes,
-            test_load_identity("mock"),
-            &UnusedAwsCredentialProvisioner,
-        )
-        .await
-        .expect("mock WASM provider should load");
+        let factory = WasmProviderFactory::new_uncached(&wasm_bytes, test_load_identity("mock"))
+            .await
+            .expect("mock WASM provider should load");
         let instance = factory
             .get_or_create_shared_instance(None, &empty_ready_config(&factory))
             .await
@@ -6963,7 +6617,7 @@ pub(super) mod tests {
             let _call = stderr.begin_call(&session);
             let mut hooks = AllowListHttpHooks::with_resolver(
                 local_provider_label("mock_http"),
-                amazonaws_network(ProviderKind::Untrusted),
+                amazonaws_network(),
                 Arc::new(StubResolver {
                     addresses: HashMap::from([("service.amazonaws.com".into(), Vec::new())]),
                 }),
@@ -7278,154 +6932,47 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn aws_partition_contains_region_but_no_credential_inputs() {
-        let capabilities = aws_capabilities();
-        let keys = env_keys_for_capabilities(Some(&capabilities));
-        assert!(keys.contains(&"AWS_REGION"));
-        assert!(keys.contains(&"AWS_DEFAULT_REGION"));
-        assert!(keys.contains(&"AWS_ENDPOINT_URL"));
-        for credential_input in [
-            "AWS_ACCESS_KEY_ID",
-            "AWS_SECRET_ACCESS_KEY",
-            "AWS_SESSION_TOKEN",
-            "AWS_EC2_METADATA_DISABLED",
-            "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
-            "AWS_CONTAINER_CREDENTIALS_FULL_URI",
-        ] {
-            assert!(
-                !keys.contains(&credential_input),
-                "{credential_input} leaked into the AWS guest"
-            );
-        }
-    }
-
-    #[test]
-    fn aws_credentials_debug_redacts_secret_material() {
-        let credentials = AwsCredentials::new(
-            "AKIAEXAMPLE",
-            "secret-debug-sentinel",
-            Some("session-debug-sentinel".to_string()),
-            None,
-        );
-
-        let rendered = format!("{credentials:?}");
-        assert!(!rendered.contains("AKIAEXAMPLE"));
-        assert!(!rendered.contains("secret-debug-sentinel"));
-        assert!(!rendered.contains("session-debug-sentinel"));
-    }
-
-    #[tokio::test]
-    async fn schema_only_credential_stub_returns_the_pinned_typed_error() {
-        let config = wasmtime::Config::new();
-        let engine = Engine::new(&config).expect("test engine should be valid");
-        let mut store = GuestStore::new(
-            &engine,
-            local_provider_label("schema-only-aws"),
-            GuestNetwork::SchemaOnly,
-            None,
-            build_store_limits(),
-            GuestCallBudget::PRODUCTION,
-        );
-
-        let result = store
-            .call(|store| {
-                <HostState as version_checked_bindings::aws_credentials::Host>::current_credentials(
-                    store.data_mut(),
-                )
-            })
-            .await
-            .expect("the schema-only credential import must fail promptly");
-
-        assert!(matches!(
-            result,
-            Err(version_checked_bindings::aws_credentials::AwsCredentialError::ProviderFailed(
-                ref message
-            )) if message == "credentials are not available while loading schemas"
-        ));
-    }
-
-    #[test]
     fn test_shared_vars_reach_every_kind_without_host_trace_configuration() {
-        // Provider-agnostic utility vars reach every guest, including
-        // the kind-less (info/schemas) instance.
-        for capabilities in [
-            Some(aws_capabilities()),
-            Some(RuntimeCapabilities::Untrusted),
-            None,
-        ] {
-            let keys = env_keys_for_capabilities(capabilities.as_ref());
-            assert!(keys.contains(&"HOME"), "HOME missing for {capabilities:?}");
-            assert!(
-                keys.contains(&"RUST_LOG"),
-                "RUST_LOG missing for {capabilities:?}"
-            );
-            assert!(
-                !keys.contains(&"CARINA_WASI_HTTP_TRACE"),
-                "host-only CARINA_WASI_HTTP_TRACE reached {capabilities:?}"
-            );
-        }
+        let keys = guest_env_keys();
+        assert!(keys.contains("HOME"));
+        assert!(keys.contains("RUST_LOG"));
+        assert!(!keys.contains("CARINA_WASI_HTTP_TRACE"));
     }
 
     #[test]
     fn service_secrets_never_enter_guest_environment() {
-        for capabilities in [
-            Some(aws_capabilities()),
-            Some(RuntimeCapabilities::Untrusted),
-            None,
+        let keys = guest_env_keys();
+        for name in [
+            "GITHUB_TOKEN",
+            "ACME_TOKEN",
+            "ACME_TOKEN_FALLBACK",
+            "OPT_TOKEN",
         ] {
-            let keys = env_keys_for_capabilities(capabilities.as_ref());
-            for secret in [
-                "GITHUB_TOKEN",
-                "ACME_TOKEN",
-                "ACME_TOKEN_FALLBACK",
-                "OPT_TOKEN",
-            ] {
-                assert!(!keys.contains(&secret), "{secret} reached {capabilities:?}");
-            }
+            assert!(!keys.contains(name), "{name} reached the guest");
         }
     }
 
     #[test]
     fn test_aws_creds_never_reach_generic_guest() {
-        // AWS credentials must not enter a generic service guest.
-        let generic = env_keys_for_capabilities(Some(&RuntimeCapabilities::Untrusted));
-        assert!(!generic.contains(&"AWS_ACCESS_KEY_ID"));
-        assert!(!generic.contains(&"AWS_SECRET_ACCESS_KEY"));
-        assert!(!generic.contains(&"AWS_SESSION_TOKEN"));
-    }
-
-    #[test]
-    fn test_no_partition_leaks_sensitive_unrelated_vars() {
-        // Common sensitive/unrelated variables are in NO partition.
-        for capabilities in [
-            Some(aws_capabilities()),
-            Some(RuntimeCapabilities::Untrusted),
-            None,
+        let keys = guest_env_keys();
+        for name in [
+            "AWS_REGION",
+            "AWS_DEFAULT_REGION",
+            "AWS_ENDPOINT_URL",
+            "AWS_ACCESS_KEY_ID",
+            "AWS_SECRET_ACCESS_KEY",
+            "AWS_SESSION_TOKEN",
         ] {
-            let keys = env_keys_for_capabilities(capabilities.as_ref());
-            for forbidden in ["PATH", "SHELL", "USER", "SSH_AUTH_SOCK", "DATABASE_URL"] {
-                assert!(
-                    !keys.contains(&forbidden),
-                    "{forbidden} leaked into {capabilities:?} partition"
-                );
-            }
+            assert!(!keys.contains(name), "{name} reached the guest");
         }
     }
 
     #[test]
-    fn untrusted_identity_gets_no_credential_or_metadata_partition() {
-        // An untrusted source receives only the shared group and no metadata
-        // endpoint access, even when its configured name is "aws".
-        let configured = ConfiguredProvider::for_test(ProviderLoadIdentity::for_test(
-            "aws",
-            ProviderTrustClass::Untrusted,
-        ));
-        assert_eq!(configured.kind, ProviderKind::Untrusted);
-        let capabilities = RuntimeCapabilities::Untrusted;
-        let keys = env_keys_for_capabilities(Some(&capabilities));
-        assert!(keys.contains(&"HOME"));
-        assert!(!keys.contains(&"AWS_ACCESS_KEY_ID"));
-        assert!(!keys.contains(&"GITHUB_TOKEN"));
+    fn test_no_partition_leaks_sensitive_unrelated_vars() {
+        let keys = guest_env_keys();
+        for name in ["PATH", "SHELL", "USER", "SSH_AUTH_SOCK", "DATABASE_URL"] {
+            assert!(!keys.contains(name), "{name} reached the guest");
+        }
     }
 
     #[test]
@@ -7505,29 +7052,12 @@ pub(super) mod tests {
         assert!(std::error::Error::source(&error).is_some());
     }
 
-    #[test]
-    fn provider_kind_comes_from_resolver_trust_identity() {
-        let kind = |configured_name: &str, class| {
-            ConfiguredProvider::for_test(ProviderLoadIdentity::for_test(configured_name, class))
-                .kind
-        };
-
-        assert_eq!(kind("renamed", ProviderTrustClass::Aws), ProviderKind::Aws);
-        assert_eq!(
-            kind("aws", ProviderTrustClass::Untrusted),
-            ProviderKind::Untrusted
-        );
-    }
-
-    #[test]
-    fn initialized_instance_wasi_ctx_uses_runtime_capabilities() {
+    fn guest_env_keys() -> HashSet<String> {
         use wasmtime_wasi::p2::bindings::cli::environment::Host as _;
-
         struct TestWasiState {
             ctx: WasiCtx,
             table: ResourceTable,
         }
-
         impl WasiView for TestWasiState {
             fn ctx(&mut self) -> WasiCtxView<'_> {
                 WasiCtxView {
@@ -7536,89 +7066,113 @@ pub(super) mod tests {
                 }
             }
         }
-
-        fn guest_env_keys(capabilities: &RuntimeCapabilities) -> HashSet<String> {
-            let ctx = build_sandboxed_wasi_ctx_for_capabilities(Some(capabilities), |_| {
-                Some("test-value".to_string())
-            });
-            let mut state = TestWasiState {
-                ctx,
-                table: ResourceTable::new(),
-            };
-            state
-                .cli()
-                .get_environment()
-                .unwrap()
-                .into_iter()
-                .map(|(key, _value)| key)
-                .collect()
-        }
-
-        let aws = aws_capabilities();
-        let untrusted = RuntimeCapabilities::Untrusted;
-
-        assert!(guest_env_keys(&aws).contains("AWS_REGION"));
-        assert!(!guest_env_keys(&aws).contains("AWS_ACCESS_KEY_ID"));
-        assert!(!guest_env_keys(&untrusted).contains("AWS_ACCESS_KEY_ID"));
+        let ctx = build_sandboxed_wasi_ctx_with_env(|_| Some("test-value".into()));
+        let mut state = TestWasiState {
+            ctx,
+            table: ResourceTable::new(),
+        };
+        state
+            .cli()
+            .get_environment()
+            .unwrap()
+            .into_iter()
+            .map(|(key, _)| key)
+            .collect()
     }
 
     #[test]
-    fn test_other_kind_has_empty_credential_partition() {
-        // The fail-closed kind carries no credentials — only the shared
-        // group reaches it (asserted via env_keys_for_capabilities above).
-        assert!(
-            RuntimeCapabilities::Untrusted
-                .environment_variables()
-                .is_empty()
-        );
-        assert_eq!(
-            RuntimeCapabilities::Untrusted.private_address_policy(),
-            PrivateAddressPolicy::Deny
-        );
-        assert_eq!(
-            aws_capabilities().private_address_policy(),
-            PrivateAddressPolicy::Allow
-        );
+    fn initialized_instance_guest_environment_contains_only_home_and_rust_log() {
+        const CHILD: &str = "CARINA_GUEST_ENVIRONMENT_PROBE";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    std::thread::current().name().unwrap(),
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env("RUST_LOG", "guest-log-canary")
+                .env("AWS_REGION", "guest-region-canary")
+                .env("AWS_DEFAULT_REGION", "guest-default-region-canary")
+                .env("AWS_ENDPOINT_URL", "https://guest-endpoint.invalid")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        use wasmtime_wasi::cli::WasiCliView as _;
+        use wasmtime_wasi::p2::bindings::cli::environment::Host as _;
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let engine = WasmProviderFactory::create_engine().unwrap();
+            for (label, network) in [
+                (
+                    remote_provider_label("myaws", "carina-rs/aws"),
+                    test_network(&[]),
+                ),
+                (local_provider_label("mock"), test_network(&[])),
+                (
+                    local_provider_label("schema-only"),
+                    GuestNetwork::SchemaOnly,
+                ),
+            ] {
+                let source = label.source.to_string();
+                let mut store = GuestStore::new(
+                    &engine,
+                    label,
+                    network,
+                    None,
+                    build_store_limits(),
+                    GuestCallBudget::PRODUCTION,
+                );
+                let keys: HashSet<String> = store
+                    .call(|store| async move {
+                        store
+                            .data_mut()
+                            .cli()
+                            .get_environment()
+                            .unwrap()
+                            .into_iter()
+                            .map(|(key, _)| key)
+                            .collect()
+                    })
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    keys,
+                    HashSet::from(["HOME".into(), "RUST_LOG".into()]),
+                    "source {source}"
+                );
+            }
+        });
     }
 
     #[test]
     fn imds_disable_var_is_never_exposed_to_guests() {
-        for capabilities in [
-            Some(aws_capabilities()),
-            Some(RuntimeCapabilities::Untrusted),
-            None,
-        ] {
-            assert!(
-                !env_keys_for_capabilities(capabilities.as_ref())
-                    .contains(&"AWS_EC2_METADATA_DISABLED")
-            );
-        }
+        assert!(!guest_env_keys().contains("AWS_EC2_METADATA_DISABLED"));
     }
 
     #[test]
     fn test_build_sandboxed_wasi_ctx_does_not_panic() {
-        // Verify that building the sandboxed context succeeds even when
-        // allowlisted variables are not set in the environment.
-        // This confirms the `if let Ok(val)` guard handles missing vars.
-        let capabilities = aws_capabilities();
-        let _ctx = build_sandboxed_wasi_ctx(Some(&capabilities));
-        let _ctx_none = build_sandboxed_wasi_ctx(None);
+        let _ = build_sandboxed_wasi_ctx_with_env(|_| None);
     }
 
     #[test]
     fn provider_kind_does_not_grant_amazonaws_egress() {
-        for kind in [ProviderKind::Aws, ProviderKind::Untrusted] {
-            let network = test_network(kind, &[]);
-            assert!(
-                check_host(&network, "sts.amazonaws.com").is_err(),
-                "{kind:?} reached an undeclared amazonaws.com host"
-            );
-        }
+        let network = test_network(&[]);
+        assert!(
+            check_host(&network, "sts.amazonaws.com").is_err(),
+            "provider reached an undeclared amazonaws.com host"
+        );
     }
 
     #[test]
     fn consented_egress_permits_amazonaws_com() {
-        let network = amazonaws_network(ProviderKind::Untrusted);
+        let network = amazonaws_network();
         assert!(check_host(&network, "s3.amazonaws.com").is_ok());
         assert!(check_host(&network, "ec2.us-east-1.amazonaws.com").is_ok());
         assert!(check_host(&network, "sts.amazonaws.com").is_ok());
@@ -7627,7 +7181,7 @@ pub(super) mod tests {
 
     #[test]
     fn consented_egress_permits_amazonaws_com_cn() {
-        let network = amazonaws_network(ProviderKind::Untrusted);
+        let network = amazonaws_network();
         assert!(check_host(&network, "s3.amazonaws.com.cn").is_ok());
         assert!(check_host(&network, "ec2.cn-north-1.amazonaws.com.cn").is_ok());
         assert!(check_host(&network, "sts.cn-northwest-1.amazonaws.com.cn").is_ok());
@@ -7635,7 +7189,7 @@ pub(super) mod tests {
 
     #[test]
     fn test_http_allowlist_permits_with_port() {
-        let network = amazonaws_network(ProviderKind::Untrusted);
+        let network = amazonaws_network();
         let standard: hyper::Uri = "https://s3.amazonaws.com:443/".parse().unwrap();
         let china: hyper::Uri = "https://ec2.cn-north-1.amazonaws.com.cn:443/"
             .parse()
@@ -7674,7 +7228,7 @@ pub(super) mod tests {
 
     #[test]
     fn test_http_allowlist_blocks_other_hosts() {
-        let network = amazonaws_network(ProviderKind::Untrusted);
+        let network = amazonaws_network();
         assert!(check_host(&network, "evil.example.com").is_err());
         assert!(check_host(&network, "attacker.io").is_err());
         assert!(check_host(&network, "localhost").is_err());
@@ -7689,7 +7243,7 @@ pub(super) mod tests {
 
     #[test]
     fn request_policy_rejects_noncanonical_ip_literals() {
-        let network = amazonaws_network(ProviderKind::Untrusted);
+        let network = amazonaws_network();
         for host in ["127.1", "2130706433", "0x7f.1", "0177.0.0.1"] {
             assert!(check_host(&network, host).is_err(), "allowed {host}");
         }
@@ -7697,12 +7251,12 @@ pub(super) mod tests {
 
     #[test]
     fn request_policy_rejects_non_ldh_hostnames() {
-        let unrelated = amazonaws_network(ProviderKind::Untrusted);
+        let unrelated = amazonaws_network();
         for host in ["a_b.com", "x\"y.com", "host:443", "-a.com", "a-.com"] {
             assert!(check_host(&unrelated, host).is_err(), "allowed {host}");
         }
 
-        let network = test_network(ProviderKind::Untrusted, &["**.example.com"]);
+        let network = test_network(&["**.example.com"]);
         for host in [
             "a_b.example.com",
             "x\"y.example.com",
@@ -7713,13 +7267,13 @@ pub(super) mod tests {
             assert!(check_host(&network, host).is_err(), "allowed {host}");
         }
         assert!(check_host(&network, "a-b.example.com").is_ok());
-        let exact = test_network(ProviderKind::Untrusted, &["a-b.com"]);
+        let exact = test_network(&["a-b.com"]);
         assert!(check_host(&exact, "a-b.com").is_ok());
     }
 
     #[test]
     fn metadata_denials_have_a_distinct_variant_before_and_after_resolution() {
-        let network = amazonaws_network(ProviderKind::Untrusted);
+        let network = amazonaws_network();
         let metadata = IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254));
         let literal_denial = match check_host(&network, "169.254.169.254") {
             Ok(_) => panic!("an untrusted provider must not reach an IP-literal metadata host"),
@@ -7759,7 +7313,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn metadata_denial_never_offers_a_local_aws_grant() {
+    fn metadata_denial_display_identifies_local_provider() {
         let error = EgressDenied::new(
             Arc::new(ProviderLabel {
                 name: "mock_http".to_string(),
@@ -7769,7 +7323,6 @@ pub(super) mod tests {
                     carina_core::paths::DisplayPath::new("mock_http.wasm").unwrap(),
                 ),
             }),
-            Some(ProviderKind::Untrusted),
             "169.254.169.254".to_string(),
             DestinationDenied::MetadataWithheld(IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254))),
         );
@@ -7780,16 +7333,13 @@ pub(super) mod tests {
              169.254.169.254 was denied: instance-metadata address 169.254.169.254 is withheld \
              from every provider"
         );
-        assert!(!error.to_string().contains("--trust-local-provider"));
-        assert!(!error.to_string().contains("CARINA_TRUST_LOCAL_PROVIDER"));
         assert!(!error.to_string().contains('\n'));
     }
 
     #[test]
-    fn metadata_denial_for_remote_provider_has_no_trust_hint() {
+    fn metadata_denial_display_identifies_remote_provider() {
         let error = EgressDenied::new(
             remote_provider_label("widget", "github.com/example/provider-widget"),
-            Some(ProviderKind::Untrusted),
             "169.254.169.254".to_string(),
             DestinationDenied::MetadataWithheld(IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254))),
         );
@@ -7800,17 +7350,14 @@ pub(super) mod tests {
             "provider 'widget' (github.com/example/provider-widget) request to 169.254.169.254 was \
              denied: instance-metadata address 169.254.169.254 is withheld from every provider"
         );
-        assert!(!rendered.contains("--trust-local-provider"));
-        assert!(!rendered.contains("CARINA_TRUST_LOCAL_PROVIDER"));
         assert!(!rendered.contains('\n'));
     }
 
     #[test]
-    fn egress_denied_display_does_not_offer_aws_grant_for_other_cloud_metadata() {
+    fn metadata_denial_display_identifies_other_cloud_metadata() {
         let address = IpAddr::V4(Ipv4Addr::new(100, 100, 100, 200));
         let rendered = EgressDenied::new(
             local_provider_label("widget"),
-            Some(ProviderKind::Untrusted),
             address.to_string(),
             DestinationDenied::MetadataWithheld(address),
         )
@@ -7822,7 +7369,97 @@ pub(super) mod tests {
             ),
             "{rendered}"
         );
-        assert!(!rendered.contains("--trust-local-provider"), "{rendered}");
+    }
+
+    #[test]
+    fn private_address_denial_ranges_match_classification() {
+        let ranges = [
+            "10.0.0.0/8",
+            "172.16.0.0/12",
+            "192.168.0.0/16",
+            "100.64.0.0/10",
+            "fc00::/7",
+        ];
+        for range in ranges {
+            let (first_address, _) = range.split_once('/').unwrap();
+            assert_eq!(
+                ResolvedAddressClass::classify(first_address.parse().unwrap()),
+                ResolvedAddressClass::Private,
+                "first address of {range}"
+            );
+        }
+
+        let rendered =
+            DestinationDenied::PrivateAddressDenied("10.0.0.0".parse().unwrap()).to_string();
+        let (_, ranges_text) = rendered.split_once("private ranges: ").unwrap();
+        let (ranges_text, _) = ranges_text.split_once(").").unwrap();
+        assert_eq!(ranges_text.split(", ").collect::<Vec<_>>(), ranges);
+    }
+
+    #[test]
+    fn private_address_denial_display_ipv4() {
+        let address = "10.0.0.5".parse().unwrap();
+        let rendered = EgressDenied::new(
+            remote_provider_label("widget", "example/widget"),
+            "api.example.com".into(),
+            DestinationDenied::PrivateAddressDenied(address),
+        )
+        .to_string();
+        assert_eq!(
+            rendered,
+            "provider 'widget' (example/widget) request to api.example.com was denied: the destination host resolved to a private address (10.0.0.5; private ranges: 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10, fc00::/7). This happens when a private DNS zone answers for the service's host name, for example a service endpoint inside a private network."
+        );
+    }
+
+    #[test]
+    fn private_address_denial_display_ipv6() {
+        let address = "fd12::1".parse().unwrap();
+        let rendered = EgressDenied::new(
+            remote_provider_label("widget", "example/widget"),
+            "api.example.com".into(),
+            DestinationDenied::PrivateAddressDenied(address),
+        )
+        .to_string();
+        assert_eq!(
+            rendered,
+            "provider 'widget' (example/widget) request to api.example.com was denied: the destination host resolved to a private address (fd12::1; private ranges: 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10, fc00::/7). This happens when a private DNS zone answers for the service's host name, for example a service endpoint inside a private network."
+        );
+    }
+
+    #[test]
+    fn private_addresses_are_denied_for_local_and_remote_providers() {
+        for label in [
+            local_provider_label("widget"),
+            remote_provider_label("widget", "example/widget"),
+        ] {
+            for address in [
+                "10.0.0.5",
+                "172.16.0.1",
+                "192.168.0.1",
+                "100.64.0.1",
+                "fd12::1",
+            ] {
+                let address = address.parse().unwrap();
+                let network = test_network(&["api.example.com"]);
+                let reason = check_destination(
+                    &network,
+                    "api.example.com",
+                    &[SocketAddr::new(address, 443)],
+                )
+                .err()
+                .expect("a private address must be denied");
+                assert_eq!(
+                    reason,
+                    DestinationDenied::PrivateAddressDenied(address),
+                    "{}",
+                    label.source
+                );
+                let rendered =
+                    EgressDenied::new(Arc::clone(&label), "api.example.com".into(), reason)
+                        .to_string();
+                assert!(rendered.contains(&format!("provider 'widget' ({})", label.source)));
+            }
+        }
     }
 
     #[test]
@@ -7849,7 +7486,7 @@ pub(super) mod tests {
             ),
             (
                 DestinationDenied::PrivateAddressDenied(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5))),
-                "private resolved address 10.0.0.5 is not available to this provider",
+                "the destination host resolved to a private address (10.0.0.5; private ranges: 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10, fc00::/7). This happens when a private DNS zone answers for the service's host name, for example a service endpoint inside a private network.",
             ),
             (
                 DestinationDenied::MetadataWithheld(IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254))),
@@ -7860,7 +7497,6 @@ pub(super) mod tests {
         for (reason, expected_reason) in cases {
             let rendered = EgressDenied::new(
                 Arc::clone(&label),
-                Some(ProviderKind::Aws),
                 "service.amazonaws.com".to_string(),
                 reason,
             )
@@ -7877,7 +7513,6 @@ pub(super) mod tests {
 
         let validation_instance = EgressDenied::new(
             remote_provider_label("awscc", "carina-rs/awscc"),
-            None,
             "example.invalid".to_string(),
             DestinationDenied::HostNotAllowed,
         )
@@ -7889,17 +7524,9 @@ pub(super) mod tests {
         );
     }
 
-    fn vet_address(
-        kind: ProviderKind,
-        address: IpAddr,
-    ) -> Result<VettedDestination, DestinationDenied> {
-        let capabilities = match kind {
-            ProviderKind::Aws => aws_capabilities(),
-            ProviderKind::Untrusted => RuntimeCapabilities::Untrusted,
-        };
+    fn vet_address(address: IpAddr) -> Result<VettedDestination, DestinationDenied> {
         vet_resolved_destination(
             AllowedHost {
-                private_address_policy: Some(capabilities.private_address_policy()),
                 host: "x.amazonaws.com".to_string(),
             },
             SocketAddr::new(address, 443),
@@ -7916,13 +7543,11 @@ pub(super) mod tests {
                 "169.254.169.254".parse().unwrap(),
                 ResolvedAddressClass::Metadata,
                 false,
-                false,
             ),
             (
                 "AWS metadata v6",
                 "fd00:ec2::254".parse().unwrap(),
                 ResolvedAddressClass::Metadata,
-                false,
                 false,
             ),
             (
@@ -7930,13 +7555,11 @@ pub(super) mod tests {
                 "100.100.100.200".parse().unwrap(),
                 ResolvedAddressClass::Metadata,
                 false,
-                false,
             ),
             (
                 "Azure metadata",
                 "168.63.129.16".parse().unwrap(),
                 ResolvedAddressClass::Metadata,
-                false,
                 false,
             ),
             (
@@ -7944,13 +7567,11 @@ pub(super) mod tests {
                 "127.0.0.1".parse().unwrap(),
                 ResolvedAddressClass::Loopback,
                 false,
-                false,
             ),
             (
                 "loopback v6",
                 "::1".parse().unwrap(),
                 ResolvedAddressClass::Loopback,
-                false,
                 false,
             ),
             (
@@ -7958,13 +7579,11 @@ pub(super) mod tests {
                 "0.0.0.0".parse().unwrap(),
                 ResolvedAddressClass::Unspecified,
                 false,
-                false,
             ),
             (
                 "unspecified v6",
                 "::".parse().unwrap(),
                 ResolvedAddressClass::Unspecified,
-                false,
                 false,
             ),
             (
@@ -7972,27 +7591,23 @@ pub(super) mod tests {
                 "169.254.1.1".parse().unwrap(),
                 ResolvedAddressClass::LinkLocal,
                 false,
-                false,
             ),
             (
                 "link-local v6",
                 "fe80::1".parse().unwrap(),
                 ResolvedAddressClass::LinkLocal,
                 false,
-                false,
             ),
             (
                 "private v4",
                 "10.0.0.1".parse().unwrap(),
                 ResolvedAddressClass::Private,
-                true,
                 false,
             ),
             (
                 "private v6",
                 "fd12::1".parse().unwrap(),
                 ResolvedAddressClass::Private,
-                true,
                 false,
             ),
             (
@@ -8000,20 +7615,17 @@ pub(super) mod tests {
                 "203.0.113.10".parse().unwrap(),
                 ResolvedAddressClass::Public,
                 true,
-                true,
             ),
             (
                 "public v6",
                 "2001:db8::1".parse().unwrap(),
                 ResolvedAddressClass::Public,
                 true,
-                true,
             ),
             (
                 "IPv4-mapped private",
                 "::ffff:10.0.0.1".parse().unwrap(),
                 ResolvedAddressClass::Private,
-                true,
                 false,
             ),
             (
@@ -8021,20 +7633,17 @@ pub(super) mod tests {
                 "::ffff:127.0.0.1".parse().unwrap(),
                 ResolvedAddressClass::Loopback,
                 false,
-                false,
             ),
             (
                 "IPv4-mapped AWS metadata",
                 "::ffff:169.254.169.254".parse().unwrap(),
                 ResolvedAddressClass::Metadata,
                 false,
-                false,
             ),
             (
                 "NAT64 private",
                 "64:ff9b::a00:1".parse().unwrap(),
                 ResolvedAddressClass::Private,
-                true,
                 false,
             ),
             (
@@ -8042,20 +7651,17 @@ pub(super) mod tests {
                 "64:ff9b::a9fe:a9fe".parse().unwrap(),
                 ResolvedAddressClass::Metadata,
                 false,
-                false,
             ),
             (
                 "local-use NAT64 AWS metadata",
                 "64:ff9b:1::a9fe:a9fe".parse().unwrap(),
                 ResolvedAddressClass::Metadata,
                 false,
-                false,
             ),
             (
                 "RFC 1918 upper boundary",
                 "172.31.255.255".parse().unwrap(),
                 ResolvedAddressClass::Private,
-                true,
                 false,
             ),
             (
@@ -8063,99 +7669,72 @@ pub(super) mod tests {
                 "172.32.0.0".parse().unwrap(),
                 ResolvedAddressClass::Public,
                 true,
-                true,
             ),
             (
                 "outside CGNAT boundary",
                 "100.63.255.255".parse().unwrap(),
                 ResolvedAddressClass::Public,
                 true,
-                true,
             ),
             (
                 "CGNAT lower boundary",
                 "100.64.0.0".parse().unwrap(),
                 ResolvedAddressClass::Private,
-                true,
                 false,
             ),
         ];
 
-        for kind in [ProviderKind::Aws, ProviderKind::Untrusted] {
-            for (name, address, expected_class, aws_allowed, other_allowed) in cases {
-                let canonical = canonical_policy_address(address);
-                assert_eq!(
-                    ResolvedAddressClass::classify(canonical),
-                    expected_class,
-                    "wrong class for {name} ({address})"
-                );
-                let expected = if kind == ProviderKind::Aws {
-                    aws_allowed
-                } else {
-                    other_allowed
-                };
-                assert_eq!(
-                    vet_address(kind, address).is_ok(),
-                    expected,
-                    "wrong policy for {name} ({address}) and {kind:?}"
-                );
-            }
+        for (name, address, expected_class, allowed) in cases {
+            let canonical = canonical_policy_address(address);
+            assert_eq!(
+                ResolvedAddressClass::classify(canonical),
+                expected_class,
+                "wrong class for {name} ({address})"
+            );
+            assert_eq!(
+                vet_address(address).is_ok(),
+                allowed,
+                "wrong policy for {name} ({address})"
+            );
         }
     }
 
     #[test]
     fn ip_literal_policy_classifies_metadata_and_generically_denies_other_literals() {
-        for kind in [ProviderKind::Aws, ProviderKind::Untrusted] {
-            let network = amazonaws_network(kind);
-            for address in ["100.100.100.200", "168.63.129.16"] {
-                assert!(matches!(
-                    check_host(&network, address),
-                    Err(DestinationDenied::MetadataWithheld(_))
-                ));
-            }
-            for address in [
-                "127.0.0.1",
-                "0.0.0.0",
-                "169.254.1.1",
-                "10.0.0.1",
-                "203.0.113.10",
-                "[::1]",
-                "[::]",
-                "[fe80::1]",
-                "[fd12::1]",
-                "[2001:db8::1]",
-            ] {
-                assert!(matches!(
-                    check_host(&network, address),
-                    Err(DestinationDenied::HostNotAllowed)
-                ));
-            }
+        let network = amazonaws_network();
+        for address in ["100.100.100.200", "168.63.129.16"] {
+            assert!(matches!(
+                check_host(&network, address),
+                Err(DestinationDenied::MetadataWithheld(_))
+            ));
+        }
+        for address in [
+            "127.0.0.1",
+            "0.0.0.0",
+            "169.254.1.1",
+            "10.0.0.1",
+            "203.0.113.10",
+            "[::1]",
+            "[::]",
+            "[fe80::1]",
+            "[fd12::1]",
+            "[2001:db8::1]",
+        ] {
+            assert!(matches!(
+                check_host(&network, address),
+                Err(DestinationDenied::HostNotAllowed)
+            ));
         }
     }
 
     #[test]
-    fn mixed_public_and_private_resolution_is_denied_except_for_aws() {
+    fn mixed_public_and_private_resolution_is_denied_for_every_provider() {
         let public = SocketAddr::new("203.0.113.10".parse().unwrap(), 443);
         let private = SocketAddr::new("10.0.0.5".parse().unwrap(), 443);
-
         assert!(
-            check_destination(
-                &amazonaws_network(ProviderKind::Aws),
-                "x.amazonaws.com",
-                &[public, private],
-            )
-            .is_ok()
+            matches!(check_destination(&amazonaws_network(), "x.amazonaws.com", &[public, private]),
+            Err(DestinationDenied::PrivateAddressDenied(address)) if address == private.ip())
         );
-        let kind = ProviderKind::Untrusted;
-        assert!(matches!(
-            check_destination(
-                &amazonaws_network(kind),
-                "x.amazonaws.com",
-                &[public, private],
-            ),
-            Err(DestinationDenied::PrivateAddressDenied(address))
-                if address == private.ip()
-        ));
     }
 
     #[test]
@@ -8188,13 +7767,13 @@ pub(super) mod tests {
     #[test]
     fn normal_amazonaws_destination_is_allowed_for_every_consented_runtime_kind() {
         let public_address = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10)), 443);
-        for kind in [ProviderKind::Aws, ProviderKind::Untrusted] {
-            let network = amazonaws_network(kind);
-            assert!(
-                check_destination(&network, "x.amazonaws.com", &[public_address]).is_ok(),
-                "public AWS endpoint denied for {kind:?}"
-            );
-        }
+
+        let network = amazonaws_network();
+        assert!(
+            check_destination(&network, "x.amazonaws.com", &[public_address]).is_ok(),
+            "public AWS endpoint denied for provider"
+        );
+
         assert!(
             check_destination(
                 &GuestNetwork::SchemaOnly,
@@ -8205,7 +7784,7 @@ pub(super) mod tests {
         );
 
         let denied_link_local = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(169, 254, 1, 1)), 443);
-        let network = amazonaws_network(ProviderKind::Aws);
+        let network = amazonaws_network();
         assert!(
             check_destination(
                 &network,
@@ -8223,12 +7802,11 @@ pub(super) mod tests {
             .parse()
             .unwrap();
         assert_eq!(uri.host(), Some("[fd00:ec2::254]"));
-        for kind in [ProviderKind::Aws, ProviderKind::Untrusted] {
-            assert!(matches!(
-                check_host(&amazonaws_network(kind), uri.host().unwrap()),
-                Err(DestinationDenied::MetadataWithheld(_))
-            ));
-        }
+
+        assert!(matches!(
+            check_host(&amazonaws_network(), uri.host().unwrap()),
+            Err(DestinationDenied::MetadataWithheld(_))
+        ));
     }
 
     #[test]
@@ -8240,7 +7818,7 @@ pub(super) mod tests {
         ] {
             let mut hooks = AllowListHttpHooks::with_resolver(
                 local_provider_label("aws"),
-                amazonaws_network(ProviderKind::Aws),
+                amazonaws_network(),
                 Arc::new(CountingResolver {
                     calls: Arc::clone(&calls),
                 }),
@@ -8356,7 +7934,7 @@ pub(super) mod tests {
 
         let mut hooks = AllowListHttpHooks::with_resolver(
             local_provider_label("mock_http"),
-            test_network(ProviderKind::Untrusted, &[]),
+            test_network(&[]),
             Arc::new(StubResolver {
                 addresses: HashMap::new(),
             }),
@@ -8406,7 +7984,7 @@ pub(super) mod tests {
         };
         let mut hooks = AllowListHttpHooks::with_resolver(
             local_provider_label("mock_http"),
-            amazonaws_network(ProviderKind::Untrusted),
+            amazonaws_network(),
             Arc::new(resolver),
         );
         let request = hyper::Request::builder()
@@ -8439,7 +8017,7 @@ pub(super) mod tests {
         let destination = SocketAddr::from((Ipv4Addr::LOCALHOST, 4443));
         let mut hooks = AllowListHttpHooks::with_test_route(
             local_provider_label("mock_http"),
-            test_network(ProviderKind::Untrusted, &[]),
+            test_network(&[]),
             Some(HttpTestRoute::new(
                 "phase-test.invalid".to_string(),
                 destination,
@@ -8467,7 +8045,7 @@ pub(super) mod tests {
 
         let mut hooks = AllowListHttpHooks::with_resolver(
             local_provider_label("mock_http"),
-            amazonaws_network(ProviderKind::Untrusted),
+            amazonaws_network(),
             Arc::new(NeverResolver),
         );
         let request = hyper::Request::builder()
@@ -8502,7 +8080,7 @@ pub(super) mod tests {
 
         let mut hooks = AllowListHttpHooks::with_resolver(
             local_provider_label("mock_http"),
-            amazonaws_network(ProviderKind::Untrusted),
+            amazonaws_network(),
             Arc::new(StubResolver {
                 addresses: HashMap::new(),
             }),
@@ -8531,7 +8109,7 @@ pub(super) mod tests {
 
         let mut hooks = AllowListHttpHooks::with_resolver(
             local_provider_label("mock_http"),
-            amazonaws_network(ProviderKind::Untrusted),
+            amazonaws_network(),
             Arc::new(StubResolver {
                 addresses: HashMap::from([("service.amazonaws.com".to_string(), Vec::new())]),
             }),
@@ -8578,7 +8156,7 @@ pub(super) mod tests {
 
         let mut hooks = AllowListHttpHooks::with_test_route(
             local_provider_label("mock_http"),
-            amazonaws_network(ProviderKind::Untrusted),
+            amazonaws_network(),
             Some(HttpTestRoute::new(
                 "closed.amazonaws.com".to_string(),
                 closed_address,
@@ -8645,7 +8223,6 @@ pub(super) mod tests {
             };
         let destination = VettedDestination::from_http_test_route(
             AllowedHost {
-                private_address_policy: Some(PrivateAddressPolicy::Deny),
                 host: "phase-test.invalid".to_string(),
             },
             test_destination,
@@ -8687,7 +8264,7 @@ pub(super) mod tests {
 
         let mut hooks = AllowListHttpHooks::with_test_route(
             local_provider_label("mock_http"),
-            amazonaws_network(ProviderKind::Untrusted),
+            amazonaws_network(),
             Some(HttpTestRoute::new(
                 "redirector.amazonaws.com".to_string(),
                 server_address,
@@ -8744,11 +8321,7 @@ pub(super) mod tests {
 
         let follow_up: hyper::Uri = location.parse().unwrap();
         let resolver_calls = Arc::new(AtomicUsize::new(0));
-        for kind in [Some(ProviderKind::Aws), Some(ProviderKind::Untrusted), None] {
-            let network = match kind {
-                Some(kind) => test_network(kind, &[]),
-                None => GuestNetwork::SchemaOnly,
-            };
+        for network in [test_network(&[]), GuestNetwork::SchemaOnly] {
             let mut hooks = AllowListHttpHooks::with_resolver(
                 local_provider_label("redirect-test"),
                 network,
@@ -8778,7 +8351,7 @@ pub(super) mod tests {
                 .expect("the trap must retain the typed metadata denial");
             assert!(
                 matches!(denial.reason, DestinationDenied::MetadataWithheld(_)),
-                "follow-up metadata request returned the wrong denial for {kind:?}: {denial}"
+                "follow-up metadata request returned the wrong denial for provider: {denial}"
             );
         }
         assert_eq!(resolver_calls.load(Ordering::Relaxed), 0);
@@ -8913,7 +8486,7 @@ pub(super) mod tests {
             engine.clone(),
             &bytes,
             ConfiguredProvider::new(&load).unwrap(),
-            GuestNetworkRequest::SchemaOnly,
+            GuestNetwork::SchemaOnly,
             &mut WasmLoadNoticeSink::new(|_| {}),
         )
         .await
@@ -10145,13 +9718,9 @@ pub(super) mod tests {
         };
 
         let wasm_bytes = std::fs::read(wasm_path).expect("read mock WASM provider");
-        let factory = WasmProviderFactory::new_uncached(
-            &wasm_bytes,
-            test_load_identity("mock"),
-            &UnusedAwsCredentialProvisioner,
-        )
-        .await
-        .expect("mock WASM provider should load");
+        let factory = WasmProviderFactory::new_uncached(&wasm_bytes, test_load_identity("mock"))
+            .await
+            .expect("mock WASM provider should load");
         let instance = factory
             .get_or_create_shared_instance(None, &empty_ready_config(&factory))
             .await
@@ -10247,7 +9816,7 @@ pub(super) mod tests {
                 (export "info" (func $info))
                 (export "schemas" (func $schema))
                 (export "provider-config-attribute-types" (func $schema)))
-              (export "carina:provider/provider@0.4.0" (instance $provider)))
+              (export "carina:provider/provider@0.5.0" (instance $provider)))
         "#,
             length = info.len()
         );
@@ -10273,7 +9842,7 @@ pub(super) mod tests {
         };
         let text = text.to_string();
         assert!(text.contains("protocol version 28"), "{text}");
-        assert!(text.contains("29"), "{text}");
+        assert!(text.contains("30"), "{text}");
         assert!(!text.contains("trap"), "{text}");
     }
 

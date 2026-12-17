@@ -40,13 +40,6 @@ impl Provider for LateProvider {
     fn name(&self) -> &str {
         "stderr-test"
     }
-    fn required_permissions(
-        &self,
-        _: &carina_core::resource::ResourceId,
-        _: carina_core::effect::PlanOp,
-    ) -> ProviderResult<Vec<String>> {
-        Ok(Vec::new())
-    }
     fn read(
         &self,
         _: &carina_core::resource::ResourceId,

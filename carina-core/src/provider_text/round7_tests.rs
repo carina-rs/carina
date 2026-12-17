@@ -78,50 +78,6 @@ fn review_round7_stream_refreshes_only_changed_inventory_and_rechecks_tail() {
 }
 
 #[test]
-fn review_round7_required_permissions_enforce_exact_ascii_grammar() {
-    let secrets = RedactionSet::for_test(&["PermissionPrivate4305"]);
-    for action in [
-        "s3:GetObject",
-        "ec2:Describe*",
-        "service-123:A0*Z",
-        "a:*",
-        "S3:Get",
-    ] {
-        let permission = RequiredPermission::admit(action.into(), 0, &secrets).unwrap();
-        assert_eq!(permission.iam_action(), action);
-        assert_eq!(permission.to_string(), action);
-    }
-    for action in [
-        "",
-        "s3",
-        ":Get",
-        "s3:",
-        "s_3:Get",
-        "s3:Get:Object",
-        "s3:Get Object",
-        "s3:Get\nObject",
-        "s3:Get\rObject",
-        "s3:Get\tObject",
-        "s3:Get?",
-        "s3:Get_",
-        "s3:Get-",
-        "s3:Get/",
-        "s3:Geté",
-        "é:Get",
-        "s3:Get\0",
-    ] {
-        let error = RequiredPermission::admit(action.into(), 17, &secrets).unwrap_err();
-        assert_eq!(error.index(), 17);
-        assert_eq!(error.to_string(), "invalid required permission at index 17");
-    }
-    let permission =
-        RequiredPermission::admit("iam:PermissionPrivate4305".into(), 0, &secrets).unwrap();
-    assert_eq!(permission.to_string(), "iam:(secret)");
-    assert!(!format!("{permission:?}").contains("PermissionPrivate4305"));
-    assert_eq!(permission.iam_action(), "iam:PermissionPrivate4305");
-}
-
-#[test]
 fn review_round7_rebound_structured_resource_wire_retains_secrets() {
     let secrets = RedactionSet::for_test(&["wire-private"]);
     let original = ProviderError::api_error("public message")

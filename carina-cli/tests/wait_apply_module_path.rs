@@ -301,14 +301,6 @@ impl Provider for NoopProvider {
     ) -> BoxFuture<'_, ProviderResult<()>> {
         Box::pin(async move { Ok(()) })
     }
-
-    fn required_permissions(
-        &self,
-        _id: &carina_core::resource::ResourceId,
-        _op: carina_core::effect::PlanOp,
-    ) -> ProviderResult<Vec<String>> {
-        Ok(Vec::new())
-    }
 }
 
 fn fixture(name: &str) -> PathBuf {

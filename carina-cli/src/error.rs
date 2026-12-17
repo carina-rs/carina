@@ -759,48 +759,6 @@ impl std::error::Error for DestroyDependencyAnalysisError {
     }
 }
 
-/// Failure to resolve the run-scoped base credentials before starting an
-/// AWS-kind provider guest.
-#[derive(Clone, Debug)]
-pub struct AwsCredentialStartupError {
-    source: carina_plugin_host::AwsCredentialError,
-}
-
-impl AwsCredentialStartupError {
-    pub(crate) fn new(source: carina_plugin_host::AwsCredentialError) -> Self {
-        Self { source }
-    }
-
-    /// Returns the typed host credential-source failure.
-    pub fn credential_error(&self) -> &carina_plugin_host::AwsCredentialError {
-        &self.source
-    }
-}
-
-impl std::fmt::Display for AwsCredentialStartupError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            formatter,
-            "Failed to resolve AWS credentials: {}",
-            self.source
-        )?;
-        if matches!(
-            self.source,
-            carina_plugin_host::AwsCredentialError::NotFound(_)
-        ) {
-            formatter.write_str(
-                "\nSet AWS_PROFILE (and run `aws sso login` for SSO), or set \
-                 AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY (plus AWS_SESSION_TOKEN when needed).",
-            )?;
-        }
-        Ok(())
-    }
-}
-
-// Display is the terminal rendering surface because it adds the actionable
-// CLI hint. The typed source remains available through `credential_error()`.
-impl std::error::Error for AwsCredentialStartupError {}
-
 /// Additional diagnostics retain the typed primary error and embed its complete
 /// rendering in this terminal diagnostic.
 #[derive(Debug, thiserror::Error)]
@@ -1097,14 +1055,6 @@ pub enum AppError {
     #[error(transparent)]
     UserDirs(#[from] carina_core::UserDirsError),
 
-    /// An official provider artifact lacks usable user-owned verification.
-    #[error(transparent)]
-    UnverifiedOfficialProvider(#[from] carina_provider_resolver::UnverifiedOfficialProviderError),
-
-    /// A local provider privilege grant was malformed or unusable.
-    #[error(transparent)]
-    TrustedLocalGrant(#[from] carina_provider_resolver::GrantParseError),
-
     /// A runtime string was not a valid resource identity.
     #[error(transparent)]
     ResourceIdentity(#[from] carina_core::resource::ResourceIdentityError),
@@ -1248,10 +1198,6 @@ pub enum AppError {
     #[error(transparent)]
     Comparison(#[from] carina_core::differ::ComparisonError),
 
-    /// Host-side AWS credential resolution failed before a guest started.
-    #[error(transparent)]
-    AwsCredentials(#[from] AwsCredentialStartupError),
-
     /// A resource's initialized provider and owner schema could not be paired
     /// for type-aware comparison.
     #[error(transparent)]
@@ -1299,17 +1245,6 @@ pub enum AppError {
     SourceProviderKindMismatch {
         configured: String,
         loaded: carina_core::provider_text::DiagnosticText,
-        provider_source: String,
-    },
-
-    /// A source trusted for one provider identity was selected by an
-    /// incompatible provider block kind.
-    #[error(
-        "Provider block kind '{configured}' does not match trusted provider identity '{expected}' from source '{provider_source}'."
-    )]
-    SourceProviderTrustMismatch {
-        configured: String,
-        expected: String,
         provider_source: String,
     },
 
@@ -1836,8 +1771,6 @@ fn parse_failures_for_display(error: &AppError) -> Option<Vec<&carina_core::pars
         | AppError::DeferredForExpansion(_)
         | AppError::Init(_)
         | AppError::UserDirs(_)
-        | AppError::UnverifiedOfficialProvider(_)
-        | AppError::TrustedLocalGrant(_)
         | AppError::ResourceIdentity(_)
         | AppError::CompositionSourceIdentity(_)
         | AppError::PendingResourceIdentity(_)
@@ -1867,7 +1800,6 @@ fn parse_failures_for_display(error: &AppError) -> Option<Vec<&carina_core::pars
         | AppError::ReferencePreparation(_)
         | AppError::PlanComparison(_)
         | AppError::Comparison(_)
-        | AppError::AwsCredentials(_)
         | AppError::ComparisonResolution(_)
         | AppError::AnonymousIdentifierReconciliation(_)
         | AppError::ModuleConstraint(_)
@@ -1878,7 +1810,6 @@ fn parse_failures_for_display(error: &AppError) -> Option<Vec<&carina_core::pars
         | AppError::EnumCanonicalization(_)
         | AppError::ProviderConfigCanonicalization(_)
         | AppError::SourceProviderKindMismatch { .. }
-        | AppError::SourceProviderTrustMismatch { .. }
         | AppError::ProviderAttributeResolution(_)
         | AppError::ProviderInputResolution(_)
         | AppError::ProviderSecret(_)
@@ -2429,28 +2360,6 @@ mod tests {
             AppError::Backend(BackendError::Configuration(_))
         ));
         assert!(app_err.to_string().contains("missing bucket"));
-    }
-
-    #[test]
-    fn trusted_local_grant_error_preserves_canonicalize_source_chain() {
-        let grant_error = carina_provider_resolver::GrantParseError::Canonicalize {
-            value: "/missing/provider.wasm=aws".to_string(),
-            path: PathBuf::from("/missing/provider.wasm"),
-            source: std::io::Error::new(std::io::ErrorKind::NotFound, "missing provider"),
-        };
-        let app_error = AppError::from(grant_error);
-
-        let mut current: &(dyn std::error::Error + 'static) = &app_error;
-        let mut found_io_error = false;
-        while let Some(source) = current.source() {
-            if source.downcast_ref::<std::io::Error>().is_some() {
-                found_io_error = true;
-                break;
-            }
-            current = source;
-        }
-
-        assert!(found_io_error, "AppError dropped the canonicalize cause");
     }
 
     #[test]

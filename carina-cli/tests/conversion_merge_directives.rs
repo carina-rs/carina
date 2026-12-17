@@ -68,8 +68,7 @@ async fn conversion_and_directive_findings_share_one_exit_without_hiding_each_ot
 
         let home = tempfile::tempdir().unwrap();
         let dirs = UserDirs::under(home.path());
-        let builder: FactoryBuilder =
-            Arc::new(move |configs| build_factories(Ok(&dirs), configs, &Default::default()));
+        let builder: FactoryBuilder = Arc::new(move |configs| build_factories(Ok(&dirs), configs));
         let states = tokio::sync::RwLock::new(ProviderStates::new(EnvironmentSnapshot::empty()));
         reload_provider_states(directory.path(), &builder, Some(&install_prober()), &states).await;
         let doc = Document::new_with_path(

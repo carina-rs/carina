@@ -4,7 +4,7 @@ use std::ffi::OsStr;
 
 use carina_core::{EnvironmentSnapshot, parser::ProviderContext};
 use carina_lsp::Backend;
-use carina_lsp::factories::{build_factories, install_prober, trusted_local_grants_from_env};
+use carina_lsp::factories::{build_factories, install_prober};
 use tower_lsp::{LspService, Server};
 
 #[tokio::main]
@@ -52,12 +52,6 @@ async fn main() {
 
     #[expect(clippy::disallowed_methods)]
     let environment = EnvironmentSnapshot::capture_process();
-    let trusted_local_grants =
-        trusted_local_grants_from_env(environment.get("CARINA_TRUST_LOCAL_PROVIDER"), |error| {
-            log::error!("Ignoring invalid CARINA_TRUST_LOCAL_PROVIDER: {error}");
-        });
-    let trusted_local_grants = std::sync::Arc::new(trusted_local_grants);
-
     let stdin = tokio::io::stdin();
     let stdout = tokio::io::stdout();
 
@@ -66,14 +60,12 @@ async fn main() {
 
         // Pass factory builder callback — actual WASM loading happens asynchronously
         // after initialize, not during server construction.
-        let trusted_local_grants = std::sync::Arc::clone(&trusted_local_grants);
         let user_dirs = std::sync::Arc::clone(&user_dirs);
         let factory_builder: carina_lsp::backend::FactoryBuilder =
             std::sync::Arc::new(move |providers| {
                 build_factories(
                     user_dirs.as_ref().as_ref().map_err(String::as_str),
                     providers,
-                    &trusted_local_grants,
                 )
             });
 

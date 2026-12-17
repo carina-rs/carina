@@ -94,7 +94,7 @@ use std::path::Path;
 use std::path::PathBuf;
 
 use indexmap::IndexMap;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::time::Duration;
 
 use crate::output_style::{ColorMode, Colorize};
@@ -139,7 +139,7 @@ use carina_core::parser::{
 use carina_core::parser::{MovedAddresses, ParseWarning};
 use carina_core::plan::{Plan, PlanError, PlanErrorKind};
 use carina_core::provider::{
-    self as provider_mod, AppliedIdentifier, BoxFuture, HostError, HostNormalizer, HostProvider,
+    self as provider_mod, AppliedIdentifier, HostError, HostNormalizer, HostProvider,
     LiftedSavedAttrs, LoadedProviderSnapshot, NormalizerRouter, ProviderFactory,
     ProviderLoadedSchemaRegistry, ProviderRouter,
 };
@@ -245,39 +245,6 @@ pub(crate) fn resolve_fixture_upstream_inputs<
     })
     .map_err(AppError::ValueResolution)?;
     Ok(configs)
-}
-
-#[derive(Debug)]
-pub struct TrustedLocalGrantInputs {
-    cli_values: Vec<String>,
-    env_value: Option<std::ffi::OsString>,
-    parsed: OnceLock<carina_provider_resolver::TrustedLocalGrants>,
-}
-
-impl TrustedLocalGrantInputs {
-    pub fn new(cli_values: Vec<String>, env_value: Option<std::ffi::OsString>) -> Self {
-        Self {
-            cli_values,
-            env_value,
-            parsed: OnceLock::new(),
-        }
-    }
-
-    fn get(
-        &self,
-    ) -> Result<
-        &carina_provider_resolver::TrustedLocalGrants,
-        carina_provider_resolver::GrantParseError,
-    > {
-        if let Some(grants) = self.parsed.get() {
-            return Ok(grants);
-        }
-        let grants = carina_provider_resolver::TrustedLocalGrants::parse_os(
-            &self.cli_values,
-            self.env_value.as_deref(),
-        )?;
-        Ok(self.parsed.get_or_init(|| grants))
-    }
 }
 
 /// Whether this planning invocation needs human-readable attribute rows.
@@ -704,10 +671,7 @@ impl LoadedProviderFactory {
     /// Attach a resolver-minted test identity for explicit artifact bytes.
     #[cfg(any(test, feature = "test-utils"))]
     pub fn for_test_with_bytes(factory: Box<dyn ProviderFactory>, bytes: impl AsRef<[u8]>) -> Self {
-        let identity = carina_provider_resolver::ProviderLoadIdentity::for_test(
-            factory.name(),
-            carina_provider_resolver::ProviderTrustClass::Untrusted,
-        );
+        let identity = carina_provider_resolver::ProviderLoadIdentity::for_test(factory.name());
         let verified = carina_provider_resolver::VerifiedLoad::for_test(bytes, identity);
         Self::new(factory, verified.artifact().clone(), None)
     }
@@ -1979,10 +1943,9 @@ fn resolve_pair_binding_uses<E: IntoExpandedExportParam<AbsoluteBindingAddress>>
 }
 
 /// Loader events keep their source type until command presentation. Successful
-/// trust/cache notices are informational; failure notices accompany an error.
+/// Cache notices are informational; failure notices accompany an error.
 pub(crate) enum ProviderLoadEvent {
     Failure(String),
-    Resolver(carina_provider_resolver::ProviderLoadNotice),
     Cache(carina_plugin_host::WasmLoadNotice),
 }
 
@@ -1990,7 +1953,6 @@ impl ProviderLoadEvent {
     pub(crate) fn render_human(&self, color: ColorMode) -> String {
         match self {
             Self::Failure(message) => message.red(color).to_string(),
-            Self::Resolver(notice) => notice.to_string(),
             Self::Cache(notice) => notice.to_string(),
         }
     }
@@ -3230,46 +3192,6 @@ struct ProviderFactoryLoadScope<'a> {
     network: ProviderFactoryNetwork,
 }
 
-struct CliAwsCredentialProvisioner {
-    source: tokio::sync::OnceCell<Arc<dyn carina_plugin_host::AwsCredentialSource>>,
-}
-
-impl CliAwsCredentialProvisioner {
-    fn new() -> Self {
-        Self {
-            source: tokio::sync::OnceCell::new(),
-        }
-    }
-}
-
-impl carina_plugin_host::AwsCredentialProvisioner for CliAwsCredentialProvisioner {
-    fn provision(
-        &self,
-    ) -> BoxFuture<
-        '_,
-        Result<
-            Arc<dyn carina_plugin_host::AwsCredentialSource>,
-            carina_plugin_host::AwsCredentialError,
-        >,
-    > {
-        Box::pin(async move {
-            let source = self
-                .source
-                .get_or_try_init(|| async {
-                    carina_credentials_aws::AwsSdkCredentialSource::new()
-                        .await
-                        .map(|source| {
-                            Arc::new(source) as Arc<dyn carina_plugin_host::AwsCredentialSource>
-                        })
-                })
-                .await?
-                .clone();
-            source.current().await?;
-            Ok(source)
-        })
-    }
-}
-
 /// Return the source for provider configurations that participate in factory loading.
 ///
 /// A source-less named instance reuses its kind's default factory later during
@@ -3630,10 +3552,8 @@ fn build_factories_from_providers_impl(
     #[cfg(any(test, feature = "test-utils"))]
     runtime.record_provider_load();
 
-    let grant_inputs = runtime.grants();
     let loader_user_dirs = runtime.user_dirs().clone();
     let loader_project_dir = base_dir.clone();
-    let aws = Arc::new(CliAwsCredentialProvisioner::new());
     let loader_notices = notices.clone();
     build_factories_from_providers_impl_using(
         runtime,
@@ -3642,12 +3562,10 @@ fn build_factories_from_providers_impl(
             project: base_dir,
             network,
         },
-        grant_inputs,
         notices,
         move |verified| {
             let user_dirs = loader_user_dirs.clone();
             let project_dir = loader_project_dir.clone();
-            let aws = Arc::clone(&aws);
             let notices = loader_notices.clone();
             async move {
                 let events = notices.clone();
@@ -3671,7 +3589,6 @@ fn build_factories_from_providers_impl(
                                     verified,
                                     &user_dirs,
                                     locked_egress.as_ref(),
-                                    aws.as_ref(),
                                     &mut host_notices,
                                 )
                                 .await
@@ -3691,7 +3608,6 @@ fn build_factories_from_providers_impl_using_for_test<L, Fut>(
     runtime: &CommandRuntime,
     providers: &[ProviderLoadingConfig],
     base_dir: &ResolvedPath,
-    grant_inputs: &TrustedLocalGrantInputs,
     mut loader: L,
     notices: &mut ProviderNoticeSink,
 ) -> Result<ProviderFactoryLoad, AppError>
@@ -3711,7 +3627,6 @@ where
             project: base_dir,
             network: ProviderFactoryNetwork::SchemaOnly,
         },
-        grant_inputs,
         notices,
         move |verified| {
             let loaded = loader(verified);
@@ -3724,7 +3639,6 @@ fn build_factories_from_providers_impl_using<L, Fut>(
     runtime: &CommandRuntime,
     providers: &[ProviderLoadingConfig],
     scope: ProviderFactoryLoadScope<'_>,
-    grant_inputs: &TrustedLocalGrantInputs,
     notices: &mut ProviderNoticeSink,
     mut loader: L,
 ) -> Result<ProviderFactoryLoad, AppError>
@@ -3771,7 +3685,6 @@ where
             }
         };
 
-        let grants = grant_inputs.get()?;
         let mut cache_notices = Vec::new();
         let factory_result = tokio::task::block_in_place(|| {
             if let Some(dir) = &runtime.hooks().provider_load_handshake_dir {
@@ -3784,8 +3697,6 @@ where
             }
             tokio::runtime::Handle::current().block_on(installed.load_with(
                 runtime.user_dirs(),
-                grants,
-                |notice| notices.emit(ProviderLoadEvent::Resolver(notice)),
                 |verified| {
                     let artifact = verified.artifact().clone();
                     let names = match network {
@@ -3835,15 +3746,6 @@ where
                 ));
             }
             Err(error) => {
-                let error = match take_unverified_official_load_error(error) {
-                    Ok(unverified) => return Err(AppError::from(unverified)),
-                    Err(error) => error,
-                };
-                if let Some(carina_plugin_host::WasmProviderLoadError::AwsCredentials(error)) =
-                    error.loader_error()
-                {
-                    return Err(crate::error::AwsCredentialStartupError::new(error.clone()).into());
-                }
                 if let Some(mismatch) =
                     source_provider_kind_mismatch_from_load_error(source, &error)
                 {
@@ -6057,17 +5959,6 @@ fn source_provider_kind_mismatch_from_load_error(
         carina_plugin_host::WasmProviderLoadError,
     >,
 ) -> Option<AppError> {
-    if let Some((configured, expected)) = error
-        .identity_error()
-        .and_then(|identity| identity.name_mismatch())
-    {
-        return Some(AppError::SourceProviderTrustMismatch {
-            configured: configured.to_string(),
-            expected: expected.to_string(),
-            provider_source: source.to_string(),
-        });
-    }
-
     match error.loader_error()? {
         carina_plugin_host::WasmProviderLoadError::ProviderNameMismatch {
             configured,
@@ -6086,34 +5977,9 @@ fn source_provider_kind_mismatch_from_load_error(
         | carina_plugin_host::WasmProviderLoadError::CredentialConsent(_)
         | carina_plugin_host::WasmProviderLoadError::CredentialLock(_)
         | carina_plugin_host::WasmProviderLoadError::Instantiation(_)
-        | carina_plugin_host::WasmProviderLoadError::AwsCredentials(_)
-        | carina_plugin_host::WasmProviderLoadError::AwsCredentialsImportMissing
-        | carina_plugin_host::WasmProviderLoadError::AwsCredentialsRequired
         | carina_plugin_host::WasmProviderLoadError::Metadata(..)
         | carina_plugin_host::WasmProviderLoadError::Other(_) => None,
     }
-}
-
-fn take_unverified_official_load_error<E>(
-    error: carina_provider_resolver::ProviderArtifactLoadError<E>,
-) -> Result<
-    carina_provider_resolver::UnverifiedOfficialProviderError,
-    carina_provider_resolver::ProviderArtifactLoadError<E>,
-> {
-    if error
-        .identity_error()
-        .and_then(|identity| identity.unverified_official())
-        .is_none()
-    {
-        return Err(error);
-    }
-
-    let identity = error
-        .into_identity_error()
-        .unwrap_or_else(|_| unreachable!("the load error was checked as an identity failure"));
-    Ok(identity
-        .into_unverified_official()
-        .unwrap_or_else(|_| unreachable!("the identity failure was checked as unverified")))
 }
 
 /// Construct saved-plan providers only from verified recorded configuration.
@@ -11394,7 +11260,6 @@ fn build_schema_only_factories_from_providers(
     runtime.record_provider_load();
 
     let user_dirs = runtime.user_dirs();
-    let grants = runtime.grants().get()?;
     let mut factories = Vec::new();
     let mut load_errors = HashMap::new();
     let mut attempted_default_sources = HashSet::new();
@@ -11434,26 +11299,21 @@ fn build_schema_only_factories_from_providers(
         };
         let host_events = notices.clone();
         let loaded = tokio::task::block_in_place(|| {
-            tokio::runtime::Handle::current().block_on(installed.load_with(
-                user_dirs,
-                grants,
-                |notice| notices.emit(ProviderLoadEvent::Resolver(notice)),
-                |verified| {
-                    let events = host_events.clone();
-                    async move {
-                        let artifact = verified.artifact().clone();
-                        carina_plugin_host::SchemaOnlyWasmProviderFactory::from_bytes(
-                            verified,
-                            user_dirs,
-                            &mut carina_plugin_host::WasmLoadNoticeSink::new(move |notice| {
-                                events.emit(ProviderLoadEvent::Cache(notice))
-                            }),
-                        )
-                        .await
-                        .map(|factory| (factory, artifact))
-                    }
-                },
-            ))
+            tokio::runtime::Handle::current().block_on(installed.load_with(user_dirs, |verified| {
+                let events = host_events.clone();
+                async move {
+                    let artifact = verified.artifact().clone();
+                    carina_plugin_host::SchemaOnlyWasmProviderFactory::from_bytes(
+                        verified,
+                        user_dirs,
+                        &mut carina_plugin_host::WasmLoadNoticeSink::new(move |notice| {
+                            events.emit(ProviderLoadEvent::Cache(notice))
+                        }),
+                    )
+                    .await
+                    .map(|factory| (factory, artifact))
+                }
+            }))
         });
         match loaded {
             Ok((factory, artifact)) => {
@@ -11470,10 +11330,6 @@ fn build_schema_only_factories_from_providers(
                 ));
             }
             Err(error) => {
-                let error = match take_unverified_official_load_error(error) {
-                    Ok(unverified) => return Err(AppError::from(unverified)),
-                    Err(error) => error,
-                };
                 if let Some(mismatch) =
                     source_provider_kind_mismatch_from_load_error(source, &error)
                 {

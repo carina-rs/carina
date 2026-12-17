@@ -262,7 +262,6 @@ fn resolve_with_fixture(base_dir: &Path, user_dirs: &UserDirs, http: &FixtureReg
         &[registry_provider_config()],
         LockMode::Normal,
         http,
-        &mut |_| {},
     )
     .unwrap();
 }
@@ -482,7 +481,6 @@ fn provider_recovery_on_pending_host_keeps_discovery_blocked() {
             &[registry_provider_config()],
             LockMode::Normal,
             &http,
-            &mut |_| {},
         )
         .expect_err("provider-scoped recovery must leave discovery blocked");
         assert!(
@@ -539,7 +537,6 @@ fn declining_migrated_discovery_repin_preserves_pin_and_resolution_block() {
         &install_lock,
         &[registry_provider_config()],
         LockMode::Normal,
-        &mut |_| {},
     )
     .expect_err("declining must leave migrated discovery resolution blocked");
     assert!(

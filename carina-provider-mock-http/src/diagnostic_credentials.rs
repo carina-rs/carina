@@ -1,8 +1,6 @@
-//! Guest-derived credential diagnostics, using the paired AWS setup.
+//! Guest-derived secrets registered through the generic diagnostic interface.
 use carina_plugin_sdk::core::provider_text::{ProviderDiagnostic, ProviderText};
-use carina_plugin_sdk::protected_material::{
-    AwsSessionFuture, AwsSessionMaterial, AwsSessionSource, SecretMaterial,
-};
+use carina_plugin_sdk::protected_material::SecretMaterial;
 use carina_plugin_sdk::types::{ProviderError, ProviderErrorKind, ReadOutcome, ResourceId};
 use carina_plugin_sdk::{EventLevel, ProviderDiagnostics, ProviderEvent};
 
@@ -14,34 +12,18 @@ pub(crate) fn read(id: &ResourceId, mode: &str) -> Result<Option<ReadOutcome>, P
     };
     let diagnostics = ProviderDiagnostics::guest();
     if register {
-        struct DiagnosticSource;
-        impl AwsSessionSource for DiagnosticSource {
-            fn current_session(&self) -> AwsSessionFuture<'_> {
-                Box::pin(async {
-                    Ok(AwsSessionMaterial::new(
-                        aws_credential_types::Credentials::new(
-                            "guest-access-canary",
-                            "guest-key-canary",
-                            Some("guest-token-canary".into()),
-                            None,
-                            "mock-diagnostic-source",
-                        ),
-                    ))
-                })
-            }
+        for secret in [
+            "guest-access-canary",
+            "guest-key-canary",
+            "guest-token-canary",
+            "guest-secret-canary",
+        ] {
+            diagnostics
+                .register_secret(SecretMaterial::new(secret.into()))
+                .map_err(|error| {
+                    ProviderError::from_diagnostic(ProviderErrorKind::Internal, error)
+                })?;
         }
-        let config =
-            carina_plugin_sdk::wasi_http::AwsSdkParts::new(DiagnosticSource, diagnostics.clone())
-                .apply(Default::default())
-                .build();
-        let credentials = config
-            .credentials_provider()
-            .expect("paired AWS setup installs a credentials provider");
-        futures::executor::block_on(credentials.as_ref().provide_credentials())
-            .map_err(|error| ProviderError::from_diagnostic(ProviderErrorKind::Internal, error))?;
-        diagnostics
-            .register_secret(SecretMaterial::new("guest-secret-canary".into()))
-            .map_err(|error| ProviderError::from_diagnostic(ProviderErrorKind::Internal, error))?;
     }
     if mode != "__mock_diag_register_only__" {
         let diagnostic = ProviderDiagnostic::message(ProviderText::new(

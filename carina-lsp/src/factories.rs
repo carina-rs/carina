@@ -71,9 +71,8 @@ pub fn install_prober() -> crate::backend::ProviderInstallProber {
 pub fn build_factories(
     user_dirs: Result<&carina_core::UserDirs, &str>,
     providers: &[(PathBuf, ProviderLoadingConfig)],
-    grants: &carina_provider_resolver::TrustedLocalGrants,
 ) -> FactoryBuildResult {
-    build_factories_with_loader(user_dirs, providers, grants, &load_wasm_factory)
+    build_factories_with_loader(user_dirs, providers, &load_wasm_factory)
 }
 
 #[cfg(feature = "test-utils")]
@@ -127,7 +126,6 @@ mod loader {
     pub fn build_factories_with_loader(
         user_dirs: Result<&carina_core::UserDirs, &str>,
         providers: &[(PathBuf, ProviderLoadingConfig)],
-        grants: &carina_provider_resolver::TrustedLocalGrants,
         loader: &VerifiedFactoryLoader,
     ) -> FactoryBuildResult {
         let mut factories: Vec<Box<dyn ProviderFactory>> = Vec::new();
@@ -183,12 +181,11 @@ mod loader {
 
             let mut notices = wasm_notice_sink();
             match tokio::task::block_in_place(|| {
-                tokio::runtime::Handle::current().block_on(installed.load_with(
-                    user_dirs,
-                    grants,
-                    &mut |notice| eprintln!("{notice}"),
-                    |verified| loader(verified, user_dirs, &mut notices),
-                ))
+                tokio::runtime::Handle::current().block_on(
+                    installed.load_with(user_dirs, |verified| {
+                        loader(verified, user_dirs, &mut notices)
+                    }),
+                )
             }) {
                 Ok(factory) => {
                     log::info!(
@@ -208,20 +205,6 @@ mod loader {
         }
 
         (factories, errors, fingerprint)
-    }
-}
-
-pub fn trusted_local_grants_from_env(
-    env_value: Option<&std::ffi::OsStr>,
-    report_error: impl FnOnce(&carina_provider_resolver::GrantParseError),
-) -> carina_provider_resolver::TrustedLocalGrants {
-    match carina_provider_resolver::TrustedLocalGrants::parse_os(&[], env_value) {
-        Ok(grants) => grants,
-        Err(error) => {
-            report_error(&error);
-            carina_provider_resolver::TrustedLocalGrants::parse_os(&[], None)
-                .expect("an empty trusted-local grant set is valid")
-        }
     }
 }
 
@@ -248,30 +231,6 @@ mod tests {
     use carina_core::parser::ProviderConfig;
 
     use std::path::PathBuf;
-
-    fn no_local_grants() -> carina_provider_resolver::TrustedLocalGrants {
-        carina_provider_resolver::TrustedLocalGrants::parse(&[], None).unwrap()
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn non_utf8_trusted_local_env_is_reported_and_ignored() {
-        use std::os::unix::ffi::OsStringExt;
-
-        let value = std::ffi::OsString::from_vec(vec![b'/', b't', b'm', b'p', b'/', 0xff]);
-        let mut reported = None;
-        let grants = trusted_local_grants_from_env(Some(&value), |error| {
-            reported = Some(error.to_string());
-        });
-
-        assert_eq!(grants, no_local_grants());
-        assert!(
-            reported
-                .as_deref()
-                .is_some_and(|message| message.contains("must be valid UTF-8")),
-            "the non-UTF-8 parse error must reach the LSP log boundary: {reported:?}"
-        );
-    }
 
     fn cfg(
         name: &str,
@@ -311,8 +270,7 @@ mod tests {
             cfg("aws", Some("file:///nonexistent/fake.wasm"), None),
             cfg("aws", None, Some("us")),
         ];
-        let (_factories, errors, fingerprint) =
-            build_factories(Ok(&user_dirs), &providers, &no_local_grants());
+        let (_factories, errors, fingerprint) = build_factories(Ok(&user_dirs), &providers);
         assert_eq!(
             fingerprint.len(),
             providers.len(),
@@ -339,8 +297,7 @@ mod tests {
         let (_, config) = cfg("mock", None, None);
         let providers = vec![(tmp.path().to_path_buf(), config)];
 
-        let (factories, errors, fingerprint) =
-            build_factories(Ok(&user_dirs), &providers, &no_local_grants());
+        let (factories, errors, fingerprint) = build_factories(Ok(&user_dirs), &providers);
 
         assert!(factories.is_empty());
         assert!(
@@ -365,8 +322,7 @@ mod tests {
         )];
         let guard_error = "nextest home isolation guard rejected user directories";
 
-        let (factories, errors, fingerprint) =
-            build_factories(Err(guard_error), &providers, &no_local_grants());
+        let (factories, errors, fingerprint) = build_factories(Err(guard_error), &providers);
 
         assert!(factories.is_empty());
         assert_eq!(fingerprint.len(), 1);
@@ -453,7 +409,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn unverified_official_provider_is_reported_before_wasm_loading() {
+    async fn unsigned_github_provider_reaches_wasm_loading() {
         let tmp = tempfile::tempdir().unwrap();
         let user_home = tempfile::tempdir().unwrap();
         let user_dirs = carina_core::UserDirs::under(user_home.path());
@@ -490,23 +446,13 @@ mod tests {
             .unwrap();
         let (_, config) = cfg("aws", Some(source), None);
 
-        let (factories, errors, _) = build_factories(
-            Ok(&user_dirs),
-            &[(tmp.path().to_path_buf(), config)],
-            &no_local_grants(),
-        );
+        let (factories, errors, _) =
+            build_factories(Ok(&user_dirs), &[(tmp.path().to_path_buf(), config)]);
 
         assert!(factories.is_empty());
         let message = errors.get("aws").expect("LSP load diagnostic");
         assert!(
-            message.starts_with(&format!(
-                "{source} is a carina-rs provider but this user hasn't verified it; run `carina init {}`",
-                tmp.path().display()
-            )),
-            "{message}"
-        );
-        assert!(
-            !message.contains("Failed to load WASM component"),
+            message.contains("failed to read provider component"),
             "{message}"
         );
     }
@@ -547,8 +493,7 @@ mod tests {
         let (_, config) = cfg("aws", Some(source), None);
         let providers = vec![(tmp.path().to_path_buf(), config.clone())];
         let user_dirs = carina_core::UserDirs::under(&tmp.path().join("user"));
-        let (_factories, errors, fingerprint) =
-            build_factories(Ok(&user_dirs), &providers, &no_local_grants());
+        let (_factories, errors, fingerprint) = build_factories(Ok(&user_dirs), &providers);
         let probed = install_prober()(tmp.path(), &config);
 
         assert!(
@@ -666,7 +611,6 @@ mod load_logging_tests {
         let (factories, errors, _) = build_factories_with_loader(
             Ok(&dirs),
             &[(fixture.path().to_path_buf(), config)],
-            &Default::default(),
             loader.as_ref(),
         );
         assert_eq!(factories.len(), 1);

@@ -35,16 +35,11 @@ use crate::install_lock::{
     global_cache_artifact_path, install_global_artifact_atomically,
     install_project_artifact_atomically, install_project_artifact_from_global_cache,
 };
-#[cfg(test)]
-use crate::provider_trust::ProviderTrustClass;
-use crate::provider_trust::{
-    ProviderLoadIdentity, ProviderLoadIdentityError, ProviderLoadSource, ProviderTrust,
-};
+use crate::provider_trust::{ProviderLoadIdentity, ProviderLoadSource, ProviderTrust};
 use crate::signing;
-use crate::trusted_local::{ProviderLoadNotice, TrustedLocalGrants};
 #[cfg(test)]
 use crate::user_trust::user_trust_record_exists;
-use crate::user_trust::{CacheReusePermit, load_user_verified_identity};
+use crate::user_trust::{CacheReusePermit, UserTrustRecordError, load_user_verified_identity};
 use crate::verified_artifact::{
     DownloadedArtifact, GithubReleaseArtifactPin, LoadedArtifactIdentity, LockArtifactSelection,
     ProviderArtifactBytes, VerifiedArtifact, VerifiedArtifactError, VerifiedLoad,
@@ -4060,58 +4055,37 @@ impl InstalledProvider {
         }
     }
 
-    fn load_identity(
-        &self,
-        user_dirs: &UserDirs,
-        grants: &TrustedLocalGrants,
-        notice_sink: &mut impl FnMut(ProviderLoadNotice),
-    ) -> Result<ProviderLoadIdentity, ProviderLoadIdentityError> {
-        let (trust, notice, source) = match &self.artifact {
-            InstalledArtifact::LockFile(artifact) => (
-                remote_provider_trust(user_dirs, artifact)?,
-                None,
-                ProviderLoadSource::Remote {
-                    source: artifact.source().clone(),
-                },
+    fn load_identity(&self, trust: ProviderTrust) -> ProviderLoadIdentity {
+        let source = match &self.artifact {
+            InstalledArtifact::LockFile(artifact) => ProviderLoadSource::Remote {
+                source: artifact.source().clone(),
+            },
+            InstalledArtifact::File(artifact) => ProviderLoadSource::local_file(
+                &artifact.source_path,
+                artifact.consent_source.clone(),
             ),
-            InstalledArtifact::File(artifact) => {
-                let (trust, notice, _) = local_provider_trust(
-                    &artifact.source,
-                    &artifact.bytes,
-                    &artifact.project_dir,
-                    grants,
-                    notice_sink,
-                )
-                .map_err(|error| ProviderLoadIdentityError::Absolutize {
-                    path: PathBuf::from(artifact.source.path()),
-                    source: error,
-                })?;
-                (
-                    trust,
-                    notice,
-                    ProviderLoadSource::local_file(
-                        &artifact.source_path,
-                        artifact.consent_source.clone(),
-                    ),
-                )
-            }
         };
-        let identity = ProviderLoadIdentity::new(self.provider_name.clone(), trust, source)?;
-        if let Some(notice) = notice {
-            notice_sink(notice);
-        }
-        Ok(identity)
+        ProviderLoadIdentity::new(self.provider_name.clone(), trust, source)
     }
 
     fn verified_load<E>(
         &self,
         user_dirs: &UserDirs,
-        grants: &TrustedLocalGrants,
-        notices: &mut impl FnMut(ProviderLoadNotice),
     ) -> Result<VerifiedLoad, ProviderArtifactLoadError<E>> {
-        let identity = self
-            .load_identity(user_dirs, grants, notices)
-            .map_err(|error| self.with_identity_error(error))?;
+        let trust = match &self.artifact {
+            InstalledArtifact::LockFile(artifact) => remote_provider_trust(user_dirs, artifact)
+                .map_err(|problem| {
+                    self.with_failure(ProviderArtifactLoadFailure::UserTrust(Box::new(
+                        UnusableUserTrustRecord {
+                            provider_source: artifact.source().clone(),
+                            project_dir: artifact.project_dir().display().clone(),
+                            problem,
+                        },
+                    )))
+                })?,
+            InstalledArtifact::File(_) => ProviderTrust::untrusted(),
+        };
+        let identity = self.load_identity(trust);
         let bytes = self.artifact_bytes();
         let artifact = match &self.artifact {
             InstalledArtifact::LockFile(artifact) => {
@@ -4125,20 +4099,15 @@ impl InstalledProvider {
     /// Attach this artifact's provenance to a load failure without flattening
     /// the underlying error. Display always renders the load error first.
     pub fn with_load_error<E>(&self, error: E) -> ProviderArtifactLoadError<E> {
-        ProviderArtifactLoadError {
-            error: ProviderArtifactLoadFailure::Loader(Box::new(error)),
-            provider_name: self.provider_name.clone(),
-            artifact_path: self.path().display().clone(),
-            provenance: Box::new(self.provenance()),
-        }
+        self.with_failure(ProviderArtifactLoadFailure::Loader(Box::new(error)))
     }
 
-    fn with_identity_error<E>(
+    fn with_failure<E>(
         &self,
-        error: ProviderLoadIdentityError,
+        error: ProviderArtifactLoadFailure<E>,
     ) -> ProviderArtifactLoadError<E> {
         ProviderArtifactLoadError {
-            error: ProviderArtifactLoadFailure::Identity(Box::new(error)),
+            error,
             provider_name: self.provider_name.clone(),
             artifact_path: self.path().display().clone(),
             provenance: Box::new(self.provenance()),
@@ -4148,29 +4117,17 @@ impl InstalledProvider {
     /// Load through a caller-supplied async function, supplying one value that
     /// binds verified artifact bytes to the resolver-owned load identity while
     /// making provenance attachment mandatory on the error path.
-    /// Collect resolver notices without selecting a terminal output policy.
     pub async fn load_with<T, E, F, Fut>(
         &self,
         user_dirs: &UserDirs,
-        grants: &TrustedLocalGrants,
-        mut notice_sink: impl FnMut(ProviderLoadNotice),
         loader: F,
     ) -> Result<T, ProviderArtifactLoadError<E>>
     where
         F: FnOnce(VerifiedLoad) -> Fut,
         Fut: std::future::Future<Output = Result<T, E>>,
     {
-        let identity = self
-            .load_identity(user_dirs, grants, &mut notice_sink)
-            .map_err(|error| self.with_identity_error(error))?;
-        let bytes = self.artifact_bytes();
-        let artifact = match &self.artifact {
-            InstalledArtifact::LockFile(artifact) => {
-                LoadedArtifactIdentity::locked(&bytes, artifact.source().clone(), artifact.pin())
-            }
-            InstalledArtifact::File(_) => LoadedArtifactIdentity::file(&bytes),
-        };
-        loader(VerifiedLoad::new(bytes, identity, artifact))
+        let load = self.verified_load(user_dirs)?;
+        loader(load)
             .await
             .map_err(|error| self.with_load_error(error))
     }
@@ -4179,64 +4136,15 @@ impl InstalledProvider {
 fn remote_provider_trust(
     user_dirs: &UserDirs,
     artifact: &VerifiedArtifact,
-) -> Result<ProviderTrust, ProviderLoadIdentityError> {
-    if !ProviderTrust::remote_source_is_allowlisted(artifact.source()) {
-        return Ok(ProviderTrust::untrusted());
-    }
-
-    match load_user_verified_identity(user_dirs, artifact.sha256(), artifact.source()) {
-        Ok(Some(identity)) => ProviderTrust::from_verified_remote(&identity).ok_or_else(|| {
-            ProviderLoadIdentityError::non_carina_official_signer(
-                artifact.source(),
-                &artifact.project_dir().source_label(),
-            )
-        }),
-        Ok(None) => Err(ProviderLoadIdentityError::missing_official_record(
-            artifact.source(),
-            &artifact.project_dir().source_label(),
-        )),
-        Err(error) => Err(ProviderLoadIdentityError::invalid_official_record(
-            artifact.source(),
-            &artifact.project_dir().source_label(),
-            error,
-        )),
-    }
-}
-
-fn local_provider_trust(
-    source: &FileSource,
-    installed_bytes: &ProviderArtifactBytes,
-    project_dir: &ResolvedPath,
-    grants: &TrustedLocalGrants,
-    notice_sink: &mut impl FnMut(ProviderLoadNotice),
-) -> io::Result<(
-    ProviderTrust,
-    Option<ProviderLoadNotice>,
-    carina_core::paths::PersistedPath,
-)> {
-    let display_path = carina_core::paths::DisplayPath::new(source.path())?;
-    let resolved = project_dir.join_display(&display_path)?;
-    let label_path = resolved.persisted_path().clone();
-    if resolved.metadata().is_err() {
-        return Ok((ProviderTrust::untrusted(), None, label_path));
-    }
-    let Some(grant) = grants.matching(&resolved.identity()) else {
-        return Ok((ProviderTrust::untrusted(), None, label_path));
-    };
-    let installed_sha256 = installed_bytes.sha256().to_string();
-    let current_sha256 = resolved
-        .open_read()
-        .and_then(sha256_reader_digest)
-        .map(|digest| sha256_digest_hex(&digest))
-        .ok();
-    if current_sha256.as_deref() != Some(installed_sha256.as_str()) {
-        notice_sink(ProviderLoadNotice::changed_artifact(
-            display_path,
-            project_dir.display().clone(),
-        ));
-        return Ok((ProviderTrust::untrusted(), None, label_path));
-    }
-    Ok((grant.trust(), Some(grant.notice()), label_path))
+) -> Result<ProviderTrust, UserTrustRecordError> {
+    // Missing origin evidence requires explicit consent; unusable evidence
+    // prevents loading. A source label or project-owned lock signer cannot
+    // grant automatic consent.
+    Ok(
+        load_user_verified_identity(user_dirs, artifact.sha256(), artifact.source())?
+            .and_then(|identity| ProviderTrust::from_verified_remote(&identity))
+            .unwrap_or_else(ProviderTrust::untrusted),
+    )
 }
 
 /// Where an installed provider artifact came from. Locked variants cannot
@@ -4354,63 +4262,60 @@ pub struct ProviderArtifactLoadError<E> {
 
 #[derive(Debug)]
 enum ProviderArtifactLoadFailure<E> {
-    Identity(Box<ProviderLoadIdentityError>),
+    UserTrust(Box<UnusableUserTrustRecord>),
     Loader(Box<E>),
 }
 
-impl<E> ProviderArtifactLoadError<E> {
-    pub fn identity_error(&self) -> Option<&ProviderLoadIdentityError> {
-        match &self.error {
-            ProviderArtifactLoadFailure::Identity(error) => Some(error.as_ref()),
-            ProviderArtifactLoadFailure::Loader(_) => None,
+impl<E: fmt::Display> fmt::Display for ProviderArtifactLoadFailure<E> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UserTrust(error) => error.fmt(f),
+            Self::Loader(error) => error.fmt(f),
         }
     }
+}
 
+#[derive(Debug)]
+struct UnusableUserTrustRecord {
+    provider_source: RemoteSourceKey,
+    project_dir: DisplayPath,
+    problem: UserTrustRecordError,
+}
+
+impl fmt::Display for UnusableUserTrustRecord {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "provider source {} verification record is unusable: {}; run `{}`",
+            self.provider_source,
+            self.problem.display_chain(),
+            ProjectCommand::for_display_path("init", &self.project_dir)
+        )
+    }
+}
+
+impl<E> ProviderArtifactLoadError<E> {
     pub fn loader_error(&self) -> Option<&E> {
         match &self.error {
-            ProviderArtifactLoadFailure::Identity(_) => None,
+            ProviderArtifactLoadFailure::UserTrust(_) => None,
             ProviderArtifactLoadFailure::Loader(error) => Some(error.as_ref()),
-        }
-    }
-
-    pub fn into_identity_error(self) -> Result<ProviderLoadIdentityError, Self> {
-        let Self {
-            error,
-            provider_name,
-            artifact_path,
-            provenance,
-        } = self;
-        match error {
-            ProviderArtifactLoadFailure::Identity(error) => Ok(*error),
-            ProviderArtifactLoadFailure::Loader(error) => Err(Self {
-                error: ProviderArtifactLoadFailure::Loader(error),
-                provider_name,
-                artifact_path,
-                provenance,
-            }),
         }
     }
 }
 
 impl<E: fmt::Display> fmt::Display for ProviderArtifactLoadError<E> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let error: &dyn fmt::Display = match &self.error {
-            ProviderArtifactLoadFailure::Identity(error) => error.as_ref(),
-            ProviderArtifactLoadFailure::Loader(error) => error.as_ref(),
-        };
         write!(
             f,
             "{}\nProvider: {}\nArtifact: {}\n{}",
-            error, self.provider_name, self.artifact_path, self.provenance
+            self.error, self.provider_name, self.artifact_path, self.provenance
         )
     }
 }
 
-// `Display` is the sole rendering surface for this composite diagnostic: CLI
-// and LSP callers require one self-contained message containing both the child
-// error and provenance. Exposing the same child through `source()` would make
-// standard chain walkers print it again.
-impl<E> std::error::Error for ProviderArtifactLoadError<E> where E: std::error::Error + 'static {}
+// Loader and trust-record diagnostics render their own chain with provenance
+// for CLI and LSP, so exposing a source would duplicate the rendered details.
+impl<E: std::error::Error + 'static> std::error::Error for ProviderArtifactLoadError<E> {}
 
 fn missing_locked_artifact_error(
     base_dir: &Path,
@@ -7435,8 +7340,8 @@ where
 
     // Machine-local caches are accelerators, not trust anchors. Without both a
     // matching lock pin and cache permission, project and global cache entries
-    // are skipped and the artifact is downloaded from its origin. Allow-listed
-    // sources need a user-owned trust record for that permission.
+    // are skipped and the artifact is downloaded from its origin. Every remote
+    // source needs a user-owned origin record for that permission.
     // This deliberately preserves issue #2032 only for user-verified cache hits.
     let wasm_path = cache_path_github_release(project_dir, &source_key, version);
     if install_lock
@@ -8731,7 +8636,6 @@ pub fn resolve_all(
     install_lock: &ProviderInstallLock,
     providers: &[ProviderLoadingConfig],
     mode: LockMode,
-    notices: &mut impl FnMut(ProviderLoadNotice),
 ) -> Result<HashMap<String, WasmArtifactPath>, ResolveAllError> {
     let github_http = UreqGithubHttp::default();
     let token_provider = EnvironmentGithubTokenProvider;
@@ -8743,7 +8647,6 @@ pub fn resolve_all(
         mode,
         &UreqRegistryHttp::default(),
         &github,
-        notices,
     )
 }
 
@@ -8756,7 +8659,6 @@ pub fn resolve_all_with_egress(
     mode: LockMode,
     accepted_sources: &crate::AcceptedEgressSources,
     accepted_credentials: &crate::AcceptedCredentialSources,
-    notices: &mut impl FnMut(ProviderLoadNotice),
 ) -> Result<HashMap<String, WasmArtifactPath>, ResolveAllError> {
     let github_http = UreqGithubHttp::default();
     let token_provider = EnvironmentGithubTokenProvider;
@@ -8769,7 +8671,6 @@ pub fn resolve_all_with_egress(
         &UreqRegistryHttp::default(),
         &github,
         ResolveEgress::Initialize(accepted_sources, accepted_credentials),
-        notices,
     )
 }
 
@@ -8780,20 +8681,11 @@ pub fn resolve_all_with_fixture_registry(
     providers: &[ProviderLoadingConfig],
     mode: LockMode,
     http: &FixtureRegistryHttp,
-    notices: &mut impl FnMut(ProviderLoadNotice),
 ) -> Result<HashMap<String, WasmArtifactPath>, ResolveAllError> {
     let github_http = UreqGithubHttp::default();
     let token_provider = EnvironmentGithubTokenProvider;
     let github = GithubApi::with_token_provider(&github_http, &token_provider);
-    resolve_all_with_http(
-        user_dirs,
-        install_lock,
-        providers,
-        mode,
-        http,
-        &github,
-        notices,
-    )
+    resolve_all_with_http(user_dirs, install_lock, providers, mode, http, &github)
 }
 
 #[cfg(any(test, feature = "test-utils"))]
@@ -8804,7 +8696,6 @@ pub fn resolve_all_with_fixture_clients(
     mode: LockMode,
     registry_http: &FixtureRegistryHttp,
     github_http: &FixtureGithubHttp,
-    notices: &mut impl FnMut(ProviderLoadNotice),
 ) -> Result<HashMap<String, WasmArtifactPath>, ResolveAllError> {
     let github = GithubApi::new(github_http, None);
     resolve_all_with_http(
@@ -8814,7 +8705,6 @@ pub fn resolve_all_with_fixture_clients(
         mode,
         registry_http,
         &github,
-        notices,
     )
 }
 
@@ -8825,7 +8715,6 @@ fn resolve_all_with_http<R, G>(
     mode: LockMode,
     registry_http: &R,
     github: &GithubApi<'_, G>,
-    notices: &mut impl FnMut(ProviderLoadNotice),
 ) -> Result<HashMap<String, WasmArtifactPath>, ResolveAllError>
 where
     R: RegistryHttp,
@@ -8839,7 +8728,6 @@ where
         registry_http,
         github,
         ResolveEgress::Skip,
-        notices,
     )
 }
 
@@ -8852,7 +8740,6 @@ enum ResolveEgress<'a> {
     ),
 }
 
-#[allow(clippy::too_many_arguments)] // Keep the explicit typed notice policy alongside both fixture clients.
 fn resolve_all_with_http_and_egress<R, G>(
     user_dirs: &UserDirs,
     install_lock: &ProviderInstallLock,
@@ -8861,7 +8748,6 @@ fn resolve_all_with_http_and_egress<R, G>(
     registry_http: &R,
     github: &GithubApi<'_, G>,
     egress: ResolveEgress<'_>,
-    notices: &mut impl FnMut(ProviderLoadNotice),
 ) -> Result<HashMap<String, WasmArtifactPath>, ResolveAllError>
 where
     R: RegistryHttp,
@@ -8905,9 +8791,8 @@ where
             ResolveEgress::Skip => {}
             ResolveEgress::Initialize(_, _) => {
                 let installed = installed_provider_from_resolved(install_lock, config, artifact)?;
-                let grants = TrustedLocalGrants::default();
                 let load = installed
-                    .verified_load::<crate::CredentialSectionError>(user_dirs, &grants, notices)
+                    .verified_load::<crate::CredentialSectionError>(user_dirs)
                     .map_err(|error| CredentialInitializationError::Artifact(Box::new(error)))?;
                 let resolved_egress = resolved_egress_declaration(&installed, &load)?;
                 let declaration =
@@ -9921,16 +9806,8 @@ sha256 = "abc"
                 .unwrap();
         let github_http = FixtureGithubHttp::default();
         let github = GithubApi::new(&github_http, None);
-        super::resolve_all_with_http(
-            user_dirs,
-            &install_lock,
-            providers,
-            mode,
-            http,
-            &github,
-            &mut |_| {},
-        )
-        .map_err(|error| error.to_string())
+        super::resolve_all_with_http(user_dirs, &install_lock, providers, mode, http, &github)
+            .map_err(|error| error.to_string())
     }
 
     fn resolve_all_with_github<R: RegistryHttp, G: GithubHttp + ?Sized>(
@@ -9962,7 +9839,6 @@ sha256 = "abc"
             mode,
             registry_http,
             github,
-            &mut |_| {},
         )
         .map_err(|error| error.to_string())
     }
@@ -11669,8 +11545,7 @@ hosts = ["z.example.com", "**.example.com", "a.example.com"]
             ProviderLoadSource::Remote {
                 source: source_key(source),
             },
-        )
-        .unwrap();
+        );
         VerifiedLoad::for_test(bytes, identity)
     }
 
@@ -11713,9 +11588,206 @@ hosts = ["z.example.com", "**.example.com", "a.example.com"]
             .unwrap();
         let trust = ProviderTrust::from_verified_remote(&verified_identity).unwrap();
         let identity =
-            ProviderLoadIdentity::new("aws".into(), trust, ProviderLoadSource::Remote { source })
-                .unwrap();
+            ProviderLoadIdentity::new("aws".into(), trust, ProviderLoadSource::Remote { source });
         VerifiedLoad::for_test(bytes, identity)
+    }
+
+    fn current_carina_rs_signature() -> RegistrySignatureProtection {
+        RegistrySignatureProtection::Required(SignerPinState::Current(CurrentSignerPins {
+            source: SourcePin {
+                oidc_issuer: "https://token.actions.githubusercontent.com".into(),
+                repository_owner_id: "260157389".into(),
+                repository_id: "123".into(),
+            },
+            workflows: WorkflowPins::Stable(WorkflowPin("release.yml".into())),
+        }))
+    }
+
+    fn installed_registry_consent_fixture(
+        project: &Path,
+        user_dirs: &UserDirs,
+        source: &str,
+        signature: Option<&RegistrySignatureProtection>,
+    ) -> (InstalledProvider, LockFile) {
+        let bytes = remote_egress_component(&["api.example.com"], "signer-consent");
+        let sha256 = sha256_bytes(&bytes);
+        let registry_source = registry_source(source);
+        let mut lock = lock_with_registry_security_state_for_host(
+            registry_source.hostname(),
+            signature
+                .cloned()
+                .unwrap_or(RegistrySignatureProtection::NotRequired),
+        );
+        lock.provider[0].name = "widget".into();
+        lock.provider[0].kind = LockEntryKind::Version {
+            source: registry_source,
+            version: "0.5.0".into(),
+            constraint: None,
+        };
+        lock.provider[0].sha256 = sha256.clone();
+        let project_dir = carina_core::paths::ResolvedPath::new(project).unwrap();
+        let wasm_path = cache_path_wasm(&project_dir, &source_key(source), "0.5.0");
+        fs::create_dir_all(wasm_path.parent().unwrap()).unwrap();
+        fs::write(&wasm_path, &bytes).unwrap();
+        if let Some(signature) = signature {
+            let signer = verified_signer(
+                "https://github.com/example/provider/.github/workflows/release.yml@refs/tags/v0.5.0",
+                "https://token.actions.githubusercontent.com",
+                "260157389",
+                "123",
+                "refs/tags/v0.5.0",
+                "https://github.com/example/provider/.github/workflows/release.yml",
+            );
+            record_verified_registry_origin_download(
+                user_dirs,
+                &source_key(source),
+                "https://downloads.example.test/widget.wasm",
+                &sha256,
+                signature,
+                &signer,
+            )
+            .unwrap();
+        }
+        lock.save(&provider_lock_path(project)).unwrap();
+        let mut config = provider_config(source, None);
+        config.name = "widget".into();
+        let installed =
+            find_installed_provider(&project_dir, &config.loading_projection()).unwrap();
+        (installed, lock)
+    }
+
+    fn load_for_consent_test(installed: &InstalledProvider, user_dirs: &UserDirs) -> VerifiedLoad {
+        block_on(installed.load_with(user_dirs, |load| async move {
+            Ok::<_, std::convert::Infallible>(load)
+        }))
+        .unwrap_or_else(|error| panic!("provider must reach the consent path: {error}"))
+    }
+
+    fn assert_explicit_consent_for_load(
+        installed: &InstalledProvider,
+        user_dirs: &UserDirs,
+        project: &Path,
+        lock: &mut LockFile,
+    ) -> String {
+        let load = load_for_consent_test(installed, user_dirs);
+        assert!(load.carina_rs_signed().is_none());
+        let declaration = crate::VerifiedEgressDeclaration::read(&load).unwrap();
+        let error = crate::ConsentedEgress::from_lock(None, declaration.clone(), None).unwrap_err();
+        assert_eq!(error, crate::EgressConsentError::MissingConsent);
+        assert_eq!(
+            error.to_string(),
+            "the provider declares egress hosts but has no consented egress record"
+        );
+        let mut output = Vec::new();
+        let mut prompts = 0;
+        initialize_resolved_egress_with(
+            &carina_core::paths::ResolvedPath::new(project).unwrap(),
+            ResolvedEgressDeclaration {
+                declaration: declaration.clone(),
+                signed: load.carina_rs_signed(),
+            },
+            &lock.clone(),
+            lock,
+            LockMode::Normal,
+            &mut InitializedEgressDeclarations::default(),
+            &mut |source| {
+                prompts += 1;
+                crate::egress::prompt_for_explicit_consent(
+                    source,
+                    &mut std::io::Cursor::new(b"yes\n"),
+                    &mut output,
+                )
+                .unwrap()
+                .ok_or_else(|| ResolveAllError::Other("test refused consent".into()))
+            },
+        )
+        .unwrap();
+        assert_eq!(prompts, 1);
+        let locked = lock
+            .locked_egress(
+                &declaration,
+                &carina_core::paths::ResolvedPath::new(project).unwrap(),
+            )
+            .unwrap();
+        assert!(locked.explicit_consent().is_some());
+        assert!(
+            lock.to_toml_string()
+                .unwrap()
+                .contains("consent = \"explicit\"")
+        );
+        let consented =
+            crate::ConsentedEgress::from_lock(Some(&locked), declaration, None).unwrap();
+        assert!(consented.allows("api.example.com"));
+        String::from_utf8(output).unwrap()
+    }
+
+    #[test]
+    fn registry_carina_rs_signer_auto_consents_for_arbitrary_sources() {
+        for source in [
+            "carina-rs/aws",
+            "example/widget",
+            "registry.example.com/vendor/database",
+        ] {
+            let project = tempfile::tempdir().unwrap();
+            let user_dirs = carina_core::TestUserDirs::new();
+            let (installed, mut lock) = installed_registry_consent_fixture(
+                project.path(),
+                &user_dirs,
+                source,
+                Some(&current_carina_rs_signature()),
+            );
+            let load = load_for_consent_test(&installed, &user_dirs);
+            let signed = load
+                .carina_rs_signed()
+                .expect("Current carina-rs signer must auto-consent");
+            let declaration = crate::VerifiedEgressDeclaration::read(&load).unwrap();
+            initialize_resolved_egress_with(
+                &carina_core::paths::ResolvedPath::new(project.path()).unwrap(),
+                ResolvedEgressDeclaration {
+                    declaration,
+                    signed: Some(signed),
+                },
+                &lock.clone(),
+                &mut lock,
+                LockMode::Normal,
+                &mut InitializedEgressDeclarations::default(),
+                &mut |_| panic!("signed provider must not prompt for explicit consent"),
+            )
+            .unwrap();
+            assert!(
+                lock.to_toml_string()
+                    .unwrap()
+                    .contains("consent = \"carina-rs-signed\"")
+            );
+        }
+    }
+
+    #[test]
+    fn registry_without_current_carina_rs_signer_requires_explicit_consent() {
+        let mut other = current_carina_rs_signature();
+        let RegistrySignatureProtection::Required(SignerPinState::Current(pins)) = &mut other
+        else {
+            unreachable!()
+        };
+        pins.source.repository_owner_id = "999".into();
+        for signature in [
+            Some(other),
+            Some(RegistrySignatureProtection::NotRequired),
+            Some(RegistrySignatureProtection::Required(
+                SignerPinState::Unpinned,
+            )),
+            None,
+        ] {
+            let project = tempfile::tempdir().unwrap();
+            let user_dirs = carina_core::TestUserDirs::new();
+            let (installed, mut lock) = installed_registry_consent_fixture(
+                project.path(),
+                &user_dirs,
+                "carina-rs/aws",
+                signature.as_ref(),
+            );
+            assert_explicit_consent_for_load(&installed, &user_dirs, project.path(), &mut lock);
+        }
     }
 
     fn single_remote_egress_lock(
@@ -12066,8 +12138,7 @@ hosts = ["*.com"]
                 &ResolvedPath::new("project/mock-http.wasm").unwrap(),
                 carina_core::paths::DisplayPath::new("project/mock-http.wasm").unwrap(),
             ),
-        )
-        .unwrap();
+        );
         let load = VerifiedLoad::for_test(component.finish(), identity);
         let declaration = crate::VerifiedEgressDeclaration::read(&load).unwrap();
         let mut answer = std::io::Cursor::new(b"yes\n");
@@ -13909,7 +13980,6 @@ sha256 = "3bd19254ba60717dabdc12c663ef96e0be72e5a2fbc192cf3a5d15ef6578f14f"
             &install_lock,
             &loading_configs(&[]),
             LockMode::Normal,
-            &mut |_| {},
         )
         .expect_err("a malformed lock must fail before provider resolution")
         .to_string();
@@ -16285,9 +16355,11 @@ transparency_log_present = true
         fs::create_dir_all(artifact.parent().unwrap()).unwrap();
         fs::write(&artifact, b"tampered").unwrap();
 
+        let source = source_key("github.com/example/provider-widget");
+        let expected_sha256 = "00".repeat(32);
+        record_test_github_origin_download(&user_dirs, &source, &expected_sha256, None).unwrap();
         let error = hash_and_check(
-            &CacheReusePermit::check(&user_dirs, "expected-shasum", &source_key("example/aws"))
-                .unwrap(),
+            &CacheReusePermit::check(&user_dirs, &expected_sha256, &source).unwrap(),
             &carina_core::paths::ResolvedPath::new(&artifact).unwrap(),
             "cached registry provider 'aws'",
             &carina_core::paths::ResolvedPath::new(Path::new("infra/foo")).unwrap(),
@@ -16485,7 +16557,6 @@ transparency_log_present = true
             &install_lock,
             &loading_configs(&providers),
             LockMode::Normal,
-            &mut |_| {},
         )
         .unwrap();
         let dest = result.get("test").expect("provider should be resolved");
@@ -16541,7 +16612,6 @@ hosts = ["api.example.com"]
             &install_lock,
             &loading_configs(&[config]),
             LockMode::Upgrade,
-            &mut |_| {},
         )
         .unwrap();
 
@@ -16571,7 +16641,6 @@ hosts = ["api.example.com"]
             &install_lock,
             &loading_configs(&[config]),
             LockMode::Locked,
-            &mut |_| {},
         )
         .unwrap();
 
@@ -16663,7 +16732,6 @@ hosts = ["api.example.com"]
             &install_lock,
             &loading_configs(std::slice::from_ref(&config)),
             LockMode::Normal,
-            &mut |_| {},
         )
         .unwrap();
         let destination = first.get("awscc").unwrap().as_path().to_path_buf();
@@ -16675,7 +16743,6 @@ hosts = ["api.example.com"]
             &install_lock,
             &loading_configs(&[config]),
             LockMode::Normal,
-            &mut |_| {},
         )
         .unwrap();
 
@@ -16711,7 +16778,6 @@ hosts = ["api.example.com"]
             &install_lock,
             &loading_configs(&providers),
             LockMode::Normal,
-            &mut |_| {},
         )
         .unwrap_err();
         assert!(err.to_string().contains("not found"));
@@ -16749,7 +16815,6 @@ hosts = ["api.example.com"]
             &install_lock,
             &loading_configs(std::slice::from_ref(&config)),
             LockMode::Normal,
-            &mut |_| {},
         )
         .expect_err("file:// native binaries must be rejected by the resolver");
 
@@ -17076,13 +17141,6 @@ hosts = ["api.example.com"]
 
     fn snapshot_tree(root: &Path) -> Vec<(PathBuf, Option<Vec<u8>>)> {
         snapshot_tree_with_exclusion(root, None)
-    }
-
-    fn snapshot_tree_excluding(
-        root: &Path,
-        excluded_subtree: &Path,
-    ) -> Vec<(PathBuf, Option<Vec<u8>>)> {
-        snapshot_tree_with_exclusion(root, Some(excluded_subtree))
     }
 
     fn snapshot_tree_with_exclusion(
@@ -18856,7 +18914,7 @@ hosts = ["api.example.com"]
     }
 
     #[test]
-    fn registry_signed_origin_install_records_non_carina_signer_and_refuses_load() {
+    fn registry_signed_origin_with_non_carina_signer_requires_explicit_consent() {
         let project = tempfile::tempdir().unwrap();
         let user_root = tempfile::tempdir().unwrap();
         let user_dirs = UserDirs::under(user_root.path());
@@ -18883,18 +18941,8 @@ hosts = ["api.example.com"]
             &config.loading_projection(),
         )
         .unwrap();
-        let loader_called = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let called = std::sync::Arc::clone(&loader_called);
-        let error = block_on(installed.load_with(
-            &user_dirs,
-            &no_local_grants(),
-            &mut |_| {},
-            move |_verified| async move {
-                called.store(true, std::sync::atomic::Ordering::SeqCst);
-                Ok::<_, std::convert::Infallible>(())
-            },
-        ))
-        .unwrap_err();
+        let load = load_for_consent_test(&installed, &user_dirs);
+        assert!(load.carina_rs_signed().is_none());
 
         assert_eq!(
             http.request_count("https://downloads.example.test/aws.wasm"),
@@ -18904,16 +18952,6 @@ hosts = ["api.example.com"]
             snapshot_tree(user_dirs.trust_record_dir())
                 .iter()
                 .any(|(_, contents)| contents.is_some())
-        );
-        assert!(!loader_called.load(std::sync::atomic::Ordering::SeqCst));
-        assert_eq!(
-            error
-                .identity_error()
-                .unwrap()
-                .unverified_official()
-                .unwrap()
-                .reason(),
-            crate::UnverifiedOfficialProviderReason::SignerNotCarinaRs
         );
     }
 
@@ -19009,14 +19047,10 @@ hosts = ["api.example.com"]
     }
 
     #[test]
-    fn third_party_registry_init_skips_user_trust_and_reuses_cache() {
+    fn third_party_registry_init_records_origin_trust_and_reuses_cache() {
         let project = tempfile::tempdir().unwrap();
         let user_home = tempfile::tempdir().unwrap();
         let user_dirs = UserDirs::under(user_home.path());
-        fs::create_dir_all(user_dirs.trust_record_dir().parent().unwrap()).unwrap();
-        fs::write(user_dirs.trust_record_dir(), b"sentinel").unwrap();
-        let trust_before = fs::read(user_dirs.trust_record_dir()).unwrap();
-        let home_before = snapshot_tree_excluding(user_home.path(), user_dirs.plugin_cache_dir());
         let source = "example/widget";
         let version = SIGNED_FIXTURE_VERSION;
         let versions_url = "https://registry.carina-rs.dev/v1/providers/example/widget/versions";
@@ -19065,19 +19099,16 @@ hosts = ["api.example.com"]
                 &mut lock,
                 &http,
             )
-            .expect("third-party registry init must not require a user trust directory");
+            .expect("third-party registry init must store its origin proof");
         }
 
         assert_eq!(http.request_count(artifact_url), 1);
-        assert_eq!(
-            snapshot_tree_excluding(user_home.path(), user_dirs.plugin_cache_dir()),
-            home_before
+        assert!(
+            snapshot_tree(user_dirs.trust_record_dir())
+                .iter()
+                .any(|(_, contents)| contents.is_some()),
+            "every remote source uses the same origin-proof records",
         );
-        assert_eq!(
-            fs::read(user_dirs.trust_record_dir()).unwrap(),
-            trust_before
-        );
-        assert!(user_dirs.trust_record_dir().is_file());
     }
 
     #[test]
@@ -20337,7 +20368,6 @@ transparency_log_present = false
             LockMode::Normal,
             &FixtureRegistryHttp::default(),
             &github,
-            &mut |_| {},
         )
         .unwrap_err();
         let ResolveAllError::Other(error) = error else {
@@ -20626,7 +20656,6 @@ transparency_log_present = false
             LockMode::Normal,
             &FixtureRegistryHttp::default(),
             &github,
-            &mut |_| {},
         )
         .unwrap_err();
         let ResolveAllError::Other(error) = error else {
@@ -20683,7 +20712,6 @@ transparency_log_present = false
             LockMode::Normal,
             &http,
             &github,
-            &mut |_| {},
         )
         .unwrap_err();
         let ResolveAllError::Other(all_error) = all_error else {
@@ -20746,7 +20774,6 @@ transparency_log_present = false
                 LockMode::Normal,
                 &http,
                 &github,
-                &mut |_| {},
             );
             let error = result.unwrap_err();
             let probe = fs::OpenOptions::new()
@@ -22553,6 +22580,13 @@ transparency_log_present = false
         );
         fs::create_dir_all(wasm_path.parent().unwrap()).unwrap();
         fs::write(&wasm_path, bytes).unwrap();
+        record_test_github_origin_download(
+            &user_dirs,
+            &source_key(source),
+            &sha256_bytes(bytes),
+            None,
+        )
+        .unwrap();
         let install_lock = ProviderInstallLock::acquire(
             &carina_core::paths::ResolvedPath::new(project.path()).unwrap(),
         )
@@ -22570,7 +22604,6 @@ transparency_log_present = false
             LockMode::Normal,
             &FixtureRegistryHttp::default(),
             &github,
-            &mut |_| {},
         )
         .unwrap();
 
@@ -22711,6 +22744,13 @@ transparency_log_present = false
         );
         fs::create_dir_all(project_wasm.parent().unwrap()).unwrap();
         fs::write(&project_wasm, bytes).unwrap();
+        record_test_github_origin_download(
+            &user_dirs,
+            &source_key(source),
+            &sha256_bytes(bytes),
+            None,
+        )
+        .unwrap();
         let releases_url = "https://api.github.com/repos/acme/widget/releases?per_page=100";
         let github_http = FixtureGithubHttp::default().json(
             releases_url,
@@ -23020,13 +23060,13 @@ transparency_log_present = false
     }
 
     #[test]
-    fn github_origin_install_writes_user_trust_and_loads_as_aws() {
+    fn github_origin_install_without_signature_requires_explicit_consent() {
         let project = tempfile::tempdir().unwrap();
         let user_root = tempfile::tempdir().unwrap();
         let user_dirs = UserDirs::under(user_root.path());
         let source = "github.com/carina-rs/carina-provider-aws";
         let version = "0.1.0";
-        let origin_bytes = b"origin-verified provider";
+        let origin_bytes = &remote_egress_component(&["api.example.com"], "origin-without-pin");
         let asset_url = github_asset_url(source, 42);
         let github_http = FixtureGithubHttp::default().bytes(&asset_url, origin_bytes);
         let github = GithubApi::new(&github_http, None);
@@ -23050,15 +23090,12 @@ transparency_log_present = false
             &config.loading_projection(),
         )
         .unwrap();
-        let class = block_on(installed.load_with(
-            &user_dirs,
-            &no_local_grants(),
-            &mut |_| {},
-            |verified| async move {
-                Ok::<_, std::convert::Infallible>(verified.identity().trust().class())
-            },
-        ))
-        .unwrap();
+        let prompt =
+            assert_explicit_consent_for_load(&installed, &user_dirs, project.path(), &mut lock);
+        assert_eq!(
+            prompt,
+            "Allow these egress hosts for provider source github.com/carina-rs/carina-provider-aws? [y/N] "
+        );
 
         assert_eq!(github_http.requests()[0].url(), asset_url);
         assert!(
@@ -23067,20 +23104,15 @@ transparency_log_present = false
                 .any(|(_, contents)| contents.is_some()),
             "origin verification must persist a user-owned trust record"
         );
-        assert_eq!(class, ProviderTrustClass::Aws);
     }
 
     #[test]
-    fn third_party_github_init_skips_user_trust_and_reuses_cache() {
+    fn third_party_github_init_records_origin_trust_and_reuses_cache() {
         let project = tempfile::tempdir().unwrap();
         let user_home = tempfile::tempdir().unwrap();
         let user_dirs = UserDirs::under(user_home.path());
         let global = user_dirs.plugin_cache_dir();
         std::fs::create_dir_all(global).unwrap();
-        fs::create_dir_all(user_dirs.trust_record_dir().parent().unwrap()).unwrap();
-        fs::write(user_dirs.trust_record_dir(), b"sentinel").unwrap();
-        let trust_before = fs::read(user_dirs.trust_record_dir()).unwrap();
-        let home_before = snapshot_tree_excluding(user_home.path(), user_dirs.plugin_cache_dir());
         let source = "github.com/carina-test-only/provider";
         let version = "1.2.3";
         let origin_bytes = b"third-party provider";
@@ -23099,19 +23131,16 @@ transparency_log_present = false
                 &mut lock,
                 &github,
             )
-            .expect("third-party GitHub init must not require a user trust directory");
+            .expect("third-party GitHub init must store its origin proof");
         }
 
         assert_eq!(github_http.requests().len(), 1);
-        assert_eq!(
-            snapshot_tree_excluding(user_home.path(), user_dirs.plugin_cache_dir()),
-            home_before
+        assert!(
+            snapshot_tree(user_dirs.trust_record_dir())
+                .iter()
+                .any(|(_, contents)| contents.is_some()),
+            "every remote source uses the same origin-proof records",
         );
-        assert_eq!(
-            fs::read(user_dirs.trust_record_dir()).unwrap(),
-            trust_before
-        );
-        assert!(user_dirs.trust_record_dir().is_file());
     }
 
     #[test]
@@ -23889,20 +23918,6 @@ transparency_log_present = false
                     Some(format!("Artifact: {}", spelling.join(suffix).display()).as_str()),
                     "{cache_kind} cache must retain the user's project spelling"
                 );
-                let error: ProviderArtifactLoadError<io::Error> = installed.with_identity_error(
-                    ProviderLoadIdentityError::ConfiguredNameMismatch {
-                        configured_name: config.name.clone(),
-                        expected: "aws",
-                    },
-                );
-                assert_eq!(
-                    error
-                        .to_string()
-                        .lines()
-                        .find(|line| line.starts_with("Artifact: ")),
-                    Some(format!("Artifact: {}", spelling.join(suffix).display()).as_str()),
-                    "identity errors must retain the {cache_kind} cache spelling"
-                );
             }
         }
     }
@@ -24035,17 +24050,12 @@ transparency_log_present = false
         fs::write(&wasm_path, swapped_bytes).unwrap();
 
         let (loaded, load_source) = installed
-            .load_with(
-                &user_dirs,
-                &no_local_grants(),
-                &mut |_| {},
-                |verified| async move {
-                    Ok::<_, std::convert::Infallible>((
-                        verified.bytes().as_bytes().to_vec(),
-                        verified.identity().source().clone(),
-                    ))
-                },
-            )
+            .load_with(&user_dirs, |verified| async move {
+                Ok::<_, std::convert::Infallible>((
+                    verified.bytes().as_bytes().to_vec(),
+                    verified.identity().source().clone(),
+                ))
+            })
             .await
             .unwrap();
 
@@ -24077,56 +24087,14 @@ transparency_log_present = false
         fs::write(&source_path, swapped_bytes).unwrap();
 
         let loaded = installed
-            .load_with(
-                &user_dirs,
-                &no_local_grants(),
-                &mut |_| {},
-                |verified| async move {
-                    Ok::<_, std::convert::Infallible>(verified.bytes().as_bytes().to_vec())
-                },
-            )
+            .load_with(&user_dirs, |verified| async move {
+                Ok::<_, std::convert::Infallible>(verified.bytes().as_bytes().to_vec())
+            })
             .await
             .unwrap();
 
         assert_eq!(loaded, original_bytes);
         assert_ne!(loaded, swapped_bytes);
-    }
-
-    #[tokio::test]
-    async fn local_trust_is_a_required_typed_event() {
-        let user_dirs = carina_core::TestUserDirs::new();
-        let directory = tempfile::tempdir().unwrap();
-        let source = directory.path().join("local.wasm");
-        let bytes = format!("owned provider bytes {}", source.display());
-        let digest = Sha256::digest(bytes.as_bytes()).into();
-        fs::write(&source, bytes).unwrap();
-        let project = ResolvedPath::new(directory.path()).unwrap();
-        let config = provider_config(&format!("file://{}", source.display()), None);
-        let installed = find_file_provider_source(&project, &config.loading_projection()).unwrap();
-        let grants =
-            TrustedLocalGrants::parse(&[format!("{}=aws", source.display())], None).unwrap();
-        let mut notices = Vec::<ProviderLoadNotice>::new();
-        let class = installed
-            .load_with(
-                &user_dirs,
-                &grants,
-                |notice| notices.push(notice),
-                |verified| async move {
-                    Ok::<_, std::convert::Infallible>(verified.identity().trust().class())
-                },
-            )
-            .await
-            .unwrap();
-        assert_eq!(class, ProviderTrustClass::Aws);
-        assert_eq!(notices.len(), 1);
-        assert_eq!(
-            notices[0].to_string(),
-            format!(
-                "carina: trusting local provider {} as aws (--trust-local-provider)",
-                source.display()
-            )
-        );
-        assert_eq!(crate::artifact_hash_test_support::count(&digest), 1);
     }
 
     #[tokio::test]
@@ -24147,7 +24115,6 @@ transparency_log_present = false
             &install_lock,
             &loading_configs(std::slice::from_ref(&config)),
             LockMode::Normal,
-            &mut |_| {},
         )
         .unwrap();
 
@@ -24160,69 +24127,15 @@ transparency_log_present = false
         )
         .unwrap();
         let loaded = installed
-            .load_with(
-                &user_dirs,
-                &no_local_grants(),
-                &mut |_| {},
-                |verified| async move {
-                    Ok::<_, std::convert::Infallible>(verified.bytes().as_bytes().to_vec())
-                },
-            )
+            .load_with(&user_dirs, |verified| async move {
+                Ok::<_, std::convert::Infallible>(verified.bytes().as_bytes().to_vec())
+            })
             .await
             .unwrap();
 
         assert_ne!(installed.path().as_path(), source_path);
         assert_eq!(loaded, original_bytes);
         assert_ne!(loaded, rebuilt_bytes);
-    }
-
-    #[tokio::test]
-    async fn installed_file_provider_rejects_trust_after_source_rebuild_without_init() {
-        let user_dirs = carina_core::TestUserDirs::new();
-        let project = tempfile::tempdir().unwrap();
-        let source_path = project.path().join("local-provider.wasm");
-        fs::write(&source_path, b"local provider installed by init").unwrap();
-        let config = provider_config(&format!("file://{}", source_path.display()), None);
-        let install_lock = ProviderInstallLock::acquire(
-            &carina_core::paths::ResolvedPath::new(project.path()).unwrap(),
-        )
-        .unwrap();
-        resolve_all(
-            &user_dirs,
-            &install_lock,
-            &loading_configs(std::slice::from_ref(&config)),
-            LockMode::Normal,
-            &mut |_| {},
-        )
-        .unwrap();
-
-        let replacement = project.path().join("rebuilt-local-provider.wasm");
-        fs::write(&replacement, b"different rebuilt provider bytes").unwrap();
-        fs::rename(replacement, &source_path).unwrap();
-        let installed = find_installed_provider(
-            &carina_core::paths::ResolvedPath::new(project.path()).unwrap(),
-            &config.loading_projection(),
-        )
-        .unwrap();
-        let grants =
-            TrustedLocalGrants::parse(&[format!("{}=aws", source_path.display())], None).unwrap();
-        let mut notices = Vec::new();
-
-        let class = installed
-            .load_with(
-                &user_dirs,
-                &grants,
-                |line| notices.push(line.to_string()),
-                |verified| async move {
-                    Ok::<_, std::convert::Infallible>(verified.identity().trust().class())
-                },
-            )
-            .await
-            .unwrap();
-
-        assert_eq!(class, ProviderTrustClass::Untrusted);
-        assert_eq!(notices.len(), 1);
-        assert!(notices[0].contains("does not match the installed bytes"));
     }
 
     #[tokio::test]
@@ -24240,28 +24153,18 @@ transparency_log_present = false
         .unwrap();
         fs::write(&source_path, b"different bytes after lookup").unwrap();
 
-        let artifact =
-            installed
-                .load_with(
-                    &user_dirs,
-                    &no_local_grants(),
-                    &mut |_| {},
-                    |verified| async move {
-                        Ok::<_, std::convert::Infallible>(verified.artifact().clone())
-                    },
-                )
-                .await
-                .unwrap();
+        let artifact = installed
+            .load_with(&user_dirs, |verified| async move {
+                Ok::<_, std::convert::Infallible>(verified.artifact().clone())
+            })
+            .await
+            .unwrap();
 
         assert_eq!(
             artifact.sha256(),
             format!("{:x}", Sha256::digest(retained_bytes))
         );
         assert_eq!(artifact.origin(), &LoadedArtifactOrigin::File);
-    }
-
-    fn no_local_grants() -> TrustedLocalGrants {
-        TrustedLocalGrants::parse(&[], None).unwrap()
     }
 
     #[cfg(unix)]
@@ -24481,8 +24384,7 @@ transparency_log_present = false
         .unwrap();
         fs::create_dir_all(cached.as_path().parent().unwrap()).unwrap();
         fs::write(cached.as_path(), b"original provider").unwrap();
-        let grants =
-            TrustedLocalGrants::parse(&[format!("{}=aws", source.display())], None).unwrap();
+
         let pinned = ResolvedPath::new(&alias).unwrap();
         std::fs::remove_file(&alias).unwrap();
         std::os::unix::fs::symlink(&replacement, &alias).unwrap();
@@ -24498,13 +24400,13 @@ transparency_log_present = false
             .unwrap();
         let installed = find_installed_provider(&pinned, &config.loading_projection()).unwrap();
         let load = installed
-            .load_with(&user_dirs, &grants, &mut |_| {}, |verified| async {
+            .load_with(&user_dirs, |verified| async {
                 Ok::<_, std::convert::Infallible>(verified)
             })
             .await
             .unwrap();
         assert_eq!(load.bytes().as_bytes(), b"original provider");
-        assert_eq!(load.identity().trust().class(), ProviderTrustClass::Aws);
+        assert!(!load.identity().trust().is_carina_rs_signed());
         assert!(load_locked_egress(&pinned, &load).unwrap().is_none());
         assert!(installed.path().as_path().starts_with(&alias));
     }
@@ -24522,15 +24424,13 @@ transparency_log_present = false
             &config.loading_projection(),
         )
         .unwrap();
-        let grants =
-            TrustedLocalGrants::parse(&[format!("{}=aws", source_path.display())], None).unwrap();
 
         let (loaded_bytes, configured_name, trust_class) = installed
-            .load_with(&user_dirs, &grants, &mut |_| {}, |verified| async move {
+            .load_with(&user_dirs, |verified| async move {
                 Ok::<_, std::convert::Infallible>((
                     verified.bytes().as_bytes().to_vec(),
                     verified.identity().configured_name().to_string(),
-                    verified.identity().trust().class(),
+                    verified.identity().trust().is_carina_rs_signed(),
                 ))
             })
             .await
@@ -24538,7 +24438,7 @@ transparency_log_present = false
 
         assert_eq!(loaded_bytes, artifact_bytes);
         assert_eq!(configured_name, "awscc");
-        assert_eq!(trust_class, ProviderTrustClass::Aws);
+        assert!(!trust_class);
     }
 
     #[tokio::test]
@@ -24556,21 +24456,16 @@ transparency_log_present = false
         .unwrap();
 
         let (class, source) = installed
-            .load_with(
-                &user_dirs,
-                &no_local_grants(),
-                &mut |_| {},
-                |verified| async move {
-                    Ok::<_, std::convert::Infallible>((
-                        verified.identity().trust().class(),
-                        verified.identity().source().clone(),
-                    ))
-                },
-            )
+            .load_with(&user_dirs, |verified| async move {
+                Ok::<_, std::convert::Infallible>((
+                    verified.identity().trust().is_carina_rs_signed(),
+                    verified.identity().source().clone(),
+                ))
+            })
             .await
             .unwrap();
 
-        assert_eq!(class, ProviderTrustClass::Untrusted);
+        assert!(!class);
         assert!(matches!(
             source,
             crate::ProviderLoadSource::LocalFile { path, source, .. }
@@ -24580,315 +24475,14 @@ transparency_log_present = false
     }
 
     #[test]
-    fn missing_relative_local_source_falls_back_to_an_absolute_label_path() {
-        let missing_source = PathBuf::from("missing-relative-provider-for-label-test.wasm");
-        assert!(!missing_source.exists());
-        let cached_source = tempfile::NamedTempFile::new().unwrap();
-        fs::write(cached_source.path(), b"resolver-owned provider bytes").unwrap();
-        let installed_bytes = ProviderArtifactBytes::read(
-            &carina_core::paths::ResolvedPath::new(cached_source.path()).unwrap(),
-        )
-        .unwrap();
-        let source = local_file_source(&missing_source);
-        let expected = std::path::absolute(source.path()).unwrap();
-        let mut notices = Vec::new();
-
-        let (trust, notice, label_path) = local_provider_trust(
-            &source,
-            &installed_bytes,
-            &carina_core::paths::ResolvedPath::new(Path::new(".")).unwrap(),
-            &no_local_grants(),
-            &mut |line| notices.push(line.to_string()),
-        )
-        .unwrap();
-
-        assert_eq!(trust.class(), ProviderTrustClass::Untrusted);
-        assert!(notice.is_none());
-        assert!(notices.is_empty());
-        assert!(std::path::Path::new(&label_path.to_string()).is_absolute());
-        assert_eq!(label_path.to_string(), expected.display().to_string());
-    }
-
-    #[test]
-    fn local_source_that_disappears_after_grant_is_untrusted_without_notice() {
-        let project = tempfile::tempdir().unwrap();
-        let display_project = carina_core::paths::DisplayPath::new(project.path()).unwrap();
-        let project_label = PathBuf::from(display_project.to_string());
-        let project_path = project_label.as_path();
-        let source_path = project_path.join("removed-provider.wasm");
-        let cached_path = project_path.join("cached-provider.wasm");
-        let bytes = b"resolver-owned provider bytes";
-        fs::write(&source_path, bytes).unwrap();
-        fs::write(&cached_path, bytes).unwrap();
-        let grants =
-            TrustedLocalGrants::parse(&[format!("{}=aws", source_path.display())], None).unwrap();
-        fs::remove_file(&source_path).unwrap();
-        let installed_bytes =
-            ProviderArtifactBytes::read(&ResolvedPath::new(&cached_path).unwrap()).unwrap();
-        let source = local_file_source(&source_path);
-        let mut notices = Vec::new();
-
-        let (trust, notice, label_path) = local_provider_trust(
-            &source,
-            &installed_bytes,
-            &ResolvedPath::new(project_path).unwrap(),
-            &grants,
-            &mut |line| notices.push(line.to_string()),
-        )
-        .unwrap();
-
-        assert_eq!(trust.class(), ProviderTrustClass::Untrusted);
-        assert!(notice.is_none());
-        assert!(notices.is_empty());
-        assert_eq!(label_path.to_string(), source_path.display().to_string());
-    }
-
-    #[tokio::test]
-    async fn matching_local_grant_applies_aws_trust_and_emits_notice_once() {
-        let user_dirs = carina_core::TestUserDirs::new();
-        let project = tempfile::tempdir().unwrap();
-        let source_path = project.path().join("local-provider.wasm");
-        fs::write(&source_path, b"local provider").unwrap();
-        let config = provider_config(&format!("file://{}", source_path.display()), None);
-        let installed = find_file_provider_source(
-            &carina_core::paths::ResolvedPath::new(project.path()).unwrap(),
-            &config.loading_projection(),
-        )
-        .unwrap();
-        let grants =
-            TrustedLocalGrants::parse(&[format!("{}=aws", source_path.display())], None).unwrap();
-        let display = carina_core::paths::DisplayPath::new(&source_path).unwrap();
-        let mut emitted = Vec::new();
-
-        let class = installed
-            .load_with(
-                &user_dirs,
-                &grants,
-                |line| emitted.push(line.to_string()),
-                |verified| async move {
-                    Ok::<_, std::convert::Infallible>(verified.identity().trust().class())
-                },
-            )
-            .await
-            .unwrap();
-
-        assert_eq!(class, ProviderTrustClass::Aws);
-        assert_eq!(
-            emitted,
-            vec![format!(
-                "carina: trusting local provider {} as aws (--trust-local-provider)",
-                display
-            )]
-        );
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn symlinked_file_source_matches_grant_for_canonical_target() {
-        let user_dirs = carina_core::TestUserDirs::new();
-        use std::os::unix::fs::symlink;
-
-        let project = tempfile::tempdir().unwrap();
-        let target = project.path().join("target.wasm");
-        let link = project.path().join("provider.wasm");
-        fs::write(&target, b"local provider").unwrap();
-        symlink(&target, &link).unwrap();
-        let config = provider_config(&format!("file://{}", link.display()), None);
-        let installed = find_file_provider_source(
-            &carina_core::paths::ResolvedPath::new(project.path()).unwrap(),
-            &config.loading_projection(),
-        )
-        .unwrap();
-        let grants =
-            TrustedLocalGrants::parse(&[format!("{}=aws", target.display())], None).unwrap();
-
-        let (class, label) = installed
-            .load_with(&user_dirs, &grants, &mut |_| {}, |verified| async move {
-                Ok::<_, std::convert::Infallible>((
-                    verified.identity().trust().class(),
-                    verified.identity().source().to_string(),
-                ))
-            })
-            .await
-            .unwrap();
-
-        assert_eq!(class, ProviderTrustClass::Aws);
-        assert!(label.contains(&link.display().to_string()), "{label}");
-        assert!(!label.contains(&target.display().to_string()), "{label}");
-    }
-
-    #[tokio::test]
-    async fn relative_file_source_does_not_match_grant_for_different_path() {
-        let user_dirs = carina_core::TestUserDirs::new();
-        let relative_root = tempfile::tempdir_in(".").unwrap();
-        let source_path = relative_root.path().join("evil.wasm");
-        fs::write(&source_path, b"evil provider").unwrap();
-        let relative_source = source_path
-            .strip_prefix(std::env::current_dir().unwrap())
-            .unwrap_or(&source_path);
-        let granted_root = tempfile::tempdir().unwrap();
-        let granted_path = granted_root.path().join("aws.wasm");
-        fs::write(&granted_path, b"official local provider").unwrap();
-        let config = provider_config(&format!("file://./{}", relative_source.display()), None);
-        let installed = find_file_provider_source(
-            &carina_core::paths::ResolvedPath::new(relative_root.path()).unwrap(),
-            &config.loading_projection(),
-        )
-        .unwrap();
-        let grants =
-            TrustedLocalGrants::parse(&[format!("{}=aws", granted_path.display())], None).unwrap();
-
-        let class = installed
-            .load_with(&user_dirs, &grants, &mut |_| {}, |verified| async move {
-                Ok::<_, std::convert::Infallible>(verified.identity().trust().class())
-            })
-            .await
-            .unwrap();
-
-        assert_eq!(class, ProviderTrustClass::Untrusted);
-    }
-
-    #[tokio::test]
-    async fn matching_grant_with_different_cached_bytes_is_untrusted() {
-        let user_dirs = carina_core::TestUserDirs::new();
-        let project = tempfile::tempdir().unwrap();
-        let source_path = project.path().join("local-provider.wasm");
-        let cached_path = project.path().join("cached-provider.wasm");
-        fs::write(&source_path, b"current source bytes").unwrap();
-        fs::write(&cached_path, b"planted cached bytes").unwrap();
-        let installed = InstalledProvider::file_source(
-            WasmArtifactPath::new(cached_path, "awscc").unwrap(),
-            "awscc".into(),
-            local_file_source(&source_path),
-            &carina_core::paths::ResolvedPath::new(project.path()).unwrap(),
-        )
-        .unwrap();
-        let grants =
-            TrustedLocalGrants::parse(&[format!("{}=aws", source_path.display())], None).unwrap();
-        let mut emitted = Vec::new();
-
-        let class = installed
-            .load_with(
-                &user_dirs,
-                &grants,
-                |line| emitted.push(line.to_string()),
-                |verified| async move {
-                    Ok::<_, std::convert::Infallible>(verified.identity().trust().class())
-                },
-            )
-            .await
-            .unwrap();
-
-        assert_eq!(class, ProviderTrustClass::Untrusted);
-        assert_eq!(emitted.len(), 1);
-        assert!(emitted[0].contains("does not match the installed bytes"));
-        assert!(emitted[0].contains(&format!(
-            "re-run `{}`",
-            ProjectCommand::new("init", project.path())
-        )));
-        assert!(!emitted[0].contains("trusting local provider"));
-    }
-
-    #[tokio::test]
-    async fn trusted_local_grant_rejects_incompatible_configured_name() {
-        let user_dirs = carina_core::TestUserDirs::new();
-        let project = tempfile::tempdir().unwrap();
-        let source_path = project.path().join("local-provider.wasm");
-        fs::write(&source_path, b"local provider").unwrap();
-        let mut config = provider_config(&format!("file://{}", source_path.display()), None);
-        config.name = "foo".into();
-        let installed = find_file_provider_source(
-            &carina_core::paths::ResolvedPath::new(project.path()).unwrap(),
-            &config.loading_projection(),
-        )
-        .unwrap();
-        let grants =
-            TrustedLocalGrants::parse(&[format!("{}=aws", source_path.display())], None).unwrap();
-
-        let error = installed
-            .load_with(&user_dirs, &grants, &mut |_| {}, |_verified| async move {
-                Ok::<_, std::convert::Infallible>(())
-            })
-            .await
-            .unwrap_err();
-
-        assert_eq!(
-            error.identity_error().unwrap().name_mismatch(),
-            Some(("foo", "aws or awscc"))
-        );
-    }
-
-    #[test]
-    fn trusted_remote_source_rejects_disagreeing_configured_name_before_loader() {
-        let user_dirs = carina_core::TestUserDirs::new();
-        let project = tempfile::tempdir().unwrap();
-        let global = user_dirs.plugin_cache_dir();
-        std::fs::create_dir_all(global).unwrap();
-        let trust = user_dirs.trust_record_dir();
-        std::fs::create_dir_all(trust).unwrap();
-        let source = "github.com/carina-rs/carina-provider-aws";
-        let version = "0.1.0";
-        let bytes = b"verified provider";
-        let mut lock = LockFile::default();
-        lock.upsert(LockEntry {
-            name: "awscc".into(),
-            kind: LockEntryKind::GithubRelease {
-                source: github_source(source),
-                version: Version::parse(version).unwrap(),
-                tag: ReleaseTag::from_lock(format!("v{version}")),
-                asset_id: release_asset_id(42),
-                constraint: None,
-            },
-            sha256: sha256_bytes(bytes),
-            registry: None,
-        });
-        let asset_url = github_asset_url(source, 42);
-        let github_http = FixtureGithubHttp::default().bytes(&asset_url, bytes);
-        let github = GithubApi::new(&github_http, None);
-        resolve_github_provider_with_client(
-            &user_dirs,
-            project.path(),
-            source,
-            version,
-            "awscc",
-            &mut lock,
-            &github,
-        )
-        .unwrap();
-        lock.save(&provider_lock_path(project.path())).unwrap();
-        let installed = find_installed_provider(
-            &carina_core::paths::ResolvedPath::new(project.path()).unwrap(),
-            &provider_config(source, None).loading_projection(),
-        )
-        .unwrap();
-        let loader_called = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let called = std::sync::Arc::clone(&loader_called);
-
-        let error = block_on(installed.load_with(
-            &user_dirs,
-            &no_local_grants(),
-            &mut |_| {},
-            move |_verified| async move {
-                called.store(true, std::sync::atomic::Ordering::SeqCst);
-                Ok::<_, std::convert::Infallible>(())
-            },
-        ))
-        .unwrap_err();
-
-        assert!(!loader_called.load(std::sync::atomic::Ordering::SeqCst));
-        let identity_error = error.identity_error().unwrap();
-        assert_eq!(identity_error.name_mismatch(), Some(("awscc", "aws")));
-    }
-
-    #[test]
-    fn official_remote_without_user_trust_fails_before_loader() {
+    fn missing_remote_user_trust_record_requires_explicit_consent() {
         let user_dirs = carina_core::TestUserDirs::new();
         let project = tempfile::tempdir().unwrap();
         let trust = user_dirs.trust_record_dir();
         std::fs::create_dir_all(trust).unwrap();
         let source = "github.com/carina-rs/carina-provider-aws";
         let version = "0.1.0";
-        let bytes = b"repository-controlled provider";
+        let bytes = &remote_egress_component(&["api.example.com"], "consent-required");
         let wasm_path = cache_path_wasm(
             &carina_core::paths::ResolvedPath::new(project.path()).unwrap(),
             &source_key(source),
@@ -24917,48 +24511,22 @@ transparency_log_present = false
             &config.loading_projection(),
         )
         .unwrap();
-        let loader_called = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let called = std::sync::Arc::clone(&loader_called);
-
-        let error = block_on(installed.load_with(
-            &user_dirs,
-            &no_local_grants(),
-            &mut |_| {},
-            move |_verified| async move {
-                called.store(true, std::sync::atomic::Ordering::SeqCst);
-                Ok::<_, std::convert::Infallible>(())
-            },
-        ))
-        .unwrap_err();
-
-        assert!(!loader_called.load(std::sync::atomic::Ordering::SeqCst));
+        let prompt =
+            assert_explicit_consent_for_load(&installed, &user_dirs, project.path(), &mut lock);
         assert_eq!(
-            error
-                .identity_error()
-                .unwrap()
-                .unverified_official()
-                .unwrap()
-                .reason(),
-            crate::UnverifiedOfficialProviderReason::MissingRecord
-        );
-        assert!(error.loader_error().is_none());
-        assert!(
-            error.to_string().starts_with(&format!(
-                "{source} is a carina-rs provider but this user hasn't verified it; run `{}`",
-                ProjectCommand::new("init", project.path()),
-            )),
-            "{error}"
+            prompt,
+            "Allow these egress hosts for provider source github.com/carina-rs/carina-provider-aws? [y/N] "
         );
     }
 
     #[test]
-    fn broken_official_remote_user_trust_record_fails_before_loader() {
+    fn broken_remote_user_trust_record_is_a_load_error() {
         let project = tempfile::tempdir().unwrap();
         let user_root = tempfile::tempdir().unwrap();
         let user_dirs = UserDirs::under(user_root.path());
         let source = "github.com/carina-rs/carina-provider-aws";
         let version = "0.1.0";
-        let bytes = b"repository-controlled provider";
+        let bytes = &remote_egress_component(&["api.example.com"], "consent-required");
         let sha256 = sha256_bytes(bytes);
         let wasm_path = cache_path_wasm(
             &carina_core::paths::ResolvedPath::new(project.path()).unwrap(),
@@ -24972,7 +24540,6 @@ transparency_log_present = false
             .into_iter()
             .find_map(|(path, contents)| contents.map(|_| user_dirs.trust_record_dir().join(path)))
             .unwrap();
-        fs::write(record_path, b"{broken json").unwrap();
         let mut lock = LockFile::default();
         lock.upsert(LockEntry {
             name: "aws".into(),
@@ -24994,51 +24561,49 @@ transparency_log_present = false
             &config.loading_projection(),
         )
         .unwrap();
-        let loader_called = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let called = std::sync::Arc::clone(&loader_called);
-
-        let error = block_on(installed.load_with(
-            &user_dirs,
-            &no_local_grants(),
-            &mut |_| {},
-            move |_verified| async move {
-                called.store(true, std::sync::atomic::Ordering::SeqCst);
-                Ok::<_, std::convert::Infallible>(())
-            },
-        ))
-        .unwrap_err();
-
-        assert!(!loader_called.load(std::sync::atomic::Ordering::SeqCst));
-        let identity_error = error.identity_error().expect("typed identity failure");
-        let unverified = identity_error
-            .unverified_official()
-            .expect("unverified-official identity failure");
-        assert_eq!(
-            unverified.reason(),
-            crate::UnverifiedOfficialProviderReason::InvalidRecord
-        );
-        assert!(
-            std::error::Error::source(unverified).is_none(),
-            "the self-contained unverified-official diagnostic must not expose its rendered child again"
-        );
-        assert!(
-            std::error::Error::source(&error).is_none(),
-            "the self-contained artifact diagnostic must not expose its rendered child again"
-        );
-        let rendered = error.to_string();
-        assert!(rendered.contains(source), "{rendered}");
-        assert!(
-            rendered.contains("Failed to parse provider trust record"),
-            "{rendered}"
-        );
-        assert!(
-            rendered.contains(&ProjectCommand::new("init", project.path()).to_string()),
-            "{rendered}"
-        );
+        let record: serde_json::Value =
+            serde_json::from_slice(&fs::read(&record_path).unwrap()).unwrap();
+        let mut wrong_digest = record.clone();
+        wrong_digest["sha256"] = "00".repeat(32).into();
+        let mut wrong_source = record.clone();
+        wrong_source["source"] = "github.com/example/provider-widget".into();
+        let mut invalid_timestamp = record;
+        invalid_timestamp["recorded_at"] = "not a timestamp".into();
+        for (contents, problem) in [
+            (
+                b"{broken json".to_vec(),
+                "Failed to parse provider trust record",
+            ),
+            (
+                serde_json::to_vec(&wrong_digest).unwrap(),
+                "does not match its requested source and sha256",
+            ),
+            (
+                serde_json::to_vec(&wrong_source).unwrap(),
+                "does not match its requested source and sha256",
+            ),
+            (
+                serde_json::to_vec(&invalid_timestamp).unwrap(),
+                "has an invalid recorded_at timestamp",
+            ),
+        ] {
+            fs::write(&record_path, contents).unwrap();
+            assert!(
+                CacheReusePermit::check(&user_dirs, &lock.provider[0].sha256, &source_key(source))
+                    .is_none()
+            );
+            assert_unusable_remote_user_trust_load(
+                &installed,
+                &user_dirs,
+                project.path(),
+                source,
+                problem,
+            );
+        }
     }
 
     #[test]
-    fn unusable_official_user_trust_record_dir_fails_before_loader() {
+    fn unusable_remote_user_trust_record_dir_is_a_load_error() {
         let project = tempfile::tempdir().unwrap();
         let user_root = tempfile::tempdir().unwrap();
         let user_dirs = UserDirs::under(user_root.path());
@@ -25046,7 +24611,7 @@ transparency_log_present = false
         fs::write(user_dirs.trust_record_dir(), b"not a directory").unwrap();
         let source = "github.com/carina-rs/carina-provider-aws";
         let version = "0.1.0";
-        let bytes = b"repository-controlled provider";
+        let bytes = &remote_egress_component(&["api.example.com"], "consent-required");
         let wasm_path = cache_path_wasm(
             &carina_core::paths::ResolvedPath::new(project.path()).unwrap(),
             &source_key(source),
@@ -25075,40 +24640,105 @@ transparency_log_present = false
             &config.loading_projection(),
         )
         .unwrap();
-        let loader_called = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let called = std::sync::Arc::clone(&loader_called);
-
-        let error = block_on(installed.load_with(
+        assert_unusable_remote_user_trust_load(
+            &installed,
             &user_dirs,
-            &no_local_grants(),
-            &mut |_| {},
-            move |_verified| async move {
-                called.store(true, std::sync::atomic::Ordering::SeqCst);
-                Ok::<_, std::convert::Infallible>(())
-            },
-        ))
-        .unwrap_err();
-
-        assert!(!loader_called.load(std::sync::atomic::Ordering::SeqCst));
-        assert_eq!(
-            error
-                .identity_error()
-                .unwrap()
-                .unverified_official()
-                .unwrap()
-                .reason(),
-            crate::UnverifiedOfficialProviderReason::InvalidRecord
+            project.path(),
+            source,
+            "Failed to read provider trust record",
         );
-        let rendered = error.to_string();
-        assert!(rendered.contains(source), "{rendered}");
+    }
+
+    fn assert_unusable_remote_user_trust_load(
+        installed: &InstalledProvider,
+        user_dirs: &UserDirs,
+        project: &Path,
+        source: &str,
+        problem: &str,
+    ) {
+        let loader_called = std::cell::Cell::new(false);
+        let error = block_on(installed.load_with(user_dirs, |_| {
+            loader_called.set(true);
+            async { Ok::<_, io::Error>(()) }
+        }))
+        .expect_err("an unusable verification record must stop provider loading");
+        assert!(!loader_called.get());
         assert!(
-            rendered.contains("Failed to read provider trust record"),
-            "{rendered}"
+            std::error::Error::source(&error).is_none(),
+            "the self-contained Display contract must not expose the rendered child again"
+        );
+        let record_error = match &error.error {
+            ProviderArtifactLoadFailure::UserTrust(record) => &record.problem,
+            ProviderArtifactLoadFailure::Loader(_) => panic!("expected a typed trust-record error"),
+        };
+        assert!(
+            record_error.display_chain().contains(problem),
+            "{record_error}"
+        );
+        if problem == "Failed to parse provider trust record" {
+            assert!(
+                std::error::Error::source(record_error)
+                    .unwrap()
+                    .is::<serde_json::Error>()
+            );
+        } else if problem == "Failed to read provider trust record" {
+            assert!(
+                std::error::Error::source(record_error)
+                    .unwrap()
+                    .is::<io::Error>()
+            );
+        }
+        assert_eq!(
+            error.to_string().lines().next().unwrap(),
+            format!(
+                "provider source {source} verification record is unusable: {}; run `{}`",
+                record_error.display_chain(),
+                ProjectCommand::new("init", project)
+            )
+        );
+        assert_eq!(error.to_string().matches(problem).count(), 1);
+        let sync_error = installed.verified_load::<io::Error>(user_dirs).unwrap_err();
+        assert_eq!(sync_error.to_string(), error.to_string());
+        assert!(std::error::Error::source(&sync_error).is_none());
+    }
+
+    #[test]
+    fn cached_artifact_with_prior_permit_rechecks_unusable_user_trust_record() {
+        let user_dirs = carina_core::TestUserDirs::new();
+        let project = tempfile::tempdir().unwrap();
+        let source = "example/widget";
+        let (_, lock) = installed_registry_consent_fixture(
+            project.path(),
+            &user_dirs,
+            source,
+            Some(&current_carina_rs_signature()),
+        );
+        let entry = &lock.provider[0];
+        let permit = CacheReusePermit::check(&user_dirs, &entry.sha256, &source_key(source))
+            .expect("a valid record must initially permit reuse");
+        let record_path = snapshot_tree(user_dirs.trust_record_dir())
+            .into_iter()
+            .find_map(|(path, contents)| contents.map(|_| user_dirs.trust_record_dir().join(path)))
+            .unwrap();
+        fs::write(record_path, b"{broken json").unwrap();
+        assert!(CacheReusePermit::check(&user_dirs, &entry.sha256, &source_key(source)).is_none());
+
+        let project_dir = ResolvedPath::new(project.path()).unwrap();
+        let install_lock = ProviderInstallLock::acquire(&project_dir).unwrap();
+        let artifact =
+            VerifiedArtifact::from_cache(&permit, entry, "widget", &install_lock).unwrap();
+        let installed = InstalledProvider::from_verified(artifact, "widget".into());
+        assert_unusable_remote_user_trust_load(
+            &installed,
+            &user_dirs,
+            project.path(),
+            source,
+            "Failed to parse provider trust record",
         );
     }
 
     #[test]
-    fn official_github_revision_without_user_trust_fails_before_loader() {
+    fn github_revision_without_pin_requires_explicit_consent() {
         let user_dirs = carina_core::TestUserDirs::new();
         let project = tempfile::tempdir().unwrap();
         let trust = user_dirs.trust_record_dir();
@@ -25117,7 +24747,7 @@ transparency_log_present = false
         let revision = "main";
         let resolved_sha =
             CommitSha::new("deadbeefcafe1234567890abcdef1234567890ab".into()).unwrap();
-        let bytes = b"verified revision provider";
+        let bytes = &remote_egress_component(&["api.example.com"], "revision-consent");
         let wasm_path = crate::revision_resolver::cache_path_revision(
             &carina_core::paths::ResolvedPath::new(project.path()).unwrap(),
             &github_source(source),
@@ -25148,31 +24778,12 @@ transparency_log_present = false
             &config.loading_projection(),
         )
         .unwrap();
-        let loader_called = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let called = std::sync::Arc::clone(&loader_called);
-
-        let error = block_on(installed.load_with(
-            &user_dirs,
-            &no_local_grants(),
-            &mut |_| {},
-            move |_verified| async move {
-                called.store(true, std::sync::atomic::Ordering::SeqCst);
-                Ok::<_, std::convert::Infallible>(())
-            },
-        ))
-        .unwrap_err();
-
-        assert!(!loader_called.load(std::sync::atomic::Ordering::SeqCst));
+        let prompt =
+            assert_explicit_consent_for_load(&installed, &user_dirs, project.path(), &mut lock);
         assert_eq!(
-            error
-                .identity_error()
-                .unwrap()
-                .unverified_official()
-                .unwrap()
-                .reason(),
-            crate::UnverifiedOfficialProviderReason::MissingRecord
+            prompt,
+            "Allow these egress hosts for provider source github.com/carina-rs/carina-provider-aws? [y/N] "
         );
-        assert!(error.to_string().contains(source), "{error}");
     }
 
     #[test]
@@ -25211,25 +24822,10 @@ transparency_log_present = false
             &config.loading_projection(),
         )
         .unwrap();
-        let loader_called = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let called = std::sync::Arc::clone(&loader_called);
-
-        let error = block_on(installed.load_with(
-            &user_dirs,
-            &no_local_grants(),
-            &mut |_| {},
-            move |_verified| async move {
-                called.store(true, std::sync::atomic::Ordering::SeqCst);
-                Ok::<_, std::convert::Infallible>(())
-            },
-        ))
-        .unwrap_err();
-
-        assert!(!loader_called.load(std::sync::atomic::Ordering::SeqCst));
-        assert!(error.identity_error().is_some());
+        let load = load_for_consent_test(&installed, &user_dirs);
         assert!(
-            error.to_string().contains("signer is not carina-rs"),
-            "{error}"
+            load.carina_rs_signed().is_none(),
+            "a lock signer cannot replace verified user evidence"
         );
     }
 
@@ -25271,17 +24867,12 @@ transparency_log_present = false
         )
         .unwrap();
 
-        let class = block_on(installed.load_with(
-            &user_dirs,
-            &no_local_grants(),
-            &mut |_| {},
-            |verified| async move {
-                Ok::<_, std::convert::Infallible>(verified.identity().trust().class())
-            },
-        ))
+        let class = block_on(installed.load_with(&user_dirs, |verified| async move {
+            Ok::<_, std::convert::Infallible>(verified.identity().trust().is_carina_rs_signed())
+        }))
         .unwrap();
 
-        assert_eq!(class, ProviderTrustClass::Untrusted);
+        assert!(!class);
     }
 
     #[test]
@@ -25568,17 +25159,12 @@ transparency_log_present = false
         .unwrap();
 
         let (loaded_bytes, configured_name) = installed
-            .load_with(
-                &user_dirs,
-                &no_local_grants(),
-                &mut |_| {},
-                |verified| async move {
-                    Ok::<_, std::convert::Infallible>((
-                        verified.bytes().as_bytes().to_vec(),
-                        verified.identity().configured_name().to_string(),
-                    ))
-                },
-            )
+            .load_with(&user_dirs, |verified| async move {
+                Ok::<_, std::convert::Infallible>((
+                    verified.bytes().as_bytes().to_vec(),
+                    verified.identity().configured_name().to_string(),
+                ))
+            })
             .await
             .unwrap();
 
@@ -25871,7 +25457,6 @@ transparency_log_present = false
             &install_lock,
             &loading_configs(&providers),
             LockMode::Normal,
-            &mut |_| {},
         )
         .expect_err("mismatched lock must abort resolve_all");
         assert!(err.to_string().contains("--upgrade"), "{err}");

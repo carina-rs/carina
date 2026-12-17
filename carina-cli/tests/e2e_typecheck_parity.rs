@@ -4195,14 +4195,6 @@ impl Provider for NoopProvider {
     ) -> BoxFuture<'_, carina_core::provider::ProviderResult<()>> {
         Box::pin(async { unimplemented!("e2e parity tests do not exercise apply") })
     }
-
-    fn required_permissions(
-        &self,
-        _id: &carina_core::resource::ResourceId,
-        _op: carina_core::effect::PlanOp,
-    ) -> ProviderResult<Vec<String>> {
-        Ok(Vec::new())
-    }
 }
 
 // ============================================================================

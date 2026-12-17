@@ -19,8 +19,7 @@ async fn production_construction_and_analysis_need_no_transport() {
         std::fs::write(fixture.path().join(name), text).unwrap();
     }
     let user_dirs = UserDirs::under(&fixture.path().join("home"));
-    let builder: FactoryBuilder =
-        Arc::new(move |configs| build_factories(Ok(&user_dirs), configs, &Default::default()));
+    let builder: FactoryBuilder = Arc::new(move |configs| build_factories(Ok(&user_dirs), configs));
     let providers = tokio::sync::RwLock::new(ProviderStates::new(EnvironmentSnapshot::empty()));
     let reload = reload_provider_states(
         fixture.path(),
@@ -91,7 +90,6 @@ async fn factory_loader_receives_resolver_verified_bytes_and_retains_error_prove
     let (factories, errors, fingerprint) = build_factories_with_loader(
         Ok(&dirs),
         &[(fixture.path().to_path_buf(), config)],
-        &Default::default(),
         loader.as_ref(),
     );
     assert!(factories.is_empty());

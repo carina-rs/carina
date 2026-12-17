@@ -7,7 +7,6 @@ use std::collections::BTreeMap;
 use std::sync::Mutex;
 use text_fixtures::NativeWireFixture;
 
-use carina_core::effect::PlanOp;
 use carina_core::provider::{
     AppliedIdentifier, BoxFuture, CanonicalProviderConfigAttributes, CreateAttempt, CreateFailure,
     CreateOutcome, CreateRequest, InitializeOutcome, InitializeOutcomeMint, Provider,
@@ -460,10 +459,6 @@ impl Provider for EchoMock {
         assert_eq!(self.failure, Failure::Delete);
         let error = self.error("delete", &self.remembered_password());
         Box::pin(async { Err(error) })
-    }
-
-    fn required_permissions(&self, _: &ResourceId, _: PlanOp) -> ProviderResult<Vec<String>> {
-        Ok(Vec::new())
     }
 }
 

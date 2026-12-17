@@ -94,7 +94,7 @@ with tempfile.TemporaryDirectory(prefix="carina-provider-cause-api-") as tempora
         'serde = { version = "1", features = ["derive"] }\n'
         'serde_json = "1"\n\n'
         '[features]\nunified-test-utils = ["carina-core/test-utils", "carina-plugin-sdk/test-utils"]\n'
-        'export-http = []\nexport-aws = ["carina-plugin-sdk/aws"]\nforbidden-provider-host = ["dep:host-feature-enabler"]\n\n'
+        'export-http = []\nforbidden-provider-host = ["dep:host-feature-enabler"]\n\n'
         '[patch.crates-io]',
     ))
     # Activate core's host feature through another dependency, not a direct
@@ -112,7 +112,7 @@ with tempfile.TemporaryDirectory(prefix="carina-provider-cause-api-") as tempora
         '[dependencies]\nhost-feature-enabler = { path = "host-feature-enabler", optional = true }',
         1,
     ))
-    for world in ([], ["--features", "export-http"], ["--features", "export-aws"]):
+    for world in ([], ["--features", "export-http"]):
         shutil.copyfile(repo / "scripts/tests/provider-cause-test-api/wasm_export_forbid_unsafe.rs", fixture / "src/lib.rs")
         result = subprocess.run([
             "cargo", "check", "--offline", "--lib", "--target", "wasm32-wasip2", *world,

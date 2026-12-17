@@ -7,8 +7,6 @@ for fixture in \
   carina-provider-mock \
   carina-provider-mock-raw-float \
   carina-provider-mock-http \
-  carina-provider-mock-http-aws \
-  carina-provider-mock-http-aws-unused \
   carina-provider-mock-http-sdk-only \
   carina-provider-mock-http-secret-explicit \
   carina-provider-mock-http-secret-defaults; do
