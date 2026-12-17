@@ -433,6 +433,9 @@ mod tests {
         for source in [
             "let value = secret(mock.decrypt('x'))",
             "let value = secret(Us.kms.decrypt2_key ('x'))",
+            "let value = secret(mock.Kms.decrypt('x'))",
+            "let value = secret(mock.kms.deCrypt('x'))",
+            "let value = secret(mock.kms.Key('x'))",
             "let value = secret(mock.kms.decrypt /* gap */ (\n'x', env('C')\n))",
             "arguments { require mock.kms.decrypt('x') == 'y', 'invalid' }",
             "arguments { x: String { validation { condition = secret(mock.kms.decrypt('x')) == 'y' error_message = 'invalid' } } }",
@@ -454,8 +457,6 @@ mod tests {
     fn provider_call_rejects_invalid_names_and_restricted_positions() {
         for source in [
             "let value = mock.a.kms.decrypt('x')",
-            "let value = mock.Kms.decrypt('x')",
-            "let value = mock.kms.deCrypt('x')",
             "let value = mock.123('x')",
             "let value = mock .kms.decrypt('x')",
             "let value = mock.kms .decrypt('x')",

@@ -1,0 +1,272 @@
+//! Directory fixtures shared by validate and LSP regressions for carina#4759 A.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+pub const OLD_DECRYPT_MESSAGE: &str = "decrypt() is no longer a built-in function. Use the provider's function through the instance whose credentials should be used, for example secret(<provider>.kms.decrypt(ciphertext)).";
+pub const RESERVED_DECRYPT_MESSAGE: &str = "function name 'decrypt' is reserved: decrypt() is no longer a built-in function; choose another name";
+pub const POSITION_MESSAGE: &str =
+    "secret() is allowed only as a complete attribute value or a value inside a map literal.";
+pub const COLLECTION_MESSAGE: &str = "secret() payload cannot be a map or list.";
+pub const CONFIGURATION_MESSAGE: &str =
+    "secret() cannot be used in provider or backend configuration.";
+pub const REFERENCE_MESSAGE: &str = "Cannot read an attribute or leaf containing secret(); move the public part into a let and use it from there.";
+pub const UNWRAPPED_MESSAGE: &str =
+    "mock.kms.decrypt() returns a secret value; write it as secret(mock.kms.decrypt(...))";
+pub const COMBINED_MESSAGE: &str = "secret() must contain mock.kms.decrypt(...) as its whole value; the decrypted value cannot be combined with other expressions. Encrypt the complete value instead.";
+pub const LATE_ARGUMENT_MESSAGE: &str = "mock.kms.decrypt(): arguments must be known at plan time; src.identifier is known only after apply";
+pub const DATA_ARGUMENT_MESSAGE: &str = "mock.kms.decrypt(): arguments must be known at plan time; roles.names[0] is not known at validate";
+pub const UPSTREAM_ARGUMENT_MESSAGE: &str = "mock.kms.decrypt(): arguments must be known at plan time; up.ciphertext is not known at validate";
+pub const COLLISION_MESSAGE: &str =
+    "mock is both a let binding and a provider instance; rename the let binding";
+
+#[derive(Clone, Copy, Debug)]
+pub enum Availability {
+    Installed,
+    Missing,
+}
+
+impl Availability {
+    pub fn rewrite(self, source: &str) -> String {
+        match self {
+            Self::Installed => source.to_owned(),
+            // Match the explicit, unavailable provider used by other CLI tests.
+            // Never run init for this fixture: validate must work without a plugin.
+            Self::Missing => source
+                .replace(
+                    "provider mock {",
+                    "provider absent {\n  source = 'github.com/example/carina-provider-absent'\n  version = '=1.0.0'\n",
+                )
+                .replace("mock", "absent")
+                // Keep destination/source schemas available. Only the provider
+                // whose function is called is missing; resource knowledge and
+                // attribute-position checks must still exercise the real mock.
+                .replace("absent.test.resource {", "mock.test.resource {")
+                .replace("absent.iam.Roles {", "mock.iam.Roles {"),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum Expected {
+    Accept,
+    Message(String),
+    SyntaxError,
+}
+
+pub struct Fixture {
+    directory: tempfile::TempDir,
+    pub files: BTreeMap<PathBuf, String>,
+    pub availability: Availability,
+    pub expected: Expected,
+    pub anchor: Option<(&'static str, &'static str)>,
+}
+
+impl Fixture {
+    pub fn new(availability: Availability, main: impl AsRef<str>) -> Self {
+        Self {
+            directory: tempfile::tempdir().unwrap(),
+            files: BTreeMap::new(),
+            availability,
+            expected: Expected::Accept,
+            anchor: None,
+        }
+        .file(
+            "backend.crn",
+            "backend local { path = 'carina.state.json' }\n",
+        )
+        .file("providers.crn", "provider mock {}\n")
+        .file("main.crn", main.as_ref())
+    }
+
+    pub fn resource(availability: Availability, body: &str) -> Self {
+        Self::new(availability, resource(body))
+    }
+
+    pub fn path(&self) -> &Path {
+        self.directory.path()
+    }
+
+    pub fn file(mut self, relative: &str, source: &str) -> Self {
+        let mut source = self.availability.rewrite(source);
+        if matches!(self.availability, Availability::Missing) && relative == "providers.crn" {
+            source.insert_str(0, "provider mock {}\n");
+        }
+        let path = self.path().join(relative);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, &source).unwrap();
+        self.files.insert(path, source);
+        self
+    }
+
+    pub fn reject(mut self, message: &str) -> Self {
+        self.expected = Expected::Message(self.availability.rewrite(message));
+        self
+    }
+
+    pub fn syntax_error(mut self) -> Self {
+        self.expected = Expected::SyntaxError;
+        self
+    }
+
+    pub fn at(mut self, relative: &'static str, token: &'static str) -> Self {
+        self.anchor = Some((relative, token));
+        self
+    }
+
+    pub fn expected_start(&self) -> Option<(PathBuf, usize, usize)> {
+        let (relative, token) = self.anchor?;
+        let path = self.path().join(relative);
+        let source = &self.files[&path];
+        let token = self.availability.rewrite(token);
+        let offset = source.find(&token).expect("authored diagnostic anchor");
+        let before = &source[..offset];
+        let line = before.bytes().filter(|byte| *byte == b'\n').count() + 1;
+        let column = before.rsplit('\n').next().unwrap().chars().count() + 1;
+        Some((path, line, column))
+    }
+}
+
+pub fn resource(body: &str) -> String {
+    // A named resource does not require an unavailable schema to derive its ID.
+    format!("let dst = mock.test.resource {{\n  name = 'dst'\n  {body}\n}}\n")
+}
+
+pub fn with_source(body: &str) -> String {
+    "let src = mock.test.resource { name = 'src' }\n".to_owned() + &resource(body)
+}
+
+pub fn module_argument(availability: Availability, expression: &str) -> Fixture {
+    Fixture::new(
+        availability,
+        format!("let m = use {{ source = './m' }}\nlet child = m {{ v = {expression} }}\n"),
+    )
+    .file("m/arguments.crn", "arguments { v: String }\n")
+    .file("m/main.crn", "let dst = mock.test.resource { name = v }\n")
+}
+
+pub fn upstream_argument(availability: Availability) -> Fixture {
+    Fixture::new(
+        availability,
+        "let up = upstream_state { source = './up' }\n".to_owned()
+            + &resource("comment = secret(mock.kms.decrypt(up.ciphertext))"),
+    )
+    .file(
+        "up/backend.crn",
+        "backend local { path = 'carina.state.json' }\n",
+    )
+    .file("up/providers.crn", "provider mock {}\n")
+    .file("up/main.crn", "let ciphertext = 'AQID'\n")
+    .file(
+        "up/exports.crn",
+        "exports { ciphertext: String = ciphertext }\n",
+    )
+    .reject(UPSTREAM_ARGUMENT_MESSAGE)
+}
+
+// Each consumer creates individually named tests, each with an installed mock
+// and an unavailable plugin. Names carry the issue table's row numbers.
+macro_rules! provider_function_cases {
+    ($case:ident) => {
+        $case!(row01_attribute, |a| Fixture::resource(a, "comment = secret(mock.kms.decrypt('AQID'))"));
+        $case!(row02_map_value, |a| Fixture::resource(a, "tags = { k = secret(mock.kms.decrypt('AQID')) }"));
+        $case!(row03_alias_in_sibling_file, |a| Fixture::resource(a, "comment = secret(us.kms.decrypt('AQID'))")
+            .file("aliases.crn", "let us = provider mock {}\n"));
+        $case!(row04_two_arguments, |a| Fixture::resource(a, "comment = secret(mock.kms.decrypt('AQID', 'alias/k'))"));
+        $case!(row05_one_word_function, |a| Fixture::resource(a, "comment = secret(mock.decrypt('AQID'))"));
+        $case!(row06_literal_let_argument, |a| Fixture::resource(a, "comment = secret(mock.kms.decrypt(p))")
+            .file("locals.crn", "let p = 'AQID'\n"));
+        $case!(row07_environment_argument, |a| Fixture::resource(a, "comment = secret(mock.kms.decrypt(env('CARINA_4759_CIPHERTEXT')))"));
+        $case!(row08_interpolated_argument, |a| Fixture::resource(a, "comment = secret(mock.kms.decrypt(\"${p}ID\"))")
+            .file("locals.crn", "let p = 'AQ'\n"));
+
+        $case!(row10_old_attribute, |a| Fixture::resource(a, "comment = decrypt('AQID')")
+            .reject(OLD_DECRYPT_MESSAGE).at("main.crn", "decrypt("));
+        $case!(row11_old_map_value, |a| Fixture::resource(a, "tags = { k = decrypt('AQID') }").reject(OLD_DECRYPT_MESSAGE));
+        $case!(row12_old_pipe, |a| Fixture::resource(a, "comment = 'AQID' |> decrypt()").reject(OLD_DECRYPT_MESSAGE));
+        $case!(row13_old_inside_secret, |a| Fixture::resource(a, "comment = secret(decrypt('AQID'))").reject(OLD_DECRYPT_MESSAGE));
+        $case!(row14_old_let, |a| Fixture::new(a, "let unused = decrypt('AQID')\n").reject(OLD_DECRYPT_MESSAGE));
+        $case!(row15_old_interpolation, |a| Fixture::resource(a, "comment = \"a-${decrypt('AQID')}\"").reject(OLD_DECRYPT_MESSAGE));
+        $case!(row16_old_export, |a| Fixture::new(a, "")
+            .file("exports.crn", "exports { e: String = decrypt('AQID') }\n").reject(OLD_DECRYPT_MESSAGE));
+        $case!(row17_old_module_argument, |a| module_argument(a, "decrypt('AQID')").reject(OLD_DECRYPT_MESSAGE));
+        $case!(row18_old_user_function_body, |a| Fixture::new(a, "fn f(c: String): String { decrypt(c) }\n").reject(OLD_DECRYPT_MESSAGE));
+        $case!(row19_old_provider_configuration, |a| Fixture::new(a, "")
+            .file("providers.crn", "provider mock { default_tags = { T = decrypt('AQID') } }\n").reject(OLD_DECRYPT_MESSAGE));
+        $case!(row20_old_resource_argument, |a| Fixture::new(a, with_source("comment = decrypt(src.identifier)")).reject(OLD_DECRYPT_MESSAGE));
+        $case!(row21_old_three_arguments, |a| Fixture::resource(a, "comment = decrypt('AQID', 'alias/k', 'x')").reject(OLD_DECRYPT_MESSAGE));
+        $case!(row22_reserved_function_name, |a| Fixture::new(a, "fn decrypt(c: String): String { c }\n").reject(RESERVED_DECRYPT_MESSAGE));
+
+        $case!(row23_unwrapped_attribute, |a| Fixture::resource(a, "comment = mock.kms.decrypt('AQID')")
+            .reject(UNWRAPPED_MESSAGE).at("main.crn", "mock.kms.decrypt("));
+        $case!(row24_unwrapped_map_value, |a| Fixture::resource(a, "tags = { k = mock.kms.decrypt('AQID') }").reject(UNWRAPPED_MESSAGE));
+        $case!(row25_unwrapped_let, |a| Fixture::new(a, "let unused = mock.kms.decrypt('AQID')\n").reject(UNWRAPPED_MESSAGE));
+        $case!(row26_secret_let, |a| Fixture::new(a, "let unused = secret(mock.kms.decrypt('AQID'))\n")
+            .reject(POSITION_MESSAGE).at("main.crn", "secret("));
+        $case!(row27_secret_export, |a| Fixture::new(a, "")
+            .file("exports.crn", "exports { e: String = secret(mock.kms.decrypt('AQID')) }\n").reject(POSITION_MESSAGE));
+        $case!(row28_secret_module_argument, |a| module_argument(a, "secret(mock.kms.decrypt('AQID'))").reject(POSITION_MESSAGE));
+        $case!(row29_unwrapped_interpolation, |a| Fixture::resource(a, "comment = \"a-${mock.kms.decrypt('AQID')}\"").reject(UNWRAPPED_MESSAGE));
+        $case!(row30_secret_function_body, |a| Fixture::new(a, "fn f(c: String): String { secret(mock.kms.decrypt(c)) }\n").reject(POSITION_MESSAGE));
+        $case!(row31_secret_provider_configuration, |a| Fixture::new(a, "")
+            .file("providers.crn", "provider mock { default_tags = { T = secret(mock.kms.decrypt('AQID')) } }\n")
+            .reject(CONFIGURATION_MESSAGE).at("providers.crn", "secret("));
+        $case!(row32_combined_interpolation, |a| Fixture::resource(a, "comment = secret(\"a-${mock.kms.decrypt('AQID')}\")").reject(COMBINED_MESSAGE));
+        $case!(row33_combined_builtin, |a| Fixture::resource(a, "comment = secret(upper(mock.kms.decrypt('AQID')))").reject(COMBINED_MESSAGE));
+        $case!(row34_combined_coalesce, |a| Fixture::resource(a, "comment = secret(mock.kms.decrypt('AQID') ?? 'x')").reject(COMBINED_MESSAGE));
+        $case!(row35_combined_conditional, |a| Fixture::resource(a, "comment = secret(if true { mock.kms.decrypt('AQID') } else { 'x' })").reject(COMBINED_MESSAGE));
+        $case!(row36_provider_pipe_syntax, |a| Fixture::resource(a, "comment = secret('AQID' |> mock.kms.decrypt())").syntax_error());
+        $case!(row37_nested_provider_call, |a| Fixture::resource(a, "comment = secret(mock.kms.decrypt(mock.kms.decrypt('AQID')))").reject(UNWRAPPED_MESSAGE));
+        $case!(row38_secret_in_arguments, |a| Fixture::resource(a, "comment = secret(mock.kms.decrypt(secret('AQID')))").reject(POSITION_MESSAGE));
+        $case!(row39_resource_argument, |a| Fixture::new(a, with_source("comment = secret(mock.kms.decrypt(src.identifier))")).reject(LATE_ARGUMENT_MESSAGE));
+        $case!(row40_resource_argument_through_let, |a| Fixture::new(a, with_source("comment = secret(mock.kms.decrypt(p))"))
+            .file("locals.crn", "let p = src.identifier\n").reject(LATE_ARGUMENT_MESSAGE));
+        $case!(row41_data_source_argument, |a| Fixture::resource(a, "comment = secret(mock.kms.decrypt(roles.names[0]))")
+            .file("data.crn", "let roles = read mock.iam.Roles { name_regex = 'x' }\n").reject(DATA_ARGUMENT_MESSAGE));
+        $case!(row41_upstream_export_argument, upstream_argument);
+
+        // Declaration checks belong to B. A accepts arbitrary function names,
+        // argument counts/types, and resource-shaped names without a schema.
+        $case!(row42_undeclared_name_deferred_to_b, |a| Fixture::resource(a, "comment = secret(mock.kms.decryptt('AQID'))"));
+        $case!(row43_four_segments_syntax, |a| Fixture::resource(a, "comment = secret(mock.a.kms.decrypt('AQID'))").syntax_error());
+        $case!(row44_zero_arguments_deferred_to_b, |a| Fixture::resource(a, "comment = secret(mock.kms.decrypt())"));
+        $case!(row45_argument_type_deferred_to_b, |a| Fixture::resource(a, "comment = secret(mock.kms.decrypt(1))"));
+        $case!(row46_resource_name_deferred_to_b, |a| Fixture::resource(a, "comment = secret(mock.test.resource('AQID'))"));
+        $case!(row48_plain_let_instance, |a| Fixture::resource(a, "comment = secret(p.kms.decrypt('AQID'))")
+            .file("locals.crn", "let p = 'x'\n")
+            .reject("p is not a provider instance; provider functions are called as <instance>.<function>(...)"));
+        $case!(row49_missing_instance, |a| Fixture::resource(a, "comment = secret(foo.kms.decrypt('AQID'))")
+            .reject("foo is not a provider instance; provider functions are called as <instance>.<function>(...)"));
+        $case!(row50_let_instance_collision, |a| Fixture::resource(a, "comment = secret(mock.kms.decrypt('AQID'))")
+            .file("locals.crn", "let mock = 'x'\n").reject(COLLISION_MESSAGE));
+        $case!(row50_collision_without_call_is_allowed, |a| Fixture::resource(a, "comment = 'ordinary'")
+            .file("locals.crn", "let mock = 'x'\n"));
+        $case!(row51_space_before_parenthesis, |a| Fixture::resource(a, "comment = secret(mock.kms.decrypt ('AQID'))"));
+        $case!(row52_enum_call_syntax, |a| Fixture::resource(a, "comment = secret(mock.test.Resource.Kind.a('AQID'))").syntax_error());
+
+        $case!(pure_builtin_arguments, |a| Fixture::resource(a, "comment = secret(mock.kms.decrypt(upper(p), \"alias/${lower('K')}\"))")
+            .file("locals.crn", "let p = 'aqid'\n"));
+        $case!(uppercase_function_segments, |a| Fixture::resource(a, "comment = secret(mock.kms.Key('AQID'))"));
+        $case!(authored_alias_in_unwrapped_message, |a| Fixture::resource(a, "comment = us.kms.decrypt('AQID')")
+            .file("aliases.crn", "let us = provider mock {}\n")
+            .reject("us.kms.decrypt() returns a secret value; write it as secret(us.kms.decrypt(...))"));
+        $case!(authored_alias_in_combined_message, |a| Fixture::resource(a, "comment = secret(upper(us.decrypt('AQID')))")
+            .file("aliases.crn", "let us = provider mock {}\n")
+            .reject("secret() must contain us.decrypt(...) as its whole value; the decrypted value cannot be combined with other expressions. Encrypt the complete value instead."));
+        $case!(secret_backend_configuration, |a| Fixture::new(a, "")
+            .file("backend.crn", "backend local { path = secret(mock.kms.decrypt('AQID')) }\n").reject(CONFIGURATION_MESSAGE));
+        $case!(secret_map_payload, |a| Fixture::resource(a, "tags = secret({ k = 'v' })").reject(COLLECTION_MESSAGE));
+        $case!(secret_list_payload, |a| Fixture::resource(a, "items = secret(['v'])").reject(COLLECTION_MESSAGE));
+        $case!(secret_reference_message, |a| Fixture::new(a,
+            "let src = mock.test.resource { name = 'src' comment = secret('v') }\n".to_owned()
+                + &resource("comment = src.comment")).reject(REFERENCE_MESSAGE));
+        $case!(old_backend_configuration, |a| Fixture::new(a, "")
+            .file("backend.crn", "backend local { path = decrypt('AQID') }\n").reject(OLD_DECRYPT_MESSAGE));
+        $case!(old_no_arguments, |a| Fixture::resource(a, "comment = decrypt()").reject(OLD_DECRYPT_MESSAGE));
+        $case!(old_non_string_argument, |a| Fixture::resource(a, "comment = decrypt(1)").reject(OLD_DECRYPT_MESSAGE));
+        $case!(old_collection_argument, |a| Fixture::resource(a, "comment = decrypt({ k = 'v' })").reject(OLD_DECRYPT_MESSAGE));
+        $case!(old_nested_secret_argument, |a| Fixture::resource(a, "comment = decrypt(secret('AQID'))").reject(OLD_DECRYPT_MESSAGE));
+    };
+}
+
+pub(crate) use provider_function_cases;
