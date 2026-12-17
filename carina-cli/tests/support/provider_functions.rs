@@ -1,4 +1,4 @@
-//! Directory fixtures shared by validate and LSP regressions for carina#4759 A.
+//! Directory fixtures shared by validate, plan and LSP regressions for carina#4759.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -35,6 +35,7 @@ impl Availability {
             // Never run init for this fixture: validate must work without a plugin.
             Self::Missing => source
                 .replace("mock", "absent")
+                .replace("awscc", "absent")
                 // Keep destination/source schemas available. Only the provider
                 // whose function is called is missing; resource knowledge and
                 // attribute-position checks must still exercise the real mock.
@@ -49,6 +50,7 @@ pub enum Expected {
     Accept,
     Message(String),
     SyntaxError,
+    MissingResourceSchema(String),
 }
 
 pub struct Fixture {
@@ -57,6 +59,7 @@ pub struct Fixture {
     pub availability: Availability,
     pub expected: Expected,
     pub anchor: Option<(&'static str, &'static str)>,
+    pub no_function_provider: bool,
 }
 
 impl Fixture {
@@ -67,6 +70,7 @@ impl Fixture {
             availability,
             expected: Expected::Accept,
             anchor: None,
+            no_function_provider: false,
         }
         .file(
             "backend.crn",
@@ -110,6 +114,24 @@ impl Fixture {
         self
     }
 
+    pub fn reject_when_schema_available(self, message: &str) -> Self {
+        match self.availability {
+            Availability::Installed => self.reject(message),
+            Availability::Missing => self,
+        }
+    }
+
+    pub fn reject_resource_when_schema_available(mut self, message: &str, instance: &str) -> Self {
+        match self.availability {
+            Availability::Installed => self.reject(message),
+            Availability::Missing => {
+                self.expected =
+                    Expected::MissingResourceSchema(self.availability.rewrite(instance));
+                self
+            }
+        }
+    }
+
     pub fn syntax_error(mut self) -> Self {
         self.expected = Expected::SyntaxError;
         self
@@ -132,6 +154,63 @@ impl Fixture {
         Some((path, line, column))
     }
 }
+
+pub fn no_function_provider(availability: Availability) -> Fixture {
+    let mut fixture =
+        Fixture::resource(availability, "comment = secret(awscc.kms.decrypt('AQID'))").file(
+            "providers.crn",
+            match availability {
+                Availability::Installed => {
+                    "provider mock {}\nprovider mock_http { source = 'file://no-functions.wasm' }\nlet awscc = provider mock_http {}\n"
+                }
+                Availability::Missing => "provider awscc {}\n",
+            },
+        );
+    fixture.no_function_provider = true;
+    fixture.reject_when_schema_available("provider awscc declares no function kms.decrypt")
+}
+
+macro_rules! provider_declaration_cases {
+    ($case:ident) => {
+        $case!(row09_provider_declares_no_functions, no_function_provider);
+        $case!(row42_undeclared_name, |a| Fixture::resource(a, "comment = secret(mock.kms.decryptt('AQID'))")
+            .reject_when_schema_available("provider mock declares no function kms.decryptt (did you mean kms.decrypt?)")
+            .at("main.crn", "mock.kms.decryptt("));
+        $case!(row44_zero_arguments, |a| Fixture::resource(a, "comment = secret(mock.kms.decrypt())")
+            .reject_when_schema_available("mock.kms.decrypt() expects 1 to 2 arguments, got 0")
+            .at("main.crn", "mock.kms.decrypt("));
+        $case!(row45_argument_type, |a| Fixture::resource(a, "comment = secret(mock.kms.decrypt(1))")
+            .reject_when_schema_available("mock.kms.decrypt(): argument ciphertext expects String, got Int")
+            .at("main.crn", "mock.kms.decrypt("));
+        $case!(row46_resource_name, |a| Fixture::resource(a, "comment = secret(mock.test.resource('AQID'))")
+            .reject_when_schema_available("mock.test.resource is a resource type, not a function; write it as mock.test.resource { ... }")
+            .at("main.crn", "mock.test.resource("));
+        $case!(row47_function_as_resource, |a| Fixture::new(a, "let dst = mock.kms.decrypt { name = 'dst' }\n")
+            .reject_resource_when_schema_available("mock.kms.decrypt is a function, not a resource type; write it as secret(mock.kms.decrypt(...)) in an attribute value", "mock")
+            .at("main.crn", "mock.kms.decrypt {"));
+        $case!(row42_alias_undeclared_name, |a| Fixture::resource(a, "comment = secret(us.kms.decryptt('AQID'))")
+            .file("aliases.crn", "let us = provider mock {}\n")
+            .reject_when_schema_available("provider us declares no function kms.decryptt (did you mean kms.decrypt?)"));
+        $case!(row44_alias_zero_arguments, |a| Fixture::resource(a, "comment = secret(us.kms.decrypt())")
+            .file("aliases.crn", "let us = provider mock {}\n")
+            .reject_when_schema_available("us.kms.decrypt() expects 1 to 2 arguments, got 0"));
+        $case!(row45_alias_argument_type, |a| Fixture::resource(a, "comment = secret(us.kms.decrypt(1))")
+            .file("aliases.crn", "let us = provider mock {}\n")
+            .reject_when_schema_available("us.kms.decrypt(): argument ciphertext expects String, got Int"));
+        $case!(row46_alias_resource_name, |a| Fixture::resource(a, "comment = secret(us.test.resource('AQID'))")
+            .file("aliases.crn", "let us = provider mock {}\n")
+            .reject_when_schema_available("us.test.resource is a resource type, not a function; write it as us.test.resource { ... }"));
+        $case!(row47_alias_function_as_resource, |a| Fixture::new(a, "let dst = us.kms.decrypt { name = 'dst' }\n")
+            .file("aliases.crn", "let us = provider mock {}\n")
+            .reject_resource_when_schema_available("us.kms.decrypt is a function, not a resource type; write it as secret(us.kms.decrypt(...)) in an attribute value", "us"));
+        $case!(declaration_too_many_arguments, |a| Fixture::resource(a, "comment = secret(mock.kms.decrypt('AQID', 'alias/k', 'extra'))")
+            .reject_when_schema_available("mock.kms.decrypt() expects 1 to 2 arguments, got 3"));
+        $case!(declaration_optional_argument_type, |a| Fixture::resource(a, "comment = secret(mock.kms.decrypt('AQID', 1))")
+            .reject_when_schema_available("mock.kms.decrypt(): argument key_id expects String, got Int"));
+    };
+}
+
+pub(crate) use provider_declaration_cases;
 
 pub fn resource(body: &str) -> String {
     // A named resource does not require an unavailable schema to derive its ID.
@@ -174,6 +253,7 @@ pub fn upstream_argument(availability: Availability) -> Fixture {
 // and an unavailable plugin. Names carry the issue table's row numbers.
 macro_rules! provider_function_cases {
     ($case:ident) => {
+        provider_declaration_cases!($case);
         $case!(row01_attribute, |a| Fixture::resource(a, "comment = secret(mock.kms.decrypt('AQID'))"));
         $case!(row02_map_value, |a| Fixture::resource(a, "tags = { k = secret(mock.kms.decrypt('AQID')) }"));
         $case!(row03_alias_in_sibling_file, |a| Fixture::resource(a, "comment = secret(us.kms.decrypt('AQID'))")
@@ -299,13 +379,7 @@ macro_rules! provider_function_cases {
             "let src = mock.test.resource { name = 'src' }\nlet ready = wait src { until = mock.kms.decrypt('AQID') == 'ready' }\n")
             .reject(UNWRAPPED_MESSAGE));
 
-        // Declaration checks belong to B. A accepts arbitrary function names,
-        // argument counts/types, and resource-shaped names without a schema.
-        $case!(row42_undeclared_name_deferred_to_b, |a| Fixture::resource(a, "comment = secret(mock.kms.decryptt('AQID'))"));
         $case!(row43_four_segments_syntax, |a| Fixture::resource(a, "comment = secret(mock.a.kms.decrypt('AQID'))").syntax_error());
-        $case!(row44_zero_arguments_deferred_to_b, |a| Fixture::resource(a, "comment = secret(mock.kms.decrypt())"));
-        $case!(row45_argument_type_deferred_to_b, |a| Fixture::resource(a, "comment = secret(mock.kms.decrypt(1))"));
-        $case!(row46_resource_name_deferred_to_b, |a| Fixture::resource(a, "comment = secret(mock.test.resource('AQID'))"));
         $case!(row48_plain_let_instance, |a| Fixture::resource(a, "comment = secret(p.kms.decrypt('AQID'))")
             .file("locals.crn", "let p = 'x'\n")
             .reject("p is not a provider instance; provider functions are called as <instance>.<function>(...)"));

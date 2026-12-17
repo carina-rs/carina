@@ -1,0 +1,564 @@
+//! Provider functions execute only through authored secret positions (carina#4759 B).
+
+#[path = "support/provider_functions.rs"]
+#[allow(dead_code, unused_imports, unused_macros)]
+mod fixtures;
+#[path = "support/provider_function_command.rs"]
+mod runtime;
+
+use std::fs;
+use std::path::Path;
+use std::process::Output;
+
+use carina_core::value::PERSISTED_SECRET_KEY;
+use fixtures::*;
+use runtime::{
+    bounded_output, command, initialize, install_empty_function_provider, output_text, run, success,
+};
+use serde_json::{Value, json};
+
+const CIPHERTEXT: &str = "PF4759_ENCRYPTED_INPUT";
+// The offline mock's deterministic transform. The plaintext is never authored.
+const PLAINTEXT: &str = "mock-decrypted:PF4759_ENCRYPTED_INPUT";
+const CHANGED: &str = "PF4759_CHANGED_PRIVATE_RESULT";
+const OTHER_PLAINTEXT: &str = "mock-decrypted:PF4759_OTHER_INPUT";
+const BODY: &str = "comment = secret(mock.kms.decrypt('PF4759_ENCRYPTED_INPUT'))";
+const TRACE: &str = "warn,carina=trace,carina_cli=trace,carina_core=trace,carina_plugin_host=trace,carina_plugin_sdk=trace,carina_provider_mock=trace,carina_provider_protocol=trace,carina_provider_resolver=trace,carina_state=trace";
+
+fn project(body: &str) -> Fixture {
+    let fixture = Fixture::resource(Availability::Installed, "comment = 'ordinary'");
+    success(&run(&fixture, &["init", "."]));
+    fixture.file("main.crn", &resource(body))
+}
+
+fn traced(fixture: &Fixture, args: &[&str], controls: &[(&str, String)]) -> Output {
+    let mut cmd = command(fixture);
+    cmd.args(args)
+        .env("RUST_LOG", TRACE)
+        .env("CARINA_WASI_HTTP_TRACE", "1");
+    for (name, value) in controls {
+        cmd.env(name, value);
+    }
+    // Use the same bounded child ownership as other secret e2e tests.
+    bounded_output(&mut cmd)
+}
+
+fn log(fixture: &Fixture) -> String {
+    fs::read_to_string(fixture.path().join("mock-operations.log")).unwrap_or_default()
+}
+
+fn calls(fixture: &Fixture) -> Vec<String> {
+    log(fixture)
+        .lines()
+        .filter(|line| line.starts_with("call_function "))
+        .map(str::to_owned)
+        .collect()
+}
+
+fn reset_log(fixture: &Fixture) {
+    fs::write(fixture.path().join("mock-operations.log"), "").unwrap();
+}
+
+fn private_output(fixture: &Fixture, output: &Output) {
+    for value in [PLAINTEXT, CHANGED, OTHER_PLAINTEXT] {
+        assert!(
+            !output_text(output).contains(value),
+            "plaintext in command output"
+        );
+        assert!(
+            !log(fixture).contains(value),
+            "plaintext in mock operations log"
+        );
+    }
+}
+
+fn private_file(fixture: &Fixture, name: &str) -> Value {
+    let bytes = fs::read(fixture.path().join(name)).unwrap();
+    for value in [PLAINTEXT, CHANGED, OTHER_PLAINTEXT] {
+        assert!(
+            !String::from_utf8_lossy(&bytes).contains(value),
+            "plaintext in {name}"
+        );
+    }
+    serde_json::from_slice(&bytes).unwrap()
+}
+
+fn state_hash(fixture: &Fixture) -> String {
+    state_hash_at(fixture, "comment")
+}
+
+fn state_hash_at(fixture: &Fixture, attribute: &str) -> String {
+    let state = private_file(fixture, "carina.state.json");
+    let marker = &state["resources"][0]["current"]["attributes"][attribute];
+    assert_eq!(
+        marker.as_object().unwrap().len(),
+        1,
+        "state must retain only the secret hash"
+    );
+    let hash = marker[PERSISTED_SECRET_KEY].as_str().unwrap();
+    assert!(hash.starts_with("$argon2id$"));
+    hash.to_owned()
+}
+
+#[test]
+fn provider_functions_plan_calls_once_and_displays_a_secret() {
+    let fixture = project(BODY);
+    let output = traced(&fixture, &["plan", "."], &[]);
+    private_output(&fixture, &output);
+    success(&output);
+    let text = output_text(&output);
+    assert!(
+        text.contains("comment") && text.contains("(secret)"),
+        "{text}"
+    );
+    assert_eq!(calls(&fixture), ["call_function mock.kms.decrypt"]);
+    assert!(!fixture.path().join("carina.state.json").exists());
+}
+
+#[test]
+fn provider_functions_json_plan_calls_once_without_plaintext() {
+    let fixture = project(BODY);
+    let output = traced(&fixture, &["plan", "--json", "."], &[]);
+    private_output(&fixture, &output);
+    success(&output);
+    let plan: Value = serde_json::from_slice(&output.stdout).expect("plan --json is valid JSON");
+    assert!(
+        plan["sorted_resources"][0]["attributes"]["comment"]["RedactedSecret"]["hash"]
+            .as_str()
+            .unwrap()
+            .starts_with("$argon2id$")
+    );
+    assert_eq!(calls(&fixture), ["call_function mock.kms.decrypt"]);
+}
+
+#[test]
+fn provider_functions_saved_apply_recalls_and_preserves_the_secret_hash() {
+    let fixture = project(BODY);
+    let output = traced(&fixture, &["plan", "--out", "plan.json", "."], &[]);
+    private_output(&fixture, &output);
+    success(&output);
+    assert_eq!(calls(&fixture), ["call_function mock.kms.decrypt"]);
+    let plan = private_file(&fixture, "plan.json");
+    let hash = plan["sorted_resources"][0]["attributes"]["comment"]["RedactedSecret"]["hash"]
+        .as_str()
+        .expect("saved plan carries a typed secret digest")
+        .to_owned();
+    reset_log(&fixture);
+    let output = traced(&fixture, &["apply", "plan.json", "--auto-approve"], &[]);
+    private_output(&fixture, &output);
+    success(&output);
+    assert_eq!(calls(&fixture), ["call_function mock.kms.decrypt"]);
+    assert_eq!(
+        state_hash(&fixture),
+        hash,
+        "verification must reuse the verified plan digest"
+    );
+    let operations = log(&fixture);
+    assert!(operations.find("call_function ").unwrap() < operations.find("create ").unwrap());
+    // The canary really reached the mock backend; masking an unresolved value is insufficient.
+    assert!(
+        fs::read_to_string(fixture.path().join("mock-state.json"))
+            .unwrap()
+            .contains(PLAINTEXT)
+    );
+}
+
+#[test]
+fn provider_functions_saved_apply_rejects_changed_result_before_mutation() {
+    let fixture = project(BODY);
+    success(&run(&fixture, &["plan", "--out", "plan.json", "."]));
+    let state_before = fs::read(fixture.path().join("carina.state.json")).ok();
+    let provider_before = fs::read(fixture.path().join("mock-state.json")).ok();
+    reset_log(&fixture);
+    let output = traced(
+        &fixture,
+        &["apply", "plan.json", "--auto-approve"],
+        &[(
+            "CARINA_MOCK_FUNCTION_RESULT_JSON",
+            json!(CHANGED).to_string(),
+        )],
+    );
+    private_output(&fixture, &output);
+    assert!(!output.status.success());
+    let text = output_text(&output);
+    let reason = "the secret changed since the plan was created";
+    assert_eq!(text.matches(reason).count(), 1, "{text}");
+    assert!(text.contains("carina plan"), "{text}");
+    assert_eq!(calls(&fixture), ["call_function mock.kms.decrypt"]);
+    assert!(
+        !log(&fixture).lines().any(|line| line.starts_with("create ")
+            || line.starts_with("update ")
+            || line.starts_with("delete "))
+    );
+    assert_eq!(
+        fs::read(fixture.path().join("carina.state.json")).ok(),
+        state_before
+    );
+    assert_eq!(
+        fs::read(fixture.path().join("mock-state.json")).ok(),
+        provider_before
+    );
+}
+
+#[test]
+fn provider_functions_live_apply_calls_once_and_persists_only_the_hash() {
+    let fixture = project(BODY);
+    let output = traced(&fixture, &["apply", "--auto-approve", "."], &[]);
+    private_output(&fixture, &output);
+    success(&output);
+    assert_eq!(calls(&fixture), ["call_function mock.kms.decrypt"]);
+    state_hash(&fixture);
+    assert!(
+        fs::read_to_string(fixture.path().join("mock-state.json"))
+            .unwrap()
+            .contains(PLAINTEXT)
+    );
+}
+
+#[test]
+fn provider_functions_map_literal_value_is_secret() {
+    let fixture = project("tags = { k = secret(mock.kms.decrypt('PF4759_ENCRYPTED_INPUT')) }");
+    let output = traced(&fixture, &["apply", "--auto-approve", "."], &[]);
+    private_output(&fixture, &output);
+    success(&output);
+    let state = private_file(&fixture, "carina.state.json");
+    assert!(
+        state["resources"][0]["current"]["attributes"]["tags"]["k"][PERSISTED_SECRET_KEY]
+            .as_str()
+            .unwrap()
+            .starts_with("$argon2id$")
+    );
+    assert_eq!(calls(&fixture), ["call_function mock.kms.decrypt"]);
+}
+
+#[test]
+fn provider_functions_one_word_and_optional_argument_dispatch() {
+    for expression in [
+        "mock.decrypt('PF4759_ENCRYPTED_INPUT')",
+        "mock.kms.decrypt('PF4759_ENCRYPTED_INPUT', 'alias/test')",
+    ] {
+        let fixture = project(&format!("comment = secret({expression})"));
+        let output = traced(&fixture, &["plan", "."], &[]);
+        private_output(&fixture, &output);
+        success(&output);
+        assert_eq!(calls(&fixture).len(), 1);
+    }
+}
+
+#[test]
+fn provider_functions_validate_does_not_call() {
+    let fixture = project(BODY);
+    let output = traced(
+        &fixture,
+        &["validate", "--json", "."],
+        &[("CARINA_MOCK_FUNCTION_FAIL", "true".into())],
+    );
+    success(&output);
+    assert!(calls(&fixture).is_empty());
+    assert!(
+        log(&fixture).is_empty(),
+        "validation must perform no provider operations"
+    );
+}
+
+#[test]
+fn provider_functions_resolves_public_expression_arguments_before_dispatch() {
+    for expression in [
+        "p",
+        "env('CARINA_4759_CIPHERTEXT')",
+        "\"${prefix}INPUT\"",
+        "ciphertext('pf4759_encrypted_input')",
+    ] {
+        let fixture = project(&format!("comment = secret(mock.kms.decrypt({expression}))"))
+            .file(
+                "locals.crn",
+                "let p = 'PF4759_ENCRYPTED_INPUT'\nlet prefix = 'PF4759_ENCRYPTED_'\n",
+            )
+            .file(
+                "functions.crn",
+                "fn ciphertext(c: String): String { upper(c) }\n",
+            );
+        let output = traced(
+            &fixture,
+            &["apply", "--auto-approve", "."],
+            &[("CARINA_4759_CIPHERTEXT", CIPHERTEXT.into())],
+        );
+        private_output(&fixture, &output);
+        success(&output);
+        assert_eq!(calls(&fixture), ["call_function mock.kms.decrypt"]);
+        state_hash(&fixture);
+        assert!(
+            fs::read_to_string(fixture.path().join("mock-state.json"))
+                .unwrap()
+                .contains(PLAINTEXT)
+        );
+    }
+}
+
+fn readonly_does_not_call(args: &[&str]) {
+    let fixture = project("comment = secret('ordinary-seed')");
+    success(&run(&fixture, &["apply", "--auto-approve", "."]));
+    let fixture = fixture.file("main.crn", &resource(BODY));
+    reset_log(&fixture);
+    let output = traced(
+        &fixture,
+        args,
+        &[("CARINA_MOCK_FUNCTION_FAIL", "true".into())],
+    );
+    private_output(&fixture, &output);
+    success(&output);
+    assert!(
+        calls(&fixture).is_empty(),
+        "read-only desired configuration must not execute functions"
+    );
+    assert!(!log(&fixture).contains("normalize_desired "));
+}
+
+#[test]
+fn provider_functions_destroy_does_not_call() {
+    readonly_does_not_call(&["destroy", "--auto-approve", "."]);
+}
+
+#[test]
+fn provider_functions_state_refresh_does_not_call() {
+    readonly_does_not_call(&["state", "refresh", "."]);
+}
+
+#[test]
+fn provider_functions_alias_routes_independently_of_resource_instance() {
+    let fixture = project("comment = secret(us.kms.decrypt('PF4759_ENCRYPTED_INPUT'))")
+        .file("aliases.crn", "let us = provider mock {}\n");
+    for args in [
+        vec!["plan", "--out", "plan.json", "."],
+        vec!["apply", "plan.json", "--auto-approve"],
+    ] {
+        reset_log(&fixture);
+        let output = traced(&fixture, &args, &[]);
+        private_output(&fixture, &output);
+        success(&output);
+        assert_eq!(calls(&fixture), ["call_function us.kms.decrypt"]);
+        private_file(&fixture, "plan.json");
+    }
+    state_hash(&fixture);
+}
+
+#[test]
+fn provider_functions_default_and_alias_are_distinct_call_instances() {
+    let fixture = project("comment = secret(mock.kms.decrypt('PF4759_ENCRYPTED_INPUT')) tags = { k = secret(us.kms.decrypt('PF4759_ENCRYPTED_INPUT')) }")
+        .file("aliases.crn", "let us = provider mock {}\n");
+    let output = traced(&fixture, &["plan", "."], &[]);
+    private_output(&fixture, &output);
+    success(&output);
+    let mut recorded = calls(&fixture);
+    recorded.sort();
+    assert_eq!(
+        recorded,
+        [
+            "call_function mock.kms.decrypt",
+            "call_function us.kms.decrypt"
+        ]
+    );
+}
+
+#[test]
+fn provider_functions_distinct_arguments_do_not_share_a_cached_result() {
+    let fixture = project(
+        "comment = secret(mock.kms.decrypt('PF4759_ENCRYPTED_INPUT')) tags = { k = secret(mock.kms.decrypt('PF4759_OTHER_INPUT')) }",
+    );
+    let output = traced(&fixture, &["apply", "--auto-approve", "."], &[]);
+    private_output(&fixture, &output);
+    success(&output);
+    assert_eq!(
+        calls(&fixture),
+        [
+            "call_function mock.kms.decrypt",
+            "call_function mock.kms.decrypt"
+        ]
+    );
+    state_hash(&fixture);
+    let backend = fs::read_to_string(fixture.path().join("mock-state.json")).unwrap();
+    assert!(backend.contains(PLAINTEXT) && backend.contains(OTHER_PLAINTEXT));
+}
+
+fn module_routes(instance: &str) {
+    let fixture = project("comment = 'root'")
+        .file("aliases.crn", "let us = provider mock {}\n")
+        .file(
+            "main.crn",
+            "let m = use { source = './m' }\nlet child = m {}\n",
+        )
+        .file(
+            "m/main.crn",
+            &resource(&format!(
+                "comment = secret({instance}.kms.decrypt('PF4759_ENCRYPTED_INPUT'))"
+            )),
+        )
+        .file(
+            "m/attributes.crn",
+            "attributes { label: String = 'child' }\n",
+        );
+    for args in [
+        vec!["plan", "--out", "plan.json", "."],
+        vec!["apply", "plan.json", "--auto-approve"],
+    ] {
+        reset_log(&fixture);
+        let output = traced(&fixture, &args, &[]);
+        private_output(&fixture, &output);
+        success(&output);
+        assert_eq!(
+            calls(&fixture),
+            [format!("call_function {instance}.kms.decrypt")]
+        );
+        private_file(&fixture, "plan.json");
+    }
+    state_hash(&fixture);
+}
+
+#[test]
+fn provider_functions_module_routes_default_instance() {
+    module_routes("mock");
+}
+
+#[test]
+fn provider_functions_module_routes_alias_instance() {
+    module_routes("us");
+}
+
+#[test]
+fn provider_functions_error_is_rendered_once_without_arguments_or_result() {
+    let fixture = project(BODY);
+    let output = traced(
+        &fixture,
+        &["plan", "."],
+        &[("CARINA_MOCK_FUNCTION_FAIL", "true".into())],
+    );
+    private_output(&fixture, &output);
+    assert!(!output.status.success());
+    let text = output_text(&output);
+    assert_eq!(
+        text.matches("intentional mock function failure").count(),
+        1,
+        "{text}"
+    );
+    assert!(
+        !text.contains(CIPHERTEXT),
+        "provider error echoed function arguments"
+    );
+    assert!(
+        !log(&fixture).contains(CIPHERTEXT),
+        "operation log echoed function arguments"
+    );
+    assert_eq!(calls(&fixture), ["call_function mock.kms.decrypt"]);
+    assert!(!fixture.path().join("carina.state.json").exists());
+}
+
+#[test]
+fn provider_functions_runtime_collection_results_still_fail_the_secret_seal() {
+    for value in [json!({"private": PLAINTEXT}), json!([PLAINTEXT])] {
+        let fixture = project(BODY);
+        let output = traced(
+            &fixture,
+            &["plan", "."],
+            &[("CARINA_MOCK_FUNCTION_RESULT_JSON", value.to_string())],
+        );
+        private_output(&fixture, &output);
+        assert!(!output.status.success());
+        assert!(
+            output_text(&output).contains(COLLECTION_MESSAGE),
+            "{}",
+            output_text(&output)
+        );
+        assert_eq!(calls(&fixture), ["call_function mock.kms.decrypt"]);
+        assert!(!fixture.path().join("carina.state.json").exists());
+    }
+}
+
+fn wasm_project() -> Fixture {
+    let fixture = Fixture::new(
+        Availability::Installed,
+        "let initialization_fixture = true\n",
+    );
+    let wasm = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../target/wasm32-wasip2/debug/carina-provider-mock.wasm");
+    fs::copy(wasm, fixture.path().join("functions.wasm")).expect("build offline WASM fixture");
+    let fixture = fixture.file(
+        "providers.crn",
+        "provider mock { source = 'file://functions.wasm' }\nlet crypto = provider mock {}\n",
+    );
+    success(&run(
+        &fixture,
+        &["init", ".", "--accept-egress", "file://functions.wasm"],
+    ));
+    fixture.file(
+        "main.crn",
+        "let dst = mock.test.unique_identity { name = 'dst' replacement_key = 'fixed' description = secret(crypto.kms.decrypt('PF4759_ENCRYPTED_INPUT')) }\n",
+    )
+}
+
+#[test]
+fn provider_functions_wasm_live_apply_seals_the_result() {
+    let fixture = wasm_project();
+    let output = traced(&fixture, &["apply", "--auto-approve", "."], &[]);
+    private_output(&fixture, &output);
+    success(&output);
+    state_hash_at(&fixture, "description");
+}
+
+#[test]
+fn provider_functions_wasm_result_is_secret_in_plan_json_saved_plan_and_state() {
+    let fixture = wasm_project();
+    for args in [
+        vec!["plan", "."],
+        vec!["plan", "--json", "."],
+        vec!["plan", "--out", "plan.json", "."],
+    ] {
+        let output = traced(&fixture, &args, &[]);
+        private_output(&fixture, &output);
+        success(&output);
+        if args.contains(&"--json") {
+            serde_json::from_slice::<Value>(&output.stdout).unwrap();
+        } else {
+            assert!(output_text(&output).contains("(secret)"));
+        }
+    }
+    let plan = private_file(&fixture, "plan.json");
+    assert_eq!(plan["provider_artifacts"]["mock"]["kind"], "wasm");
+    let output = traced(&fixture, &["apply", "plan.json", "--auto-approve"], &[]);
+    private_output(&fixture, &output);
+    success(&output);
+    state_hash_at(&fixture, "description");
+}
+
+mod declarations_at_plan {
+    use super::*;
+
+    macro_rules! case {
+        ($name:ident, $builder:expr) => {
+            #[test]
+            fn $name() {
+                let builder: fn(Availability) -> Fixture = $builder;
+                let fixture = builder(Availability::Installed);
+                install_empty_function_provider(&fixture);
+                if !fixture.no_function_provider {
+                    initialize(&fixture, &[]);
+                }
+                let output = run(&fixture, &["plan", "."]);
+                let Expected::Message(expected) = &fixture.expected else {
+                    panic!("declaration fixture needs a message")
+                };
+                assert!(!output.status.success());
+                assert!(
+                    output_text(&output).contains(expected),
+                    "expected {expected:?}: {}",
+                    output_text(&output)
+                );
+                assert!(
+                    calls(&fixture).is_empty(),
+                    "invalid calls must fail before dispatch"
+                );
+            }
+        };
+    }
+
+    fixtures::provider_declaration_cases!(case);
+}

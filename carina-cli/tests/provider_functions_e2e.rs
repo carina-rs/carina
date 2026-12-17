@@ -1,4 +1,4 @@
-//! carina#4759 part A through the real binary and multi-file projects.
+//! Provider-call syntax and declarations through the real binary and multi-file projects.
 
 #[path = "support/provider_functions.rs"]
 mod fixtures;
@@ -6,57 +6,13 @@ mod fixtures;
 use std::io::ErrorKind;
 use std::net::TcpListener;
 use std::path::Path;
-use std::process::{Command, Output};
+use std::process::Output;
+
+#[path = "support/provider_function_command.rs"]
+mod runtime;
+use runtime::{command, install_empty_function_provider, output_text};
 
 use fixtures::*;
-
-fn command(fixture: &Fixture) -> Command {
-    let home = fixture.path().join("home");
-    std::fs::create_dir_all(&home).unwrap();
-    let mut command = Command::new(env!("CARGO_BIN_EXE_carina"));
-    for (name, _) in std::env::vars_os() {
-        let name_text = name.to_string_lossy();
-        if name_text.starts_with("AWS_") || name_text.starts_with("CARINA_MOCK_") {
-            command.env_remove(name);
-        }
-    }
-    command
-        .current_dir(fixture.path())
-        .env("HOME", &home)
-        .env("CARINA_TEST_HOME", &home)
-        .env("CARINA_TRUST_RECORD_DIR", home.join(".carina/trust"))
-        .env("CARINA_PLUGIN_CACHE_DIR", home.join(".carina/plugin-cache"))
-        .env(
-            "CARINA_MOCK_STATE_FILE",
-            fixture.path().join("mock-state.json"),
-        )
-        .env(
-            "CARINA_MOCK_OP_LOG",
-            fixture.path().join("mock-operations.log"),
-        )
-        .env("CARINA_4759_CIPHERTEXT", "AQID")
-        .env("AWS_EC2_METADATA_DISABLED", "true")
-        .env("AWS_CONFIG_FILE", home.join("missing-config"))
-        .env(
-            "AWS_SHARED_CREDENTIALS_FILE",
-            home.join("missing-credentials"),
-        )
-        .env("AWS_ENDPOINT_URL", "http://127.0.0.1:9")
-        .env("HTTP_PROXY", "http://127.0.0.1:9")
-        .env("HTTPS_PROXY", "http://127.0.0.1:9")
-        .env("NO_PROXY", "127.0.0.1,localhost")
-        .env("NO_COLOR", "1")
-        .env_remove("CLICOLOR_FORCE");
-    command
-}
-
-fn output_text(output: &Output) -> String {
-    format!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    )
-}
 
 fn assert_report(fixture: &Fixture, output: &Output) {
     let text = output_text(output);
@@ -68,7 +24,15 @@ fn assert_report(fixture: &Fixture, output: &Output) {
         .map(Vec::as_slice)
         .unwrap_or_default();
     match &fixture.expected {
-        Expected::Accept => {
+        Expected::Accept | Expected::MissingResourceSchema(_) => {
+            if let Expected::MissingResourceSchema(instance) = &fixture.expected {
+                assert!(
+                    !text.contains(&format!(
+                        "{instance}.kms.decrypt is a function, not a resource type"
+                    )),
+                    "an unavailable schema must not classify the name as a declared function: {text}"
+                );
+            }
             match fixture.availability {
                 Availability::Installed => {
                     assert!(output.status.success(), "{text}");
@@ -125,6 +89,7 @@ fn assert_report(fixture: &Fixture, output: &Output) {
 }
 
 fn assert_validate(fixture: Fixture) {
+    install_empty_function_provider(&fixture);
     let output = command(&fixture)
         .args(["validate", "--json", "."])
         .output()
@@ -196,7 +161,7 @@ mod provider_functions {
     }
 
     #[test]
-    fn row09_missing_awscc_declaration_is_deferred_to_b() {
+    fn row09_uninstalled_provider_defers_declaration_check() {
         let fixture = Fixture::new(
             Availability::Installed,
             "let dst = awscc.ec2.Vpc { cidr_block = '10.0.0.0/16' tags = { k = secret(awscc.kms.decrypt('AQID')) } }\n",
@@ -208,14 +173,6 @@ mod provider_functions {
         .reject("Provider 'awscc' not installed. Run `carina init`");
         assert_validate(fixture);
     }
-
-    case!(row47_resource_spelling_keeps_existing_behavior, |a| {
-        let fixture = Fixture::new(a, "let dst = mock.kms.decrypt { name = 'dst' }\n");
-        match a {
-            Availability::Installed => fixture.reject("Unknown resource type: mock.kms.decrypt"),
-            Availability::Missing => fixture,
-        }
-    });
 
     #[test]
     fn old_decrypt_without_aws_environment_reports_full_migration_message() {

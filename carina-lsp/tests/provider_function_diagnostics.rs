@@ -2,6 +2,9 @@
 
 #[path = "../../carina-cli/tests/support/provider_functions.rs"]
 mod fixtures;
+#[path = "support/fixture.rs"]
+#[allow(dead_code)]
+mod schema_fixtures;
 
 use std::sync::Arc;
 
@@ -15,17 +18,29 @@ use fixtures::*;
 use tower_lsp::lsp_types::DiagnosticSeverity;
 
 fn assert_diagnostics(fixture: Fixture) {
+    let mut factories: Vec<Box<dyn carina_core::provider::ProviderFactory>> = vec![Box::new(
+        ConfiguredBuiltinMock::new(MockBehavior::default(), MockScope::memory()),
+    )];
+    let mut names = vec!["mock".into()];
+    if fixture.no_function_provider && matches!(fixture.availability, Availability::Installed) {
+        let mut schemas = SchemaRegistry::new();
+        schemas.insert(
+            "mock_http",
+            carina_core::schema::ResourceSchema::new("test.empty")
+                .validate()
+                .unwrap(),
+        );
+        factories.extend(schema_fixtures::factories_for(&schemas));
+        names.push("mock_http".into());
+    }
     let providers = Arc::new(loaded_provider_snapshot_from_factories(
-        Arc::new(vec![Box::new(ConfiguredBuiltinMock::new(
-            MockBehavior::default(),
-            MockScope::memory(),
-        ))]),
+        Arc::new(factories),
         SchemaRegistry::new(),
         EnvironmentSnapshot::new([("CARINA_4759_CIPHERTEXT".into(), "AQID".into())]),
     ));
     let context: Arc<ProviderContext> =
         Arc::new(providers.provider_context().as_provider_context().clone());
-    let engine = DiagnosticEngine::new(providers, vec!["mock".into()]);
+    let engine = DiagnosticEngine::new(providers, names);
     let mut findings = Vec::new();
     // Analyze each authored buffer so provider/backend/export files and module
     // arguments participate in the same directory judgement as the CLI.
@@ -44,6 +59,20 @@ fn assert_diagnostics(fixture: Fixture) {
         .collect::<Vec<_>>();
     match &fixture.expected {
         Expected::Accept => assert!(errors.is_empty(), "{:?}: {errors:#?}", fixture.availability),
+        Expected::MissingResourceSchema(instance) => {
+            // Row 47 defers declaration classification without suppressing
+            // the editor's existing unknown-schema resource diagnostic.
+            let expected = format!(
+                "Provider '{instance}' has no loaded schema for this file: no provider block for it was found in this file's configuration."
+            );
+            assert!(!errors.is_empty());
+            assert!(
+                errors
+                    .iter()
+                    .all(|(_, finding)| finding.message == expected),
+                "{errors:#?}"
+            );
+        }
         Expected::Message(expected) => {
             let matching = errors
                 .iter()
