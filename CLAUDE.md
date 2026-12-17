@@ -957,9 +957,7 @@ type each bullet names; read that type's rustdoc for the details.
   `enter_export()`). Only the first panic per call bypasses count/rate
   limits, and panic text shares a 256 KiB input cap. The default sink shows
   Error/Warn/Info; Debug/Trace require `CARINA_WASI_HTTP_TRACE=1`, read once
-  by the host and never forwarded to guests. `AwsSdkParts` guarantees paired
-  installation on one AWS SDK config builder; later changes through AWS APIs
-  remain under caller control. The in-repo provider manifest check is an
+  by the host and never forwarded to guests. The in-repo provider manifest check is an
   additional lint; it does not resolve transitive features or police external
   provider repos. Native in-process providers are trusted code linked into
   the host binary, where host feature unification is accepted. Native
