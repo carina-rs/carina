@@ -918,8 +918,7 @@ mod tests {
             .unwrap();
         let trust = ProviderTrust::from_verified_remote(&verified_identity).unwrap();
         let identity =
-            ProviderLoadIdentity::new("aws".into(), trust, ProviderLoadSource::Remote { source })
-                .unwrap();
+            ProviderLoadIdentity::new("aws".into(), trust, ProviderLoadSource::Remote { source });
         VerifiedLoad::for_test(bytes, identity)
     }
 

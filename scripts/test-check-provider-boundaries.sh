@@ -82,7 +82,7 @@ assert_rejected 'a new production literal' \
     'VIOLATION (provider name / AWS identifier): host/src/lib.rs:1: aws' \
     'const PROVIDER: &str = "aws";'
 
-printf 'host/src/lib.rs | aws=1 | carina#4766 | Move credential wiring\n' > "$fixture/scripts/provider-boundary-allowlist.txt"
+printf 'host/src/lib.rs | aws=1 | carina#4775 | Move credential wiring\n' > "$fixture/scripts/provider-boundary-allowlist.txt"
 assert_accepted 'an allowlisted occurrence'
 
 printf 'const PROVIDER: &str = "awscc";\n' > "$fixture/host/src/lib.rs"
@@ -90,18 +90,18 @@ assert_rejected 'fullmatch rather than a token prefix' 'host/src/lib.rs:1: awscc
 
 reset_fixture
 printf 'const VALUE: &str = "aws";\n' > "$fixture/host/src/lib.rs"
-printf 'host/src/lib.rs | aws=1 | carina#4766 | Credential wiring\n' > "$fixture/scripts/provider-boundary-allowlist.txt"
+printf 'host/src/lib.rs | aws=1 | carina#4775 | Credential wiring\n' > "$fixture/scripts/provider-boundary-allowlist.txt"
 printf 'const ANOTHER: &str = "aws";\n' >> "$fixture/host/src/lib.rs"
 assert_rejected 'one more occurrence of an existing allowlisted token' \
     'allowlist count mismatch' 'host/src/lib.rs | aws' 'expected 1 occurrence(s), actual 2'
-printf 'host/src/lib.rs | aws=3 | carina#4766 | Credential wiring\n' > "$fixture/scripts/provider-boundary-allowlist.txt"
+printf 'host/src/lib.rs | aws=3 | carina#4775 | Credential wiring\n' > "$fixture/scripts/provider-boundary-allowlist.txt"
 assert_rejected 'one fewer occurrence while an entry still matches' 'expected 3 occurrence(s), actual 2'
 printf 'const VALUE: &str = "aws aws";\n' > "$fixture/host/src/lib.rs"
-printf 'host/src/lib.rs | aws=1 | carina#4766 | Credential wiring\n' > "$fixture/scripts/provider-boundary-allowlist.txt"
+printf 'host/src/lib.rs | aws=1 | carina#4775 | Credential wiring\n' > "$fixture/scripts/provider-boundary-allowlist.txt"
 assert_rejected 'repeated allowlisted tokens on the same line' 'expected 1 occurrence(s), actual 2'
-printf 'host/src/lib.rs | aws=2 | carina#4766 | Credential wiring\n' > "$fixture/scripts/provider-boundary-allowlist.txt"
+printf 'host/src/lib.rs | aws=2 | carina#4775 | Credential wiring\n' > "$fixture/scripts/provider-boundary-allowlist.txt"
 assert_accepted 'two distinct occurrences on the same line'
-printf 'host/src/lib.rs | aws=1,awscc=1 | carina#4766 | Credential wiring\n' > "$fixture/scripts/provider-boundary-allowlist.txt"
+printf 'host/src/lib.rs | aws=1,awscc=1 | carina#4775 | Credential wiring\n' > "$fixture/scripts/provider-boundary-allowlist.txt"
 assert_rejected 'a stale token in an entry whose total count still matches' "stale allowlist token 'awscc'"
 printf 'const VALUE: &str = "aws awscc";\n' > "$fixture/host/src/lib.rs"
 assert_accepted 'a comma-separated list of literal tokens'
@@ -123,10 +123,10 @@ assert_rejected 'a token swap while both tokens remain present and the total is 
 for target in host/src/lib.rs host/src/missing.rs host/src/unreachable.rs; do
     reset_fixture
     printf 'const VALUE: &str = "aws";\n' > "$fixture/host/src/unreachable.rs"
-    printf '%s | aws=0 | carina#4766 | Removed code\n' "$target" > "$fixture/scripts/provider-boundary-allowlist.txt"
+    printf '%s | aws=0 | carina#4775 | Removed code\n' "$target" > "$fixture/scripts/provider-boundary-allowlist.txt"
     assert_rejected "a zero-only entry for $target" 'must be a positive integer' 'remove the token'
 done
-printf 'host/src/unreachable.rs | aws=1 | carina#4766 | Unreachable code\n' > "$fixture/scripts/provider-boundary-allowlist.txt"
+printf 'host/src/unreachable.rs | aws=1 | carina#4775 | Unreachable code\n' > "$fixture/scripts/provider-boundary-allowlist.txt"
 assert_rejected 'a positive-count entry for an existing unscanned file' 'stale allowlist entry' 'remove it'
 
 reset_fixture
@@ -145,15 +145,15 @@ printf 'const VALUE: &str = "aws.Region.ap_northeast_1";\n' > "$fixture/host/src
 assert_rejected 'separate diagnostics for each provider identifier in a dotted name' \
     'host/src/lib.rs:1: aws' 'host/src/lib.rs:1: Region' 'Total: 2 provider name / AWS identifier violation(s).'
 printf 'const VALUE: &str = "aws.aws";\n' > "$fixture/host/src/lib.rs"
-printf 'host/src/lib.rs | aws=2 | carina#4766 | Credential wiring\n' > "$fixture/scripts/provider-boundary-allowlist.txt"
+printf 'host/src/lib.rs | aws=2 | carina#4775 | Credential wiring\n' > "$fixture/scripts/provider-boundary-allowlist.txt"
 assert_accepted 'equal provider tokens separated by a dot count twice'
 printf 'const VALUE: &str = "aws_Aws";\n' > "$fixture/host/src/lib.rs"
-printf 'host/src/lib.rs | aws_Aws=1 | carina#4766 | Credential wiring\n' > "$fixture/scripts/provider-boundary-allowlist.txt"
+printf 'host/src/lib.rs | aws_Aws=1 | carina#4775 | Credential wiring\n' > "$fixture/scripts/provider-boundary-allowlist.txt"
 assert_accepted 'multiple HIT matches within one literal token count once'
-printf 'host/src/lib.rs | aws.aws=1 | carina#4766 | Credential wiring\n' > "$fixture/scripts/provider-boundary-allowlist.txt"
+printf 'host/src/lib.rs | aws.aws=1 | carina#4775 | Credential wiring\n' > "$fixture/scripts/provider-boundary-allowlist.txt"
 printf 'const VALUE: &str = "awsXaws";\n' > "$fixture/host/src/lib.rs"
 assert_rejected 'literal dots cannot match arbitrary characters' 'host/src/lib.rs:1: awsXaws' "stale allowlist token 'aws.aws'"
-printf 'host/src/lib.rs | aws.*=1 | carina#4766 | Credential wiring\n' > "$fixture/scripts/provider-boundary-allowlist.txt"
+printf 'host/src/lib.rs | aws.*=1 | carina#4775 | Credential wiring\n' > "$fixture/scripts/provider-boundary-allowlist.txt"
 assert_rejected 'a regex wildcard has no allowlist authority' 'host/src/lib.rs:1: awsXaws' "stale allowlist token 'aws.*'"
 
 reset_fixture
@@ -764,58 +764,58 @@ mkdir -p "$fixture/carina-plugin-wit/wit"
 assert_rejected 'a WIT directory without .wit files' 'the submodule must be checked out'
 
 reset_fixture
-printf 'host/src/lib.rs | aws=1 | carina#4766 | Removed code\n' > "$fixture/scripts/provider-boundary-allowlist.txt"
+printf 'host/src/lib.rs | aws=1 | carina#4775 | Removed code\n' > "$fixture/scripts/provider-boundary-allowlist.txt"
 assert_rejected 'a no-longer-matching allowlist entry' 'stale allowlist entry' 'remove it'
-printf 'host/src/missing.rs | aws=1 | carina#4766 | Removed file\n' > "$fixture/scripts/provider-boundary-allowlist.txt"
+printf 'host/src/missing.rs | aws=1 | carina#4775 | Removed file\n' > "$fixture/scripts/provider-boundary-allowlist.txt"
 assert_rejected 'an allowlist entry for a missing file' 'stale allowlist entry' 'remove it'
 
 reset_fixture
 printf 'const VALUE: &str = "aws awscc";\n' > "$fixture/host/src/lib.rs"
 cat > "$fixture/scripts/provider-boundary-allowlist.txt" <<'EOF'
-host/src/lib.rs | awscc=1 | carina#4766 | Credential wiring
-host/src/lib.rs | aws=1 | carina#4766 | Credential wiring
+host/src/lib.rs | awscc=1 | carina#4775 | Credential wiring
+host/src/lib.rs | aws=1 | carina#4775 | Credential wiring
 EOF
 assert_rejected 'unsorted allowlist entries' 'allowlist entries must be in sorted byte order'
 cat > "$fixture/scripts/provider-boundary-allowlist.txt" <<'EOF'
-host/src/lib.rs | aws=1,awscc=1 | carina#4766 | Credential wiring
-host/src/lib.rs | aws=1,awscc=1 | carina#4766 | Credential wiring
+host/src/lib.rs | aws=1,awscc=1 | carina#4775 | Credential wiring
+host/src/lib.rs | aws=1,awscc=1 | carina#4775 | Credential wiring
 EOF
 assert_rejected 'duplicate allowlist entries' 'duplicate allowlist entry'
 
 cat > "$fixture/scripts/provider-boundary-allowlist.txt" <<'EOF'
-host/src/lib.rs | aws=1,awscc=1 | carina#4766 | Credential wiring
+host/src/lib.rs | aws=1,awscc=1 | carina#4775 | Credential wiring
 host/src/lib.rs | awscc=1 | carina#4762 | Account guard
 EOF
 assert_rejected 'the same token assigned to multiple entries in a path' "duplicate allowlist token 'awscc' for host/src/lib.rs"
-printf 'host/src/lib.rs | aws=1,aws=1 | carina#4766 | Credential wiring\n' > "$fixture/scripts/provider-boundary-allowlist.txt"
+printf 'host/src/lib.rs | aws=1,aws=1 | carina#4775 | Credential wiring\n' > "$fixture/scripts/provider-boundary-allowlist.txt"
 assert_rejected 'the same token repeated within one entry' "duplicate allowlist token 'aws' for host/src/lib.rs"
 
 for invalid in fields empty-token padded-token missing-count empty-count padded-count negative fraction count-text owner arbitrary-issue parent-issue landed-issue other-wit-issue reason permanent; do
     reset_fixture
     printf 'const VALUE: &str = "aws";\n' > "$fixture/host/src/lib.rs"
     case "$invalid" in
-        fields) entry='host/src/lib.rs | aws=1 | 1 | carina#4766 | Credential wiring'; message='expected exactly 4 fields' ;;
-        empty-token) entry='host/src/lib.rs | aws=1, | carina#4766 | Credential wiring'; message='non-empty literal tokens' ;;
-        padded-token) entry='host/src/lib.rs | aws=1, awscc=1 | carina#4766 | Credential wiring'; message='without surrounding whitespace' ;;
-        missing-count) entry='host/src/lib.rs | aws | carina#4766 | Credential wiring'; message='tokens must use token=count' ;;
-        empty-count) entry='host/src/lib.rs | aws= | carina#4766 | Credential wiring'; message='must be a positive integer' ;;
-        padded-count) entry='host/src/lib.rs | aws= 1 | carina#4766 | Credential wiring'; message='must be a positive integer' ;;
-        negative) entry='host/src/lib.rs | aws=-1 | carina#4766 | Credential wiring'; message='must be a positive integer' ;;
-        fraction) entry='host/src/lib.rs | aws=1.0 | carina#4766 | Credential wiring'; message='must be a positive integer' ;;
-        count-text) entry='host/src/lib.rs | aws=one | carina#4766 | Credential wiring'; message='must be a positive integer' ;;
+        fields) entry='host/src/lib.rs | aws=1 | 1 | carina#4775 | Credential wiring'; message='expected exactly 4 fields' ;;
+        empty-token) entry='host/src/lib.rs | aws=1, | carina#4775 | Credential wiring'; message='non-empty literal tokens' ;;
+        padded-token) entry='host/src/lib.rs | aws=1, awscc=1 | carina#4775 | Credential wiring'; message='without surrounding whitespace' ;;
+        missing-count) entry='host/src/lib.rs | aws | carina#4775 | Credential wiring'; message='tokens must use token=count' ;;
+        empty-count) entry='host/src/lib.rs | aws= | carina#4775 | Credential wiring'; message='must be a positive integer' ;;
+        padded-count) entry='host/src/lib.rs | aws= 1 | carina#4775 | Credential wiring'; message='must be a positive integer' ;;
+        negative) entry='host/src/lib.rs | aws=-1 | carina#4775 | Credential wiring'; message='must be a positive integer' ;;
+        fraction) entry='host/src/lib.rs | aws=1.0 | carina#4775 | Credential wiring'; message='must be a positive integer' ;;
+        count-text) entry='host/src/lib.rs | aws=one | carina#4775 | Credential wiring'; message='must be a positive integer' ;;
         owner) entry='host/src/lib.rs | aws=1 | untracked | Credential wiring'; message='invalid owner' ;;
         arbitrary-issue) entry='host/src/lib.rs | aws=1 | carina#9999 | Credential wiring'; message='invalid owner' ;;
         parent-issue) entry='host/src/lib.rs | aws=1 | carina#4768 | Tracked removal'; message="invalid owner 'carina#4768'" ;;
         landed-issue) entry='host/src/lib.rs | aws=1 | carina#4760 | Tracked removal'; message="invalid owner 'carina#4760'" ;;
         other-wit-issue) entry='host/src/lib.rs | aws=1 | carina-plugin-wit#48 | Credential wiring'; message='invalid owner' ;;
-        reason) entry='host/src/lib.rs | aws=1 | carina#4766 | '; message='reason must be non-empty' ;;
+        reason) entry='host/src/lib.rs | aws=1 | carina#4775 | '; message='reason must be non-empty' ;;
         permanent) entry='host/src/lib.rs | aws=1 | permanent | S3 state backend'; message='permanent is allowed only for the S3 state backend paths' ;;
     esac
     printf '%s\n' "$entry" > "$fixture/scripts/provider-boundary-allowlist.txt"
     assert_rejected "invalid allowlist $invalid" "$message"
 done
 
-for owner in carina#4759 carina#4762 carina#4764 carina#4765 carina#4766 carina#4775 carina-plugin-wit#47; do
+for owner in carina#4759 carina#4762 carina#4764 carina#4765 carina#4775; do
     reset_fixture
     printf 'const VALUE: &str = "aws";\n' > "$fixture/host/src/lib.rs"
     printf 'host/src/lib.rs | aws=1 | %s | Tracked removal\n' "$owner" > "$fixture/scripts/provider-boundary-allowlist.txt"

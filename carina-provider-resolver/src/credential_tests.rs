@@ -199,8 +199,7 @@ fn credential_consent_grant_is_bound_to_verified_source_and_declaration() {
                 &ResolvedPath::new("/test-providers/other.wasm").unwrap(),
                 carina_core::paths::DisplayPath::new("/test-providers/other.wasm").unwrap(),
             ),
-        )
-        .unwrap(),
+        ),
     );
     let changed = br#"{"version":1,"attributes":{"api_token":{"env":["ACME_TOKEN_FALLBACK","ACME_TOKEN"]},"opt_token":{"env":["OPT_TOKEN"]}}}"#;
     for declaration in [
@@ -246,8 +245,7 @@ fn signed_credential_load_for(source: &str, name: &str) -> VerifiedLoad {
         name.into(),
         trust,
         crate::ProviderLoadSource::Remote { source },
-    )
-    .unwrap();
+    );
     VerifiedLoad::for_test(bytes, identity)
 }
 

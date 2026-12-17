@@ -35,13 +35,11 @@ use crate::install_lock::{
     global_cache_artifact_path, install_global_artifact_atomically,
     install_project_artifact_atomically, install_project_artifact_from_global_cache,
 };
-use crate::provider_trust::{
-    ProviderLoadIdentity, ProviderLoadIdentityError, ProviderLoadSource, ProviderTrust,
-};
+use crate::provider_trust::{ProviderLoadIdentity, ProviderLoadSource, ProviderTrust};
 use crate::signing;
 #[cfg(test)]
 use crate::user_trust::user_trust_record_exists;
-use crate::user_trust::{CacheReusePermit, load_user_verified_identity};
+use crate::user_trust::{CacheReusePermit, UserTrustRecordError, load_user_verified_identity};
 use crate::verified_artifact::{
     DownloadedArtifact, GithubReleaseArtifactPin, LoadedArtifactIdentity, LockArtifactSelection,
     ProviderArtifactBytes, VerifiedArtifact, VerifiedArtifactError, VerifiedLoad,
@@ -4057,23 +4055,14 @@ impl InstalledProvider {
         }
     }
 
-    fn load_identity(
-        &self,
-        user_dirs: &UserDirs,
-    ) -> Result<ProviderLoadIdentity, ProviderLoadIdentityError> {
-        let (trust, source) = match &self.artifact {
-            InstalledArtifact::LockFile(artifact) => (
-                remote_provider_trust(user_dirs, artifact),
-                ProviderLoadSource::Remote {
-                    source: artifact.source().clone(),
-                },
-            ),
-            InstalledArtifact::File(artifact) => (
-                ProviderTrust::untrusted(),
-                ProviderLoadSource::local_file(
-                    &artifact.source_path,
-                    artifact.consent_source.clone(),
-                ),
+    fn load_identity(&self, trust: ProviderTrust) -> ProviderLoadIdentity {
+        let source = match &self.artifact {
+            InstalledArtifact::LockFile(artifact) => ProviderLoadSource::Remote {
+                source: artifact.source().clone(),
+            },
+            InstalledArtifact::File(artifact) => ProviderLoadSource::local_file(
+                &artifact.source_path,
+                artifact.consent_source.clone(),
             ),
         };
         ProviderLoadIdentity::new(self.provider_name.clone(), trust, source)
@@ -4083,9 +4072,20 @@ impl InstalledProvider {
         &self,
         user_dirs: &UserDirs,
     ) -> Result<VerifiedLoad, ProviderArtifactLoadError<E>> {
-        let identity = self
-            .load_identity(user_dirs)
-            .map_err(|error| self.with_identity_error(error))?;
+        let trust = match &self.artifact {
+            InstalledArtifact::LockFile(artifact) => remote_provider_trust(user_dirs, artifact)
+                .map_err(|problem| {
+                    self.with_failure(ProviderArtifactLoadFailure::UserTrust(Box::new(
+                        UnusableUserTrustRecord {
+                            provider_source: artifact.source().clone(),
+                            project_dir: artifact.project_dir().display().clone(),
+                            problem,
+                        },
+                    )))
+                })?,
+            InstalledArtifact::File(_) => ProviderTrust::untrusted(),
+        };
+        let identity = self.load_identity(trust);
         let bytes = self.artifact_bytes();
         let artifact = match &self.artifact {
             InstalledArtifact::LockFile(artifact) => {
@@ -4099,20 +4099,15 @@ impl InstalledProvider {
     /// Attach this artifact's provenance to a load failure without flattening
     /// the underlying error. Display always renders the load error first.
     pub fn with_load_error<E>(&self, error: E) -> ProviderArtifactLoadError<E> {
-        ProviderArtifactLoadError {
-            error: ProviderArtifactLoadFailure::Loader(Box::new(error)),
-            provider_name: self.provider_name.clone(),
-            artifact_path: self.path().display().clone(),
-            provenance: Box::new(self.provenance()),
-        }
+        self.with_failure(ProviderArtifactLoadFailure::Loader(Box::new(error)))
     }
 
-    fn with_identity_error<E>(
+    fn with_failure<E>(
         &self,
-        error: ProviderLoadIdentityError,
+        error: ProviderArtifactLoadFailure<E>,
     ) -> ProviderArtifactLoadError<E> {
         ProviderArtifactLoadError {
-            error: ProviderArtifactLoadFailure::Identity(Box::new(error)),
+            error,
             provider_name: self.provider_name.clone(),
             artifact_path: self.path().display().clone(),
             provenance: Box::new(self.provenance()),
@@ -4132,30 +4127,25 @@ impl InstalledProvider {
         F: FnOnce(VerifiedLoad) -> Fut,
         Fut: std::future::Future<Output = Result<T, E>>,
     {
-        let identity = self
-            .load_identity(user_dirs)
-            .map_err(|error| self.with_identity_error(error))?;
-        let bytes = self.artifact_bytes();
-        let artifact = match &self.artifact {
-            InstalledArtifact::LockFile(artifact) => {
-                LoadedArtifactIdentity::locked(&bytes, artifact.source().clone(), artifact.pin())
-            }
-            InstalledArtifact::File(_) => LoadedArtifactIdentity::file(&bytes),
-        };
-        loader(VerifiedLoad::new(bytes, identity, artifact))
+        let load = self.verified_load(user_dirs)?;
+        loader(load)
             .await
             .map_err(|error| self.with_load_error(error))
     }
 }
 
-fn remote_provider_trust(user_dirs: &UserDirs, artifact: &VerifiedArtifact) -> ProviderTrust {
-    // Missing or unusable origin evidence requires explicit consent. A source
-    // label or project-owned lock signer cannot grant automatic consent.
-    load_user_verified_identity(user_dirs, artifact.sha256(), artifact.source())
-        .ok()
-        .flatten()
-        .and_then(|identity| ProviderTrust::from_verified_remote(&identity))
-        .unwrap_or_else(ProviderTrust::untrusted)
+fn remote_provider_trust(
+    user_dirs: &UserDirs,
+    artifact: &VerifiedArtifact,
+) -> Result<ProviderTrust, UserTrustRecordError> {
+    // Missing origin evidence requires explicit consent; unusable evidence
+    // prevents loading. A source label or project-owned lock signer cannot
+    // grant automatic consent.
+    Ok(
+        load_user_verified_identity(user_dirs, artifact.sha256(), artifact.source())?
+            .and_then(|identity| ProviderTrust::from_verified_remote(&identity))
+            .unwrap_or_else(ProviderTrust::untrusted),
+    )
 }
 
 /// Where an installed provider artifact came from. Locked variants cannot
@@ -4273,63 +4263,60 @@ pub struct ProviderArtifactLoadError<E> {
 
 #[derive(Debug)]
 enum ProviderArtifactLoadFailure<E> {
-    Identity(Box<ProviderLoadIdentityError>),
+    UserTrust(Box<UnusableUserTrustRecord>),
     Loader(Box<E>),
 }
 
-impl<E> ProviderArtifactLoadError<E> {
-    pub fn identity_error(&self) -> Option<&ProviderLoadIdentityError> {
-        match &self.error {
-            ProviderArtifactLoadFailure::Identity(error) => Some(error.as_ref()),
-            ProviderArtifactLoadFailure::Loader(_) => None,
+impl<E: fmt::Display> fmt::Display for ProviderArtifactLoadFailure<E> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UserTrust(error) => error.fmt(f),
+            Self::Loader(error) => error.fmt(f),
         }
     }
+}
 
+#[derive(Debug)]
+struct UnusableUserTrustRecord {
+    provider_source: RemoteSourceKey,
+    project_dir: DisplayPath,
+    problem: UserTrustRecordError,
+}
+
+impl fmt::Display for UnusableUserTrustRecord {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "provider source {} verification record is unusable: {}; run `{}`",
+            self.provider_source,
+            self.problem.display_chain(),
+            ProjectCommand::for_display_path("init", &self.project_dir)
+        )
+    }
+}
+
+impl<E> ProviderArtifactLoadError<E> {
     pub fn loader_error(&self) -> Option<&E> {
         match &self.error {
-            ProviderArtifactLoadFailure::Identity(_) => None,
+            ProviderArtifactLoadFailure::UserTrust(_) => None,
             ProviderArtifactLoadFailure::Loader(error) => Some(error.as_ref()),
-        }
-    }
-
-    pub fn into_identity_error(self) -> Result<ProviderLoadIdentityError, Self> {
-        let Self {
-            error,
-            provider_name,
-            artifact_path,
-            provenance,
-        } = self;
-        match error {
-            ProviderArtifactLoadFailure::Identity(error) => Ok(*error),
-            ProviderArtifactLoadFailure::Loader(error) => Err(Self {
-                error: ProviderArtifactLoadFailure::Loader(error),
-                provider_name,
-                artifact_path,
-                provenance,
-            }),
         }
     }
 }
 
 impl<E: fmt::Display> fmt::Display for ProviderArtifactLoadError<E> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let error: &dyn fmt::Display = match &self.error {
-            ProviderArtifactLoadFailure::Identity(error) => error.as_ref(),
-            ProviderArtifactLoadFailure::Loader(error) => error.as_ref(),
-        };
         write!(
             f,
             "{}\nProvider: {}\nArtifact: {}\n{}",
-            error, self.provider_name, self.artifact_path, self.provenance
+            self.error, self.provider_name, self.artifact_path, self.provenance
         )
     }
 }
 
-// `Display` is the sole rendering surface for this composite diagnostic: CLI
-// and LSP callers require one self-contained message containing both the child
-// error and provenance. Exposing the same child through `source()` would make
-// standard chain walkers print it again.
-impl<E> std::error::Error for ProviderArtifactLoadError<E> where E: std::error::Error + 'static {}
+// Loader and trust-record diagnostics render their own chain with provenance
+// for CLI and LSP, so exposing a source would duplicate the rendered details.
+impl<E: std::error::Error + 'static> std::error::Error for ProviderArtifactLoadError<E> {}
 
 fn missing_locked_artifact_error(
     base_dir: &Path,
@@ -11560,8 +11547,7 @@ hosts = ["z.example.com", "**.example.com", "a.example.com"]
             ProviderLoadSource::Remote {
                 source: source_key(source),
             },
-        )
-        .unwrap();
+        );
         VerifiedLoad::for_test(bytes, identity)
     }
 
@@ -11604,8 +11590,7 @@ hosts = ["z.example.com", "**.example.com", "a.example.com"]
             .unwrap();
         let trust = ProviderTrust::from_verified_remote(&verified_identity).unwrap();
         let identity =
-            ProviderLoadIdentity::new("aws".into(), trust, ProviderLoadSource::Remote { source })
-                .unwrap();
+            ProviderLoadIdentity::new("aws".into(), trust, ProviderLoadSource::Remote { source });
         VerifiedLoad::for_test(bytes, identity)
     }
 
@@ -12155,8 +12140,7 @@ hosts = ["*.com"]
                 &ResolvedPath::new("project/mock-http.wasm").unwrap(),
                 carina_core::paths::DisplayPath::new("project/mock-http.wasm").unwrap(),
             ),
-        )
-        .unwrap();
+        );
         let load = VerifiedLoad::for_test(component.finish(), identity);
         let declaration = crate::VerifiedEgressDeclaration::read(&load).unwrap();
         let mut answer = std::io::Cursor::new(b"yes\n");
@@ -23936,19 +23920,6 @@ transparency_log_present = false
                     Some(format!("Artifact: {}", spelling.join(suffix).display()).as_str()),
                     "{cache_kind} cache must retain the user's project spelling"
                 );
-                let error: ProviderArtifactLoadError<io::Error> =
-                    installed.with_identity_error(ProviderLoadIdentityError::Absolutize {
-                        path: source_path.clone(),
-                        source: io::Error::other("failed to locate provider identity"),
-                    });
-                assert_eq!(
-                    error
-                        .to_string()
-                        .lines()
-                        .find(|line| line.starts_with("Artifact: ")),
-                    Some(format!("Artifact: {}", spelling.join(suffix).display()).as_str()),
-                    "identity errors must retain the {cache_kind} cache spelling"
-                );
             }
         }
     }
@@ -24506,7 +24477,7 @@ transparency_log_present = false
     }
 
     #[test]
-    fn github_carina_rs_source_without_pin_requires_explicit_consent() {
+    fn missing_remote_user_trust_record_requires_explicit_consent() {
         let user_dirs = carina_core::TestUserDirs::new();
         let project = tempfile::tempdir().unwrap();
         let trust = user_dirs.trust_record_dir();
@@ -24551,7 +24522,7 @@ transparency_log_present = false
     }
 
     #[test]
-    fn broken_remote_user_trust_record_requires_explicit_consent() {
+    fn broken_remote_user_trust_record_is_a_load_error() {
         let project = tempfile::tempdir().unwrap();
         let user_root = tempfile::tempdir().unwrap();
         let user_dirs = UserDirs::under(user_root.path());
@@ -24571,7 +24542,6 @@ transparency_log_present = false
             .into_iter()
             .find_map(|(path, contents)| contents.map(|_| user_dirs.trust_record_dir().join(path)))
             .unwrap();
-        fs::write(record_path, b"{broken json").unwrap();
         let mut lock = LockFile::default();
         lock.upsert(LockEntry {
             name: "aws".into(),
@@ -24593,16 +24563,49 @@ transparency_log_present = false
             &config.loading_projection(),
         )
         .unwrap();
-        let prompt =
-            assert_explicit_consent_for_load(&installed, &user_dirs, project.path(), &mut lock);
-        assert_eq!(
-            prompt,
-            "Allow these egress hosts for provider source github.com/carina-rs/carina-provider-aws? [y/N] "
-        );
+        let record: serde_json::Value =
+            serde_json::from_slice(&fs::read(&record_path).unwrap()).unwrap();
+        let mut wrong_digest = record.clone();
+        wrong_digest["sha256"] = "00".repeat(32).into();
+        let mut wrong_source = record.clone();
+        wrong_source["source"] = "github.com/example/provider-widget".into();
+        let mut invalid_timestamp = record;
+        invalid_timestamp["recorded_at"] = "not a timestamp".into();
+        for (contents, problem) in [
+            (
+                b"{broken json".to_vec(),
+                "Failed to parse provider trust record",
+            ),
+            (
+                serde_json::to_vec(&wrong_digest).unwrap(),
+                "does not match its requested source and sha256",
+            ),
+            (
+                serde_json::to_vec(&wrong_source).unwrap(),
+                "does not match its requested source and sha256",
+            ),
+            (
+                serde_json::to_vec(&invalid_timestamp).unwrap(),
+                "has an invalid recorded_at timestamp",
+            ),
+        ] {
+            fs::write(&record_path, contents).unwrap();
+            assert!(
+                CacheReusePermit::check(&user_dirs, &lock.provider[0].sha256, &source_key(source))
+                    .is_none()
+            );
+            assert_unusable_remote_user_trust_load(
+                &installed,
+                &user_dirs,
+                project.path(),
+                source,
+                problem,
+            );
+        }
     }
 
     #[test]
-    fn unusable_remote_user_trust_record_dir_requires_explicit_consent() {
+    fn unusable_remote_user_trust_record_dir_is_a_load_error() {
         let project = tempfile::tempdir().unwrap();
         let user_root = tempfile::tempdir().unwrap();
         let user_dirs = UserDirs::under(user_root.path());
@@ -24639,11 +24642,100 @@ transparency_log_present = false
             &config.loading_projection(),
         )
         .unwrap();
-        let prompt =
-            assert_explicit_consent_for_load(&installed, &user_dirs, project.path(), &mut lock);
+        assert_unusable_remote_user_trust_load(
+            &installed,
+            &user_dirs,
+            project.path(),
+            source,
+            "Failed to read provider trust record",
+        );
+    }
+
+    fn assert_unusable_remote_user_trust_load(
+        installed: &InstalledProvider,
+        user_dirs: &UserDirs,
+        project: &Path,
+        source: &str,
+        problem: &str,
+    ) {
+        let loader_called = std::cell::Cell::new(false);
+        let error = block_on(installed.load_with(user_dirs, |_| {
+            loader_called.set(true);
+            async { Ok::<_, io::Error>(()) }
+        }))
+        .expect_err("an unusable verification record must stop provider loading");
+        assert!(!loader_called.get());
+        assert!(
+            std::error::Error::source(&error).is_none(),
+            "the self-contained Display contract must not expose the rendered child again"
+        );
+        let record_error = match &error.error {
+            ProviderArtifactLoadFailure::UserTrust(record) => &record.problem,
+            ProviderArtifactLoadFailure::Loader(_) => panic!("expected a typed trust-record error"),
+        };
+        assert!(
+            record_error.display_chain().contains(problem),
+            "{record_error}"
+        );
+        if problem == "Failed to parse provider trust record" {
+            assert!(
+                std::error::Error::source(record_error)
+                    .unwrap()
+                    .is::<serde_json::Error>()
+            );
+        } else if problem == "Failed to read provider trust record" {
+            assert!(
+                std::error::Error::source(record_error)
+                    .unwrap()
+                    .is::<io::Error>()
+            );
+        }
         assert_eq!(
-            prompt,
-            "Allow these egress hosts for provider source github.com/carina-rs/carina-provider-aws? [y/N] "
+            error.to_string().lines().next().unwrap(),
+            format!(
+                "provider source {source} verification record is unusable: {}; run `{}`",
+                record_error.display_chain(),
+                ProjectCommand::new("init", project)
+            )
+        );
+        assert_eq!(error.to_string().matches(problem).count(), 1);
+        let sync_error = installed.verified_load::<io::Error>(user_dirs).unwrap_err();
+        assert_eq!(sync_error.to_string(), error.to_string());
+        assert!(std::error::Error::source(&sync_error).is_none());
+    }
+
+    #[test]
+    fn cached_artifact_with_prior_permit_rechecks_unusable_user_trust_record() {
+        let user_dirs = carina_core::TestUserDirs::new();
+        let project = tempfile::tempdir().unwrap();
+        let source = "example/widget";
+        let (_, lock) = installed_registry_consent_fixture(
+            project.path(),
+            &user_dirs,
+            source,
+            Some(&current_carina_rs_signature()),
+        );
+        let entry = &lock.provider[0];
+        let permit = CacheReusePermit::check(&user_dirs, &entry.sha256, &source_key(source))
+            .expect("a valid record must initially permit reuse");
+        let record_path = snapshot_tree(user_dirs.trust_record_dir())
+            .into_iter()
+            .find_map(|(path, contents)| contents.map(|_| user_dirs.trust_record_dir().join(path)))
+            .unwrap();
+        fs::write(record_path, b"{broken json").unwrap();
+        assert!(CacheReusePermit::check(&user_dirs, &entry.sha256, &source_key(source)).is_none());
+
+        let project_dir = ResolvedPath::new(project.path()).unwrap();
+        let install_lock = ProviderInstallLock::acquire(&project_dir).unwrap();
+        let artifact =
+            VerifiedArtifact::from_cache(&permit, entry, "widget", &install_lock).unwrap();
+        let installed = InstalledProvider::from_verified(artifact, "widget".into());
+        assert_unusable_remote_user_trust_load(
+            &installed,
+            &user_dirs,
+            project.path(),
+            source,
+            "Failed to parse provider trust record",
         );
     }
 

@@ -1,5 +1,4 @@
 use std::fmt;
-use std::path::PathBuf;
 
 use carina_core::paths::{CanonicalPath, DisplayPath, PersistedPath};
 use carina_core::provider_source::RemoteSourceKey;
@@ -127,12 +126,12 @@ impl ProviderLoadIdentity {
         configured_name: String,
         trust: ProviderTrust,
         source: ProviderLoadSource,
-    ) -> Result<Self, ProviderLoadIdentityError> {
-        Ok(Self {
+    ) -> Self {
+        Self {
             configured_name,
             trust,
             source,
-        })
+        }
     }
 
     #[cfg(any(test, feature = "test-utils"))]
@@ -149,34 +148,6 @@ impl ProviderLoadIdentity {
             configured_name,
             trust: ProviderTrust::untrusted(),
             source,
-        }
-    }
-}
-
-#[derive(Debug)]
-pub enum ProviderLoadIdentityError {
-    Absolutize {
-        path: PathBuf,
-        source: std::io::Error,
-    },
-}
-
-impl fmt::Display for ProviderLoadIdentityError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Absolutize { path, .. } => write!(
-                formatter,
-                "failed to make local provider path {} absolute",
-                path.display()
-            ),
-        }
-    }
-}
-
-impl std::error::Error for ProviderLoadIdentityError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Absolutize { source, .. } => Some(source),
         }
     }
 }
@@ -240,8 +211,7 @@ mod tests {
                 ProviderLoadSource::Remote {
                     source: source_key(source),
                 },
-            )
-            .unwrap();
+            );
             assert!(identity.trust().is_carina_rs_signed(), "{source}");
         }
     }
@@ -269,8 +239,7 @@ mod tests {
                     ProviderLoadSource::Remote {
                         source: source_key(source),
                     },
-                )
-                .unwrap();
+                );
                 assert!(
                     !identity.trust().is_carina_rs_signed(),
                     "{source} with {signature:?} must not auto-consent"
@@ -302,9 +271,8 @@ mod tests {
             real_source, link_source,
             "captured identity must survive alias removal"
         );
-        let identity = |source| {
-            ProviderLoadIdentity::new("local".into(), ProviderTrust::untrusted(), source).unwrap()
-        };
+        let identity =
+            |source| ProviderLoadIdentity::new("local".into(), ProviderTrust::untrusted(), source);
         assert_eq!(identity(real_source), identity(link_source));
 
         let different = dir.path().join("different.wasm");
@@ -321,8 +289,7 @@ mod tests {
                 &carina_core::paths::ResolvedPath::new("/tmp/aws.wasm").unwrap(),
                 DisplayPath::new("aws.wasm").unwrap(),
             ),
-        )
-        .unwrap();
+        );
 
         assert_eq!(identity.configured_name(), "aws");
         assert!(!identity.trust().is_carina_rs_signed());
@@ -355,8 +322,7 @@ mod tests {
                 ProviderLoadSource::Remote {
                     source: source_key(source),
                 },
-            )
-            .unwrap();
+            );
             assert!(identity.trust().is_carina_rs_signed());
         }
     }

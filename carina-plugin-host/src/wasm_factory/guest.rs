@@ -7493,7 +7493,7 @@ pub(super) mod tests {
         .to_string();
         assert_eq!(
             rendered,
-            "provider 'widget' (example/widget) request to api.example.com was denied: the destination host resolved to a private address (10.0.0.5), so the request was denied (private ranges: 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10, fc00::/7). This happens when a private DNS zone answers for the service's host name, for example a service endpoint inside a private network."
+            "provider 'widget' (example/widget) request to api.example.com was denied: the destination host resolved to a private address (10.0.0.5; private ranges: 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10, fc00::/7). This happens when a private DNS zone answers for the service's host name, for example a service endpoint inside a private network."
         );
     }
 
@@ -7508,7 +7508,7 @@ pub(super) mod tests {
         .to_string();
         assert_eq!(
             rendered,
-            "provider 'widget' (example/widget) request to api.example.com was denied: the destination host resolved to a private address (fd12::1), so the request was denied (private ranges: 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10, fc00::/7). This happens when a private DNS zone answers for the service's host name, for example a service endpoint inside a private network."
+            "provider 'widget' (example/widget) request to api.example.com was denied: the destination host resolved to a private address (fd12::1; private ranges: 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10, fc00::/7). This happens when a private DNS zone answers for the service's host name, for example a service endpoint inside a private network."
         );
     }
 
@@ -7572,7 +7572,7 @@ pub(super) mod tests {
             ),
             (
                 DestinationDenied::PrivateAddressDenied(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5))),
-                "the destination host resolved to a private address (10.0.0.5), so the request was denied (private ranges: 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10, fc00::/7). This happens when a private DNS zone answers for the service's host name, for example a service endpoint inside a private network.",
+                "the destination host resolved to a private address (10.0.0.5; private ranges: 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10, fc00::/7). This happens when a private DNS zone answers for the service's host name, for example a service endpoint inside a private network.",
             ),
             (
                 DestinationDenied::MetadataWithheld(IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254))),

@@ -36,9 +36,7 @@ pub use github::FixtureGithubHttp;
 pub use github_location::{ArtifactId, AssetId, CommitSha, ReleaseTag};
 pub use install_lock::{GuardedLockFile, ProviderInstallLock};
 pub use provider_resolver::*;
-pub use provider_trust::{
-    ProviderLoadIdentity, ProviderLoadIdentityError, ProviderLoadSource, ProviderTrust,
-};
+pub use provider_trust::{ProviderLoadIdentity, ProviderLoadSource, ProviderTrust};
 pub use user_trust::UserTrustRecord;
 pub use verified_artifact::{
     ArtifactSha256, LoadedArtifactIdentity, LoadedArtifactOrigin, LockedArtifactVersion,

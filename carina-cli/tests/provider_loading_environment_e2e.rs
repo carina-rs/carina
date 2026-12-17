@@ -43,6 +43,10 @@ fn obsolete_provider_trust_environment_is_silently_ignored_when_loading() {
         ],
     );
     assert!(output.status.success(), "{}", output_text(&output));
-    let text = output_text(&output).to_lowercase();
-    assert!(!text.contains("trust"), "{text}");
+    let text = output_text(&output);
+    assert!(!text.contains("CARINA_TRUST_LOCAL_PROVIDER"), "{text}");
+    assert!(
+        !text.to_lowercase().contains("trusting local provider"),
+        "{text}"
+    );
 }

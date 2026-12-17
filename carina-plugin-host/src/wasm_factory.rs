@@ -1097,7 +1097,7 @@ impl fmt::Display for DestinationDenied {
             }
             DestinationDenied::PrivateAddressDenied(address) => write!(
                 f,
-                "the destination host resolved to a private address ({address}), so the request was denied (private ranges: 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10, fc00::/7). This happens when a private DNS zone answers for the service's host name, for example a service endpoint inside a private network."
+                "the destination host resolved to a private address ({address}; private ranges: 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10, fc00::/7). This happens when a private DNS zone answers for the service's host name, for example a service endpoint inside a private network."
             ),
         }
     }

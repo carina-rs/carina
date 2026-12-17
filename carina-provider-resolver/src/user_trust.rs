@@ -145,7 +145,6 @@ impl UserTrustRecordError {
         }
     }
 
-    #[cfg(test)]
     pub(crate) fn display_chain(&self) -> String {
         let mut rendered = self.to_string();
         let mut source = Error::source(self);
