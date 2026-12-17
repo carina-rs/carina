@@ -192,59 +192,26 @@ mod tests {
     }
 
     #[test]
-    fn current_carina_rs_signer_is_trusted_for_every_remote_source() {
-        for source in [
-            "carina-rs/aws",
-            "carina-rs/awscc",
-            "carina-rs/github",
-            "example/widget",
-            "registry.example.com/vendor/database",
-            "github.com/carina-rs/carina-provider-aws",
-            "github.com/example/provider-widget",
-        ] {
-            let trust =
-                classify_verified_remote(Some(&current_signer_for_test(CARINA_RS_GITHUB_ORG_ID)))
-                    .unwrap_or_else(|| panic!("Current carina-rs signer must classify {source}"));
-            let identity = ProviderLoadIdentity::new(
-                "configured-name".into(),
-                trust,
-                ProviderLoadSource::Remote {
-                    source: source_key(source),
-                },
-            );
-            assert!(identity.trust().is_carina_rs_signed(), "{source}");
-        }
-    }
-
-    #[test]
-    fn remote_sources_without_current_carina_rs_signer_are_untrusted() {
-        for source in [
-            "carina-rs/aws",
-            "example/widget",
-            "github.com/carina-rs/carina-provider-aws",
-        ] {
-            for signature in [
-                None,
-                Some(RegistrySignatureProtection::NotRequired),
+    fn remote_trust_requires_current_carina_rs_signer() {
+        for (signature, trusted) in [
+            (Some(current_signer_for_test(CARINA_RS_GITHUB_ORG_ID)), true),
+            (Some(current_signer_for_test("999")), false),
+            (Some(RegistrySignatureProtection::NotRequired), false),
+            (
                 Some(RegistrySignatureProtection::Required(
                     SignerPinState::Unpinned,
                 )),
-                Some(current_signer_for_test("999")),
-            ] {
-                let trust = classify_verified_remote(signature.as_ref())
-                    .unwrap_or_else(ProviderTrust::untrusted);
-                let identity = ProviderLoadIdentity::new(
-                    "configured-name".into(),
-                    trust,
-                    ProviderLoadSource::Remote {
-                        source: source_key(source),
-                    },
-                );
-                assert!(
-                    !identity.trust().is_carina_rs_signed(),
-                    "{source} with {signature:?} must not auto-consent"
-                );
-            }
+                false,
+            ),
+            (None, false),
+        ] {
+            let trust = classify_verified_remote(signature.as_ref())
+                .unwrap_or_else(ProviderTrust::untrusted);
+            assert_eq!(
+                trust.is_carina_rs_signed(),
+                trusted,
+                "signer state: {signature:?}"
+            );
         }
     }
 
@@ -306,24 +273,5 @@ mod tests {
             "carina-rs/aws".parse::<ProviderSource>().unwrap(),
             ProviderSource::Remote(RemoteSource::Registry(_))
         ));
-    }
-    #[test]
-    fn signed_github_source_has_generic_runtime_and_signed_consent() {
-        for source in [
-            "github.com/carina-rs/carina-provider-github",
-            "carina-rs/github",
-        ] {
-            let trust =
-                classify_verified_remote(Some(&current_signer_for_test(CARINA_RS_GITHUB_ORG_ID)))
-                    .unwrap();
-            let identity = ProviderLoadIdentity::new(
-                "configured-name".into(),
-                trust,
-                ProviderLoadSource::Remote {
-                    source: source_key(source),
-                },
-            );
-            assert!(identity.trust().is_carina_rs_signed());
-        }
     }
 }

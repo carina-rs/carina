@@ -35,7 +35,7 @@ mod guest_store;
 #[cfg(test)]
 mod round7_tests;
 mod saved_configuration;
-pub use guest_inputs::{GuestCredentialHandoff, GuestInputCall, GuestInputInventory};
+pub use guest_inputs::{GuestInputCall, GuestInputInventory};
 #[cfg(feature = "guest-runtime")]
 pub use guest_store::{GuestInputStore, GuestStoreData, RenderedGuestDiagnostic};
 pub use saved_configuration::{

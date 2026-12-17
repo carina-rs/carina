@@ -404,20 +404,6 @@ impl GuestStore {
     }
 }
 
-#[cfg(test)]
-pub(in crate::wasm_factory) fn handoff_credential(
-    store: &HostState,
-    value: &carina_core::resource::SecretPayload<
-        carina_core::resource::NoPlaceholder,
-        carina_core::resource::AbsoluteBindingAddress,
-    >,
-) -> String {
-    match store.input_inventory().handoff_for_test(value).unwrap() {
-        carina_provider_protocol::types::Value::String(value) => value,
-        _ => unreachable!("the test passes a string credential"),
-    }
-}
-
 fn compute_epoch_ticks(remaining: Duration) -> u64 {
     let ticks = (remaining.as_nanos() / EPOCH_TICK_INTERVAL.as_nanos()).saturating_add(1);
     u64::try_from(ticks).unwrap_or(u64::MAX)

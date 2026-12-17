@@ -117,9 +117,7 @@ impl CarinaProvider for SafeProvider {
     }
 }
 
-#[cfg(not(any(feature = "export-http", feature = "export-aws")))]
+#[cfg(not(feature = "export-http"))]
 carina_plugin_sdk::export_provider!(SafeProvider);
 #[cfg(feature = "export-http")]
 carina_plugin_sdk::export_provider!(SafeProvider, http, egress: ["api.example.com"]);
-#[cfg(feature = "export-aws")]
-carina_plugin_sdk::export_provider!(SafeProvider, aws, egress: ["api.example.com"]);

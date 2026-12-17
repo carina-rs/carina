@@ -1,10 +1,9 @@
-//! Append-only inputs retained by a guest instance, including host credentials.
+//! Append-only input inventories retained by a guest instance.
 use super::RedactionSet;
 use crate::provider::ProviderValidationInputs;
-use crate::resource::{AbsoluteBindingAddress, DeferredValue, NoPlaceholder, SecretPayload, Value};
 
-/// One inventory for the lifetime of a guest instance. It collects typed
-/// secrets at the wire handoff and joins each checked call's input inventory.
+/// One inventory for the lifetime of a guest instance. It retains typed
+/// secrets from checked call inputs and guest registration.
 /// It cannot mint a runtime session or display unbound provider output.
 ///
 /// Inventories cannot be minted without core-owned inputs.
@@ -19,14 +18,8 @@ use crate::resource::{AbsoluteBindingAddress, DeferredValue, NoPlaceholder, Secr
 /// let _: carina_core::provider_text::GuestInputInventory = Default::default();
 /// ```
 ///
-/// Plain strings cannot be handed to a guest as credentials.
+/// The redaction set stays private, and only core-collected inputs can be joined.
 ///
-/// ```compile_fail,E0308
-/// use carina_core::provider_text::GuestInputInventory;
-/// fn handoff(inputs: &GuestInputInventory) {
-///     let _ = inputs.handoff(&String::from("unprotected credential"));
-/// }
-/// ```
 /// ```compile_fail,E0599
 /// use carina_core::provider_text::GuestInputInventory;
 /// fn extract(inputs: &GuestInputInventory) { let _ = inputs.redaction_set().clone(); }
@@ -34,24 +27,6 @@ use crate::resource::{AbsoluteBindingAddress, DeferredValue, NoPlaceholder, Secr
 /// ```compile_fail,E0308
 /// use carina_core::provider_text::{GuestInputInventory, RedactionSet};
 /// fn observe(inputs: &GuestInputInventory, bare: &RedactionSet) { let _ = inputs.observe(bare); }
-/// ```
-///
-/// An inventory alone cannot extract the plaintext of an opaque secret.
-///
-/// ```compile_fail
-/// use carina_core::provider::ProviderValidationInputs;
-/// use carina_core::resource::{AbsoluteBindingAddress, NoPlaceholder, SecretPayload};
-/// fn extract(payload: &SecretPayload<NoPlaceholder, AbsoluteBindingAddress>) {
-///     let inputs = ProviderValidationInputs::for_schema("").guest_inventory();
-///     let _: Result<carina_provider_protocol::types::Value, _> = inputs.handoff(payload); // forbidden: handoff requires a store-owned credential capability
-/// }
-/// ```
-/// ```
-/// # use carina_core::provider::ProviderValidationInputs;
-/// # use carina_core::resource::{AbsoluteBindingAddress, NoPlaceholder, SecretPayload};
-/// # fn extract(payload: &SecretPayload<NoPlaceholder, AbsoluteBindingAddress>) {
-/// #     let inputs = ProviderValidationInputs::for_schema("").guest_inventory();
-/// # }
 /// ```
 #[derive(Clone, Debug)]
 pub struct GuestInputInventory {
@@ -120,43 +95,9 @@ impl GuestInputInventory {
         inputs.redaction_set().extend(&self.secrets);
     }
 
-    /// Project a credential only with the capability borrowed from its live
-    /// guest store. Registration always reaches that store's input inventory,
-    /// even if the receiver is a separate inventory.
-    pub fn handoff(
-        &self,
-        handoff: GuestCredentialHandoff<'_>,
-    ) -> Result<carina_provider_protocol::types::Value, crate::protocol_convert::ProtocolConvertError>
-    {
-        self.join(handoff.inputs);
-        let value = handoff.inputs.project_credential(handoff.secret);
-        self.join(handoff.inputs);
-        value
-    }
-
-    fn project_credential(
-        &self,
-        secret: &SecretPayload<NoPlaceholder, AbsoluteBindingAddress>,
-    ) -> Result<carina_provider_protocol::types::Value, crate::protocol_convert::ProtocolConvertError>
-    {
-        let value = Value::Deferred(DeferredValue::Secret(secret.clone()));
-        self.secrets.extend(&RedactionSet::collect([&value]));
-        crate::provider_wire::project_plaintext(&value)
-    }
-
-    /// Inspect a credential in test fixtures without minting a live guest store.
-    #[cfg(any(test, feature = "test-utils"))]
-    pub fn handoff_for_test(
-        &self,
-        secret: &SecretPayload<NoPlaceholder, AbsoluteBindingAddress>,
-    ) -> Result<carina_provider_protocol::types::Value, crate::protocol_convert::ProtocolConvertError>
-    {
-        self.project_credential(secret)
-    }
-
     /// Join only core-collected inputs. Previous calls remain covered even if
-    /// the guest remembers their values. Drop publishes newly handed-off host
-    /// credentials back to the caller before its error-ingestion boundary.
+    /// the guest remembers their values. Drop publishes newly registered guest
+    /// secrets back to the caller before its error-ingestion boundary.
     pub fn observe(&self, inputs: &ProviderValidationInputs) -> GuestInputCall {
         let inputs = inputs.redaction_set();
         self.secrets.extend(inputs);
@@ -166,21 +107,6 @@ impl GuestInputInventory {
             inputs: inputs.clone(),
         }
     }
-}
-
-/// A credential handoff borrowed from data installed in a live guest store.
-/// Its fields and constructor are private; a session's inventory cannot mint it.
-///
-/// ```compile_fail,E0451
-/// use carina_core::provider_text::{GuestCredentialHandoff, GuestInputInventory};
-/// use carina_core::resource::{AbsoluteBindingAddress, NoPlaceholder, SecretPayload};
-/// fn forge(inputs: &GuestInputInventory, secret: &SecretPayload<NoPlaceholder, AbsoluteBindingAddress>) {
-///     let _ = GuestCredentialHandoff { inputs, secret };
-/// }
-/// ```
-pub struct GuestCredentialHandoff<'a> {
-    pub(super) inputs: &'a GuestInputInventory,
-    pub(super) secret: &'a SecretPayload<NoPlaceholder, AbsoluteBindingAddress>,
 }
 
 #[must_use]

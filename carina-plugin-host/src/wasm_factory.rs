@@ -987,7 +987,7 @@ fn test_explicit_egress(declaration: &VerifiedEgressDeclaration) -> LockedEgress
 
 /// Every metadata address withheld from ordinary resolved destinations.
 ///
-/// Metadata is withheld independently of the private-address policy.
+/// Metadata takes precedence over all other resolved-address classes.
 const METADATA_ENDPOINTS: [IpAddr; 5] = [
     IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254)),
     IpAddr::V4(Ipv4Addr::new(169, 254, 170, 2)),

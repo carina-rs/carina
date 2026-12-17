@@ -4117,117 +4117,6 @@ pub(super) mod tests {
             );
         }
 
-        const ROUND6_CONFIG: &str = "round6/service+credential=token";
-        fn round6_credential_child() {
-            use wasmtime_wasi::cli::WasiCliView as _;
-            use wasmtime_wasi::p2::bindings::cli::environment::Host as _;
-            use wasmtime_wasi::p2::bindings::cli::stderr::Host as _;
-            tokio::runtime::Runtime::new().unwrap().block_on(async {
-                let context = crate::provider_text_fixtures::context(&[]);
-                let engine = Engine::new(&wasmtime::Config::new()).unwrap();
-                let network = amazonaws_network();
-                let mut store = GuestStore::new(
-                    &engine,
-                    local_provider_label("round6"),
-                    network,
-                    None,
-                    build_store_limits(),
-                    GuestCallBudget::PRODUCTION,
-                );
-                store.set_configuration_secrets(context.session().guest_inputs());
-                let error = store
-                    .call(|store| async move {
-                        assert!(
-                            store
-                                .data_mut()
-                                .cli()
-                                .get_environment()
-                                .unwrap()
-                                .into_iter()
-                                .all(|(key, _)| key != "SERVICE_TOKEN" && key != "GITHUB_TOKEN")
-                        );
-                        let protected = carina_core::parser::ResolvedProviderConfigValue::secret(
-                            carina_core::resource::SecretPayload::from_provider_env(
-                                "SERVICE_TOKEN".into(),
-                                ROUND6_CONFIG.into(),
-                            ),
-                        );
-                        let token = guest_store::handoff_credential(
-                            store.data(),
-                            protected.secret_payload().unwrap(),
-                        );
-                        let mut cli = store.data_mut().cli();
-                        let handle = cli.get_stderr().unwrap();
-                        let stderr = cli.table.get_mut(&handle).unwrap();
-                        let line = format!("guest stderr credential={token}; public=visible\n");
-                        assert!(stderr.check_write().unwrap() >= line.len());
-                        stderr.write(hyper::body::Bytes::from(line)).unwrap();
-                        stderr.flush().unwrap();
-                        let diagnostic =
-                            ProviderError::api_error(format!("credential={token}; public=visible"));
-                        store
-                            .data()
-                            .input_inventory()
-                            .diagnostics()
-                            .emit(ProviderEvent::failure(
-                                EventLevel::Warn,
-                                "guest typed credential".into(),
-                                &diagnostic,
-                            ));
-                        ProviderError::api_error(format!(
-                            "guest error credential={token}; public=visible"
-                        ))
-                    })
-                    .await
-                    .unwrap();
-                let error = error.with_secrets_for_test(&context);
-                eprintln!("{error}");
-            });
-        }
-        fn round6_credential_parent() {
-            const CHILD: &str = "CARINA_4305_ROUND6_CREDENTIAL_CHILD";
-            if std::env::var_os(CHILD).is_some() {
-                round6_credential_child();
-                return;
-            }
-            let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    std::thread::current().name().unwrap(),
-                    "--nocapture",
-                ])
-                .env(CHILD, "1")
-                .output()
-                .unwrap();
-            let stderr = String::from_utf8(output.stderr).unwrap();
-            assert!(
-                output.status.success(),
-                "{stderr}\n{}",
-                String::from_utf8_lossy(&output.stdout)
-            );
-            let secret = ROUND6_CONFIG;
-            assert!(
-                !stderr.contains(secret),
-                "host credential leaked through guest store: {stderr}"
-            );
-            assert!(
-                !stderr.contains("guest stderr credential="),
-                "raw guest stderr was forwarded: {stderr}"
-            );
-            assert!(
-                stderr.contains("guest typed credential: credential=(secret); public=visible"),
-                "{stderr}"
-            );
-            assert!(
-                stderr.contains("guest error credential=(secret); public=visible"),
-                "{stderr}"
-            );
-        }
-        #[test]
-        fn review_round6_guest_store_never_leaks_config_secret() {
-            round6_credential_parent();
-        }
-
         #[test]
         fn review_round6_guest_stderr_and_message_mask_percent_encoding() {
             const SECRET: &str = "round6/path+private=value";
@@ -7192,7 +7081,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn initialized_instance_wasi_ctx_uses_runtime_capabilities() {
+    fn initialized_instance_guest_environment_contains_only_home_and_rust_log() {
         const CHILD: &str = "CARINA_GUEST_ENVIRONMENT_PROBE";
         if std::env::var_os(CHILD).is_none() {
             let output = std::process::Command::new(std::env::current_exe().unwrap())
@@ -7480,6 +7369,31 @@ pub(super) mod tests {
             ),
             "{rendered}"
         );
+    }
+
+    #[test]
+    fn private_address_denial_ranges_match_classification() {
+        let ranges = [
+            "10.0.0.0/8",
+            "172.16.0.0/12",
+            "192.168.0.0/16",
+            "100.64.0.0/10",
+            "fc00::/7",
+        ];
+        for range in ranges {
+            let (first_address, _) = range.split_once('/').unwrap();
+            assert_eq!(
+                ResolvedAddressClass::classify(first_address.parse().unwrap()),
+                ResolvedAddressClass::Private,
+                "first address of {range}"
+            );
+        }
+
+        let rendered =
+            DestinationDenied::PrivateAddressDenied("10.0.0.0".parse().unwrap()).to_string();
+        let (_, ranges_text) = rendered.split_once("private ranges: ").unwrap();
+        let (ranges_text, _) = ranges_text.split_once(").").unwrap();
+        assert_eq!(ranges_text.split(", ").collect::<Vec<_>>(), ranges);
     }
 
     #[test]

@@ -38,10 +38,18 @@ Protocol 30 requires WIT `carina:provider@0.5.0`. It removes the
 `aws-credentials` interface, the `carina-provider-aws` world, the `aws-session`
 protected material, `plan-op`, and `required-permissions`.
 
+The SDK removes `AwsSessionSource`, `AwsSessionMaterial`, and `AwsSessionFuture`.
+`AwsSdkParts::new(source, diagnostics)` becomes `AwsSdkParts::new(diagnostics)`
+and installs only the HTTP client. Providers must configure their SDK credentials
+provider themselves from their declared credential attributes. They must call
+`register_secret` for any credential derived in the guest, such as a session token
+returned by an STS call, so it remains masked in diagnostics.
+
 The provider interface adds
-`call-function(name, args) -> result<value, provider-error>`: calls run only
-after initialize succeeds, use positional arguments, and register the result
-as secret; errors never contain arguments or results, and unknown names return
+`call-function(name, args) -> result<value, provider-error>`. No host caller exists
+yet in this version; a later change will call it. Callers will invoke it only after
+initialize succeeds, pass positional arguments, and register the result as secret.
+Errors must never contain arguments or results, and unknown names must return
 `invalid-input`.
 
 ## Version 29
@@ -422,6 +430,7 @@ later redaction. Per-request signing fields are masked structurally by the host;
 ordinary query values do not enter the credential inventory. Value origin is
 advisory and cannot weaken host schema or secret classification.
 
+The paired AWS credential/HTTP API described below is superseded by Version 30.
 AWS providers enable the SDK's `aws` feature and implement `AwsSessionSource`.
 Each source returns `AwsSessionMaterial::new(credentials)` with the complete AWS
 SDK `Credentials` value. Registration reads its key, secret and token; the same

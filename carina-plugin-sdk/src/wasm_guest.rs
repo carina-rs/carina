@@ -2105,7 +2105,6 @@ macro_rules! export_provider {
                 }
             }
 
-
             fn sdk_to_wit_binding_pattern(
                 pattern: &$crate::BindingPattern,
             ) -> wit_types::BindingPattern {
@@ -2492,7 +2491,6 @@ macro_rules! export_provider {
                         Err(e) => Err(proto_to_wit_provider_error(e)),
                     }
                 }
-
 
                 fn call_function(
                     name: String,

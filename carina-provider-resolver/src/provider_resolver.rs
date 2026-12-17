@@ -4120,7 +4120,6 @@ impl InstalledProvider {
     pub async fn load_with<T, E, F, Fut>(
         &self,
         user_dirs: &UserDirs,
-
         loader: F,
     ) -> Result<T, ProviderArtifactLoadError<E>>
     where
@@ -8792,7 +8791,6 @@ where
             ResolveEgress::Skip => {}
             ResolveEgress::Initialize(_, _) => {
                 let installed = installed_provider_from_resolved(install_lock, config, artifact)?;
-
                 let load = installed
                     .verified_load::<crate::CredentialSectionError>(user_dirs)
                     .map_err(|error| CredentialInitializationError::Artifact(Box::new(error)))?;

@@ -790,7 +790,7 @@ assert_rejected 'the same token assigned to multiple entries in a path' "duplica
 printf 'host/src/lib.rs | aws=1,aws=1 | carina#4775 | Credential wiring\n' > "$fixture/scripts/provider-boundary-allowlist.txt"
 assert_rejected 'the same token repeated within one entry' "duplicate allowlist token 'aws' for host/src/lib.rs"
 
-for invalid in fields empty-token padded-token missing-count empty-count padded-count negative fraction count-text owner arbitrary-issue parent-issue landed-issue other-wit-issue reason permanent; do
+for invalid in fields empty-token padded-token missing-count empty-count padded-count negative fraction count-text owner arbitrary-issue parent-issue landed-issue landed-credentials-issue other-wit-issue reason permanent; do
     reset_fixture
     printf 'const VALUE: &str = "aws";\n' > "$fixture/host/src/lib.rs"
     case "$invalid" in
@@ -807,6 +807,7 @@ for invalid in fields empty-token padded-token missing-count empty-count padded-
         arbitrary-issue) entry='host/src/lib.rs | aws=1 | carina#9999 | Credential wiring'; message='invalid owner' ;;
         parent-issue) entry='host/src/lib.rs | aws=1 | carina#4768 | Tracked removal'; message="invalid owner 'carina#4768'" ;;
         landed-issue) entry='host/src/lib.rs | aws=1 | carina#4760 | Tracked removal'; message="invalid owner 'carina#4760'" ;;
+        landed-credentials-issue) entry='host/src/lib.rs | aws=1 | carina#4766 | Tracked removal'; message="invalid owner 'carina#4766'" ;;
         other-wit-issue) entry='host/src/lib.rs | aws=1 | carina-plugin-wit#48 | Credential wiring'; message='invalid owner' ;;
         reason) entry='host/src/lib.rs | aws=1 | carina#4775 | '; message='reason must be non-empty' ;;
         permanent) entry='host/src/lib.rs | aws=1 | permanent | S3 state backend'; message='permanent is allowed only for the S3 state backend paths' ;;
