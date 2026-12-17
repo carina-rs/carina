@@ -180,21 +180,14 @@ fn issue_3979_retained_coalesce_rejects_provider_call_arguments_at_validate() {
         ),
     ]);
     let context = ProviderContext::new(EnvironmentSnapshot::empty());
-    let loaded = load_configuration(&ResolvedPath::new(dir.path()).unwrap(), &context)
-        .expect("configuration loading preserves pending function calls");
-    let report = loaded
-        .parsed
-        .parser_binding_metadata
-        .syntax()
-        .judge_with_schemas(
-            None,
-            carina_core::validation::secret_uses::SecretUseSchemaSource::Unavailable,
-        );
-    assert_eq!(report.findings().len(), 1, "{report:?}");
-    assert_eq!(
-        report.findings()[0].message(),
-        "mock.kms.decrypt(): arguments must be known at plan time; origin.comment is known only after apply"
-    );
+    // The closed provider-argument rule now runs during configuration loading,
+    // including retained coalesce branches, before a pending recipe is minted.
+    let error = match load_configuration(&ResolvedPath::new(dir.path()).unwrap(), &context) {
+        Ok(_) => panic!("an apply-time provider argument must be rejected while loading"),
+        Err(error) => error,
+    };
+    assert_eq!(error.matches("[provider-function]").count(), 1, "{error}");
+    assert!(error.ends_with("main.crn:2:68: [provider-function] mock.kms.decrypt(): arguments must be known at plan time; origin.comment is known only after apply"), "{error}");
 }
 
 #[test]

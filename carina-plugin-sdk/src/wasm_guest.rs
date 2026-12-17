@@ -2498,7 +2498,7 @@ macro_rules! export_provider {
                 ) -> Result<wit_types::Value, wit_types::ProviderError> {
                     $crate::wasm_guest::enter_export();
                     let cache = get_provider_schema_cache().map_err(|_| proto_to_wit_provider_error($crate::types::ProviderError::invalid_input("invalid provider function declarations")))?;
-                    let declaration = cache.witness().functions().iter().find(|function| function.name == name)
+                    let declaration = cache.witness().functions().iter().find(|function| function.name() == name)
                         .ok_or_else(|| proto_to_wit_provider_error($crate::types::ProviderError::invalid_input(format!("provider declares no function named '{name}'"))))?;
                     let args = args.iter().map(wit_to_proto_value).collect::<Result<Vec<_>, _>>()
                         .map_err(|_| proto_to_wit_provider_error($crate::types::ProviderError::invalid_input("invalid function arguments")))?;

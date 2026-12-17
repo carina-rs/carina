@@ -96,7 +96,10 @@ impl<B: BindingAddress> crate::parser::SyntaxInventory<B> {
                             .zip(node.authored_children())
                             .find_map(|(parameter, argument)| {
                                 let actual = types
-                                    .expression(argument.location())
+                                    .expression_in(
+                                        argument.authored_instance(),
+                                        argument.location(),
+                                    )
                                     .ok()?
                                     .static_type()
                                     .ok()?;

@@ -1862,7 +1862,7 @@ impl Provider for MockProvider {
                 ProviderError::internal_caused_by("Failed to append operation log", error)
             })?;
         }
-        if self.behavior.function_fail {
+        if self.behavior.function_fail || self.behavior.function_fail_for.as_deref() == Some(name) {
             return Err(ProviderError::internal("intentional mock function failure"));
         }
         let value = if let Some(json) = &self.behavior.function_result_json {
@@ -4463,21 +4463,16 @@ pub fn function_declarations() -> Vec<carina_core::schema::FunctionDeclaration> 
     use carina_core::schema::{AttributeType, FunctionDeclaration, FunctionParameter};
     ["kms.decrypt", "decrypt"]
         .into_iter()
-        .map(|name| FunctionDeclaration {
-            name: name.into(),
-            params: vec![
-                FunctionParameter {
-                    name: "ciphertext".into(),
-                    attr_type: AttributeType::string(),
-                    optional: false,
-                },
-                FunctionParameter {
-                    name: "key_id".into(),
-                    attr_type: AttributeType::string(),
-                    optional: true,
-                },
-            ],
-            returns: AttributeType::string(),
+        .map(|name| {
+            FunctionDeclaration::new(name, AttributeType::string())
+                .parameter(FunctionParameter::required(
+                    "ciphertext",
+                    AttributeType::string(),
+                ))
+                .parameter(FunctionParameter::optional(
+                    "key_id",
+                    AttributeType::string(),
+                ))
         })
         .collect()
 }

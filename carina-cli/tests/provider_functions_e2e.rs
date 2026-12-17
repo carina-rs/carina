@@ -124,6 +124,7 @@ mod provider_functions {
     use super::*;
 
     fixtures::provider_function_cases!(case);
+    fixtures::provider_module_declaration_cases!(case);
 
     #[test]
     fn anonymous_alias_function_block_has_only_its_role_diagnostic() {

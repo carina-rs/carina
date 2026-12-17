@@ -455,6 +455,7 @@ fn pending_provider_calls_are_protected_opaque_walk_leaves() {
         inventory.syntax().provider_arguments_for_test(vec![
             PublicValue::admit(Value::Concrete(ConcreteValue::Int(7))).unwrap(),
         ]),
+        None,
     );
     let replacement = ScopedLeaf {
         input: LeafInput::<

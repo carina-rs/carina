@@ -104,6 +104,7 @@ pub(crate) fn evaluate(
                         instance.to_owned(),
                         function.to_owned(),
                         args,
+                        mode.provider_function_site(),
                     )),
                 )));
             }

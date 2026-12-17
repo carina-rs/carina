@@ -5642,25 +5642,25 @@ fn public_config_schema_for_test(
 fn function_to_protocol(
     function: &crate::schema::FunctionDeclaration<Compiled>,
 ) -> Result<protocol::FunctionDeclaration, ProtocolConvertError> {
-    let crate::schema::FunctionDeclaration {
+    let crate::schema::FunctionDeclarationParts {
         name,
         params,
         returns,
-    } = function;
+    } = function.parts();
     Ok(protocol::FunctionDeclaration {
-        name: name.clone(),
+        name: name.to_owned(),
         params: params
             .iter()
             .map(|parameter| {
-                let crate::schema::FunctionParameter {
+                let crate::schema::FunctionParameterParts {
                     name,
                     attr_type,
                     optional,
-                } = parameter;
+                } = parameter.parts();
                 Ok(protocol::FunctionParameter {
-                    name: name.clone(),
+                    name: name.to_owned(),
                     attr_type: attribute_type_to_protocol(attr_type)?,
-                    optional: *optional,
+                    optional,
                 })
             })
             .collect::<Result<_, ProtocolConvertError>>()?,

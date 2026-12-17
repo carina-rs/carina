@@ -174,6 +174,39 @@ pub fn no_function_provider(availability: Availability) -> Fixture {
     fixture.reject_when_schema_available("provider awscc declares no function kms.decrypt")
 }
 
+pub fn module_declaration_fixture(availability: Availability, source: &str) -> Fixture {
+    Fixture::new(
+        availability,
+        "let m = use { source = './m' }\nlet child = m {}\n",
+    )
+    .file("m/main.crn", source)
+    .file(
+        "m/attributes.crn",
+        "attributes { label: String = 'child' }\n",
+    )
+}
+
+macro_rules! provider_module_declaration_cases {
+    ($case:ident) => {
+        $case!(round2_module_row42_undeclared_name, |a| module_declaration_fixture(a, &resource("comment = secret(mock.kms.decryptt('AQID'))"))
+            .reject_when_schema_available("provider mock declares no function kms.decryptt (did you mean kms.decrypt?)")
+            .at("m/main.crn", "mock.kms.decryptt("));
+        $case!(round2_module_row44_zero_arguments, |a| module_declaration_fixture(a, &resource("comment = secret(mock.kms.decrypt())"))
+            .reject_when_schema_available("mock.kms.decrypt() expects 1 to 2 arguments, got 0")
+            .at("m/main.crn", "mock.kms.decrypt("));
+        $case!(round2_module_row45_argument_type, |a| module_declaration_fixture(a, &resource("comment = secret(mock.kms.decrypt(1))"))
+            .reject_when_schema_available("mock.kms.decrypt(): argument ciphertext expects String, got Int")
+            .at("m/main.crn", "mock.kms.decrypt("));
+        $case!(round2_module_row46_resource_name, |a| module_declaration_fixture(a, &resource("comment = secret(mock.test.resource('AQID'))"))
+            .reject_when_schema_available("mock.test.resource is a resource type, not a function; write it as mock.test.resource { ... }")
+            .at("m/main.crn", "mock.test.resource("));
+        $case!(round2_module_row47_function_as_resource, |a| module_declaration_fixture(a, "let dst = mock.kms.decrypt { name = 'dst' }\n")
+            .reject_resource_when_schema_available("mock.kms.decrypt is a function, not a resource type; write it as secret(mock.kms.decrypt(...)) in an attribute value", "mock")
+            .at("m/main.crn", "mock.kms.decrypt {"));
+    };
+}
+pub(crate) use provider_module_declaration_cases;
+
 macro_rules! provider_declaration_cases {
     ($case:ident) => {
         $case!(row09_provider_declares_no_functions, no_function_provider);

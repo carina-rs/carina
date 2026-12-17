@@ -1096,6 +1096,16 @@ struct ExpressionSink<'a> {
 }
 
 impl ExpressionMode<'_> {
+    pub(super) fn provider_function_site(&self) -> Option<crate::resource::ProviderFunctionSite> {
+        let sink = self.sink.as_ref()?;
+        match &sink.owner {
+            BindingUseOwner::Resource(address) => Some(crate::resource::ProviderFunctionSite::new(
+                address.resource_id().clone(),
+                sink.root_path.root_name(),
+            )),
+            BindingUseOwner::ModuleArgument { .. } => None,
+        }
+    }
     pub(super) fn is_resource_input(&self) -> bool {
         self.sink
             .as_ref()

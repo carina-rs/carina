@@ -65,6 +65,17 @@ pub enum ResolutionError {
 }
 
 impl ResolutionError {
+    /// Attach only typed authored ownership. Arbitrary expression/context text
+    /// remains discardable at protected parser and resolution boundaries.
+    pub(crate) fn at_provider_function_site(
+        self,
+        site: Option<&crate::resource::ProviderFunctionSite>,
+    ) -> Self {
+        match (self.provider_function_error(), site) {
+            (Some(error), Some(site)) => Self::ProviderFunction(error.at_site(site)),
+            _ => self,
+        }
+    }
     pub(crate) fn is_secret_in_public_position(&self) -> bool {
         match self {
             Self::SecretInPublicPosition(_) => true,

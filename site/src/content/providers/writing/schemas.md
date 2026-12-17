@@ -23,25 +23,24 @@ use carina_plugin_sdk::core::schema::{
 };
 use std::collections::BTreeMap;
 
-let functions = vec![FunctionDeclaration {
-    name: "kms.decrypt".into(),
-    params: vec![
-        FunctionParameter { name: "ciphertext".into(), attr_type: AttributeType::string(), optional: false },
-        FunctionParameter { name: "key_id".into(), attr_type: AttributeType::string(), optional: true },
-    ],
-    returns: AttributeType::string(),
-}];
+let functions = vec![FunctionDeclaration::new("kms.decrypt", AttributeType::string())
+    .parameter(FunctionParameter::required("ciphertext", AttributeType::string()))
+    .parameter(FunctionParameter::optional("key_id", AttributeType::string()))];
 let witness = ValidatedProviderSchemaWitness::new_with_functions(
     Vec::new(), ValidatedConfigSchema::default(), BTreeMap::new(), Vec::new(), functions,
 ).unwrap();
-assert_eq!(witness.functions()[0].name, "kms.decrypt");
+assert_eq!(witness.functions()[0].name(), "kms.decrypt");
 ```
 
 Return the declaration vector from `CarinaProvider::functions`. Native factories
 use `ValidatedProviderSchemaWitness::new_with_functions` directly.
 Function names contain one or two lower snake_case words separated by a dot.
 Names must be unique and cannot equal a resource type in the same provider.
-Parameter names must be unique; optional parameters must be trailing.
+Parameter names must be unique, nonempty lower snake_case words; optional
+parameters must be trailing. Return types must be scalar, because sealed
+secrets cannot contain collections or structs. Compiled declarations are
+immutable and are produced only by schema admission; `parts()` exposes a
+read-only view for transport.
 
 Protocol 30 requires `functions`, including `"functions": []` for providers with
 none. An entry has this JSON shape (only `secret` is accepted as the return kind):

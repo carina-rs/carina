@@ -467,30 +467,6 @@ impl ProviderConfigurations for ResolvedProviderConfigs {
     }
 }
 
-/// Provider inputs usable for display/diff. This sealed view authorizes no
-/// saved-plan serialization or desired-input dispatch.
-pub trait PlanProviderConfigurations: ProviderConfigurations {
-    fn plan_provider_configs(&self) -> &[RuntimeProviderConfig];
-    fn enable_provider_functions(
-        &self,
-        context: &ProviderContext,
-        router: &crate::provider::ProviderRouter,
-    );
-}
-
-impl PlanProviderConfigurations for ResolvedProviderConfigs {
-    fn enable_provider_functions(
-        &self,
-        context: &ProviderContext,
-        router: &crate::provider::ProviderRouter,
-    ) {
-        self.enable_provider_functions(context, router);
-    }
-    fn plan_provider_configs(&self) -> &[RuntimeProviderConfig] {
-        self.as_provider_configs()
-    }
-}
-
 /// Construction inputs for read/delete commands. There is no default-tag
 /// field, parser-config projection, or conversion into desired configuration.
 ///

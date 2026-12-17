@@ -11388,7 +11388,10 @@ impl fmt::Display for ProviderSchemaValidationError {
 impl std::error::Error for ProviderSchemaValidationError {}
 
 mod functions;
-pub use functions::{FunctionDeclaration, FunctionParameter, ProviderNameKind};
+pub use functions::{
+    FunctionDeclaration, FunctionDeclarationParts, FunctionParameter, FunctionParameterParts,
+    ProviderNameKind,
+};
 
 /// Resource schemas, config, reference forms, and assignability edges admitted together.
 ///

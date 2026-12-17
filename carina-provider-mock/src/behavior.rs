@@ -121,6 +121,8 @@ pub struct ServerListMutation {
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct MockBehavior {
     pub function_fail: bool,
+    /// Fail only this declared function, so sibling calls can still succeed.
+    pub function_fail_for: Option<String>,
     pub function_result_json: Option<String>,
     /// Supplied JSON is decoded when references are resolved, preserving lazy errors.
     pub reference_table: Option<String>,
@@ -197,6 +199,7 @@ pub fn decode_controls(environment: &carina_core::EnvironmentSnapshot) -> Decode
         state_file: path("STATE_FILE"),
         behavior: MockBehavior {
             function_fail: text("FUNCTION_FAIL").as_deref() == Some("true"),
+            function_fail_for: text("FUNCTION_FAIL_FOR"),
             function_result_json: text("FUNCTION_RESULT_JSON"),
             reference_table: text("REFERENCE_TABLE"),
             generated_strings: text("GENERATED_STRINGS"),
@@ -360,6 +363,7 @@ mod tests {
             ("PARTIAL_UPDATE_FOR", "mock.test.resource.a"),
             ("PARTIAL_UPDATE_MISSING", "computed"),
             ("FUNCTION_FAIL", "true"),
+            ("FUNCTION_FAIL_FOR", "kms.decrypt"),
             ("FUNCTION_RESULT_JSON", "\"private-function-result\""),
             ("OP_LOG", "operations.log"),
             ("DELETE_LOG", "deletes.log"),
@@ -385,6 +389,7 @@ mod tests {
             behavior,
             MockBehavior {
                 function_fail: true,
+                function_fail_for: Some("kms.decrypt".into()),
                 function_result_json: Some("\"private-function-result\"".into()),
                 reference_table: Some(
                     "{\"alias/example\":{\"Ok\":{\"Resolved\":\"key/example\"}}}".to_owned()

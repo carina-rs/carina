@@ -67,14 +67,14 @@ fn provider_functions_supplement_retains_the_complete_function_table() {
         .supplement_provider_witness("example", &declared)
         .unwrap();
     assert_eq!(
-        registry.functions("example").unwrap()[0].name,
+        registry.functions("example").unwrap()[0].name(),
         "kms.decrypt"
     );
     registry
         .supplement_provider_witness("example", &admit(envelope(json!([]))).unwrap())
         .unwrap();
     assert_eq!(
-        registry.functions("example").unwrap()[0].name,
+        registry.functions("example").unwrap()[0].name(),
         "kms.decrypt"
     );
 }
@@ -189,4 +189,100 @@ fn provider_functions_schema_rejects_resource_type_collision() {
     let mut wire = envelope(json!([function("test.resource")]));
     wire["resources"] = json!([resource_schema_to_protocol(&resource).unwrap()]);
     assert!(admit(wire).is_err());
+}
+
+#[test]
+fn round2_function_returns_must_be_scalar() {
+    for returns in [
+        json!({"type": "list", "element_type": string_type(), "ordered": true, "elements": "allow_duplicates"}),
+        json!({"type": "map", "inner": string_type(), "key": string_type()}),
+        json!({"type": "struct", "name": "Result", "fields": [], "field_groups": [], "input_rules": []}),
+    ] {
+        let mut declaration = function("kms.decrypt");
+        declaration["returns"]["type"] = returns.clone();
+        let error = admit(envelope(json!([declaration])))
+            .expect_err("non-scalar function return must fail declaration admission");
+        assert!(
+            error.contains("function kms.decrypt") && error.contains("scalar"),
+            "{returns}: {error}"
+        );
+    }
+}
+
+#[test]
+fn round2_function_parameter_names_must_be_lower_snake_case() {
+    for name in [
+        "",
+        "Ciphertext",
+        "cipher-text",
+        "cipher.text",
+        "1cipher",
+        "_cipher",
+        "cipher_",
+        "cipher__text",
+        "ciphér",
+    ] {
+        let mut declaration = function("kms.decrypt");
+        declaration["params"][0]["name"] = json!(name);
+        let error = admit(envelope(json!([declaration])))
+            .expect_err("invalid parameter name must fail admission");
+        assert!(
+            error.contains("invalid parameter name") && error.contains("kms.decrypt"),
+            "{name:?}: {error}"
+        );
+    }
+}
+
+#[test]
+fn round2_function_parameter_names_accept_lower_snake_case_words() {
+    for name in ["x", "ciphertext", "cipher_text", "key1_id2"] {
+        let mut declaration = function("kms.decrypt");
+        declaration["params"][0]["name"] = json!(name);
+        admit(envelope(json!([declaration]))).unwrap();
+    }
+}
+
+#[test]
+fn round2_function_builders_and_read_only_parts_preserve_admitted_metadata() {
+    use carina_core::schema::{
+        AttributeType, FunctionDeclaration, FunctionDeclarationParts, FunctionParameter,
+        FunctionParameterParts,
+    };
+    let declaration = FunctionDeclaration::new("kms.decrypt", AttributeType::string())
+        .parameter(FunctionParameter::required(
+            "ciphertext",
+            AttributeType::string(),
+        ))
+        .parameter(FunctionParameter::optional(
+            "key_id",
+            AttributeType::string(),
+        ));
+    let witness = ValidatedProviderSchemaWitness::new_with_functions(
+        vec![],
+        ValidatedConfigSchema::default(),
+        Default::default(),
+        vec![],
+        vec![declaration],
+    )
+    .unwrap();
+    let FunctionDeclarationParts {
+        name,
+        params,
+        returns,
+    } = witness.functions()[0].parts();
+    assert_eq!(name, "kms.decrypt");
+    assert_eq!(returns.type_name(), "String");
+    let FunctionParameterParts {
+        name,
+        attr_type,
+        optional,
+    } = params[0].parts();
+    assert_eq!(name, "ciphertext");
+    assert_eq!(attr_type.type_name(), "String");
+    assert!(!optional);
+    assert_eq!(params[1].name(), "key_id");
+    assert!(params[1].is_optional());
+    let wire = serde_json::to_value(provider_schema_to_protocol(&witness).unwrap()).unwrap();
+    assert_eq!(wire["functions"][0]["params"][1]["optional"], true);
+    admit(wire).unwrap();
 }

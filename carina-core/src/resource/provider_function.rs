@@ -16,6 +16,27 @@ pub struct ProviderFunctionCall {
     instance: String,
     function: String,
     args: KnownProviderArguments,
+    site: Option<Arc<ProviderFunctionSite>>,
+}
+
+/// Authored ownership, without expression text, arguments, or result material.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ProviderFunctionSite {
+    resource: ResourceId,
+    attribute: crate::parser::AttributeKey,
+}
+impl ProviderFunctionSite {
+    pub(crate) fn new(resource: ResourceId, attribute: crate::parser::AttributeKey) -> Self {
+        Self {
+            resource,
+            attribute,
+        }
+    }
+}
+impl std::fmt::Display for ProviderFunctionSite {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}.{}: ", self.resource, self.attribute)
+    }
 }
 
 impl std::fmt::Debug for ProviderFunctionCall {
@@ -32,10 +53,24 @@ impl ProviderFunctionCall {
     }
 
     pub(crate) fn identity_label(&self) -> String {
-        use std::hash::Hasher;
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        self.hash_into(&mut hasher);
-        format!("ProviderFunction({:016x})", hasher.finish())
+        use sha2::{Digest, Sha256};
+        fn component(hasher: &mut Sha256, value: &[u8]) {
+            hasher.update((value.len() as u64).to_le_bytes());
+            hasher.update(value);
+        }
+        let mut hasher = Sha256::new();
+        component(&mut hasher, b"carina-provider-function-v1");
+        component(&mut hasher, self.instance.as_bytes());
+        component(&mut hasher, self.function.as_bytes());
+        let arguments = self.args.values().collect::<Vec<_>>();
+        hasher.update((arguments.len() as u64).to_le_bytes());
+        for argument in arguments {
+            component(
+                &mut hasher,
+                crate::identifier::deterministic_value_string(&argument).as_bytes(),
+            );
+        }
+        format!("ProviderFunction({})", hex::encode(&hasher.finalize()[..8]))
     }
 
     pub(crate) fn hash_into(&self, hasher: &mut impl std::hash::Hasher) {
@@ -56,6 +91,7 @@ impl ProviderFunctionCall {
             Some(runtime) => self
                 .position
                 .call_provider(self, &runtime)
+                .map_err(|error| error.at_provider_function_site(self.site.as_deref()))
                 .map(|payload| Value::Deferred(DeferredValue::Secret(payload))),
             None => Ok(Value::Deferred(DeferredValue::ProviderFunction(
                 self.clone(),
@@ -89,18 +125,44 @@ impl ProviderFunctionRequest<'_> {
 }
 
 /// A real provider failure retains its complete, already masked error chain.
-#[derive(Clone, Debug, thiserror::Error)]
-#[error(transparent)]
-pub struct ProviderFunctionFailure(Arc<HostError>);
+#[derive(Clone, Debug)]
+pub struct ProviderFunctionFailure {
+    error: Arc<HostError>,
+    site: Option<Arc<ProviderFunctionSite>>,
+}
+impl ProviderFunctionFailure {
+    pub(crate) fn at_site(mut self, site: &ProviderFunctionSite) -> Self {
+        self.site = Some(Arc::new(site.clone()));
+        self
+    }
+}
+impl std::fmt::Display for ProviderFunctionFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if let Some(site) = &self.site {
+            site.fmt(f)?;
+        }
+        self.error.fmt(f)
+    }
+}
+impl std::error::Error for ProviderFunctionFailure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        // HostError already presents its masked cause chain. Preserve its
+        // source behavior without adding a second rendering of the diagnostic.
+        std::error::Error::source(self.error.as_ref())
+    }
+}
 impl PartialEq for ProviderFunctionFailure {
     fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
+        Arc::ptr_eq(&self.error, &other.error) && self.site == other.site
     }
 }
 impl Eq for ProviderFunctionFailure {}
 impl From<HostError> for ProviderFunctionFailure {
     fn from(error: HostError) -> Self {
-        Self(Arc::new(error))
+        Self {
+            error: Arc::new(error),
+            site: None,
+        }
     }
 }
 
@@ -128,17 +190,30 @@ pub(crate) struct ProviderFunctionRuntime {
 }
 
 impl crate::parser::ResolvedProviderConfigs {
-    /// Finish literal desired secret positions before normalization and saved
-    /// hash verification. Read-only configurations have no such operation.
+    /// Finish every owned desired secret position, including retained loop
+    /// templates, before expansion snapshots, normalization and saved hash
+    /// verification. Read-only configurations have no such operation.
     /// Nonliteral expressions cannot contain a recipe: public admission and
     /// the authored-position judgement prohibit that shape.
-    pub fn resolve_desired_functions<'a, P: PlaceholderKind + 'a, B: BindingAddress + 'a>(
+    pub fn resolve_desired_functions<
+        E,
+        P: PlaceholderKind,
+        T: PlaceholderKind,
+        B: BindingAddress,
+    >(
         &self,
-        values: impl IntoIterator<Item = &'a mut Value<P, B>>,
+        file: &mut crate::parser::File<
+            E,
+            P,
+            T,
+            crate::parser::ResolvedDeferredForPhase<P, T, B>,
+            B,
+        >,
         context: &crate::parser::ProviderContext,
     ) -> Result<(), crate::resolver::ResolutionError> {
         fn resolve<P: PlaceholderKind, B: BindingAddress>(
             value: &mut Value<P, B>,
+            site: &ProviderFunctionSite,
             context: &crate::parser::ProviderContext,
         ) -> Result<(), crate::resolver::ResolutionError> {
             match value {
@@ -148,16 +223,25 @@ impl crate::parser::ResolvedProviderConfigs {
                             "desired provider functions require initialized instances".into(),
                         ));
                     }
+                    call.site = Some(Arc::new(ProviderFunctionSite::new(
+                        site.resource.clone(),
+                        // Preserve parser-admitted key presentation while
+                        // refreshing an expanded/module resource's address.
+                        call.site.as_ref().map_or_else(
+                            || site.attribute.clone(),
+                            |authored| authored.attribute.clone(),
+                        ),
+                    )));
                     *value = call.resolve(context)?;
                 }
                 Value::Concrete(ConcreteValue::Map(values)) => {
                     for value in values.values_mut() {
-                        resolve(value, context)?;
+                        resolve(value, site, context)?;
                     }
                 }
                 Value::Concrete(ConcreteValue::List(values)) => {
                     for value in values {
-                        resolve(value, context)?;
+                        resolve(value, site, context)?;
                     }
                 }
                 Value::Concrete(
@@ -190,8 +274,33 @@ impl crate::parser::ResolvedProviderConfigs {
             }
             Ok(())
         }
-        for value in values {
-            resolve(value, context)?;
+        for resource in &mut file.resources {
+            for (attribute, value) in &mut resource.attributes {
+                resolve(
+                    value,
+                    &ProviderFunctionSite::new(resource.id.clone(), attribute.as_str().into()),
+                    context,
+                )?;
+            }
+        }
+        for source in &mut file.data_sources {
+            for (attribute, value) in &mut source.attributes {
+                resolve(
+                    value,
+                    &ProviderFunctionSite::new(source.id.clone(), attribute.as_str().into()),
+                    context,
+                )?;
+            }
+        }
+        for template in file.deferred_for_expressions_mut().iter_mut() {
+            let id = template.template_resource_id().clone();
+            for (attribute, value) in template.template_attributes_mut() {
+                resolve(
+                    value,
+                    &ProviderFunctionSite::new(id.clone(), attribute.as_str().into()),
+                    context,
+                )?;
+            }
         }
         Ok(())
     }
@@ -226,12 +335,14 @@ impl AllowedSecretPosition {
         instance: String,
         function: String,
         args: KnownProviderArguments,
+        site: Option<ProviderFunctionSite>,
     ) -> ProviderFunctionCall {
         ProviderFunctionCall {
             position: self.clone(),
             instance,
             function,
             args,
+            site: site.map(Arc::new),
         }
     }
 
@@ -326,7 +437,80 @@ mod tests {
             instance.into(),
             "kms.decrypt".into(),
             Default::default(),
+            None,
         )
+    }
+
+    #[test]
+    fn round2_provider_function_identity_label_is_stable() {
+        use crate::parser::retained::ExprKind;
+        let inventory = crate::parser::parse_syntax_inventory(
+            "provider mock {} mock.Resource { value = secret(mock.kms.decrypt('ciphertext')) }",
+            std::path::Path::new("provider-call.crn"),
+        )
+        .unwrap();
+        let mut nodes = inventory
+            .syntax()
+            .expressions()
+            .roots()
+            .iter()
+            .collect::<Vec<_>>();
+        let location = loop {
+            let node = nodes.pop().unwrap();
+            if matches!(node.authored_kind(), ExprKind::ProviderCall { .. }) {
+                break node.location();
+            }
+            nodes.extend(node.authored_children());
+        };
+        let args = inventory
+            .syntax()
+            .provider_argument_syntax(location)
+            .unwrap()
+            .lower(vec![
+                PublicValue::admit(AuthoredValue::Concrete(ConcreteValue::String(
+                    "ciphertext".into(),
+                )))
+                .unwrap(),
+            ])
+            .unwrap();
+        let call = inventory.syntax().secret_uses().allowed_positions()[0].provider_call(
+            "mock".into(),
+            "kms.decrypt".into(),
+            args,
+            None,
+        );
+        assert_eq!(call.identity_label(), "ProviderFunction(9d0412cd30fd472e)");
+    }
+
+    #[test]
+    fn round2_provider_failure_keeps_typed_site_and_masked_causes_through_wrappers() {
+        use crate::resource::InsideSecret;
+        let context = crate::test_utils::provider_text::context(&["ARG_CANARY", "RESULT_CANARY"]);
+        let error = crate::provider::ProviderError::internal_caused_by(
+            "failure ARG_CANARY",
+            std::io::Error::other("underlying RESULT_CANARY"),
+        )
+        .with_secrets(context.session().redaction_set());
+        let site = ProviderFunctionSite::new(
+            ResourceId::with_provider_identity("mock", "test.resource", "failing", None),
+            "comment".into(),
+        );
+        let error = crate::resolver::ResolutionError::ProviderFunction(
+            ProviderFunctionFailure::from(error),
+        )
+        .at_provider_function_site(Some(&site))
+        .with_context("EXPRESSION_CANARY")
+        .inside_secret();
+        let parsed = crate::parser::ParseError::from_resolution(error, 1);
+        let error = crate::resolver::ResolutionError::from(parsed);
+        let text = crate::executor::render_error_chain(&error);
+        assert!(
+            text.starts_with("mock.test.resource.failing.comment: "),
+            "{text}"
+        );
+        assert_eq!(text.matches("failure (secret)").count(), 1, "{text}");
+        assert_eq!(text.matches("underlying (secret)").count(), 1, "{text}");
+        assert!(!text.contains("CANARY"), "{text}");
     }
 
     #[test]

@@ -785,7 +785,9 @@ impl CarinaProvider for MockProcessProvider {
                         ProviderError::internal("failed to append mock function log")
                     })?;
                 }
-                if self.function_behavior.function_fail {
+                if self.function_behavior.function_fail
+                    || self.function_behavior.function_fail_for.as_deref() == Some(name)
+                {
                     return Err(ProviderError::internal("intentional mock function failure"));
                 }
                 Ok(Value::String(format!("mock-decrypted:{ciphertext}")))

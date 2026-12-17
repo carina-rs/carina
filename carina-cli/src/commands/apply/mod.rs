@@ -1991,31 +1991,35 @@ async fn run_apply_locked_owned(
                 claims: state_block_claims,
                 targets: resolved_state_block_targets,
             } = validated_config.reconcile_identities_with_state(&state_file);
-            let (ctx, canonical_resources) = validated_config.context_and_resources();
-            let parsed = canonical_resources.parsed();
-            let provider_inputs = load_apply_provider_inputs(
-                validated_config.context().runtime(),
-                parsed,
-                project_dir,
-                &validated_config
-                    .context()
-                    .provider_context()
-                    .with_runtime(provider_context),
-                validated_config.context().schemas(),
-                validated_config.context().credential_catalog(),
-            )
-            .await?;
+            let provider_inputs = {
+                let (_, canonical_resources) = validated_config.context_and_resources();
+                load_apply_provider_inputs(
+                    validated_config.context().runtime(),
+                    canonical_resources.parsed(),
+                    project_dir,
+                    &validated_config
+                        .context()
+                        .provider_context()
+                        .with_runtime(provider_context),
+                    validated_config.context().schemas(),
+                    validated_config.context().credential_catalog(),
+                )
+                .await?
+            };
             let provider_configs = provider_inputs.configs();
             let raw_provider_configs = provider_configs.as_provider_configs();
             let remote_bindings = provider_inputs.remote_bindings();
             // Select appropriate Provider based on configuration
             let provider = get_provider_with_ctx(
-                ctx,
+                validated_config.context(),
                 provider_configs,
                 ProgressSink::Human,
                 validated_config.provider_plan(),
             )
             .await?;
+            validated_config.resolve_desired_functions(provider_configs)?;
+            let (ctx, canonical_resources) = validated_config.context_and_resources();
+            let parsed = canonical_resources.parsed();
 
             // carina#3132: `sorted_resources` is `mut` because deferred-for
             // expansion now runs post-refresh (after phase-2, below) via the

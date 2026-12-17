@@ -564,3 +564,208 @@ mod declarations_at_plan {
 
     fixtures::provider_declaration_cases!(case);
 }
+
+fn deferred_function_project() -> Fixture {
+    project(BODY)
+        .file("producer.crn", "let producer = mock.test.deferred_source { name = 'producer' }\n")
+        .file("main.crn", "let rs = for x in producer.generated_strings { mock.test.resource { name = x comment = secret(mock.kms.decrypt('PF4759_ENCRYPTED_INPUT')) } }\n")
+}
+
+fn deferred_traced(fixture: &Fixture, args: &[&str], controls: &[(&str, String)]) -> Output {
+    let mut controls = controls.to_vec();
+    controls.push((
+        "CARINA_MOCK_GENERATED_STRINGS",
+        json!(["a", "b"]).to_string(),
+    ));
+    traced(fixture, args, &controls)
+}
+
+fn deferred_secret_hashes(fixture: &Fixture) {
+    let state = private_file(fixture, "carina.state.json");
+    let hashes = state["resources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|resource| {
+            resource["current"]["attributes"]["comment"][PERSISTED_SECRET_KEY].as_str()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        hashes.len(),
+        2,
+        "both deferred children must be persisted: {state}"
+    );
+    assert!(hashes.iter().all(|hash| hash.starts_with("$argon2id$")));
+}
+
+#[test]
+fn round2_deferred_template_saved_apply_recalls_and_verifies_before_mutation() {
+    let fixture = deferred_function_project();
+    let output = deferred_traced(&fixture, &["plan", "--out", "plan.json", "."], &[]);
+    private_output(&fixture, &output);
+    success(&output);
+    assert_eq!(calls(&fixture), ["call_function mock.kms.decrypt"]);
+    let plan = private_file(&fixture, "plan.json");
+    let encoded = serde_json::to_string(&plan).unwrap();
+    assert!(
+        encoded.contains("RedactedSecret"),
+        "template must hold a secret digest"
+    );
+    reset_log(&fixture);
+    let output = deferred_traced(&fixture, &["apply", "plan.json", "--auto-approve"], &[]);
+    private_output(&fixture, &output);
+    success(&output);
+    assert_eq!(calls(&fixture), ["call_function mock.kms.decrypt"]);
+    deferred_secret_hashes(&fixture);
+    let operations = log(&fixture);
+    assert!(operations.find("call_function ").unwrap() < operations.find("create ").unwrap());
+}
+
+#[test]
+fn round2_deferred_template_saved_apply_rejects_changed_result_before_mutation() {
+    let fixture = deferred_function_project();
+    let output = deferred_traced(&fixture, &["plan", "--out", "plan.json", "."], &[]);
+    private_output(&fixture, &output);
+    success(&output);
+    assert_eq!(calls(&fixture), ["call_function mock.kms.decrypt"]);
+    private_file(&fixture, "plan.json");
+    reset_log(&fixture);
+    let output = deferred_traced(
+        &fixture,
+        &["apply", "plan.json", "--auto-approve"],
+        &[(
+            "CARINA_MOCK_FUNCTION_RESULT_JSON",
+            json!(CHANGED).to_string(),
+        )],
+    );
+    private_output(&fixture, &output);
+    assert!(!output.status.success());
+    assert_eq!(
+        output_text(&output)
+            .matches("the secret changed since the plan was created")
+            .count(),
+        1,
+        "{}",
+        output_text(&output)
+    );
+    assert_eq!(calls(&fixture), ["call_function mock.kms.decrypt"]);
+    assert!(
+        !log(&fixture).lines().any(|line| line.starts_with("create ")
+            || line.starts_with("update ")
+            || line.starts_with("delete "))
+    );
+    assert!(!fixture.path().join("carina.state.json").exists());
+    assert!(!fixture.path().join("mock-state.json").exists());
+}
+
+#[test]
+fn round2_deferred_template_live_apply_calls_once_and_persists_only_hashes() {
+    let fixture = deferred_function_project();
+    let output = deferred_traced(&fixture, &["apply", "--auto-approve", "."], &[]);
+    private_output(&fixture, &output);
+    success(&output);
+    assert_eq!(calls(&fixture), ["call_function mock.kms.decrypt"]);
+    deferred_secret_hashes(&fixture);
+}
+
+#[test]
+fn round2_provider_failure_identifies_the_failing_resource_and_attribute() {
+    let fixture = project(BODY)
+        .file("main.crn", "let ok = mock.test.resource { name = 'ok' comment = secret(mock.decrypt('PF4759_ENCRYPTED_INPUT')) }\nlet failing = mock.test.resource { name = 'failing' comment = secret(mock.kms.decrypt('PF4759_OTHER_INPUT')) }\n");
+    let output = traced(
+        &fixture,
+        &["plan", "."],
+        &[("CARINA_MOCK_FUNCTION_FAIL_FOR", "kms.decrypt".into())],
+    );
+    private_output(&fixture, &output);
+    assert!(!output.status.success(), "{}", output_text(&output));
+    let text = output_text(&output);
+    assert_eq!(
+        text.matches("intentional mock function failure").count(),
+        1,
+        "{text}"
+    );
+    assert!(
+        text.contains("mock.test.resource.failing.comment"),
+        "{text}"
+    );
+    assert!(
+        !text.contains(CIPHERTEXT) && !text.contains("PF4759_OTHER_INPUT"),
+        "arguments leaked: {text}"
+    );
+    assert_eq!(
+        calls(&fixture),
+        [
+            "call_function mock.decrypt",
+            "call_function mock.kms.decrypt"
+        ]
+    );
+}
+
+#[test]
+fn round2_data_source_attribute_executes_once_at_plan_and_live_apply() {
+    for args in [vec!["plan", "."], vec!["apply", "--auto-approve", "."]] {
+        let fixture = project(BODY)
+            .file("producer.crn", "let producer = mock.test.deferred_source { name = 'producer' }\n")
+            .file("main.crn", "let roles = read mock.iam.Roles { name_regex = secret(mock.kms.decrypt('PF4759_ENCRYPTED_INPUT')) names = producer.generated_strings }\n");
+        fs::write(fixture.path().join("mock-state.json"), json!({"version": 3, "states": {}, "data_sources": {"iam.Roles.roles": {"names": ["example"]}}}).to_string()).unwrap();
+        let output = traced(
+            &fixture,
+            &args,
+            &[("CARINA_MOCK_GENERATED_STRINGS", json!(["a"]).to_string())],
+        );
+        private_output(&fixture, &output);
+        success(&output);
+        assert_eq!(calls(&fixture), ["call_function mock.kms.decrypt"]);
+        let text = output_text(&output);
+        assert!(text.contains("(secret)"), "{text}");
+        if fixture.path().join("carina.state.json").exists() {
+            private_file(&fixture, "carina.state.json");
+        }
+    }
+}
+
+#[test]
+fn round2_persisted_export_rejects_provider_function_result_end_to_end() {
+    let fixture = project(BODY);
+    let output = traced(&fixture, &["apply", "--auto-approve", "."], &[]);
+    private_output(&fixture, &output);
+    success(&output);
+    assert_eq!(calls(&fixture), ["call_function mock.kms.decrypt"]);
+    state_hash(&fixture);
+    let state_before = fs::read(fixture.path().join("carina.state.json")).unwrap();
+    let provider_before = fs::read(fixture.path().join("mock-state.json")).unwrap();
+    // Removing the authored secret moves this assertion past syntax judgement:
+    // the export encoder sees the provider-function result retained in state.
+    let fixture = fixture
+        .file("main.crn", &resource(""))
+        .file("exports.crn", "exports { leaked: String = dst.comment }\n");
+    for args in [
+        vec!["plan", "--out", "plan.json", "."],
+        vec!["apply", "--auto-approve", "."],
+    ] {
+        reset_log(&fixture);
+        let output = traced(&fixture, &args, &[]);
+        private_output(&fixture, &output);
+        assert!(!output.status.success());
+        assert!(
+            output_text(&output).contains("export 'leaked' cannot hold a secret value"),
+            "{}",
+            output_text(&output)
+        );
+        assert!(
+            calls(&fixture).is_empty(),
+            "retained state requires no function call"
+        );
+        assert!(!fixture.path().join("plan.json").exists());
+        assert_eq!(
+            fs::read(fixture.path().join("carina.state.json")).unwrap(),
+            state_before
+        );
+        assert_eq!(
+            fs::read(fixture.path().join("mock-state.json")).unwrap(),
+            provider_before
+        );
+        private_file(&fixture, "carina.state.json");
+    }
+}

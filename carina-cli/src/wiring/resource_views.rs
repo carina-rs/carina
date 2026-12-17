@@ -353,6 +353,16 @@ impl<E> CanonicalResourcePair<E, ParserPlaceholder, ParserPlaceholder> {
 }
 
 impl<E> CanonicalResourcePair<E> {
+    /// Seal the owned desired graph before templates or resources are copied
+    /// into an execution plan. Only initialized desired configuration can do so.
+    pub(super) fn resolve_desired_functions(
+        &mut self,
+        provider_configs: &carina_core::parser::ResolvedProviderConfigs,
+        context: &carina_core::parser::ProviderContext,
+    ) -> Result<(), carina_core::resolver::ResolutionError> {
+        provider_configs.resolve_desired_functions(&mut self.parsed, context)
+    }
+
     pub(super) fn from_resolved_file(
         parsed: carina_core::validation::ResolvedFile<E>,
         unresolved: Vec<Resource>,
@@ -476,19 +486,7 @@ impl<E> CanonicalResourcePair<E> {
         schemas: &carina_core::schema::SchemaRegistry,
         context: &carina_core::parser::ProviderContext,
     ) -> Result<(), crate::error::AppError> {
-        provider_configs.resolve_desired_functions(
-            self.parsed
-                .resources
-                .iter_mut()
-                .flat_map(|resource| resource.attributes.values_mut())
-                .chain(
-                    self.parsed
-                        .data_sources
-                        .iter_mut()
-                        .flat_map(|source| source.attributes.values_mut()),
-                ),
-            context,
-        )?;
+        self.resolve_desired_functions(provider_configs, context)?;
         carina_core::value::canonicalize_data_sources_with_schemas(
             &mut self.parsed.data_sources,
             schemas,

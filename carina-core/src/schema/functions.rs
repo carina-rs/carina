@@ -1,19 +1,121 @@
 //! Function declarations are admitted with their provider's schema witness.
 use super::*;
 
+/// Compiled parameters can only be produced by schema admission.
+///
+/// ```compile_fail,E0451
+/// use carina_core::schema::{Compiled, FunctionParameter, PatternAttributeType};
+/// fn forge(attr_type: PatternAttributeType<Compiled>) -> FunctionParameter<Compiled> {
+///     FunctionParameter { name: "ciphertext".into(), attr_type, optional: false }
+/// }
+/// ```
 #[derive(Debug, Clone)]
 pub struct FunctionParameter<R: PatternForm = Draft> {
-    pub name: String,
-    pub attr_type: PatternAttributeType<R>,
+    pub(crate) name: String,
+    pub(crate) attr_type: PatternAttributeType<R>,
+    pub(crate) optional: bool,
+}
+
+/// Exhaustive read-only parameter view for schema transport.
+#[derive(Debug, Clone, Copy)]
+pub struct FunctionParameterParts<'a, R: PatternForm = Draft> {
+    pub name: &'a str,
+    pub attr_type: &'a PatternAttributeType<R>,
     pub optional: bool,
 }
 
+impl FunctionParameter {
+    pub fn required(name: impl Into<String>, attr_type: AttributeType) -> Self {
+        Self {
+            name: name.into(),
+            attr_type,
+            optional: false,
+        }
+    }
+    pub fn optional(name: impl Into<String>, attr_type: AttributeType) -> Self {
+        Self {
+            name: name.into(),
+            attr_type,
+            optional: true,
+        }
+    }
+}
+
+impl<R: PatternForm> FunctionParameter<R> {
+    pub fn parts(&self) -> FunctionParameterParts<'_, R> {
+        FunctionParameterParts {
+            name: &self.name,
+            attr_type: &self.attr_type,
+            optional: self.optional,
+        }
+    }
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+    pub fn attribute_type(&self) -> &PatternAttributeType<R> {
+        &self.attr_type
+    }
+    pub fn is_optional(&self) -> bool {
+        self.optional
+    }
+}
+
 /// All provider functions return secrets. There is no public-return constructor.
+/// Compiled declarations can only be produced by schema admission.
+///
+/// ```compile_fail,E0451
+/// use carina_core::schema::{Compiled, FunctionDeclaration, PatternAttributeType};
+/// fn forge(returns: PatternAttributeType<Compiled>) -> FunctionDeclaration<Compiled> {
+///     FunctionDeclaration { name: "kms.decrypt".into(), params: vec![], returns }
+/// }
+/// ```
 #[derive(Debug, Clone)]
 pub struct FunctionDeclaration<R: PatternForm = Draft> {
-    pub name: String,
-    pub params: Vec<FunctionParameter<R>>,
-    pub returns: PatternAttributeType<R>,
+    pub(crate) name: String,
+    pub(crate) params: Vec<FunctionParameter<R>>,
+    pub(crate) returns: PatternAttributeType<R>,
+}
+
+/// Exhaustive read-only declaration view for schema transport.
+#[derive(Debug, Clone, Copy)]
+pub struct FunctionDeclarationParts<'a, R: PatternForm = Draft> {
+    pub name: &'a str,
+    pub params: &'a [FunctionParameter<R>],
+    pub returns: &'a PatternAttributeType<R>,
+}
+
+impl FunctionDeclaration {
+    /// Start a draft declaration whose result is always secret.
+    pub fn new(name: impl Into<String>, returns: AttributeType) -> Self {
+        Self {
+            name: name.into(),
+            params: Vec::new(),
+            returns,
+        }
+    }
+    pub fn parameter(mut self, parameter: FunctionParameter) -> Self {
+        self.params.push(parameter);
+        self
+    }
+}
+
+impl<R: PatternForm> FunctionDeclaration<R> {
+    pub fn parts(&self) -> FunctionDeclarationParts<'_, R> {
+        FunctionDeclarationParts {
+            name: &self.name,
+            params: &self.params,
+            returns: &self.returns,
+        }
+    }
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+    pub fn params(&self) -> &[FunctionParameter<R>] {
+        &self.params
+    }
+    pub fn returns(&self) -> &PatternAttributeType<R> {
+        &self.returns
+    }
 }
 
 /// Function and resource declarations share a provider's namespace. A known
@@ -123,13 +225,6 @@ pub(super) fn admit_functions(
     resources: &[ValidatedResourceSchema],
 ) -> Result<Vec<FunctionDeclaration<Compiled>>, ProviderSchemaValidationError> {
     let invalid = |message| ProviderSchemaValidationError::FunctionDeclaration { message };
-    let word = |word: &str| {
-        word.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
-            && word
-                .bytes()
-                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_')
-            && word.split('_').all(|part| !part.is_empty())
-    };
     let mut names = std::collections::BTreeSet::new();
     functions
         .into_iter()
@@ -140,7 +235,9 @@ pub(super) fn admit_functions(
                 returns,
             } = function;
             let segments = name.split('.').collect::<Vec<_>>();
-            if !(1..=2).contains(&segments.len()) || !segments.iter().all(|part| word(part)) {
+            if !(1..=2).contains(&segments.len())
+                || !segments.iter().all(|part| function_word(part))
+            {
                 return Err(invalid(format!("invalid provider function name {name}")));
             }
             if !names.insert(name.clone()) {
@@ -158,6 +255,12 @@ pub(super) fn admit_functions(
             let mut optional_seen = false;
             let mut types = BTreeMap::new();
             for (index, parameter) in params.iter().enumerate() {
+                if !function_word(&parameter.name) {
+                    return Err(invalid(format!(
+                        "invalid parameter name {:?} in function {name}",
+                        parameter.name
+                    )));
+                }
                 if !parameter_names.insert(parameter.name.clone()) {
                     return Err(invalid(format!(
                         "duplicate parameter {} in function {name}",
@@ -177,6 +280,12 @@ pub(super) fn admit_functions(
             types.insert("$return".into(), returns);
             let types = ValidatedConfigSchema::validate(types)
                 .map_err(|error| invalid(format!("function {name}: {error}")))?;
+            let returns = types.parts()["$return"].attr_type.clone();
+            if !scalar_return(&returns, &mut ShapeWalkBudget::new(256)) {
+                return Err(invalid(format!(
+                    "function {name} must declare a scalar secret return type"
+                )));
+            }
             let params = params
                 .into_iter()
                 .enumerate()
@@ -189,8 +298,39 @@ pub(super) fn admit_functions(
             Ok(FunctionDeclaration {
                 name,
                 params,
-                returns: types.parts()["$return"].attr_type.clone(),
+                returns,
             })
         })
         .collect()
+}
+
+fn function_word(word: &str) -> bool {
+    word.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
+        && word
+            .bytes()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_')
+        && word.split('_').all(|part| !part.is_empty())
+}
+
+fn scalar_return(ty: &CompiledAttributeType, budget: &mut ShapeWalkBudget) -> bool {
+    if !budget.take() {
+        return false;
+    }
+    match ty.raw_shape() {
+        RawShape::String { .. }
+        | RawShape::Int { .. }
+        | RawShape::Float { .. }
+        | RawShape::Bool
+        | RawShape::Duration
+        | RawShape::Reference { .. } => true,
+        RawShape::Enum { base, .. } => scalar_return(base, budget),
+        RawShape::Union(members) => {
+            !members.is_empty() && members.iter().all(|member| scalar_return(member, budget))
+        }
+        RawShape::List { .. }
+        | RawShape::Map { .. }
+        | RawShape::Struct { .. }
+        | RawShape::Ref(_)
+        | RawShape::UnloadedSchemaType(_) => false,
+    }
 }

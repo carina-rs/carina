@@ -3108,6 +3108,17 @@ impl<E> ValidatedConfig<ExpandedPlanContext<E>> {
 }
 
 impl<E: Clone> ValidatedConfig<CanonicalResourcePair<E>> {
+    pub(crate) fn resolve_desired_functions(
+        &mut self,
+        provider_configs: &ResolvedProviderConfigs,
+    ) -> Result<(), AppError> {
+        self.resources.inner.resolve_desired_functions(
+            provider_configs,
+            self.wiring.context().provider_context(),
+        )?;
+        Ok(())
+    }
+
     /// Consume this validated pair through the shared deferred-`for`
     /// expansion transition while retaining its validating provider load.
     pub(crate) async fn expand_deferred_for(
@@ -8893,12 +8904,9 @@ async fn finish_expanded_refresh_state<
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn create_plan_from_parsed_with_upstream_with_ctx<
-    E: Clone,
-    C: carina_core::parser::PlanProviderConfigurations,
->(
+pub(crate) async fn create_plan_from_parsed_with_upstream_with_ctx<E: Clone>(
     validated: ValidatedConfig<CanonicalResourcePair<E>>,
-    provider_configs: &C,
+    provider_configs: &ResolvedProviderConfigs,
     state_file: &carina_state::ObservedStateFile,
     refresh: bool,
     progress_sink: ProgressSink,
@@ -8942,13 +8950,10 @@ pub(crate) async fn create_plan_from_parsed_with_upstream_with_ctx<
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn create_plan_from_parsed_with_upstream_with_ctx_inner<
-    E: Clone,
-    C: carina_core::parser::PlanProviderConfigurations,
->(
+async fn create_plan_from_parsed_with_upstream_with_ctx_inner<E: Clone>(
     ctx: &WiringContext,
-    canonical_resources: CanonicalResourcePair<E>,
-    provider_configs: &C,
+    mut canonical_resources: CanonicalResourcePair<E>,
+    provider_configs: &ResolvedProviderConfigs,
     provider_plan: &provider_mod::ProviderPlan,
     state_file: &carina_state::ObservedStateFile,
     refresh: bool,
@@ -8959,8 +8964,7 @@ async fn create_plan_from_parsed_with_upstream_with_ctx_inner<
     row_request: RowRequest,
 ) -> Result<ExpandedPlanContext<E>, AppError> {
     let color_mode = ctx.runtime().color_mode();
-    let parsed = canonical_resources.parsed();
-    let raw_provider_configs = provider_configs.plan_provider_configs();
+    let raw_provider_configs = provider_configs.as_provider_configs();
     // Mutable: a same-config deferred-for loop is expanded into concrete
     // resources *after* refresh (carina#3132) and the augmented set is
     // re-sorted in place below. Every use up to that point sees the
@@ -8977,6 +8981,8 @@ async fn create_plan_from_parsed_with_upstream_with_ctx_inner<
     let provider =
         build_provider_router(ctx, provider_configs, progress_sink, provider_plan).await?;
     provider_configs.enable_provider_functions(ctx.provider_context(), &provider);
+    canonical_resources.resolve_desired_functions(provider_configs, ctx.provider_context())?;
+    let parsed = canonical_resources.parsed();
     let expansion_prelude = DeferredForExpansionPrelude::new(
         &canonical_resources,
         &resolved_state_block_targets.removed_from,

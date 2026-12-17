@@ -375,12 +375,20 @@ fn valid_secret_position_with_unrelated_syntax_error_stays_masked() {
 }
 
 #[test]
-fn provider_call_result_type_waits_for_provider_declarations() {
-    assert_validate(
-        Fixture::new(
-            "mock.test.resource { name = 'dst' choice = { number = secret(mock.number()) } }\n",
-        ),
-        true,
+fn provider_call_result_type_checks_loaded_provider_declarations() {
+    let fixture = Fixture::new(
+        "mock.test.resource { name = 'dst' choice = { number = secret(mock.number()) } }\n",
+    );
+    // Part B supplies the built-in mock's declaration table during validate.
+    // The former unknown-return fixture now fails for its undeclared function.
+    let output = run(&fixture, &["validate", "--json", "."]);
+    let text = output_text(&output);
+    assert_eq!(output.status.code(), Some(1), "{text}");
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["errors"].as_array().unwrap().len(), 1, "{text}");
+    assert_eq!(
+        report["errors"][0]["message"],
+        "provider mock declares no function number"
     );
 }
 
