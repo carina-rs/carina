@@ -275,9 +275,7 @@ pub(crate) use value_validation::{
 pub use assignability::{AssignmentSink, SinkAuthority, TypeAssignability, TypeAssignmentDeferral};
 pub(crate) use assignability_edges::AssignabilityClosure;
 pub use assignability_edges::AssignabilityEdge;
-pub use carina_provider_protocol::types::{
-    DslTransform, ListElements, ReferenceForm, ReferenceTemplate, ReferenceTemplateError,
-};
+pub use carina_provider_protocol::types::{DslTransform, ListElements};
 
 /// Count and element policies enforced together when walking a list.
 ///
@@ -11043,9 +11041,7 @@ mod config_secrecy_tests {
             )
             .build()
             .unwrap();
-        let witness =
-            ValidatedProviderSchemaWitness::new(vec![], config, Default::default(), vec![])
-                .unwrap();
+        let witness = ValidatedProviderSchemaWitness::new(vec![], config, vec![]).unwrap();
         let wire = crate::protocol_convert::config_schema_to_protocol(witness.config()).unwrap();
         let round_trip = crate::protocol_convert::protocol_to_config_schema(wire).unwrap();
         for (name, secrecy) in [
@@ -11199,33 +11195,18 @@ impl ValidatedConfigSchema {
     }
 }
 
-/// Provider-wide reference-form declarations keyed by semantic type identity.
-pub type ReferenceForms = BTreeMap<TypeIdentity, ReferenceForm>;
-
 /// The declaration shape attached to an identified provider type.
 ///
 /// This is distinct from [`RefinedScalarKind`]: an enum with a String base is
 /// transported through the String scalar bridge, but it is not a refined
-/// String and therefore cannot declare a reference form.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+/// String declaration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IdentifiedDeclarationKind {
     String,
     Int,
     Float,
     Reference,
     Enum,
-}
-
-impl fmt::Display for IdentifiedDeclarationKind {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(match self {
-            Self::String => "refined String",
-            Self::Int => "refined Int",
-            Self::Float => "refined Float",
-            Self::Reference => "Reference",
-            Self::Enum => "Enum",
-        })
-    }
 }
 
 /// Failure to build one provider's aggregate schema witness.
@@ -11251,13 +11232,6 @@ pub enum ProviderSchemaValidationError {
         identity: TypeIdentity,
         first_kind: RefinedScalarKind,
         second_kind: RefinedScalarKind,
-    },
-    DanglingReferenceForm {
-        identity: TypeIdentity,
-    },
-    NonStringReferenceForm {
-        identity: TypeIdentity,
-        declaration: IdentifiedDeclarationKind,
     },
     DanglingAssignabilityEndpoint {
         identity: TypeIdentity,
@@ -11328,19 +11302,6 @@ impl fmt::Display for ProviderSchemaValidationError {
                 "custom type `{identity}` is bound to both {first_kind} and {second_kind} within one provider",
                 identity = DiagnosticText::new(identity.to_string())
             ),
-            Self::DanglingReferenceForm { identity } => write!(
-                formatter,
-                "reference form identity `{identity}` is not declared by this provider",
-                identity = DiagnosticText::new(identity.to_string())
-            ),
-            Self::NonStringReferenceForm {
-                identity,
-                declaration,
-            } => write!(
-                formatter,
-                "reference form identity `{identity}` is declared as {declaration}, not refined String",
-                identity = DiagnosticText::new(identity.to_string())
-            ),
             Self::DanglingAssignabilityEndpoint { identity } => write!(
                 formatter,
                 "assignability endpoint `{}` is not declared by this provider",
@@ -11406,16 +11367,15 @@ pub use functions::{
     ProviderNameKind,
 };
 
-/// Resource schemas, config, reference forms, and assignability edges admitted together.
+/// Resource schemas, config, functions, and assignability edges admitted together.
 ///
 /// The fields are private so no consumer can pair a provider's resource
-/// schemas with a separately sourced config or reference-form table.
+/// schemas with separately sourced provider-wide declarations.
 #[derive(Debug, Clone)]
 pub struct ValidatedProviderSchemaWitness {
     functions: Vec<FunctionDeclaration<Compiled>>,
     resources: Vec<ValidatedResourceSchema>,
     config: ValidatedConfigSchema,
-    reference_forms: ReferenceForms,
     assignability_edges: Vec<AssignabilityEdge>,
     assignability_closure: AssignabilityClosure,
 }
@@ -11425,7 +11385,6 @@ pub(crate) struct ProviderSchemaWitnessParts<'a> {
     pub functions: &'a [FunctionDeclaration<Compiled>],
     pub resources: &'a [ValidatedResourceSchema],
     pub config: &'a ValidatedConfigSchema,
-    pub reference_forms: &'a ReferenceForms,
     pub assignability_edges: &'a [AssignabilityEdge],
     pub assignability_closure: &'a AssignabilityClosure,
 }
@@ -11436,22 +11395,14 @@ impl ValidatedProviderSchemaWitness {
     pub fn new(
         resources: Vec<ValidatedResourceSchema>,
         config: ValidatedConfigSchema,
-        reference_forms: ReferenceForms,
         assignability_edges: Vec<AssignabilityEdge>,
     ) -> Result<Self, ProviderSchemaValidationError> {
-        Self::new_with_functions(
-            resources,
-            config,
-            reference_forms,
-            assignability_edges,
-            Vec::new(),
-        )
+        Self::new_with_functions(resources, config, assignability_edges, Vec::new())
     }
 
     pub fn new_with_functions(
         resources: Vec<ValidatedResourceSchema>,
         config: ValidatedConfigSchema,
-        reference_forms: ReferenceForms,
         assignability_edges: Vec<AssignabilityEdge>,
         functions: Vec<FunctionDeclaration>,
     ) -> Result<Self, ProviderSchemaValidationError> {
@@ -11472,8 +11423,6 @@ impl ValidatedProviderSchemaWitness {
         let mut identity_layers =
             BTreeMap::<TypeIdentity, IdentityDefinitionAgreement<'_, ()>>::new();
         let mut scalar_kinds = BTreeMap::<TypeIdentity, RefinedScalarKind>::new();
-        let mut declaration_kinds =
-            BTreeMap::<TypeIdentity, std::collections::BTreeSet<IdentifiedDeclarationKind>>::new();
         let edge_endpoints: std::collections::BTreeSet<_> = assignability_edges
             .iter()
             .flat_map(|edge| {
@@ -11547,29 +11496,6 @@ impl ValidatedProviderSchemaWitness {
                 );
             }
             scalar_kinds.entry(identity.clone()).or_insert(scalar_kind);
-            declaration_kinds
-                .entry(identity.clone())
-                .or_default()
-                .insert(kind);
-        }
-
-        for identity in reference_forms.keys() {
-            let Some(kinds) = declaration_kinds.get(identity) else {
-                return Err(ProviderSchemaValidationError::DanglingReferenceForm {
-                    identity: identity.clone(),
-                });
-            };
-            if let Some(declaration) = kinds.iter().copied().find(|kind| {
-                !matches!(
-                    kind,
-                    IdentifiedDeclarationKind::String | IdentifiedDeclarationKind::Reference
-                )
-            }) {
-                return Err(ProviderSchemaValidationError::NonStringReferenceForm {
-                    identity: identity.clone(),
-                    declaration,
-                });
-            }
         }
 
         let assignability_closure =
@@ -11578,7 +11504,6 @@ impl ValidatedProviderSchemaWitness {
             functions,
             resources,
             config,
-            reference_forms,
             assignability_edges,
             assignability_closure,
         })
@@ -11596,10 +11521,6 @@ impl ValidatedProviderSchemaWitness {
         &self.config
     }
 
-    pub fn reference_forms(&self) -> &ReferenceForms {
-        &self.reference_forms
-    }
-
     pub fn assignability_edges(&self) -> &[AssignabilityEdge] {
         &self.assignability_edges
     }
@@ -11613,7 +11534,6 @@ impl ValidatedProviderSchemaWitness {
             functions,
             resources,
             config,
-            reference_forms,
             assignability_edges,
             assignability_closure,
         } = self;
@@ -11621,7 +11541,6 @@ impl ValidatedProviderSchemaWitness {
             functions,
             resources,
             config,
-            reference_forms,
             assignability_edges,
             assignability_closure,
         }
@@ -16194,7 +16113,6 @@ fn validate_ipv6_group(group: &str, addr: &str) -> Result<(), String> {
 pub struct OwnerBoundResourceSchema<'a> {
     owner: &'a SchemaTypeOwner,
     schema: &'a ValidatedResourceSchema,
-    reference_forms: &'a ReferenceForms,
     assignability_edges: &'a [AssignabilityEdge],
 }
 
@@ -16202,13 +16120,11 @@ impl<'a> OwnerBoundResourceSchema<'a> {
     pub(crate) fn new(
         owner: &'a SchemaTypeOwner,
         schema: &'a ValidatedResourceSchema,
-        reference_forms: &'a ReferenceForms,
         assignability_edges: &'a [AssignabilityEdge],
     ) -> Self {
         Self {
             owner,
             schema,
-            reference_forms,
             assignability_edges,
         }
     }
@@ -16249,12 +16165,6 @@ impl<'a> OwnerBoundResourceSchema<'a> {
         )
     }
 
-    /// Return the complete reference-form table declared by this schema's
-    /// owner. Forms are provider-wide rather than per resource occurrence.
-    pub fn reference_forms(self) -> &'a ReferenceForms {
-        self.reference_forms
-    }
-
     /// Return the explicit edges declared by this schema's provider owner.
     pub fn assignability_edges(self) -> &'a [AssignabilityEdge] {
         self.assignability_edges
@@ -16281,36 +16191,19 @@ pub struct SchemaRegistry {
     functions: BTreeMap<String, Vec<FunctionDeclaration<Compiled>>>,
     managed: BTreeMap<(SchemaTypeOwner, String), ValidatedResourceSchema>,
     data_sources: BTreeMap<(SchemaTypeOwner, String), ValidatedResourceSchema>,
-    reference_forms: BTreeMap<String, ReferenceForms>,
-    witness_backed_reference_forms: HashSet<String>,
+    witness_backed_owners: BTreeSet<String>,
     assignability_closures: BTreeMap<SchemaTypeOwner, AssignabilityClosure>,
 }
 
 /// Failure to combine owner-bound schema registry declarations.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SchemaRegistryError {
-    ConflictingReferenceForms {
-        owner: String,
-        existing: ReferenceForms,
-        incoming: ReferenceForms,
-    },
-    ConflictingAssignabilityEdges {
-        owner: String,
-    },
+    ConflictingAssignabilityEdges { owner: String },
 }
 
 impl fmt::Display for SchemaRegistryError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::ConflictingReferenceForms {
-                owner,
-                existing: _existing,
-                incoming: _incoming,
-            } => write!(
-                formatter,
-                "schema owner `{}` has conflicting witness-backed reference-form tables",
-                DiagnosticText::new(owner)
-            ),
             Self::ConflictingAssignabilityEdges { owner } => write!(
                 formatter,
                 "schema owner `{}` has conflicting witness-backed assignability edges",
@@ -16344,13 +16237,11 @@ impl SchemaRegistry {
         &self.assignability_closures
     }
 
-    /// Insert one validated schema for test fixtures that intentionally have
-    /// no provider-wide reference forms.
+    /// Insert one validated schema for fixtures without provider-wide declarations.
     #[cfg(any(test, feature = "test-utils"))]
     #[doc(hidden)]
     pub fn insert(&mut self, provider: impl Into<String>, schema: ValidatedResourceSchema) {
         let provider = provider.into();
-        self.reference_forms.entry(provider.clone()).or_default();
         self.assignability_closures
             .entry(SchemaTypeOwner::Provider(provider.clone()))
             .or_default();
@@ -16368,8 +16259,8 @@ impl SchemaRegistry {
         }
     }
 
-    /// Insert every resource schema, reference-form table, and assignability
-    /// closure from the same validated aggregate witness.
+    /// Insert every resource schema and assignability closure from the same
+    /// validated aggregate witness.
     pub fn insert_provider_witness(
         &mut self,
         provider: impl Into<String>,
@@ -16394,19 +16285,8 @@ impl SchemaRegistry {
         witness: &ValidatedProviderSchemaWitness,
         resources: ExistingResourceSchemas,
     ) -> Result<(), SchemaRegistryError> {
-        let incoming = witness.reference_forms();
-        if self.witness_backed_reference_forms.contains(&provider)
-            && let Some(existing) = self.reference_forms.get(&provider)
-            && existing != incoming
-        {
-            return Err(SchemaRegistryError::ConflictingReferenceForms {
-                owner: provider,
-                existing: existing.clone(),
-                incoming: incoming.clone(),
-            });
-        }
         let owner = SchemaTypeOwner::Provider(provider.clone());
-        if self.witness_backed_reference_forms.contains(&provider)
+        if self.witness_backed_owners.contains(&provider)
             && self.assignability_closures.get(&owner) != Some(witness.assignability_closure())
         {
             return Err(SchemaRegistryError::ConflictingAssignabilityEdges { owner: provider });
@@ -16424,9 +16304,7 @@ impl SchemaRegistry {
         }
         self.assignability_closures
             .insert(owner, witness.assignability_closure().clone());
-        self.reference_forms
-            .insert(provider.clone(), incoming.clone());
-        self.witness_backed_reference_forms.insert(provider.clone());
+        self.witness_backed_owners.insert(provider.clone());
         for schema in witness.resources() {
             let key = (
                 SchemaTypeOwner::Provider(provider.clone()),
@@ -16449,32 +16327,19 @@ impl SchemaRegistry {
     }
 
     /// Merge another registry. Incoming resource schemas win on duplicate
-    /// resource keys. Witness-backed owner form tables and edge closures must
+    /// resource keys. Witness-backed owner edge closures must
     /// be identical; fixture-only insertions carry no competing declarations.
     pub fn extend(&mut self, other: SchemaRegistry) -> Result<(), SchemaRegistryError> {
         let SchemaRegistry {
             functions,
             managed,
             data_sources,
-            reference_forms,
-            witness_backed_reference_forms,
+            witness_backed_owners,
             assignability_closures,
         } = other;
-        for (owner, incoming) in &reference_forms {
-            if witness_backed_reference_forms.contains(owner)
-                && self.witness_backed_reference_forms.contains(owner)
-                && let Some(existing) = self.reference_forms.get(owner)
-                && existing != incoming
-            {
-                return Err(SchemaRegistryError::ConflictingReferenceForms {
-                    owner: owner.clone(),
-                    existing: existing.clone(),
-                    incoming: incoming.clone(),
-                });
-            }
+        for owner in &witness_backed_owners {
             let typed_owner = SchemaTypeOwner::Provider(owner.clone());
-            if witness_backed_reference_forms.contains(owner)
-                && self.witness_backed_reference_forms.contains(owner)
+            if self.witness_backed_owners.contains(owner)
                 && self.assignability_closures.get(&typed_owner)
                     != assignability_closures.get(&typed_owner)
             {
@@ -16486,22 +16351,15 @@ impl SchemaRegistry {
         self.functions.extend(functions);
         self.managed.extend(managed);
         self.data_sources.extend(data_sources);
-        for (owner, forms) in reference_forms {
-            if witness_backed_reference_forms.contains(&owner) {
-                let typed_owner = SchemaTypeOwner::Provider(owner.clone());
-                self.assignability_closures.insert(
-                    typed_owner.clone(),
-                    assignability_closures[&typed_owner].clone(),
-                );
-                self.reference_forms.insert(owner.clone(), forms);
-                self.witness_backed_reference_forms.insert(owner);
+        for (owner, closure) in assignability_closures {
+            let SchemaTypeOwner::Provider(provider) = &owner;
+            if witness_backed_owners.contains(provider) {
+                self.assignability_closures.insert(owner, closure);
             } else {
-                self.assignability_closures
-                    .entry(SchemaTypeOwner::Provider(owner.clone()))
-                    .or_default();
-                self.reference_forms.entry(owner).or_insert(forms);
+                self.assignability_closures.entry(owner).or_insert(closure);
             }
         }
+        self.witness_backed_owners.extend(witness_backed_owners);
         Ok(())
     }
 
@@ -16522,17 +16380,12 @@ impl SchemaRegistry {
         };
         map.get_key_value(&key)
             .map(|((owner, _resource_type), schema)| {
-                let SchemaTypeOwner::Provider(provider) = owner;
-                let reference_forms = self
-                    .reference_forms
-                    .get(provider)
-                    .expect("every admitted schema owner has a reference-form table");
                 let assignability_edges = self
                     .assignability_closures
                     .get(owner)
                     .expect("every admitted schema owner has an assignability closure")
                     .declared_edges();
-                OwnerBoundResourceSchema::new(owner, schema, reference_forms, assignability_edges)
+                OwnerBoundResourceSchema::new(owner, schema, assignability_edges)
             })
     }
 

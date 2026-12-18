@@ -3,6 +3,5 @@
 # Counts are exact per-token occurrences (including repeats on one line) and must be positive.
 # Remove stale entries and tokens as code is removed.
 # Owners are fixed in the checker (or permanent for the S3 state backend).
-carina-provider-protocol/src/types.rs | Region=7 | carina#4775 | reference templates fixed to partition/region/account
 carina-state/Cargo.toml | aws-config=1,aws-sdk-s3=1 | permanent | S3 state backend
 carina-state/src/backends/s3.rs | AWS=1,AWS_REGION=1,AwsError=25,Region=1,aws_config=6,aws_err_display=2,aws_message=8,aws_request_id=1,aws_sdk_s3=26,with_aws_message=2 | permanent | S3 state backend

@@ -133,20 +133,18 @@ impl ProviderFactory for SnapshotFactory {
     fn create_provider(
         &self,
         session: &ProviderSession,
-        mint: InitializeOutcomeMint,
-    ) -> BoxFuture<'_, ProviderResult<ProviderInitialization>> {
+    ) -> BoxFuture<'_, ProviderResult<Box<dyn Provider>>> {
         self.inner()
             .expect("schema-only fixtures do not construct providers")
-            .create_provider(session, mint)
+            .create_provider(session)
     }
     fn create_normalizer(
         &self,
         session: &ProviderSession,
-        mint: InitializeOutcomeMint,
     ) -> BoxFuture<'_, ProviderResult<Box<dyn ProviderNormalizer>>> {
         self.inner()
             .expect("schema-only fixtures do not construct normalizers")
-            .create_normalizer(session, mint)
+            .create_normalizer(session)
     }
     fn schemas(&self) -> Vec<ValidatedResourceSchema> {
         match self.inner() {
@@ -173,13 +171,10 @@ impl ProviderFactory for SnapshotFactory {
     fn schema_witness(&self) -> ValidatedProviderSchemaWitness {
         match self.inner() {
             Some(factory) => factory.schema_witness(),
-            None => ValidatedProviderSchemaWitness::new(
-                self.schemas(),
-                Default::default(),
-                Default::default(),
-                Vec::new(),
-            )
-            .unwrap(),
+            None => {
+                ValidatedProviderSchemaWitness::new(self.schemas(), Default::default(), Vec::new())
+                    .unwrap()
+            }
         }
     }
     fn identity_attributes(&self) -> Vec<&str> {

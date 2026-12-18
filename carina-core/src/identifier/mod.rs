@@ -2221,18 +2221,15 @@ fn schema_canonical_value_string<P: crate::resource::ValueKind, B: BindingAddres
 }
 
 /// Canonical comparison spelling for one create-only value under the owning
-/// resource's schema and initialized provider scope.
+/// resource's schema and initialized provider route.
 ///
-/// In particular, refined reference strings use the same
-/// [`ObservationComparison::canonical_string`] projection as `type_aware_equal`,
-/// so a bare reference and its long form cannot compare equal while producing
-/// different prefix-match keys. Resolved candidates do not use this key; they
-/// compare only through `type_aware_equal`.
+/// Refined strings use the same DSL spelling transform as `type_aware_equal`,
+/// so equivalent spellings produce the same prefix-match keys. Resolved
+/// candidates compare directly through `type_aware_equal`.
 fn canonical_create_only_value_string<P: crate::resource::ValueKind>(
     value: &Value<P>,
     attr_type: Option<&AttributeType>,
     defs: &BTreeMap<String, AttributeType>,
-    context: &ObservationComparison<'_>,
 ) -> Option<String> {
     match (
         value,
@@ -2243,15 +2240,13 @@ fn canonical_create_only_value_string<P: crate::resource::ValueKind>(
             Some(Shape::String {
                 identity_layer:
                     crate::schema::StringIdentityParts {
-                        identity, to_dsl, ..
+                        identity: _identity,
+                        to_dsl,
+                        ..
                     },
                 ..
             }),
-        ) => Some(
-            context
-                .canonical_string(value.expose_plaintext(), identity, to_dsl)
-                .into_owned(),
-        ),
+        ) => Some(crate::differ::canonical_string(value.expose_plaintext(), to_dsl).into_owned()),
         _ => schema_canonical_value_string(value, attr_type, defs),
     }
 }
@@ -3622,7 +3617,7 @@ impl DesiredIdentityValues {
                     DesiredIdentityValue::Prefix(prefix),
                     Some(StateIdentityValue::Comparable(recorded)),
                     Some(node),
-                ) => recorded.starts_with(prefix, schema.as_schema(), node.field_type(), context),
+                ) => recorded.starts_with(prefix, schema.as_schema(), node.field_type()),
                 _ => false,
             };
             if historical_matches {
@@ -3676,7 +3671,7 @@ impl DesiredIdentityValues {
                     let Some(node) = schema.effective_node_at_identity_path(path) else {
                         return DeclaredIdentityRowOutcome::Mismatch;
                     };
-                    if !state.starts_with(prefix, schema.as_schema(), node.field_type(), context) {
+                    if !state.starts_with(prefix, schema.as_schema(), node.field_type()) {
                         return DeclaredIdentityRowOutcome::Mismatch;
                     }
                 }
@@ -3716,7 +3711,7 @@ fn legacy_row_stable_identity_matches(
     let Some(schema) = registry.get_for(candidate.resource) else {
         return Ok(None);
     };
-    let comparison = comparison_provider.comparison_for(registry, &candidate.resource.id)?;
+    comparison_provider.comparison_for(registry, &candidate.resource.id)?;
     let schema = schema.schema();
     if !schema.identity_paths().is_empty() {
         let desired_identity = DesiredIdentityValues::from_resource(
@@ -3726,7 +3721,7 @@ fn legacy_row_stable_identity_matches(
             provider_context,
         )?;
         return Ok(
-            match comparison.context().with_observation(|observation| {
+            match crate::differ::ObservationComparison::with_observation(|observation| {
                 desired_identity.compare_row(&state_entry.identity_values, schema, observation)
             })? {
                 DeclaredIdentityRowOutcome::Match => Some(true),
@@ -3753,7 +3748,7 @@ fn legacy_row_stable_identity_matches(
         return Ok(None);
     }
     let (create_only_count, create_only_matches) =
-        comparison.context().with_observation(|observation| {
+        crate::differ::ObservationComparison::with_observation(|observation| {
             desired_create_only.resolved_subset_match(
                 state_entry.create_only_values(),
                 schema.as_schema(),
@@ -4045,17 +4040,15 @@ impl<P: crate::resource::StateValueLeaf> ResolvedCreateOnlyValue<P> {
         prefix: &str,
         schema: &ResourceSchema,
         attr_type: &AttributeType,
-        context: &ObservationComparison<'_>,
     ) -> bool {
         let state_key =
-            canonical_create_only_value_string(&self.value, Some(attr_type), &schema.defs, context);
+            canonical_create_only_value_string(&self.value, Some(attr_type), &schema.defs);
         let prefix_key = canonical_create_only_value_string(
             &Value::<crate::resource::NoPlaceholder>::Concrete(ConcreteValue::String(
                 prefix.into(),
             )),
             Some(attr_type),
             &schema.defs,
-            context,
         );
         state_key
             .zip(prefix_key)
@@ -4087,8 +4080,7 @@ impl DesiredCreateOnlyValue {
                 desired.semantically_equal(state, schema, attr_type, context)
             })),
             Self::Prefix(prefix) => Some(
-                attr_type
-                    .is_some_and(|attr_type| state.starts_with(prefix, schema, attr_type, context)),
+                attr_type.is_some_and(|attr_type| state.starts_with(prefix, schema, attr_type)),
             ),
             Self::Unresolved => None,
         }
@@ -4632,7 +4624,7 @@ pub fn reconcile_anonymous_identifiers(
         let Some(schema) = registry.get_for(resource) else {
             continue;
         };
-        let comparison = comparison_provider.comparison_for(registry, &resource.id)?;
+        comparison_provider.comparison_for(registry, &resource.id)?;
         let validated_schema = schema.schema();
         let schema = validated_schema.as_schema();
 
@@ -4671,18 +4663,19 @@ pub fn reconcile_anonymous_identifiers(
                 find_state_by_binding,
                 provider_context,
             )?;
-            let candidate_outcomes = comparison.context().with_observation(|observation| {
-                available_candidates
-                    .map(|entry| {
-                        let outcome = desired_identity.compare_row(
-                            &entry.identity_values,
-                            validated_schema,
-                            observation,
-                        );
-                        (entry, outcome)
-                    })
-                    .collect::<Vec<_>>()
-            })?;
+            let candidate_outcomes =
+                crate::differ::ObservationComparison::with_observation(|observation| {
+                    available_candidates
+                        .map(|entry| {
+                            let outcome = desired_identity.compare_row(
+                                &entry.identity_values,
+                                validated_schema,
+                                observation,
+                            );
+                            (entry, outcome)
+                        })
+                        .collect::<Vec<_>>()
+                })?;
 
             let mut unknown_override_rows = candidate_outcomes
                 .iter()
@@ -4822,9 +4815,10 @@ pub fn reconcile_anonymous_identifiers(
                 continue;
             }
 
-            let (matched, mismatched) = comparison.context().with_observation(|observation| {
-                resource_co_values.match_counts(entry.create_only_values(), schema, observation)
-            })?;
+            let (matched, mismatched) =
+                crate::differ::ObservationComparison::with_observation(|observation| {
+                    resource_co_values.match_counts(entry.create_only_values(), schema, observation)
+                })?;
 
             if matched > 0 && mismatched == 0 {
                 full_matches.push(entry);
@@ -5048,7 +5042,7 @@ pub fn detect_anonymous_to_named_renames(
         let Some(schema) = registry.get_for(resource) else {
             continue;
         };
-        let comparison = comparison_provider.comparison_for(registry, &resource.id)?;
+        comparison_provider.comparison_for(registry, &resource.id)?;
         let schema = schema.as_schema();
 
         let state_entries =
@@ -5080,7 +5074,7 @@ pub fn detect_anonymous_to_named_renames(
         )?;
 
         let simhash_match = || {
-            comparison.context().with_observation(|observation| {
+            crate::differ::ObservationComparison::with_observation(|observation| {
                 let resource_hash =
                     compute_resource_simhash(resource, providers, identity_attributes_fn);
                 let candidates = state_entries
@@ -5118,9 +5112,14 @@ pub fn detect_anonymous_to_named_renames(
                 if extract_hash_from_identifier(anonymous_identity).is_none() {
                     continue;
                 }
-                let all_match = comparison.context().with_observation(|observation| {
-                    resource_co_values.all_match(entry.create_only_values(), schema, observation)
-                })?;
+                let all_match =
+                    crate::differ::ObservationComparison::with_observation(|observation| {
+                        resource_co_values.all_match(
+                            entry.create_only_values(),
+                            schema,
+                            observation,
+                        )
+                    })?;
                 if !all_match {
                     continue;
                 }

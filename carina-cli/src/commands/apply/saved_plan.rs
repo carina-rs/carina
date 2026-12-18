@@ -9,7 +9,9 @@ use carina_core::parser::{
     SavedProviderConfigs,
 };
 type ExecutableSavedPlan = carina_core::saved_replay::AdmittedSavedPlanReplay;
-use carina_core::provider::{HostProvider, PersistedAttributes, ProviderRouter, ReadRequest};
+use carina_core::provider::{
+    HostProvider, PersistedAttributes, ProviderInstanceKey, ProviderRouter, ReadRequest,
+};
 use carina_core::resource::{
     Current, DataSource, NoPlaceholder, ResolvedResourceId, Resource, ResourceId, SavedComposition,
     SavedDataSource, SavedModuleSource, SavedResource, SnapshotLeaf, SnapshotState as State, Value,
@@ -19,13 +21,13 @@ use carina_state::{RefreshRows, RefreshableCurrent, ResourceState, StateFile};
 use super::{ApplyTarget, saved_plan_secret_rehydration_error};
 use crate::commands::plan::{
     DecodedPlanFile, MovedOrigins, PlanSchemaReferences, PlanWaitBinding, PreparedPlanIdentityData,
-    RecordedProviderArtifact, RecordedProviderScopes, ReloadedCurrentStateEntry, ReloadedPlanFile,
-    ResolvedProviderInputs, SavedPlanResource, UnresolvedReloadedPlanFile, UpstreamSource,
+    RecordedProviderArtifact, ReloadedCurrentStateEntry, ReloadedPlanFile, ResolvedProviderInputs,
+    SavedPlanResource, UnresolvedReloadedPlanFile, UpstreamSource,
     prepare_plan_identity_and_provider_inputs, recorded_provider_artifacts,
 };
 use crate::error::{
     AppError, SavedPlanProviderArtifactDifference, SavedPlanProviderArtifactMismatchError,
-    SavedPlanProviderScopeMismatchError, SavedPlanSchemaMismatchError,
+    SavedPlanProviderInstanceMismatchError, SavedPlanSchemaMismatchError,
 };
 use crate::wiring::{
     CheckedSavedPlanInputs, CompleteProviderLoad, ExpandedCanonicalResources, SavedPlanReplayMoves,
@@ -34,20 +36,21 @@ use crate::wiring::{
 
 pub(super) type PlannedSecretHashes = HashMap<ResourceId, PersistedAttributes>;
 
-fn verify_saved_plan_provider_scopes(
-    recorded: &RecordedProviderScopes,
+fn verify_saved_plan_provider_instances(
+    recorded: &BTreeSet<ProviderInstanceKey>,
     provider: &ProviderRouter,
     apply_target: ApplyTarget<'_>,
 ) -> Result<(), AppError> {
-    recorded.verify(provider).map_err(|mismatch| {
-        let mismatch = *mismatch;
-        AppError::SavedPlanProviderScopeMismatch(Box::new(SavedPlanProviderScopeMismatchError {
-            instance: mismatch.instance,
-            recorded: mismatch.recorded,
-            initialized: mismatch.initialized,
-            replan_command: apply_target.replan_command().to_string(),
-        }))
-    })
+    let initialized = provider.provider_instances();
+    if let Some(instance) = recorded.difference(&initialized).next() {
+        return Err(AppError::SavedPlanProviderInstanceMismatch(Box::new(
+            SavedPlanProviderInstanceMismatchError {
+                instance: instance.clone(),
+                replan_command: apply_target.replan_command().to_string(),
+            },
+        )));
+    }
+    Ok(())
 }
 
 fn planned_secret_hashes<D>(
@@ -762,12 +765,16 @@ impl SchemaCheckedPendingPlanFile {
         ))
     }
 
-    pub(super) fn verify_provider_scopes(
+    pub(super) fn verify_provider_instances(
         &self,
         provider: &ProviderRouter,
         apply_target: ApplyTarget<'_>,
     ) -> Result<(), AppError> {
-        verify_saved_plan_provider_scopes(self.plan_file.provider_scopes(), provider, apply_target)
+        verify_saved_plan_provider_instances(
+            self.plan_file.provider_instances(),
+            provider,
+            apply_target,
+        )
     }
 
     /// Reconstruct the minimal plan-time prior-state view needed by
@@ -983,17 +990,19 @@ impl ValidatedDesiredPlan {
         self.plan.historical_resource_addresses()
     }
 
-    pub(super) fn verify_provider_scopes(
+    pub(super) fn verify_provider_instances(
         self,
         provider: ProviderRouter,
         apply_target: ApplyTarget<'_>,
-    ) -> Result<ScopeCheckedDesiredPlan, AppError> {
+    ) -> Result<InitializedDesiredPlan, AppError> {
         let recorded = match &self.plan {
-            DesiredPlanFile::Verified(plan) => plan.plan_file.provider_scopes(),
-            DesiredPlanFile::NeedsHistoricalVerification(plan) => plan.plan_file.provider_scopes(),
+            DesiredPlanFile::Verified(plan) => plan.plan_file.provider_instances(),
+            DesiredPlanFile::NeedsHistoricalVerification(plan) => {
+                plan.plan_file.provider_instances()
+            }
         };
-        verify_saved_plan_provider_scopes(recorded, &provider, apply_target)?;
-        Ok(ScopeCheckedDesiredPlan {
+        verify_saved_plan_provider_instances(recorded, &provider, apply_target)?;
+        Ok(InitializedDesiredPlan {
             plan: self,
             provider,
         })
@@ -1022,14 +1031,13 @@ impl ValidatedDesiredPlan {
     }
 }
 
-/// A desired saved plan paired with the exact initialized provider instances
-/// whose scopes matched its recorded evidence.
-pub(super) struct ScopeCheckedDesiredPlan {
+/// A desired saved plan whose recorded provider instances are all initialized.
+pub(super) struct InitializedDesiredPlan {
     plan: ValidatedDesiredPlan,
     provider: ProviderRouter,
 }
 
-impl ScopeCheckedDesiredPlan {
+impl InitializedDesiredPlan {
     pub(super) fn observation_plan(&self) -> &carina_core::plan::Plan<SavedModuleSource> {
         self.plan.plan.observation_plan()
     }
@@ -1065,7 +1073,7 @@ impl ScopeCheckedDesiredPlan {
         verified_planned_states: &mut HashMap<ResourceId, State>,
         historical_addresses: &HistoricalResourceAddresses,
         apply_target: ApplyTarget<'_>,
-    ) -> Result<ScopeCheckedExecutablePlan, AppError> {
+    ) -> Result<InitializedExecutablePlan, AppError> {
         let Self { plan, provider } = self;
         let plan = plan
             .verify_historical(
@@ -1076,23 +1084,23 @@ impl ScopeCheckedDesiredPlan {
                 apply_target,
             )
             .await?;
-        Ok(ScopeCheckedExecutablePlan { plan, provider })
+        Ok(InitializedExecutablePlan { plan, provider })
     }
 }
 
-/// Executable saved plan retaining the scope-checked initialized instances.
-pub(super) struct ScopeCheckedExecutablePlan {
+/// Executable saved plan retaining the initialized provider instances.
+pub(super) struct InitializedExecutablePlan {
     plan: ValidatedExecutablePlan,
     provider: ProviderRouter,
 }
 
-impl ScopeCheckedExecutablePlan {
+impl InitializedExecutablePlan {
     pub(super) fn into_parts(self) -> (ValidatedExecutablePlan, ProviderRouter) {
         (self.plan, self.provider)
     }
 }
 
-impl std::ops::Deref for ScopeCheckedExecutablePlan {
+impl std::ops::Deref for InitializedExecutablePlan {
     type Target = ExecutablePlanFile;
 
     fn deref(&self) -> &Self::Target {
@@ -1481,10 +1489,7 @@ mod tests {
     use carina_core::parser::{ExpandedProviderConfig, ProviderConfig};
     #[cfg(test)]
     use carina_core::plan::Plan;
-    use carina_core::provider::{
-        BoxFuture, ProviderFactory, ProviderInstanceKey, ProviderResult, ProviderRouter,
-        ReferenceScope,
-    };
+    use carina_core::provider::{BoxFuture, ProviderFactory, ProviderResult};
     use carina_core::resource::{
         BindingAddress, ConcreteValue, Current, DataSource, DeferredValue, NoPlaceholder,
         ResolvedResourceId, Resource, ResourceId, State, Value,
@@ -1498,7 +1503,7 @@ mod tests {
     use crate::commands::apply::ApplyTarget;
     use crate::commands::plan::{
         CurrentStateEntry, PlanFile, PlanFileContents, RecordedProviderArtifact,
-        RecordedProviderScopes, SavedDataSourceValue, SavedManagedCurrent,
+        SavedDataSourceValue, SavedManagedCurrent,
     };
     use crate::error::AppError;
     use crate::wiring::{
@@ -1529,27 +1534,22 @@ mod tests {
         fn create_provider(
             &self,
             _config: &carina_core::provider::ProviderSession,
-            _initialize_outcome: carina_core::provider::InitializeOutcomeMint,
-        ) -> BoxFuture<'_, ProviderResult<carina_core::provider::ProviderInitialization>> {
+        ) -> BoxFuture<'_, ProviderResult<Box<dyn carina_core::provider::Provider>>> {
             Box::pin(async {
-                Ok(
-                    carina_core::provider::InitializeOutcome::unavailable().with_provider(
-                        Box::new(
-                            carina_provider_mock::ConfiguredBuiltinMock::new(
-                                carina_provider_mock::MockBehavior::default(),
-                                carina_provider_mock::MockScope::memory(),
-                            )
-                            .create_provider(),
-                        ),
-                    ),
+                Ok(Box::new(
+                    carina_provider_mock::ConfiguredBuiltinMock::new(
+                        carina_provider_mock::MockBehavior::default(),
+                        carina_provider_mock::MockScope::memory(),
+                    )
+                    .create_provider(),
                 )
+                    as Box<dyn carina_core::provider::Provider>)
             })
         }
 
         fn schema_witness(&self) -> carina_core::schema::ValidatedProviderSchemaWitness {
             carina_core::schema::ValidatedProviderSchemaWitness::new(
                 self.schemas(),
-                Default::default(),
                 Default::default(),
                 Vec::new(),
             )
@@ -1690,54 +1690,6 @@ mod tests {
         }
     }
 
-    fn available_scope(region: &str) -> ReferenceScope {
-        ReferenceScope::available("aws", region, "123456789012").expect("fixture scope is valid")
-    }
-
-    fn named_scope_router(scopes: [(&str, ReferenceScope); 2]) -> ProviderRouter {
-        let mut provider = ProviderRouter::new();
-        for (binding, scope) in scopes {
-            provider.add_provider_instance(
-                ProviderInstanceKey::new("test", Some(binding.to_string())),
-                crate::provider_text_fixtures::initialized_with_scope(
-                    Box::new(
-                        carina_provider_mock::ConfiguredBuiltinMock::new(
-                            carina_provider_mock::MockBehavior::default(),
-                            carina_provider_mock::MockScope::memory(),
-                        )
-                        .create_provider(),
-                    ),
-                    scope,
-                ),
-            );
-        }
-        provider
-    }
-
-    #[test]
-    fn saved_plan_apply_refuses_named_instance_scope_mismatch_before_drift() {
-        let recorded = RecordedProviderScopes::from_router(&named_scope_router([
-            ("east", available_scope("ap-northeast-1")),
-            ("west", available_scope("us-west-2")),
-        ]));
-        let initialized = named_scope_router([
-            ("east", available_scope("ap-northeast-1")),
-            ("west", available_scope("eu-west-1")),
-        ]);
-
-        let error =
-            super::verify_saved_plan_provider_scopes(&recorded, &initialized, apply_target())
-                .expect_err("scope drift must stop saved-plan apply before provider reads");
-
-        let AppError::SavedPlanProviderScopeMismatch(mismatch) = error else {
-            panic!("unexpected error: {error}")
-        };
-        assert_eq!(mismatch.instance.provider(), "test");
-        assert_eq!(mismatch.instance.provider_instance(), Some("west"));
-        assert_eq!(mismatch.recorded, available_scope("us-west-2"));
-        assert_eq!(mismatch.initialized, Some(available_scope("eu-west-1")));
-    }
-
     fn reloaded(plan: PlanFile) -> ReloadedVerifiedPlanFile {
         let InspectedPlanFile::Verified(VerifiedPlanFile {
             plan_file,
@@ -1752,6 +1704,98 @@ mod tests {
                 .expect("reload saved plan"),
             schema_references,
         }
+    }
+
+    fn named_instance_plan() -> PlanFile {
+        let context = wasm_context("mock", b"artifact A");
+        let mut config = provider_config("mock");
+        config.binding = Some("east".to_string());
+        plan_recorded_with(&context, vec![config])
+    }
+
+    fn named_instance_router(bindings: &[&str]) -> carina_core::provider::ProviderRouter {
+        let mut router = carina_core::provider::ProviderRouter::new();
+        for binding in bindings {
+            router.add_provider_instance(
+                carina_core::provider::ProviderInstanceKey::new(
+                    "mock",
+                    Some((*binding).to_string()),
+                ),
+                crate::provider_text_fixtures::initialized(
+                    carina_core::test_utils::provider_text::idle_provider(),
+                ),
+            );
+        }
+        router
+    }
+
+    #[test]
+    fn saved_plan_apply_refuses_uninitialized_provider_instances_before_drift() {
+        let loaded = wasm_load("mock", b"artifact A").into_complete().unwrap();
+        let checked = reloaded(named_instance_plan())
+            .verify_provider_load(loaded, apply_target())
+            .unwrap();
+        let error = checked
+            .verify_provider_instances(named_instance_router(&[]), apply_target())
+            .err()
+            .expect("a missing recorded instance must stop saved-plan apply before drift");
+        let AppError::SavedPlanProviderInstanceMismatch(mismatch) = &error else {
+            panic!("unexpected error: {error}")
+        };
+        assert_eq!(mismatch.instance.provider(), "mock");
+        assert_eq!(mismatch.instance.provider_instance(), Some("east"));
+        assert_eq!(
+            error.to_string(),
+            "Provider instance mismatch for `mock.east`: recorded in the saved plan but not initialized.\nRe-run `carina plan --out reviewed-plan.json` to produce a new saved plan before applying."
+        );
+    }
+
+    #[test]
+    fn saved_plan_apply_accepts_extra_initialized_provider_instances() {
+        let loaded = wasm_load("mock", b"artifact A").into_complete().unwrap();
+        let checked = reloaded(named_instance_plan())
+            .verify_provider_load(loaded, apply_target())
+            .unwrap();
+        assert!(
+            checked
+                .verify_provider_instances(named_instance_router(&["east", "west"]), apply_target())
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn saved_plan_provider_instances_are_checked_before_secret_preparation() {
+        let context = wasm_context("mock", b"artifact A");
+        let pending = SchemaCheckedPendingPlanFile {
+            plan_file: named_instance_plan()
+                .decode_for_test()
+                .reload_in_flight_from_locked_state(None)
+                .unwrap()
+                .resolve_with_schemas(context.context().schemas())
+                .unwrap(),
+        };
+        assert!(matches!(
+            pending.verify_provider_instances(&named_instance_router(&[]), apply_target()),
+            Err(AppError::SavedPlanProviderInstanceMismatch(_))
+        ));
+        for bindings in [&["east"][..], &["east", "west"][..]] {
+            pending
+                .verify_provider_instances(&named_instance_router(bindings), apply_target())
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn saved_plan_apply_accepts_matching_initialized_provider_instances() {
+        let loaded = wasm_load("mock", b"artifact A").into_complete().unwrap();
+        let checked = reloaded(named_instance_plan())
+            .verify_provider_load(loaded, apply_target())
+            .unwrap();
+        assert!(
+            checked
+                .verify_provider_instances(named_instance_router(&["east"]), apply_target())
+                .is_ok()
+        );
     }
 
     #[test]
@@ -2421,8 +2465,7 @@ mod tests {
                     .collect(),
             )
             .unwrap();
-            ValidatedProviderSchemaWitness::new(Vec::new(), config, Default::default(), Vec::new())
-                .unwrap()
+            ValidatedProviderSchemaWitness::new(Vec::new(), config, Vec::new()).unwrap()
         }
         fn validate_config(
             &self,
@@ -2439,22 +2482,17 @@ mod tests {
         fn create_provider(
             &self,
             session: &carina_core::provider::ProviderSession,
-            _: carina_core::provider::InitializeOutcomeMint,
-        ) -> BoxFuture<'_, ProviderResult<carina_core::provider::ProviderInitialization>> {
+        ) -> BoxFuture<'_, ProviderResult<Box<dyn carina_core::provider::Provider>>> {
             self.received.lock().unwrap().push(ReceivedConfiguration {
                 phase: "provider",
                 binding: session.binding().map(str::to_owned),
                 attributes: session.configuration().attributes().clone(),
             });
-            Box::pin(async {
-                Ok(carina_core::provider::InitializeOutcome::unavailable()
-                    .with_provider(carina_core::test_utils::provider_text::idle_provider()))
-            })
+            Box::pin(async { Ok(carina_core::test_utils::provider_text::idle_provider()) })
         }
         fn create_normalizer(
             &self,
             session: &carina_core::provider::ProviderSession,
-            _: carina_core::provider::InitializeOutcomeMint,
         ) -> BoxFuture<'_, ProviderResult<Box<dyn carina_core::provider::ProviderNormalizer>>>
         {
             self.received.lock().unwrap().push(ReceivedConfiguration {

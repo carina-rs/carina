@@ -10350,10 +10350,9 @@ impl crate::provider::ProviderFactory for RecordingFactory {
     fn create_provider(
         &self,
         _config: &crate::provider::ProviderSession,
-        _initialize_outcome: crate::provider::InitializeOutcomeMint,
     ) -> futures::future::BoxFuture<
         '_,
-        crate::provider::ProviderResult<crate::provider::ProviderInitialization>,
+        crate::provider::ProviderResult<Box<dyn crate::provider::Provider>>,
     > {
         unimplemented!("RecordingFactory::create_provider is not used in these tests")
     }
@@ -10383,7 +10382,6 @@ impl crate::provider::ProviderFactory for RecordingFactory {
                 ),
             ]))
             .unwrap(),
-            Default::default(),
             Vec::new(),
         )
         .unwrap()
@@ -10495,10 +10493,9 @@ fn validate_provider_config_canonicalizes_enum_before_plugin_call() {
         fn create_provider(
             &self,
             _config: &crate::provider::ProviderSession,
-            _initialize_outcome: crate::provider::InitializeOutcomeMint,
         ) -> futures::future::BoxFuture<
             '_,
-            crate::provider::ProviderResult<crate::provider::ProviderInitialization>,
+            crate::provider::ProviderResult<Box<dyn crate::provider::Provider>>,
         > {
             unimplemented!("EnumRecordingFactory::create_provider is not used in this test")
         }
@@ -10517,7 +10514,6 @@ fn validate_provider_config_canonicalizes_enum_before_plugin_call() {
                     ),
                 )]))
                 .expect("test provider config schema must be valid"),
-                Default::default(),
                 Vec::new(),
             )
             .unwrap()

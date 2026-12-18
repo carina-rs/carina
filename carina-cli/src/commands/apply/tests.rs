@@ -730,32 +730,6 @@ fn saved_plan_secret_verification_errors_are_typed_and_distinct() {
     );
     assert!(std::error::Error::source(&unavailable).is_none());
 
-    let scope_mismatch = saved_plan_secret_preparation_error(
-        AppError::SavedPlanProviderScopeMismatch(Box::new(
-            crate::error::SavedPlanProviderScopeMismatchError {
-                instance: carina_core::provider::ProviderInstanceKey::new(
-                    "test",
-                    Some("west".to_string()),
-                ),
-                recorded: carina_core::provider::ReferenceScope::Unavailable,
-                initialized: Some(
-                    carina_core::provider::ReferenceScope::available(
-                        "aws",
-                        "us-west-2",
-                        "123456789012",
-                    )
-                    .expect("fixture scope is valid"),
-                ),
-                replan_command: "carina plan --out reviewed-plan.json infra".to_string(),
-            },
-        )),
-        target,
-    );
-    assert!(matches!(
-        scope_mismatch,
-        AppError::SavedPlanProviderScopeMismatch(_)
-    ));
-
     let serialization = saved_plan_secret_rehydration_error(
         carina_core::value::SecretRehydrationSiteError::new(
             "mock.test.resource.example.token",
@@ -1850,7 +1824,7 @@ async fn saved_configuration_decode_failure_returns_command_error_without_panick
     let runtime = crate::test_support::TestCommandRuntime::new();
     let temp = tempfile::tempdir().unwrap();
     let mut document: serde_json::Value = serde_json::from_str(include_str!(
-        "../../../tests/fixtures/module_binding_wire_compat/carina.v54.plan.json"
+        "../../../tests/fixtures/module_binding_wire_compat/carina.v55.plan.json"
     ))
     .unwrap();
     document["sorted_resources"] = serde_json::json!("invalid saved configuration");
@@ -2015,18 +1989,15 @@ impl ProviderFactory for FailBCreateFactory {
     fn create_provider(
         &self,
         _config: &carina_core::provider::ProviderSession,
-        _initialize_outcome: carina_core::provider::InitializeOutcomeMint,
-    ) -> BoxFuture<'_, ProviderResult<carina_core::provider::ProviderInitialization>> {
+    ) -> BoxFuture<'_, ProviderResult<Box<dyn carina_core::provider::Provider>>> {
         Box::pin(async {
-            Ok(carina_core::provider::InitializeOutcome::unavailable()
-                .with_provider(Box::new(FailBCreateProvider)))
+            Ok(Box::new(FailBCreateProvider) as Box<dyn carina_core::provider::Provider>)
         })
     }
 
     fn create_normalizer(
         &self,
         _config: &carina_core::provider::ProviderSession,
-        _: carina_core::provider::InitializeOutcomeMint,
     ) -> BoxFuture<'_, ProviderResult<Box<dyn ProviderNormalizer>>> {
         Box::pin(async { Ok(Box::new(NoopNormalizer) as Box<dyn ProviderNormalizer>) })
     }
@@ -2034,7 +2005,6 @@ impl ProviderFactory for FailBCreateFactory {
     fn schema_witness(&self) -> carina_core::schema::ValidatedProviderSchemaWitness {
         carina_core::schema::ValidatedProviderSchemaWitness::new(
             self.schemas(),
-            Default::default(),
             Default::default(),
             Vec::new(),
         )
@@ -2498,19 +2468,17 @@ impl ProviderFactory for ApplyTimeReadFactory {
     fn create_provider(
         &self,
         _config: &carina_core::provider::ProviderSession,
-        _initialize_outcome: carina_core::provider::InitializeOutcomeMint,
-    ) -> BoxFuture<'_, ProviderResult<carina_core::provider::ProviderInitialization>> {
+    ) -> BoxFuture<'_, ProviderResult<Box<dyn carina_core::provider::Provider>>> {
         let shared = self.shared.clone();
         Box::pin(async move {
-            Ok(carina_core::provider::InitializeOutcome::unavailable()
-                .with_provider(Box::new(ApplyTimeReadProvider { shared })))
+            Ok(Box::new(ApplyTimeReadProvider { shared })
+                as Box<dyn carina_core::provider::Provider>)
         })
     }
 
     fn create_normalizer(
         &self,
         _config: &carina_core::provider::ProviderSession,
-        _: carina_core::provider::InitializeOutcomeMint,
     ) -> BoxFuture<'_, ProviderResult<Box<dyn ProviderNormalizer>>> {
         Box::pin(async { Ok(Box::new(NoopNormalizer) as Box<dyn ProviderNormalizer>) })
     }
@@ -2518,7 +2486,6 @@ impl ProviderFactory for ApplyTimeReadFactory {
     fn schema_witness(&self) -> carina_core::schema::ValidatedProviderSchemaWitness {
         carina_core::schema::ValidatedProviderSchemaWitness::new(
             self.schemas(),
-            Default::default(),
             Default::default(),
             Vec::new(),
         )
@@ -2773,19 +2740,17 @@ impl ProviderFactory for ApplyCascadeAwsccFactory {
     fn create_provider(
         &self,
         _config: &carina_core::provider::ProviderSession,
-        _initialize_outcome: carina_core::provider::InitializeOutcomeMint,
-    ) -> BoxFuture<'_, ProviderResult<carina_core::provider::ProviderInitialization>> {
+    ) -> BoxFuture<'_, ProviderResult<Box<dyn carina_core::provider::Provider>>> {
         let shared = self.shared.clone();
         Box::pin(async move {
-            Ok(carina_core::provider::InitializeOutcome::unavailable()
-                .with_provider(Box::new(ApplyCascadeProvider { shared })))
+            Ok(Box::new(ApplyCascadeProvider { shared })
+                as Box<dyn carina_core::provider::Provider>)
         })
     }
 
     fn create_normalizer(
         &self,
         _config: &carina_core::provider::ProviderSession,
-        _: carina_core::provider::InitializeOutcomeMint,
     ) -> BoxFuture<'_, ProviderResult<Box<dyn ProviderNormalizer>>> {
         Box::pin(async { Ok(Box::new(NoopNormalizer) as Box<dyn ProviderNormalizer>) })
     }
@@ -2793,7 +2758,6 @@ impl ProviderFactory for ApplyCascadeAwsccFactory {
     fn schema_witness(&self) -> carina_core::schema::ValidatedProviderSchemaWitness {
         carina_core::schema::ValidatedProviderSchemaWitness::new(
             self.schemas(),
-            Default::default(),
             Default::default(),
             Vec::new(),
         )
@@ -7007,7 +6971,6 @@ fn block_unique_name_attribute_no_diff_when_hydrated() {
         &saved,
         Some(&crate::test_support::stored_authoring_fixture(prev_explicit.clone(), None).view()),
         Some(schema.as_schema()),
-        &carina_core::differ::exact_comparison_schema_for_tests(),
         &carina_core::references::prepare_empty_for_tests(),
     )
     .unwrap();
@@ -9002,7 +8965,7 @@ mod saved_plan_version_tests {
 
     #[test]
     fn replacement_admission_requests_require_current_plan_format() {
-        assert_eq!(crate::commands::plan::PlanFile::CURRENT_VERSION, 54);
+        assert_eq!(crate::commands::plan::PlanFile::CURRENT_VERSION, 55);
     }
 
     #[tokio::test]
@@ -9960,6 +9923,26 @@ fn saved_plan_walk_failure_retains_its_source_instead_of_reporting_unavailable()
         crate::error::format_error_with_source_chain(&prepared),
         expected
     );
+}
+
+#[test]
+fn saved_plan_provider_instance_mismatch_is_not_wrapped_during_secret_preparation() {
+    let target = ApplyTarget::SavedPlan {
+        plan_file: Path::new("plan.json"),
+        source_dir: Path::new("infra"),
+    };
+    let expected = crate::error::SavedPlanProviderInstanceMismatchError {
+        instance: carina_core::provider::ProviderInstanceKey::new("mock", Some("east".into())),
+        replan_command: target.replan_command().to_string(),
+    };
+    let prepared = saved_plan_secret_preparation_error(
+        AppError::SavedPlanProviderInstanceMismatch(Box::new(expected.clone())),
+        target,
+    );
+    let AppError::SavedPlanProviderInstanceMismatch(mismatch) = prepared else {
+        panic!("expected unwrapped provider instance mismatch, got {prepared:?}");
+    };
+    assert_eq!(*mismatch, expected);
 }
 
 #[test]

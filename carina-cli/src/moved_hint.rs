@@ -368,7 +368,6 @@ struct DestroyCandidate<'a> {
 struct CreateCandidate<'schema> {
     id: ResolvedResourceId,
     schema: &'schema ValidatedResourceSchema,
-    comparison: carina_core::differ::ComparisonSchema<'schema>,
     create_only_values: DesiredCreateOnlyValues,
 }
 
@@ -398,7 +397,7 @@ fn create_candidate<'schema, S>(
     else {
         return Ok(None);
     };
-    let comparison = comparison_provider.comparison_for(schemas, &created.as_resource().id)?;
+    comparison_provider.comparison_for(schemas, &created.as_resource().id)?;
     let create_only_values = DesiredCreateOnlyValues::without_binding_resolution(
         created.as_resource(),
         schema.as_schema(),
@@ -412,7 +411,6 @@ fn create_candidate<'schema, S>(
     Ok(Some(CreateCandidate {
         id: created.resolved_id(),
         schema,
-        comparison: *comparison.context(),
         create_only_values,
     }))
 }
@@ -434,7 +432,7 @@ fn resources_match(
 
     let prior_values =
         StateCreateOnlyValues::from_state_attributes(created.schema, destroyed.attributes);
-    created.comparison.with_observation(|comparison| {
+    carina_core::differ::ObservationComparison::with_observation(|comparison| {
         created
             .create_only_values
             .all_match(&prior_values, created.schema.as_schema(), comparison)

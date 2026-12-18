@@ -21,7 +21,6 @@ impl ProviderFactory for NamedFactory {
         carina_core::schema::ValidatedProviderSchemaWitness::new(
             Vec::new(),
             Default::default(),
-            Default::default(),
             Vec::new(),
         )
         .unwrap()
@@ -37,14 +36,12 @@ impl ProviderFactory for NamedFactory {
     fn create_provider(
         &self,
         _: &ProviderSession,
-        _: InitializeOutcomeMint,
-    ) -> BoxFuture<'_, ProviderResult<ProviderInitialization>> {
+    ) -> BoxFuture<'_, ProviderResult<Box<dyn Provider>>> {
         unreachable!()
     }
     fn create_normalizer(
         &self,
         session: &ProviderSession,
-        _: carina_core::provider::InitializeOutcomeMint,
     ) -> BoxFuture<'_, ProviderResult<Box<dyn ProviderNormalizer>>> {
         self.0
             .lock()

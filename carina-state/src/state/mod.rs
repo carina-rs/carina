@@ -97,7 +97,6 @@ enum PreviousSecretHashAuthority<'a> {
 #[derive(Clone, Copy)]
 struct DesiredValueComparison<'a> {
     schema: Option<&'a ResourceSchema>,
-    context: carina_core::differ::ComparisonSchema<'a>,
 }
 
 /// Whether desired provides a fully concrete public value for an attribute.
@@ -354,7 +353,6 @@ impl SelectedStateAttributes {
                     final_desired,
                     key,
                     comparison.schema,
-                    &comparison.context,
                 )
             })
         {
@@ -3002,10 +3000,7 @@ impl ResourceState {
             previous,
             final_desired.and_then(|values| values.get(&resource.id)),
             preferred_hashes,
-            Some(DesiredValueComparison {
-                schema,
-                context: comparison.schema(),
-            }),
+            Some(DesiredValueComparison { schema }),
         )?;
         let (attributes, write_only_attributes) = selected.finish()?;
         let partial_read = identified
@@ -3400,10 +3395,7 @@ impl ResourceState {
             previous_hash_authority,
             preferred_hashes,
             true,
-            Some(DesiredValueComparison {
-                schema,
-                context: comparison.schema(),
-            }),
+            Some(DesiredValueComparison { schema }),
         )?;
         let (attributes, write_only_attributes) = selected.finish()?;
         let previous_nested_write_only = existing

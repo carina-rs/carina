@@ -131,7 +131,7 @@ thread_local! { static REDACTION_PASSES: std::cell::Cell<usize> = const { std::c
 ///
 /// ```compile_fail,E0624
 /// fn bypass(provider: Box<dyn carina_core::provider::Provider>) {
-///     let _ = carina_core::provider::InitializedProvider::for_test(provider, carina_core::provider::ReferenceScope::Unavailable);
+///     let _ = carina_core::provider::InitializedProvider::for_test(provider);
 /// }
 /// ```
 #[doc(hidden)]
@@ -3742,7 +3742,6 @@ mod tests {
 
     #[test]
     fn provider_text_invalid_schema_metadata_stays_raw_and_displays_safely() {
-        use crate::protocol_convert::SchemaDecodeError;
         use crate::schema::{CompiledPattern, ProviderSchemaValidationError, TypeIdentity};
         let raw = format!("name\x1b[2J{}", "x".repeat(9000));
         let invalid_pattern = format!("{raw}(");
@@ -3754,16 +3753,13 @@ mod tests {
         assert_eq!(error.as_ref().as_str(), invalid_pattern);
         assert!(!error.to_string().contains('\x1b'));
         let identity = TypeIdentity::new(Some("mock"), [raw.as_str()], "Mode");
-        let error = ProviderSchemaValidationError::DanglingReferenceForm {
+        let error = ProviderSchemaValidationError::DanglingAssignabilityEndpoint {
             identity: identity.clone(),
         };
         assert!(
-            matches!(&error, ProviderSchemaValidationError::DanglingReferenceForm { identity: stored } if stored == &identity)
+            matches!(&error, ProviderSchemaValidationError::DanglingAssignabilityEndpoint { identity: stored } if stored == &identity)
         );
         assert!(!error.to_string().contains('\x1b'));
-        let error = SchemaDecodeError::DuplicateReferenceForm { identity };
-        assert!(!error.to_string().contains('\x1b'));
-        assert!(error.to_string().contains("\\u{1b}[2J"));
         let error = crate::parser::CustomTypeValidationError::ConflictingEnumSpelling {
             identity: Box::new(TypeIdentity::new(None::<&str>, Vec::<String>::new(), &raw)),
             first_owner: "mock".into(),

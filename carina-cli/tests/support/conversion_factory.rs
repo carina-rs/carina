@@ -21,32 +21,22 @@ impl ProviderFactory for TotalityFactory {
     fn create_provider(
         &self,
         _: &ProviderSession,
-        _: InitializeOutcomeMint,
-    ) -> BoxFuture<'_, ProviderResult<ProviderInitialization>> {
+    ) -> BoxFuture<'_, ProviderResult<Box<dyn Provider>>> {
         let provider = carina_provider_mock::ConfiguredBuiltinMock::new(
             Default::default(),
             carina_provider_mock::MockScope::memory(),
         )
         .create_provider();
-        Box::pin(
-            async move { Ok(InitializeOutcome::unavailable().with_provider(Box::new(provider))) },
-        )
+        Box::pin(async move { Ok(Box::new(provider) as Box<dyn carina_core::provider::Provider>) })
     }
     fn create_normalizer(
         &self,
         _: &ProviderSession,
-        _: InitializeOutcomeMint,
     ) -> BoxFuture<'_, ProviderResult<Box<dyn ProviderNormalizer>>> {
         Box::pin(async { Ok(Box::new(NoopNormalizer) as Box<dyn ProviderNormalizer>) })
     }
     fn schema_witness(&self) -> ValidatedProviderSchemaWitness {
-        ValidatedProviderSchemaWitness::new(
-            self.schemas(),
-            Default::default(),
-            Default::default(),
-            Vec::new(),
-        )
-        .unwrap()
+        ValidatedProviderSchemaWitness::new(self.schemas(), Default::default(), Vec::new()).unwrap()
     }
     fn schemas(&self) -> Vec<ValidatedResourceSchema> {
         let name = || {

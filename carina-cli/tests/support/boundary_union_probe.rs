@@ -20,8 +20,7 @@ impl ProviderFactory for UnionProbeFactory {
     fn create_provider(
         &self,
         _: &ProviderSession,
-        _: InitializeOutcomeMint,
-    ) -> BoxFuture<'_, ProviderResult<ProviderInitialization>> {
+    ) -> BoxFuture<'_, ProviderResult<Box<dyn Provider>>> {
         panic!("schema-only validation")
     }
     fn schemas(&self) -> Vec<ValidatedResourceSchema> {
@@ -94,13 +93,7 @@ impl ProviderFactory for UnionProbeFactory {
         ]
     }
     fn schema_witness(&self) -> ValidatedProviderSchemaWitness {
-        ValidatedProviderSchemaWitness::new(
-            self.schemas(),
-            Default::default(),
-            Default::default(),
-            Vec::new(),
-        )
-        .unwrap()
+        ValidatedProviderSchemaWitness::new(self.schemas(), Default::default(), Vec::new()).unwrap()
     }
 }
 

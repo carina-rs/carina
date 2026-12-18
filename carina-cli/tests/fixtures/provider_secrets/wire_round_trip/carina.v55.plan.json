@@ -1,5 +1,5 @@
 {
-  "version": 54,
+  "version": 55,
   "carina_version": "<VERSION>",
   "timestamp": "<TIMESTAMP>",
   "source_path": "<SOURCE>",
@@ -156,7 +156,7 @@
             "kind": "resource",
             "resource_type": "test.widget",
             "fingerprint": {
-              "present": "50f5f09480d7761012804c7d73cb80a9860a0270ce8c3905011e9e6e863836ac"
+              "present": "2045552969a44e8d8bd6b5d7e51d849019ef7466695969ee51797af48d7000d8"
             }
           }
         ]
@@ -172,15 +172,10 @@
       }
     }
   },
-  "provider_scopes": [
+  "provider_instances": [
     {
-      "instance": {
-        "provider": "acme",
-        "provider_instance": null
-      },
-      "scope": {
-        "kind": "unavailable"
-      }
+      "provider": "acme",
+      "provider_instance": null
     }
   ]
 }

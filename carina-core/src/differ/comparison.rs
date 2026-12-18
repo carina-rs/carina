@@ -9,7 +9,7 @@ use indexmap::IndexMap;
 
 use crate::explicit::{ExplicitFieldsView, ExplicitFieldsViewNode, ExplicitProjection};
 use crate::numeric::compare_int_float;
-use crate::provider::{InitializedProvider, NestedWriteOnlyRecord, ReferenceScope};
+use crate::provider::NestedWriteOnlyRecord;
 use crate::references::{ReferenceOperand, ReferenceSide};
 use crate::resource::knowledge::is_known_public;
 use crate::resource::{
@@ -19,8 +19,7 @@ use crate::resource::{
 };
 use crate::schema::{
     CompiledAttributeType as AttributeType, CompiledResourceSchema as ResourceSchema, DslTransform,
-    LeafPath, OwnerBoundResourceSchema, ReferenceForm, ReferenceForms, TypeIdentity,
-    empty_defs_for_schema_walks,
+    LeafPath, TypeIdentity, empty_defs_for_schema_walks,
 };
 use crate::value::{PersistedValue, SerializationError, contains_secret};
 
@@ -72,19 +71,10 @@ impl ComparisonErrors<'_> {
     }
 }
 
-/// Scope and schema forms resolved from one initialized provider. This is not
-/// a comparison context: callers must explicitly choose planning or observation.
-#[derive(Debug, Clone, Copy)]
-pub struct ComparisonSchema<'a> {
-    scope: &'a ReferenceScope,
-    reference_forms: &'a ReferenceForms,
-}
-
 /// Shared comparison core parameterized by an explicit reference equality policy.
 /// Planning entry points accept only [`PlanningComparison`].
 #[derive(Debug, Clone, Copy)]
 pub struct ComparisonContext<'a, R: ReferenceEquality> {
-    schema: ComparisonSchema<'a>,
     references: R,
     errors: ComparisonErrors<'a>,
     path: &'a str,
@@ -252,117 +242,76 @@ struct ReferenceComparisonSession<'a> {
     error: std::cell::RefCell<Option<ComparisonError>>,
 }
 
-impl<'a> ComparisonSchema<'a> {
-    pub(crate) fn from_initialized_provider(
-        provider: &'a InitializedProvider,
-        schema: OwnerBoundResourceSchema<'a>,
-    ) -> Self {
-        Self::from_scope_and_forms(provider.reference_scope(), schema.reference_forms())
+fn comparison_context<'a, R: ReferenceEquality>(
+    references: R,
+    errors: ComparisonErrors<'a>,
+) -> ComparisonContext<'a, R> {
+    ComparisonContext {
+        references,
+        errors,
+        path: "",
+        paths: None,
+        indices: None,
+        reversed_paths: false,
+        sides: [ReferenceSide::Current, ReferenceSide::Desired],
+        origins: [None, None],
+        merge_origins: None,
+        rendered: None,
+        values: ComparedValues::Observations,
     }
+}
 
-    pub(crate) fn from_scope_and_forms(
-        scope: &'a ReferenceScope,
-        reference_forms: &'a ReferenceForms,
-    ) -> Self {
-        Self {
-            scope,
-            reference_forms,
-        }
+fn checked_comparison<R: ReferenceEquality, T>(
+    references: R,
+    compare: impl for<'session> FnOnce(ComparisonContext<'session, R>) -> T,
+) -> Result<T, ComparisonError> {
+    let errors = std::cell::RefCell::new(None);
+    let result = compare(comparison_context(
+        references,
+        ComparisonErrors::Scoped(&errors),
+    ));
+    match errors.into_inner() {
+        Some(error) => Err(error),
+        None => Ok(result),
+    }
+}
+
+impl<'a> ObservationComparison<'a> {
+    /// Compare observations only after every secret verification succeeds.
+    pub fn with_observation<T>(
+        compare: impl for<'session> FnOnce(&ObservationComparison<'session>) -> T,
+    ) -> Result<T, ComparisonError> {
+        checked_comparison(ObservationEquality, |context| compare(&context))
     }
 
     #[cfg(any(test, feature = "test-utils"))]
-    pub fn for_test(scope: &'a ReferenceScope, reference_forms: &'a ReferenceForms) -> Self {
-        Self::from_scope_and_forms(scope, reference_forms)
+    pub fn for_test() -> Self {
+        comparison_context(ObservationEquality, ComparisonErrors::Test)
     }
+}
 
-    fn context<'s, R: ReferenceEquality>(
-        &'s self,
-        references: R,
-        errors: ComparisonErrors<'s>,
-    ) -> ComparisonContext<'s, R> {
-        ComparisonContext {
-            schema: *self,
-            references,
-            errors,
-            path: "",
-            paths: None,
-            indices: None,
-            reversed_paths: false,
-            sides: [ReferenceSide::Current, ReferenceSide::Desired],
-            origins: [None, None],
-            merge_origins: None,
-            rendered: None,
-            values: ComparedValues::Observations,
-        }
-    }
-
-    fn checked<R: ReferenceEquality, T>(
-        &self,
-        references: R,
-        compare: impl for<'session> FnOnce(ComparisonContext<'session, R>) -> T,
-    ) -> Result<T, ComparisonError> {
-        let errors = std::cell::RefCell::new(None);
-        let result = compare(self.context(references, ComparisonErrors::Scoped(&errors)));
-        match errors.into_inner() {
-            Some(error) => Err(error),
-            None => Ok(result),
-        }
-    }
-
-    /// Compare observations only after every secret verification succeeds.
-    pub fn with_observation<T>(
-        &self,
-        compare: impl for<'session> FnOnce(&ObservationComparison<'session>) -> T,
-    ) -> Result<T, ComparisonError> {
-        self.checked(ObservationEquality, |context| compare(&context))
-    }
-
+impl AuthoringComparison<'_> {
     pub fn with_authoring<T>(
-        &self,
         references: Option<&crate::references::ResolvedReferences>,
         resource: &crate::resource::ResourceId,
         compare: impl for<'session> FnOnce(&AuthoringComparison<'session>) -> T,
     ) -> Result<T, ComparisonError> {
-        let errors = std::cell::RefCell::new(None);
-        let context = self.context(
+        checked_comparison(
             AuthoringEquality {
                 references,
                 resource,
             },
-            ComparisonErrors::Scoped(&errors),
-        );
-        let result = compare(&context);
-        match errors.into_inner() {
-            Some(error) => Err(error),
-            None => Ok(result),
-        }
+            |context| compare(&context),
+        )
     }
+}
 
-    #[cfg(any(test, feature = "test-utils"))]
-    #[doc(hidden)]
-    pub fn observation_for_test(self) -> ObservationComparison<'a> {
-        ComparisonContext {
-            schema: self,
-            references: ObservationEquality,
-            errors: ComparisonErrors::Test,
-            path: "",
-            paths: None,
-            indices: None,
-            reversed_paths: false,
-            sides: [ReferenceSide::Current, ReferenceSide::Desired],
-            origins: [None, None],
-            merge_origins: None,
-            rendered: None,
-            values: ComparedValues::Observations,
-        }
-    }
-
+impl PlanningComparison<'_> {
     /// Only this scope constructs a planning context. Its higher-ranked
     /// callback cannot release output until missing witness entries have been
     /// checked, and cannot return the context itself. Secret verification errors
     /// share that boundary and can never become a changed verdict.
     pub fn with_references<T>(
-        &self,
         references: &crate::references::ResolvedReferences,
         resource: &crate::resource::ResourceId,
         compare: impl for<'session> FnOnce(&PlanningComparison<'session>) -> T,
@@ -372,7 +321,7 @@ impl<'a> ComparisonSchema<'a> {
             resource,
             error: std::cell::RefCell::new(None),
         };
-        let context = self.context(
+        let context = comparison_context(
             PlanningEquality(&session),
             ComparisonErrors::Scoped(&session.error),
         );
@@ -382,19 +331,13 @@ impl<'a> ComparisonSchema<'a> {
             None => Ok(result),
         }
     }
-
-    pub(crate) fn with_recorded_effects<T>(
-        &self,
-        compare: impl for<'session> FnOnce(SavedPlanComparison<'session>) -> T,
-    ) -> Result<T, ComparisonError> {
-        self.checked(DisplayEquality, compare)
-    }
 }
 
-impl<'a> ObservationComparison<'a> {
-    #[cfg(any(test, feature = "test-utils"))]
-    pub fn for_test(scope: &'a ReferenceScope, reference_forms: &'a ReferenceForms) -> Self {
-        ComparisonSchema::for_test(scope, reference_forms).observation_for_test()
+impl SavedPlanComparison<'_> {
+    pub(crate) fn with_recorded_effects<T>(
+        compare: impl for<'session> FnOnce(SavedPlanComparison<'session>) -> T,
+    ) -> Result<T, ComparisonError> {
+        checked_comparison(DisplayEquality, compare)
     }
 }
 
@@ -407,7 +350,6 @@ impl<R: ReferenceEquality> ComparisonContext<'_, R> {
     /// Observation policy within the same checked comparison scope.
     pub fn observation(&self) -> ObservationComparison<'_> {
         ComparisonContext {
-            schema: self.schema,
             references: ObservationEquality,
             errors: self.errors,
             path: self.path,
@@ -458,7 +400,6 @@ impl<R: ReferenceEquality> ComparisonContext<'_, R> {
 
     pub(crate) fn at_path<'p>(&'p self, path: &'p str) -> ComparisonContext<'p, R> {
         ComparisonContext {
-            schema: self.schema,
             references: self.references,
             path,
             paths: None,
@@ -808,39 +749,13 @@ impl<R: ReferenceEquality> ComparisonContext<'_, R> {
         }
         path
     }
+}
 
-    fn reference_form(&self, identity: &TypeIdentity) -> Option<&ReferenceForm> {
-        self.schema.reference_forms.get(identity)
-    }
-
-    /// Canonicalize the protocol's unqualified reference form.
-    ///
-    /// `{name}` denotes exactly one bare segment: it contains neither `:` nor
-    /// `/`. Values containing either delimiter are already qualified or path
-    /// forms and compare exactly; they are never expanded and can never equal
-    /// a bare name through reference-form canonicalization.
-    pub(crate) fn canonical_string<'b>(
-        &self,
-        value: &'b str,
-        identity: Option<&TypeIdentity>,
-        to_dsl: Option<&DslTransform>,
-    ) -> Cow<'b, str> {
-        let transformed = to_dsl
-            .map(|transform| transform.apply(value))
-            .unwrap_or(Cow::Borrowed(value));
-        let Some(form) = identity.and_then(|identity| self.reference_form(identity)) else {
-            return transformed;
-        };
-        if transformed.is_empty() || transformed.contains(':') || transformed.contains('/') {
-            return transformed;
-        }
-        match form {
-            ReferenceForm::Template { long } => long
-                .render(self.schema.scope, transformed.as_ref())
-                .map(Cow::Owned)
-                .unwrap_or(transformed),
-        }
-    }
+/// Apply the declared DSL spelling transform before comparing strings.
+pub(crate) fn canonical_string<'b>(value: &'b str, to_dsl: Option<&DslTransform>) -> Cow<'b, str> {
+    to_dsl
+        .map(|transform| transform.apply(value))
+        .unwrap_or(Cow::Borrowed(value))
 }
 
 /// Type-aware semantic comparison of two Values.
@@ -906,12 +821,6 @@ pub(crate) fn type_aware_equal<
 }
 
 impl<'a, R: ReferenceEquality> ComparisonContext<'a, R> {
-    /// The same initialized provider scope and reference forms, without changing
-    /// this context's observation/authoring/planning policy.
-    pub fn schema(&self) -> ComparisonSchema<'a> {
-        self.schema
-    }
-
     fn for_effect_decision(&self) -> Self {
         Self {
             values: ComparedValues::StoredAndFinalDesired,
@@ -950,7 +859,6 @@ pub fn public_final_desired_matches_provider(
     desired: &crate::validation::admission::final_input::FinalDesiredAttributes,
     key: &str,
     schema: Option<&ResourceSchema>,
-    scope: &ComparisonSchema<'_>,
 ) -> bool {
     let Some(desired_value) = desired.attributes().get(key).filter(|v| is_known_public(v)) else {
         return false;
@@ -982,8 +890,8 @@ pub fn public_final_desired_matches_provider(
         .map(|schema| &schema.defs)
         .unwrap_or(empty_defs_for_schema_walks());
     match desired.prepared_comparison() {
-        Some((resource, references)) => scope
-            .with_references(references, resource, |context| {
+        Some((resource, references)) => {
+            crate::differ::PlanningComparison::with_references(references, resource, |context| {
                 planned_values_equal(
                     provider,
                     desired_value,
@@ -992,19 +900,19 @@ pub fn public_final_desired_matches_provider(
                     &context.at_path(key),
                 )
             })
-            .unwrap_or(false),
+            .unwrap_or(false)
+        }
         // Only test-utils constructors omit the final preparation evidence.
-        None => scope
-            .with_observation(|context| {
-                planned_values_equal(
-                    provider,
-                    desired_value,
-                    attr_type,
-                    defs,
-                    &context.at_path(key),
-                )
-            })
-            .unwrap_or(false),
+        None => crate::differ::ObservationComparison::with_observation(|context| {
+            planned_values_equal(
+                provider,
+                desired_value,
+                attr_type,
+                defs,
+                &context.at_path(key),
+            )
+        })
+        .unwrap_or(false),
     }
 }
 
@@ -1105,24 +1013,18 @@ fn type_aware_equal_on_path<'a, R: ReferenceEquality>(
                 crate::schema::Shape::Float { .. } | crate::schema::Shape::Int { .. },
             ) => compare_int_float(*i, *f) == Ordering::Equal,
 
-            // Preserve provider/API-to-DSL transform equality first, then
-            // consult the identity's reference form under this initialized
-            // provider instance's scope.
+            // Preserve provider/API-to-DSL transform equality.
             (
                 Value::Concrete(ConcreteValue::String(sa)),
                 Value::Concrete(ConcreteValue::String(sb)),
                 crate::schema::Shape::String {
-                    identity_layer:
-                        crate::schema::StringIdentityParts {
-                            identity, to_dsl, ..
-                        },
+                    identity_layer: crate::schema::StringIdentityParts { to_dsl, .. },
                     ..
                 },
             ) => {
                 let a = sa.expose_plaintext();
                 let b = sb.expose_plaintext();
-                context.canonical_string(a, identity, to_dsl)
-                    == context.canonical_string(b, identity, to_dsl)
+                canonical_string(a, to_dsl) == canonical_string(b, to_dsl)
             }
 
             (
@@ -2398,20 +2300,17 @@ mod tests {
         attr_type: Option<&AttributeType>,
         defs: &BTreeMap<String, AttributeType>,
     ) -> bool {
-        let observed = crate::differ::exact_comparison_context_for_tests();
-        observed
-            .schema()
-            .with_references(
-                &crate::references::prepare_empty_for_tests(),
-                &crate::resource::ResourceId::with_provider_identity(
-                    "mock",
-                    "test.resource",
-                    "sink",
-                    None,
-                ),
-                |context| super::planned_values_equal(stored, desired, attr_type, defs, context),
-            )
-            .unwrap()
+        crate::differ::PlanningComparison::with_references(
+            &crate::references::prepare_empty_for_tests(),
+            &crate::resource::ResourceId::with_provider_identity(
+                "mock",
+                "test.resource",
+                "sink",
+                None,
+            ),
+            |context| super::planned_values_equal(stored, desired, attr_type, defs, context),
+        )
+        .unwrap()
     }
 
     #[test]
@@ -2421,46 +2320,44 @@ mod tests {
         ));
         let hash = public_comparison_hash(&material);
         let desired = material.to_snapshot();
-        crate::differ::exact_comparison_context_for_tests()
-            .schema()
-            .with_references(
-                &crate::references::prepare_empty_for_tests(),
-                &crate::resource::ResourceId::with_provider_identity(
-                    "mock",
-                    "test.resource",
-                    "sink",
+        crate::differ::PlanningComparison::with_references(
+            &crate::references::prepare_empty_for_tests(),
+            &crate::resource::ResourceId::with_provider_identity(
+                "mock",
+                "test.resource",
+                "sink",
+                None,
+            ),
+            |context| {
+                let before = public_hash_verification_count_for_test();
+                let display_changed = super::key_should_enter_patch(
+                    "computed",
                     None,
-                ),
-                |context| {
-                    let before = public_hash_verification_count_for_test();
-                    let display_changed = super::key_should_enter_patch(
-                        "computed",
-                        None,
-                        LeafProvenance::DecidedByPlan { key_changed: true },
-                        AttrComparison {
-                            from: Some(&hash),
-                            to: &desired,
-                            saved: None,
-                            type_info: None,
-                        },
-                        context,
-                    );
-                    assert!(
-                        display_changed,
-                        "a display comparison must show the hash-to-plaintext transition"
-                    );
-                    assert_eq!(public_hash_verification_count_for_test() - before, 0);
-                    assert!(super::planned_values_equal(
-                        &hash,
-                        &desired,
-                        None,
-                        &BTreeMap::new(),
-                        context
-                    ));
-                    assert_eq!(public_hash_verification_count_for_test() - before, 1);
-                },
-            )
-            .unwrap();
+                    LeafProvenance::DecidedByPlan { key_changed: true },
+                    AttrComparison {
+                        from: Some(&hash),
+                        to: &desired,
+                        saved: None,
+                        type_info: None,
+                    },
+                    context,
+                );
+                assert!(
+                    display_changed,
+                    "a display comparison must show the hash-to-plaintext transition"
+                );
+                assert_eq!(public_hash_verification_count_for_test() - before, 0);
+                assert!(super::planned_values_equal(
+                    &hash,
+                    &desired,
+                    None,
+                    &BTreeMap::new(),
+                    context
+                ));
+                assert_eq!(public_hash_verification_count_for_test() - before, 1);
+            },
+        )
+        .unwrap();
     }
 
     #[test]
@@ -2695,10 +2592,22 @@ mod tests {
         let secret = Value::Deferred(DeferredValue::Secret(
             crate::resource::SecretPayload::from_observation(material),
         ));
-        let schema = crate::differ::exact_comparison_schema_for_tests();
         let witnesses = crate::references::prepare_empty_for_tests();
         let resource = crate::resource::ResourceId::with_identity("test.Resource", "example");
-        let planning = schema.with_references(&witnesses, &resource, |comparison| {
+        let planning = crate::differ::PlanningComparison::with_references(
+            &witnesses,
+            &resource,
+            |comparison| {
+                super::type_aware_equal(
+                    &secret,
+                    &hash,
+                    None,
+                    empty_defs_for_schema_walks(),
+                    comparison,
+                )
+            },
+        );
+        let observation = crate::differ::ObservationComparison::with_observation(|comparison| {
             super::type_aware_equal(
                 &secret,
                 &hash,
@@ -2707,25 +2616,17 @@ mod tests {
                 comparison,
             )
         });
-        let observation = schema.with_observation(|comparison| {
-            super::type_aware_equal(
-                &secret,
-                &hash,
-                None,
-                empty_defs_for_schema_walks(),
-                comparison,
-            )
-        });
-        let authoring = schema.with_authoring(None, &resource, |comparison| {
-            super::type_aware_equal(
-                &secret,
-                &hash,
-                None,
-                empty_defs_for_schema_walks(),
-                comparison,
-            )
-        });
-        let recorded = schema.with_recorded_effects(|comparison| {
+        let authoring =
+            crate::differ::AuthoringComparison::with_authoring(None, &resource, |comparison| {
+                super::type_aware_equal(
+                    &secret,
+                    &hash,
+                    None,
+                    empty_defs_for_schema_walks(),
+                    comparison,
+                )
+            });
+        let recorded = crate::differ::SavedPlanComparison::with_recorded_effects(|comparison| {
             super::type_aware_equal(
                 &secret,
                 &hash,
@@ -2750,24 +2651,23 @@ mod tests {
         );
         let value = Value::Concrete(ConcreteValue::String("alias/live".into()));
         let other = Value::Concrete(ConcreteValue::String("key/a".into()));
-        crate::differ::exact_comparison_schema_for_tests()
-            .with_recorded_effects(|comparison| {
-                assert!(super::type_aware_equal(
-                    &value,
-                    &value,
-                    Some(&attr_type),
-                    empty_defs_for_schema_walks(),
-                    &comparison
-                ));
-                assert!(!super::type_aware_equal(
-                    &value,
-                    &other,
-                    Some(&attr_type),
-                    empty_defs_for_schema_walks(),
-                    &comparison
-                ));
-            })
-            .expect("recorded comparison must succeed");
+        crate::differ::SavedPlanComparison::with_recorded_effects(|comparison| {
+            assert!(super::type_aware_equal(
+                &value,
+                &value,
+                Some(&attr_type),
+                empty_defs_for_schema_walks(),
+                &comparison
+            ));
+            assert!(!super::type_aware_equal(
+                &value,
+                &other,
+                Some(&attr_type),
+                empty_defs_for_schema_walks(),
+                &comparison
+            ));
+        })
+        .expect("recorded comparison must succeed");
     }
 
     #[test]

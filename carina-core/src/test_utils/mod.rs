@@ -458,10 +458,9 @@ pub fn loaded_fixture_snapshot(
         fn create_provider(
             &self,
             _: &crate::provider::ProviderSession,
-            _: crate::provider::InitializeOutcomeMint,
         ) -> crate::provider::BoxFuture<
             '_,
-            crate::provider::ProviderResult<crate::provider::ProviderInitialization>,
+            crate::provider::ProviderResult<Box<dyn crate::provider::Provider>>,
         > {
             Box::pin(async {
                 Err(crate::provider::ProviderError::internal(
@@ -491,7 +490,6 @@ pub fn loaded_fixture_snapshot(
             let witness = crate::schema::ValidatedProviderSchemaWitness::new(
                 declarations.clone(),
                 Default::default(),
-                bound.reference_forms().clone(),
                 bound.assignability_edges().to_vec(),
             )
             .expect("fixture schema authority");

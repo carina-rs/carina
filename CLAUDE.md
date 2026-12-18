@@ -651,12 +651,11 @@ type each bullet names; read that type's rustdoc for the details.
   identity and member layers (`StringIdentityLayer`/`IntIdentityLayer`,
   `StringMemberConstraints`/`IntMemberConstraints`; see
   `carina-core/src/schema/refinement_layers.rs`). Identity-definition
-  agreement (`ConflictingIdentityDeclarations`), annotation evidence, and owner
-  forms are checked at schema admission and decode. An Enum occurrence never
+  agreement (`ConflictingIdentityDeclarations`) and annotation evidence
+  are checked at schema admission and decode. An Enum occurrence never
   masks later scalar agreement. Single-schema identity-definition agreement
-  does not compare Enum and Reference occurrences of the same identity; for
-  identities with reference forms, Enum/Reference mixing remains an
-  aggregate-only `NonStringReferenceForm` error. Validate the identity pattern then bounds, member pattern then
+  does not compare Enum and Reference occurrences of the same identity.
+  Validate the identity pattern then bounds, member pattern then
   bounds, and finally the semantic callback; retain first-failure diagnostics.
   Never repeat structural checks in callbacks.
   Callbacks do not participate in agreement. Dispatch merges callbacks per
@@ -759,9 +758,10 @@ type each bullet names; read that type's rustdoc for the details.
   Analysis never reads them or sends secret attributes to validate_config.
   Authored runtime recipes read the command EnvironmentSnapshot directly into SecretPayload;
   ProviderConfigValue keeps public constructors separate from protected storage.
-  Session masking derives from payloads before callbacks. Saved-plan format 54
+  Session masking derives from payloads before callbacks. Saved-plan format 55
   stores SecretEnv selected-name/Argon2id markers and verifies fresh checked
-  recipes at the existing rehydration boundary. Markers grant no env-read
+  recipes at the existing rehydration boundary. These markers were introduced
+  in format 54. Markers grant no env-read
   authority. ReadOnlyProviderConfigs carries the same payloads without desired
   projections. Agreed defaults come from the version-1 carina:credentials section;
   init reads bytes only and records source/ordered-declaration consent in lock 6.

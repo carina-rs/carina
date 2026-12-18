@@ -1006,19 +1006,23 @@ impl<'run> RecordingSession<'run> {
                 resource: &resource.id,
             }
             .masked(masked, schema.schema())?;
-            let comparison = provider
-                .comparison_context_for(&resource.id, schema)
+            provider
+                .resolve_comparison(&resource.id, schema)
                 .map_err(|error| {
                     Box::new(ReferencePlanError {
                         instance: ProviderInstanceKey::from(&resource.id),
                         resource: resource.id.clone(),
                         path: "<apply>".into(),
                         raw: "<apply>".into(),
-                        source: ReferenceFailure::Call(error.into()),
+                        source: ReferenceFailure::Call(
+                            crate::provider::HostError::from(error).into(),
+                        ),
                     })
                 })?;
-            Ok(
-                comparison.with_references(self.references, &resource.id, |context| {
+            Ok(crate::differ::PlanningComparison::with_references(
+                self.references,
+                &resource.id,
+                |context| {
                     crate::differ::find_apply_time_changed_attributes(
                         masked,
                         resource,
@@ -1026,8 +1030,8 @@ impl<'run> RecordingSession<'run> {
                         resource.ignore_changes(),
                         context,
                     )
-                })??,
-            )
+                },
+            )??)
         })())
     }
 }

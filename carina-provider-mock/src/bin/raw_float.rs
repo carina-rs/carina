@@ -32,8 +32,7 @@ mod fixture {
         }
 
         fn schemas() -> String {
-            r#"{"resources":[],"reference_forms":[],"assignability_edges":[],"functions":[]}"#
-                .into()
+            r#"{"resources":[],"assignability_edges":[],"functions":[]}"#.into()
         }
         fn provider_config_attribute_types() -> String {
             "{}".into()
@@ -47,10 +46,8 @@ mod fixture {
         fn validate_config(_attrs: Vec<(String, Value)>) -> Result<(), ProviderError> {
             Ok(())
         }
-        fn initialize(_attrs: Vec<(String, Value)>) -> Result<InitializeResult, ProviderError> {
-            Ok(InitializeResult {
-                reference_scope: ReferenceScope::Unavailable,
-            })
+        fn initialize(_attrs: Vec<(String, Value)>) -> Result<(), ProviderError> {
+            Ok(())
         }
         fn read(
             _id: ResourceId,

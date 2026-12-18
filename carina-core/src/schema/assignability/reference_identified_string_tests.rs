@@ -355,13 +355,8 @@ fn issue_4384_reference_widening_uses_only_the_sink_owners_edges() {
     registry
         .insert_provider_witness(
             "producer",
-            &ValidatedProviderSchemaWitness::new(
-                vec![producer],
-                Default::default(),
-                Default::default(),
-                vec![],
-            )
-            .unwrap(),
+            &ValidatedProviderSchemaWitness::new(vec![producer], Default::default(), vec![])
+                .unwrap(),
         )
         .unwrap();
     for (owner, edges) in [
@@ -371,13 +366,9 @@ fn issue_4384_reference_widening_uses_only_the_sink_owners_edges() {
         ),
         ("other", vec![]),
     ] {
-        let witness = ValidatedProviderSchemaWitness::new(
-            vec![resource.clone()],
-            Default::default(),
-            Default::default(),
-            edges,
-        )
-        .unwrap();
+        let witness =
+            ValidatedProviderSchemaWitness::new(vec![resource.clone()], Default::default(), edges)
+                .unwrap();
         registry.insert_provider_witness(owner, &witness).unwrap();
     }
     let loaded = crate::provider::loaded_provider_snapshot_from_factories(

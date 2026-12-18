@@ -302,17 +302,14 @@ impl Fixture {
         let mut router = ProviderRouter::new();
         router.add_provider(
             "test".into(),
-            InitializedProvider::for_test(
-                Box::new(TableProvider {
-                    table,
-                    calls: calls.clone(),
-                    barrier: None,
-                    result_count: None,
-                    fail_batch: false,
-                    updates: updates.clone(),
-                }),
-                crate::provider::ReferenceScope::Unavailable,
-            ),
+            InitializedProvider::for_test(Box::new(TableProvider {
+                table,
+                calls: calls.clone(),
+                barrier: None,
+                result_count: None,
+                fail_batch: false,
+                updates: updates.clone(),
+            })),
         );
         let mut registry = SchemaRegistry::new();
         registry.insert("test", schema(create_only, false));
@@ -759,20 +756,17 @@ async fn round8_unordered_pairing_changes_control_flow_in_exactly_one_replay() {
     let mut fixture = round5_list_fixture(false, false);
     fixture.router.add_provider(
         "test".into(),
-        InitializedProvider::for_test(
-            Box::new(TableProvider {
-                table: HashMap::from([
-                    ("alias/a".into(), resolved("arn:A")),
-                    ("alias/b".into(), resolved("arn:B")),
-                ]),
-                calls: fixture.calls.clone(),
-                barrier: None,
-                result_count: None,
-                fail_batch: false,
-                updates: fixture.updates.clone(),
-            }),
-            crate::provider::ReferenceScope::Unavailable,
-        ),
+        InitializedProvider::for_test(Box::new(TableProvider {
+            table: HashMap::from([
+                ("alias/a".into(), resolved("arn:A")),
+                ("alias/b".into(), resolved("arn:B")),
+            ]),
+            calls: fixture.calls.clone(),
+            barrier: None,
+            result_count: None,
+            fail_batch: false,
+            updates: fixture.updates.clone(),
+        })),
     );
     let list = |entries: &[(&str, &str)]| {
         Value::Concrete(ConcreteValue::List(
@@ -987,17 +981,14 @@ async fn round9_used_whole_batch_error_is_typed_through_the_planner_and_not_retr
     );
     fixture.router.add_provider(
         "test".into(),
-        InitializedProvider::for_test(
-            Box::new(TableProvider {
-                table: HashMap::new(),
-                calls: fixture.calls.clone(),
-                barrier: None,
-                result_count: None,
-                fail_batch: true,
-                updates: fixture.updates.clone(),
-            }),
-            crate::provider::ReferenceScope::Unavailable,
-        ),
+        InitializedProvider::for_test(Box::new(TableProvider {
+            table: HashMap::new(),
+            calls: fixture.calls.clone(),
+            barrier: None,
+            result_count: None,
+            fail_batch: true,
+            updates: fixture.updates.clone(),
+        })),
     );
     let mut preparation = ReferencePreparation::default();
     for _ in 0..2 {
@@ -1088,17 +1079,14 @@ async fn round8_whole_batch_errors_are_cached_for_each_value_and_judged_on_use()
     );
     fixture.router.add_provider_instance(
         ProviderInstanceKey::new("test", Some("other".into())),
-        InitializedProvider::for_test(
-            Box::new(TableProvider {
-                table: HashMap::new(),
-                calls: fixture.calls.clone(),
-                barrier: None,
-                result_count: None,
-                fail_batch: true,
-                updates: fixture.updates.clone(),
-            }),
-            crate::provider::ReferenceScope::Unavailable,
-        ),
+        InitializedProvider::for_test(Box::new(TableProvider {
+            table: HashMap::new(),
+            calls: fixture.calls.clone(),
+            barrier: None,
+            result_count: None,
+            fail_batch: true,
+            updates: fixture.updates.clone(),
+        })),
     );
     let references = fixture
         .prepare()
@@ -1505,9 +1493,10 @@ async fn missing_needed_witness_entry_is_typed_error_in_plan_and_binding_stabili
         .router
         .comparison_for(&fixture.registry, &fixture.desired[0].id)
         .unwrap();
-    let error = comparison
-        .context()
-        .with_references(&witness, &fixture.desired[0].id, |context| {
+    let error = crate::differ::PlanningComparison::with_references(
+        &witness,
+        &fixture.desired[0].id,
+        |context| {
             crate::differ::diff(
                 &fixture.desired[0],
                 current.state(),
@@ -1516,8 +1505,9 @@ async fn missing_needed_witness_entry_is_typed_error_in_plan_and_binding_stabili
                 comparison,
                 context,
             )
-        })
-        .unwrap_err();
+        },
+    )
+    .unwrap_err();
     let crate::differ::ComparisonError::Reference(error) = error else {
         panic!("expected typed reference comparison failure");
     };
@@ -1573,17 +1563,14 @@ async fn resolution_cache_is_per_run_and_includes_type_and_provider_instance() {
     );
     fixture.router.add_provider_instance(
         ProviderInstanceKey::new("test", Some("other".into())),
-        InitializedProvider::for_test(
-            Box::new(TableProvider {
-                table: HashMap::from([("alias/live".into(), resolved("key/b"))]),
-                calls: fixture.calls.clone(),
-                barrier: None,
-                result_count: None,
-                fail_batch: false,
-                updates: fixture.updates.clone(),
-            }),
-            crate::provider::ReferenceScope::Unavailable,
-        ),
+        InitializedProvider::for_test(Box::new(TableProvider {
+            table: HashMap::from([("alias/live".into(), resolved("key/b"))]),
+            calls: fixture.calls.clone(),
+            barrier: None,
+            result_count: None,
+            fail_batch: false,
+            updates: fixture.updates.clone(),
+        })),
     );
     let mut other = fixture.desired[0].as_resource().clone();
     other.id.provider_instance = Some("other".into());
@@ -2233,17 +2220,14 @@ async fn native_reference_batches_reject_short_and_long_results() {
             Fixture::new(string("alias/live"), string("key/a"), HashMap::new(), false);
         fixture.router.add_provider(
             "test".into(),
-            InitializedProvider::for_test(
-                Box::new(TableProvider {
-                    table: HashMap::new(),
-                    calls: fixture.calls.clone(),
-                    barrier: None,
-                    result_count: Some(count),
-                    fail_batch: false,
-                    updates: fixture.updates.clone(),
-                }),
-                crate::provider::ReferenceScope::Unavailable,
-            ),
+            InitializedProvider::for_test(Box::new(TableProvider {
+                table: HashMap::new(),
+                calls: fixture.calls.clone(),
+                barrier: None,
+                result_count: Some(count),
+                fail_batch: false,
+                updates: fixture.updates.clone(),
+            })),
         );
         let error = fixture
             .prepare()
@@ -2493,9 +2477,10 @@ async fn reference_list_writeback_preserves_authored_fields_across_alias_and_arn
         .router
         .comparison_for(&fixture.registry, &fixture.desired[0].id)
         .unwrap();
-    let carried = comparison
-        .context()
-        .with_authoring(Some(&references), &fixture.desired[0].id, |authoring| {
+    let carried = crate::differ::AuthoringComparison::with_authoring(
+        Some(&references),
+        &fixture.desired[0].id,
+        |authoring| {
             crate::explicit::build_carried_from_resource_for_stored_values(
                 fixture.desired[0].as_resource(),
                 &crate::test_support::available_attributes(
@@ -2511,8 +2496,9 @@ async fn reference_list_writeback_preserves_authored_fields_across_alias_and_arn
                 Some(comparison.owner_schema().schema().as_schema()),
                 authoring,
             )
-        })
-        .expect("authoring comparison must succeed");
+        },
+    )
+    .expect("authoring comparison must succeed");
     let carried = carried.view();
     let ExplicitFieldsViewNode::Struct { children } = carried.node else {
         panic!("resource authoring")
@@ -2526,9 +2512,10 @@ async fn reference_list_writeback_preserves_authored_fields_across_alias_and_arn
         "{elements:?}"
     );
     let calls_before = fixture.calls.lock().unwrap().len();
-    let fallback = comparison
-        .context()
-        .with_authoring(None, &fixture.desired[0].id, |authoring| {
+    let fallback = crate::differ::AuthoringComparison::with_authoring(
+        None,
+        &fixture.desired[0].id,
+        |authoring| {
             crate::explicit::build_carried_from_resource_for_stored_values(
                 fixture.desired[0].as_resource(),
                 &crate::test_support::available_attributes(
@@ -2544,8 +2531,9 @@ async fn reference_list_writeback_preserves_authored_fields_across_alias_and_arn
                 Some(comparison.owner_schema().schema().as_schema()),
                 authoring,
             )
-        })
-        .expect("authoring comparison must succeed");
+        },
+    )
+    .expect("authoring comparison must succeed");
     let fallback = fallback.view();
     let ExplicitFieldsViewNode::Struct { children } = fallback.node else {
         panic!("resource authoring")
@@ -2797,7 +2785,6 @@ impl ProviderFactory for ReferenceValidationFactory {
         crate::schema::ValidatedProviderSchemaWitness::new(
             self.schemas(),
             Default::default(),
-            Default::default(),
             Vec::new(),
         )
         .unwrap()
@@ -2812,8 +2799,7 @@ impl ProviderFactory for ReferenceValidationFactory {
     fn create_provider(
         &self,
         _: &crate::provider::ProviderSession,
-        _: InitializeOutcomeMint,
-    ) -> BoxFuture<'_, ProviderResult<ProviderInitialization>> {
+    ) -> BoxFuture<'_, ProviderResult<Box<dyn Provider>>> {
         unimplemented!()
     }
     fn validate_custom_type(
@@ -2893,17 +2879,14 @@ async fn round2_provider_instance_batches_run_concurrently() {
     for instance in [None, Some("other".to_string())] {
         fixture.router.add_provider_instance(
             ProviderInstanceKey::new("test", instance.clone()),
-            InitializedProvider::for_test(
-                Box::new(TableProvider {
-                    table: HashMap::from([("alias/live".into(), resolved("key/a"))]),
-                    calls: fixture.calls.clone(),
-                    barrier: Some(barrier.clone()),
-                    result_count: None,
-                    fail_batch: false,
-                    updates: fixture.updates.clone(),
-                }),
-                crate::provider::ReferenceScope::Unavailable,
-            ),
+            InitializedProvider::for_test(Box::new(TableProvider {
+                table: HashMap::from([("alias/live".into(), resolved("key/a"))]),
+                calls: fixture.calls.clone(),
+                barrier: Some(barrier.clone()),
+                result_count: None,
+                fail_batch: false,
+                updates: fixture.updates.clone(),
+            })),
         );
     }
     let mut other = fixture.desired[0].as_resource().clone();
@@ -3612,20 +3595,17 @@ async fn round5_dangling_saved_leaf_does_not_annotate_a_different_list_element()
     let mut fixture = round5_list_fixture(false, false);
     fixture.router.add_provider(
         "test".into(),
-        InitializedProvider::for_test(
-            Box::new(TableProvider {
-                table: HashMap::from([(
-                    "alias/deleted".into(),
-                    Ok(wire::ReferenceOutcome::NotFound(error())),
-                )]),
-                calls: fixture.calls.clone(),
-                barrier: None,
-                result_count: None,
-                fail_batch: false,
-                updates: fixture.updates.clone(),
-            }),
-            crate::provider::ReferenceScope::Unavailable,
-        ),
+        InitializedProvider::for_test(Box::new(TableProvider {
+            table: HashMap::from([(
+                "alias/deleted".into(),
+                Ok(wire::ReferenceOutcome::NotFound(error())),
+            )]),
+            calls: fixture.calls.clone(),
+            barrier: None,
+            result_count: None,
+            fail_batch: false,
+            updates: fixture.updates.clone(),
+        })),
     );
     let list = |first: &str, second: &str| {
         Value::Concrete(ConcreteValue::List(vec![
@@ -3736,20 +3716,17 @@ async fn round5_projected_list_notes_keep_the_current_operand_origin() {
     let mut fixture = round5_list_fixture(false, false);
     fixture.router.add_provider(
         "test".into(),
-        InitializedProvider::for_test(
-            Box::new(TableProvider {
-                table: HashMap::from([(
-                    "alias/deleted".into(),
-                    Ok(wire::ReferenceOutcome::NotFound(error())),
-                )]),
-                calls: fixture.calls.clone(),
-                barrier: None,
-                result_count: None,
-                fail_batch: false,
-                updates: fixture.updates.clone(),
-            }),
-            crate::provider::ReferenceScope::Unavailable,
-        ),
+        InitializedProvider::for_test(Box::new(TableProvider {
+            table: HashMap::from([(
+                "alias/deleted".into(),
+                Ok(wire::ReferenceOutcome::NotFound(error())),
+            )]),
+            calls: fixture.calls.clone(),
+            barrier: None,
+            result_count: None,
+            fail_batch: false,
+            updates: fixture.updates.clone(),
+        })),
     );
     let desired = Value::Concrete(ConcreteValue::List(vec![round5_entry(
         "key/new",

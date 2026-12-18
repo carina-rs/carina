@@ -17,12 +17,12 @@ mod command_output;
 fn current_provider_secret_env_plan_round_trips_without_plaintext() {
     let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/provider_secrets/wire_round_trip");
-    let fixture = include_str!("fixtures/provider_secrets/wire_round_trip/carina.v54.plan.json")
+    let fixture = include_str!("fixtures/provider_secrets/wire_round_trip/carina.v55.plan.json")
         .replace("<SOURCE>", source.to_str().unwrap())
         .replace("<TIMESTAMP>", "2026-12-13T00:00:00Z")
         .replace("<VERSION>", env!("CARGO_PKG_VERSION"));
     let wire = assert_json_value_round_trip::<PlanFile>(&fixture);
-    assert_eq!(PlanFile::CURRENT_VERSION, 54);
+    assert_eq!(PlanFile::CURRENT_VERSION, 55);
     assert_eq!(
         wire["provider_configs"][0]["attributes"]["region"],
         serde_json::json!({"String":"ap-northeast-1"})
@@ -39,10 +39,10 @@ fn previous_saved_plan_version_rejected_before_secret_decode() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("previous.plan.json");
     let mut wire: Value = serde_json::from_str(include_str!(
-        "fixtures/module_binding_wire_compat/carina.v54.plan.json"
+        "fixtures/module_binding_wire_compat/carina.v55.plan.json"
     ))
     .unwrap();
-    wire["version"] = serde_json::json!(53);
+    wire["version"] = serde_json::json!(54);
     wire["provider_configs"] =
         serde_json::json!([{"name":"acme", "attributes":{"api_token":{"SecretEnv":"invalid"}}}]);
     std::fs::write(&path, serde_json::to_vec(&wire).unwrap()).unwrap();
@@ -55,7 +55,7 @@ fn previous_saved_plan_version_rejected_before_secret_decode() {
     );
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("Unsupported plan file version: 53 (expected 54)"),
+        stderr.contains("Unsupported plan file version: 54 (expected 55)"),
         "{stderr}"
     );
     assert!(!stderr.contains("corrupted"), "{stderr}");
@@ -136,7 +136,7 @@ fn current_state_binding_addresses_and_resolved_dependencies_round_trip() {
 #[test]
 fn current_saved_plan_binding_addresses_and_resolved_dependencies_round_trip() {
     let fixture = current_plan_fixture(include_str!(
-        "fixtures/module_binding_wire_compat/carina.v54.plan.json"
+        "fixtures/module_binding_wire_compat/carina.v55.plan.json"
     ));
     assert_json_value_round_trip::<PlanFile>(&fixture);
 
@@ -160,12 +160,12 @@ fn current_saved_plan_binding_addresses_and_resolved_dependencies_round_trip() {
 fn completed_read_mixed_base_saved_plan_round_trips_every_byte() {
     let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/plan_display/reads_mixed");
-    let fixture = include_str!("fixtures/plan_display/reads_mixed/carina.v54.plan.json")
+    let fixture = include_str!("fixtures/plan_display/reads_mixed/carina.v55.plan.json")
         .replace("<TIMESTAMP>", "2026-12-07T00:00:00Z")
         .replace("<SOURCE>", source.to_str().unwrap())
         .replace("<VERSION>", env!("CARGO_PKG_VERSION"));
     let wire = assert_json_value_round_trip::<PlanFile>(&fixture);
-    assert_eq!(wire["version"], 54);
+    assert_eq!(wire["version"], 55);
     assert_eq!(
         wire["plan"]["effects"]
             .as_array()
@@ -203,7 +203,7 @@ fn v47_saved_plan_is_rejected_before_removed_unknown_tags_are_decoded() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(!output.status.success(), "a format-47 plan must not apply");
     assert!(
-        stderr.contains("Unsupported plan file version: 47 (expected 54)"),
+        stderr.contains("Unsupported plan file version: 47 (expected 55)"),
         "{stderr}"
     );
     assert!(stderr.contains("Re-run `carina plan --out"), "{stderr}");
@@ -213,8 +213,8 @@ fn v47_saved_plan_is_rejected_before_removed_unknown_tags_are_decoded() {
 
 #[test]
 fn non_current_saved_plans_require_regeneration_before_payload_decode() {
-    assert_eq!(PlanFile::CURRENT_VERSION, 54);
-    for found in [45, 46, 47, 48, 49, 50, 51, 52, 53, 55] {
+    assert_eq!(PlanFile::CURRENT_VERSION, 55);
+    for found in [45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 56] {
         let wire = serde_json::json!({
             "version": found,
             "timestamp": "2026-01-01T00:00:00Z",
@@ -239,7 +239,7 @@ fn non_current_saved_plans_require_regeneration_before_payload_decode() {
         );
         assert!(
             stderr.contains(&format!(
-                "Unsupported plan file version: {found} (expected 54)"
+                "Unsupported plan file version: {found} (expected 55)"
             )),
             "{stderr}"
         );
@@ -250,7 +250,7 @@ fn non_current_saved_plans_require_regeneration_before_payload_decode() {
 #[test]
 fn current_deferred_replacement_admission_requests_round_trip() {
     let fixture = current_plan_fixture(include_str!(
-        "fixtures/module_binding_wire_compat/carina.update-delete.v54.plan.json"
+        "fixtures/module_binding_wire_compat/carina.update-delete.v55.plan.json"
     ));
     let wire = assert_json_value_round_trip::<PlanFile>(&fixture);
     let snapshots = wire["plan"]["replacement_inputs"]["old_instances"]
@@ -310,10 +310,10 @@ fn current_deferred_replacement_admission_requests_round_trip() {
 fn current_plans_accept_resolved_scalar_template_directives() {
     use carina_core::resource::LoopDirective;
 
-    assert_eq!(PlanFile::CURRENT_VERSION, 54);
+    assert_eq!(PlanFile::CURRENT_VERSION, 55);
     for fixture in [
-        include_str!("fixtures/module_binding_wire_compat/carina.v54.plan.json"),
-        include_str!("fixtures/module_binding_wire_compat/carina.update-delete.v54.plan.json"),
+        include_str!("fixtures/module_binding_wire_compat/carina.v55.plan.json"),
+        include_str!("fixtures/module_binding_wire_compat/carina.update-delete.v55.plan.json"),
     ] {
         // Current plans retain the scalar loop-directive encoding accepted by
         // main format 38 alongside complete dependency addresses.
@@ -356,7 +356,7 @@ fn current_plans_accept_resolved_scalar_template_directives() {
 #[test]
 fn current_saved_plan_dependency_addresses_keep_module_prefixes() {
     let fixture = current_plan_fixture(include_str!(
-        "fixtures/module_binding_wire_compat/carina.v54.plan.json"
+        "fixtures/module_binding_wire_compat/carina.v55.plan.json"
     ));
     assert_json_value_round_trip::<PlanFile>(&fixture);
 
@@ -393,10 +393,10 @@ fn current_saved_plan_dependency_addresses_keep_module_prefixes() {
 #[test]
 fn current_saved_plan_pending_prefix_and_consumer_reference_round_trip() {
     let fixture = current_plan_fixture(include_str!(
-        "fixtures/issue_4677_pending_prefix/pending.v54.plan.json"
+        "fixtures/issue_4677_pending_prefix/pending.v55.plan.json"
     ));
     let wire = assert_json_value_round_trip::<PlanFile>(&fixture);
-    assert_eq!(wire["version"], 54);
+    assert_eq!(wire["version"], 55);
     let marker = serde_json::json!({"Unknown":{"PendingPrefixName":{"prefix":"a-"}}});
     let reference = serde_json::json!({"ResourceRef":{"path":{"binding":"r","attribute":"name"}}});
     assert_eq!(
@@ -452,11 +452,11 @@ fn json_dependency_identities(value: &Value) -> BTreeSet<String> {
 fn current_deferred_effects_keep_bound_wire_ids_and_typed_template_addresses() {
     for (fixture, variant) in [
         (
-            include_str!("fixtures/module_binding_wire_compat/carina.v54.plan.json"),
+            include_str!("fixtures/module_binding_wire_compat/carina.v55.plan.json"),
             "DeferredCreate",
         ),
         (
-            include_str!("fixtures/module_binding_wire_compat/carina.update-delete.v54.plan.json"),
+            include_str!("fixtures/module_binding_wire_compat/carina.update-delete.v55.plan.json"),
             "DeferredReplace",
         ),
     ] {
@@ -502,7 +502,7 @@ fn current_deferred_effects_keep_bound_wire_ids_and_typed_template_addresses() {
 #[test]
 fn current_update_delete_plan_keeps_prefixed_wait_and_dependency_slots() {
     let fixture =
-        include_str!("fixtures/module_binding_wire_compat/carina.update-delete.v54.plan.json");
+        include_str!("fixtures/module_binding_wire_compat/carina.update-delete.v55.plan.json");
     let round_tripped = assert_json_value_round_trip::<PlanFile>(&current_plan_fixture(fixture));
 
     let wait_bindings = round_tripped["wait_bindings"]
@@ -669,8 +669,8 @@ fn current_plan_fixtures_record_current_schema_fingerprints() {
         .insert_provider_witness("mock", &carina_provider_mock::builtin_schema_witness())
         .unwrap();
     for fixture in [
-        include_str!("fixtures/module_binding_wire_compat/carina.v54.plan.json"),
-        include_str!("fixtures/module_binding_wire_compat/carina.update-delete.v54.plan.json"),
+        include_str!("fixtures/module_binding_wire_compat/carina.v55.plan.json"),
+        include_str!("fixtures/module_binding_wire_compat/carina.update-delete.v55.plan.json"),
     ] {
         let plan: PlanFile = serde_json::from_str(fixture).unwrap();
         let mut expected = std::collections::BTreeMap::new();
@@ -693,7 +693,7 @@ fn current_plan_fixtures_record_current_schema_fingerprints() {
         }
         assert_eq!(
             actual, expected,
-            "format 53 fixtures must carry current fingerprints"
+            "format 55 fixtures must carry current fingerprints"
         );
     }
 }
@@ -701,7 +701,7 @@ fn current_plan_fixtures_record_current_schema_fingerprints() {
 #[test]
 fn current_saved_plan_dependency_reference_hints_round_trip_symmetrically() {
     let fixture = current_plan_fixture(include_str!(
-        "fixtures/module_binding_wire_compat/carina.v54.plan.json"
+        "fixtures/module_binding_wire_compat/carina.v55.plan.json"
     ));
     let mut wire: Value = serde_json::from_str(&fixture).unwrap();
     let dependency = serde_json::json!({"provider": "mock", "resource_type": "test.resource", "identity": "direct.seed"});
@@ -732,7 +732,7 @@ fn current_saved_plan_dependency_reference_hints_round_trip_symmetrically() {
 #[test]
 fn current_saved_plan_through_wait_dependency_route_round_trips() {
     let fixture = current_plan_fixture(include_str!(
-        "fixtures/module_binding_wire_compat/carina.v54.plan.json"
+        "fixtures/module_binding_wire_compat/carina.v55.plan.json"
     ));
     let mut wire: Value = serde_json::from_str(&fixture).unwrap();
     let dependency = serde_json::json!({"provider": "mock", "resource_type": "test.resource", "identity": "direct.seed"});

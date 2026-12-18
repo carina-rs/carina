@@ -30,7 +30,7 @@ use carina_core::parser::{
 use carina_core::paths::ResolvedPath;
 use carina_core::paths::{CanonicalPath, PersistedPath};
 use carina_core::plan::{Plan, SnapshotPlan, UnresolvedSavedPlan};
-use carina_core::provider::{ProviderInstanceKey, ProviderRouter, ReferenceScope};
+use carina_core::provider::{ProviderInstanceKey, ProviderRouter};
 use carina_core::provider_source::ProviderSource;
 #[cfg(any(test, feature = "test-utils"))]
 use carina_core::resource::StateValueLeaf;
@@ -171,81 +171,38 @@ pub struct SavedDataSourceValue {
 
 pub type PlanProviderArtifacts = BTreeMap<String, RecordedProviderArtifact>;
 
-pub type PlanProviderScopes = BTreeMap<ProviderInstanceKey, ReferenceScope>;
+pub type PlanProviderInstances = BTreeSet<ProviderInstanceKey>;
 
-/// One initialized provider instance and the scope returned by that exact
-/// instance. The wire uses a sorted list because JSON object keys cannot
-/// faithfully encode the structured provider route.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RecordedProviderScope {
-    pub instance: ProviderInstanceKey,
-    pub scope: ReferenceScope,
-}
-
-/// The first deterministic difference between saved and initialized provider
-/// instance scopes.
+/// The initialized provider routes required by this plan, sorted on the wire.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ProviderScopeMismatch {
-    pub(crate) instance: ProviderInstanceKey,
-    pub(crate) recorded: ReferenceScope,
-    pub(crate) initialized: Option<ReferenceScope>,
-}
+pub(crate) struct RecordedProviderInstances(PlanProviderInstances);
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct RecordedProviderScopes(PlanProviderScopes);
-
-impl RecordedProviderScopes {
-    #[cfg(test)]
-    pub(crate) fn from_router(provider: &ProviderRouter) -> Self {
-        Self(provider.provider_scopes())
-    }
-
+impl RecordedProviderInstances {
     fn from_router_for_instances(
         provider: &ProviderRouter,
         instances: &BTreeSet<ProviderInstanceKey>,
     ) -> Self {
-        let mut scopes = provider.provider_scopes();
-        scopes.retain(|instance, _scope| instances.contains(instance));
-        Self(scopes)
+        Self(
+            provider
+                .provider_instances()
+                .intersection(instances)
+                .cloned()
+                .collect(),
+        )
     }
 
-    pub(crate) fn verify(
-        &self,
-        provider: &ProviderRouter,
-    ) -> Result<(), Box<ProviderScopeMismatch>> {
-        let initialized = provider.provider_scopes();
-        for instance in self.0.keys() {
-            let recorded = self
-                .0
-                .get(instance)
-                .expect("an iterated recorded provider scope must exist");
-            let current = initialized.get(instance);
-            if Some(recorded) != current {
-                return Err(Box::new(ProviderScopeMismatch {
-                    instance: instance.clone(),
-                    recorded: recorded.clone(),
-                    initialized: current.cloned(),
-                }));
+    fn into_wire(self) -> Vec<ProviderInstanceKey> {
+        self.0.into_iter().collect()
+    }
+
+    fn try_from_wire(records: Vec<ProviderInstanceKey>) -> Result<Self, ProviderEvidenceError> {
+        let mut instances = BTreeSet::new();
+        for instance in records {
+            if !instances.insert(instance.clone()) {
+                return Err(ProviderEvidenceError::DuplicateProviderInstance { instance });
             }
         }
-        Ok(())
-    }
-
-    fn into_wire(self) -> Vec<RecordedProviderScope> {
-        self.0
-            .into_iter()
-            .map(|(instance, scope)| RecordedProviderScope { instance, scope })
-            .collect()
-    }
-
-    fn try_from_wire(records: Vec<RecordedProviderScope>) -> Result<Self, ProviderEvidenceError> {
-        let mut scopes = BTreeMap::new();
-        for RecordedProviderScope { instance, scope } in records {
-            if scopes.insert(instance.clone(), scope).is_some() {
-                return Err(ProviderEvidenceError::DuplicateProviderScope { instance });
-            }
-        }
-        Ok(Self(scopes))
+        Ok(Self(instances))
     }
 }
 
@@ -446,9 +403,9 @@ mod recorded_provider_artifact_tests {
 }
 
 #[cfg(test)]
-mod provider_scope_evidence_tests {
+mod provider_instance_evidence_tests {
     use super::*;
-    use carina_core::provider::{ProviderInstanceKey, ProviderRouter, ReferenceScope};
+    use carina_core::provider::{ProviderInstanceKey, ProviderRouter};
 
     fn provider_config(binding: &str) -> carina_core::parser::ExpandedProviderConfig {
         ProviderConfig {
@@ -463,25 +420,18 @@ mod provider_scope_evidence_tests {
         }
     }
 
-    fn available(region: &str) -> ReferenceScope {
-        ReferenceScope::available("aws", region, "123456789012").expect("fixture scope is valid")
-    }
-
-    fn router(scopes: [(&str, ReferenceScope); 2]) -> ProviderRouter {
+    fn router(bindings: [&str; 2]) -> ProviderRouter {
         let mut router = ProviderRouter::new();
-        for (binding, scope) in scopes {
+        for binding in bindings {
             router.add_provider_instance(
                 ProviderInstanceKey::new("test", Some(binding.to_string())),
-                crate::provider_text_fixtures::initialized_with_scope(
-                    Box::new(
-                        carina_provider_mock::ConfiguredBuiltinMock::new(
-                            carina_provider_mock::MockBehavior::default(),
-                            carina_provider_mock::MockScope::memory(),
-                        )
-                        .create_provider(),
-                    ),
-                    scope,
-                ),
+                crate::provider_text_fixtures::initialized(Box::new(
+                    carina_provider_mock::ConfiguredBuiltinMock::new(
+                        carina_provider_mock::MockBehavior::default(),
+                        carina_provider_mock::MockScope::memory(),
+                    )
+                    .create_provider(),
+                )),
             );
         }
         router
@@ -515,7 +465,7 @@ mod provider_scope_evidence_tests {
     }
 
     #[test]
-    fn current_saved_plan_round_trips_provider_scopes_and_integer_arithmetic() {
+    fn current_saved_plan_round_trips_provider_instances_and_integer_arithmetic() {
         let mut default_config = provider_config("unused");
         default_config.binding = None;
         default_config.source = Some("file:///test-provider.wasm".parse().unwrap());
@@ -548,22 +498,16 @@ mod provider_scope_evidence_tests {
             )],
             &configs,
         );
-        let mut provider = router([
-            ("east", available("ap-northeast-1")),
-            ("west", available("us-west-2")),
-        ]);
+        let mut provider = router(["east", "west"]);
         provider.add_provider_instance(
             ProviderInstanceKey::new("test", None),
-            crate::provider_text_fixtures::initialized_with_scope(
-                Box::new(
-                    carina_provider_mock::ConfiguredBuiltinMock::new(
-                        carina_provider_mock::MockBehavior::default(),
-                        carina_provider_mock::MockScope::memory(),
-                    )
-                    .create_provider(),
-                ),
-                available("ap-northeast-1"),
-            ),
+            crate::provider_text_fixtures::initialized(Box::new(
+                carina_provider_mock::ConfiguredBuiltinMock::new(
+                    carina_provider_mock::MockBehavior::default(),
+                    carina_provider_mock::MockScope::memory(),
+                )
+                .create_provider(),
+            )),
         );
 
         let mut contents = empty_contents(SavedProviderConfigs::from(&resolved));
@@ -617,29 +561,33 @@ mod provider_scope_evidence_tests {
         );
         let plan = contents
             .record_for_test_with_provider(&wiring, &provider, Vec::new())
-            .expect("provider scopes form valid evidence");
+            .expect("provider instances form valid evidence");
         let json = serde_json::to_value(&plan).expect("saved plan serializes");
         assert_eq!(
             json["version"],
             serde_json::json!(PlanFile::CURRENT_VERSION)
         );
-        let scopes = json["provider_scopes"].as_array().unwrap();
-        assert_eq!(scopes.len(), 3);
-        assert_eq!(
-            scopes[0]["instance"]["provider_instance"],
-            serde_json::Value::Null
-        );
-        assert_eq!(
-            scopes[1]["instance"]["provider_instance"],
-            serde_json::json!("east")
-        );
-        assert_eq!(
-            scopes[2]["instance"]["provider_instance"],
-            serde_json::json!("west")
-        );
+        let instances = json["provider_instances"].as_array().unwrap();
+        assert_eq!(instances.len(), 3);
+        assert_eq!(instances[0]["provider_instance"], serde_json::Value::Null);
+        assert_eq!(instances[1]["provider_instance"], serde_json::json!("east"));
+        assert_eq!(instances[2]["provider_instance"], serde_json::json!("west"));
+
+        for records in [
+            serde_json::json!([instances[0], instances[0], instances[1], instances[2]]),
+            serde_json::json!([instances[0], instances[1]]),
+            serde_json::json!([instances[0], instances[1], instances[2], {
+                "provider": "test", "provider_instance": "unexpected"
+            }]),
+        ] {
+            let mut invalid = json.clone();
+            invalid["provider_instances"] = records;
+            let error = serde_json::from_value::<PlanFile>(invalid).unwrap_err();
+            assert!(error.to_string().contains("provider_instances"), "{error}");
+        }
 
         let decoded: PlanFile = serde_json::from_value(json).expect("saved plan round-trips");
-        assert_eq!(decoded.provider_scopes(), &provider.provider_scopes());
+        assert_eq!(decoded.provider_instances(), &provider.provider_instances());
         assert_eq!(
             carina_core::value::format_value(&decoded.upstream_snapshot["upstream"]["minutes"]),
             "(unknown until next refresh: resource was not found during read after apply) / 60",
@@ -648,39 +596,6 @@ mod provider_scope_evidence_tests {
             &decoded.upstream_snapshot["upstream"]["secret_minutes"],
             Value::Deferred(DeferredValue::IntegerArithmetic(_))
         ));
-    }
-
-    #[test]
-    fn named_instance_scope_mismatch_identifies_the_changed_region() {
-        let recorded = RecordedProviderScopes::from_router(&router([
-            ("east", available("ap-northeast-1")),
-            ("west", available("us-west-2")),
-        ]));
-        let initialized = router([
-            ("east", available("ap-northeast-1")),
-            ("west", available("eu-west-1")),
-        ]);
-
-        let mismatch = recorded
-            .verify(&initialized)
-            .expect_err("one named instance changed scope");
-        assert_eq!(mismatch.instance.provider(), "test");
-        assert_eq!(mismatch.instance.provider_instance(), Some("west"));
-        assert_eq!(mismatch.recorded, available("us-west-2"));
-        assert_eq!(mismatch.initialized, Some(available("eu-west-1")));
-    }
-
-    #[test]
-    fn apply_scope_verification_ignores_initialized_instances_unused_by_the_plan() {
-        let recorded = RecordedProviderScopes(BTreeMap::new());
-        let initialized = router([
-            ("east", available("ap-northeast-1")),
-            ("west", available("us-west-2")),
-        ]);
-
-        recorded
-            .verify(&initialized)
-            .expect("unrecorded provider instances are unrelated to the saved plan");
     }
 }
 
@@ -1016,8 +931,8 @@ struct ProviderEvidence {
     /// Exact provider-kind artifacts loaded while this plan was computed.
     /// This field is mandatory since plan format 26.
     provider_artifacts: PlanProviderArtifacts,
-    /// Exact scope of every initialized provider instance used by planning.
-    provider_scopes: RecordedProviderScopes,
+    /// Exact routes of initialized provider instances used by planning.
+    provider_instances: RecordedProviderInstances,
 }
 
 /// Saved plan file for `plan --out` / `apply <plan-file>`.
@@ -1027,6 +942,8 @@ struct ProviderEvidence {
 /// that passed the same validation while decoding. Decode requires the schema
 /// inventory to match every referenced type exactly and the provider-artifact
 /// keys to match the providers implied by the saved provider configurations.
+///
+/// Format 55 records provider instance keys without reference scopes.
 ///
 /// Format 37 requires relative diagnostic files (or null) and line numbers
 /// on every deferred-for template.
@@ -1202,7 +1119,7 @@ struct PlanFileWire {
     persisted_directive_changes: Vec<PersistedDirectiveChange>,
     schema_fingerprints: PlanSchemaFingerprints,
     provider_artifacts: PlanProviderArtifacts,
-    provider_scopes: Vec<RecordedProviderScope>,
+    provider_instances: Vec<ProviderInstanceKey>,
 }
 
 /// A saved plan's provider evidence is incomplete or inconsistent.
@@ -1242,10 +1159,10 @@ pub enum ProviderEvidenceError {
         expected: ExpectedRecordedArtifactOrigin,
         recorded: RecordedArtifactOrigin,
     },
-    DuplicateProviderScope {
+    DuplicateProviderInstance {
         instance: ProviderInstanceKey,
     },
-    ProviderScopeMismatch {
+    ProviderInstanceMismatch {
         instance: ProviderInstanceKey,
         recorded: Option<()>,
         initialized: Option<()>,
@@ -1311,28 +1228,28 @@ impl std::fmt::Display for ProviderEvidenceError {
                 formatter,
                 "provider_artifacts records provider `{provider}` with origin {recorded}, expected {expected}"
             ),
-            Self::DuplicateProviderScope { instance } => write!(
+            Self::DuplicateProviderInstance { instance } => write!(
                 formatter,
-                "provider_scopes contains duplicate instance `{}`",
+                "provider_instances contains duplicate instance `{}`",
                 display_provider_instance(instance)
             ),
-            Self::ProviderScopeMismatch {
+            Self::ProviderInstanceMismatch {
                 instance,
                 recorded,
                 initialized,
             } => write!(
                 formatter,
-                "provider_scopes differs for instance `{}`: recorded {}, initialized {}",
+                "provider_instances differs for instance `{}`: recorded {}, initialized {}",
                 display_provider_instance(instance),
-                display_scope_presence(*recorded),
-                display_scope_presence(*initialized)
+                display_instance_presence(*recorded),
+                display_instance_presence(*initialized)
             ),
         }
     }
 }
 
-fn display_scope_presence(scope: Option<()>) -> &'static str {
-    match scope {
+fn display_instance_presence(instance: Option<()>) -> &'static str {
+    match instance {
         Some(()) => "present",
         None => "missing",
     }
@@ -1409,7 +1326,7 @@ impl ProviderEvidence {
         Self::new(
             PlanSchemaFingerprints::capture(references, ctx.schemas()),
             recorded_provider_artifacts(ctx),
-            RecordedProviderScopes::from_router_for_instances(provider, expected_instances),
+            RecordedProviderInstances::from_router_for_instances(provider, expected_instances),
             references,
             provider_configs,
             expected_instances,
@@ -1419,7 +1336,7 @@ impl ProviderEvidence {
     fn new(
         schema_fingerprints: PlanSchemaFingerprints,
         provider_artifacts: PlanProviderArtifacts,
-        provider_scopes: RecordedProviderScopes,
+        provider_instances: RecordedProviderInstances,
         references: &PlanSchemaReferences,
         provider_configs: &SavedProviderConfigs,
         expected_instances: &BTreeSet<ProviderInstanceKey>,
@@ -1427,7 +1344,7 @@ impl ProviderEvidence {
         let evidence = Self {
             schema_fingerprints,
             provider_artifacts,
-            provider_scopes,
+            provider_instances,
         };
         evidence.validate(references, provider_configs, expected_instances)?;
         Ok(evidence)
@@ -1536,14 +1453,14 @@ impl ProviderEvidence {
         }
         let instances = expected_instances
             .iter()
-            .chain(self.provider_scopes.0.keys())
+            .chain(self.provider_instances.0.iter())
             .cloned()
             .collect::<BTreeSet<_>>();
         for instance in instances {
-            let recorded = self.provider_scopes.0.contains_key(&instance).then_some(());
+            let recorded = self.provider_instances.0.contains(&instance).then_some(());
             let initialized = expected_instances.contains(&instance).then_some(());
             if recorded != initialized {
-                return Err(ProviderEvidenceError::ProviderScopeMismatch {
+                return Err(ProviderEvidenceError::ProviderInstanceMismatch {
                     instance,
                     recorded,
                     initialized,
@@ -1589,7 +1506,7 @@ impl From<PlanFile> for PlanFileWire {
         let ProviderEvidence {
             schema_fingerprints,
             provider_artifacts,
-            provider_scopes,
+            provider_instances,
         } = evidence;
         Self {
             version,
@@ -1617,7 +1534,7 @@ impl From<PlanFile> for PlanFileWire {
             persisted_directive_changes,
             schema_fingerprints,
             provider_artifacts,
-            provider_scopes: provider_scopes.into_wire(),
+            provider_instances: provider_instances.into_wire(),
         }
     }
 }
@@ -1652,7 +1569,7 @@ impl TryFrom<PlanFileWire> for PlanFile {
             persisted_directive_changes,
             schema_fingerprints,
             provider_artifacts,
-            provider_scopes,
+            provider_instances,
         } = wire;
         let contents = PlanFileContents {
             version,
@@ -1684,7 +1601,7 @@ impl TryFrom<PlanFileWire> for PlanFile {
         let evidence = ProviderEvidence::new(
             schema_fingerprints,
             provider_artifacts,
-            RecordedProviderScopes::try_from_wire(provider_scopes)?,
+            RecordedProviderInstances::try_from_wire(provider_instances)?,
             &references,
             &contents.provider_configs,
             &expected_instances,
@@ -1924,16 +1841,13 @@ fn test_provider_router(instances: &BTreeSet<ProviderInstanceKey>) -> ProviderRo
     for instance in instances {
         provider.add_provider_instance(
             instance.clone(),
-            crate::provider_text_fixtures::initialized_with_scope(
-                Box::new(
-                    carina_provider_mock::ConfiguredBuiltinMock::new(
-                        carina_provider_mock::MockBehavior::default(),
-                        carina_provider_mock::MockScope::memory(),
-                    )
-                    .create_provider(),
-                ),
-                carina_core::provider::ReferenceScope::Unavailable,
-            ),
+            crate::provider_text_fixtures::initialized(Box::new(
+                carina_provider_mock::ConfiguredBuiltinMock::new(
+                    carina_provider_mock::MockBehavior::default(),
+                    carina_provider_mock::MockScope::memory(),
+                )
+                .create_provider(),
+            )),
         );
     }
     provider
@@ -2114,7 +2028,7 @@ impl UnresolvedPlanFileContents {
 }
 
 impl PlanFile {
-    pub const CURRENT_VERSION: u32 = 54;
+    pub const CURRENT_VERSION: u32 = 55;
 
     #[cfg(test)]
     pub(crate) fn decode_for_test(self) -> DecodedPlanFile {
@@ -2135,8 +2049,8 @@ impl PlanFile {
         &self.evidence.provider_artifacts
     }
 
-    pub fn provider_scopes(&self) -> &PlanProviderScopes {
-        &self.evidence.provider_scopes.0
+    pub fn provider_instances(&self) -> &PlanProviderInstances {
+        &self.evidence.provider_instances.0
     }
 }
 
@@ -3342,13 +3256,10 @@ mod historical_display_tests {
             let mut provider = ProviderRouter::new();
             provider.add_provider(
                 "mock".into(),
-                crate::provider_text_fixtures::initialized_with_scope(
-                    Box::new(CountingReferences {
-                        calls: calls.clone(),
-                        inner: runtime.builtin_mock().unwrap().create_provider(),
-                    }),
-                    carina_core::provider::ReferenceScope::Unavailable,
-                ),
+                crate::provider_text_fixtures::initialized(Box::new(CountingReferences {
+                    calls: calls.clone(),
+                    inner: runtime.builtin_mock().unwrap().create_provider(),
+                })),
             );
             let target = Resource::with_provider("mock", "test.reference", "example", None)
                 .with_attribute("name", string("new"))
@@ -3546,10 +3457,9 @@ mod historical_display_tests {
         let mut provider = ProviderRouter::new();
         provider.add_provider(
             "mock".into(),
-            crate::provider_text_fixtures::initialized_with_scope(
-                Box::new(runtime.builtin_mock().unwrap().create_provider()),
-                carina_core::provider::ReferenceScope::Unavailable,
-            ),
+            crate::provider_text_fixtures::initialized(Box::new(
+                runtime.builtin_mock().unwrap().create_provider(),
+            )),
         );
         let target = Resource::with_provider("mock", "test.reference", "new", None)
             .with_attribute("key", string("alias/new"));
@@ -4027,6 +3937,10 @@ impl<P> ReloadedPlanFile<SnapshotLeaf, P> {
     }
 }
 impl<V: PlanValueKind, P> ReloadedPlanFile<V, P> {
+    pub(crate) fn provider_instances(&self) -> &PlanProviderInstances {
+        &self.evidence.provider_instances.0
+    }
+
     pub(crate) fn try_map_plan<Q, E>(
         self,
         transform: impl FnOnce(P) -> Result<Q, E>,
@@ -4108,10 +4022,6 @@ impl<V: PlanValueKind, P> ReloadedPlanFile<V, P> {
 
     pub(crate) fn persisted_directive_changes(&self) -> &[PersistedDirectiveChange] {
         &self.persisted_directive_changes
-    }
-
-    pub(crate) fn provider_scopes(&self) -> &RecordedProviderScopes {
-        &self.evidence.provider_scopes
     }
 
     pub(crate) fn provider_configs(&self) -> &SavedProviderConfigs<V> {
@@ -7635,7 +7545,7 @@ mod load_upstream_states_tests {
     }
 
     #[tokio::test]
-    async fn review_4_provider_scope_admits_only_referenced_export_keys() {
+    async fn read_only_provider_configs_load_only_referenced_upstream_export_keys() {
         let (_temp, downstream, parsed) =
             crate::provider_upstream_test_support::provider_upstream_fixture();
         let upstream = downstream.parent().unwrap().join("upstream");
@@ -7757,10 +7667,9 @@ mod load_upstream_states_tests {
         fn create_provider(
             &self,
             _: &carina_core::provider::ProviderSession,
-            _: carina_core::provider::InitializeOutcomeMint,
         ) -> carina_core::provider::BoxFuture<
             '_,
-            carina_core::provider::ProviderResult<carina_core::provider::ProviderInitialization>,
+            carina_core::provider::ProviderResult<Box<dyn carina_core::provider::Provider>>,
         > {
             unreachable!(
                 "upstream admission uses installed metadata without provider initialization"
@@ -7786,7 +7695,6 @@ mod load_upstream_states_tests {
         fn schema_witness(&self) -> carina_core::schema::ValidatedProviderSchemaWitness {
             carina_core::schema::ValidatedProviderSchemaWitness::new(
                 self.schemas(),
-                Default::default(),
                 Default::default(),
                 Vec::new(),
             )
@@ -8117,7 +8025,7 @@ mod load_upstream_states_tests {
     }
 
     #[tokio::test]
-    async fn provider_reference_scope_ignores_default_tag_upstream_values() {
+    async fn read_only_provider_configs_ignore_default_tag_upstream_values() {
         let temp = tempfile::tempdir().unwrap();
         let referenced = temp.path().join("referenced");
         let unrelated = temp.path().join("unrelated");
@@ -8172,7 +8080,7 @@ mod load_upstream_states_tests {
     }
 
     #[tokio::test]
-    async fn provider_reference_scope_follows_resource_refs_to_upstream_state() {
+    async fn read_only_provider_configs_load_upstreams_through_resource_refs() {
         let (_temp, downstream, parsed) =
             crate::provider_upstream_test_support::provider_upstream_fixture();
         let mut parsed = parsed
@@ -8214,7 +8122,9 @@ mod load_upstream_states_tests {
             &crate::wiring::RuntimeCredentialCatalog::from_consented([]),
         )
         .await
-        .expect("provider scope must load upstreams reached through resource attributes");
+        .expect(
+            "read-only provider configs must load upstreams reached through resource attributes",
+        );
 
         carina_core::assert_differ_eq!(
             inputs.configs().configurations()[0]
@@ -8228,7 +8138,7 @@ mod load_upstream_states_tests {
     }
 
     #[test]
-    fn provider_reference_scope_resource_walk_is_cycle_safe() {
+    fn read_only_provider_config_upstream_walk_is_cycle_safe() {
         let mut parsed = carina_core::parser::ExpandedInferredFile::default();
         parsed.providers.push(ProviderConfig {
             name: "test".to_string(),

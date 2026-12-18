@@ -73,7 +73,6 @@ impl ProviderFactory for UnionDiagnosticFactory {
         carina_core::schema::ValidatedProviderSchemaWitness::new(
             self.schemas(),
             ValidatedConfigSchema::default(),
-            Default::default(),
             Vec::new(),
         )
         .unwrap()
@@ -81,8 +80,7 @@ impl ProviderFactory for UnionDiagnosticFactory {
     fn create_provider(
         &self,
         _: &carina_core::provider::ProviderSession,
-        _: carina_core::provider::InitializeOutcomeMint,
-    ) -> BoxFuture<'_, ProviderResult<carina_core::provider::ProviderInitialization>> {
+    ) -> BoxFuture<'_, ProviderResult<Box<dyn carina_core::provider::Provider>>> {
         unreachable!("config validation does not initialize providers")
     }
 }

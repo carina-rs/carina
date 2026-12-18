@@ -5074,7 +5074,6 @@ mod tests {
             Some(&saved),
             Some(&ExplicitFieldsView { node: view.clone() }),
             None,
-            &crate::differ::exact_comparison_schema_for_tests(),
         )
     }
 
@@ -7440,21 +7439,19 @@ mod tests {
             Some(&stored),
             None,
         );
-        let schema = crate::differ::exact_comparison_schema_for_tests();
-        let projected = schema
-            .with_observation(|comparison| {
-                ExplicitProjection::for_desired(
-                    &masked,
-                    &ExplicitFieldsView {
-                        node: explicit.clone(),
-                    },
-                    None,
-                    comparison,
-                )
-                .current()
-                .into_attributes()
-            })
-            .unwrap();
+        let projected = crate::differ::ObservationComparison::with_observation(|comparison| {
+            ExplicitProjection::for_desired(
+                &masked,
+                &ExplicitFieldsView {
+                    node: explicit.clone(),
+                },
+                None,
+                comparison,
+            )
+            .current()
+            .into_attributes()
+        })
+        .unwrap();
         crate::assert_differ_eq!(
             projected.get("items"),
             Some(&SnapshotValue::Concrete(ConcreteValue::List(vec![
@@ -7466,7 +7463,7 @@ mod tests {
                 ConcreteValue::Map(IndexMap::from([("opaque".into(), hash.clone())])),
             )),
         ));
-        let result = schema.with_observation(|comparison| {
+        let result = crate::differ::ObservationComparison::with_observation(|comparison| {
             crate::differ::type_aware_equal(
                 &unavailable,
                 &hash,

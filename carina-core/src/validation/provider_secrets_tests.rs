@@ -206,7 +206,6 @@ fn provider_source_discovery_precedes_binding_environment_evaluation() {
             crate::schema::ValidatedProviderSchemaWitness::new(
                 vec![],
                 context().provider_config_schemas["acme"].schema().clone(),
-                Default::default(),
                 vec![],
             )
             .unwrap()
@@ -221,8 +220,7 @@ fn provider_source_discovery_precedes_binding_environment_evaluation() {
         fn create_provider(
             &self,
             _: &ProviderSession,
-            _: InitializeOutcomeMint,
-        ) -> BoxFuture<'_, ProviderResult<ProviderInitialization>> {
+        ) -> BoxFuture<'_, ProviderResult<Box<dyn Provider>>> {
             Box::pin(async { panic!("source discovery cannot initialize a provider") })
         }
     }
@@ -564,7 +562,6 @@ fn config_secret_is_masked_before_validate_and_initialize() {
             crate::schema::ValidatedProviderSchemaWitness::new(
                 vec![],
                 context().provider_config_schemas["acme"].schema().clone(),
-                Default::default(),
                 vec![],
             )
             .unwrap()
@@ -586,8 +583,7 @@ fn config_secret_is_masked_before_validate_and_initialize() {
         fn create_provider(
             &self,
             _: &ProviderSession,
-            _: InitializeOutcomeMint,
-        ) -> BoxFuture<'_, ProviderResult<ProviderInitialization>> {
+        ) -> BoxFuture<'_, ProviderResult<Box<dyn Provider>>> {
             Box::pin(async { panic!("validate must fail before initialization") })
         }
     }
@@ -626,7 +622,6 @@ fn credential_defaults_survive_provider_source_loading() {
                     )
                     .build()
                     .unwrap(),
-                Default::default(),
                 vec![],
             )
             .unwrap()
@@ -645,8 +640,7 @@ fn credential_defaults_survive_provider_source_loading() {
         fn create_provider(
             &self,
             _: &ProviderSession,
-            _: InitializeOutcomeMint,
-        ) -> BoxFuture<'_, ProviderResult<ProviderInitialization>> {
+        ) -> BoxFuture<'_, ProviderResult<Box<dyn Provider>>> {
             Box::pin(async { panic!("analysis cannot initialize") })
         }
     }

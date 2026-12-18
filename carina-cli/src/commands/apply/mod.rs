@@ -200,8 +200,8 @@ fn saved_plan_secret_preparation_error(
     apply_target: ApplyTarget<'_>,
 ) -> AppError {
     match source {
-        error @ (AppError::SavedPlanProviderScopeMismatch(_)
-        | AppError::SavedPlanSecretVerification(_)
+        error @ (AppError::SavedPlanSecretVerification(_)
+        | AppError::SavedPlanProviderInstanceMismatch(_)
         | AppError::SavedProviderConfig { .. }
         | AppError::ValueWalk { .. }) => error,
         error => saved_plan_secret_evaluation_error(error, apply_target),
@@ -1432,7 +1432,7 @@ pub(crate) async fn detect_drift<S: Clone>(
                 // Equality needs raw operands, but output protection is needed
                 // only when a comparison produces a diagnostic to render.
                 let drifted_attributes =
-                    typed_comparison.context().with_observation(|comparison| {
+                    carina_core::differ::ObservationComparison::with_observation(|comparison| {
                         let mut drifted_attributes = Vec::new();
                         for (key, planned_val) in &planned_comparison {
                             match actual_comparison.get(key) {
@@ -2924,7 +2924,7 @@ async fn prepare_saved_plan_secret_candidates(
     let provider = verified_inputs
         .create_providers(validated_config.context(), validated_config.provider_plan())
         .await?;
-    pending_plan.verify_provider_scopes(&provider, apply_target)?;
+    pending_plan.verify_provider_instances(&provider, apply_target)?;
     let expansion_prelude = validated_config.prepare_desired_expansion(
         verified_inputs.configs(),
         &provider,
@@ -3643,7 +3643,7 @@ async fn run_apply_from_plan_locked_owned(
             let resolved_provider_configs = verified_provider_inputs.configs();
             let raw_provider_configs = resolved_provider_configs.as_provider_configs();
 
-            let validated_plan = validated_plan.verify_provider_scopes(provider, apply_target)?;
+            let validated_plan = validated_plan.verify_provider_instances(provider, apply_target)?;
             let wiring = validated_plan.context();
 
             // Drift detection: re-read actual infrastructure state and compare against planned states
@@ -3684,7 +3684,7 @@ async fn run_apply_from_plan_locked_owned(
                 return Err(render_saved_plan_drift(color_mode, &drift_messages, apply_target));
             }
 
-            let scope_checked_plan = validated_plan
+            let initialized_plan = validated_plan
                 .verify_historical(
                     &mut actual_states,
                     &mut verified_planned_states,
@@ -3692,7 +3692,7 @@ async fn run_apply_from_plan_locked_owned(
                     apply_target,
                 )
                 .await?;
-            let (rehydrated_plan_file, provider) = scope_checked_plan.into_parts();
+            let (rehydrated_plan_file, provider) = initialized_plan.into_parts();
             let wiring = rehydrated_plan_file.context();
 
             let sorted_resources = rehydrated_plan_file.sorted_resources();

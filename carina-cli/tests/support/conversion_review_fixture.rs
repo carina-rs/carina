@@ -5,14 +5,12 @@ use carina_core::{
     paths::ResolvedPath,
     provider::*,
     resource::{ConcreteValue, ResourceId, State, Value},
-    schema::*,
-};
+    schema::*};
 use serde_json::{Value as Json, json};
 use std::{
     collections::HashMap,
     path::Path,
-    sync::{Arc, Mutex},
-};
+    sync::{Arc, Mutex}};
 use tower_lsp::lsp_types::Diagnostic;
 
 type Events = Arc<Mutex<Vec<Json>>>;
@@ -57,8 +55,8 @@ impl ProviderFactory for MeasuringFactory {
     fn create_provider(
         &self,
         _: &ProviderSession,
-        _: InitializeOutcomeMint,
-    ) -> BoxFuture<'_, ProviderResult<ProviderInitialization>> {
+
+    ) -> BoxFuture<'_, ProviderResult<Box<dyn Provider>>> {
         let inner = carina_provider_mock::ConfiguredBuiltinMock::new(
             Default::default(),
             carina_provider_mock::MockScope::memory(),
@@ -67,24 +65,23 @@ impl ProviderFactory for MeasuringFactory {
         let events = self.events.clone();
         Box::pin(async move {
             Ok(
-                InitializeOutcome::unavailable().with_provider(Box::new(MeasuringProvider {
+                Box::new(MeasuringProvider {
                     inner: Box::new(inner),
                     events,
-                })),
+                }) as Box<dyn carina_core::provider::Provider>,
             )
         })
     }
     fn create_normalizer(
         &self,
         _: &ProviderSession,
-        _: InitializeOutcomeMint,
+
     ) -> BoxFuture<'_, ProviderResult<Box<dyn ProviderNormalizer>>> {
         Box::pin(async { Ok(Box::new(NoopNormalizer) as Box<dyn ProviderNormalizer>) })
     }
     fn schema_witness(&self) -> ValidatedProviderSchemaWitness {
         ValidatedProviderSchemaWitness::new(
             self.schemas(),
-            Default::default(),
             Default::default(),
             vec![],
         )

@@ -989,10 +989,6 @@ impl CarinaProvider for MockProcessProvider {
         .collect()
     }
 
-    fn reference_forms(&self) -> carina_core::schema::ReferenceForms {
-        BTreeMap::new()
-    }
-
     fn assignability_edges(&self) -> Vec<carina_plugin_sdk::core::schema::AssignabilityEdge> {
         Vec::new()
     }
@@ -1001,10 +997,6 @@ impl CarinaProvider for MockProcessProvider {
         let attributes = std::collections::BTreeMap::from([
             ("__mock_function_log__".into(), CoreAttributeType::string()),
             ("__mock_function_fail__".into(), CoreAttributeType::bool()),
-            (
-                "__mock_reference_scope_region__".into(),
-                CoreAttributeType::string(),
-            ),
             (
                 "__mock_validate_config_cause__".into(),
                 CoreAttributeType::string(),
@@ -1073,10 +1065,7 @@ impl CarinaProvider for MockProcessProvider {
         Ok(())
     }
 
-    fn initialize(
-        &mut self,
-        attrs: &BTreeMap<String, Value>,
-    ) -> Result<ReferenceScope, ProviderError> {
+    fn initialize(&mut self, attrs: &BTreeMap<String, Value>) -> Result<(), ProviderError> {
         self.function_behavior.function_fail =
             matches!(attrs.get("__mock_function_fail__"), Some(Value::Bool(true)));
         self.function_behavior.observations.operation_log = match attrs.get("__mock_function_log__")
@@ -1106,14 +1095,7 @@ impl CarinaProvider for MockProcessProvider {
                 "intentional mock initialization failure",
             ));
         }
-        match attrs.get("__mock_reference_scope_region__") {
-            Some(Value::String(region)) => {
-                ReferenceScope::available("mock", region.clone(), "test-account").map_err(|error| {
-                    ProviderError::from_diagnostic(ProviderErrorKind::InvalidInput, error)
-                })
-            }
-            Some(_) | None => Ok(ReferenceScope::Unavailable),
-        }
+        Ok(())
     }
 
     fn resolve_references(
@@ -2284,17 +2266,13 @@ mod configuration_tests {
         // unique_values is the deliberate schema-only host uniqueness fixture;
         // every other setting below is consumed by the guest.
         assert!(schema.parts().contains_key("unique_values"));
-        assert_eq!(schema.parts().len(), 12);
+        assert_eq!(schema.parts().len(), 11);
         for (key, value) in [
             (
                 "__mock_function_log__",
                 ConcreteValue::String("functions.log".into()),
             ),
             ("__mock_function_fail__", ConcreteValue::Bool(true)),
-            (
-                "__mock_reference_scope_region__",
-                ConcreteValue::String("region".into()),
-            ),
             (
                 "__mock_validate_config_cause__",
                 ConcreteValue::String("cause".into()),

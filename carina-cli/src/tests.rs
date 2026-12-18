@@ -95,8 +95,8 @@ fn absolute_binding(spelling: &str) -> carina_core::resource::AbsoluteBindingAdd
 }
 
 #[test]
-fn saved_plan_version_is_54_for_current_state() {
-    assert_eq!(PlanFile::CURRENT_VERSION, 54);
+fn saved_plan_version_is_55_for_current_state() {
+    assert_eq!(PlanFile::CURRENT_VERSION, 55);
 }
 
 #[test]
@@ -188,25 +188,21 @@ impl ProviderFactory for EvidenceTestFactory {
     fn create_provider(
         &self,
         _config: &carina_core::provider::ProviderSession,
-        _initialize_outcome: carina_core::provider::InitializeOutcomeMint,
-    ) -> BoxFuture<'_, ProviderResult<carina_core::provider::ProviderInitialization>> {
+    ) -> BoxFuture<'_, ProviderResult<Box<dyn carina_core::provider::Provider>>> {
         Box::pin(async {
-            Ok(
-                carina_core::provider::InitializeOutcome::unavailable().with_provider(Box::new(
-                    carina_provider_mock::ConfiguredBuiltinMock::new(
-                        carina_provider_mock::MockBehavior::default(),
-                        carina_provider_mock::MockScope::memory(),
-                    )
-                    .create_provider(),
-                )),
-            )
+            Ok(Box::new(
+                carina_provider_mock::ConfiguredBuiltinMock::new(
+                    carina_provider_mock::MockBehavior::default(),
+                    carina_provider_mock::MockScope::memory(),
+                )
+                .create_provider(),
+            ) as Box<dyn carina_core::provider::Provider>)
         })
     }
 
     fn schema_witness(&self) -> carina_core::schema::ValidatedProviderSchemaWitness {
         carina_core::schema::ValidatedProviderSchemaWitness::new(
             self.schemas(),
-            Default::default(),
             Default::default(),
             Vec::new(),
         )
@@ -2117,105 +2113,6 @@ async fn detect_drift_ignores_top_level_attribute_added_after_plan() {
     )
     .await
     .expect("ignored added attribute drift check succeeds");
-
-    assert_eq!(result.drift_messages(), None);
-}
-
-#[tokio::test]
-async fn detect_drift_accepts_reference_form_equivalent_name_and_local_arn() {
-    let color_mode = crate::output_style::ColorMode::Plain;
-    use carina_core::provider::{ProviderRouter, ReferenceScope};
-    use carina_core::schema::{
-        ReferenceForm, ReferenceForms, ReferenceTemplate, TypeIdentity, ValidatedConfigSchema,
-        ValidatedProviderSchemaWitness,
-    };
-
-    let identity = TypeIdentity::new(Some("aws"), ["lambda", "Function"], "Name");
-    let schema = PatternResourceSchema::new("lambda.Permission").attribute(
-        PatternAttributeSchema::optional(
-            "function_name",
-            PatternAttributeType::refined_string(Some(identity.clone()), None, None, None),
-        )
-        .build(),
-    );
-    let forms = ReferenceForms::from([(
-        identity,
-        ReferenceForm::Template {
-            long: ReferenceTemplate::new(
-                "arn:{partition}:lambda:{region}:{account}:function:{name}",
-            )
-            .expect("valid reference template"),
-        },
-    )]);
-    let witness = ValidatedProviderSchemaWitness::new(
-        vec![schema.validate().expect("valid schema")],
-        ValidatedConfigSchema::default(),
-        forms,
-        Vec::new(),
-    )
-    .expect("valid provider schema witness");
-    let mut schemas = SchemaRegistry::new();
-    schemas
-        .insert_provider_witness("aws", &witness)
-        .expect("fixture owner has one validated witness");
-
-    let resource = Resource::with_provider("aws", "lambda.Permission", "invoke", None);
-    let id = resource.id.clone();
-    let identifier = "permission-id";
-    let planned = State::<carina_core::resource::NoPlaceholder>::existing(
-        id.clone(),
-        HashMap::from([(
-            "function_name".to_string(),
-            Value::Concrete(ConcreteValue::String("processor".into())),
-        )]),
-    )
-    .with_identifier(identifier);
-    let actual = State::<carina_core::resource::NoPlaceholder>::existing(
-        id.clone(),
-        HashMap::from([(
-            "function_name".to_string(),
-            Value::Concrete(ConcreteValue::String(
-                "arn:aws:lambda:us-east-1:123456789012:function:processor".into(),
-            )),
-        )]),
-    )
-    .with_identifier(identifier);
-    let mut provider = ProviderRouter::new();
-    provider.add_provider(
-        "aws".to_string(),
-        crate::provider_text_fixtures::initialized_with_scope(
-            Box::new(TestProvider::with_read_state(&id, identifier, actual)),
-            ReferenceScope::available("aws", "us-east-1", "123456789012")
-                .expect("fixture scope is valid"),
-        ),
-    );
-
-    let result = crate::commands::apply::detect_drift(
-        color_mode,
-        &[resolved_inner(resource)],
-        &Plan::new(),
-        &[ReloadedCurrentStateEntry::managed(
-            id.clone(),
-            planned.clone(),
-        )],
-        &carina_state::PreparedRows::from_snapshots(
-            [(
-                carina_core::resource::ResolvedResourceId::new(id),
-                Current::from_state(planned),
-            )],
-            &carina_state::ResolvedRemovedClaims::resolve(&[], None),
-        )
-        .refreshable,
-        &MovedOrigins::from_plan(&Plan::new()),
-        &provider,
-        &provider,
-        None,
-        &crate::test_support::observation_authority_for_test(None),
-        &schemas,
-        ApplyTarget::Project(std::path::Path::new(".")),
-    )
-    .await
-    .expect("reference-equivalent drift check succeeds");
 
     assert_eq!(result.drift_messages(), None);
 }
@@ -5054,7 +4951,7 @@ fn recorded_builtin_only_plan_round_trips_with_current_top_level_keys() {
         "persisted_directive_changes",
         "provider_artifacts",
         "provider_configs",
-        "provider_scopes",
+        "provider_instances",
         "schema_fingerprints",
         "sorted_explicit_destroy_dependencies",
         "sorted_resources",
@@ -5126,7 +5023,7 @@ fn recorded_builtin_only_plan_round_trips_with_current_top_level_keys() {
             "persisted_directive_changes",
             "schema_fingerprints",
             "provider_artifacts",
-            "provider_scopes",
+            "provider_instances",
         ]
     );
 

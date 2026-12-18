@@ -7,7 +7,7 @@ use carina_core::provider::{
     ProviderReadyDataSource, ReadOutcome, ReadRequest, ResumeCreateRequest, ResumeFailure,
     ResumeOutcome, Sent, UpdateOutcome, UpdateRequest,
 };
-use carina_core::provider::{BoxFuture, ProviderFactory, ProviderInitialization, ProviderResult};
+use carina_core::provider::{BoxFuture, ProviderFactory, ProviderResult};
 use carina_core::resource::{ConcreteValue, ProviderResource, ResourceId, State, Value};
 use carina_core::schema::{
     AttributeSchema, AttributeType, PatternMatch, PatternSpec, ResourceSchema, StructField,
@@ -34,8 +34,7 @@ impl ProviderFactory for InfraFactory {
     fn create_provider(
         &self,
         _: &carina_core::provider::ProviderSession,
-        _: carina_core::provider::InitializeOutcomeMint,
-    ) -> BoxFuture<'_, ProviderResult<ProviderInitialization>> {
+    ) -> BoxFuture<'_, ProviderResult<Box<dyn Provider>>> {
         Box::pin(async {
             unreachable!(
                 "these fixtures use the planner and preparation gate without cloud dispatch"
@@ -45,7 +44,6 @@ impl ProviderFactory for InfraFactory {
     fn schema_witness(&self) -> carina_core::schema::ValidatedProviderSchemaWitness {
         carina_core::schema::ValidatedProviderSchemaWitness::new(
             self.schemas(),
-            Default::default(),
             Default::default(),
             Vec::new(),
         )
@@ -199,18 +197,13 @@ impl ProviderFactory for RuntimeInfraFactory {
     fn create_provider(
         &self,
         _: &carina_core::provider::ProviderSession,
-        _: carina_core::provider::InitializeOutcomeMint,
-    ) -> BoxFuture<'_, ProviderResult<ProviderInitialization>> {
+    ) -> BoxFuture<'_, ProviderResult<Box<dyn Provider>>> {
         Box::pin(async move {
-            Ok(
-                carina_core::provider::InitializeOutcome::unavailable().with_provider(Box::new(
-                    OutputProvider {
-                        name: self.name,
-                        output: self.output.clone(),
-                        creates: self.creates.clone(),
-                    },
-                )),
-            )
+            Ok(Box::new(OutputProvider {
+                name: self.name,
+                output: self.output.clone(),
+                creates: self.creates.clone(),
+            }) as Box<dyn carina_core::provider::Provider>)
         })
     }
 }

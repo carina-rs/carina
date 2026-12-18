@@ -23,7 +23,6 @@ fn tp17_reference_proof_requires_identity_length_pattern_and_member_evidence() {
     let witness = ValidatedProviderSchemaWitness::new(
         vec![schema],
         Default::default(),
-        Default::default(),
         vec![AssignabilityEdge::new(other, id.clone()).unwrap()],
     )
     .unwrap();
@@ -167,7 +166,6 @@ fn static_evidence_does_not_prove_provider_validator_widening() {
             .unwrap();
         let witness = ValidatedProviderSchemaWitness::new(
             vec![schema],
-            Default::default(),
             Default::default(),
             vec![AssignabilityEdge::new(from.clone(), to.clone()).unwrap()],
         )

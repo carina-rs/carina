@@ -1,7 +1,7 @@
 use carina_core::protocol_convert::protocol_to_provider_schema_witness;
 use carina_core::schema::{
     AttributeSchema, AttributeType, InputPath, InputPredicate, InputRule, InputRuleCode,
-    ReferenceForms, ResourceSchema, ValidatedConfigSchema, ValidatedProviderSchemaWitness,
+    ResourceSchema, ValidatedConfigSchema, ValidatedProviderSchemaWitness,
 };
 use carina_plugin_sdk::provider_schema_to_json;
 
@@ -21,7 +21,6 @@ fn guest_schema_projection_preserves_empty_and_nonempty_creation_declarations() 
     let witness = ValidatedProviderSchemaWitness::new(
         vec![constrained, empty],
         ValidatedConfigSchema::default(),
-        ReferenceForms::new(),
         vec![],
     )
     .unwrap();
@@ -63,13 +62,8 @@ fn guest_schema_projection_preserves_every_write_map_key_scope() {
         ))
         .validate()
         .unwrap();
-    let witness = ValidatedProviderSchemaWitness::new(
-        vec![schema],
-        Default::default(),
-        Default::default(),
-        vec![],
-    )
-    .unwrap();
+    let witness =
+        ValidatedProviderSchemaWitness::new(vec![schema], Default::default(), vec![]).unwrap();
     let json = provider_schema_to_json(&witness).unwrap();
     let wire: serde_json::Value = serde_json::from_str(&json).unwrap();
     assert_eq!(

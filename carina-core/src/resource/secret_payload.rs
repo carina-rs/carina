@@ -860,7 +860,6 @@ mod tests {
         let witness = crate::schema::ValidatedProviderSchemaWitness::new_with_functions(
             Vec::new(),
             Default::default(),
-            Default::default(),
             Vec::new(),
             vec![crate::schema::FunctionDeclaration::new(
                 "kms.decrypt",
@@ -971,7 +970,6 @@ mod tests {
         );
         let witness = crate::schema::ValidatedProviderSchemaWitness::new_with_functions(
             Vec::new(),
-            Default::default(),
             Default::default(),
             Vec::new(),
             vec![crate::schema::FunctionDeclaration::new(

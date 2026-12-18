@@ -92,8 +92,7 @@ impl ProviderFactory for SnapshotSchemaFactory {
     fn create_provider(
         &self,
         _config: &carina_core::provider::ProviderSession,
-        _initialize_outcome: carina_core::provider::InitializeOutcomeMint,
-    ) -> BoxFuture<'_, ProviderResult<carina_core::provider::ProviderInitialization>> {
+    ) -> BoxFuture<'_, ProviderResult<Box<dyn carina_core::provider::Provider>>> {
         unimplemented!("snapshot tests do not construct providers")
     }
 
@@ -101,7 +100,6 @@ impl ProviderFactory for SnapshotSchemaFactory {
         carina_core::schema::ValidatedProviderSchemaWitness::new(
             self.schemas(),
             ValidatedConfigSchema::default(),
-            Default::default(),
             Vec::new(),
         )
         .unwrap()

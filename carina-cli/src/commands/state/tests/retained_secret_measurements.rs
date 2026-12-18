@@ -1,8 +1,8 @@
 //! Public desired values use the same final preparation for refresh and plan.
 use super::*;
 use carina_core::provider::{
-    CanonicalProviderConfigAttributes, InitializeOutcome, InitializeOutcomeMint, ProviderFactory,
-    ProviderInitialization, ProviderSession, ProviderValidationInputs,
+    CanonicalProviderConfigAttributes, Provider, ProviderFactory, ProviderSession,
+    ProviderValidationInputs,
 };
 use carina_core::schema::{ValidatedProviderSchemaWitness, ValidatedResourceSchema};
 use carina_core::value::PersistedValue;
@@ -31,13 +31,7 @@ impl ProviderFactory for MeasurementFactory {
         Ok(())
     }
     fn schema_witness(&self) -> ValidatedProviderSchemaWitness {
-        ValidatedProviderSchemaWitness::new(
-            self.schemas(),
-            Default::default(),
-            Default::default(),
-            vec![],
-        )
-        .unwrap()
+        ValidatedProviderSchemaWitness::new(self.schemas(), Default::default(), vec![]).unwrap()
     }
     fn schemas(&self) -> Vec<ValidatedResourceSchema> {
         vec![self.schema.clone()]
@@ -45,17 +39,13 @@ impl ProviderFactory for MeasurementFactory {
     fn create_provider(
         &self,
         _: &ProviderSession,
-        _: InitializeOutcomeMint,
-    ) -> BoxFuture<'_, ProviderResult<ProviderInitialization>> {
+    ) -> BoxFuture<'_, ProviderResult<Box<dyn Provider>>> {
         let provider = Arc::clone(&self.provider);
-        Box::pin(
-            async move { Ok(InitializeOutcome::unavailable().with_provider(Box::new(provider))) },
-        )
+        Box::pin(async move { Ok(Box::new(provider) as Box<dyn carina_core::provider::Provider>) })
     }
     fn create_normalizer(
         &self,
         _: &ProviderSession,
-        _: InitializeOutcomeMint,
     ) -> BoxFuture<'_, ProviderResult<Box<dyn ProviderNormalizer>>> {
         let normalizer = MeasurementNormalizer {
             provider: Arc::clone(&self.provider),

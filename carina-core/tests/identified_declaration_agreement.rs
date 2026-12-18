@@ -1,9 +1,8 @@
 use std::collections::BTreeMap;
 
 use carina_core::schema::{
-    AttributeSchema, AttributeType, IdentifiedDeclarationKind, PatternMatch, PatternSpec,
-    ProviderSchemaValidationError, ReferenceForm, ReferenceTemplate, ResourceSchema, TypeIdentity,
-    ValidatedConfigSchema, ValidatedProviderSchemaWitness,
+    AttributeSchema, AttributeType, PatternMatch, PatternSpec, ProviderSchemaValidationError,
+    ResourceSchema, TypeIdentity, ValidatedConfigSchema, ValidatedProviderSchemaWitness,
 };
 
 fn enum_x() -> AttributeType {
@@ -71,14 +70,14 @@ fn enum_occurrence_does_not_mask_aggregate_scalar_agreement() {
         ValidatedConfigSchema::validate(BTreeMap::from([("value".into(), string_x("[A-Z]+"))]))
             .unwrap();
     assert!(matches!(
-        ValidatedProviderSchemaWitness::new(resources, config, BTreeMap::new(), vec![]),
+        ValidatedProviderSchemaWitness::new(resources, config, vec![]),
         Err(ProviderSchemaValidationError::ConflictingIdentityDeclarations { identity })
             if identity == TypeIdentity::bare("X")
     ));
 }
 
 #[test]
-fn enum_reference_mixing_defers_reference_form_checks_to_aggregate_admission() {
+fn enum_reference_mixing_is_admitted_without_assignability_edges() {
     let identity = TypeIdentity::bare("X");
     let config = ValidatedConfigSchema::validate(BTreeMap::from([
         ("enum".into(), enum_x()),
@@ -88,23 +87,7 @@ fn enum_reference_mixing_defers_reference_form_checks_to_aggregate_admission() {
         ),
     ]))
     .unwrap();
-    assert!(
-        ValidatedProviderSchemaWitness::new(vec![], config.clone(), BTreeMap::new(), vec![])
-            .is_ok()
-    );
-    let forms = BTreeMap::from([(
-        identity.clone(),
-        ReferenceForm::Template {
-            long: ReferenceTemplate::new("prefix/{name}").unwrap(),
-        },
-    )]);
-    assert!(matches!(
-        ValidatedProviderSchemaWitness::new(vec![], config, forms, vec![]),
-        Err(ProviderSchemaValidationError::NonStringReferenceForm {
-            identity: rejected,
-            declaration: IdentifiedDeclarationKind::Enum,
-        }) if rejected == identity
-    ));
+    assert!(ValidatedProviderSchemaWitness::new(vec![], config.clone(), vec![]).is_ok());
 }
 
 #[test]
@@ -131,13 +114,8 @@ fn issue_4384_mixed_string_reference_declarations_of_one_identity_stay_assignabl
         )
         .validate()
         .unwrap();
-    let witness = ValidatedProviderSchemaWitness::new(
-        vec![resource],
-        Default::default(),
-        Default::default(),
-        vec![],
-    )
-    .unwrap();
+    let witness =
+        ValidatedProviderSchemaWitness::new(vec![resource], Default::default(), vec![]).unwrap();
     let mut registry = SchemaRegistry::new();
     registry.insert_provider_witness("mock", &witness).unwrap();
     let loaded = carina_core::provider::loaded_provider_snapshot_from_factories(

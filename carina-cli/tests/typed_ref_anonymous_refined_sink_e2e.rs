@@ -62,25 +62,19 @@ impl ProviderFactory for TypedRefMockFactory {
     fn create_provider(
         &self,
         _: &carina_core::provider::ProviderSession,
-        _: carina_core::provider::InitializeOutcomeMint,
-    ) -> BoxFuture<'_, ProviderResult<carina_core::provider::ProviderInitialization>> {
+    ) -> BoxFuture<'_, ProviderResult<Box<dyn carina_core::provider::Provider>>> {
         Box::pin(async {
-            Ok(
-                carina_core::provider::InitializeOutcome::unavailable().with_provider(Box::new(
-                    OutputMock {
-                        output: Value::Concrete(ConcreteValue::String("good-value".into())),
-                        port: 80,
-                        creates: Mutex::new(Vec::new()),
-                    },
-                )),
-            )
+            Ok(Box::new(OutputMock {
+                output: Value::Concrete(ConcreteValue::String("good-value".into())),
+                port: 80,
+                creates: Mutex::new(Vec::new()),
+            }) as Box<dyn carina_core::provider::Provider>)
         })
     }
 
     fn schema_witness(&self) -> carina_core::schema::ValidatedProviderSchemaWitness {
         carina_core::schema::ValidatedProviderSchemaWitness::new(
             self.schemas(),
-            Default::default(),
             Default::default(),
             Vec::new(),
         )

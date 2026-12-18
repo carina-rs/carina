@@ -38,7 +38,6 @@ impl ProviderFactory for NativeConfigErrorFactory {
                 ],
             ))
             .unwrap(),
-            Default::default(),
             Vec::new(),
         )
         .unwrap()
@@ -46,8 +45,7 @@ impl ProviderFactory for NativeConfigErrorFactory {
     fn create_provider(
         &self,
         _: &ProviderSession,
-        _: InitializeOutcomeMint,
-    ) -> BoxFuture<'_, ProviderResult<ProviderInitialization>> {
+    ) -> BoxFuture<'_, ProviderResult<Box<dyn Provider>>> {
         unreachable!("failed configuration must not initialize a provider")
     }
 }

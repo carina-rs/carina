@@ -30,10 +30,9 @@ impl ProviderFactory for SchemaFixtureFactory {
     fn create_provider(
         &self,
         _config: &crate::provider::ProviderSession,
-        _initialize_outcome: crate::provider::InitializeOutcomeMint,
     ) -> crate::provider::BoxFuture<
         '_,
-        crate::provider::ProviderResult<crate::provider::ProviderInitialization>,
+        crate::provider::ProviderResult<Box<dyn crate::provider::Provider>>,
     > {
         unimplemented!("schema fixture factories do not construct providers")
     }
@@ -41,7 +40,6 @@ impl ProviderFactory for SchemaFixtureFactory {
     fn schema_witness(&self) -> crate::schema::ValidatedProviderSchemaWitness {
         crate::schema::ValidatedProviderSchemaWitness::new(
             self.schemas(),
-            Default::default(),
             Default::default(),
             Vec::new(),
         )

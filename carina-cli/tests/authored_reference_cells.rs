@@ -12,7 +12,7 @@
 //! of #4400 changes those outcomes ON PURPOSE. An unexplained accept/reject
 //! change is a regression, not a refresh. Only the temporary directory prefix
 //! is normalized; panics always fail. The remaining excluded probe is documented.
-use carina_core::provider::{BoxFuture, ProviderFactory, ProviderInitialization, ProviderResult};
+use carina_core::provider::{BoxFuture, Provider, ProviderFactory, ProviderResult};
 use carina_core::schema::{
     AttributeSchema, AttributeType as T, ResourceSchema, StringIdentityLayer,
     StringMemberConstraints, StructField, TypeError, TypeIdentity, ValidatedResourceSchema,
@@ -105,14 +105,12 @@ impl ProviderFactory for Factory {
     fn create_provider(
         &self,
         _: &carina_core::provider::ProviderSession,
-        _: carina_core::provider::InitializeOutcomeMint,
-    ) -> BoxFuture<'_, ProviderResult<ProviderInitialization>> {
+    ) -> BoxFuture<'_, ProviderResult<Box<dyn Provider>>> {
         Box::pin(async { panic!("Cell measurement must never initialize a provider") })
     }
     fn schema_witness(&self) -> carina_core::schema::ValidatedProviderSchemaWitness {
         carina_core::schema::ValidatedProviderSchemaWitness::new(
             self.schemas(),
-            Default::default(),
             Default::default(),
             vec![],
         )

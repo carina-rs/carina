@@ -200,8 +200,8 @@ mod fixture {
     // Factory schemas must stay in sync with carina-core/tests/support/refined_annotations.rs.
     use crate::{
         provider::{
-            BoxFuture, CanonicalProviderConfigAttributes, InitializeOutcomeMint,
-            LoadedProviderSnapshot, ProviderFactory, ProviderInitialization, ProviderResult,
+            BoxFuture, CanonicalProviderConfigAttributes, LoadedProviderSnapshot, Provider,
+            ProviderFactory, ProviderResult,
         },
         schema::{
             AttributeSchema, AttributeType, PatternMatch, PatternSpec, ResourceSchema,
@@ -230,8 +230,7 @@ mod fixture {
         fn create_provider(
             &self,
             _: &crate::provider::ProviderSession,
-            _: InitializeOutcomeMint,
-        ) -> BoxFuture<'_, ProviderResult<ProviderInitialization>> {
+        ) -> BoxFuture<'_, ProviderResult<Box<dyn Provider>>> {
             Box::pin(async { panic!("schema-only fixture") })
         }
         fn schemas(&self) -> Vec<ValidatedResourceSchema> {
@@ -315,13 +314,7 @@ mod fixture {
             ]
         }
         fn schema_witness(&self) -> ValidatedProviderSchemaWitness {
-            ValidatedProviderSchemaWitness::new(
-                self.schemas(),
-                Default::default(),
-                Default::default(),
-                vec![],
-            )
-            .unwrap()
+            ValidatedProviderSchemaWitness::new(self.schemas(), Default::default(), vec![]).unwrap()
         }
     }
 

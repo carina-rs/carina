@@ -578,9 +578,7 @@ mod tests {
             first.declaration_fingerprint(),
             second.declaration_fingerprint()
         );
-        assert!(
-            ValidatedProviderSchemaWitness::new(vec![], schema, BTreeMap::new(), vec![]).is_ok()
-        );
+        assert!(ValidatedProviderSchemaWitness::new(vec![], schema, vec![]).is_ok());
     }
 
     #[test]
@@ -604,7 +602,7 @@ mod tests {
         let config =
             ValidatedConfigSchema::validate(BTreeMap::from([("value".into(), different)])).unwrap();
         assert!(matches!(
-            ValidatedProviderSchemaWitness::new(vec![resource], config, BTreeMap::new(), vec![]),
+            ValidatedProviderSchemaWitness::new(vec![resource], config, vec![]),
             Err(ProviderSchemaValidationError::ConflictingIdentityDeclarations { .. })
         ));
     }
@@ -627,7 +625,7 @@ mod tests {
             .unwrap();
         let config =
             ValidatedConfigSchema::validate(BTreeMap::from([("key".into(), config_type)])).unwrap();
-        ValidatedProviderSchemaWitness::new(vec![resource], config, BTreeMap::new(), vec![])
+        ValidatedProviderSchemaWitness::new(vec![resource], config, vec![])
     }
 
     #[test]

@@ -14,12 +14,12 @@ use super::{
     CompiledAttributeType as AttributeType, CompiledResourceSchema as ResourceSchema,
     CompiledStructField as StructField, DslTransform, FieldGroup, FieldGroupKind, IdentityMode,
     InputCondition, InputLiteral, InputMode, InputPredicate, InputRule, InputRuleParts,
-    InputRuleScope, InputRuleTarget, OwnerBoundResourceSchema, ReferenceForm, ReferenceForms,
-    ResourceValidation, SchemaKind, TypeIdentity, UniqueNameSpec, ValidatorType,
+    InputRuleScope, InputRuleTarget, OwnerBoundResourceSchema, ResourceValidation, SchemaKind,
+    TypeIdentity, UniqueNameSpec, ValidatorType,
 };
 use crate::resource::Value;
 
-const ENCODING_VERSION: &str = "carina-resource-schema-semantic-v13";
+const ENCODING_VERSION: &str = "carina-resource-schema-semantic-v14";
 
 #[derive(Default)]
 struct CanonicalEncoder {
@@ -103,11 +103,7 @@ impl ResourceSchema {
     /// all declarative validator inputs and refinements are encoded normally.
     #[cfg(test)]
     pub(crate) fn semantic_fingerprint(&self) -> String {
-        hex::encode(Sha256::digest(semantic_encoding(
-            self,
-            &ReferenceForms::new(),
-            &[],
-        )))
+        hex::encode(Sha256::digest(semantic_encoding(self, &[])))
     }
 }
 
@@ -126,11 +122,10 @@ impl AttributeType {
 }
 
 impl OwnerBoundResourceSchema<'_> {
-    /// SHA-256 of resource semantics, owner reference forms, and declared edges.
+    /// SHA-256 of resource semantics and declared edges.
     pub fn semantic_fingerprint(self) -> String {
         hex::encode(Sha256::digest(semantic_encoding(
             self.schema().as_schema(),
-            self.reference_forms(),
             self.assignability_edges(),
         )))
     }
@@ -138,13 +133,11 @@ impl OwnerBoundResourceSchema<'_> {
 
 fn semantic_encoding(
     schema: &ResourceSchema,
-    reference_forms: &ReferenceForms,
     assignability_edges: &[AssignabilityEdge],
 ) -> Vec<u8> {
     let mut encoder = CanonicalEncoder::default();
     encoder.string(ENCODING_VERSION);
     encode_resource_schema(&mut encoder, schema);
-    encode_reference_forms(&mut encoder, reference_forms);
     encode_assignability_edges(&mut encoder, assignability_edges);
     encoder.finish()
 }
@@ -157,19 +150,6 @@ fn encode_assignability_edges(encoder: &mut CanonicalEncoder, edges: &[Assignabi
         let (source, sink) = edge.parts();
         encode_type_identity(encoder, source);
         encode_type_identity(encoder, sink);
-    }
-}
-
-fn encode_reference_forms(encoder: &mut CanonicalEncoder, forms: &ReferenceForms) {
-    encoder.usize(forms.len());
-    for (identity, form) in forms {
-        encode_type_identity(encoder, identity);
-        match form {
-            ReferenceForm::Template { long } => {
-                encoder.tag(0);
-                encoder.string(long.as_str());
-            }
-        }
     }
 }
 
@@ -832,7 +812,6 @@ mod tests {
     use crate::schema::{PatternAttributeSchema, PatternAttributeType, PatternResourceSchema};
 
     use super::*;
-    use crate::schema::ReferenceTemplate;
 
     fn attribute_type_encoding(attribute_type: AttributeType) -> Vec<u8> {
         let mut encoder = CanonicalEncoder::default();
@@ -927,54 +906,6 @@ mod tests {
         assert_ne!(bounded, different_min);
     }
 
-    #[test]
-    fn owner_reference_forms_change_the_resource_fingerprint() {
-        let identity = TypeIdentity::new(Some("aws"), ["lambda", "Function"], "Name");
-        let schema = PatternResourceSchema::new("aws.lambda.Function")
-            .attribute(
-                PatternAttributeSchema::optional(
-                    "name",
-                    PatternAttributeType::refined_string(Some(identity.clone()), None, None, None),
-                )
-                .build(),
-            )
-            .validate()
-            .unwrap();
-        let empty = ReferenceForms::new();
-        let first = ReferenceForms::from([(
-            identity.clone(),
-            ReferenceForm::Template {
-                long: ReferenceTemplate::new(
-                    "arn:{partition}:lambda:{region}:{account}:function:{name}",
-                )
-                .unwrap(),
-            },
-        )]);
-        let changed = ReferenceForms::from([(
-            identity,
-            ReferenceForm::Template {
-                long: ReferenceTemplate::new(
-                    "arn:{partition}:lambda:{region}:{account}:function-alias:{name}",
-                )
-                .unwrap(),
-            },
-        )]);
-
-        let owner = crate::parser::SchemaTypeOwner::Provider("aws".into());
-        let without =
-            OwnerBoundResourceSchema::new(&owner, &schema, &empty, &[]).semantic_fingerprint();
-        let with =
-            OwnerBoundResourceSchema::new(&owner, &schema, &first, &[]).semantic_fingerprint();
-        let changed =
-            OwnerBoundResourceSchema::new(&owner, &schema, &changed, &[]).semantic_fingerprint();
-
-        assert_ne!(without, with, "adding a form must change the fingerprint");
-        assert_ne!(with, changed, "changing a form must change the fingerprint");
-        assert_ne!(
-            without, changed,
-            "removing a form must change the fingerprint"
-        );
-    }
     #[test]
     fn creation_fingerprints_encode_every_payload_and_ignore_rule_order() {
         use super::super::{
@@ -1192,37 +1123,44 @@ mod conditional_input_rule_tests {
     }
 
     #[test]
-    fn existing_input_rule_schema_fingerprints_remain_v13() {
+    fn existing_input_rule_schema_fingerprints_remain_v14() {
         assert_eq!(
             super::ENCODING_VERSION,
-            "carina-resource-schema-semantic-v13"
+            "carina-resource-schema-semantic-v14"
         );
-        // Pin the current v13 encoding, including the old predicate tags. A
+        // Pin the current v14 encoding, including the existing predicate tags. A
         // new Secret tag must not renumber or otherwise rewrite existing ones.
-        for (predicate, expected) in [
+        let cases = [
             (
                 None,
-                "b0e4f22fdc9d06fa6e47e1b8e0e13ff7e07f8112b391307297318e950b01ca10",
+                "79da4a187718031ea1e593fb8f30c3d434614e44a0d65eef4d6d90bba63b8596",
             ),
             (
                 Some(InputPredicate::Present),
-                "483093174bd8f05a8eadf6898b4f04c659c0f4ff4f1e9d7f29efff4d5ebaa5c4",
+                "d51c2d48d00e776d15c4006ecc7e8b5341a42a438a7580369a91fb99886bb92b",
             ),
             (
                 Some(InputPredicate::Absent),
-                "ed8eecef7faff6b1f723608362ae3f64e022ef209845c1f754f67f2205379e5c",
+                "011f2fd054b6dd6b978c55e6999bfae67dc8f751282ab388393ce210a5093e3b",
             ),
             (
                 Some(InputPredicate::Equals(InputLiteral::String("x".into()))),
-                "dc4752b1461ba8f5064d9bc13a962bf7187126bdbf04f7c6e1b1ca4e9cecca70",
+                "fded380a58887399498ad26e16a4089684bad2796bfa73fc4ed2f453a5a09986",
             ),
             (
                 Some(InputPredicate::NotIpv4),
-                "d6c20689f375df31d08af48fa0be57c048075c7753f51c91ec34adad3fecc500",
+                "f3595438409113e389cd9b809a994f533bea50c898a349a782ce3f9834634fe1",
             ),
-        ] {
-            assert_eq!(secret_fingerprint_fixture(predicate), expected);
-        }
+        ];
+        let actual: Vec<_> = cases
+            .iter()
+            .map(|(predicate, _expected)| secret_fingerprint_fixture(predicate.clone()))
+            .collect();
+        let expected: Vec<_> = cases
+            .iter()
+            .map(|(_predicate, expected)| *expected)
+            .collect();
+        assert_eq!(actual, expected);
     }
 
     #[test]

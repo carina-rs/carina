@@ -27,11 +27,11 @@ impl ProviderFactory for LateFactory {
     fn create_provider(
         &self,
         _: &ProviderSession,
-        _: InitializeOutcomeMint,
-    ) -> BoxFuture<'_, ProviderResult<ProviderInitialization>> {
+
+    ) -> BoxFuture<'_, ProviderResult<Box<dyn Provider>>> {
         let provider = LateProvider(self.0.clone());
         Box::pin(
-            async move { Ok(InitializeOutcome::unavailable().with_provider(Box::new(provider))) },
+            async move { Ok(Box::new(provider) as Box<dyn carina_core::provider::Provider>) },
         )
     }
 }

@@ -12,8 +12,8 @@ use crate::executor::{
 };
 use crate::parser::{ExpandedProviderConfig, ResolvedProviderConfigs};
 use crate::provider::{
-    BoxFuture, CanonicalProviderConfigAttributes, NoopNormalizer, ProviderFactory,
-    ProviderInitialization, ProviderResult,
+    BoxFuture, CanonicalProviderConfigAttributes, NoopNormalizer, Provider, ProviderFactory,
+    ProviderResult,
 };
 use crate::resource::{
     ConcreteValue, DataSource, ParsedIgnorePath, ParsedIgnorePathSegment, Resource, State, Value,
@@ -411,8 +411,7 @@ impl ProviderFactory for ConfigFactory {
     fn create_provider(
         &self,
         _: &crate::provider::ProviderSession,
-        _: crate::provider::InitializeOutcomeMint,
-    ) -> BoxFuture<'_, ProviderResult<ProviderInitialization>> {
+    ) -> BoxFuture<'_, ProviderResult<Box<dyn Provider>>> {
         panic!("invalid configuration must not initialize a provider")
     }
     fn schemas(&self) -> Vec<ValidatedResourceSchema> {
@@ -426,7 +425,6 @@ impl ProviderFactory for ConfigFactory {
                 crate::schema::AttributeType::map(crate::schema::AttributeType::duration()),
             )]))
             .unwrap(),
-            Default::default(),
             Vec::new(),
         )
         .unwrap()

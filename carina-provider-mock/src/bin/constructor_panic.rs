@@ -34,9 +34,6 @@ mod fixture {
         fn schemas(&self) -> Vec<carina_core::schema::ValidatedResourceSchema> {
             vec![]
         }
-        fn reference_forms(&self) -> carina_core::schema::ReferenceForms {
-            BTreeMap::new()
-        }
         fn assignability_edges(&self) -> Vec<carina_core::schema::AssignabilityEdge> {
             vec![]
         }
@@ -46,11 +43,8 @@ mod fixture {
         fn provider_config_attribute_types(&self) -> carina_core::schema::ValidatedConfigSchema {
             carina_core::schema::ValidatedConfigSchema::validate(BTreeMap::new()).unwrap()
         }
-        fn initialize(
-            &mut self,
-            _attrs: &BTreeMap<String, Value>,
-        ) -> Result<ReferenceScope, ProviderError> {
-            Ok(ReferenceScope::Unavailable)
+        fn initialize(&mut self, _attrs: &BTreeMap<String, Value>) -> Result<(), ProviderError> {
+            Ok(())
         }
         fn read(
             &self,

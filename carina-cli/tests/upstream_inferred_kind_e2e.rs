@@ -35,7 +35,6 @@ impl ProviderFactory for CountingFactory {
         carina_core::schema::ValidatedProviderSchemaWitness::new(
             self.schemas(),
             Default::default(),
-            Default::default(),
             Vec::new(),
         )
         .unwrap()
@@ -50,17 +49,14 @@ impl ProviderFactory for CountingFactory {
     fn create_provider(
         &self,
         _: &ProviderSession,
-        _: InitializeOutcomeMint,
-    ) -> BoxFuture<'_, ProviderResult<ProviderInitialization>> {
+    ) -> BoxFuture<'_, ProviderResult<Box<dyn Provider>>> {
         self.0.fetch_add(1, Ordering::SeqCst);
         let provider = carina_provider_mock::ConfiguredBuiltinMock::new(
             Default::default(),
             carina_provider_mock::MockScope::memory(),
         )
         .create_provider();
-        Box::pin(
-            async move { Ok(InitializeOutcome::unavailable().with_provider(Box::new(provider))) },
-        )
+        Box::pin(async move { Ok(Box::new(provider) as Box<dyn carina_core::provider::Provider>) })
     }
 }
 

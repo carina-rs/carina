@@ -95,13 +95,13 @@ pub fn parse_resource_id_string(key: &str) -> carina_provider_protocol::types::R
 
 use carina_core::provider::ProviderError;
 use carina_core::schema::{
-    AssignabilityEdge, ReferenceForms, ValidatedConfigSchema, ValidatedProviderSchemaWitness,
+    AssignabilityEdge, ValidatedConfigSchema, ValidatedProviderSchemaWitness,
     ValidatedResourceSchema,
 };
 use carina_provider_protocol::types::{
     AppliedIdentifier, AppliedState, CompletionValue, CreateRequest, DeleteRequest, PersistedState,
-    PersistedValue, ProviderInfo, ReadOutcome, ReadRequest, ReferenceScope, Resource, ResourceId,
-    State, TypeIdentity, UpdateRequest, Value,
+    PersistedValue, ProviderInfo, ReadOutcome, ReadRequest, Resource, ResourceId, State,
+    TypeIdentity, UpdateRequest, Value,
 };
 use std::collections::{BTreeMap, HashMap};
 
@@ -248,12 +248,10 @@ impl ProviderSchemaCache {
     ) -> Result<Self, carina_core::schema::ProviderSchemaValidationError> {
         let resources = provider.schemas();
         let config = provider.provider_config_attribute_types();
-        let reference_forms = provider.reference_forms();
         let assignability_edges = provider.assignability_edges();
         let witness = ValidatedProviderSchemaWitness::new_with_functions(
             resources,
             config,
-            reference_forms,
             assignability_edges,
             provider.functions(),
         )?;
@@ -1301,11 +1299,6 @@ pub trait CarinaProvider {
         )))
     }
 
-    /// Return provider-wide reference forms keyed by refined String identity.
-    /// Resource schemas, config, and this table are admitted together before
-    /// any schema metadata is emitted.
-    fn reference_forms(&self) -> ReferenceForms;
-
     /// Return provider-wide directional identity edges. Return an explicit
     /// empty collection when no edges are declared. Both endpoints must be
     /// declared by this provider's resource or config schemas.
@@ -1370,16 +1363,13 @@ pub trait CarinaProvider {
     /// Called once before any CRUD operations.
     ///
     /// ```compile_fail,E0308
-    /// use carina_plugin_sdk::{CarinaProvider, types::{ReferenceScope, Value}};
+    /// use carina_plugin_sdk::{CarinaProvider, types::Value};
     /// use std::collections::BTreeMap;
     /// fn stringify(provider: &mut impl CarinaProvider, attrs: &BTreeMap<String, Value>) {
-    ///     let _: Result<ReferenceScope, String> = provider.initialize(attrs);
+    ///     let _: Result<(), String> = provider.initialize(attrs);
     /// }
     /// ```
-    fn initialize(
-        &mut self,
-        attrs: &BTreeMap<String, Value>,
-    ) -> Result<ReferenceScope, ProviderError>;
+    fn initialize(&mut self, attrs: &BTreeMap<String, Value>) -> Result<(), ProviderError>;
 
     /// Read current state of a resource.
     ///
@@ -1726,8 +1716,7 @@ mod tests {
     fn configuration_entry_points_accept_typed_provider_failures() {
         let mut provider = TestProvider::default();
         let validation: Result<(), ProviderError> = provider.validate_config(&BTreeMap::new());
-        let initialization: Result<ReferenceScope, ProviderError> =
-            provider.initialize(&BTreeMap::new());
+        let initialization: Result<(), ProviderError> = provider.initialize(&BTreeMap::new());
         assert!(validation.is_ok());
         assert!(initialization.is_ok());
         let error = ProviderError::api_error_caused_by(
@@ -1762,8 +1751,6 @@ mod tests {
     fn default_reference_resolver_rejects_every_unsupported_identity() {
         let provider = TestProvider {
             resources: Vec::new(),
-            forms: BTreeMap::new(),
-            reference_form_calls: Cell::new(0),
             ..Default::default()
         };
         let requests = ["First", "Second"]
@@ -1789,8 +1776,6 @@ mod tests {
     #[derive(Default)]
     struct TestProvider {
         resources: Vec<ValidatedResourceSchema>,
-        forms: carina_core::schema::ReferenceForms,
-        reference_form_calls: Cell<usize>,
         edges: Vec<carina_core::schema::AssignabilityEdge>,
         assignability_edge_calls: Cell<usize>,
         config_failure: Option<ProviderError>,
@@ -1818,12 +1803,6 @@ mod tests {
             ValidatedConfigSchema::default()
         }
 
-        fn reference_forms(&self) -> carina_core::schema::ReferenceForms {
-            self.reference_form_calls
-                .set(self.reference_form_calls.get() + 1);
-            self.forms.clone()
-        }
-
         fn assignability_edges(&self) -> Vec<carina_core::schema::AssignabilityEdge> {
             self.assignability_edge_calls
                 .set(self.assignability_edge_calls.get() + 1);
@@ -1834,13 +1813,8 @@ mod tests {
             self.config_failure.clone().map_or(Ok(()), Err)
         }
 
-        fn initialize(
-            &mut self,
-            _attrs: &BTreeMap<String, Value>,
-        ) -> Result<ReferenceScope, ProviderError> {
-            self.config_failure
-                .clone()
-                .map_or(Ok(ReferenceScope::Unavailable), Err)
+        fn initialize(&mut self, _attrs: &BTreeMap<String, Value>) -> Result<(), ProviderError> {
+            self.config_failure.clone().map_or(Ok(()), Err)
         }
 
         fn read(
@@ -2025,12 +1999,9 @@ mod tests {
             fn create_provider(
                 &self,
                 _: &carina_core::provider::ProviderSession,
-                _: carina_core::provider::InitializeOutcomeMint,
             ) -> carina_core::provider::BoxFuture<
                 '_,
-                carina_core::provider::ProviderResult<
-                    carina_core::provider::ProviderInitialization,
-                >,
+                carina_core::provider::ProviderResult<Box<dyn carina_core::provider::Provider>>,
             > {
                 Box::pin(async {
                     Err(carina_core::provider::ProviderError::internal(
@@ -2065,82 +2036,11 @@ mod tests {
         }
     }
 
-    fn reference_identity() -> carina_core::schema::TypeIdentity {
-        carina_core::schema::TypeIdentity::new(Some("test"), ["widget"], "Name")
-    }
-
-    fn reference_form() -> carina_core::schema::ReferenceForm {
-        carina_core::schema::ReferenceForm::Template {
-            long: carina_core::schema::ReferenceTemplate::new(
-                "arn:{partition}:service:{region}:{account}:widget/{name}",
-            )
-            .unwrap(),
-        }
-    }
-
-    #[test]
-    fn provider_schema_cache_rejects_a_form_for_an_undeclared_identity() {
-        let identity = reference_identity();
-        let provider = TestProvider {
-            resources: Vec::new(),
-            forms: BTreeMap::from([(identity.clone(), reference_form())]),
-            reference_form_calls: Cell::new(0),
-            ..Default::default()
-        };
-
-        let error = match ProviderSchemaCache::from_provider(&provider) {
-            Ok(_) => panic!("an undeclared reference form must not be emitted"),
-            Err(error) => error,
-        };
-        assert!(matches!(
-            error,
-            carina_core::schema::ProviderSchemaValidationError::DanglingReferenceForm {
-                identity: actual,
-            } if actual == identity
-        ));
-    }
-
-    #[test]
-    fn provider_schema_cache_captures_and_projects_reference_forms_once() {
-        let identity = reference_identity();
-        let schema = carina_core::schema::ResourceSchema::new("test.Widget")
-            .attribute(
-                carina_core::schema::AttributeSchema::optional(
-                    "name",
-                    carina_core::schema::AttributeType::refined_string(
-                        Some(identity.clone()),
-                        None,
-                        None,
-                        None,
-                    ),
-                )
-                .build(),
-            )
-            .validate()
-            .unwrap();
-        let provider = TestProvider {
-            resources: vec![schema],
-            forms: BTreeMap::from([(identity, reference_form())]),
-            reference_form_calls: Cell::new(0),
-            ..Default::default()
-        };
-
-        let cache = ProviderSchemaCache::from_provider(&provider).unwrap();
-        assert_eq!(provider.reference_form_calls.get(), 1);
-        for _ in 0..2 {
-            let json = provider_schema_to_json(cache.witness()).unwrap();
-            let envelope: protocol::types::ProviderSchemaEnvelope =
-                serde_json::from_str(&json).unwrap();
-            assert_eq!(envelope.reference_forms.len(), 1);
-        }
-        assert_eq!(provider.reference_form_calls.get(), 1);
-    }
-
     #[test]
     fn provider_schema_json_preserves_resource_and_struct_field_groups() {
         use carina_core::schema::{
-            AttributeSchema, AttributeType, FieldGroup, ReferenceForms, ResourceSchema,
-            StructField, ValidatedConfigSchema, ValidatedProviderSchemaWitness,
+            AttributeSchema, AttributeType, FieldGroup, ResourceSchema, StructField,
+            ValidatedConfigSchema, ValidatedProviderSchemaWitness,
         };
 
         let schema = ResourceSchema::new("test.Widget")
@@ -2166,7 +2066,6 @@ mod tests {
         let witness = ValidatedProviderSchemaWitness::new(
             vec![schema],
             ValidatedConfigSchema::default(),
-            ReferenceForms::new(),
             Vec::new(),
         )
         .unwrap();
@@ -2402,8 +2301,6 @@ mod tests {
     fn identifierless_dispatch_ends_invalid_read_back_before_calling_provider() {
         let provider = TestProvider {
             resources: Vec::new(),
-            forms: ReferenceForms::new(),
-            reference_form_calls: Cell::new(0),
             ..Default::default()
         };
         let resource = crud_resource(BTreeMap::new());
@@ -2458,8 +2355,6 @@ mod tests {
     fn poll_dispatch_rejects_backward_phase_transition() {
         let provider = TestProvider {
             resources: Vec::new(),
-            forms: ReferenceForms::new(),
-            reference_form_calls: Cell::new(0),
             ..Default::default()
         };
         let resource = crud_resource(BTreeMap::new());
@@ -2500,8 +2395,6 @@ mod tests {
     fn resume_dispatch_rejects_backward_phase_transition() {
         let provider = TestProvider {
             resources: Vec::new(),
-            forms: ReferenceForms::new(),
-            reference_form_calls: Cell::new(0),
             ..Default::default()
         };
         let resource = crud_resource(BTreeMap::new());
@@ -2541,8 +2434,6 @@ mod tests {
     fn poll_dispatch_accepts_forward_read_back_transition() {
         let provider = TestProvider {
             resources: Vec::new(),
-            forms: ReferenceForms::new(),
-            reference_form_calls: Cell::new(0),
             ..Default::default()
         };
         let resource = crud_resource(BTreeMap::new());
@@ -2583,8 +2474,6 @@ mod tests {
     fn resume_dispatch_accepts_forward_read_back_transition() {
         let provider = TestProvider {
             resources: Vec::new(),
-            forms: ReferenceForms::new(),
-            reference_form_calls: Cell::new(0),
             ..Default::default()
         };
         let resource = crud_resource(BTreeMap::new());
@@ -2674,8 +2563,6 @@ mod tests {
     fn poll_dispatch_preserves_matching_continuations_in_both_phases() {
         let provider = TestProvider {
             resources: Vec::new(),
-            forms: ReferenceForms::new(),
-            reference_form_calls: Cell::new(0),
             ..Default::default()
         };
         let resource = crud_resource(BTreeMap::new());
@@ -2714,8 +2601,6 @@ mod tests {
     fn resume_dispatch_preserves_matching_continuations_in_both_phases() {
         let provider = TestProvider {
             resources: Vec::new(),
-            forms: ReferenceForms::new(),
-            reference_form_calls: Cell::new(0),
             ..Default::default()
         };
         let resource = crud_resource(BTreeMap::new());
@@ -2840,13 +2725,8 @@ mod explicit_pattern_mode_tests {
             .attribute(AttributeSchema::optional("substring", substring).build())
             .validate()
             .unwrap();
-        let witness = ValidatedProviderSchemaWitness::new(
-            vec![resource],
-            config.clone(),
-            BTreeMap::new(),
-            vec![],
-        )
-        .unwrap();
+        let witness =
+            ValidatedProviderSchemaWitness::new(vec![resource], config.clone(), vec![]).unwrap();
         let json: serde_json::Value =
             serde_json::from_str(&provider_schema_to_json(&witness).unwrap()).unwrap();
         let attrs = &json["resources"][0]["attributes"];
@@ -3065,7 +2945,6 @@ mod conditional_input_rule_tests {
         let witness = ValidatedProviderSchemaWitness::new(
             vec![schema],
             ValidatedConfigSchema::default(),
-            Default::default(),
             vec![],
         )
         .unwrap();

@@ -130,7 +130,6 @@ fn carina3122_live_distribution_readback_defaults_are_projected_away() {
                 .expect("comparison owner schema is valid"),
         ],
         ValidatedConfigSchema::default(),
-        Default::default(),
         Vec::new(),
     )
     .expect("comparison owner witness is valid");
@@ -142,13 +141,8 @@ fn carina3122_live_distribution_readback_defaults_are_projected_away() {
         "awscc".to_string(),
         text_fixtures::initialized(text_fixtures::idle_provider()),
     );
-    let comparison = providers
-        .comparison_context_for(
-            &desired.id,
-            schemas
-                .get_for(&desired)
-                .expect("comparison owner schema is registered"),
-        )
+    providers
+        .comparison_for(&schemas, &desired.id)
         .expect("comparison provider route is initialized");
 
     let desired = resolve_resource(desired, &schemas);
@@ -158,7 +152,6 @@ fn carina3122_live_distribution_readback_defaults_are_projected_away() {
         &saved,
         Some(&stored_authoring_fixture(prev_explicit.clone(), None).view()),
         None,
-        &comparison,
         &carina_core::references::prepare_empty_for_tests(),
     )
     .unwrap();

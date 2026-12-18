@@ -9,10 +9,10 @@ use text_fixtures::NativeWireFixture;
 
 use carina_core::provider::{
     AppliedIdentifier, BoxFuture, CanonicalProviderConfigAttributes, CreateAttempt, CreateFailure,
-    CreateOutcome, CreateRequest, InitializeOutcome, InitializeOutcomeMint, Provider,
-    ProviderError, ProviderFactory, ProviderInitialization, ProviderReadyDataSource,
-    ProviderResult, ReadOutcome, ReadRequest, ResumeCreateRequest, ResumeFailure, ResumeOutcome,
-    UpdateOutcome, UpdateRequest, WireAttributes, WirePatchOp, WireValue,
+    CreateOutcome, CreateRequest, Provider, ProviderError, ProviderFactory,
+    ProviderReadyDataSource, ProviderResult, ReadOutcome, ReadRequest, ResumeCreateRequest,
+    ResumeFailure, ResumeOutcome, UpdateOutcome, UpdateRequest, WireAttributes, WirePatchOp,
+    WireValue,
 };
 use carina_core::resource::{ResourceId, State};
 use carina_core::schema::{
@@ -493,20 +493,18 @@ impl ProviderFactory for EchoFactory {
     fn create_provider(
         &self,
         config: &carina_core::provider::ProviderSession,
-        _: InitializeOutcomeMint,
-    ) -> BoxFuture<'_, ProviderResult<ProviderInitialization>> {
+    ) -> BoxFuture<'_, ProviderResult<Box<dyn Provider>>> {
         let provider = EchoMock::new(self.0).with_diagnostics(config.diagnostics());
         let config = config.configuration();
         if config.wire_attributes().get("password").is_some() {
             *provider.password.lock().unwrap() = Some(password(config.wire_attributes()));
         }
-        Box::pin(async { Ok(InitializeOutcome::unavailable().with_provider(Box::new(provider))) })
+        Box::pin(async { Ok(Box::new(provider) as Box<dyn carina_core::provider::Provider>) })
     }
 
     fn create_normalizer(
         &self,
         _config: &carina_core::provider::ProviderSession,
-        _: InitializeOutcomeMint,
     ) -> BoxFuture<'_, ProviderResult<Box<dyn carina_core::provider::ProviderNormalizer>>> {
         let normalizer: Box<dyn carina_core::provider::ProviderNormalizer> =
             if self.0 == Failure::NormalizeEvents {
@@ -569,7 +567,6 @@ impl ProviderFactory for EchoFactory {
                 AttributeType::string(),
             )]))
             .unwrap(),
-            Default::default(),
             Vec::new(),
         )
         .unwrap()

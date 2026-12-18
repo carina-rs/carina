@@ -35,12 +35,12 @@ use carina_core::UserDirs;
 use carina_core::provider::{
     AppliedIdentifier, AppliedState, BoxFuture, CallEgressRecorder, CanonicalCustomTypeValue,
     CanonicalProviderConfigAttributes, CreateAttempt, CreateFailure, CreateOutcome, CreateRequest,
-    DecodedGuestCreateCall, DeleteRequest, FinishedGuestCreateCall, InitializeOutcome, Observation,
+    DecodedGuestCreateCall, DeleteRequest, FinishedGuestCreateCall, Observation,
     PendingCreate as CorePendingCreate, Poll as CorePoll, Provider, ProviderError, ProviderFactory,
-    ProviderInitialization, ProviderNormalizer, ProviderReadyConfig, ProviderResult, ReadOutcome,
-    ReadRequest, ResentPendingCreate, ResentPoll as CoreResentPoll, Resume as CoreResume,
-    ResumeCreateRequest, ResumeFailure, ResumeOutcome, SavedAttrs, Sent, StartedGuestCreateCall,
-    UpdateOutcome, UpdateRequest,
+    ProviderNormalizer, ProviderReadyConfig, ProviderResult, ReadOutcome, ReadRequest,
+    ResentPendingCreate, ResentPoll as CoreResentPoll, Resume as CoreResume, ResumeCreateRequest,
+    ResumeFailure, ResumeOutcome, SavedAttrs, Sent, StartedGuestCreateCall, UpdateOutcome,
+    UpdateRequest,
 };
 #[cfg(test)]
 use carina_core::provider::{
@@ -853,7 +853,6 @@ enum WasmProviderInstanceError {
     },
     InitializeCall(wasmtime::Error),
     Initialize(ProviderError),
-    InitializeReferenceScope(proto::ReferenceScopeError),
     ProtocolVersion(DiagnosticText),
 }
 
@@ -885,12 +884,6 @@ impl WasmProviderInstanceError {
                 wasm_trap_provider_error("initialize", error)
             }
             WasmProviderInstanceError::Initialize(error) => error,
-            WasmProviderInstanceError::InitializeReferenceScope(error) => {
-                ProviderError::invalid_input_caused_by(
-                    "provider returned an invalid reference scope from initialize",
-                    error,
-                )
-            }
             WasmProviderInstanceError::ProtocolVersion(message) => {
                 carina_core::provider::HostError::internal(message.to_string()).into()
             }
@@ -2440,7 +2433,6 @@ struct LiveInstance {
 
 struct InitializedWasmInstance {
     instance: LiveInstance,
-    reference_scope: proto::ReferenceScope,
 }
 
 impl LiveInstance {
@@ -2742,26 +2734,17 @@ struct FailFastInstance {
     observer: Option<PollObserverForTest>,
     text_context: Option<carina_core::provider::ProviderValidationInputs>,
     slot: Mutex<FailFastSlot>,
-    reference_scope: proto::ReferenceScope,
 }
 
 impl FailFastInstance {
     fn new(initialized: InitializedWasmInstance) -> Self {
-        let InitializedWasmInstance {
-            instance,
-            reference_scope,
-        } = initialized;
+        let InitializedWasmInstance { instance } = initialized;
         Self {
             #[cfg(any(test, feature = "test-utils"))]
             observer: None,
             text_context: instance.store.configuration_secrets(),
             slot: Mutex::new(FailFastSlot::Live(Box::new(instance))),
-            reference_scope,
         }
-    }
-
-    fn reference_scope(&self) -> &proto::ReferenceScope {
-        &self.reference_scope
     }
 
     #[cfg(any(test, feature = "test-utils"))]
@@ -3777,18 +3760,6 @@ impl WasmProviderFactory {
         guard.insert(key, Arc::clone(&instance));
         Ok(instance)
     }
-
-    #[cfg(any(test, feature = "test-utils"))]
-    pub async fn initialized_reference_scope_for_test(
-        &self,
-        binding: Option<&str>,
-    ) -> Option<proto::ReferenceScope> {
-        let key = binding.map(str::to_owned);
-        let guard = self.shared_instances.lock().await;
-        guard
-            .get(&key)
-            .map(|instance| instance.reference_scope().clone())
-    }
 }
 
 #[cfg(any(test, feature = "test-utils"))]
@@ -3964,8 +3935,7 @@ impl ProviderFactory for SchemaOnlyWasmProviderFactory {
     fn create_provider(
         &self,
         _config: &carina_core::provider::ProviderSession,
-        _initialize_outcome: carina_core::provider::InitializeOutcomeMint,
-    ) -> BoxFuture<'_, ProviderResult<ProviderInitialization>> {
+    ) -> BoxFuture<'_, ProviderResult<Box<dyn Provider>>> {
         Box::pin(async {
             Err(carina_core::provider::HostError::internal(
                 "schema-only provider metadata cannot initialize a provider runtime",
@@ -4037,21 +4007,14 @@ impl ProviderFactory for WasmProviderFactory {
     fn create_provider(
         &self,
         config: &carina_core::provider::ProviderSession,
-        initialize_outcome: carina_core::provider::InitializeOutcomeMint,
-    ) -> BoxFuture<'_, ProviderResult<ProviderInitialization>> {
+    ) -> BoxFuture<'_, ProviderResult<Box<dyn Provider>>> {
         let ready = config.configuration();
-        self.create_provider_in_context(
-            config.binding(),
-            ready,
-            initialize_outcome,
-            Some(config.guest_inputs()),
-        )
+        self.create_provider_in_context(config.binding(), ready, Some(config.guest_inputs()))
     }
 
     fn create_normalizer(
         &self,
         config: &carina_core::provider::ProviderSession,
-        _: carina_core::provider::InitializeOutcomeMint,
     ) -> BoxFuture<'_, ProviderResult<Box<dyn ProviderNormalizer>>> {
         let ready = config.configuration();
         self.create_normalizer_in_context(config.binding(), ready, Some(config.guest_inputs()))
@@ -4074,9 +4037,8 @@ impl WasmProviderFactory {
         &self,
         binding: Option<&str>,
         config: &ProviderReadyConfig,
-        initialize_outcome: carina_core::provider::InitializeOutcomeMint,
         text: Option<carina_core::provider::ProviderValidationInputs>,
-    ) -> BoxFuture<'_, ProviderResult<ProviderInitialization>> {
+    ) -> BoxFuture<'_, ProviderResult<Box<dyn Provider>>> {
         // The validated config witness shares its immutable payload; no deep clone.
         let config = config.clone();
         let binding = binding.map(|s| s.to_string());
@@ -4090,17 +4052,6 @@ impl WasmProviderFactory {
                 .map_err(|error| {
                     error.into_provider_error_with(&self.instantiation_error_mapper)
                 })?;
-            let outcome = match instance.reference_scope() {
-                proto::ReferenceScope::Available(values) => initialize_outcome
-                    .available(values.partition(), values.region(), values.account())
-                    .map_err(|error| {
-                        ProviderError::internal_caused_by(
-                            "validated provider reference scope became invalid",
-                            error,
-                        )
-                    })?,
-                proto::ReferenceScope::Unavailable => InitializeOutcome::unavailable(),
-            };
             let provider: Box<dyn Provider> = Box::new(WasmProvider {
                 #[cfg(any(test, feature = "test-utils"))]
                 poll_observer: self.poll_observer.clone(),
@@ -4108,7 +4059,7 @@ impl WasmProviderFactory {
                 name: self.configured.label.name.clone(),
                 schema_witness: Arc::clone(&self.schema_witness),
             });
-            Ok(outcome.with_provider(provider))
+            Ok(provider)
         })
     }
 

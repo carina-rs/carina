@@ -689,7 +689,7 @@ fn map_length_schema_admission_matches_list_for_inverted_bounds() {
 mod assignability_edges_stage_a {
     use crate::schema::{
         AssignabilityEdge, AttributeSchema, AttributeType, ProviderSchemaValidationError,
-        ReferenceForms, RefinedScalarKind, ResourceSchema, TypeIdentity, ValidatedConfigSchema,
+        RefinedScalarKind, ResourceSchema, TypeIdentity, ValidatedConfigSchema,
         ValidatedProviderSchemaWitness, ValidatedResourceSchema,
     };
 
@@ -726,9 +726,55 @@ mod assignability_edges_stage_a {
         ValidatedProviderSchemaWitness::new(
             vec![resource(declarations)],
             ValidatedConfigSchema::default(),
-            ReferenceForms::new(),
             edges,
         )
+    }
+
+    #[test]
+    fn registry_merge_preserves_witness_assignability_and_rejects_conflicts() {
+        use crate::schema::{SchemaKind, SchemaRegistry, SchemaRegistryError};
+
+        let declarations = [string("NewName"), string("Name")];
+        let edges = vec![edge("NewName", "Name")];
+        let admitted = witness(&declarations, edges.clone()).unwrap();
+        let mut registry = SchemaRegistry::new();
+        registry.insert_provider_witness("test", &admitted).unwrap();
+
+        let mut fixtures = SchemaRegistry::new();
+        fixtures.insert("test", resource(&declarations));
+        registry.extend(fixtures).unwrap();
+        assert_eq!(
+            registry
+                .get("test", "test.Bucket", SchemaKind::Resource)
+                .unwrap()
+                .assignability_edges(),
+            edges.as_slice(),
+        );
+
+        let mut identical = SchemaRegistry::new();
+        identical
+            .insert_provider_witness("test", &admitted)
+            .unwrap();
+        registry.extend(identical).unwrap();
+
+        let conflicting = witness(&declarations, Vec::new()).unwrap();
+        let mut incoming = SchemaRegistry::new();
+        incoming
+            .insert_provider_witness("test", &conflicting)
+            .unwrap();
+        assert_eq!(
+            registry.extend(incoming),
+            Err(SchemaRegistryError::ConflictingAssignabilityEdges {
+                owner: "test".into()
+            }),
+        );
+        assert_eq!(
+            registry
+                .get("test", "test.Bucket", SchemaKind::Resource)
+                .unwrap()
+                .assignability_edges(),
+            edges.as_slice(),
+        );
     }
 
     #[test]
@@ -736,7 +782,6 @@ mod assignability_edges_stage_a {
         let admitted = ValidatedProviderSchemaWitness::new(
             vec![resource(&[string("NewName"), string("Name")])],
             ValidatedConfigSchema::default(),
-            ReferenceForms::new(),
             Vec::new(),
         )
         .unwrap();
@@ -765,13 +810,8 @@ mod assignability_edges_stage_a {
         ]))
         .unwrap();
         let edges = vec![edge("NewName", "Name")];
-        let admitted = ValidatedProviderSchemaWitness::new(
-            Vec::new(),
-            config,
-            ReferenceForms::new(),
-            edges.clone(),
-        )
-        .unwrap();
+        let admitted =
+            ValidatedProviderSchemaWitness::new(Vec::new(), config, edges.clone()).unwrap();
         assert_eq!(admitted.assignability_edges(), edges.as_slice());
     }
 
@@ -785,7 +825,6 @@ mod assignability_edges_stage_a {
                 string("Name"),
             )]))
             .unwrap(),
-            ReferenceForms::new(),
             edges.clone(),
         )
         .unwrap();
@@ -2753,178 +2792,6 @@ fn schema_registry_lookup_binds_owner_to_the_validated_schema() {
 }
 
 #[test]
-fn schema_registry_lookup_retains_the_owners_complete_reference_form_table() {
-    let identity = TypeIdentity::new(Some("test"), ["Widget"], "Name");
-    let schema = PatternResourceSchema::new("test.Widget")
-        .attribute(
-            PatternAttributeSchema::optional(
-                "name",
-                PatternAttributeType::refined_string(Some(identity.clone()), None, None, None),
-            )
-            .build(),
-        )
-        .validate()
-        .unwrap();
-    let forms = ReferenceForms::from([(
-        identity.clone(),
-        ReferenceForm::Template {
-            long: ReferenceTemplate::new(
-                "arn:{partition}:service:{region}:{account}:widget/{name}",
-            )
-            .unwrap(),
-        },
-    )]);
-    let witness = ValidatedProviderSchemaWitness::new(
-        vec![schema],
-        ValidatedConfigSchema::default(),
-        forms.clone(),
-        Vec::new(),
-    )
-    .unwrap();
-    let mut registry = SchemaRegistry::new();
-    registry
-        .insert_provider_witness("actual-owner", &witness)
-        .expect("first witness table must be admitted");
-
-    let bound = registry
-        .get("actual-owner", "test.Widget", SchemaKind::Resource)
-        .expect("registered schema");
-    assert_eq!(bound.reference_forms(), &forms);
-    assert_eq!(bound.reference_forms().get(&identity), forms.get(&identity));
-}
-
-#[test]
-fn schema_registry_additional_schema_cannot_clear_witness_forms_when_registered_last() {
-    let identity = TypeIdentity::new(Some("test"), ["Widget"], "Name");
-    let owned_schema = PatternResourceSchema::new("test.Widget")
-        .attribute(
-            PatternAttributeSchema::optional(
-                "name",
-                PatternAttributeType::refined_string(Some(identity.clone()), None, None, None),
-            )
-            .build(),
-        )
-        .validate()
-        .expect("owned schema must validate");
-    let forms = ReferenceForms::from([(
-        identity,
-        ReferenceForm::Template {
-            long: ReferenceTemplate::new(
-                "arn:{partition}:service:{region}:{account}:widget/{name}",
-            )
-            .expect("reference template must validate"),
-        },
-    )]);
-    let witness = ValidatedProviderSchemaWitness::new(
-        vec![owned_schema],
-        ValidatedConfigSchema::default(),
-        forms.clone(),
-        Vec::new(),
-    )
-    .expect("provider witness must validate");
-    let additional_schema = PatternResourceSchema::new("test.Additional")
-        .validate()
-        .expect("additional schema must validate");
-
-    let mut registry = SchemaRegistry::new();
-    registry
-        .insert_provider_witness("actual-owner", &witness)
-        .expect("witness table must be admitted");
-    let mut additional = SchemaRegistry::new();
-    additional.insert("actual-owner", additional_schema);
-    registry
-        .extend(additional)
-        .expect("plain resource insertion carries no competing forms");
-
-    let bound = registry
-        .get("actual-owner", "test.Widget", SchemaKind::Resource)
-        .expect("witness-backed schema must remain registered");
-    assert_eq!(bound.reference_forms(), &forms);
-}
-
-fn reference_form_witness(template: &str) -> (ValidatedProviderSchemaWitness, ReferenceForms) {
-    let identity = TypeIdentity::new(Some("test"), ["Widget"], "Name");
-    let schema = PatternResourceSchema::new("test.Widget")
-        .attribute(
-            PatternAttributeSchema::optional(
-                "name",
-                PatternAttributeType::refined_string(Some(identity.clone()), None, None, None),
-            )
-            .build(),
-        )
-        .validate()
-        .expect("fixture schema must validate");
-    let forms = ReferenceForms::from([(
-        identity,
-        ReferenceForm::Template {
-            long: ReferenceTemplate::new(template).expect("fixture template must validate"),
-        },
-    )]);
-    let witness = ValidatedProviderSchemaWitness::new(
-        vec![schema],
-        ValidatedConfigSchema::default(),
-        forms.clone(),
-        Vec::new(),
-    )
-    .expect("fixture witness must validate");
-    (witness, forms)
-}
-
-#[test]
-fn schema_registry_extend_accepts_identical_witness_forms() {
-    let (witness, forms) =
-        reference_form_witness("arn:{partition}:service:{region}:{account}:widget/{name}");
-    let mut first = SchemaRegistry::new();
-    first
-        .insert_provider_witness("actual-owner", &witness)
-        .expect("first witness table must be admitted");
-    let mut second = SchemaRegistry::new();
-    second
-        .insert_provider_witness("actual-owner", &witness)
-        .expect("second witness table must be admitted");
-
-    first
-        .extend(second)
-        .expect("identical witness tables must merge");
-
-    let bound = first
-        .get("actual-owner", "test.Widget", SchemaKind::Resource)
-        .expect("merged schema must remain registered");
-    assert_eq!(bound.reference_forms(), &forms);
-}
-
-#[test]
-fn schema_registry_extend_rejects_conflicting_witness_forms() {
-    let (first_witness, first_forms) =
-        reference_form_witness("arn:{partition}:service:{region}:{account}:widget/{name}");
-    let (second_witness, second_forms) =
-        reference_form_witness("arn:{partition}:other:{region}:{account}:widget/{name}");
-    let mut first = SchemaRegistry::new();
-    first
-        .insert_provider_witness("actual-owner", &first_witness)
-        .expect("first witness table must be admitted");
-    let mut second = SchemaRegistry::new();
-    second
-        .insert_provider_witness("actual-owner", &second_witness)
-        .expect("second witness table must be admitted");
-
-    let error = first
-        .extend(second)
-        .expect_err("conflicting witness tables must not use last-writer-wins");
-    let SchemaRegistryError::ConflictingReferenceForms {
-        owner,
-        existing,
-        incoming,
-    } = error
-    else {
-        panic!("expected conflicting reference forms, got {error:?}");
-    };
-    assert_eq!(owner, "actual-owner");
-    assert_eq!(existing, first_forms);
-    assert_eq!(incoming, second_forms);
-}
-
-#[test]
 fn rootless_lookup_collects_every_failure_without_a_fake_attribute() {
     let identity = TypeIdentity::new(Some("test"), Vec::<String>::new(), "Identifier");
     let root = RootlessType::new(AttributeType::list(AttributeType::refined_string(
@@ -3275,13 +3142,8 @@ fn provider_schema_rejects_conflicting_builtin_bare_declarations() {
                     ValidatedConfigSchema::default(),
                 )
             };
-            let error = ValidatedProviderSchemaWitness::new(
-                resources,
-                config,
-                ReferenceForms::new(),
-                Vec::new(),
-            )
-            .expect_err("a provider must not silently redefine a core built-in");
+            let error = ValidatedProviderSchemaWitness::new(resources, config, Vec::new())
+                .expect_err("a provider must not silently redefine a core built-in");
             let message = error.to_string();
             assert!(
                 message.contains("Email") && message.contains("built-in"),
@@ -3315,13 +3177,8 @@ fn provider_schema_accepts_shared_builtin_constructor_declarations() {
             })
             .collect();
         let config = ValidatedConfigSchema::validate(config_types).unwrap();
-        let witness = ValidatedProviderSchemaWitness::new(
-            resources,
-            config,
-            ReferenceForms::new(),
-            Vec::new(),
-        )
-        .expect("providers may reuse the core built-in constructors");
+        let witness = ValidatedProviderSchemaWitness::new(resources, config, Vec::new())
+            .expect("providers may reuse the core built-in constructors");
         schemas
             .insert_provider_witness(owner, &witness)
             .expect("shared core declarations and wire-decoded declarations remain loadable");

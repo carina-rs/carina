@@ -8,24 +8,17 @@ use crate::schema::{
 };
 
 use crate::explicit::{ExplicitFieldsView, ExplicitFieldsViewNode};
-use crate::provider::ReferenceScope;
+
 use crate::resource::{
     CanonicalEnumValue, ExpandedConcreteValue as ConcreteValue,
     ExpandedDeferredValue as DeferredValue, ExpandedResource as Resource, ExpandedValue as Value,
 };
-use crate::schema::{
-    CompiledResourceSchema as ResourceSchema, ReferenceForm, ReferenceForms, ReferenceTemplate,
-    TypeIdentity,
-};
+use crate::schema::{CompiledResourceSchema as ResourceSchema, TypeIdentity};
 use crate::value::value_to_json;
 use indexmap::IndexMap;
-use std::sync::LazyLock;
-
-static EXACT_SCOPE: ReferenceScope = ReferenceScope::Unavailable;
-static NO_REFERENCE_FORMS: LazyLock<ReferenceForms> = LazyLock::new(ReferenceForms::new);
 
 fn exact_comparison_context() -> ObservationComparison<'static> {
-    ObservationComparison::for_test(&EXACT_SCOPE, &NO_REFERENCE_FORMS)
+    ObservationComparison::for_test()
 }
 
 fn type_aware_equal<P: crate::resource::StateValueLeaf, Q: crate::resource::StateValueLeaf>(
@@ -60,24 +53,23 @@ fn find_changed_attributes<'a, P: crate::resource::StateValueLeaf + 'a>(
             .map(|(key, value)| (key.clone(), value.to_snapshot()))
             .collect()
     });
-    super::exact_comparison_schema_for_tests()
-        .with_references(
-            &crate::references::prepare_empty_for_tests(),
-            &ResourceId::with_identity("test.Resource", "example"),
-            |context| {
-                super::comparison::find_changed_attributes(
-                    &desired,
-                    &current,
-                    saved.as_ref(),
-                    nested_write_only,
-                    prev_explicit.as_ref(),
-                    schema,
-                    context,
-                    &exact_comparison_context(),
-                )
-            },
-        )
-        .unwrap()
+    crate::differ::PlanningComparison::with_references(
+        &crate::references::prepare_empty_for_tests(),
+        &ResourceId::with_identity("test.Resource", "example"),
+        |context| {
+            super::comparison::find_changed_attributes(
+                &desired,
+                &current,
+                saved.as_ref(),
+                nested_write_only,
+                prev_explicit.as_ref(),
+                schema,
+                context,
+                &exact_comparison_context(),
+            )
+        },
+    )
+    .unwrap()
 }
 
 fn key_should_enter_patch(
@@ -103,14 +95,7 @@ fn diff_test<P: crate::resource::StateValueLeaf>(
     schema: Option<&ResourceSchema>,
 ) -> Diff {
     let prev_explicit = prev_explicit.map(|node| ExplicitFieldsView { node: node.clone() });
-    super::diff_test(
-        desired,
-        current,
-        saved,
-        prev_explicit.as_ref(),
-        schema,
-        &super::exact_comparison_schema_for_tests(),
-    )
+    super::diff_test(desired, current, saved, prev_explicit.as_ref(), schema)
 }
 
 fn resolved_ignored_resource(
@@ -182,7 +167,6 @@ fn ignored_top_level_readable_and_create_only_attributes_do_not_diff() {
             &saved,
             None,
             Some(schema),
-            &super::exact_comparison_schema_for_tests(),
             &crate::references::prepare_empty_for_tests(),
         )
         .unwrap(),
@@ -217,7 +201,6 @@ fn resolved_ignore_changes_without_comparison_schema_does_not_panic() {
             &saved,
             None,
             None,
-            &super::exact_comparison_schema_for_tests(),
             &crate::references::prepare_empty_for_tests(),
         )
         .unwrap(),
@@ -279,7 +262,6 @@ fn ignored_readable_struct_leaf_does_not_hide_changed_sibling() {
         &saved,
         None,
         Some(schema),
-        &super::exact_comparison_schema_for_tests(),
         &crate::references::prepare_empty_for_tests(),
     )
     .unwrap()
@@ -294,210 +276,6 @@ fn persisted_secret(encoded: &serde_json::Value) -> crate::resource::SnapshotVal
         .expect("valid persisted secret")
         .decode()
         .expect("persisted secret decodes to a typed value")
-}
-
-fn lambda_function_reference_fixture(
-    scope: ReferenceScope,
-) -> (ReferenceScope, ReferenceForms, AttributeType) {
-    let identity = TypeIdentity::new(Some("aws"), ["lambda", "Function"], "Name");
-    let forms = ReferenceForms::from([(
-        identity.clone(),
-        ReferenceForm::Template {
-            long: ReferenceTemplate::new(
-                "arn:{partition}:lambda:{region}:{account}:function:{name}",
-            )
-            .expect("valid reference template"),
-        },
-    )]);
-    let attr_type = AttributeType::refined_string(Some(identity), None, None, None);
-    (scope, forms, attr_type)
-}
-
-fn available_reference_scope() -> ReferenceScope {
-    ReferenceScope::available("aws", "us-east-1", "123456789012").expect("fixture scope is valid")
-}
-
-fn string_value(value: &str) -> Value {
-    Value::Concrete(ConcreteValue::String(value.into()))
-}
-
-#[test]
-fn refined_string_reference_form_equates_bare_name_and_local_arn() {
-    let (scope, forms, attr_type) = lambda_function_reference_fixture(available_reference_scope());
-    let context = ObservationComparison::for_test(&scope, &forms);
-
-    assert!(super::type_aware_equal(
-        &string_value("processor"),
-        &string_value("arn:aws:lambda:us-east-1:123456789012:function:processor"),
-        Some(&attr_type),
-        crate::schema::empty_defs_for_schema_walks(),
-        &context,
-    ));
-}
-
-#[test]
-fn refined_string_applies_to_dsl_before_reference_form_canonicalization() {
-    let (scope, forms, _) = lambda_function_reference_fixture(available_reference_scope());
-    let identity = TypeIdentity::new(Some("aws"), ["lambda", "Function"], "Name");
-    let attr_type = AttributeType::refined_string(
-        Some(identity),
-        None,
-        None,
-        Some(crate::schema::DslTransform::StripSuffix("_api".to_string())),
-    );
-    let context = ObservationComparison::for_test(&scope, &forms);
-
-    assert!(super::type_aware_equal(
-        &string_value("processor_api"),
-        &string_value("arn:aws:lambda:us-east-1:123456789012:function:processor_api"),
-        Some(&attr_type),
-        crate::schema::empty_defs_for_schema_walks(),
-        &context,
-    ));
-}
-
-#[test]
-fn reference_scope_rejects_placeholder_text() {
-    assert_eq!(
-        ReferenceScope::available("aws{name}", "us-east-1", "123456789012").unwrap_err(),
-        crate::provider::ReferenceScopeError::ContainsBrace {
-            field: crate::provider::ReferenceScopeField::Partition,
-        }
-    );
-}
-
-#[test]
-fn refined_string_reference_form_rejects_cross_account_arn_for_local_name() {
-    let (scope, forms, attr_type) = lambda_function_reference_fixture(available_reference_scope());
-    let context = ObservationComparison::for_test(&scope, &forms);
-
-    assert!(!super::type_aware_equal(
-        &string_value("processor"),
-        &string_value("arn:aws:lambda:us-east-1:999999999999:function:processor"),
-        Some(&attr_type),
-        crate::schema::empty_defs_for_schema_walks(),
-        &context,
-    ));
-}
-
-#[test]
-fn refined_string_reference_form_rejects_qualified_arn_for_bare_name() {
-    let (scope, forms, attr_type) = lambda_function_reference_fixture(available_reference_scope());
-    let context = ObservationComparison::for_test(&scope, &forms);
-
-    assert!(!super::type_aware_equal(
-        &string_value("processor"),
-        &string_value("arn:aws:lambda:us-east-1:123456789012:function:processor:prod"),
-        Some(&attr_type),
-        crate::schema::empty_defs_for_schema_walks(),
-        &context,
-    ));
-}
-
-#[test]
-fn refined_string_reference_form_keeps_different_names_and_arns_distinct() {
-    let (scope, forms, attr_type) = lambda_function_reference_fixture(available_reference_scope());
-    let context = ObservationComparison::for_test(&scope, &forms);
-
-    assert!(!super::type_aware_equal(
-        &string_value("processor"),
-        &string_value("consumer"),
-        Some(&attr_type),
-        crate::schema::empty_defs_for_schema_walks(),
-        &context,
-    ));
-    assert!(!super::type_aware_equal(
-        &string_value("arn:aws:lambda:us-east-1:123456789012:function:processor"),
-        &string_value("arn:aws:lambda:us-east-1:123456789012:function:consumer"),
-        Some(&attr_type),
-        crate::schema::empty_defs_for_schema_walks(),
-        &context,
-    ));
-}
-
-#[test]
-fn refined_string_reference_form_is_exact_when_scope_is_unavailable() {
-    let (scope, forms, attr_type) = lambda_function_reference_fixture(ReferenceScope::Unavailable);
-    let context = ObservationComparison::for_test(&scope, &forms);
-
-    assert!(!super::type_aware_equal(
-        &string_value("processor"),
-        &string_value("arn:aws:lambda:us-east-1:123456789012:function:processor"),
-        Some(&attr_type),
-        crate::schema::empty_defs_for_schema_walks(),
-        &context,
-    ));
-}
-
-#[test]
-fn union_uses_refined_string_reference_form_member() {
-    let (scope, forms, string_type) =
-        lambda_function_reference_fixture(available_reference_scope());
-    let context = ObservationComparison::for_test(&scope, &forms);
-    let union = AttributeType::union(vec![AttributeType::int(), string_type]);
-
-    assert!(super::type_aware_equal(
-        &string_value("processor"),
-        &string_value("arn:aws:lambda:us-east-1:123456789012:function:processor"),
-        Some(&union),
-        crate::schema::empty_defs_for_schema_walks(),
-        &context,
-    ));
-}
-
-#[test]
-fn create_only_reference_form_equivalence_suppresses_replace() {
-    let (scope, forms, attr_type) = lambda_function_reference_fixture(available_reference_scope());
-    let schema = ResourceSchema::new("lambda.Permission").attribute(
-        crate::schema::CompiledAttributeSchema::optional("function_name", attr_type)
-            .create_only()
-            .build(),
-    );
-    let desired = Resource::with_provider("aws", "lambda.Permission", "invoke", None)
-        .with_attribute("function_name", string_value("processor"));
-    let current = State::existing(
-        desired.id.clone(),
-        HashMap::from([(
-            "function_name".to_string(),
-            string_value("arn:aws:lambda:us-east-1:123456789012:function:processor"),
-        )]),
-    )
-    .with_identifier("permission-id");
-
-    let result = super::diff_test(
-        &desired,
-        &current,
-        None,
-        None,
-        Some(&schema),
-        &ComparisonSchema::for_test(&scope, &forms),
-    );
-
-    assert!(matches!(result, Diff::NoChange(_)), "got {result:?}");
-}
-
-#[test]
-fn apply_time_patch_omits_reference_form_equivalent_key() {
-    let (scope, forms, attr_type) = lambda_function_reference_fixture(available_reference_scope());
-    let context = ObservationComparison::for_test(&scope, &forms);
-    let current = string_value("arn:aws:lambda:us-east-1:123456789012:function:processor");
-    let desired = string_value("processor");
-
-    assert!(!super::key_should_enter_patch(
-        "function_name",
-        None,
-        LeafProvenance::DecidedByPlan { key_changed: false },
-        AttrComparison {
-            from: Some(&current.to_snapshot()),
-            to: &desired.to_snapshot(),
-            saved: None,
-            type_info: Some(TypedAttr {
-                attr_type: &attr_type,
-                defs: crate::schema::empty_defs_for_schema_walks(),
-            }),
-        },
-        &context,
-    ));
 }
 
 #[test]

@@ -1,8 +1,8 @@
 //! Declared module arguments preserve deferred checks at identity-less sinks.
 
 use carina_core::provider::{
-    BoxFuture, CanonicalProviderConfigAttributes, InitializeOutcomeMint, ProviderError,
-    ProviderFactory, ProviderInitialization, ProviderResult,
+    BoxFuture, CanonicalProviderConfigAttributes, Provider, ProviderError, ProviderFactory,
+    ProviderResult,
 };
 use carina_core::schema::{
     AttributeSchema, AttributeType, ResourceSchema, ValidatedConfigSchema,
@@ -33,8 +33,7 @@ impl ProviderFactory for RefinedValueFactory {
     fn create_provider(
         &self,
         _: &carina_core::provider::ProviderSession,
-        _: InitializeOutcomeMint,
-    ) -> BoxFuture<'_, ProviderResult<ProviderInitialization>> {
+    ) -> BoxFuture<'_, ProviderResult<Box<dyn Provider>>> {
         Box::pin(async {
             Err(ProviderError::internal(
                 "validation must not initialize a provider",
@@ -69,7 +68,6 @@ impl ProviderFactory for RefinedValueFactory {
         ValidatedProviderSchemaWitness::new(
             self.schemas(),
             ValidatedConfigSchema::default(),
-            Default::default(),
             Vec::new(),
         )
         .expect("valid provider fixture without edges")

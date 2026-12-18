@@ -485,7 +485,7 @@ ctx.credential_catalog(),
     .await?;
 
     // Select the initialized provider before address reconciliation so every
-    // create-only comparison uses the owning instance's reference scope.
+    // create-only comparison validates the owning provider route.
     let provider = get_read_only_provider_with_ctx(ctx,
 provider_inputs.configs(),
 ProgressSink::Human,
