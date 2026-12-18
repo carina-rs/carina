@@ -105,7 +105,7 @@ let vpcs = for (i, env) in ['dev', 'stg'] {
 |----------|-----------|-------------|
 | `env` | `env(name) -> String` | Reads an environment variable as an ordinary string |
 | `secret` | `secret(value)` | Protects a scalar resource attribute or literal map/struct field; state stores a hash |
-| `decrypt` | `decrypt(ciphertext, key?)` | Decrypts with host-side AWS KMS at the same allowed positions; state stores a hash |
+| Provider functions | `secret(instance.function(arguments...))` | Calls a declared provider function and protects its result |
 
 `env()` returns an ordinary string that can appear in diagnostics and plan output.
 An environment variable that must stay hidden is written `secret(env('NAME'))`
@@ -119,16 +119,18 @@ mock.test.resource {
 ```
 
 Only complete resource attribute values and literal map/struct field values
-along the attribute's literal path may call `secret()` or `decrypt()`, including
+along the attribute's literal path may call `secret()`, including
 fields in literal lists of structs. An ordinary `let` value, module value
 argument/output, export, provider configuration, function argument/body or
-enclosing expression cannot contain either call. Secret-authored attributes and nodes containing them cannot
+enclosing expression cannot contain `secret()`. Secret-authored attributes and nodes containing them cannot
 be read; move reusable public parts into a `let`. A map/list payload fails at
 validation when its type is known, otherwise during planning before live or
 saved-plan apply can mutate a provider.
 
 See the [security function reference](/reference/dsl/built-in-functions/#secret)
 for allowed and rejected `.crn` examples with measured validation errors.
+
+Provider function calls, for example `secret(aws.kms.decrypt('...'))`, must be the whole payload of `secret()`. Their arguments must be public and known at validate time; data-source attributes and upstream-state exports are rejected even if a value is available. `decrypt()` is no longer built in, and the name remains reserved for function definitions. Carina checks the declaration, argument count and types when the provider schema is available. Plan and live apply call the initialized instance; applying a saved plan calls it again and verifies the saved secret hash. Validate, destroy and state refresh do not execute provider functions. See [provider functions](/reference/dsl/built-in-functions/#provider-functions).
 
 ## User-defined functions
 

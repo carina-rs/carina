@@ -2494,12 +2494,25 @@ macro_rules! export_provider {
 
                 fn call_function(
                     name: String,
-                    _args: Vec<wit_types::Value>,
+                    args: Vec<wit_types::Value>,
                 ) -> Result<wit_types::Value, wit_types::ProviderError> {
                     $crate::wasm_guest::enter_export();
-                    Err(proto_to_wit_provider_error($crate::types::ProviderError::invalid_input(
-                        format!("provider declares no function named '{name}'"),
-                    )))
+                    let cache = get_provider_schema_cache().map_err(|_| proto_to_wit_provider_error($crate::types::ProviderError::invalid_input("invalid provider function declarations")))?;
+                    let declaration = cache.witness().functions().iter().find(|function| function.name() == name)
+                        .ok_or_else(|| proto_to_wit_provider_error($crate::types::ProviderError::invalid_input(format!("provider declares no function named '{name}'"))))?;
+                    let args = args.iter().map(wit_to_proto_value).collect::<Result<Vec<_>, _>>()
+                        .map_err(|_| proto_to_wit_provider_error($crate::types::ProviderError::invalid_input("invalid function arguments")))?;
+                    let core_args = args.iter().map($crate::core::protocol_convert::protocol_to_core_value).collect::<Result<Vec<_>, _>>()
+                        .map_err(|_| proto_to_wit_provider_error($crate::types::ProviderError::invalid_input("invalid function arguments")))?;
+                    declaration.check_arguments(&name, &core_args)
+                        .map_err(|message| proto_to_wit_provider_error($crate::types::ProviderError::invalid_input(message)))?;
+                    let result = {
+                        let provider = get_provider().lock().unwrap();
+                        $crate::CarinaProvider::call_function(&*provider, &name, args)
+                    }.map_err(proto_to_wit_provider_error)?;
+                    $crate::register_function_result(&$crate::ProviderDiagnostics::guest(), &result)
+                        .map_err(|error| proto_to_wit_provider_error(*error))?;
+                    Ok(proto_to_wit_value(&result))
                 }
 
                 fn satisfier_hint(

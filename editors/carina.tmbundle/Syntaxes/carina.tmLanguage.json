@@ -6,6 +6,7 @@
   "patterns": [
     { "include": "#comments" },
     { "include": "#keywords" },
+    { "include": "#provider-functions" },
     { "include": "#resource-types" },
     { "include": "#types" },
     { "include": "#strings" },
@@ -43,6 +44,7 @@
         { "include": "#numbers" },
         { "include": "#booleans" },
         { "include": "#operators" },
+        { "include": "#provider-functions" },
         { "include": "#functions" },
         {
           "name": "punctuation.accessor.carina",
@@ -225,6 +227,14 @@
         {
           "name": "keyword.operator.comparison.carina",
           "match": "==|!=|>=|<=|>|<"
+        }
+      ]
+    },
+    "provider-functions": {
+      "patterns": [
+        {
+          "name": "entity.name.function.carina",
+          "match": "(?<![A-Za-z0-9_.])[A-Za-z_][A-Za-z0-9_]*(?:\\.[A-Za-z_][A-Za-z0-9_]*){1,2}\\s*(?=\\()"
         }
       ]
     },

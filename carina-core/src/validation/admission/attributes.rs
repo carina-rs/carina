@@ -1169,6 +1169,7 @@ fn typed_resource_attribute_admissions<
                 | DeferredValue::ResolvedFunctionCall { .. }
                 | DeferredValue::Unavailable { .. }
                 | DeferredValue::Secret(_)
+                | DeferredValue::ProviderFunction(_)
                 | DeferredValue::Unknown(_)
                 | DeferredValue::Placeholder(_),
             ) => return Ok(Default::default()),
@@ -1378,6 +1379,7 @@ fn typed_resource_attribute_admissions<
                 | DeferredValue::ResolvedFunctionCall { .. }
                 | DeferredValue::Unavailable { .. }
                 | DeferredValue::Secret(_)
+                | DeferredValue::ProviderFunction(_)
                 | DeferredValue::Unknown(_)
                 | DeferredValue::Placeholder(_),
             ) => {}

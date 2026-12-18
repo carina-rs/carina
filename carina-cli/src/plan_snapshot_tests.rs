@@ -1578,7 +1578,7 @@ fn snapshot_nested_write_only() {
     assert_eq!(finding.code(), "secret-reference");
     assert_eq!(
         finding.message(),
-        "Cannot read an attribute or leaf containing secret() or decrypt(); move the public part into a let and use it from there."
+        "Cannot read an attribute or leaf containing secret(); move the public part into a let and use it from there."
     );
     assert_eq!(
         finding.location().file().path(),

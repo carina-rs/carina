@@ -322,6 +322,7 @@ pub(crate) fn evaluate_static_value(
             | DeferredValue::ResourceRef { .. }
             | DeferredValue::BindingRef { .. }
             | DeferredValue::Coalesce { .. }
+            | DeferredValue::ProviderFunction(_)
             | DeferredValue::Unknown(_)
             | DeferredValue::Placeholder(_),
         ) => Ok(value),

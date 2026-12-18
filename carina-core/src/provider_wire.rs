@@ -337,7 +337,7 @@ impl<T: ProviderWirePayload> fmt::Debug for WireReady<T> {
 pub(crate) fn project_plaintext(value: &Value) -> Result<protocol::Value, ProtocolConvertError> {
     match value {
         Value::Deferred(DeferredValue::Secret(payload)) => {
-            payload.try_project_plaintext(project_plaintext)
+            payload.value().try_project_plaintext(project_plaintext)
         }
         Value::Concrete(ConcreteValue::List(values)) => values
             .iter()

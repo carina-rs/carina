@@ -441,6 +441,28 @@ mod version_checked_bindings {
             }
         }
 
+        pub(super) async fn call_function(
+            &self,
+            store: &mut Store<HostState>,
+            name: &str,
+            args: &[wit_types::Value],
+        ) -> wasmtime::Result<Result<wit_types::Value, wit_types::ProviderError>> {
+            match &self.raw {
+                RawWasmBindings::Basic(bindings) => {
+                    bindings
+                        .carina_provider_provider()
+                        .call_call_function(store, name, args)
+                        .await
+                }
+                RawWasmBindings::Http(bindings) => {
+                    bindings
+                        .carina_provider_provider()
+                        .call_call_function(store, name, args)
+                        .await
+                }
+            }
+        }
+
         pub(super) async fn call_resolve_references(
             &self,
             store: &mut Store<HostState>,
@@ -788,6 +810,195 @@ mod version_checked_bindings {
     #[cfg(test)]
     mod function_export_tests {
         use super::*;
+
+        const FUNCTION_CIPHERTEXT: &str = "PF4759_ENCRYPTED_INPUT";
+        const FUNCTION_PLAINTEXT: &str = "mock-decrypted:PF4759_ENCRYPTED_INPUT";
+
+        struct FunctionGuest {
+            store: super::super::guest_store::GuestStore,
+            bindings: CarinaProvider,
+            schemas: serde_json::Value,
+        }
+
+        impl FunctionGuest {
+            // Call the confined WIT export directly: host result conversion
+            // cannot satisfy the SDK's before-return registration promise.
+            #[allow(
+                clippy::result_large_err,
+                reason = "Preserve the WIT signature in this test adapter"
+            )]
+            async fn call(
+                &mut self,
+                name: &str,
+                arguments: &[wit_types::Value],
+            ) -> Result<wit_types::Value, wit_types::ProviderError> {
+                self.store
+                    .call(|store| {
+                        self.bindings
+                            .carina_provider_provider()
+                            .call_call_function(store, name, arguments)
+                    })
+                    .await
+                    .unwrap()
+                    .expect("invalid functions return provider-error rather than trapping")
+            }
+        }
+
+        async fn initialized_function_guest() -> FunctionGuest {
+            let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../target/wasm32-wasip2/debug/carina-provider-mock.wasm");
+            let bytes = std::fs::read(path).expect("build the mock WASM fixture offline");
+            let engine = WasmProviderFactory::create_engine().unwrap();
+            let component = Component::new(&engine, bytes).unwrap();
+            let identity = ProviderLoadIdentity::for_test("mock");
+            let label = Arc::new(ProviderLabel {
+                name: identity.configured_name().into(),
+                source: identity.source().clone(),
+            });
+            let (mut store, bindings) = create_instance(
+                &engine,
+                &component,
+                label,
+                GuestNetwork::SchemaOnly,
+                GuestCallBudget::PRODUCTION,
+                None,
+            )
+            .await
+            .unwrap_or_else(|_| panic!("mock provider should instantiate"));
+            let session =
+                carina_core::provider::ProviderPlan::state_only().test_session("mock", None, None);
+            store.set_configuration_secrets(session.guest_inputs());
+            let RawWasmBindings::Basic(bindings) = bindings.raw else {
+                panic!("expected the basic world")
+            };
+            store
+                .call(|store| {
+                    bindings
+                        .carina_provider_provider()
+                        .call_initialize(store, &[])
+                })
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let schemas = store
+                .call(|store| bindings.carina_provider_provider().call_schemas(store))
+                .await
+                .unwrap()
+                .unwrap();
+            let schemas = serde_json::from_str(&schemas).unwrap();
+            FunctionGuest {
+                store,
+                bindings,
+                schemas,
+            }
+        }
+
+        #[tokio::test]
+        async fn provider_functions_wasm_sdk_serializes_its_function_declarations() {
+            let guest = initialized_function_guest().await;
+            let functions = guest.schemas["functions"]
+                .as_array()
+                .expect("required function table");
+            let declaration = functions
+                .iter()
+                .find(|function| function["name"] == "kms.decrypt")
+                .expect("mock SDK witness declares kms.decrypt");
+            assert_eq!(declaration["params"][0]["name"], "ciphertext");
+            assert_eq!(declaration["params"][0]["optional"], false);
+            assert_eq!(declaration["params"][1]["name"], "key_id");
+            assert_eq!(declaration["params"][1]["optional"], true);
+            assert_eq!(declaration["returns"]["kind"], "secret");
+        }
+
+        #[tokio::test]
+        async fn provider_functions_wasm_dispatches_positional_and_trailing_optional_args() {
+            let mut guest = initialized_function_guest().await;
+            for args in [
+                vec![wit_types::Value::StrVal(FUNCTION_CIPHERTEXT.into())],
+                vec![
+                    wit_types::Value::StrVal(FUNCTION_CIPHERTEXT.into()),
+                    wit_types::Value::StrVal("alias/test".into()),
+                ],
+            ] {
+                let result = guest.call("kms.decrypt", &args).await;
+                let wit_types::Value::StrVal(value) = result.expect("declared function executes")
+                else {
+                    panic!("mock decrypt must return a String")
+                };
+                assert_eq!(value, FUNCTION_PLAINTEXT);
+            }
+        }
+
+        #[tokio::test]
+        async fn provider_functions_wasm_dispatches_one_word_names() {
+            let mut guest = initialized_function_guest().await;
+            let result = guest
+                .call(
+                    "decrypt",
+                    &[wit_types::Value::StrVal(FUNCTION_CIPHERTEXT.into())],
+                )
+                .await;
+            let wit_types::Value::StrVal(value) = result.expect("one-word declaration executes")
+            else {
+                panic!("mock decrypt must return a String")
+            };
+            assert_eq!(value, FUNCTION_PLAINTEXT);
+        }
+
+        #[tokio::test]
+        async fn provider_functions_wasm_sdk_registers_result_before_returning_it() {
+            let mut guest = initialized_function_guest().await;
+            let result = guest
+                .call(
+                    "kms.decrypt",
+                    &[wit_types::Value::StrVal(FUNCTION_CIPHERTEXT.into())],
+                )
+                .await;
+            let wit_types::Value::StrVal(value) = result.expect("declared function executes")
+            else {
+                panic!("mock decrypt must return a String")
+            };
+            assert_eq!(value, FUNCTION_PLAINTEXT);
+            let secrets = guest
+                .store
+                .known_secrets()
+                .expect("guest must register its function result before returning");
+            let mut rendered = Vec::new();
+            {
+                let mut writer =
+                    carina_core::provider_text::RedactingLineWriter::new(&secrets, &mut rendered);
+                writer.push_str(&value).unwrap();
+                writer.finish().unwrap();
+            }
+            assert_eq!(String::from_utf8(rendered).unwrap(), "(secret)\n");
+        }
+
+        #[tokio::test]
+        async fn provider_functions_wasm_invalid_args_are_safe_invalid_input_errors() {
+            let mut guest = initialized_function_guest().await;
+            for args in [
+                vec![],
+                vec![wit_types::Value::IntVal(1)],
+                vec![
+                    wit_types::Value::StrVal("PF4759_ARGUMENT_CANARY".into()),
+                    wit_types::Value::IntVal(1),
+                ],
+                vec![wit_types::Value::StrVal("PF4759_ARGUMENT_CANARY".into()); 3],
+            ] {
+                let result = guest.call("kms.decrypt", &args).await;
+                let error = result.expect_err("invalid arguments must not reach the handler");
+                let wit_types::ProviderError::InvalidInput(detail) = error else {
+                    panic!("expected invalid-input")
+                };
+                assert!(!detail.message.contains("PF4759_ARGUMENT_CANARY"));
+                assert!(!detail.message.contains(FUNCTION_PLAINTEXT));
+                assert!(
+                    !detail.message.contains("declares no function"),
+                    "the declared name must be resolved before checking args"
+                );
+            }
+        }
 
         #[tokio::test]
         async fn mock_call_function_rejects_unknown_name_without_arguments() {
@@ -3372,6 +3583,33 @@ impl WasmProvider {
 }
 
 impl Provider for WasmProvider {
+    fn call_function(
+        &self,
+        request: carina_core::provider::ProviderFunctionRequest<'_>,
+    ) -> ProviderResult<carina_core::resource::ProviderFunctionOutput> {
+        let name = request.name();
+        let args = request.arguments();
+        tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current().block_on(async {
+                let args = args
+                    .iter()
+                    .map(wasm_convert::core_to_wit_value)
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|_| ProviderError::invalid_input("invalid function arguments"))?;
+                let locked = self.instance.acquire("call_function").await?;
+                let result = locked
+                    .call("call_function", async |bindings, store| {
+                        bindings.call_function(store, name, &args).await
+                    })
+                    .await?
+                    .map_err(wasm_convert::wit_to_core_provider_error)?;
+                let result = wasm_convert::wit_to_core_value(&result)
+                    .map_err(|_| ProviderError::invalid_input("invalid function result"))?;
+                Ok(carina_core::resource::ProviderFunctionOutput::new(result))
+            })
+        })
+    }
+
     fn name(&self) -> &str {
         &self.name
     }

@@ -2837,7 +2837,6 @@ fn standalone_module_type_resolution_keeps_cli_location_and_lsp_range() {
     let strict_context = carina_core::parser::ProviderContext {
         environment: carina_core::EnvironmentSnapshot::empty(),
         provider_config_schemas: Default::default(),
-        decryptor: None,
         custom_types: carina_core::provider::provider_custom_types_from_factories(Arc::new(
             factories_for(&schemas),
         )),

@@ -88,6 +88,9 @@ fn decode_float(value: f64) -> Result<carina_provider_protocol::FiniteF64, WasmV
 /// equivalent to the pre-#2387 `ResourceRef` debug-string.
 pub(crate) fn core_to_wit_value(v: &CoreValue) -> Result<wit::Value, SerializationError> {
     match v {
+        CoreValue::Deferred(DeferredValue::ProviderFunction(_)) => {
+            Err(SerializationError::UnresolvedProviderFunction)
+        }
         CoreValue::Deferred(DeferredValue::ModuleIf(_)) => {
             Err(SerializationError::UnexpandedModuleIf {
                 context: SerializationContext::WasmBoundary,
@@ -198,7 +201,9 @@ pub(crate) fn core_to_wit_value(v: &CoreValue) -> Result<wit::Value, Serializati
             })
         }
         CoreValue::Deferred(DeferredValue::Secret(inner)) => {
-            let json = inner.project_plaintext_json_for_transport(core_value_to_json)?;
+            let json = inner
+                .value()
+                .project_plaintext_json_for_transport(core_value_to_json)?;
             let json_str =
                 serde_json::to_string(&json).expect("serde_json::Value -> String is infallible");
             Ok(wit::Value::SecretVal(json_str))
@@ -469,6 +474,9 @@ pub(crate) fn wit_to_core_binding_pattern(
 /// arms unreachable in legitimate desired-normalization flows.
 fn core_value_to_json(v: &CoreValue) -> Result<serde_json::Value, SerializationError> {
     match v {
+        CoreValue::Deferred(DeferredValue::ProviderFunction(_)) => {
+            Err(SerializationError::UnresolvedProviderFunction)
+        }
         CoreValue::Deferred(DeferredValue::ModuleIf(_)) => {
             Err(SerializationError::UnexpandedModuleIf {
                 context: SerializationContext::WasmBoundary,
@@ -570,9 +578,9 @@ fn core_value_to_json(v: &CoreValue) -> Result<serde_json::Value, SerializationE
         // that decode `list-val` / `map-val` see the inner JSON shape;
         // `secret-val` is the channel used to mark the *attribute* itself
         // as a secret.
-        CoreValue::Deferred(DeferredValue::Secret(inner)) => {
-            inner.project_plaintext_json_for_transport(core_value_to_json)
-        }
+        CoreValue::Deferred(DeferredValue::Secret(inner)) => inner
+            .value()
+            .project_plaintext_json_for_transport(core_value_to_json),
         CoreValue::Deferred(DeferredValue::Placeholder(never)) => match *never {},
         CoreValue::Reference(never) | CoreValue::Conversion(never) => match *never {},
     }
@@ -2213,7 +2221,7 @@ mod tests {
         #[test]
         fn host_rejects_current_envelope_missing_required_edges() {
             let error = json_to_provider_schema(
-                r#"{"resources":[],"reference_forms":[]}"#,
+                r#"{"resources":[],"reference_forms":[],"functions":[]}"#,
                 CoreValidatedConfigSchema::default(),
             )
             .expect_err("current protocol must require assignability_edges");
@@ -2784,6 +2792,7 @@ mod tests {
             predicate: proto::InputPredicate::Present,
         });
         let mut json = serde_json::to_value(proto::ProviderSchemaEnvelope {
+            functions: vec![],
             resources: vec![resource],
             reference_forms: Vec::new(),
             assignability_edges: Vec::new(),
@@ -4462,10 +4471,12 @@ mod tests {
         let wit_v = core_to_wit_value(&original).unwrap();
         let back = wit_to_core_value(&wit_v).unwrap();
         match back {
-            CoreValue::Deferred(DeferredValue::Secret(inner)) => match inner.plaintext_for_test() {
-                CoreValue::Concrete(ConcreteValue::String(s)) => assert_eq!(s, "hunter2"),
-                other => panic!("expected inner String, got: {other:?}"),
-            },
+            CoreValue::Deferred(DeferredValue::Secret(inner)) => {
+                match inner.value().plaintext_for_test() {
+                    CoreValue::Concrete(ConcreteValue::String(s)) => assert_eq!(s, "hunter2"),
+                    other => panic!("expected inner String, got: {other:?}"),
+                }
+            }
             other => panic!("expected Secret, got: {other:?}"),
         }
     }

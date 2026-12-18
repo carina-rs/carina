@@ -201,7 +201,7 @@ impl From<ParseErrorLeaf> for ParseError {
 
 impl std::fmt::Display for ParseError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        if let Some(error) = self.decrypt_error() {
+        if let Some(error) = self.provider_function_error() {
             return std::fmt::Display::fmt(&error, f);
         }
         match self {
@@ -225,9 +225,9 @@ impl std::fmt::Display for ParseError {
 
 impl std::error::Error for ParseError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        // Fixed decrypt diagnostics are terminal, including through location
-        // wrappers. Exposing their Display again would duplicate the reason.
-        if self.decrypt_error().is_some() {
+        // Bound provider failures already own their complete masked cause chain.
+        // Parser location wrappers must not render that diagnostic twice.
+        if self.provider_function_error().is_some() {
             return None;
         }
         match self {
@@ -240,9 +240,9 @@ impl std::error::Error for ParseError {
 
 impl std::fmt::Debug for ParseError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        if let Some(error) = self.decrypt_error() {
+        if let Some(error) = self.provider_function_error() {
             return f
-                .debug_struct("Decrypt")
+                .debug_struct("ProviderFunction")
                 .field("error", &error)
                 .field("range", &self.diagnostic_range())
                 .finish();
@@ -295,11 +295,11 @@ impl std::fmt::Debug for ParseError {
 /// ```
 #[derive(Debug, thiserror::Error)]
 pub enum ParseErrorLeaf {
-    /// Only the fixed failure and coordinates may cross a secret boundary.
+    /// The initialized provider's already masked failure and authored coordinates.
     #[error("{error}")]
-    Decrypt {
+    ProviderFunction {
         line: usize,
-        error: super::DecryptError,
+        error: super::ProviderFunctionFailure,
     },
 
     /// A live parser inventory lost a required authored correspondence.
@@ -442,7 +442,7 @@ pub enum ParseErrorLeaf {
     },
 
     #[error(
-        "Invalid expression at line {line}: backend {backend_type} attribute '{attribute}' must be a plain string or other non-secret value; secret()- and decrypt()-derived values are not allowed"
+        "Invalid expression at line {line}: backend {backend_type} attribute '{attribute}' must be a plain string or other non-secret value; secret()-derived values are not allowed"
     )]
     SecretDerivedBackendAttribute {
         backend_type: String,
@@ -682,8 +682,39 @@ impl ParseError {
 
     /// Whether this failure rejected an intrinsic outside its authored position.
     /// Protection preserves this classification without retaining error text.
+    pub(crate) fn is_public_secret_failure(&self) -> bool {
+        match self.layer() {
+            ParseErrorLayer::Located { inner, .. }
+            | ParseErrorLayer::AtElement { inner, .. }
+            | ParseErrorLayer::DeferredForBodyTemplate { inner, .. } => {
+                inner.is_public_secret_failure()
+            }
+            ParseErrorLayer::Leaf(ParseErrorLeaf::Evaluation { error, .. }) => {
+                error.is_secret_in_public_position()
+            }
+            ParseErrorLayer::Leaf(_) => false,
+        }
+    }
+
     pub fn is_secret_position_failure(&self) -> bool {
         self.secret_position_report().is_some() || self.provider_secret_finding().is_some()
+    }
+
+    /// A buffer's argument finding must be retried with its sibling bindings.
+    /// The failure stays protected while the directory supplies that context.
+    pub fn needs_directory_context(&self) -> bool {
+        match self.layer() {
+            ParseErrorLayer::Located { inner, .. }
+            | ParseErrorLayer::AtElement { inner, .. }
+            | ParseErrorLayer::DeferredForBodyTemplate { inner, .. } => {
+                inner.needs_directory_context()
+            }
+            ParseErrorLayer::Leaf(ParseErrorLeaf::ProtectedFile(failure)) => matches!(
+                failure.kind(),
+                super::ParseFailureKind::ProviderArguments(_)
+            ),
+            ParseErrorLayer::Leaf(_) => false,
+        }
     }
 
     pub fn provider_secret_finding(
@@ -713,7 +744,7 @@ impl ParseError {
                 ParseErrorLeaf::ProviderSecret(_)
                 | ParseErrorLeaf::RetainedEvidence(_)
                 | ParseErrorLeaf::InsideSecret { .. }
-                | ParseErrorLeaf::Decrypt { .. }
+                | ParseErrorLeaf::ProviderFunction { .. }
                 | ParseErrorLeaf::SecretInConstraint { .. }
                 | ParseErrorLeaf::InterpolationInConstraintString { .. }
                 | ParseErrorLeaf::UnavailableSecret(_)
@@ -749,16 +780,18 @@ impl ParseError {
         }
     }
 
-    /// A source-free decryption reason through every parser-owned wrapper.
-    pub fn decrypt_error(&self) -> Option<super::DecryptError> {
+    /// A session-bound provider failure through every parser-owned wrapper.
+    pub fn provider_function_error(&self) -> Option<super::ProviderFunctionFailure> {
         match self.layer() {
             ParseErrorLayer::Located { inner, .. }
             | ParseErrorLayer::AtElement { inner, .. }
-            | ParseErrorLayer::DeferredForBodyTemplate { inner, .. } => inner.decrypt_error(),
+            | ParseErrorLayer::DeferredForBodyTemplate { inner, .. } => {
+                inner.provider_function_error()
+            }
             ParseErrorLayer::Leaf(leaf) => match leaf {
-                ParseErrorLeaf::Decrypt { error, .. } => Some(*error),
-                ParseErrorLeaf::ProtectedFile(failure) => failure.decrypt_error(),
-                ParseErrorLeaf::Evaluation { error, .. } => error.decrypt_error(),
+                ParseErrorLeaf::ProviderFunction { error, .. } => Some(error.clone()),
+                ParseErrorLeaf::ProtectedFile(failure) => failure.provider_function_error(),
+                ParseErrorLeaf::Evaluation { error, .. } => error.provider_function_error(),
                 ParseErrorLeaf::ProviderSecret(_)
                 | ParseErrorLeaf::RetainedEvidence(_)
                 | ParseErrorLeaf::InsideSecret { .. }
@@ -807,7 +840,7 @@ impl ParseError {
                 ParseErrorLeaf::ProviderSecret(_)
                 | ParseErrorLeaf::RetainedEvidence(_)
                 | ParseErrorLeaf::InsideSecret { .. }
-                | ParseErrorLeaf::Decrypt { .. }
+                | ParseErrorLeaf::ProviderFunction { .. }
                 | ParseErrorLeaf::SecretInConstraint { .. }
                 | ParseErrorLeaf::InterpolationInConstraintString { .. }
                 | ParseErrorLeaf::UnavailableSecret(_)
@@ -860,7 +893,7 @@ impl ParseError {
             ParseErrorLayer::Leaf(leaf) => leaf,
         };
         match leaf {
-            ParseErrorLeaf::Decrypt { line, .. } => Some(ParseWarningSpan {
+            ParseErrorLeaf::ProviderFunction { line, .. } => Some(ParseWarningSpan {
                 start_line: *line,
                 start_column: 1,
                 end_line: *line,
@@ -961,11 +994,13 @@ impl ParseError {
 
     pub(crate) fn from_resolution(error: crate::resolver::ResolutionError, line: usize) -> Self {
         use crate::resolver::ResolutionError;
-        if let Some(error) = error.decrypt_error() {
-            return Self::Leaf(ParseErrorLeaf::Decrypt { line, error });
+        if let Some(error) = error.provider_function_error() {
+            return Self::Leaf(ParseErrorLeaf::ProviderFunction { line, error });
         }
         match error {
-            ResolutionError::Decrypt(error) => Self::Leaf(ParseErrorLeaf::Decrypt { line, error }),
+            ResolutionError::ProviderFunction(error) => {
+                Self::Leaf(ParseErrorLeaf::ProviderFunction { line, error })
+            }
             ResolutionError::Message(message) => {
                 Self::Leaf(ParseErrorLeaf::InvalidExpression { line, message })
             }
@@ -989,12 +1024,12 @@ impl ParseError {
         if self.is_secret_position_failure() {
             return self;
         }
-        if let Some(error) = self.decrypt_error() {
+        if let Some(error) = self.provider_function_error() {
             return match self.diagnostic_range() {
                 Some(range) => Self::Leaf(ParseErrorLeaf::ProtectedFile(Box::new(
-                    super::ProtectedParseFailure::decrypt(error, range),
+                    super::ProtectedParseFailure::provider_function(error, range),
                 ))),
-                None => Self::Leaf(ParseErrorLeaf::Decrypt {
+                None => Self::Leaf(ParseErrorLeaf::ProviderFunction {
                     line: fallback_line,
                     error,
                 }),
@@ -1016,8 +1051,8 @@ impl ParseError {
                 line: fallback_line,
             }),
             Self::Leaf(leaf) => match leaf {
-                ParseErrorLeaf::Decrypt { line, error } => {
-                    Self::Leaf(ParseErrorLeaf::Decrypt { line, error })
+                ParseErrorLeaf::ProviderFunction { line, error } => {
+                    Self::Leaf(ParseErrorLeaf::ProviderFunction { line, error })
                 }
                 ParseErrorLeaf::UnavailableSecret(error) => {
                     Self::Leaf(ParseErrorLeaf::UnavailableSecret(error.inside_secret()))
@@ -1165,7 +1200,7 @@ impl ParseError {
                     .map(|finding| finding.location().file().path()),
                 ParseErrorLeaf::RetainedEvidence(_)
                 | ParseErrorLeaf::InsideSecret { .. }
-                | ParseErrorLeaf::Decrypt { .. }
+                | ParseErrorLeaf::ProviderFunction { .. }
                 | ParseErrorLeaf::SecretInConstraint { .. }
                 | ParseErrorLeaf::InterpolationInConstraintString { .. }
                 | ParseErrorLeaf::UnavailableSecret(_)
@@ -1330,23 +1365,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn decrypt_reasons_cross_parse_and_resolution_wrappers_without_context_or_sources() {
+    fn provider_function_failure_crosses_parse_and_resolution_wrappers_without_context_or_sources()
+    {
         use std::error::Error;
         let inventory = super::super::parse_syntax_inventory(
-            "mock.Resource { comment = decrypt('CIPHERTEXT_CANARY') }",
+            "mock.Resource { comment = secret('CIPHERTEXT_CANARY') }",
             Path::new("main.crn"),
         )
         .unwrap();
         let location = inventory.syntax().secret_uses().allowed_positions()[0]
             .location()
             .clone();
-        for (failure, message) in super::super::decrypt_tests::FAILURES {
+        {
+            let failure = super::super::ProviderFunctionFailure::from(
+                crate::provider::HostError::internal("provider function failed"),
+            );
+            let message = failure.to_string();
             let error = ParseError::Located {
                 path: "main.crn".into(),
                 error: Box::new(ParseError::AtElement(Box::new(super::super::Located::new(
                     location.clone(),
                     ParseError::from_resolution(
-                        crate::resolver::ResolutionError::Decrypt(failure),
+                        crate::resolver::ResolutionError::ProviderFunction(failure.clone()),
                         1,
                     ),
                 )))),
@@ -1356,7 +1396,7 @@ mod tests {
             assert_eq!(crate::executor::render_error_chain(&error), message);
             assert_eq!(
                 crate::resolver::ResolutionError::from(error),
-                crate::resolver::ResolutionError::Decrypt(failure)
+                crate::resolver::ResolutionError::ProviderFunction(failure)
             );
         }
     }

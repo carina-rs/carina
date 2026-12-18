@@ -77,10 +77,9 @@ fn issue_4384_secret_container() {
         ))),
         &directory,
     );
-    assert!(
-        cli.iter()
-            .any(|message| message.contains("allowed only as complete attribute"))
-    );
+    assert!(cli.iter().any(|message| message.contains(
+        carina_core::validation::secret_uses::SecretPositionKind::CollectionPayload.message()
+    )));
     let diagnostics = lsp_diagnostics(&engine, &directory, "main.crn");
     let finding = diagnostics
         .iter()
@@ -92,6 +91,10 @@ fn issue_4384_secret_container() {
         })
         .expect("whole collection must be rejected");
     assert_eq!(finding.severity, Some(DiagnosticSeverity::ERROR));
+    assert_eq!(
+        finding.message,
+        carina_core::validation::secret_uses::SecretPositionKind::CollectionPayload.message()
+    );
 }
 shape_test!(issue_4384_behind_ref, "ref");
 shape_test!(issue_4384_recursive_definition, "recursive");

@@ -1043,6 +1043,7 @@ pub struct SyntaxInventory<
 > {
     expressions: super::retained::Expressions<B>,
     secret_uses: crate::validation::secret_uses::SecretUses<B>,
+    provider_argument_judgements: Arc<crate::validation::secret_uses::ProviderArgumentJudgements>,
     declarations: Vec<Located<DeclarationRecord>>,
     // Keep authored names for declaration diagnostics, and scope membership
     // in the binding phase so module expansion cannot leak private names.
@@ -1050,6 +1051,7 @@ pub struct SyntaxInventory<
     type_annotations: Vec<Located<crate::validation::TypeResolutionContext>>,
     attribute_keys: Vec<AttributeKeyLocation>,
     providers: Vec<Located<ProviderDeclaration>>,
+    provider_scope: crate::validation::provider_secrets::ProviderDeclarationScope,
     upstream_sources: Vec<Located<B>>,
     configuration_blocks: Vec<Located<ConfigurationBlock>>,
     backend_keys: Vec<Located<super::AttributeKey>>,
@@ -1062,11 +1064,14 @@ impl<B: crate::resource::BindingAddress> Default for SyntaxInventory<B> {
         Self {
             expressions: Default::default(),
             secret_uses: Default::default(),
+            provider_argument_judgements: Arc::default(),
             declarations: Vec::new(),
             binding_names: Vec::new(),
             type_annotations: Vec::new(),
             attribute_keys: Vec::new(),
             providers: Vec::new(),
+            provider_scope:
+                crate::validation::provider_secrets::ProviderDeclarationScope::Unclassified,
             upstream_sources: Vec::new(),
             configuration_blocks: Vec::new(),
             backend_keys: Vec::new(),
@@ -1080,6 +1085,18 @@ impl<B: crate::resource::BindingAddress> SyntaxInventory<B> {
     pub fn expressions(&self) -> &super::retained::Expressions<B> {
         &self.expressions
     }
+    pub(crate) fn provider_argument_judgements(
+        &self,
+    ) -> &Arc<crate::validation::secret_uses::ProviderArgumentJudgements> {
+        &self.provider_argument_judgements
+    }
+    pub(crate) fn set_provider_argument_judgements(
+        &mut self,
+        judgements: Arc<crate::validation::secret_uses::ProviderArgumentJudgements>,
+    ) {
+        self.provider_argument_judgements = judgements;
+    }
+
     pub(crate) fn secret_uses(&self) -> &crate::validation::secret_uses::SecretUses<B> {
         &self.secret_uses
     }
@@ -1117,10 +1134,18 @@ impl<B: crate::resource::BindingAddress> SyntaxInventory<B> {
         &mut self,
         scope: crate::validation::provider_secrets::ProviderDeclarationScope,
     ) {
+        self.provider_scope = scope;
         for declaration in &mut self.providers {
             declaration.detail_mut().scope = scope;
         }
     }
+    pub(crate) fn inherits_provider_instances(&self) -> bool {
+        matches!(
+            self.provider_scope,
+            crate::validation::provider_secrets::ProviderDeclarationScope::Module
+        )
+    }
+
     pub(crate) fn provider_declarations(&self) -> &[Located<ProviderDeclaration>] {
         &self.providers
     }
@@ -1198,8 +1223,16 @@ impl<B: crate::resource::BindingAddress> SyntaxInventory<B> {
         &self.upstream_sources
     }
     pub(crate) fn extend(&mut self, other: Self) {
+        use crate::validation::provider_secrets::ProviderDeclarationScope;
+        if self.provider_scope != ProviderDeclarationScope::Root
+            && other.provider_scope != ProviderDeclarationScope::Unclassified
+        {
+            self.provider_scope = other.provider_scope;
+        }
         self.expressions.extend(other.expressions);
         self.secret_uses.extend(other.secret_uses);
+        Arc::make_mut(&mut self.provider_argument_judgements)
+            .extend(&other.provider_argument_judgements);
         self.declarations.extend(other.declarations);
         self.binding_names.extend(other.binding_names);
         self.type_annotations.extend(other.type_annotations);
@@ -1219,11 +1252,13 @@ impl<B: crate::resource::BindingAddress> SyntaxInventory<B> {
         SyntaxInventory {
             expressions: self.expressions.map_bindings(map),
             secret_uses: self.secret_uses.map_bindings(map),
+            provider_argument_judgements: self.provider_argument_judgements,
             declarations: self.declarations,
             binding_names: self.binding_names.into_iter().map(&mut *map).collect(),
             type_annotations: self.type_annotations,
             attribute_keys: self.attribute_keys,
             providers: self.providers,
+            provider_scope: self.provider_scope,
             configuration_blocks: self.configuration_blocks,
             backend_keys: self.backend_keys,
             anonymous_headers: self.anonymous_headers,

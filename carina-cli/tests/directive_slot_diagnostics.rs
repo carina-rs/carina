@@ -151,7 +151,7 @@ fn assert_secret_fallback_rejection(
     assert_eq!(finding.code(), "secret-position");
     assert_eq!(
         finding.message(),
-        "secret() and decrypt() are allowed only as complete attribute or literal field values; their payload cannot be a map or list."
+        "secret() is allowed only as a complete attribute value or a value inside a map literal."
     );
     assert_eq!(finding.location().file().path(), path);
     let span = finding.location().span();

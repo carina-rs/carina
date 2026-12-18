@@ -403,6 +403,32 @@ pub struct ProviderSchemaEnvelope {
     pub reference_forms: Vec<ReferenceFormDeclaration>,
     /// Required even for providers that declare no identity edges.
     pub assignability_edges: Vec<AssignabilityEdgeDeclaration>,
+    /// Required even when this provider declares no functions.
+    pub functions: Vec<FunctionDeclaration>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FunctionDeclaration {
+    pub name: String,
+    pub params: Vec<FunctionParameter>,
+    pub returns: FunctionReturn,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FunctionParameter {
+    pub name: String,
+    #[serde(rename = "type")]
+    pub attr_type: AttributeType,
+    pub optional: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum FunctionReturn {
+    Secret {
+        #[serde(rename = "type")]
+        attr_type: AttributeType,
+    },
 }
 
 /// Values an initialized provider instance exposes for expanding short
@@ -2688,6 +2714,7 @@ mod tests {
             .unwrap(),
         };
         let envelope = ProviderSchemaEnvelope {
+            functions: vec![],
             resources: Vec::new(),
             reference_forms: vec![ReferenceFormDeclaration {
                 identity: identity.clone(),

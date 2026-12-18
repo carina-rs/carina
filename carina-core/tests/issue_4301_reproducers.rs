@@ -1,7 +1,5 @@
 //! Correct-behavior regressions for the first slice of carina#4301.
 
-use std::sync::Arc;
-
 use carina_core::{
     EnvironmentSnapshot,
     config_loader::{load_configuration, load_configuration_for_saved_rehydration},
@@ -117,7 +115,7 @@ fn value_is_secret(value: &Value) -> bool {
 }
 
 #[test]
-fn issue_3979_validate_strict_rejects_secret_missing_env_and_decrypt() {
+fn issue_3979_validate_strict_rejects_secret_missing_env_and_old_decrypt() {
     let mut failures = Vec::new();
     for (label, expression) in [
         ("env", "env(\"CARINA_4301_MISSING\")"),
@@ -136,10 +134,7 @@ fn issue_3979_validate_strict_rejects_secret_missing_env_and_decrypt() {
                 ("main.crn", &source),
                 ("providers.crn", "provider mock {}\n"),
             ]);
-            let mut context = ProviderContext::new(EnvironmentSnapshot::empty());
-            context.decryptor = Some(Arc::new(|_, _| {
-                Err(carina_core::parser::DecryptError::Other)
-            }));
+            let context = ProviderContext::new(EnvironmentSnapshot::empty());
             match load_configuration(&ResolvedPath::new(dir.path()).unwrap(), &context) {
                 Ok(_) => failures.push(format!(
                     "{label}/secret={protected}: strict validation accepted failing builtin"
@@ -176,30 +171,23 @@ fn issue_3979_saved_rehydration_retains_unavailable_candidates() {
 }
 
 #[test]
-fn issue_3979_retained_coalesce_does_not_execute_during_strict_resolution() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
+fn issue_3979_retained_coalesce_rejects_provider_call_arguments_at_validate() {
     let dir = fixture(&[
         ("providers.crn", "provider mock {}\n"),
         (
             "main.crn",
-            "let origin = mock.test.resource { name = \"origin\" }\nlet target = mock.test.resource { name = \"target\" comment = decrypt(origin.comment ?? origin.identifier) }\n",
+            "let origin = mock.test.resource { name = \"origin\" }\nlet target = mock.test.resource { name = \"target\" comment = secret(mock.kms.decrypt(origin.comment ?? origin.identifier)) }\n",
         ),
     ]);
-    let calls = Arc::new(AtomicUsize::new(0));
-    let decrypt_calls = Arc::clone(&calls);
-    let mut context = ProviderContext::new(EnvironmentSnapshot::empty());
-    context.decryptor = Some(Arc::new(move |_, _| {
-        decrypt_calls.fetch_add(1, Ordering::SeqCst);
-        Err(carina_core::parser::DecryptError::Other)
-    }));
-    let loaded = load_configuration(&ResolvedPath::new(dir.path()).unwrap(), &context)
-        .expect("a retained fallback is not required yet");
-    assert_eq!(calls.load(Ordering::SeqCst), 0);
-    assert!(matches!(
-        loaded.parsed.resources[1].get_attr("comment"),
-        Some(Value::Deferred(DeferredValue::Secret(_)))
-    ));
+    let context = ProviderContext::new(EnvironmentSnapshot::empty());
+    // The closed provider-argument rule now runs during configuration loading,
+    // including retained coalesce branches, before a pending recipe is minted.
+    let error = match load_configuration(&ResolvedPath::new(dir.path()).unwrap(), &context) {
+        Ok(_) => panic!("an apply-time provider argument must be rejected while loading"),
+        Err(error) => error,
+    };
+    assert_eq!(error.matches("[provider-function]").count(), 1, "{error}");
+    assert!(error.ends_with("main.crn:2:68: [provider-function] mock.kms.decrypt(): arguments must be known at plan time; origin.comment is known only after apply"), "{error}");
 }
 
 #[test]

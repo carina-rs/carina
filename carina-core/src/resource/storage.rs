@@ -152,6 +152,7 @@ fn for_each_storage_child<'a, P: ValueShape, B: BindingAddress>(
             DeferredValue::Secret(secret) => secret.visit_storage(enqueue),
             DeferredValue::ResourceRef { path: _ }
             | DeferredValue::BindingRef { binding: _ }
+            | DeferredValue::ProviderFunction(_)
             | DeferredValue::Unknown(_)
             | DeferredValue::Placeholder(_) => {}
         },
@@ -198,6 +199,10 @@ impl<P: ValueShape, Q: ValueShape, B: BindingAddress> Copier<'_, P, Q, B> {
         child: &mut impl FnMut(&Value<P, B>) -> Value<Q, B>,
     ) -> Value<Q, B> {
         match value {
+            Value::Deferred(DeferredValue::ProviderFunction(call)) => {
+                Value::Deferred(DeferredValue::ProviderFunction(call.clone()))
+            }
+
             Value::Reference(payload) => (self.reference)(payload),
             Value::Conversion(payload) => (self.conversion)(payload),
             Value::Concrete(value) => Value::Concrete(match value {
@@ -219,6 +224,9 @@ impl<P: ValueShape, Q: ValueShape, B: BindingAddress> Copier<'_, P, Q, B> {
                 }
             }),
             Value::Deferred(value) => Value::Deferred(match value {
+                DeferredValue::ProviderFunction(call) => {
+                    DeferredValue::ProviderFunction(call.clone())
+                }
                 DeferredValue::ModuleIf(deferred) => {
                     let crate::parser::DeferredValueIf {
                         condition,
@@ -601,6 +609,10 @@ fn same_deferred<B: BindingAddress>(
     b: &DeferredValue<ParserPlaceholder, B>,
 ) -> bool {
     match a {
+        DeferredValue::ProviderFunction(a) => {
+            matches!(b, DeferredValue::ProviderFunction(b) if a.same_operation(b))
+        }
+
         DeferredValue::ModuleIf(a) => match b {
             DeferredValue::ModuleIf(b) => {
                 let crate::parser::DeferredValueIf {

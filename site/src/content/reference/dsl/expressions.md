@@ -5,10 +5,10 @@ description: For loops, if/else conditionals, let bindings, wait, pipe and compo
 
 Expressions in the Carina DSL normally produce values. They can appear as
 attribute values, function arguments, or in any context where a value is
-expected. `secret()` and `decrypt()` have a narrower authored-position rule:
+expected. `secret()` have a narrower authored-position rule:
 they must be the complete resource attribute value or a literal map/struct field
 value along that attribute's literal path, including fields in lists of structs.
-They cannot appear inside an ordinary expression. See the
+A provider call, such as `secret(aws.kms.decrypt('...'))`, must be the whole payload of `secret()`. It cannot be interpolated or combined with another expression. `decrypt()` is no longer a built-in function. See the
 [security function reference](/reference/dsl/built-in-functions/#secret).
 Resource and module declarations instead produce structural
 handles. A module output can preserve a resource handle; select a resource

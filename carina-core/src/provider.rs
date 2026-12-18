@@ -40,7 +40,6 @@ use crate::provider_text::{
     ProviderErrorText, ProviderKey, ProviderText, RedactionContext, RedactionSet, Retryability,
     TextState, Unbound,
 };
-pub use crate::resource::ProviderDirectiveSchema;
 use crate::resource::{
     CanonicalEnumValue, ConcreteValue, Directives, PartialReadMarker, PendingReRead,
     PreventDestroyResolution, PreventDestroySource, ProviderResource, ResolvedResourceId, Resource,
@@ -49,6 +48,7 @@ use crate::resource::{
 };
 #[cfg(test)]
 use crate::resource::{DataSource, RedactedSecretHash};
+pub use crate::resource::{ProviderDirectiveSchema, ProviderFunctionRequest};
 use crate::schema::{
     CompiledAttributeType as AttributeType, CompiledResourceSchema as ResourceSchema, LeafPath,
     LeafPathSegment, RawShape, RefinedScalarKind, SchemaRegistry, Shape, TypeIdentity,
@@ -6825,6 +6825,17 @@ impl<P: ProviderNormalizer + ?Sized> ProviderNormalizer for Arc<P> {
 /// parameters become non-breaking record-field additions instead of
 /// trait-signature churn.
 pub trait Provider<S: TextState = Unbound>: Send + Sync {
+    /// Opaque result transport; only an authored secret position can seal it.
+    fn call_function(
+        &self,
+        request: crate::resource::ProviderFunctionRequest<'_>,
+    ) -> ProviderResult<crate::resource::ProviderFunctionOutput<S>, S> {
+        Err(ProviderFailure::<S>::invalid_input(format!(
+            "provider declares no function named '{}'",
+            request.name()
+        )))
+    }
+
     /// Name of this Provider (e.g., "aws")
     fn name(&self) -> &str;
 
@@ -7538,6 +7549,7 @@ pub(crate) fn merge_default_tags_with_placeholders<S, D, P: crate::resource::Pla
                 | SerializationError::UnresolvedEnumIdentifier { .. }
                 | SerializationError::UnexpandedModuleIf { .. }
                 | SerializationError::UnavailableSecret(_)
+                | SerializationError::UnresolvedProviderFunction
                 | SerializationError::InsideSecret { .. }),
             ) => {
                 return Err(HostError::invalid_input_caused_by(
@@ -7709,6 +7721,7 @@ impl InitializeOutcomeMint {
 ///     InitializedProvider::new(provider, outcome)
 /// }
 /// ```
+#[derive(Clone)]
 pub struct InitializedProvider {
     pub(crate) provider: Arc<ProviderBoundary<'static>>,
     pub(crate) reference_scope: ReferenceScope,
@@ -7801,6 +7814,7 @@ impl AsRef<dyn HostNormalizer> for ConfiguredNormalizer {
     }
 }
 
+#[derive(Clone)]
 pub struct NormalizerRouter {
     normalizers: Vec<Arc<dyn HostNormalizer>>,
 }
@@ -8072,6 +8086,7 @@ impl ProviderNormalizer<Bound> for NormalizerRouter {
 /// - `binding = Some(name)` is a named instance declared as
 ///   `let <name> = provider <kind> { ... }` and selected via
 ///   `directives { provider = <name> }`.
+#[derive(Clone)]
 pub struct ProviderRouter {
     providers: HashMap<ProviderInstanceKey, InitializedProvider>,
     normalizers: NormalizerRouter,
@@ -8405,6 +8420,29 @@ impl Default for ProviderRouter {
 }
 
 impl ProviderRouter {
+    pub(crate) fn function_declaration(
+        &self,
+        key: &ProviderInstanceKey,
+        instance: &str,
+        name: &str,
+    ) -> HostResult<&crate::schema::FunctionDeclaration<crate::schema::Compiled>> {
+        self.providers
+            .get(key)
+            .ok_or_else(|| HostError::internal("provider function instance is not initialized"))?
+            .provider
+            .function_declaration(key.provider(), instance, name)
+    }
+
+    pub(crate) fn function_provider(
+        &self,
+        key: &ProviderInstanceKey,
+    ) -> HostResult<&dyn HostProvider> {
+        self.providers
+            .get(key)
+            .map(InitializedProvider::provider)
+            .ok_or_else(|| HostError::internal("provider function instance is not initialized"))
+    }
+
     pub fn new() -> Self {
         Self {
             providers: HashMap::new(),
@@ -9356,7 +9394,6 @@ impl LoadedProviderSnapshot {
                         )
                     })
                     .collect(),
-                decryptor: None,
                 custom_types: provider_custom_types_from_factories(std::sync::Arc::clone(
                     &factories,
                 )),
@@ -10328,7 +10365,6 @@ pub fn loaded_provider_snapshot_from_factories(
                 .iter()
                 .map(|factory| (factory.name.clone(), factory.config.clone()))
                 .collect(),
-            decryptor: None,
             custom_types,
             resource_types: crate::parser::ProviderContext::resource_types_from_schema_registry(
                 &schemas,
@@ -10486,6 +10522,13 @@ pub(crate) fn validate_custom_type_annotation(
 /// Provider implementation for Box<dyn Provider>
 /// This enables dynamic dispatch for Providers
 impl<P: Provider + ?Sized> Provider for Box<P> {
+    fn call_function(
+        &self,
+        request: ProviderFunctionRequest<'_>,
+    ) -> ProviderResult<crate::resource::ProviderFunctionOutput> {
+        (**self).call_function(request)
+    }
+
     fn resolve_references<'a>(
         &'a self,
         requests: &'a [crate::references::ReferenceRequest],
@@ -10558,6 +10601,13 @@ impl<P: Provider + ?Sized> Provider for Box<P> {
 }
 
 impl<P: Provider + ?Sized> Provider for Arc<P> {
+    fn call_function(
+        &self,
+        request: ProviderFunctionRequest<'_>,
+    ) -> ProviderResult<crate::resource::ProviderFunctionOutput> {
+        (**self).call_function(request)
+    }
+
     fn resolve_references<'a>(
         &'a self,
         requests: &'a [crate::references::ReferenceRequest],
@@ -10630,6 +10680,13 @@ impl<P: Provider + ?Sized> Provider for Arc<P> {
 }
 
 impl<P: Provider + ?Sized> Provider for &P {
+    fn call_function(
+        &self,
+        request: ProviderFunctionRequest<'_>,
+    ) -> ProviderResult<crate::resource::ProviderFunctionOutput> {
+        (**self).call_function(request)
+    }
+
     fn resolve_references<'a>(
         &'a self,
         requests: &'a [crate::references::ReferenceRequest],

@@ -311,11 +311,16 @@ fn value_has_authored_plan_time_expression<P: PlaceholderKind, B: BindingAddress
         // Main retained secret(<ref>) as a FunctionCall until resolution. Its
         // authored reference expression was complete, while literal secrets
         // remained opaque. Keep that addressing rule at the intrinsic arm.
-        Value::Deferred(DeferredValue::Secret(payload)) => payload.visit(|value| {
-            secret_has_reference_expression(value) && value_has_authored_plan_time_expression(value)
-        }),
+        Value::Deferred(DeferredValue::Secret(payload)) => {
+            let content = payload.value();
+            content.visit(|value| {
+                secret_has_reference_expression(value)
+                    && value_has_authored_plan_time_expression(value)
+            })
+        }
         Value::Deferred(
             DeferredValue::Unavailable { .. }
+            | DeferredValue::ProviderFunction(_)
             | DeferredValue::Unknown(_)
             | DeferredValue::Placeholder(_),
         ) => false,
@@ -1968,10 +1973,12 @@ pub fn reconcile_prefixed_names(
 ///
 /// Unlike `format!("{:?}", value)`, this ensures Map entries are sorted by key,
 /// so the output is consistent across runs (HashMap iteration order is random).
-fn deterministic_value_string<P: crate::resource::ValueKind, B: BindingAddress>(
+pub(crate) fn deterministic_value_string<P: crate::resource::ValueKind, B: BindingAddress>(
     value: &Value<P, B>,
 ) -> String {
     match value {
+        Value::Deferred(DeferredValue::ProviderFunction(call)) => call.identity_label(),
+
         Value::Deferred(DeferredValue::ModuleIf(deferred)) => format!(
             "ModuleIf({}, {}, {})",
             deterministic_value_string(deferred.condition().value()),
@@ -2065,20 +2072,25 @@ fn deterministic_value_string<P: crate::resource::ValueKind, B: BindingAddress>(
             deterministic_value_string(access.base()),
             access.step().to_plaintext_dot_string()
         ),
-        Value::Deferred(DeferredValue::Secret(inner)) => inner
-            .try_project_plaintext(|value| {
-                let material = if secret_has_reference_expression(value) {
-                    format!(
-                        "FunctionCall(secret({}))",
-                        deterministic_value_string(value)
-                    )
-                } else {
-                    format!("Secret({})", deterministic_value_string(value))
-                };
-                Ok::<_, std::convert::Infallible>(material)
-            })
-            .unwrap(),
-
+        Value::Deferred(DeferredValue::Secret(inner)) => {
+            if let Some(label) = inner.provider_function_identity_label() {
+                return label.to_owned();
+            }
+            let content = inner.value();
+            content
+                .try_project_plaintext(|value| {
+                    let material = if secret_has_reference_expression(value) {
+                        format!(
+                            "FunctionCall(secret({}))",
+                            deterministic_value_string(value)
+                        )
+                    } else {
+                        format!("Secret({})", deterministic_value_string(value))
+                    };
+                    Ok::<_, std::convert::Infallible>(material)
+                })
+                .unwrap()
+        }
         Value::Deferred(DeferredValue::Unknown(reason)) => {
             use crate::resource::ApplyTimeUnknown;
             // Variant labels feed identity hashes; keep them stable across Rust renames.
@@ -3969,7 +3981,7 @@ fn resolve_deferred_create_only_value(
         | Err(
             crate::resolver::ResolutionError::Message(_)
             | crate::resolver::ResolutionError::SecretInPublicPosition(_)
-            | crate::resolver::ResolutionError::Decrypt(_)
+            | crate::resolver::ResolutionError::ProviderFunction(_)
             | crate::resolver::ResolutionError::CollectionPayload(_)
             | crate::resolver::ResolutionError::MissingUpstreamExport { .. }
             | crate::resolver::ResolutionError::Knowledge(_)

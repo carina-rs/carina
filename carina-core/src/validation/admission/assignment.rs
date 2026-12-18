@@ -192,6 +192,7 @@ impl<B: BindingAddress> CandidateOrigin<B> {
                 | DeferredValue::ResolvedFunctionCall { .. }
                 | DeferredValue::Access(_)
                 | DeferredValue::Secret(_)
+                | DeferredValue::ProviderFunction(_)
                 | DeferredValue::Unknown(_),
             ) => Self::Expression,
             crate::resource::Value::Reference(never) => {

@@ -1101,6 +1101,22 @@ mod tests {
     }
 
     #[test]
+    fn test_format_provider_call_uses_function_call_style() {
+        let config = FormatConfig::default();
+        for (source, expected) in [
+            (
+                "let value=secret(mock.kms.decrypt ( 'AQID','alias/k'))\n",
+                "let value = secret(mock.kms.decrypt('AQID', 'alias/k'))\n",
+            ),
+            ("let value=Us.decrypt ()\n", "let value = Us.decrypt()\n"),
+        ] {
+            let formatted = format(source, &config).unwrap();
+            assert_eq!(formatted, expected);
+            assert_eq!(format(&formatted, &config).unwrap(), formatted);
+        }
+    }
+
+    #[test]
     fn test_format_postfix_access_on_call_and_parenthesized_pipe_round_trips() {
         let input = "let direct = split('/', role.arn)[1]\n\
                      \n\

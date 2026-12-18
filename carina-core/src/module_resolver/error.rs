@@ -890,7 +890,7 @@ fn parse_error_is_deferred_for_body_rejection(error: &ParseError) -> bool {
             | ParseErrorLeaf::UndefinedDeferredIterable { .. } => true,
             ParseErrorLeaf::ProviderSecret(_)
             | ParseErrorLeaf::RetainedEvidence(_)
-            | ParseErrorLeaf::Decrypt { .. }
+            | ParseErrorLeaf::ProviderFunction { .. }
             | ParseErrorLeaf::InsideSecret { .. }
             | ParseErrorLeaf::SecretInConstraint { .. }
             | ParseErrorLeaf::InterpolationInConstraintString { .. }

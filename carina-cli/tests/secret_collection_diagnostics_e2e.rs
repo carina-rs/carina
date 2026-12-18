@@ -86,7 +86,8 @@ fn assert_secret_collection_parity(assignment: &str, private: &[&str]) {
     let source = format!("mock.test.Collection {{\n  {assignment}\n}}\n");
     std::fs::write(directory.path().join("providers.crn"), "provider mock {}\n").unwrap();
     std::fs::write(directory.path().join("main.crn"), &source).unwrap();
-    let expected = carina_core::validation::secret_uses::SecretUseCode::SecretPosition.message();
+    let expected =
+        carina_core::validation::secret_uses::SecretPositionKind::CollectionPayload.message();
     let cli = carina_cli::commands::validate::validate_with_factories(
         &carina_core::paths::ResolvedPath::new(directory.path()).unwrap(),
         LoadedProviderFactory::for_test(vec![Box::new(CollectionFactory)]),

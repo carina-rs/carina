@@ -335,7 +335,7 @@ fn review3_secret_reference_origins_retain_scope_after_attribute_removal() {
     let Value::Deferred(DeferredValue::Secret(payload)) = original else {
         panic!("secret reference")
     };
-    for normalized in [None, Some(payload.expose_plaintext().clone())] {
+    for normalized in [None, Some(payload.value().expose_plaintext().clone())] {
         parsed.resources[1].attributes.clear();
         if let Some(value) = normalized {
             parsed.resources[1].attributes.insert("attr".into(), value);
@@ -6289,16 +6289,16 @@ fn provider_revision_r2_rejects_user_function() {
 #[test]
 fn provider_loading_attributes_reject_secret_calls_before_literal_checks() {
     for attribute in ["source", "version", "revision"] {
-        for expression in ["secret('LOADING_CANARY')", "decrypt('LOADING_CANARY')"] {
-            let mut context = ProviderContext::new(crate::EnvironmentSnapshot::empty());
-            context.decryptor = Some(std::sync::Arc::new(|_, _| {
-                panic!("a provider loading header must not invoke the decryptor")
-            }));
+        for expression in [
+            "secret('LOADING_CANARY')",
+            "secret(mock.kms.decrypt('LOADING_CANARY'))",
+        ] {
+            let context = ProviderContext::new(crate::EnvironmentSnapshot::empty());
             let input = format!("provider mock {{\n  {attribute} = {expression}\n}}\n");
             let error = parse(&input, &context).expect_err("configuration secret position");
             let message = error.to_string();
             assert!(
-                message.contains("[secret-position] secret() and decrypt() cannot be used in provider or backend configuration."),
+                message.contains("[secret-position] secret() cannot be used in provider or backend configuration."),
                 "{attribute}: {message}",
             );
             assert!(!message.contains("must be a string literal"), "{message}");
@@ -12863,64 +12863,6 @@ fn env_derived_pre_field_subscript_is_shown_in_unresolved_reference_diagnostic()
     assert!(
         !message.contains(crate::schema::SECRET_VALUE_MASK),
         "message={message}"
-    );
-}
-
-#[test]
-fn parse_decrypt_uses_config_decryptor() {
-    let config = ProviderContext {
-        decryptor: Some(std::sync::Arc::new(|ciphertext, _key| {
-            Ok(format!("decrypted:{ciphertext}"))
-        })),
-        ..crate::parser::ProviderContext::new(crate::EnvironmentSnapshot::empty())
-    };
-
-    // decrypt() in resource attributes is resolved during resolve_resource_refs,
-    // so we need to parse and then resolve with config.
-    let input = r#"
-        let my_bucket = aws.s3_bucket {
-            name   = "test-bucket"
-            secret = decrypt("AQICAHh")
-        }
-    "#;
-    let mut parsed = parse(input, &config).unwrap();
-    resolve_resource_refs_with_config(&mut parsed, &config).unwrap();
-    assert_eq!(parsed.resources.len(), 1); // allow: direct — fixture test inspection
-    let secret_val = parsed.resources[0].get_attr("secret").unwrap();
-    crate::assert_differ_eq!(
-        *secret_val,
-        Value::Deferred(DeferredValue::Secret(
-            crate::resource::SecretPayload::from_observation(Value::Concrete(
-                ConcreteValue::String("decrypted:AQICAHh".into())
-            ))
-        ))
-    );
-    assert_eq!(crate::value::format_value(secret_val), "(secret)");
-    let state_value = crate::value::value_to_json(&expanded_value(secret_val)).unwrap();
-    let digest = state_value[crate::value::PERSISTED_SECRET_KEY]
-        .as_str()
-        .expect("Argon2id secret digest");
-    assert!(crate::resource::RedactedSecretHash::from_encoded_digest(digest).is_some());
-    assert!(!state_value.to_string().contains("decrypted:AQICAHh"));
-}
-
-#[test]
-fn parse_decrypt_without_decryptor_errors() {
-    let config = ProviderContext::new(crate::EnvironmentSnapshot::empty());
-
-    let input = r#"
-        let my_bucket = aws.s3_bucket {
-            name   = "test-bucket"
-            secret = decrypt("AQICAHh")
-        }
-    "#;
-    let result = parse(input, &config)
-        .and_then(|mut parsed| resolve_resource_refs_with_config(&mut parsed, &config));
-    assert!(result.is_err());
-    let msg = format!("{}", result.unwrap_err());
-    assert!(
-        msg.contains("requires a configured provider"),
-        "Expected decryptor error, got: {msg}"
     );
 }
 

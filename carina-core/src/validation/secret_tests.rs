@@ -114,7 +114,7 @@ fn secret_origin_4275_calls_pipes_closures_and_composition_wrap_immediately() {
             panic!("{expression}: {value:?}")
         };
         assert!(!matches!(
-            inner.expose_plaintext(),
+            inner.value().expose_plaintext(),
             AuthoredValue::Deferred(AuthoredDeferredValue::Secret(_))
         ));
         assert!(
@@ -367,7 +367,7 @@ fn secret_origin_4275_deferred_for_evaluates_secret_inner_calls_safely() {
         panic!("expected secret")
     };
     assert!(
-        matches!(inner.expose_plaintext(), AuthoredValue::Concrete(crate::resource::ConcreteValue::String(text)) if text == "PRIVATE-TEMPLATE")
+        matches!(inner.value().expose_plaintext(), AuthoredValue::Concrete(crate::resource::ConcreteValue::String(text)) if text == "PRIVATE-TEMPLATE")
     );
     assert!(!format!("{parsed:?}").contains("PRIVATE-TEMPLATE"));
     let error = crate::parser::parse_and_resolve("let producer = mock.test.Secret {}\nlet items = for x in producer.text { mock.test.Secret { text = secret(cidr_subnet(\"private-template-cidr\", 1, 1)) } }").unwrap_err();
@@ -512,7 +512,7 @@ fn secret_origin_4275_deserializer_normalizes_secret_depth() {
         panic!("expected secret")
     };
     assert!(matches!(
-        inner.expose_plaintext(),
+        inner.value().expose_plaintext(),
         ExpandedValue::Concrete(crate::resource::ConcreteValue::String(_))
     ));
 }

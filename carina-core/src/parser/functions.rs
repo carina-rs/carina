@@ -108,6 +108,20 @@ pub(super) fn parse_fn_def(
     warnings: &mut Vec<ParseWarning>,
     preprocessed_file: &super::PreprocessedFile,
 ) -> Result<UserFunction, ParseError> {
+    // The declaration prepass also uses the core authored judgement. It must
+    // reject removed calls and illegal positions before lowering a function body.
+    let authored =
+        ctx.preflight_secret_positions()
+            .within(&super::DeclarationLocation::expression_node(
+                &pair,
+                preprocessed_file,
+                ctx.source_file(),
+            ));
+    if !authored.findings().is_empty() {
+        return Err(ParseError::Leaf(ParseErrorLeaf::ProtectedFile(Box::new(
+            super::ProtectedParseFailure::secret_positions(authored),
+        ))));
+    }
     let type_annotations =
         super::elements::function_type_annotations(&pair, preprocessed_file, ctx.source_file());
     let mut inner = pair.into_inner();
@@ -450,7 +464,8 @@ pub(in crate::parser) fn contains_deferred_user_function_call(value: &Value) -> 
             )
         }),
         Value::Deferred(DeferredValue::Secret(value)) => {
-            value.visit(contains_deferred_user_function_call)
+            let content = value.value();
+            content.visit(contains_deferred_user_function_call)
         }
         Value::Deferred(DeferredValue::Access(access)) => {
             contains_deferred_user_function_call(access.base())
@@ -477,6 +492,7 @@ pub(in crate::parser) fn contains_deferred_user_function_call(value: &Value) -> 
             DeferredValue::ResourceRef { .. }
             | DeferredValue::BindingRef { .. }
             | DeferredValue::Unavailable { .. }
+            | DeferredValue::ProviderFunction(_)
             | DeferredValue::Unknown(_)
             | DeferredValue::Placeholder(_),
         ) => false,
@@ -569,7 +585,7 @@ pub(crate) fn contains_module_argument_matching<B: BindingAddress>(
             matches!(part, crate::resource::InterpolationPart::Expr(value) if contains_module_argument_matching(value, predicate))
         }),
         GenericValue::Deferred(DeferredValue::Secret(inner)) => {
-            inner.visit(|secret_value| { contains_module_argument_matching(secret_value, predicate) })
+            { let content = inner.value(); content.visit(|secret_value| { contains_module_argument_matching(secret_value, predicate) }) }
         }
         GenericValue::Deferred(DeferredValue::Coalesce { value, default }) => {
             contains_module_argument_matching(value, predicate)
@@ -582,7 +598,7 @@ pub(crate) fn contains_module_argument_matching<B: BindingAddress>(
         GenericValue::Deferred(
             DeferredValue::ResourceRef { path: _ }
             | DeferredValue::BindingRef { binding: _ }
-            | DeferredValue::Unknown(_),
+            | DeferredValue::ProviderFunction(_) | DeferredValue::Unknown(_),
         )
         | GenericValue::Concrete(
             ConcreteValue::String(_)
@@ -1334,7 +1350,7 @@ pub(crate) fn validate_pending_function_type_check(
                                 }
                                 leaf @ (ParseErrorLeaf::ProviderSecret(_)
                 | ParseErrorLeaf::RetainedEvidence(_)
-                            | ParseErrorLeaf::Decrypt { .. }
+                            | ParseErrorLeaf::ProviderFunction { .. }
                             | ParseErrorLeaf::InsideSecret { .. }
                             | ParseErrorLeaf::SecretInConstraint { .. }
                             | ParseErrorLeaf::InterpolationInConstraintString { .. }
@@ -1433,7 +1449,7 @@ pub(crate) fn evaluate_user_function<Source: super::context::EvaluationSource>(
                 },
                 leaf @ (ParseErrorLeaf::ProviderSecret(_)
                 | ParseErrorLeaf::RetainedEvidence(_)
-                | ParseErrorLeaf::Decrypt { .. }
+                | ParseErrorLeaf::ProviderFunction { .. }
                 | ParseErrorLeaf::InsideSecret { .. }
                 | ParseErrorLeaf::SecretInConstraint { .. }
                 | ParseErrorLeaf::InterpolationInConstraintString { .. }
@@ -1619,7 +1635,7 @@ pub fn contains_function_call(value: &Value) -> bool {
         Value::Deferred(DeferredValue::Interpolation(parts)) => parts.iter().any(|part| {
             matches!(part, crate::resource::InterpolationPart::Expr(value) if contains_function_call(value))
         }),
-        Value::Deferred(DeferredValue::Secret(inner)) => { inner.visit(|secret_value| { contains_function_call(secret_value) }) },
+        Value::Deferred(DeferredValue::Secret(inner)) => { { let content = inner.value(); content.visit(|secret_value| { contains_function_call(secret_value) }) } },
         Value::Deferred(DeferredValue::IntegerArithmetic(expression)) => {
             contains_function_call(expression.lhs()) || contains_function_call(expression.rhs())
         }
@@ -1896,6 +1912,7 @@ pub(super) fn try_evaluate_fn_value<Source: super::context::EvaluationSource>(
             DeferredValue::ResourceRef { .. }
             | DeferredValue::BindingRef { .. }
             | DeferredValue::Coalesce { .. }
+            | DeferredValue::ProviderFunction(_)
             | DeferredValue::Unknown(_)
             | DeferredValue::Placeholder(_),
         ) => Ok(value),

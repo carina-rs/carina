@@ -238,7 +238,7 @@ impl ExactInferredKind {
                         Kind::List(Box::new(Kind::String { made: false }))
                     }
                     R::Argument(index) => children.get(index)?.exact_kind.as_ref()?.0.clone(),
-                    R::SecretString | R::Any | R::List | R::Map => return None,
+                    R::Any | R::List | R::Map => return None,
                 })
             }
             ExprKind::Integer { .. } if all() => Self(Kind::Int),

@@ -420,7 +420,7 @@ fn round8_deferred_headers_keep_parsed_context_on_all_surfaces() {
         );
         std::fs::write(&path, &source).unwrap();
         let code = "secret-position";
-        let message = "secret() and decrypt() are allowed only as complete attribute or literal field values; their payload cannot be a map or list.";
+        let message = "secret() is allowed only as a complete attribute value or a value inside a map literal.";
         let human = validate(fixture.path(), false);
         assert_eq!(human.status.code(), Some(1));
         assert!(human.stdout.is_empty());
@@ -559,7 +559,7 @@ fn round7_configuration_key_diagnostics_remain_typed_on_all_surfaces() {
     }
 
     let code = "secret-position";
-    let message = "secret() and decrypt() cannot be used in provider or backend configuration.";
+    let message = "secret() cannot be used in provider or backend configuration.";
     let positions = [(20, 36), (41, 63)];
     let json = report(&json_output, positions.len(), 0);
     let expected = positions.map(|(start, end)| {

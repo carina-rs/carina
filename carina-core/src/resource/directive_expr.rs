@@ -656,7 +656,8 @@ fn loop_expression_is_local<P: PlaceholderKind, B: BindingAddress>(value: &Value
         }
         Value::Deferred(DeferredValue::Access(access)) => loop_expression_is_local(access.base()),
         Value::Deferred(DeferredValue::Secret(inner)) => {
-            inner.visit(|secret_value| loop_expression_is_local(secret_value))
+            let content = inner.value();
+            content.visit(|secret_value| loop_expression_is_local(secret_value))
         }
         Value::Deferred(DeferredValue::Interpolation(parts)) => {
             parts.iter().all(|part| match part {
@@ -676,6 +677,7 @@ fn loop_expression_is_local<P: PlaceholderKind, B: BindingAddress>(value: &Value
         Value::Deferred(
             DeferredValue::ResourceRef { .. }
             | DeferredValue::BindingRef { .. }
+            | DeferredValue::ProviderFunction(_)
             | DeferredValue::Unknown(_)
             | DeferredValue::Coalesce { .. }
             | DeferredValue::ModuleIf(_)

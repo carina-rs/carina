@@ -4,7 +4,8 @@ mod tests {
     #[test]
     fn public_builtin_evaluator_rejects_intrinsics() {
         let config = crate::parser::ProviderContext::new(crate::EnvironmentSnapshot::empty());
-        for name in ["secret", "decrypt"] {
+        {
+            let name = "secret";
             let error = crate::builtins::evaluate_builtin_to_value::<
                 crate::resource::AbsoluteBindingAddress,
             >(name, &[], &config)

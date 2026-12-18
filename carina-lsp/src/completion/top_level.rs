@@ -446,7 +446,6 @@ impl CompletionProvider {
         let provider_context = carina_core::parser::ProviderContext {
             environment: provider_ctx.catalog().environment.clone(),
             provider_config_schemas: provider_ctx.catalog().provider_config_schemas.clone(),
-            decryptor: None,
             custom_types: carina_core::parser::ProviderCustomTypes::default(),
             resource_types:
                 carina_core::parser::ProviderContext::resource_types_from_schema_registry(

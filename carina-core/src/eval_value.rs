@@ -951,6 +951,9 @@ impl std::fmt::Display for EvalValueError {
 pub(crate) enum ParsedSinkValue<B: BindingAddress = RelativeBindingName> {
     Ready(Value<B>),
     Pending(PendingValueSlot),
+    /// A declaration-only pass retains the authored sink; concrete call
+    /// arguments are constructed only by the final parse with complete seeds.
+    AwaitingProviderArguments,
 }
 
 impl<B: BindingAddress> EvalValue<B> {

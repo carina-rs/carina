@@ -240,7 +240,7 @@ fn public_json_value(value: &SnapshotValue) -> Result<serde_json::Value, &'stati
                 .collect::<Result<BTreeMap<_, _>, &'static str>>()?;
             Ok(serde_json::Value::Object(sorted.into_iter().collect()))
         }
-        Value::Deferred(DeferredValue::Secret(_))
+        Value::Deferred(DeferredValue::Secret(_) | DeferredValue::ProviderFunction(_))
         | Value::Deferred(DeferredValue::Placeholder(SnapshotLeaf::RedactedSecret { .. })) => {
             Ok(redacted_marker())
         }

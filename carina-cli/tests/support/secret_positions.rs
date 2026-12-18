@@ -26,7 +26,9 @@ impl ValidateExpectation {
         match self {
             Self::Accept => panic!("accepting rows have no rejection message"),
             Self::Judgement(code) | Self::TypedJudgement(code) => code.message(),
-            Self::TypeLayer { .. } => TYPE_LAYER_MESSAGE,
+            Self::TypeLayer { also_judged } => {
+                also_judged.map_or(TYPE_LAYER_MESSAGE, SecretUseCode::message)
+            }
             Self::Other(message) => message,
         }
     }
@@ -90,6 +92,11 @@ impl Fixture {
 
     pub fn configuration_attribute(mut self) -> Self {
         self.expected_position_kind = Some(SecretPositionKind::ConfigurationAttribute);
+        self
+    }
+
+    pub fn collection_payload(mut self) -> Self {
+        self.expected_position_kind = Some(SecretPositionKind::CollectionPayload);
         self
     }
 
@@ -250,12 +257,14 @@ macro_rules! secret_position_cases {
                 "let pw = { k = \"PXold9\" }\n".to_string() + &resource("tags = secret(pw)")
             )
             .typed_judgement(SecretUseCode::SecretPosition)
+            .collection_payload()
         );
         $case!(
             q3_known_list_alias,
             false,
             Fixture::new("let pw = [\"PXold9\"]\n".to_string() + &resource("items = secret(pw)"))
             .typed_judgement(SecretUseCode::SecretPosition)
+            .collection_payload()
         );
         $case!(
             q3_known_list_function,
@@ -265,12 +274,14 @@ macro_rules! secret_position_cases {
                     + &resource("items = secret(pw())")
             )
             .typed_judgement(SecretUseCode::SecretPosition)
+            .collection_payload()
         );
         $case!(
             q3_known_list_builtin,
             false,
             Fixture::resource(r#"items = secret(split(",", "PXold9"))"#)
             .typed_judgement(SecretUseCode::SecretPosition)
+            .collection_payload()
         );
         $case!(
             q3_known_map_module_output,
@@ -284,6 +295,7 @@ macro_rules! secret_position_cases {
                 "attributes { out: map(String) = { k = \"PXold9\" } }\n"
             )
             .typed_judgement(SecretUseCode::SecretPosition)
+            .collection_payload()
         );
         $case!(
             q4_list_literal_field,
@@ -447,12 +459,14 @@ attributes { pw: String = child.password }
             false,
             Fixture::resource(r#"  tags = secret({ k = "PXold9"  pub = "pubA" })"#)
             .judgement(SecretUseCode::SecretPosition)
+            .collection_payload()
         );
         $case!(
             g_whole_list,
             false,
             Fixture::resource(r#"  domain_validation_options = secret(["pubA", "PXold9"])"#)
             .judgement(SecretUseCode::SecretPosition)
+            .collection_payload()
         );
         $case!(
             provider_configuration_attribute,

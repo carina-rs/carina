@@ -178,7 +178,8 @@ fn string(value: &str) -> Value {
 
 #[test]
 fn secret_predicate_display_shares_the_pinned_requirement_with_violations() {
-    let requirement = "must be a secret value (for example `secret(...)` or `decrypt(...)`)";
+    let requirement =
+        "must be a secret value (for example `secret(...)` or `secret(instance.function(...))`)";
     for (scope, scope_text) in [
         (InputRuleScope::CreateOnly, "on create"),
         (InputRuleScope::EveryWrite, "on every write"),

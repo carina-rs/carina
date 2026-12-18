@@ -323,7 +323,7 @@ backend github {
 
 The repository and explicit branch must already exist. Concrete public
 expressions such as `env()` are accepted; unresolved values are rejected.
-`secret()` and `decrypt()` cannot appear in any backend block; they are reserved
+`secret()` cannot appear in any backend block; they are reserved
 for [resource attribute positions](/reference/dsl/built-in-functions/#secret).
 `repository` is an `owner/repo` slug. `branch` must be non-empty and may contain
 `/`. `path` is a non-empty relative repository path with no empty or `..`

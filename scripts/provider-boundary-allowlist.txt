@@ -3,15 +3,10 @@
 # Counts are exact per-token occurrences (including repeats on one line) and must be positive.
 # Remove stale entries and tokens as code is removed.
 # Owners are fixed in the checker (or permanent for the S3 state backend).
-carina-cli/Cargo.toml | aws-config=1,aws-credential-types=1,aws-sdk-kms=1 | carina#4759 | built-in decrypt() calls KMS from the CLI; replaced by provider-declared aws.kms.decrypt
 carina-cli/Cargo.toml | aws-sdk-s3=1 | carina#4775 | S3 SDK used only by test-utils code
 carina-cli/src/commands/mod.rs | aws=1 | carina#4775 | Provider-specific hints and examples
 carina-cli/src/commands/state.rs | awscc=1 | carina#4775 | Provider-specific hints and examples
 carina-cli/src/display/mod.rs | AWS=1 | carina#4775 | Provider-specific hints and examples
-carina-cli/src/kms.rs | aws_credential_types=1,aws_sdk_kms=4 | carina#4759 | built-in decrypt() calls KMS from the CLI; replaced by provider-declared aws.kms.decrypt
-carina-cli/src/main.rs | aws_config=2,aws_sdk_kms=2 | carina#4759 | built-in decrypt() calls KMS from the CLI; replaced by provider-declared aws.kms.decrypt
-carina-core/src/builtins/mod.rs | AWS=1 | carina#4759 | built-in decrypt() calls KMS from the CLI; replaced by provider-declared aws.kms.decrypt
-carina-core/src/parser/config.rs | AWS=1 | carina#4759 | built-in decrypt() calls KMS from the CLI; replaced by provider-declared aws.kms.decrypt
 carina-plugin-sdk/Cargo.toml | aws=2,aws-smithy-runtime-api=2,aws-smithy-types=2,aws-types=2 | carina#4775 | AWS SDK HTTP adapter; moves to the providers in stage 3
 carina-plugin-sdk/src/wasi_http.rs | AwsSdkParts=2,aws=22,aws_smithy_runtime_api=6,aws_smithy_types=1,aws_types=2 | carina#4775 | AWS SDK HTTP adapter; moves to the providers in stage 3
 carina-plugin-sdk/src/wasi_http_body.rs | AWS=1,aws=4,aws_smithy_types=2 | carina#4775 | AWS SDK HTTP adapter; moves to the providers in stage 3

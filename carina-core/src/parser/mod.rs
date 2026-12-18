@@ -73,9 +73,9 @@ mod scalar_constraints;
 mod value_type;
 pub(crate) use resolve::resolve_resource_refs_in_session_unsealed;
 pub use resolve::{
-    AnalysisResolutionError, DEFAULT_TAGS_ATTRIBUTE, PlanProviderConfigurations,
-    ProviderConfiguration, ProviderConfigurations, ReadOnlyProviderConfig, ReadOnlyProviderConfigs,
-    check_function_body_reference_scope, finalize_provider_configs_for_analysis,
+    AnalysisResolutionError, DEFAULT_TAGS_ATTRIBUTE, ProviderConfiguration, ProviderConfigurations,
+    ReadOnlyProviderConfig, ReadOnlyProviderConfigs, check_function_body_reference_scope,
+    finalize_provider_configs_for_analysis,
     resolve_expanded_provider_unresolved_attributes_for_analysis,
     resolve_provider_unresolved_attributes_for_analysis, resolve_resource_refs_from_analysis,
 };
@@ -151,10 +151,10 @@ pub(crate) use ast::{
 pub(crate) use config::ProviderCustomTypeSource;
 pub use config::{
     CredentialDefaultsError, CustomTypeResolver, CustomTypeValidationError,
-    CustomTypeValidationTarget, CustomTypeValidatorFn, DecryptError, DecryptorFn,
-    IdentifiedCustomTypeDeclaration, LoadedProviderContext, NonEmptySchemaTypeOwners,
-    OwnedTypeIdentity, ProviderConfigDeclaration, ProviderContext, ProviderCustomTypes,
-    ResolvedSchemaType, SchemaTypeOwner, unavailable_provider_kinds, validate_custom_type_value,
+    CustomTypeValidationTarget, CustomTypeValidatorFn, IdentifiedCustomTypeDeclaration,
+    LoadedProviderContext, NonEmptySchemaTypeOwners, OwnedTypeIdentity, ProviderConfigDeclaration,
+    ProviderContext, ProviderCustomTypes, ResolvedSchemaType, SchemaTypeOwner,
+    unavailable_provider_kinds, validate_custom_type_value,
 };
 #[cfg(test)]
 pub(crate) use config::{fixture_custom_type_rejection, fixture_invalid_custom_type_value};
@@ -241,8 +241,6 @@ pub(crate) use let_binding::{LetBindingKind, LetBindingRhs, if_structural_handle
 pub(crate) use static_eval::{decide_if_condition, evaluate_static_value, is_static_eval};
 
 #[cfg(test)]
-mod decrypt_tests;
-#[cfg(test)]
 mod tests;
 
 pub(crate) use ast::resolve_loop_directive_value;
@@ -313,3 +311,5 @@ pub(crate) fn observed_expression_for_test(expression: &str) -> crate::resource:
         .into_expanded()
         .unwrap()
 }
+
+pub use crate::resource::ProviderFunctionFailure;

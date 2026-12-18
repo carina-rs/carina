@@ -100,7 +100,8 @@ op_and = { "&&" }
 op_or = { "||" }
 op_not = { "!" }
 validate_primary = {
-    validate_function_call
+    provider_call
+  | validate_function_call
   | null_literal
   | boolean
   | float
@@ -283,6 +284,12 @@ function_call = {
     identifier ~ open_paren ~ (trivia* ~ expression ~ (trivia* ~ comma ~ trivia* ~ expression)*)? ~ trivia* ~ close_paren
 }
 
+// Match the semantic grammar's atomic name and whitespace before `(`.
+provider_call_name = @{ identifier ~ ("." ~ identifier){1,2} }
+provider_call = {
+    provider_call_name ~ trivia* ~ open_paren ~ (trivia* ~ expression ~ (trivia* ~ comma ~ trivia* ~ expression)*)? ~ trivia* ~ close_paren
+}
+
 // Use expression: use { source = "path" } (used in let binding RHS)
 // Mirrors carina.pest:14 upstream_state_expr shape.
 use_expr = {
@@ -333,6 +340,7 @@ primary = {
   | upstream_state_expr
   | provider_expr        // must precede module_call-like fallbacks
   | resource_expr
+  | provider_call
   | for_expr
   | if_expr
   | function_call

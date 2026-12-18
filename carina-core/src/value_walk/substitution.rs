@@ -39,7 +39,7 @@ pub(super) trait ParserRewrite<B: BindingAddress> {
 
     fn leaf(
         &mut self,
-        _input: &LeafInput<'_, Transform, ParserPlaceholder, B>,
+        _input: &ValueLeafInput<'_, Transform, ParserPlaceholder, B>,
         _: RewritePosition,
     ) -> Result<Option<Value<ParserPlaceholder, B>>, Self::Error> {
         Ok(None)
@@ -434,7 +434,10 @@ impl<B: BindingAddress, R: ParserRewrite<B>> BoundTransform<ParserPlaceholder, B
         if self.is_structural_only(at) {
             return leaf.keep(());
         }
-        let result = self.policy.leaf(&leaf.input, self.position(at));
+        let result = match &leaf.input {
+            LeafInput::Value(input) => self.policy.leaf(input, self.position(at)),
+            LeafInput::ProviderCall(_) => return leaf.keep(()),
+        };
         match self.record(result) {
             Ok(Some(value)) => leaf.replace(value, ()),
             Ok(None) => leaf.keep(()),

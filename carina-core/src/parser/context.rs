@@ -35,6 +35,7 @@ pub(crate) struct AuthoredDiagnosticSource {
     file: Arc<super::PreprocessedFile>,
     syntax: Option<Arc<super::SyntaxInventory>>,
     secret_positions: Arc<std::sync::OnceLock<crate::validation::secret_uses::SecretUseReport>>,
+    preflight_positions: Arc<std::sync::OnceLock<crate::validation::secret_uses::SecretUseReport>>,
 }
 
 impl AuthoredDiagnosticSource {
@@ -44,6 +45,7 @@ impl AuthoredDiagnosticSource {
             file,
             syntax: None,
             secret_positions: Arc::default(),
+            preflight_positions: Arc::default(),
         }
     }
 }
@@ -244,6 +246,7 @@ pub(crate) struct ParseContext<'cfg, Source = AuthoredDiagnosticSource> {
     pub(super) bindings: IndexMap<String, ParseBinding>,
     pub(super) allowed_secret_positions:
         Arc<Vec<crate::validation::secret_uses::AllowedSecretPosition>>,
+    provider_argument_scope: Option<Arc<super::SyntaxInventory>>,
     /// Dot addressing authority for function bodies; bare names and
     /// subscripts retain their existing isolated-function interpretation.
     function_body_loops: FunctionBodyLoopHeaders,
@@ -267,7 +270,7 @@ pub(crate) struct ParseContext<'cfg, Source = AuthoredDiagnosticSource> {
     pub(super) seeded_user_functions: HashSet<String>,
     /// Functions currently being evaluated (for recursion detection)
     pub(super) evaluating_functions: Vec<String>,
-    /// Parser configuration (decryptor, custom validators)
+    /// Parser configuration (environment and custom validators)
     pub(super) config: &'cfg ProviderContext,
     pub(super) session:
         Option<&'cfg dyn crate::validation::deferred_types::ProviderTypeCheckContext>,
@@ -410,23 +413,68 @@ impl<'cfg> ParseContext<'cfg, AuthoredDiagnosticSource> {
         declaration
     }
 
+    pub(super) fn set_provider_argument_scope(&mut self, syntax: Arc<super::SyntaxInventory>) {
+        if let Some(local) = self.diagnostic_source.syntax.as_mut() {
+            Arc::make_mut(local).set_provider_argument_judgements(Arc::clone(
+                syntax.provider_argument_judgements(),
+            ));
+        }
+        self.allowed_secret_positions = Arc::new(syntax.secret_uses().allowed_positions().to_vec());
+        self.provider_argument_scope = Some(syntax);
+    }
+
+    pub(super) fn provider_argument_syntax(
+        &self,
+        location: &super::DeclarationLocation,
+    ) -> Result<crate::validation::secret_uses::KnownProviderArgumentSyntax, super::ParseError>
+    {
+        self.provider_argument_scope
+            .as_ref()
+            .or(self.diagnostic_source.syntax.as_ref())
+            .ok_or_else(|| {
+                super::ParseError::Leaf(super::ParseErrorLeaf::InternalError {
+                    expected: "retained syntax".into(),
+                    context: "provider arguments".into(),
+                })
+            })?
+            .provider_argument_syntax(location)
+    }
+
     pub(super) fn secret_position_report(&self) -> crate::validation::secret_uses::SecretUseReport {
+        self.authored_secret_report(
+            &self.diagnostic_source.secret_positions,
+            super::SyntaxInventory::judge_failed_parse,
+        )
+    }
+
+    pub(super) fn preflight_secret_positions(
+        &self,
+    ) -> crate::validation::secret_uses::SecretUseReport {
+        self.authored_secret_report(
+            &self.diagnostic_source.preflight_positions,
+            super::SyntaxInventory::judge_before_evaluation,
+        )
+    }
+
+    fn authored_secret_report(
+        &self,
+        cache: &std::sync::OnceLock<crate::validation::secret_uses::SecretUseReport>,
+        judge: impl FnOnce(&super::SyntaxInventory) -> crate::validation::secret_uses::SecretUseReport,
+    ) -> crate::validation::secret_uses::SecretUseReport {
         let source = &self.diagnostic_source;
-        source
-            .secret_positions
+        cache
             .get_or_init(|| {
                 if let Some(syntax) = &source.syntax {
-                    return syntax.judge_failed_parse();
+                    return judge(syntax);
                 }
-                // Declaration-only prepasses have no retained inventory yet.
-                // Recover it from the same in-memory file, only on rejection.
+                // Declaration prepasses recover syntax from the same in-memory source.
                 let pairs = source
                     .file
                     .parse()
                     .expect("semantic lowering has valid syntax");
                 let (syntax, _) =
                     super::SyntaxInventory::from_pairs(pairs, &source.file, &source.path);
-                syntax.judge_failed_parse()
+                judge(&syntax)
             })
             .clone()
     }
@@ -448,6 +496,8 @@ impl<'cfg> ParseContext<'cfg, AuthoredDiagnosticSource> {
         );
         context.session = self.session;
         context.authored_nodes = self.authored_nodes.clone();
+        context.allowed_secret_positions = Arc::clone(&self.allowed_secret_positions);
+        context.provider_argument_scope = self.provider_argument_scope.clone();
         context.evaluation_scopes = self.evaluation_scopes.clone();
         context
     }
@@ -696,6 +746,7 @@ impl<'cfg, Source: EvaluationSource> ParseContext<'cfg, Source> {
         Self {
             bindings: IndexMap::new(),
             allowed_secret_positions: Arc::default(),
+            provider_argument_scope: None,
             function_body_loops: FunctionBodyLoopHeaders::default(),
             resource_bindings: Arc::default(),
             imported_modules: HashMap::new(),
@@ -1045,6 +1096,16 @@ struct ExpressionSink<'a> {
 }
 
 impl ExpressionMode<'_> {
+    pub(super) fn provider_function_site(&self) -> Option<crate::resource::ProviderFunctionSite> {
+        let sink = self.sink.as_ref()?;
+        match &sink.owner {
+            BindingUseOwner::Resource(address) => Some(crate::resource::ProviderFunctionSite::new(
+                address.resource_id().clone(),
+                sink.root_path.root_name(),
+            )),
+            BindingUseOwner::ModuleArgument { .. } => None,
+        }
+    }
     pub(super) fn is_resource_input(&self) -> bool {
         self.sink
             .as_ref()

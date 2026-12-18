@@ -1402,7 +1402,10 @@ fn rule_violation(rule: &InputRule<Compiled>) -> InputViolation {
 
 fn peel_secret<P: ValueKind>(mut value: &Value<P>) -> &Value<P> {
     while let Value::Deferred(DeferredValue::Secret(secret)) = value {
-        value = secret.expose_plaintext();
+        {
+            let content = secret.value();
+            value = content.expose_plaintext()
+        }
     }
     value
 }

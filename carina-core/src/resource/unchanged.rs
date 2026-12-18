@@ -140,6 +140,10 @@ fn same_deferred<P: ValueKind + Eq, B: BindingAddress>(
     b: &DeferredValue<P, B>,
 ) -> bool {
     match a {
+        DeferredValue::ProviderFunction(a) => {
+            matches!(b, DeferredValue::ProviderFunction(b) if a.same_operation(b))
+        }
+
         DeferredValue::Unknown(a) => {
             let DeferredValue::Unknown(b) = b else {
                 return false;
@@ -304,7 +308,7 @@ fn same_deferred<P: ValueKind + Eq, B: BindingAddress>(
             let DeferredValue::Secret(b) = b else {
                 return false;
             };
-            same_value(a.expose_plaintext(), b.expose_plaintext())
+            a.compare_content(b, same_value)
         }
     }
 }

@@ -155,8 +155,8 @@ use carina_core::resource::{
 #[cfg(any(test, feature = "test-utils"))]
 use carina_core::schema::ValidatedResourceSchema;
 use carina_core::schema::{
-    CompiledResourceSchema as ResourceSchema, OwnerBoundResourceSchema, SchemaKind, SchemaRegistry,
-    TypeError, ValidatedProviderSchemaWitness, resolve_file_block_names_with_schemas,
+    CompiledResourceSchema as ResourceSchema, OwnerBoundResourceSchema, SchemaRegistry, TypeError,
+    resolve_file_block_names_with_schemas,
 };
 use carina_core::shutdown::{ShutdownPhase, ShutdownToken};
 use carina_core::validation;
@@ -3082,9 +3082,9 @@ impl<E> ValidatedConfig<ExpandedCanonicalResources<E>> {
     /// this owner.
     pub(crate) async fn prepare_desired_side_for_plan(
         &mut self,
-        provider_configs: &[ExpandedProviderConfig],
+        provider_configs: &ResolvedProviderConfigs,
         normalizer: &dyn HostNormalizer,
-    ) -> carina_core::provider::HostResult<()> {
+    ) -> Result<(), AppError> {
         let Self {
             wiring, resources, ..
         } = self;
@@ -3103,6 +3103,23 @@ impl<E> ValidatedConfig<ExpandedPlanContext<E>> {
 }
 
 impl<E: Clone> ValidatedConfig<CanonicalResourcePair<E>> {
+    pub(crate) fn prepare_desired_expansion<'state>(
+        &mut self,
+        provider_configs: &ResolvedProviderConfigs,
+        provider: &ProviderRouter,
+        removed: &ResolvedRemovedClaims,
+        state_file: &'state Option<StateFile>,
+    ) -> Result<DeferredForExpansionPrelude<'state>, AppError> {
+        DeferredForExpansionPrelude::new_for_desired(
+            &mut self.resources.inner,
+            provider_configs,
+            provider,
+            removed,
+            state_file,
+            self.wiring.context().schemas(),
+        )
+    }
+
     /// Consume this validated pair through the shared deferred-`for`
     /// expansion transition while retaining its validating provider load.
     pub(crate) async fn expand_deferred_for(
@@ -3301,25 +3318,11 @@ impl WiringContext {
             .map(LoadedProviderFactory::into_factory)
             .collect::<Vec<_>>();
         if uses_builtin_mock {
-            let builtin = carina_provider_mock::builtin_schema_witness();
-            let missing = builtin.resources().iter().filter(|schema| {
-                let parts = schema.parts();
-                let already_registered = if matches!(parts.kind, SchemaKind::DataSource) {
-                    schemas.has_data_source(BUILTIN_PROVIDER_NAME, parts.resource_type)
-                } else {
-                    schemas.has_managed(BUILTIN_PROVIDER_NAME, parts.resource_type)
-                };
-                !already_registered
-            });
-            let missing = ValidatedProviderSchemaWitness::new(
-                missing.cloned().collect(),
-                builtin.config().clone(),
-                builtin.reference_forms().clone(),
-                Vec::new(),
-            )
-            .expect("the filtered built-in mock schemas remain a valid aggregate witness");
             schemas
-                .insert_provider_witness(BUILTIN_PROVIDER_NAME, &missing)
+                .supplement_provider_witness(
+                    BUILTIN_PROVIDER_NAME,
+                    &carina_provider_mock::builtin_schema_witness(),
+                )
                 .expect("the built-in mock exposes one consistent schema witness");
         }
         let mut known_providers = factories
@@ -3467,7 +3470,6 @@ impl WiringContext {
         let loaded = self.provider_context();
         carina_core::parser::ProviderContext {
             environment: self.runtime.environment().clone(),
-            decryptor: None,
             custom_types: loaded.custom_types.with_failed_providers(unavailable),
             resource_types: loaded.resource_types.clone(),
             provider_config_schemas: loaded.provider_config_schemas.clone(),
@@ -6375,8 +6377,9 @@ impl DetectedAutomaticMoves {
     }
 }
 
-/// I/O-free state derived from the identity-reconciled configuration/state
-/// view before managed and data-source refreshes run.
+/// State derived from the identity-reconciled configuration/state view before
+/// managed and data-source refreshes run. Desired construction finishes provider
+/// functions before retaining the graph used for move detection and expansion.
 ///
 /// A caller must choose one of two typed transitions before it can obtain a
 /// prepared expansion value:
@@ -6466,15 +6469,18 @@ pub struct PreserveDeferredForExpansionInputs {
 }
 
 impl<'state> DeferredForExpansionPrelude<'state> {
-    /// Build every state/config-derived input used by deferred `for`
-    /// expansion. Call this after prefix/module/anonymous identity
-    /// reconciliation has produced the state view the plan pipeline uses.
-    pub(crate) fn new<E>(
-        resources: &CanonicalResourcePair<E>,
+    /// Prepare desired functions on initialized routes before the prelude
+    /// snapshots resources for move detection or expansion. Plan, live apply
+    /// and saved-plan verification all enter through this constructor.
+    pub(crate) fn new_for_desired<E>(
+        resources: &mut CanonicalResourcePair<E>,
+        provider_configs: &ResolvedProviderConfigs,
+        provider: &ProviderRouter,
         removed: &ResolvedRemovedClaims,
         state_file: &'state Option<StateFile>,
         schemas: &SchemaRegistry,
     ) -> Result<Self, AppError> {
+        resources.resolve_desired_functions(provider_configs, provider)?;
         Self::from_sorted_resources(
             resources.parsed(),
             resources.sorted_resources().map_err(AppError::Validation)?,
@@ -7217,10 +7223,10 @@ impl<E> ExpandedCanonicalResources<E> {
 
     async fn prepare_desired_side_for_plan(
         &mut self,
-        provider_configs: &[ExpandedProviderConfig],
+        provider_configs: &ResolvedProviderConfigs,
         normalizer: &dyn HostNormalizer,
         schemas: &SchemaRegistry,
-    ) -> carina_core::provider::HostResult<()> {
+    ) -> Result<(), AppError> {
         self.resources
             .prepare_desired_side_for_plan(provider_configs, normalizer, schemas)
             .await
@@ -7525,8 +7531,8 @@ pub(crate) async fn prepare_refreshed_desired(
         .map(|(id, current)| (id.clone(), current.clone()))
         .collect();
     let already_refreshed = current.keys().cloned().collect();
-    let prelude = DeferredForExpansionPrelude::new(
-        &source,
+    let prelude = DeferredForExpansionPrelude::new_for_state_refresh(
+        source.parsed(),
         &state_blocks.targets.removed_from,
         state_file,
         context.schemas(),
@@ -8895,12 +8901,9 @@ async fn finish_expanded_refresh_state<
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn create_plan_from_parsed_with_upstream_with_ctx<
-    E: Clone,
-    C: carina_core::parser::PlanProviderConfigurations,
->(
+pub(crate) async fn create_plan_from_parsed_with_upstream_with_ctx<E: Clone>(
     validated: ValidatedConfig<CanonicalResourcePair<E>>,
-    provider_configs: &C,
+    provider_configs: &ResolvedProviderConfigs,
     state_file: &carina_state::ObservedStateFile,
     refresh: bool,
     progress_sink: ProgressSink,
@@ -8944,13 +8947,10 @@ pub(crate) async fn create_plan_from_parsed_with_upstream_with_ctx<
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn create_plan_from_parsed_with_upstream_with_ctx_inner<
-    E: Clone,
-    C: carina_core::parser::PlanProviderConfigurations,
->(
+async fn create_plan_from_parsed_with_upstream_with_ctx_inner<E: Clone>(
     ctx: &WiringContext,
-    canonical_resources: CanonicalResourcePair<E>,
-    provider_configs: &C,
+    mut canonical_resources: CanonicalResourcePair<E>,
+    provider_configs: &ResolvedProviderConfigs,
     provider_plan: &provider_mod::ProviderPlan,
     state_file: &carina_state::ObservedStateFile,
     refresh: bool,
@@ -8961,8 +8961,7 @@ async fn create_plan_from_parsed_with_upstream_with_ctx_inner<
     row_request: RowRequest,
 ) -> Result<ExpandedPlanContext<E>, AppError> {
     let color_mode = ctx.runtime().color_mode();
-    let parsed = canonical_resources.parsed();
-    let raw_provider_configs = provider_configs.plan_provider_configs();
+    let raw_provider_configs = provider_configs.as_provider_configs();
     // Mutable: a same-config deferred-for loop is expanded into concrete
     // resources *after* refresh (carina#3132) and the augmented set is
     // re-sorted in place below. Every use up to that point sees the
@@ -8978,13 +8977,16 @@ async fn create_plan_from_parsed_with_upstream_with_ctx_inner<
     // create-only matching needs each owning instance's comparison scope.
     let provider =
         build_provider_router(ctx, provider_configs, progress_sink, provider_plan).await?;
-    let expansion_prelude = DeferredForExpansionPrelude::new(
-        &canonical_resources,
+    let expansion_prelude = DeferredForExpansionPrelude::new_for_desired(
+        &mut canonical_resources,
+        provider_configs,
+        &provider,
         &resolved_state_block_targets.removed_from,
         state_file,
         ctx.schemas(),
-    )?
-    .detect_moves(
+    )?;
+    let parsed = canonical_resources.parsed();
+    let expansion_prelude = expansion_prelude.detect_moves(
         ctx,
         &provider,
         &parsed.data_sources,

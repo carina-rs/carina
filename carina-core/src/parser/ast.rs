@@ -2031,7 +2031,7 @@ impl DeferredForExpansionError {
                 error,
             },
             error @ (crate::resolver::ResolutionError::SecretInPublicPosition(_)
-            | crate::resolver::ResolutionError::Decrypt(_)
+            | crate::resolver::ResolutionError::ProviderFunction(_)
             | crate::resolver::ResolutionError::CollectionPayload(_)
             | crate::resolver::ResolutionError::MissingUpstreamExport { .. }
             | crate::resolver::ResolutionError::DeferredForExpansion(_)
@@ -10208,7 +10208,9 @@ fn deferred_iterable_kind<P: crate::resource::PlaceholderKind, B: BindingAddress
         Value::Deferred(DeferredValue::Unavailable { .. }) => "unavailable function result",
         Value::Deferred(DeferredValue::Access(_)) => "deferred access expression",
         Value::Deferred(DeferredValue::Secret(_)) => "secret",
-        Value::Deferred(DeferredValue::Unknown(_)) => "unknown",
+        Value::Deferred(DeferredValue::ProviderFunction(_) | DeferredValue::Unknown(_)) => {
+            "unknown"
+        }
         Value::Deferred(DeferredValue::Placeholder(_)) => "deferred placeholder",
         crate::resource::Value::Reference(never) => match *P::no_reference_payload::<B>(never) {},
         crate::resource::Value::Conversion(never) => match *P::no_conversion_payload::<B>(never) {},
@@ -10587,6 +10589,7 @@ fn normalize_substituted_value<B: BindingAddress>(
         | Value::Deferred(
             DeferredValue::ResourceRef { .. }
             | DeferredValue::BindingRef { .. }
+            | DeferredValue::ProviderFunction(_)
             | DeferredValue::Unknown(_),
         ) => {}
         crate::resource::Value::Reference(never) | crate::resource::Value::Conversion(never) => {
@@ -10696,6 +10699,7 @@ fn normalize_substituted_lazily<B: BindingAddress>(
         | Value::Deferred(
             DeferredValue::ResourceRef { .. }
             | DeferredValue::BindingRef { .. }
+            | DeferredValue::ProviderFunction(_)
             | DeferredValue::Unknown(_),
         ) => {}
         crate::resource::Value::Reference(never) | crate::resource::Value::Conversion(never) => {

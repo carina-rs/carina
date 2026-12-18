@@ -488,6 +488,10 @@ fn validate_operand_shape_at_stage<P: ValueKind, B: BindingAddress>(
 ) -> Result<(), IntegerOperandError> {
     crate::resource::PublicValue::admit(value.clone()).map_err(IntegerOperandError::Public)?;
     match value {
+        Value::Deferred(DeferredValue::ProviderFunction(_)) => Err(IntegerOperandError::Public(
+            crate::resource::SecretInPublicPosition,
+        )),
+
         Value::Concrete(ConcreteValue::Int(_)) => Ok(()),
         Value::Deferred(DeferredValue::Secret(_)) => Err(IntegerOperandError::Public(
             crate::resource::SecretInPublicPosition,

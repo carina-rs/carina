@@ -53,8 +53,9 @@ pub enum ParseFailureKind {
     Syntax,
     UnterminatedHeredoc,
     InvalidExpression,
-    Decrypt(super::DecryptError),
+    ProviderFunction(super::ProviderFunctionFailure),
     SecretPositions(crate::validation::secret_uses::SecretUseReport),
+    ProviderArguments(crate::validation::secret_uses::SecretUseReport),
 }
 /// Protected failures retain only a static kind, parser coordinates, or fixed
 /// position findings. They never retain source or payload text.
@@ -64,24 +65,28 @@ pub struct ProtectedParseFailure {
     range: ParseWarningSpan,
 }
 impl ProtectedParseFailure {
-    pub(super) fn decrypt(error: super::DecryptError, range: ParseWarningSpan) -> Self {
+    pub(super) fn provider_function(
+        error: super::ProviderFunctionFailure,
+        range: ParseWarningSpan,
+    ) -> Self {
         Self {
-            kind: ParseFailureKind::Decrypt(error),
+            kind: ParseFailureKind::ProviderFunction(error),
             range,
         }
     }
 
-    pub(super) fn with_decrypt(self, error: super::DecryptError) -> Self {
-        Self::decrypt(error, self.range)
+    pub(super) fn with_provider_function(self, error: super::ProviderFunctionFailure) -> Self {
+        Self::provider_function(error, self.range)
     }
 
-    pub(crate) fn decrypt_error(&self) -> Option<super::DecryptError> {
+    pub(crate) fn provider_function_error(&self) -> Option<super::ProviderFunctionFailure> {
         match self.kind() {
-            ParseFailureKind::Decrypt(error) => Some(*error),
+            ParseFailureKind::ProviderFunction(error) => Some(error.clone()),
             ParseFailureKind::Syntax
             | ParseFailureKind::UnterminatedHeredoc
             | ParseFailureKind::InvalidExpression
-            | ParseFailureKind::SecretPositions(_) => None,
+            | ParseFailureKind::SecretPositions(_)
+            | ParseFailureKind::ProviderArguments(_) => None,
         }
     }
 
@@ -103,6 +108,14 @@ impl ProtectedParseFailure {
                 end_column: span.end_column(),
             },
         }
+    }
+
+    pub(crate) fn provider_arguments(
+        report: crate::validation::secret_uses::SecretUseReport,
+    ) -> Self {
+        let mut failure = Self::secret_positions(report.clone());
+        failure.kind = ParseFailureKind::ProviderArguments(report);
+        failure
     }
 
     pub(super) fn expression(start: (usize, usize), end: (usize, usize)) -> Self {
@@ -152,9 +165,10 @@ impl ProtectedParseFailure {
         &self,
     ) -> Option<&crate::validation::secret_uses::SecretUseReport> {
         match &self.kind {
-            ParseFailureKind::SecretPositions(report) => Some(report),
+            ParseFailureKind::SecretPositions(report)
+            | ParseFailureKind::ProviderArguments(report) => Some(report),
             ParseFailureKind::Syntax
-            | ParseFailureKind::Decrypt(_)
+            | ParseFailureKind::ProviderFunction(_)
             | ParseFailureKind::UnterminatedHeredoc
             | ParseFailureKind::InvalidExpression => None,
         }
@@ -163,7 +177,7 @@ impl ProtectedParseFailure {
 impl std::fmt::Display for ProtectedParseFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let label = match &self.kind {
-            ParseFailureKind::SecretPositions(_) => {
+            ParseFailureKind::SecretPositions(_) | ParseFailureKind::ProviderArguments(_) => {
                 let error =
                     super::ParseError::Leaf(ParseErrorLeaf::ProtectedFile(Box::new(self.clone())));
                 for (index, diagnostic) in error
@@ -179,7 +193,7 @@ impl std::fmt::Display for ProtectedParseFailure {
                 return Ok(());
             }
             ParseFailureKind::Syntax => "Syntax error",
-            ParseFailureKind::Decrypt(error) => return std::fmt::Display::fmt(error, f),
+            ParseFailureKind::ProviderFunction(error) => return std::fmt::Display::fmt(error, f),
             ParseFailureKind::UnterminatedHeredoc => "Unterminated heredoc",
             ParseFailureKind::InvalidExpression => "Invalid expression",
         };
@@ -196,17 +210,21 @@ impl std::error::Error for ProtectedParseFailure {}
 mod tests {
     use super::*;
     #[test]
-    fn protected_decrypt_failures_retain_only_the_reason_and_coordinates() {
+    fn protected_provider_function_failure_retains_only_the_reason_and_coordinates() {
         use std::error::Error;
-        for (error, message) in super::super::decrypt_tests::FAILURES {
+        {
+            let error = super::super::ProviderFunctionFailure::from(
+                crate::provider::HostError::internal("provider function failed"),
+            );
+            let message = error.to_string();
             let range = ParseWarningSpan {
                 start_line: 3,
                 start_column: 5,
                 end_line: 3,
                 end_column: 29,
             };
-            let failure = ProtectedParseFailure::decrypt(error, range.clone());
-            assert_eq!(failure.decrypt_error(), Some(error));
+            let failure = ProtectedParseFailure::provider_function(error.clone(), range.clone());
+            assert_eq!(failure.provider_function_error(), Some(error));
             assert_eq!(failure.to_string(), message);
             assert_eq!(failure.range(), &range);
             assert!(failure.secret_position_report().is_none());

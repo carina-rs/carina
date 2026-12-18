@@ -5,6 +5,10 @@ use crate::provider::*;
 use crate::resource::{DataSource, Resource};
 use crate::resource::{ResourceId, State};
 
+/// Possession proves that a result is returning through the initialized host
+/// boundary. Its constructor is private to this dispatch module.
+pub(crate) struct FunctionResultRegistration(());
+
 // Only this boundary can mint a raw-readable host schema cause. Provider-authored
 // SchemaRegistryError values remain opaque after ordinary provider error binding.
 #[derive(Debug)]
@@ -427,6 +431,17 @@ pub struct ProviderBoundary<'a> {
     diagnostics: super::ProviderDiagnosticChannel,
 }
 impl ProviderBoundary<'_> {
+    pub(crate) fn function_declaration(
+        &self,
+        provider: &str,
+        instance: &str,
+        name: &str,
+    ) -> HostResult<&crate::schema::FunctionDeclaration<crate::schema::Compiled>> {
+        self.schemas
+            .judge_function_name(provider, instance, name)
+            .map_err(HostError::invalid_input)?
+            .ok_or_else(|| HostError::internal("provider function schema is unavailable"))
+    }
     pub(crate) fn owns_desired(&self, id: &ResourceId) -> bool {
         self.normalizer.owns_desired(id)
     }
@@ -519,6 +534,21 @@ impl ProviderBoundary<'static> {
 }
 
 impl Provider<super::Bound> for ProviderBoundary<'_> {
+    fn call_function(
+        &self,
+        request: crate::provider::ProviderFunctionRequest<'_>,
+    ) -> HostResult<crate::resource::ProviderFunctionOutput<super::Bound>> {
+        self.secrets
+            .extend(&RedactionSet::collect_secret(request.arguments().iter()));
+        let result = self
+            .diagnostics
+            .dispatch_sync(|| self.provider.call_function(request));
+        match result {
+            Ok(output) => Ok(output.register(FunctionResultRegistration(()), &self.secrets)),
+            Err(error) => Err(error.with_secrets(&self.secrets)),
+        }
+    }
+
     fn name(&self) -> &str {
         self.diagnostics.dispatch_sync(|| self.provider.name())
     }
@@ -790,5 +820,30 @@ mod schema_install_tests {
         let error = provider_error.with_secrets(context.session().redaction_set());
         assert!(!error.to_string().contains("schema-owner-secret"));
         assert!(std::error::Error::source(&error).is_none());
+    }
+}
+
+#[cfg(test)]
+mod function_result_tests {
+    use super::*;
+    use crate::resource::{ConcreteValue, ProviderFunctionOutput, Value};
+
+    #[test]
+    fn provider_function_result_registration_masks_the_complete_error_chain() {
+        let secrets = RedactionSet::before_request();
+        let raw = ProviderFunctionOutput::new(Value::Concrete(ConcreteValue::String(
+            "PF4759_RETURN_CANARY".into(),
+        )));
+        let _registered: ProviderFunctionOutput<crate::provider_text::Bound> =
+            raw.register(FunctionResultRegistration(()), &secrets);
+        let error = ProviderError::internal_caused_by(
+            "function returned PF4759_RETURN_CANARY",
+            std::io::Error::other("underlying PF4759_RETURN_CANARY"),
+        )
+        .with_secrets(&secrets);
+        let text = error.to_string();
+        assert!(!text.contains("PF4759_RETURN_CANARY"));
+        assert!(text.contains("function returned (secret)"), "{text}");
+        assert!(text.contains("underlying (secret)"), "{text}");
     }
 }

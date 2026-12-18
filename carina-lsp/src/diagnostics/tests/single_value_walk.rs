@@ -422,7 +422,7 @@ fn secret_predicate_engine() -> DiagnosticEngine {
         InputCondition, InputLiteral, InputPath, InputPredicate, InputRule, InputRuleCode,
         InputRuleScope,
     };
-    let mut engine = engine_with_schema(
+    engine_with_schema(
         ResourceSchema::new("test.Widget")
             .attribute(AttributeSchema::optional("type", AttributeType::string()).build())
             .attribute(AttributeSchema::optional("value", AttributeType::string()).build())
@@ -441,13 +441,7 @@ fn secret_predicate_engine() -> DiagnosticEngine {
                     literal: InputLiteral::String("secure_string".into()),
                 }),
             ),
-    );
-    let mut context = (*engine.provider_context).clone();
-    context.decryptor = Some(Arc::new(|_, _| Ok("DO-NOT-PRINT".into())));
-    engine.provider_context = DiagnosticProviderContext::Loaded(
-        carina_core::parser::LoadedProviderContext::for_test(context),
-    );
-    engine
+    )
 }
 
 #[test]
@@ -457,7 +451,7 @@ fn secret_predicate_lsp_rejects_plaintext_and_accepts_secret_values_in_a_directo
         ("'DO-NOT-PRINT'", true),
         ("plain", true),
         ("secret('DO-NOT-PRINT')", false),
-        ("decrypt('ciphertext')", false),
+        ("secret(test.decrypt('ciphertext'))", false),
     ] {
         let main = format!(
             "let example = test.test.Widget {{ type = 'secure_string' value = {expression} }}\n"
@@ -466,6 +460,7 @@ fn secret_predicate_lsp_rejects_plaintext_and_accepts_secret_values_in_a_directo
             &engine,
             &[
                 ("main.crn", &main),
+                ("providers.crn", "provider test {}\n"),
                 ("backend.crn", "backend local { path = 'state.json' }\n"),
                 (
                     "values.crn",
@@ -491,7 +486,7 @@ fn secret_predicate_lsp_rejects_plaintext_and_accepts_secret_values_in_a_directo
             assert_eq!(findings[0].severity, Some(DiagnosticSeverity::ERROR));
             assert_eq!(
                 findings[0].message,
-                "test.test.Widget.example: value [value.secret]: must be a secret value (for example `secret(...)` or `decrypt(...)`) when type equals \"secure_string\""
+                "test.test.Widget.example: value [value.secret]: must be a secret value (for example `secret(...)` or `secret(instance.function(...))`) when type equals \"secure_string\""
             );
         } else {
             assert!(findings.is_empty(), "{expression}: {diagnostics:#?}");

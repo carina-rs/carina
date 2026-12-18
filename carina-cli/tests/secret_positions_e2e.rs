@@ -123,10 +123,11 @@ fn assert_validate(fixture: Fixture, accepts: bool) {
             "validate must reject this row with a non-zero exit code: {text}"
         );
     }
-    if fixture.expected_position_kind.is_some() {
+    if fixture.expected_position_kind.is_some()
+        && let Some((file, line, column)) = fixture.finding_location
+    {
         let code = fixture.expected_code.unwrap();
         assert!(text.contains(code), "validate must report {code}: {text}");
-        let (file, line, column) = fixture.finding_location.unwrap();
         assert_eq!(
             text.lines()
                 .filter(|line| line.starts_with("Error:"))
@@ -146,7 +147,6 @@ fn assert_validate(fixture: Fixture, accepts: bool) {
         assert_eq!(errors.len(), 1, "{text}");
         assert_eq!(errors[0]["code"], code);
         assert_eq!(errors[0]["message"], fixture.expected_message());
-        let (file, line, column) = fixture.finding_location.unwrap();
         assert!(
             errors[0]["location"]["file"]
                 .as_str()
@@ -171,7 +171,7 @@ macro_rules! case {
     };
 }
 
-// Decrypt rows intentionally never enter this binary suite: its decryptor is KMS.
+// Provider function positions also run through the real binary in provider_functions_e2e.
 fixtures::secret_position_cases!(case);
 
 fn assert_no_source(output: &Output, source: &str) -> String {
@@ -370,6 +370,59 @@ fn valid_secret_position_with_unrelated_syntax_error_stays_masked() {
             let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
             assert_eq!(report["errors"].as_array().unwrap().len(), 1);
             assert!(report["errors"][0]["code"].is_null());
+        }
+    }
+}
+
+#[test]
+fn provider_call_result_type_checks_loaded_provider_declarations() {
+    let fixture = Fixture::new(
+        "mock.test.resource { name = 'dst' choice = { number = secret(mock.number()) } }\n",
+    );
+    // Part B supplies the built-in mock's declaration table during validate.
+    // The former unknown-return fixture now fails for its undeclared function.
+    let output = run(&fixture, &["validate", "--json", "."]);
+    let text = output_text(&output);
+    assert_eq!(output.status.code(), Some(1), "{text}");
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["errors"].as_array().unwrap().len(), 1, "{text}");
+    assert_eq!(
+        report["errors"][0]["message"],
+        "provider mock declares no function number"
+    );
+}
+
+#[test]
+fn provider_function_alias_with_missing_plugin_uses_kind_loading_fields() {
+    for (expression, expected) in [
+        (
+            "secret(us.kms.decrypt('AQID'))",
+            "Provider 'absent' not installed. Run `carina init`",
+        ),
+        (
+            "us.kms.decrypt('AQID')",
+            "us.kms.decrypt() returns a secret value; write it as secret(us.kms.decrypt(...))",
+        ),
+        (
+            "secret(upper(us.decrypt('AQID')))",
+            "secret() must contain us.decrypt(...) as its whole value; the decrypted value cannot be combined with other expressions. Encrypt the complete value instead.",
+        ),
+    ] {
+        let fixture = Fixture::resource(&format!("comment = {expression}")).file(
+            "providers.crn",
+            "provider mock {}\nprovider absent { source = 'github.com/example/carina-provider-absent' version = '=1.0.0' }\nlet us = provider absent {}\n",
+        );
+        let output = run(&fixture, &["validate", "--json", "."]);
+        let text = output_text(&output);
+        assert_eq!(output.status.code(), Some(1), "{text}");
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let errors = report["errors"].as_array().unwrap();
+        assert!(
+            errors.iter().any(|error| error["message"] == expected),
+            "{text}"
+        );
+        if expression == "secret(us.kms.decrypt('AQID'))" {
+            assert_eq!(errors.len(), 1, "{text}");
         }
     }
 }

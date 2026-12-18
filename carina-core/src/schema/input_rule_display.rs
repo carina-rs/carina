@@ -91,7 +91,7 @@ fn push_predicate<P: AsRef<PatternSpec>>(
         InputPredicate::Present => text.push_str("must be present"),
         InputPredicate::Absent => text.push_str("must be absent"),
         InputPredicate::Secret => {
-            text.push_str("must be a secret value (for example `secret(...)` or `decrypt(...)`)")
+            text.push_str("must be a secret value (for example `secret(...)` or `secret(instance.function(...))`)")
         }
         InputPredicate::Equals(literal) => {
             text.push_str("must equal ");

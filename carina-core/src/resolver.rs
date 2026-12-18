@@ -36,7 +36,7 @@ pub(crate) fn with_runtime_function_definition_walk_count<T>(
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ResolutionError {
     #[error(transparent)]
-    Decrypt(#[from] crate::parser::DecryptError),
+    ProviderFunction(#[from] crate::parser::ProviderFunctionFailure),
     #[error(transparent)]
     SecretInPublicPosition(#[from] crate::resource::SecretInPublicPosition),
     #[error(transparent)]
@@ -65,13 +65,32 @@ pub enum ResolutionError {
 }
 
 impl ResolutionError {
-    pub(crate) fn decrypt_error(&self) -> Option<crate::parser::DecryptError> {
+    /// Attach only typed authored ownership. Arbitrary expression/context text
+    /// remains discardable at protected parser and resolution boundaries.
+    pub(crate) fn at_provider_function_site(
+        self,
+        site: Option<&crate::resource::ProviderFunctionSite>,
+    ) -> Self {
+        match (self.provider_function_error(), site) {
+            (Some(error), Some(site)) => Self::ProviderFunction(error.at_site(site)),
+            _ => self,
+        }
+    }
+    pub(crate) fn is_secret_in_public_position(&self) -> bool {
         match self {
-            Self::Decrypt(error) => Some(*error),
-            Self::Context { error, .. } => error.decrypt_error(),
+            Self::SecretInPublicPosition(_) => true,
+            Self::Context { error, .. } => error.is_secret_in_public_position(),
+            _ => false,
+        }
+    }
+
+    pub(crate) fn provider_function_error(&self) -> Option<crate::parser::ProviderFunctionFailure> {
+        match self {
+            Self::ProviderFunction(error) => Some(error.clone()),
+            Self::Context { error, .. } => error.provider_function_error(),
             Self::DeferredForExpansion(error) => match error.as_ref() {
                 crate::parser::DeferredForExpansionError::Evaluation { error, .. } => {
-                    error.decrypt_error()
+                    error.provider_function_error()
                 }
                 crate::parser::DeferredForExpansionError::Knowledge { .. }
                 | crate::parser::DeferredForExpansionError::UnavailableSecret(_)
@@ -135,8 +154,8 @@ impl ResolutionError {
         self
     }
     pub(crate) fn with_context(self, context: impl Into<String>) -> Self {
-        if let Some(error) = self.decrypt_error() {
-            return Self::Decrypt(error);
+        if let Some(error) = self.provider_function_error() {
+            return Self::ProviderFunction(error);
         }
         let context = context.into();
         match self {
@@ -162,11 +181,11 @@ impl<B: BindingAddress> From<crate::resource::knowledge::KnowledgeError<B>> for 
 
 impl crate::resource::InsideSecret for ResolutionError {
     fn inside_secret(self) -> Self {
-        if let Some(error) = self.decrypt_error() {
-            return Self::Decrypt(error);
+        if let Some(error) = self.provider_function_error() {
+            return Self::ProviderFunction(error);
         }
         match self {
-            Self::Decrypt(error) => Self::Decrypt(error),
+            Self::ProviderFunction(error) => Self::ProviderFunction(error),
             Self::UnavailableSecret(error) => Self::UnavailableSecret(error.inside_secret()),
             error @ (Self::SecretInPublicPosition(_) | Self::CollectionPayload(_)) => error,
             error @ Self::Context { .. } if error.is_public_boundary_error() => error,
@@ -238,8 +257,8 @@ impl From<crate::parser::ParseError> for ResolutionError {
     fn from(error: crate::parser::ParseError) -> Self {
         use crate::parser::{ParseError, ParseErrorLeaf};
 
-        if let Some(error) = error.decrypt_error() {
-            return Self::Decrypt(error);
+        if let Some(error) = error.provider_function_error() {
+            return Self::ProviderFunction(error);
         }
 
         let leaf = match error {
@@ -255,7 +274,7 @@ impl From<crate::parser::ParseError> for ResolutionError {
                     | Self::AdmissionConstraints(_)
                     | Self::DeferredForExpansion(_)
                     | Self::Context { .. }) => error.with_context(format!("{}: ", path.display())),
-                    unavailable @ (Self::Decrypt(_)
+                    unavailable @ (Self::ProviderFunction(_)
                     | Self::UnavailableSecret(_)
                     | Self::InsideSecret { .. }) => unavailable,
                 };
@@ -275,7 +294,7 @@ impl From<crate::parser::ParseError> for ResolutionError {
                     | Self::Context { .. }) => {
                         error.with_context(crate::parser::Located::new(location, "").to_string())
                     }
-                    unavailable @ (Self::Decrypt(_)
+                    unavailable @ (Self::ProviderFunction(_)
                     | Self::UnavailableSecret(_)
                     | Self::InsideSecret { .. }) => unavailable,
                 };
@@ -286,7 +305,7 @@ impl From<crate::parser::ParseError> for ResolutionError {
             ParseError::Leaf(leaf) => leaf,
         };
         match leaf {
-            ParseErrorLeaf::Decrypt { error, .. } => Self::Decrypt(error),
+            ParseErrorLeaf::ProviderFunction { error, .. } => Self::ProviderFunction(error),
             ParseErrorLeaf::UnavailableSecret(error) => Self::UnavailableSecret(error),
             ParseErrorLeaf::InsideSecret { .. } => Self::InsideSecret {},
             ParseErrorLeaf::Evaluation { line, error } => {
@@ -754,12 +773,12 @@ pub fn resolve_value_for_plan(
         Err(error)
             if error.is_public_boundary_error()
                 || error.is_missing_upstream_export()
-                || error.decrypt_error().is_some() =>
+                || error.provider_function_error().is_some() =>
         {
             return Err(error);
         }
         Err(
-            error @ (ResolutionError::Decrypt(_)
+            error @ (ResolutionError::ProviderFunction(_)
             | ResolutionError::UnavailableSecret(_)
             | ResolutionError::SecretInPublicPosition(_)
             | ResolutionError::CollectionPayload(_)
@@ -972,9 +991,8 @@ pub fn resolve_ref_value_status<P: PlaceholderKind, B: BindingAddress>(
 
 /// Resolve a value using binding data and a provider-aware builtin context.
 ///
-/// Export validation uses this entry point because a reference may become an
-/// argument to `decrypt()` (or another context-sensitive builtin) only after
-/// its binding has been substituted.
+/// Export validation uses this entry point to resolve references and pure
+/// built-in arguments through the current provider type-check context.
 pub fn resolve_ref_value_with_config<P: PlaceholderKind, B: BindingAddress>(
     value: &Value<P, B>,
     bindings: &ResolvedBindings<P, B>,
@@ -1339,6 +1357,7 @@ fn resolve_ref_value_status_in<P: PlaceholderKind, B: BindingAddress>(
                             | DeferredValue::ResolvedFunctionCall { .. }
                             | DeferredValue::BindingRef { .. }
                             | DeferredValue::Access(_)
+                            | DeferredValue::ProviderFunction(_)
                             | DeferredValue::Unknown(_)
                             | DeferredValue::Placeholder(_)
                             | DeferredValue::Unavailable { .. }
@@ -1425,7 +1444,9 @@ fn resolve_ref_value_status_in<P: PlaceholderKind, B: BindingAddress>(
                 }
             }
         }
-        Value::Deferred(DeferredValue::Unknown(_)) => Ok(ValueResolution::Unknown(value.clone())),
+        Value::Deferred(DeferredValue::ProviderFunction(_) | DeferredValue::Unknown(_)) => {
+            Ok(ValueResolution::Unknown(value.clone()))
+        }
         Value::Deferred(DeferredValue::Unavailable { name, reason, .. }) => {
             Err(format!("{name}(): {reason}").into())
         }
@@ -2007,6 +2028,9 @@ fn resolve_ref_value_in<P: PlaceholderKind, B: BindingAddress>(
             .map(|inner| Value::Deferred(DeferredValue::Secret(inner))),
         // `Value::Unknown` is the result of stamping a previously-
         // unresolved upstream ref; it cannot be resolved further.
+        // Only desired preparation owns the call capability. General reference
+        // resolution preserves the opaque recipe, including in read-only flows.
+        Value::Deferred(DeferredValue::ProviderFunction(_)) => Ok(value.clone()),
         Value::Deferred(DeferredValue::Unknown(_)) => Ok(value.clone()),
         Value::Concrete(
             ConcreteValue::String(_)
@@ -2037,18 +2061,14 @@ mod tests {
     use std::collections::HashSet;
 
     #[test]
-    fn fixed_decrypt_errors_discard_context_and_remain_terminal_resolution_failures() {
+    fn fixed_provider_function_errors_discard_context_and_remain_terminal_resolution_failures() {
         use crate::resource::InsideSecret;
         use std::error::Error;
-        for failure in [
-            crate::parser::DecryptError::CredentialsUnavailable,
-            crate::parser::DecryptError::AccessDenied,
-            crate::parser::DecryptError::KeyNotFoundOrDisabled,
-            crate::parser::DecryptError::InvalidBase64,
-            crate::parser::DecryptError::InvalidUtf8,
-            crate::parser::DecryptError::Other,
-        ] {
-            let expected = ResolutionError::Decrypt(failure);
+        {
+            let failure = crate::parser::ProviderFunctionFailure::from(
+                crate::provider::HostError::internal("provider function failed"),
+            );
+            let expected = ResolutionError::ProviderFunction(failure.clone());
             let contextual = ResolutionError::Context {
                 context: "OUTER_CONTEXT_CANARY".into(),
                 error: Box::new(ResolutionError::Context {

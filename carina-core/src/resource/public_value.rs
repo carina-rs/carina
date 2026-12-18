@@ -63,7 +63,9 @@ fn inspect<P: ValueShape, B: BindingAddress>(
     value: &Value<P, B>,
 ) -> Result<(), SecretInPublicPosition> {
     match value {
-        Value::Deferred(DeferredValue::Secret(_)) => return Err(SecretInPublicPosition),
+        Value::Deferred(DeferredValue::Secret(_) | DeferredValue::ProviderFunction(_)) => {
+            return Err(SecretInPublicPosition);
+        }
         Value::Concrete(ConcreteValue::List(values)) => {
             for value in values {
                 inspect(value)?;
@@ -263,7 +265,10 @@ mod tests {
     fn public_deserialization_and_argument_deserialization_check_admission() {
         let wire = serde_json::json!({"Secret": {"Bool": true}});
         let raw: Value = serde_json::from_value(wire.clone()).unwrap();
-        assert!(matches!(raw, Value::Deferred(DeferredValue::Secret(_))));
+        assert!(matches!(
+            raw,
+            Value::Deferred(DeferredValue::Secret(_) | DeferredValue::ProviderFunction(_))
+        ));
         assert!(serde_json::from_value::<PublicValue>(wire.clone()).is_err());
         assert!(serde_json::from_value::<FunctionArgument>(wire).is_err());
     }

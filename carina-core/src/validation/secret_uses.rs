@@ -1,5 +1,13 @@
 //! Authored secret positions and reads. This analysis never inspects projections,
-//! evaluates expressions, or invokes an intrinsic (including the decryptor).
+//! evaluates expressions, or invokes a provider function.
+
+mod provider_functions;
+pub(crate) use provider_functions::{
+    KnownProviderArgumentSyntax, KnownProviderArguments, ProviderArgumentJudgements,
+};
+
+pub const OLD_DECRYPT_MESSAGE: &str = "decrypt() is no longer a built-in function. Use the provider's function through the instance whose credentials should be used, for example secret(<provider>.kms.decrypt(ciphertext)).";
+pub const RESERVED_DECRYPT_MESSAGE: &str = "function name 'decrypt' is reserved: decrypt() is no longer a built-in function; choose another name";
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -71,10 +79,10 @@ impl SecretUseCode {
     pub fn message(self) -> &'static str {
         match self {
             Self::SecretPosition => {
-                "secret() and decrypt() are allowed only as complete attribute or literal field values; their payload cannot be a map or list."
+                "secret() is allowed only as a complete attribute value or a value inside a map literal."
             }
             Self::SecretReference => {
-                "Cannot read an attribute or leaf containing secret() or decrypt(); move the public part into a let and use it from there."
+                "Cannot read an attribute or leaf containing secret(); move the public part into a let and use it from there."
             }
         }
     }
@@ -86,14 +94,16 @@ pub enum SecretPositionKind {
     #[default]
     Expression,
     ConfigurationAttribute,
+    CollectionPayload,
 }
 
 impl SecretPositionKind {
     pub fn message(self) -> &'static str {
         match self {
             Self::Expression => SecretUseCode::SecretPosition.message(),
+            Self::CollectionPayload => "secret() payload cannot be a map or list.",
             Self::ConfigurationAttribute => {
-                "secret() and decrypt() cannot be used in provider or backend configuration."
+                "secret() cannot be used in provider or backend configuration."
             }
         }
     }
@@ -104,6 +114,9 @@ impl SecretPositionKind {
 pub enum SecretUseKind {
     Position(SecretPositionKind),
     Reference,
+    ProviderFunction,
+    LegacyDecrypt,
+    ReservedDecrypt,
 }
 
 impl SecretUseKind {
@@ -111,6 +124,9 @@ impl SecretUseKind {
         match self {
             Self::Position(_) => SecretUseCode::SecretPosition.code(),
             Self::Reference => SecretUseCode::SecretReference.code(),
+            Self::ProviderFunction => "provider-function",
+            Self::LegacyDecrypt => "removed-builtin",
+            Self::ReservedDecrypt => "reserved-function",
         }
     }
 
@@ -118,6 +134,9 @@ impl SecretUseKind {
         match self {
             Self::Position(kind) => kind.message(),
             Self::Reference => SecretUseCode::SecretReference.message(),
+            Self::ProviderFunction => "invalid provider function call",
+            Self::LegacyDecrypt => OLD_DECRYPT_MESSAGE,
+            Self::ReservedDecrypt => RESERVED_DECRYPT_MESSAGE,
         }
     }
 }
@@ -127,6 +146,7 @@ impl SecretUseKind {
 pub struct SecretUseFinding {
     location: DeclarationLocation,
     kind: SecretUseKind,
+    detail: Option<String>,
 }
 
 impl SecretUseFinding {
@@ -138,14 +158,19 @@ impl SecretUseFinding {
         self.kind.code()
     }
 
-    pub fn message(&self) -> &'static str {
-        self.kind.message()
+    pub fn message(&self) -> &str {
+        self.detail
+            .as_deref()
+            .unwrap_or_else(|| self.kind.message())
     }
 
     pub fn position_kind(&self) -> Option<SecretPositionKind> {
         match self.kind {
             SecretUseKind::Position(kind) => Some(kind),
-            SecretUseKind::Reference => None,
+            SecretUseKind::Reference
+            | SecretUseKind::ProviderFunction
+            | SecretUseKind::LegacyDecrypt
+            | SecretUseKind::ReservedDecrypt => None,
         }
     }
 
@@ -274,6 +299,37 @@ impl<B: BindingAddress> crate::parser::SyntaxInventory<B> {
         SecretUseReport::from_findings(self.secret_uses().positions.clone())
     }
 
+    /// New provider calls and removed spellings must be rejected before their
+    /// arguments are lowered. Existing ordinary expressions keep their demand
+    /// and shadowing rules; all findings still come from the same collector.
+    pub(crate) fn judge_before_evaluation(&self) -> SecretUseReport {
+        let uses = self.secret_uses();
+        if uses.contains_provider_calls
+            || uses.positions.iter().any(|finding| {
+                matches!(
+                    finding.kind,
+                    SecretUseKind::LegacyDecrypt | SecretUseKind::ReservedDecrypt
+                )
+            })
+        {
+            self.judge_failed_parse()
+        } else {
+            SecretUseReport::default()
+        }
+    }
+
+    /// A typed public-admission failure can establish a rejected secret read
+    /// even when semantic lowering cannot produce a complete file. Keep its
+    /// authored reference finding, without treating unrelated parse failures
+    /// as evidence that any read occurred.
+    pub(crate) fn judge_failed_public_evaluation(&self) -> SecretUseReport {
+        let mut report = self.judge_with_schemas(None, SecretUseSchemaSource::Unavailable);
+        report
+            .findings
+            .retain(|finding| finding.kind == SecretUseKind::Reference);
+        report
+    }
+
     /// Judge authored positions and reads without evaluating expressions.
     /// CLI and editor analysis consume this through `JudgedFile::secret_uses`;
     /// failed-file recovery uses `judge_failed_parse` instead.
@@ -349,6 +405,10 @@ impl<B: BindingAddress> crate::parser::SyntaxInventory<B> {
             }
         }
         let mut findings = self.judge_failed_parse().findings;
+        findings.extend(self.judge_provider_functions());
+        if let SecretUseSchemaSource::Available(schemas) = schemas {
+            findings.extend(self.judge_provider_declarations(types, schemas));
+        }
         if let Some(types) = types {
             let collections = types.collection_node_ids();
             findings.extend(
@@ -357,7 +417,8 @@ impl<B: BindingAddress> crate::parser::SyntaxInventory<B> {
                     .filter(|(id, _)| collections.contains(id))
                     .map(|(_, location)| SecretUseFinding {
                         location: location.clone(),
-                        kind: SecretUseKind::Position(SecretPositionKind::Expression),
+                        kind: SecretUseKind::Position(SecretPositionKind::CollectionPayload),
+                        detail: None,
                     }),
             );
         }
@@ -558,6 +619,8 @@ pub(crate) struct SecretUses<B: BindingAddress = RelativeBindingName> {
     positions: Vec<SecretUseFinding>,
     allowed: Vec<AllowedSecretPosition>,
     payloads: Vec<(NodeId, DeclarationLocation)>,
+    provider_calls: HashSet<NodeId>,
+    contains_provider_calls: bool,
     leaves: Vec<SecretLeaf<B>>,
     reads: Vec<Read<B>>,
     parameters: BTreeMap<B, ParameterReads>,
@@ -577,6 +640,8 @@ impl<B: BindingAddress> Default for SecretUses<B> {
             positions: Vec::new(),
             allowed: Vec::new(),
             payloads: Vec::new(),
+            provider_calls: HashSet::new(),
+            contains_provider_calls: false,
             leaves: Vec::new(),
             reads: Vec::new(),
             parameters: BTreeMap::new(),
@@ -596,6 +661,8 @@ impl<B: BindingAddress> SecretUses<B> {
         self.positions.extend(other.positions);
         self.allowed.extend(other.allowed);
         self.payloads.extend(other.payloads);
+        self.provider_calls.extend(other.provider_calls);
+        self.contains_provider_calls |= other.contains_provider_calls;
         self.leaves.extend(other.leaves);
         self.reads.extend(other.reads);
         for (function, reads) in other.parameters {
@@ -619,6 +686,8 @@ impl<B: BindingAddress> SecretUses<B> {
             positions: self.positions,
             allowed: self.allowed,
             payloads: self.payloads,
+            provider_calls: self.provider_calls,
+            contains_provider_calls: self.contains_provider_calls,
             leaves: self
                 .leaves
                 .into_iter()
@@ -804,6 +873,7 @@ impl<B: BindingAddress> SecretUses<B> {
             findings.push(SecretUseFinding {
                 location: location.clone(),
                 kind: SecretUseKind::Reference,
+                detail: None,
             });
         }
     }
@@ -861,6 +931,9 @@ struct Context {
     binding: Option<RelativeBindingName>,
     function: Option<RelativeBindingName>,
     selected_operand: bool,
+    secret_payload: bool,
+    provider_payload: bool,
+    authorized_provider_payload: bool,
 }
 
 #[derive(Clone, Default)]
@@ -924,6 +997,26 @@ impl Collector {
                 continue;
             }
             let children = node.authored_children();
+            if matches!(node.authored_kind(), ExprKind::ProviderCall { .. }) {
+                self.out.contains_provider_calls = true;
+            }
+            if matches!(node.authored_kind(), ExprKind::Call(name) if name == "decrypt") {
+                self.out.positions.push(SecretUseFinding {
+                    location: node.authored_operator_location().clone(),
+                    kind: SecretUseKind::LegacyDecrypt,
+                    detail: None,
+                });
+                self.facts.insert(node.node_id(), Facts::default());
+                continue;
+            }
+            if matches!(node.authored_kind(), ExprKind::Function { name, .. } if name == "decrypt")
+            {
+                self.out.positions.push(SecretUseFinding {
+                    location: node.authored_operator_location().clone(),
+                    kind: SecretUseKind::ReservedDecrypt,
+                    detail: None,
+                });
+            }
             if matches!(node.authored_kind(), ExprKind::Definition)
                 && node.node_id() != root.node_id()
             {
@@ -974,15 +1067,25 @@ impl Collector {
                 let mut next = Context {
                     function: context.function.clone(),
                     position_kind: context.position_kind,
+                    secret_payload: context.secret_payload,
                     ..Default::default()
                 };
                 match node.authored_kind() {
+                    ExprKind::Secret => {
+                        next.secret_payload = !node.authored_pipe_call();
+                        next.provider_payload = children.len() == 1 && !node.authored_pipe_call();
+                        next.authorized_provider_payload = context.position;
+                    }
+                    ExprKind::ProviderCall { .. } => next.secret_payload = false,
                     ExprKind::ConfigurationDeclaration => {
                         next.position_kind = SecretPositionKind::ConfigurationAttribute;
                     }
                     ExprKind::Alias | ExprKind::Parens => {
                         next = context.clone();
                         next.selected_operand = true;
+                        if matches!(node.authored_kind(), ExprKind::Parens) {
+                            next.provider_payload = false;
+                        }
                     }
                     ExprKind::Access(_) | ExprKind::DynamicAccess if index == 0 => {
                         next.selected_operand = true
@@ -1124,13 +1227,31 @@ impl Collector {
             }
             _ => {}
         }
-        let intrinsic = matches!(kind, ExprKind::Secret)
-            || matches!(kind, ExprKind::Call(name) if name == "decrypt");
+        if let ExprKind::ProviderCall { instance, function } = kind {
+            let name = format!("{instance}.{function}");
+            if !context.provider_payload {
+                let message = if context.secret_payload {
+                    format!(
+                        "secret() must contain {name}(...) as its whole value; the decrypted value cannot be combined with other expressions. Encrypt the complete value instead."
+                    )
+                } else {
+                    format!("{name}() returns a secret value; write it as secret({name}(...))")
+                };
+                self.out.positions.push(SecretUseFinding::provider_function(
+                    node.location().clone(),
+                    message,
+                ));
+            } else if context.authorized_provider_payload {
+                self.out.provider_calls.insert(node.node_id());
+            }
+        }
+        let intrinsic = matches!(kind, ExprKind::Secret);
         if intrinsic {
             if !context.position {
                 self.out.positions.push(SecretUseFinding {
                     location: node.authored_operator_location().clone(),
                     kind: SecretUseKind::Position(context.position_kind),
+                    detail: None,
                 });
             } else if let Some(mut leaf) = context.spine.clone() {
                 // Position authority does not certify the payload's type.
@@ -1139,7 +1260,8 @@ impl Collector {
                 if child_facts.iter().any(|facts| facts.literal_collection) {
                     self.out.positions.push(SecretUseFinding {
                         location: node.authored_operator_location().clone(),
-                        kind: SecretUseKind::Position(SecretPositionKind::Expression),
+                        kind: SecretUseKind::Position(SecretPositionKind::CollectionPayload),
+                        detail: None,
                     });
                 }
                 if let Some(payload) = children.first() {

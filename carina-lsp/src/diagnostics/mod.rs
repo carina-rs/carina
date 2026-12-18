@@ -778,18 +778,6 @@ impl DiagnosticProviderContext {
             Self::Unloaded(_) => None,
         }
     }
-
-    #[cfg(test)]
-    fn set_decryptor_for_test(&mut self, decryptor: carina_core::parser::DecryptorFn) {
-        match self {
-            Self::Loaded(context) => context.set_decryptor_for_test(decryptor),
-            Self::Unloaded(context) => {
-                Arc::get_mut(context)
-                    .expect("unshared test context")
-                    .decryptor = Some(decryptor)
-            }
-        }
-    }
 }
 
 impl std::ops::Deref for DiagnosticProviderContext {
@@ -1629,6 +1617,7 @@ impl DiagnosticRun<'_> {
     fn report_missing_resource_schema<D, B: BindingAddress>(
         &self,
         doc: &Document,
+        syntax: &carina_core::parser::SyntaxInventory<B>,
         resource: &carina_core::parser::AnalysisResourceRef<
             '_,
             ParserPlaceholder,
@@ -1641,6 +1630,13 @@ impl DiagnosticRun<'_> {
         D: carina_core::parser::DeferredForPhaseTraversal<ParserPlaceholder, ParserPlaceholder, B>,
     {
         let provider = &resource.id().provider;
+        match syntax.provider_name_kind(&self.schemas, provider, &resource.id().resource_type) {
+            // The shared retained-syntax judgement publishes the located role
+            // error; a declared function is not an unknown resource type.
+            carina_core::schema::ProviderNameKind::Function => return,
+            carina_core::schema::ProviderNameKind::Resource
+            | carina_core::schema::ProviderNameKind::Unknown => {}
+        }
         #[cfg(feature = "test-utils")]
         replay_coverage::missing_schema(AdmissionPath::Relative, provider);
         let full = format!("{}.{}", provider, resource.id().resource_type);
@@ -1740,10 +1736,9 @@ impl DiagnosticRun<'_> {
         doc: &Document,
         current_file_path: Option<&Path>,
     ) -> Vec<Diagnostic> {
-        if doc
-            .parse_error()
-            .is_some_and(ParseError::is_secret_position_failure)
-        {
+        if doc.parse_error().is_some_and(|error| {
+            error.is_secret_position_failure() && !error.needs_directory_context()
+        }) {
             return buffer::render_document_parse_errors(doc);
         }
         let mut conversion_validation: carina_core::validation::ConversionValidation<
@@ -3121,7 +3116,12 @@ impl DiagnosticRun<'_> {
                     .filter(|resource| resource.location().file().path() == doc.source_file())
                 {
                     if resource.schema(&self.schemas).is_none() {
-                        self.report_missing_resource_schema(doc, resource, &mut diagnostics);
+                        self.report_missing_resource_schema(
+                            doc,
+                            authored_tree.syntax(),
+                            resource,
+                            &mut diagnostics,
+                        );
                     }
                 }
                 for rref in authored_tree

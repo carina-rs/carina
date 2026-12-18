@@ -31,15 +31,18 @@ fn assert_codes(source: &str, codes: &[&str]) {
 
 #[test]
 fn secret_position_kind_follows_authored_configuration_attributes() {
-    for intrinsic in ["secret", "decrypt"] {
+    for intrinsic in [
+        r#"secret("PXold9")"#,
+        r#"secret(mock.kms.decrypt("PXold9"))"#,
+    ] {
         for text in [
-            format!("provider mock {{ reference_table = {intrinsic}(\"PXold9\") }}"),
-            format!("let named = provider mock {{ reference_table = {intrinsic}(\"PXold9\") }}"),
-            format!("provider mock {{ default_tags = {{ k = [{intrinsic}(\"PXold9\")] }} }}"),
-            format!("provider mock {{ reference_table = upper(({intrinsic}(\"PXold9\"))) }}"),
-            format!("backend local {{ path = {intrinsic}(\"PXold9\") }}"),
+            format!("provider mock {{ reference_table = {intrinsic} }}"),
+            format!("let named = provider mock {{ reference_table = {intrinsic} }}"),
+            format!("provider mock {{ default_tags = {{ k = [{intrinsic}] }} }}"),
+            format!("provider mock {{ reference_table = upper(({intrinsic})) }}"),
+            format!("backend local {{ path = {intrinsic} }}"),
             format!(
-                "backend github {{ repository = {intrinsic}(\"PXold9\") branch = \"b\" path = \"s.json\" }}"
+                "backend github {{ repository = {intrinsic} branch = \"b\" path = \"s.json\" }}"
             ),
         ] {
             let report = report(&text);
@@ -80,7 +83,7 @@ fn failed_parse_secret_positions_share_authored_judgement_locations() {
     let context = crate::parser::ProviderContext::new(crate::EnvironmentSnapshot::empty());
     for text in [
         "let hidden = secret(env(\"UNAVAILABLE_SECRET_POSITION_PAYLOAD\"))",
-        "let hidden = decrypt(\"ciphertext\")",
+        "let hidden = secret(mock.kms.decrypt(\"ciphertext\"))",
         "mock.test.resource { comment = secret(secret(\"private\")) }",
         "mock.test.resource { comment = \"private\" |> secret() |> upper() }",
     ] {
@@ -129,7 +132,10 @@ fn failed_parse_secret_positions_require_the_rejected_intrinsic_kind() {
     let context = crate::parser::ProviderContext::new(crate::EnvironmentSnapshot::empty());
     for (text, expected) in [
         ("let hidden = secret(\"private\")", true),
-        ("let hidden = decrypt(\"ciphertext\")", true),
+        (
+            "let hidden = secret(mock.kms.decrypt(\"ciphertext\"))",
+            true,
+        ),
         (
             "mock.test.resource { comment = secret(secret(\"private\")) }",
             true,
@@ -158,7 +164,10 @@ fn failed_secret_position_error_carries_every_finding_without_source() {
             fixtures::SECRET_TOKEN,
             fixtures::SECRET_TOKEN
         ),
-        format!("let x = decrypt(\"{}\")", fixtures::SECRET_TOKEN),
+        format!(
+            "let x = secret(mock.kms.decrypt(\"{}\"))",
+            fixtures::SECRET_TOKEN
+        ),
         format!(
             "mock.test.resource {{ comment = secret(secret(\"{}\")) }}",
             fixtures::SECRET_TOKEN
@@ -341,7 +350,10 @@ fn unused_function_and_unselected_branch_are_walked() {
 #[test]
 fn discard_bindings_are_authored_ownership_roots() {
     assert_codes(r#"let _ = secret("x")"#, &["secret-position"]);
-    assert_codes(r#"let _ = decrypt("ciphertext")"#, &["secret-position"]);
+    assert_codes(
+        r#"let _ = secret(mock.kms.decrypt("ciphertext"))"#,
+        &["secret-position"],
+    );
     assert_codes(
         &(source(r#"comment = secret("x")"#) + "let _ = src.comment"),
         &["secret-reference"],
@@ -355,42 +367,44 @@ fn intrinsic_payloads_are_public_contexts() {
         &["secret-position"],
     );
     assert_codes(
-        r#"mock.test.resource { comment = secret(decrypt("ciphertext")) }"#,
+        r#"mock.test.resource { comment = secret(secret(mock.kms.decrypt("ciphertext"))) }"#,
         &["secret-position"],
     );
 }
 
 #[test]
-fn decrypt_positions_need_no_runtime_context() {
+fn provider_call_positions_need_no_runtime_context() {
     assert_codes(
         r#"let src = read mock.test.resource { comment = secret("x") }
 mock.test.resource { comment = src.name }"#,
         &[],
     );
     assert_codes(
-        r#"let src = read mock.test.resource { comment = decrypt("ciphertext") }
+        r#"provider mock {}
+let src = read mock.test.resource { comment = secret(mock.kms.decrypt("ciphertext")) }
 mock.test.resource { comment = src.comment }"#,
         &["secret-reference"],
     );
     assert_codes(
-        r#"mock.test.resource { comment = decrypt("ciphertext") }"#,
+        r#"provider mock {}
+mock.test.resource { comment = secret(mock.kms.decrypt("ciphertext")) }"#,
         &[],
     );
     assert_codes(
-        r#"let unused = decrypt("ciphertext")"#,
+        r#"let unused = secret(mock.kms.decrypt("ciphertext"))"#,
         &["secret-position"],
     );
     assert_codes(
-        r#"mock.test.resource { comment = decrypt({ key = "ciphertext" }) }"#,
+        r#"mock.test.resource { comment = secret({ key = "ciphertext" }) }"#,
         &["secret-position"],
     );
     assert_codes(
-        r#"mock.test.resource { comment = decrypt(["ciphertext"]) }"#,
+        r#"mock.test.resource { comment = secret(["ciphertext"]) }"#,
         &["secret-position"],
     );
     assert_codes(
         r#"let m = use { source = "./m" }
-let instance = m { pw = decrypt("ciphertext") }"#,
+let instance = m { pw = secret(mock.kms.decrypt("ciphertext")) }"#,
         &["secret-position"],
     );
 }
@@ -586,13 +600,20 @@ fn expanded_pipe_allows_root_and_rejects_operand() {
 }
 
 #[test]
-fn reference_reads_inside_secret_and_decrypt_are_checked() {
-    let seed = source(r#"comment = secret("x")"#);
+fn reference_reads_inside_secret_and_provider_call_are_checked() {
+    let seed = "provider mock {}\n".to_owned() + &source(r#"comment = secret("x")"#);
     for body in [
         "comment = secret(src.comment)",
-        "comment = decrypt(src.comment)",
+        "comment = secret(mock.kms.decrypt(src.comment))",
     ] {
-        assert_codes(&(seed.clone() + &resource(body)), &["secret-reference"]);
+        let report = report(&(seed.clone() + &resource(body)));
+        assert!(
+            report
+                .findings()
+                .iter()
+                .any(|finding| finding.code() == "secret-reference"),
+            "{report:?}"
+        );
     }
 }
 

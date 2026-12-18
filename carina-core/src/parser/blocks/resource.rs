@@ -320,7 +320,8 @@ fn parse_block_contents_with_quoted(
                             ParsedSinkValue::Ready(value) => {
                                 attributes.insert(key, value.clone());
                             }
-                            ParsedSinkValue::Pending(_) => {
+                            ParsedSinkValue::Pending(_)
+                            | ParsedSinkValue::AwaitingProviderArguments => {
                                 pending = true;
                                 pending_names.insert(key);
                             }
@@ -381,7 +382,7 @@ fn parse_block_contents_with_quoted(
                     ParsedSinkValue::Ready(value) => {
                         attributes.insert(key, value.clone());
                     }
-                    ParsedSinkValue::Pending(_) => {
+                    ParsedSinkValue::Pending(_) | ParsedSinkValue::AwaitingProviderArguments => {
                         pending = true;
                         pending_names.insert(key);
                     }

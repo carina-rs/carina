@@ -653,7 +653,7 @@ let consumer = mock.test.resource {
         panic!("comment must remain a secret expression")
     };
     let ExpandedValue::Deferred(ExpandedDeferredValue::ResourceRef { path }) =
-        inner.expose_plaintext()
+        inner.value().expose_plaintext()
     else {
         panic!("secret must retain the inner resource reference")
     };
@@ -2680,7 +2680,7 @@ fn substitute_arguments_enters_secret_and_selects_module_if() {
     let Value::Deferred(DeferredValue::Secret(inner)) = substituted else {
         panic!("secret wrapper was not preserved")
     };
-    let Value::Concrete(ConcreteValue::List(items)) = inner.expose_plaintext() else {
+    let Value::Concrete(ConcreteValue::List(items)) = inner.value().expose_plaintext() else {
         panic!("secret list was not preserved")
     };
     crate::assert_differ_eq!(

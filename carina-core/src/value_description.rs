@@ -75,7 +75,9 @@ impl ValueDescription {
             }
             Value::Deferred(DeferredValue::Access(_)) => "access expression".to_string(),
             Value::Deferred(DeferredValue::Secret(_)) => "secret".to_string(),
-            Value::Deferred(DeferredValue::Unknown(_)) => "unknown".to_string(),
+            Value::Deferred(DeferredValue::ProviderFunction(_) | DeferredValue::Unknown(_)) => {
+                "unknown".to_string()
+            }
             Value::Deferred(DeferredValue::Placeholder(placeholder)) => {
                 format!("placeholder ({placeholder})")
             }

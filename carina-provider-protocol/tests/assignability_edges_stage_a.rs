@@ -20,6 +20,7 @@ fn assignability_edges_deserialization_cannot_bypass_constructor_validation() {
         serde_json::from_value::<ProviderSchemaEnvelope>(serde_json::json!({
             "resources": [],
             "reference_forms": [],
+            "functions": [],
             "assignability_edges": [{
                 "source": "semantic.Bucket.Name",
                 "sink": "semantic.Bucket.Name",
@@ -34,6 +35,7 @@ fn assignability_edges_field_is_required_even_when_empty() {
     let error = serde_json::from_value::<ProviderSchemaEnvelope>(serde_json::json!({
         "resources": [],
         "reference_forms": [],
+        "functions": [],
     }))
     .expect_err("omitting assignability_edges must not silently mean no edges");
     assert!(error.to_string().contains("assignability_edges"), "{error}");
@@ -44,6 +46,7 @@ fn assignability_edges_wire_json_round_trip_retains_declarations() {
     let json = serde_json::json!({
         "resources": [],
         "reference_forms": [],
+        "functions": [],
         "assignability_edges": [
             {"source": "semantic.Bucket.NewName", "sink": "semantic.Bucket.Name"},
             {"source": "semantic.Bucket.Name", "sink": "semantic.Bucket.Reference"},

@@ -355,6 +355,7 @@ struct AuthoredExpr<P: ValueKind, B: BindingAddress> {
     kind: ExprKind<B>,
     roles: AuthoredChildRoles,
     pipe_call: bool,
+    lexical_name: Option<String>,
     module_arguments: Vec<(String, NodeId)>,
     module_output: Option<String>,
     operator_location: Option<DeclarationLocation>,
@@ -372,6 +373,7 @@ impl<P: ValueKind, B: BindingAddress> crate::resource::DifferEq for AuthoredExpr
             kind: left_kind,
             roles: _left_roles,
             pipe_call: _left_pipe_call,
+            lexical_name: _left_lexical_name,
             module_arguments: _left_module_arguments,
             module_output: _left_module_output,
             operator_location: _left_operator_location,
@@ -386,6 +388,7 @@ impl<P: ValueKind, B: BindingAddress> crate::resource::DifferEq for AuthoredExpr
             kind: right_kind,
             roles: _right_roles,
             pipe_call: _right_pipe_call,
+            lexical_name: _right_lexical_name,
             module_arguments: _right_module_arguments,
             module_output: _right_module_output,
             operator_location: _right_operator_location,
@@ -501,12 +504,18 @@ impl<P: ValueKind, B: BindingAddress> AuthoredExpr<P, B> {
         }
     }
 
+    /// A provider call returns a protected value, but owns public arguments.
+    /// Both dependency evidence and the Judge cross this same scope boundary.
+    fn diagnostic_scope(&self, inherited: DiagnosticScope) -> DiagnosticScope {
+        match &self.kind {
+            ExprKind::ProviderCall { .. } => DiagnosticScope::Public,
+            ExprKind::Secret => DiagnosticScope::Secret,
+            _ => inherited,
+        }
+    }
+
     fn dependency_uses(&self, scope: DiagnosticScope, output: &mut Vec<AuthoredDependency<B>>) {
-        let scope = if matches!(self.kind, ExprKind::Secret) {
-            DiagnosticScope::Secret
-        } else {
-            scope
-        };
+        let scope = self.diagnostic_scope(scope);
         if let Some((identity, authored)) = self.dependency_reference() {
             output.push(AuthoredDependency::Reference {
                 identity,
@@ -596,6 +605,7 @@ impl<P: ValueKind, B: BindingAddress> AuthoredExpr<P, B> {
             | ExprKind::EmptyInterpolation
             | ExprKind::Secret
             | ExprKind::Call(_)
+            | ExprKind::ProviderCall { .. }
             | ExprKind::Function { .. }
             | ExprKind::Sequence
             | ExprKind::Access(_)
@@ -697,6 +707,10 @@ pub(crate) enum ExprKind<B: BindingAddress> {
     Coalesce,
     Secret,
     Call(String),
+    ProviderCall {
+        instance: String,
+        function: String,
+    },
     Function {
         name: String,
         signature: Arc<FunctionSignature>,
@@ -756,6 +770,14 @@ impl PartialEq for FunctionSignature {
 impl<P: ValueKind, B: BindingAddress> ExprValue<P, B> {
     pub fn node_id(&self) -> NodeId {
         self.authored.id
+    }
+
+    pub(crate) fn authored_pipe_call(&self) -> bool {
+        self.authored.pipe_call
+    }
+
+    pub(crate) fn authored_lexical_name(&self) -> Option<&str> {
+        self.authored.lexical_name.as_deref()
     }
 
     pub(crate) fn authored_kind(&self) -> &ExprKind<B> {
@@ -857,6 +879,9 @@ impl<P: ValueKind, B: BindingAddress> ExprValue<P, B> {
             ExprKind::Coalesce => ExprKind::Coalesce,
             ExprKind::Secret => ExprKind::Secret,
             ExprKind::Call(name) => ExprKind::Call(name),
+            ExprKind::ProviderCall { instance, function } => {
+                ExprKind::ProviderCall { instance, function }
+            }
             ExprKind::Function { name, signature } => ExprKind::Function { name, signature },
             ExprKind::Sequence => ExprKind::Sequence,
             ExprKind::Access(step) => ExprKind::Access(step),
@@ -902,6 +927,7 @@ impl<P: ValueKind, B: BindingAddress> ExprValue<P, B> {
             kind,
             roles: authored.roles.clone(),
             pipe_call: authored.pipe_call,
+            lexical_name: authored.lexical_name.clone(),
             module_arguments: authored.module_arguments.clone(),
             module_output: authored.module_output.clone(),
             operator_location: authored.operator_location.clone(),
@@ -1870,6 +1896,7 @@ fn node_at_with_roles(
         ExprKind::Convert { .. } => ParseOwnership::Conversion,
         ExprKind::Interpolation { .. }
         | ExprKind::Call(_)
+        | ExprKind::ProviderCall { .. }
         | ExprKind::Integer { .. }
         | ExprKind::Access(_)
         | ExprKind::DynamicAccess
@@ -1937,6 +1964,7 @@ fn node_at_with_roles(
             kind,
             roles,
             pipe_call: false,
+            lexical_name: None,
             module_arguments: Vec::new(),
             module_output: None,
             operator_location: None,
@@ -1973,6 +2001,7 @@ fn lower_blocks(children: Vec<ExprValue>) -> Vec<ExprValue> {
                     kind: ExprKind::List,
                     roles: AuthoredChildRoles::Positional,
                     pipe_call: false,
+                    lexical_name: None,
                     module_arguments: Vec::new(),
                     module_output: None,
                     operator_location: None,
@@ -2005,6 +2034,7 @@ fn lower_blocks(children: Vec<ExprValue>) -> Vec<ExprValue> {
                             placement: SinkPlacement::Value,
                         },
                         pipe_call: false,
+                        lexical_name: None,
                         module_arguments: Vec::new(),
                         module_output: None,
                         operator_location: None,
@@ -2712,6 +2742,7 @@ fn compile_remaining_form(
                     source,
                 ),
             };
+            Arc::make_mut(&mut value.authored).lexical_name = Some(name.as_str().to_owned());
             for step in parts {
                 let operand = step
                     .clone()
@@ -2744,6 +2775,7 @@ fn compile_remaining_form(
                     file,
                     source,
                 );
+                Arc::make_mut(&mut value.authored).lexical_name = Some(binding.as_str().to_owned());
                 for step in std::iter::once(PathSegment::Field { name: attribute }).chain(segments)
                 {
                     value = node(&pair, ExprKind::Access(step), vec![value], file, source);
@@ -2957,6 +2989,26 @@ fn compile_remaining_form(
                     iterable: iterable_text,
                 },
                 vec![iterable, body],
+                file,
+                source,
+            )
+        }
+        Rule::provider_call => {
+            let mut parts = pair.clone().into_inner();
+            let name = parts.next().expect("provider function name");
+            let (instance, function) = name
+                .as_str()
+                .split_once('.')
+                .expect("qualified provider call");
+            node(
+                &pair,
+                ExprKind::ProviderCall {
+                    instance: instance.into(),
+                    function: function.into(),
+                },
+                parts
+                    .map(|child| compile(child, file, source, scope, captures))
+                    .collect(),
                 file,
                 source,
             )
@@ -3266,6 +3318,7 @@ fn compile_remaining_form(
         | Rule::multiply_op
         | Rule::numeric_tail
         | Rule::plus_op
+        | Rule::provider_call_name
         | Rule::remainder_op
         | Rule::single_quoted_char
         | Rule::single_quoted_content
@@ -6693,7 +6746,10 @@ mod judgement {
                 (Self::ResourceSlot | Self::IterableType, ExprKind::Element) => Self::IterableType,
                 (
                     Self::ResourceSlot,
-                    ExprKind::Convert { .. } | ExprKind::Call(_) | ExprKind::Boolean,
+                    ExprKind::Convert { .. }
+                    | ExprKind::Call(_)
+                    | ExprKind::ProviderCall { .. }
+                    | ExprKind::Boolean,
                 ) => Self::Value,
                 (Self::ResourceSlot, ExprKind::If)
                     if parent
@@ -7135,6 +7191,7 @@ mod judgement {
                 | ExprKind::Coalesce
                 | ExprKind::Secret
                 | ExprKind::Call(_)
+                | ExprKind::ProviderCall { .. }
                 | ExprKind::Function { .. }
                 | ExprKind::Access(_)
                 | ExprKind::Integer { .. }
@@ -7184,12 +7241,7 @@ mod judgement {
             self.scheduling = true;
             while let Some(item) = work.pop() {
                 let id = Arc::as_ptr(&item.node) as usize;
-                let scope = if item.scope.is_secret() || matches!(item.node.kind, ExprKind::Secret)
-                {
-                    DiagnosticScope::Secret
-                } else {
-                    DiagnosticScope::Public
-                };
+                let scope = item.node.diagnostic_scope(item.scope);
                 let key = (id, scope, item.demand);
                 if item.finish {
                     active.remove(&id);
@@ -7363,11 +7415,7 @@ mod judgement {
             root: &Arc<AuthoredExpr<ParserPlaceholder, B>>,
         ) -> Option<&JudgedExpr> {
             let id = Arc::as_ptr(root) as usize;
-            let scope = if self.scope.is_secret() || matches!(root.kind, ExprKind::Secret) {
-                DiagnosticScope::Secret
-            } else {
-                DiagnosticScope::Public
-            };
+            let scope = root.diagnostic_scope(self.scope);
             self.memo.get(&(id, scope, self.demand)).or_else(|| {
                 if self.demand == JudgementDemand::PlacementSyntax {
                     self.memo.get(&(id, scope, JudgementDemand::Value))
@@ -7380,11 +7428,7 @@ mod judgement {
         fn judge_ready(&mut self, expression: &ExprValue<ParserPlaceholder, B>) -> JudgedExpr {
             let root = &expression.authored;
             let id = Arc::as_ptr(root) as usize;
-            let scope = if self.scope.is_secret() || matches!(root.kind, ExprKind::Secret) {
-                DiagnosticScope::Secret
-            } else {
-                DiagnosticScope::Public
-            };
+            let scope = root.diagnostic_scope(self.scope);
             let demand = self.demand;
             if let Some(judged) = self.cached_judgement(root) {
                 return judged.clone();
@@ -7591,6 +7635,7 @@ mod judgement {
                 | ExprKind::Coalesce
                 | ExprKind::Secret
                 | ExprKind::Call(_)
+                | ExprKind::ProviderCall { .. }
                 | ExprKind::Access(_)
                 | ExprKind::Integer { .. }
                 | ExprKind::Alias
@@ -8734,6 +8779,9 @@ mod judgement {
                 ExprKind::Sequence => {
                     authored_child(root.result_index().and_then(|index| children.get(index)))
                 }
+                ExprKind::ProviderCall { .. } => {
+                    value_dependent("provider function return type requires its declaration")
+                }
                 ExprKind::Secret => {
                     builtin_result(crate::builtins::Builtin::Secret.result_typing(), children)
                 }
@@ -9485,7 +9533,7 @@ mod judgement {
                 .get(index)
                 .map(InferredExpr::from)
                 .unwrap_or_else(|| incomplete("builtin argument")),
-            R::String | R::SecretString => declared(Ok(TypeExpr::String), concrete),
+            R::String => declared(Ok(TypeExpr::String), concrete),
             R::ConstructedString => declared(Ok(TypeExpr::String), concrete)
                 .with_kind(InferredKind::BuiltinConstruction),
             R::Int => declared(Ok(TypeExpr::Int), concrete),

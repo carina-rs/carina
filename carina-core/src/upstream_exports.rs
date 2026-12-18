@@ -99,8 +99,7 @@ pub struct UpstreamBootstrapContext(crate::parser::ProviderContext);
 
 impl UpstreamBootstrapContext {
     pub fn from_runtime(context: &crate::parser::ProviderContext) -> Self {
-        let mut bootstrap = crate::parser::ProviderContext::new(context.environment.clone());
-        bootstrap.decryptor = context.decryptor.clone();
+        let bootstrap = crate::parser::ProviderContext::new(context.environment.clone());
         Self(bootstrap)
     }
 
@@ -2395,7 +2394,6 @@ mod tests {
             "ROUND4_VALUE".into(),
             "captured-value".into(),
         )]));
-        catalog.decryptor = Some(std::sync::Arc::new(|_, _| Ok("decrypted-value".into())));
         catalog.custom_types = crate::parser::ProviderCustomTypes::loaded(
             std::collections::HashSet::from([owned.clone()]),
             Box::new(|_target, _value| Ok(())),
@@ -2788,10 +2786,6 @@ mod tests {
             bootstrap.0.environment.get("ROUND4_VALUE"),
             catalog.environment.get("ROUND4_VALUE"),
         );
-        assert!(std::sync::Arc::ptr_eq(
-            bootstrap.0.decryptor.as_ref().unwrap(),
-            catalog.decryptor.as_ref().unwrap(),
-        ));
     }
 
     fn consumer_type(type_expr: TypeExpr) -> crate::static_type::ConsumerStaticType {

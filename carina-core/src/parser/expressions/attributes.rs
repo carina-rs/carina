@@ -79,7 +79,37 @@ pub(crate) fn evaluate(
             None
         };
         let mut parts = call.into_inner();
-        let name = next_pair(&mut parts, "intrinsic name", "attribute intrinsic")?;
+        let _name = next_pair(&mut parts, "intrinsic name", "attribute intrinsic")?;
+        let arguments = parts.collect::<Vec<_>>();
+        if !piped && arguments.len() == 1 {
+            let payload = literal_root(arguments[0].clone());
+            if payload.as_rule() == Rule::provider_call {
+                let call_location = ctx.declaration_location(&payload);
+                let arguments_authority = ctx.provider_argument_syntax(&call_location)?;
+                if ctx.defer_provisional_static_conditions {
+                    return Ok(ParsedSinkValue::AwaitingProviderArguments);
+                }
+                let mut call = payload.into_inner();
+                let name = next_pair(&mut call, "provider function name", "secret payload")?;
+                let (instance, function) = name
+                    .as_str()
+                    .split_once('.')
+                    .expect("qualified provider call");
+                let args = call
+                    .map(|argument| public_argument(argument, ctx, line))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let args = arguments_authority.lower(args)?;
+                return Ok(ParsedSinkValue::Ready(Value::Deferred(
+                    DeferredValue::ProviderFunction(position.provider_call(
+                        instance.to_owned(),
+                        function.to_owned(),
+                        args,
+                        mode.provider_function_site(),
+                    )),
+                )));
+            }
+        }
+        let parts = arguments.into_iter();
         let mut args = parts
             .map(|arg| {
                 let expression = crate::parser::parse_expression(arg, ctx)?;
@@ -111,21 +141,16 @@ pub(crate) fn evaluate(
                     .map_err(|error| ParseError::from_resolution(error.into(), line))?,
             );
         }
-        let payload = if name.as_str() == "decrypt" {
-            position.decrypt(args, ctx.config)
-        } else {
-            if args.len() != 1 {
-                return Err(ParseError::Leaf(ParseErrorLeaf::InvalidExpression {
-                    line,
-                    message: "secret() expects one argument".into(),
-                })
-                .at(&location));
-            }
-            position
-                .prepare(args.into_iter().next().expect("one argument"))
-                .map_err(Into::into)
+        if args.len() != 1 {
+            return Err(ParseError::Leaf(ParseErrorLeaf::InvalidExpression {
+                line,
+                message: "secret() expects one argument".into(),
+            })
+            .at(&location));
         }
-        .map_err(|error| ParseError::from_resolution(error, line).at(&location))?;
+        let payload = position
+            .prepare(args.into_iter().next().expect("one argument"))
+            .map_err(|error| ParseError::from_resolution(error.into(), line).at(&location))?;
         return Ok(ParsedSinkValue::Ready(Value::Deferred(
             DeferredValue::Secret(payload),
         )));
@@ -134,13 +159,20 @@ pub(crate) fn evaluate(
         Rule::list => {
             let mut values = Vec::new();
             let mut pending = None;
+            let mut awaiting_arguments = false;
             for (index, item) in root.into_inner().enumerate() {
                 match evaluate(item, ctx, &mode.at_list_index(index))? {
                     ParsedSinkValue::Ready(value) => values.push(value),
+                    ParsedSinkValue::AwaitingProviderArguments => {
+                        awaiting_arguments = true;
+                    }
                     ParsedSinkValue::Pending(slot) => {
                         pending.get_or_insert(slot);
                     }
                 }
+            }
+            if awaiting_arguments {
+                return Ok(ParsedSinkValue::AwaitingProviderArguments);
             }
             if let Some(slot) = pending {
                 return Ok(ParsedSinkValue::Pending(slot));
@@ -154,6 +186,7 @@ pub(crate) fn evaluate(
             let mut blocks: IndexMap<String, Vec<Value>> = IndexMap::new();
             let mut authored_blocks: IndexMap<String, usize> = IndexMap::new();
             let mut pending = None;
+            let mut awaiting_arguments = false;
             for entry in root.into_inner() {
                 let rule = entry.as_rule();
                 let mut parts = entry.into_inner();
@@ -190,11 +223,17 @@ pub(crate) fn evaluate(
                         ParsedSinkValue::Ready(value) => {
                             values.insert(key, value);
                         }
+                        ParsedSinkValue::AwaitingProviderArguments => {
+                            awaiting_arguments = true;
+                        }
                         ParsedSinkValue::Pending(slot) => {
                             pending.get_or_insert(slot);
                         }
                     }
                 }
+            }
+            if awaiting_arguments {
+                return Ok(ParsedSinkValue::AwaitingProviderArguments);
             }
             if let Some(slot) = pending {
                 return Ok(ParsedSinkValue::Pending(slot));
@@ -210,4 +249,41 @@ pub(crate) fn evaluate(
             .into_sink_value()
             .map_err(|error| ParseError::from_eval_value(error, line)),
     }
+}
+
+/// Only public arguments are evaluated. The provider call itself has no
+/// ordinary-expression evaluation arm and never produces a PublicValue.
+fn public_argument(
+    pair: Pair<'_, Rule>,
+    ctx: &ParseContext,
+    line: usize,
+) -> Result<
+    PublicValue<crate::resource::ParserPlaceholder, crate::resource::RelativeBindingName>,
+    ParseError,
+> {
+    let expression = crate::parser::parse_expression(pair, ctx)?;
+    let value = expression
+        .projection()
+        .ok_or_else(|| {
+            ParseError::Leaf(ParseErrorLeaf::InvalidExpression {
+                line,
+                message: "expected a public provider function argument".into(),
+            })
+        })?
+        .clone();
+    let value = crate::parser::functions::try_evaluate_fn_value(value, ctx, line)?.canonicalize();
+    // Syntax authority has already excluded every non-static input. Finish
+    // ordinary public reductions (e.g. literal if/coalesce), never a secret call.
+    let value = match crate::resolver::project_ref_value_status(
+        &value,
+        &crate::binding_index::ResolvedBindings::default(),
+        ctx.config,
+    )
+    .map_err(|error| ParseError::from_resolution(error, line))?
+    {
+        crate::resolver::ValueResolution::Present(value) => value,
+        crate::resolver::ValueResolution::Unknown(value) => value,
+        crate::resolver::ValueResolution::Absent(_) => value,
+    };
+    PublicValue::admit(value).map_err(|error| ParseError::from_resolution(error.into(), line))
 }

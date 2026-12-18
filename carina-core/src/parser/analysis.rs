@@ -182,6 +182,7 @@ impl DeclarationLocation {
                 | Rule::if_expr
                 | Rule::resource_address
                 | Rule::function_call
+                | Rule::provider_call
                 | Rule::nested_block
                 | Rule::attribute
                 | Rule::map_entry
@@ -1191,7 +1192,10 @@ fn require_integer_operator_provenance<P: ValueKind, B: BindingAddress>(
                 check(argument.walker_value())?;
             }
         }
-        Value::Deferred(DeferredValue::Secret(value)) => value.try_inspect(check)?,
+        Value::Deferred(DeferredValue::Secret(value)) => {
+            let content = value.value();
+            content.try_inspect(check)
+        }?,
         Value::Deferred(DeferredValue::Coalesce { value, default }) => {
             check(value)?;
             check(default)?;
@@ -1201,6 +1205,7 @@ fn require_integer_operator_provenance<P: ValueKind, B: BindingAddress>(
             DeferredValue::ResourceRef { .. }
             | DeferredValue::BindingRef { .. }
             | DeferredValue::Placeholder(_)
+            | DeferredValue::ProviderFunction(_)
             | DeferredValue::Unknown(_),
         ) => {}
         crate::resource::Value::Reference(never) => {
@@ -1241,9 +1246,12 @@ where
         }
         Value::Deferred(DeferredValue::Secret(inner)) => {
             let first = references.len();
-            inner.try_inspect(|secret_value| {
-                collect_iterable_result_references(secret_value, context, references)
-            })?;
+            {
+                let content = inner.value();
+                content.try_inspect(|secret_value| {
+                    collect_iterable_result_references(secret_value, context, references)
+                })
+            }?;
             for reference in &mut references[first..] {
                 reference.reference.diagnostic_scope = crate::resource::DiagnosticScope::Secret;
             }
@@ -1258,6 +1266,7 @@ where
             | DeferredValue::Unavailable { .. }
             | DeferredValue::ResolvedFunctionCall { .. }
             | DeferredValue::Access(_)
+            | DeferredValue::ProviderFunction(_)
             | DeferredValue::Unknown(_)
             | DeferredValue::Placeholder(_),
         ) => {}

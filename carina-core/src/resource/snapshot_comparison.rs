@@ -44,7 +44,8 @@ pub(crate) fn contains_comparison_expression(value: &Value) -> bool {
             | ConcreteValue::StringList(_),
         ) => false,
         Value::Deferred(DeferredValue::Secret(inner)) => {
-            inner.visit(contains_comparison_expression)
+            let content = inner.value();
+            content.visit(contains_comparison_expression)
         }
         Value::Deferred(DeferredValue::Placeholder(SnapshotLeaf::RedactedSecret { .. })) => false,
         Value::Deferred(DeferredValue::Placeholder(SnapshotLeaf::Expression(never))) => {
@@ -61,6 +62,7 @@ pub(crate) fn contains_comparison_expression(value: &Value) -> bool {
             | DeferredValue::Unavailable { .. }
             | DeferredValue::ResolvedFunctionCall { .. }
             | DeferredValue::Access(_)
+            | DeferredValue::ProviderFunction(_)
             | DeferredValue::Unknown(_),
         ) => true,
         crate::resource::Value::Reference(never) | crate::resource::Value::Conversion(never) => {
@@ -904,16 +906,19 @@ pub(super) fn pairing_hashes<R: ReferenceEquality>(
             // hashes cover plaintext (including schema normalizations); the
             // fixed tag deliberately admits every state-secret spelling for
             // exact verification by `similarity_score`.
-            hashes.extend(
-                inner
-                    .try_project_plaintext(|value| {
-                        Ok::<_, std::convert::Infallible>(pairing_hashes(
-                            value, attr_type, defs, context,
-                        ))
-                    })
-                    .unwrap(),
-            );
-            hashes.push(secret_state_pairing_hash());
+            {
+                let content = inner.value();
+                hashes.extend(
+                    content
+                        .try_project_plaintext(|value| {
+                            Ok::<_, std::convert::Infallible>(pairing_hashes(
+                                value, attr_type, defs, context,
+                            ))
+                        })
+                        .unwrap(),
+                );
+                hashes.push(secret_state_pairing_hash());
+            }
         }
         // Arithmetic has its own canonical hash above. A nested Secret is
         // normalized to an outer Secret by the evaluator before comparison,

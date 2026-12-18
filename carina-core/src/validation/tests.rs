@@ -8461,33 +8461,6 @@ fn validate_export_params_rejects_type_mismatch() {
 }
 
 #[test]
-fn persisted_export_encoder_rejects_decrypt_result() {
-    let plaintext = "hunter2SECRET";
-    let config = loaded_context_for_test(ProviderContext {
-        decryptor: Some(std::sync::Arc::new(move |_, _| Ok(plaintext.to_string()))),
-        ..crate::parser::ProviderContext::new(crate::EnvironmentSnapshot::empty())
-    });
-    let mut parsed =
-        crate::parser::parse("mock.test.fixture { value = decrypt('cipher') }", &config).unwrap();
-    let value = parsed
-        .resources
-        .remove(0)
-        .attributes
-        .shift_remove("value")
-        .unwrap()
-        .resolve_root(&RootScope::new())
-        .into_expanded()
-        .unwrap();
-    let error = crate::value::PersistedExportValue::encode(&value)
-        .expect_err("persisted exports must reject protected runtime values");
-    assert!(matches!(
-        error,
-        crate::value::SerializationError::SecretNotAllowed { .. }
-    ));
-    assert!(!error.to_string().contains(plaintext));
-}
-
-#[test]
 fn persisted_export_encoder_rejects_every_secret_value_shape_uniformly() {
     let secret = || {
         RuntimeValue::Deferred(RuntimeDeferredValue::Secret(

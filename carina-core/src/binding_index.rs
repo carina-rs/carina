@@ -5469,7 +5469,7 @@ mod resolved_bindings_tests {
         fn provider_plain(value: &Value) -> Value {
             match value {
                 Value::Deferred(DeferredValue::Secret(payload)) => {
-                    provider_plain(payload.plaintext_for_test())
+                    provider_plain(payload.value().plaintext_for_test())
                 }
                 Value::Concrete(ConcreteValue::Map(fields)) => Value::Concrete(ConcreteValue::Map(
                     fields

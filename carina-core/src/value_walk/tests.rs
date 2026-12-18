@@ -436,8 +436,59 @@ fn transform_restores_secret_wrapper() {
     .value;
     assert!(matches!(result,
         Value::Deferred(DeferredValue::Secret(payload))
-            if crate::resource::DifferEq::differ_eq(&(payload.plaintext_for_test()), &(&int(41)))
+            if crate::resource::DifferEq::differ_eq(&(payload.value().plaintext_for_test()), &(&int(41)))
     ));
+}
+
+#[test]
+fn pending_provider_calls_are_protected_opaque_walk_leaves() {
+    use crate::resource::{AuthoredValue, PublicValue};
+    let inventory = crate::parser::parse_syntax_inventory(
+        "provider mock {} mock.Resource { value = secret(mock.kms.decrypt('ciphertext')) }",
+        std::path::Path::new("opaque-call.crn"),
+    )
+    .unwrap();
+    let position = &inventory.syntax().secret_uses().allowed_positions()[0];
+    let payload = position.provider_call(
+        "mock".into(),
+        "kms.decrypt".into(),
+        inventory.syntax().provider_arguments_for_test(vec![
+            PublicValue::admit(Value::Concrete(ConcreteValue::Int(7))).unwrap(),
+        ]),
+        None,
+    );
+    let replacement = ScopedLeaf {
+        input: LeafInput::<
+            Transform,
+            crate::resource::ParserPlaceholder,
+            crate::resource::RelativeBindingName,
+        >::ProviderCall(payload.clone()),
+    }
+    .replace(Value::Concrete(ConcreteValue::Int(9)), ());
+    assert!(matches!(replacement.result, Err(WalkError::Rejected)));
+    let value: AuthoredValue = Value::Deferred(DeferredValue::ProviderFunction(payload));
+    let mut counter = Count::default();
+    assert_eq!(inspect(WalkRoot::syntactic(), &value, &mut counter), Ok(2));
+    assert_eq!(counter.secrets, 1);
+    assert_eq!(counter.scalars, 0);
+    assert_eq!(counter.leaves, [LeafKind::ProviderCall]);
+    assert_eq!(counter.placeholder_count, 0);
+    assert_eq!(counter.reference_count, 0);
+
+    let mut rewrite = ReplaceInts::default();
+    let product = rewrite_owned(WalkRoot::syntactic(), value.clone(), &mut rewrite).unwrap();
+    assert!(!product.changed);
+    assert_eq!(rewrite.integers, 0);
+    crate::assert_differ_eq!(product.value, value);
+
+    let mut counter = Count {
+        reject_secret: true,
+        ..Count::default()
+    };
+    assert_eq!(
+        inspect(WalkRoot::syntactic(), &value, &mut counter),
+        Err(WalkError::Rejected)
+    );
 }
 
 #[derive(Default)]
@@ -2556,7 +2607,7 @@ fn parser_substitution_preserves_captured_lexical_scopes_and_arc_identity() {
     ));
     if let Value::Deferred(DeferredValue::Secret(payload)) = &rewritten {
         assert!(matches!(
-            payload.plaintext_for_test(),
+            payload.value().plaintext_for_test(),
             Value::Deferred(DeferredValue::ResolvedFunctionCall { .. })
         ));
         if let Value::Deferred(DeferredValue::ResolvedFunctionCall {
@@ -2564,7 +2615,7 @@ fn parser_substitution_preserves_captured_lexical_scopes_and_arc_identity() {
             functions: scope,
             args,
             ..
-        }) = payload.plaintext_for_test()
+        }) = payload.value().plaintext_for_test()
         {
             assert!(Arc::ptr_eq(callee, &function));
             assert!(Arc::ptr_eq(scope, &functions));
@@ -2591,7 +2642,7 @@ fn parser_policy_selection_preserves_secret_and_does_not_evaluate_inactive_opera
         }
         fn leaf(
             &mut self,
-            _: &LeafInput<'_, Transform, ParserPlaceholder, RelativeBindingName>,
+            _: &ValueLeafInput<'_, Transform, ParserPlaceholder, RelativeBindingName>,
             _: RewritePosition,
         ) -> Result<Option<AuthoredValue>, ParseError> {
             Err(ParseError::Leaf(ParseErrorLeaf::UserFunctionError(

@@ -47,8 +47,8 @@ fn secret_predicate_fixture(kind: &str, value: &str) -> TempDir {
 
 #[test]
 fn secret_predicate_cli_validate_and_lsp_agree_on_known_values() {
-    let expected = "test.test.SecretInput.example: value [value.secret]: must be a secret value (for example `secret(...)` or `decrypt(...)`) when type equals \"secure_string\"";
-    // This mock provider has no decryptor; decrypt()-produced secrets are
+    let expected = "test.test.SecretInput.example: value [value.secret]: must be a secret value (for example `secret(...)` or `secret(instance.function(...))`) when type equals \"secure_string\"";
+    // Provider function execution is deferred to part B; resolved secrets are
     // covered in carina-core/src/input_rules/evidence_tests.rs.
     for (kind, expression, violates) in [
         ("secure_string", "value = 'DO-NOT-PRINT'", true),

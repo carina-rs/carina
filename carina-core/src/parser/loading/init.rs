@@ -309,8 +309,8 @@ impl<'a, 'b> BackendClosureChecker<'a, 'b> {
         let mut inner = pair.clone().into_inner();
         let name_pair = inner.next().expect("call name");
         let name = name_pair.as_str();
-        // Position judgement owns these intrinsics, without inspecting their
-        // payloads or attempting to resolve a shadowing callable value.
+        // The shared syntax judgement handles secret positions and the retired
+        // decrypt spelling before loading. Neither enters callable resolution.
         if matches!(name, "secret" | "decrypt") {
             return Ok(());
         }

@@ -30,7 +30,7 @@ mod engine;
 pub(crate) use engine::DefinitionMemo;
 #[cfg(test)]
 pub(crate) use engine::with_function_definition_inspect_count;
-use engine::{LeafInput, Parts, ScalarInput, dispatch};
+use engine::{LeafInput, Parts, ScalarInput, ValueLeafInput, dispatch};
 mod bound_transform;
 use bound_transform::{BoundTransform, TransformOutput};
 
@@ -390,6 +390,8 @@ pub enum LeafKind {
     BindingRef,
     Unknown,
     Placeholder,
+    /// A protected provider invocation with no value child to traverse.
+    ProviderCall,
 }
 
 /// Nonrecursive reference data for an owner-managed binding worklist.
@@ -728,11 +730,16 @@ impl<P: ValueKind, B: BindingAddress> ScopedLeaf<'_, Transform, P, B> {
         }))
     }
     pub fn replace<O: WalkOutput>(self, value: Value<P, B>, output: O) -> Step<Transform, O, P, B> {
-        Step::new(Ok(RewriteProduct {
-            value,
-            output,
-            changed: true,
-        }))
+        match self.input {
+            // Only the owning secret position can replace a provider invocation
+            // with its sealed result. An ordinary leaf rewrite has no such slot.
+            LeafInput::ProviderCall(_) => Step::new(Err(WalkError::Rejected)),
+            LeafInput::Value(_) => Step::new(Ok(RewriteProduct {
+                value,
+                output,
+                changed: true,
+            })),
+        }
     }
 }
 
@@ -817,8 +824,12 @@ impl<P: ValueKind, B: BindingAddress, O: WalkOutput, R: WalkOutput>
         })
     }
 }
+pub(super) enum SecretChildInput<'v, M: WalkMode, P: ValueKind + 'v, B: BindingAddress> {
+    Payload(M::Input<'v, SecretPayload<P, B>>),
+    ProviderCall(M::Input<'v, crate::resource::ProviderFunctionCall>),
+}
 pub struct SecretChild<'v, M: WalkMode, P: ValueKind + 'v, B: BindingAddress> {
-    payload: M::Input<'v, SecretPayload<P, B>>,
+    input: SecretChildInput<'v, M, P, B>,
     at: At<'v>,
 }
 impl<M: WalkMode, P: ValueKind, B: BindingAddress> SecretChild<'_, M, P, B> {
@@ -835,7 +846,21 @@ impl<P: ValueKind, B: BindingAddress> SecretChild<'_, Inspect, P, B> {
     ) -> SecretStep<Inspect, A::Output, P, B> {
         // The payload's crate-private read is confined here. No cursor exposes it.
         SecretStep {
-            step: Step::new(dispatch(self.payload.expose_plaintext(), self.at, algebra)),
+            step: Step::new(match self.input {
+                SecretChildInput::Payload(payload) => {
+                    dispatch(payload.value().expose_plaintext(), self.at, algebra)
+                }
+                SecretChildInput::ProviderCall(call) => {
+                    algebra
+                        .placeholder(
+                            &self.at,
+                            ScopedLeaf::<Inspect, P, B> {
+                                input: LeafInput::ProviderCall(call),
+                            },
+                        )
+                        .result
+                }
+            }),
         }
     }
 }
@@ -844,8 +869,21 @@ impl<P: ValueKind, B: BindingAddress> SecretChild<'_, Transform, P, B> {
         self,
         algebra: &mut A,
     ) -> SecretStep<Transform, A::Output, P, B> {
+        let payload = match self.input {
+            SecretChildInput::Payload(payload) => payload,
+            SecretChildInput::ProviderCall(call) => {
+                return SecretStep {
+                    step: algebra.placeholder(
+                        &self.at,
+                        ScopedLeaf::<Transform, P, B> {
+                            input: LeafInput::ProviderCall(call),
+                        },
+                    ),
+                };
+            }
+        };
         let mut result = None;
-        let mapped = self.payload.try_map(|value| {
+        let mapped = payload.try_map(|value| {
             engine::dispatch_bound(value.clone(), self.at, algebra).map(|product| {
                 result = Some((product.output, product.changed));
                 product.value
