@@ -73,8 +73,8 @@
 //! ```compile_fail,E0308
 //! use carina_plugin_sdk::{ProviderDiagnostics, ProviderEvent, EventLevel};
 //! use carina_core::provider::ProviderError;
-//! use carina_plugin_sdk::wasi_http::TransportFailure;
-//! fn reject(error: &TransportFailure) {
+//! use http::Error;
+//! fn reject(error: &Error) {
 //!     let _ = ProviderEvent::failure(EventLevel::Warn, "retry".into(), error);
 //! }
 //! ```

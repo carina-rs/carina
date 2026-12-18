@@ -222,8 +222,9 @@ pub struct RequestTimeouts {
 
 impl RequestTimeouts {
     fn as_nanos(&self) -> [Option<u64>; 3] {
-        [self.connect, self.first_byte, self.between_bytes]
-            .map(|timeout| timeout.map(|duration| duration.as_nanos() as u64))
+        [self.connect, self.first_byte, self.between_bytes].map(|timeout| {
+            timeout.map(|duration| u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX))
+        })
     }
 }
 
@@ -280,6 +281,7 @@ pub struct CapturedRequest {
     uri: String,
     headers: Vec<(String, Vec<u8>)>,
     body: Vec<u8>,
+    timeouts: RequestTimeouts,
 }
 
 #[cfg(all(feature = "test-utils", not(target_arch = "wasm32")))]
@@ -295,6 +297,10 @@ impl CapturedRequest {
     }
     pub fn body(&self) -> &[u8] {
         &self.body
+    }
+    /// The timeouts supplied to the HTTP entry point.
+    pub fn timeouts(&self) -> RequestTimeouts {
+        self.timeouts
     }
 }
 
@@ -317,6 +323,9 @@ thread_local! {
 /// Content-Length injection. Dropping it restores normal transport behavior;
 /// [`Self::finish`] also returns the captured requests. The guard cannot move
 /// to another thread. Only one capture may be active on a thread at a time.
+/// Capture is per thread: calls made on another thread, such as inside
+/// `tokio::spawn` on a multi-thread runtime, are not captured. Every request
+/// captured in the scope receives the same canned result.
 #[cfg(all(feature = "test-utils", not(target_arch = "wasm32")))]
 pub struct NativeRequestCapture {
     _thread_bound: std::marker::PhantomData<std::rc::Rc<()>>,
@@ -374,7 +383,10 @@ impl Drop for NativeRequestCapture {
 }
 
 #[cfg(all(feature = "test-utils", not(target_arch = "wasm32")))]
-fn capture_native_request(request: &WasiRequest) -> Option<Result<WasiResponse, TransportFailure>> {
+fn capture_native_request(
+    request: &WasiRequest,
+    timeouts: &RequestTimeouts,
+) -> Option<Result<WasiResponse, TransportFailure>> {
     NATIVE_CAPTURE.with_borrow_mut(|slot| {
         let state = slot.as_mut()?;
         state.requests.push(CapturedRequest {
@@ -382,6 +394,7 @@ fn capture_native_request(request: &WasiRequest) -> Option<Result<WasiResponse, 
             uri: request.uri.clone(),
             headers: request.headers.clone(),
             body: request.body.as_bytes().to_vec(),
+            timeouts: *timeouts,
         });
         Some(state.response.clone())
     })
@@ -583,7 +596,7 @@ fn execute_request(
     // captures, before constructing the wasi:http request resources.
     inject_content_length_header(&mut request.headers, &request.body);
     #[cfg(all(feature = "test-utils", not(target_arch = "wasm32")))]
-    if let Some(response) = capture_native_request(&request) {
+    if let Some(response) = capture_native_request(&request, timeouts) {
         return response;
     }
     let options = build_request_options(timeouts);
@@ -800,7 +813,7 @@ fn stream_error_code(error: &StreamError) -> Option<ErrorCode> {
 /// contract; a trap there poisons the instance, so the next guest
 /// entry fails with `cannot enter component instance`. Splitting via
 /// [`chunks_for_blocking_write`] keeps every call inside the
-/// contract, regardless of how large the SDK-buffered body is.
+/// contract, regardless of how large the buffered body is.
 fn write_body(body: &OutgoingBody, data: &[u8]) -> Result<(), TransportFailure> {
     let stream = body
         .write()

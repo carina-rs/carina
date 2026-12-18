@@ -4,7 +4,10 @@
 //!
 //! 1. **Only fully buffered request bodies enter the transport** —
 //!    Both public entry points accept owned `Vec<u8>` bodies, so streaming
-//!    or already-consumed bodies cannot be passed to the transport.
+//!    or already-taken bodies are unrepresentable at the SDK boundary.
+//!    An adapter converting a streaming body type into `Vec<u8>` must reject
+//!    streaming or already-taken bodies before sending and must never
+//!    substitute an empty body (carina-rs/carina#4342).
 //! 2. **Every buffered body crosses the wasi:http boundary with an explicit
 //!    `Content-Length`** — see `RequestBody` / `inject_content_length_header`
 //!    below (carina-rs/carina#3254).
@@ -37,9 +40,12 @@
 //!
 //! Restore the invariant at the wasi:http boundary: **every outgoing
 //! request body crosses the boundary with an explicit `Content-Length`**.
-//! Both `send_request` and `send_unregistered` accept only bodies whose bytes
-//! are already in memory. The header is added when missing and left alone
-//! when already present.
+//! Both `send_request` and `send_unregistered` take owned `Vec<u8>` bodies,
+//! making unbuffered bodies unrepresentable at the SDK boundary. An adapter
+//! converting a streaming body type into `Vec<u8>` owns the obligation to
+//! reject streaming or already-taken bodies before sending and never
+//! substitute an empty body (carina-rs/carina#4342). The header is added when
+//! missing and left alone when already present.
 //!
 //! The classification is encoded as a tagged union so the broken state
 //! ("body bytes known but Content-Length missing") is unrepresentable
@@ -54,7 +60,7 @@
 /// points supply owned bytes through `From<Vec<u8>>`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum RequestBody {
-    /// No request body. The SDK either passed no bytes or passed a
+    /// No request body. The caller either passed no bytes or passed a
     /// zero-length buffer. Either way the wire framing must be
     /// `Content-Length: 0` so hyper does not fall back to
     /// `Transfer-Encoding: chunked`.

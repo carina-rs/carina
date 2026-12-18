@@ -71,7 +71,9 @@ fn send_unregistered_emits_the_same_http_event_as_send_request() {
         assert_eq!(response.status(), 201);
         assert_eq!(response.headers()["x-response-id"], "response-123");
         assert_eq!(response.body(), b"response");
-        assert_eq!(capture.finish().len(), 1);
+        let requests = capture.finish();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].timeouts().as_nanos(), [None; 3]);
 
         let events = take_http_events();
         assert_eq!(events.len(), 1);
@@ -81,6 +83,37 @@ fn send_unregistered_emits_the_same_http_event_as_send_request() {
         assert_eq!(event.status, Some(201));
         assert!(event.transport_code.is_none());
     }
+}
+
+#[test]
+fn send_unregistered_does_not_grow_guest_secret_inventory() {
+    const REQUEST_COUNT: usize = 2000;
+    let session = ProviderPlan::state_only().test_session("neutral", None, None);
+    let diagnostics = crate::ProviderDiagnostics::from_session(&session);
+    let inventory = session.guest_inventory();
+    assert!(inventory.is_empty());
+
+    let capture = NativeRequestCapture::start(Ok(canned_response()));
+    for index in 0..REQUEST_COUNT {
+        let request = http::Request::builder()
+            .method("POST")
+            .uri(format!(
+                "https://example.com/object?request={index}&token=query-token-{index}"
+            ))
+            .header(
+                http::header::AUTHORIZATION,
+                format!("Signature request-signature-{index}"),
+            )
+            .header("x-api-key", format!("request-secret-{index}"))
+            .body(Vec::new())
+            .unwrap();
+        let response =
+            send_unregistered(&diagnostics, request, RequestTimeouts::default()).unwrap();
+        assert_eq!(response.status(), 201);
+    }
+    assert_eq!(capture.finish().len(), REQUEST_COUNT);
+    assert_eq!(take_http_events().len(), REQUEST_COUNT);
+    assert!(inventory.is_empty());
 }
 
 #[test]
@@ -122,8 +155,8 @@ fn send_unregistered_keeps_content_length_framing() {
         let capture = NativeRequestCapture::start(Ok(canned_response()));
         let timeouts = RequestTimeouts {
             connect: Some(Duration::from_secs(1)),
-            first_byte: Some(Duration::from_secs(1)),
-            between_bytes: Some(Duration::from_secs(1)),
+            first_byte: Some(Duration::from_millis(200)),
+            between_bytes: Some(Duration::from_nanos(3)),
         };
         send_unregistered(&diagnostics, request(body.clone()), timeouts).unwrap();
         let requests = capture.finish();
@@ -132,6 +165,10 @@ fn send_unregistered_keeps_content_length_framing() {
         assert_eq!(captured.method(), "POST");
         assert_eq!(captured.uri(), "https://example.com/object?version=2");
         assert_eq!(captured.body(), body);
+        let captured_timeouts = captured.timeouts();
+        assert_eq!(captured_timeouts.connect, timeouts.connect);
+        assert_eq!(captured_timeouts.first_byte, timeouts.first_byte);
+        assert_eq!(captured_timeouts.between_bytes, timeouts.between_bytes);
         let lengths: Vec<_> = captured
             .headers()
             .iter()
@@ -186,6 +223,14 @@ fn request_timeouts_default_to_none_and_convert_each_field_to_nanoseconds() {
             },
             [Some(0), Some(1_000_000_000), Some(u64::MAX)],
         ),
+        (
+            RequestTimeouts {
+                connect: Some(Duration::from_secs(u64::MAX)),
+                first_byte: Some(Duration::from_secs(u64::MAX)),
+                between_bytes: Some(Duration::from_secs(u64::MAX)),
+            },
+            [Some(u64::MAX); 3],
+        ),
     ] {
         assert_eq!(timeouts.as_nanos(), expected);
     }
@@ -208,11 +253,12 @@ fn native_request_capture_is_scoped_to_its_thread_and_guard() {
         headers: Vec::new(),
         body: RequestBody::Empty,
     };
-    assert!(capture_native_request(&request).is_none());
+    let timeouts = RequestTimeouts::default();
+    assert!(capture_native_request(&request, &timeouts).is_none());
     {
         let _capture = NativeRequestCapture::start(Ok(canned_response()));
-        assert!(capture_native_request(&request).unwrap().is_ok());
-        std::thread::spawn(move || assert!(capture_native_request(&request).is_none()))
+        assert!(capture_native_request(&request, &timeouts).unwrap().is_ok());
+        std::thread::spawn(move || assert!(capture_native_request(&request, &timeouts).is_none()))
             .join()
             .unwrap();
     }
