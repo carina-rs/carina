@@ -942,8 +942,9 @@ type each bullet names; read that type's rustdoc for the details.
   fields, compile_fail doctests and the provider diagnostics tests. Generic
   guest `register_secret` remains idempotent with host config masking; only its
   acknowledgement mints `RegisteredSecret`, whose `authorize_bearer` and
-  `authorize_header` produce `RegisteredRequest`. `AwsSdkParts::new(diagnostics)`
-  installs only the SDK HTTP client; providers configure their own credentials.
+  `authorize_header` produce `RegisteredRequest`. `send_unregistered` accepts
+  externally signed HTTP requests without a registration guarantee; masking
+  depends on the provider registering its secrets before sending.
   WIT 0.5.0 uses the ordinary or HTTP world and has no credential import.
   Its mandatory function export rejects undeclared names without echoing arguments.
   A provider function call registers only its result as protected material

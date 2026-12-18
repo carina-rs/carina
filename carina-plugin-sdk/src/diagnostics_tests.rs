@@ -238,42 +238,6 @@ fn invalid_authorization_is_a_preparation_error_without_a_credential_echo() {
     assert!(!error.to_string().contains("header-secret-canary"));
 }
 
-#[cfg(feature = "aws")]
-#[tokio::test]
-async fn apply_installs_http_client_and_preserves_provider_credentials() {
-    use crate::wasi_http::AwsSdkParts;
-    use aws_credential_types::{
-        Credentials,
-        provider::{ProvideCredentials, SharedCredentialsProvider},
-    };
-    use aws_types::{SdkConfig, region::Region};
-
-    let session = ProviderPlan::state_only().test_session("aws", None, None);
-    let builder = SdkConfig::builder()
-        .region(Region::new("us-west-2"))
-        .credentials_provider(SharedCredentialsProvider::new(Credentials::new(
-            "unregistered-access",
-            "unregistered-secret",
-            None,
-            None,
-            "previous-builder-provider",
-        )));
-    let config = AwsSdkParts::new(ProviderDiagnostics::from_session(&session))
-        .apply(builder.build().into_builder())
-        .build();
-    let credentials = config
-        .credentials_provider()
-        .unwrap()
-        .provide_credentials()
-        .await
-        .unwrap();
-    assert_eq!(credentials.access_key_id(), "unregistered-access");
-    assert_eq!(credentials.secret_access_key(), "unregistered-secret");
-    assert_eq!(credentials.session_token(), None);
-    assert_eq!(config.region().unwrap().as_ref(), "us-west-2");
-    assert!(config.http_client().is_some());
-}
-
 #[test]
 fn duplicate_host_guest_secret_registration_is_idempotent() {
     use crate::protected_material::SecretMaterial;
