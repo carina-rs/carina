@@ -403,42 +403,57 @@ fn provider_functions_state_refresh_does_not_call() {
     state_hash(&fixture);
 }
 
-#[test]
-fn round5_data_source_refresh_rejects_unresolved_function_input_without_calling() {
-    let fixture = project(BODY)
-        .file("producer.crn", "let producer = mock.test.deferred_source { name = 'producer' }\n")
-        .file("data.crn", "let roles = read mock.iam.Roles { name_regex = secret(mock.kms.decrypt('PF4759_ENCRYPTED_INPUT')) names = producer.generated_strings }\n");
+const REFRESHED_COMPUTED_VALUE: &str = "REFRESHED_DURING_DATA_SOURCE_SKIP";
+const FUNCTION_INPUT_REFRESH_NOTICE: &str = "Warning: skipped refreshing data source mock.iam.Roles.roles because its inputs depend on missing or deferred state bindings: unknown(provider function call)";
+
+fn data_source_refresh_fixture() -> Fixture {
+    let fixture = project(BODY);
     fs::write(fixture.path().join("mock-state.json"), json!({"version": 3, "states": {}, "data_sources": {"iam.Roles.roles": {"names": ["example"]}}}).to_string()).unwrap();
-    let seed = traced(
-        &fixture,
-        &["apply", "--auto-approve", "."],
-        &[("CARINA_MOCK_GENERATED_STRINGS", json!(["only"]).to_string())],
-    );
+    let seed = traced(&fixture, &["apply", "--auto-approve", "."], &[]);
     private_output(&fixture, &seed);
-    assert!(
-        seed.status.success(),
-        "data-source seed apply failed: {}",
-        output_text(&seed)
-    );
+    success(&seed);
     assert_eq!(calls(&fixture), ["call_function mock.kms.decrypt"]);
-    let assert_hash = || {
-        let state = private_file(&fixture, "carina.state.json");
-        let dst = state["resources"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|row| row["resource_type"] == "test.resource" && row["identity"] == "dst")
-            .expect("seeded managed resource survives the refresh");
-        let marker = &dst["current"]["attributes"]["comment"];
-        assert_eq!(marker.as_object().unwrap().len(), 1);
-        assert!(
-            marker[PERSISTED_SECRET_KEY]
-                .as_str()
-                .unwrap()
-                .starts_with("$argon2id$")
-        );
-    };
-    assert_hash();
+    state_hash(&fixture);
+    let path = fixture.path().join("mock-state.json");
+    let mut backend: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let mut updated = 0;
+    for attributes in backend["states"].as_object_mut().unwrap().values_mut() {
+        if attributes["name"] == "dst" {
+            attributes["computed"] = json!(REFRESHED_COMPUTED_VALUE);
+            updated += 1;
+        }
+    }
+    assert_eq!(updated, 1);
+    fs::write(path, serde_json::to_vec(&backend).unwrap()).unwrap();
+    fixture
+}
+
+fn assert_managed_data_source_fixture_refreshed(fixture: &Fixture, original_hash: &str) {
+    let state = private_file(fixture, "carina.state.json");
+    let dst = state["resources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["resource_type"] == "test.resource" && row["identity"] == "dst")
+        .expect("the managed resource survives refresh");
+    assert_eq!(
+        dst["current"]["attributes"]["computed"],
+        REFRESHED_COMPUTED_VALUE
+    );
+    assert_eq!(state_hash(fixture), original_hash);
+    assert!(
+        log(fixture)
+            .lines()
+            .any(|line| line == "read test.resource.dst")
+    );
+    assert!(calls(fixture).is_empty());
+}
+
+#[test]
+fn round6_data_source_refresh_defers_provider_function_input_without_calling() {
+    let fixture = data_source_refresh_fixture()
+        .file("data.crn", "let roles = read mock.iam.Roles { name_regex = secret(mock.kms.decrypt('PF4759_ENCRYPTED_INPUT')) }\n");
+    let hash = state_hash(&fixture);
     reset_log(&fixture);
     let output = traced(
         &fixture,
@@ -446,18 +461,108 @@ fn round5_data_source_refresh_rejects_unresolved_function_input_without_calling(
         &[("CARINA_MOCK_FUNCTION_FAIL", "true".into())],
     );
     private_output(&fixture, &output);
-    // Read-only refresh cannot evaluate this desired query. Record its current
-    // refusal separately from the successful managed-resource refresh above.
-    assert_eq!(output.status.code(), Some(1), "{}", output_text(&output));
-    let error = "[iam.Roles.roles] cannot serialize at WASM provider boundary: unresolved access 1 plan-time value operation(s) remain unresolved at the plan boundary";
-    assert_eq!(
-        output_text(&output).matches(error).count(),
-        1,
-        "{}",
-        output_text(&output)
+    success(&output);
+    let text = output_text(&output);
+    let notices = text
+        .lines()
+        .filter(|line| line.starts_with("Warning: skipped refreshing data source"))
+        .collect::<Vec<_>>();
+    assert_eq!(notices, [FUNCTION_INPUT_REFRESH_NOTICE], "{text}");
+    assert!(
+        !log(&fixture)
+            .lines()
+            .any(|line| line == "read iam.Roles.roles")
     );
-    assert!(calls(&fixture).is_empty());
-    assert_hash();
+    assert_managed_data_source_fixture_refreshed(&fixture, &hash);
+    eprintln!("Measured provider-call deferral notice: {FUNCTION_INPUT_REFRESH_NOTICE}");
+}
+
+#[test]
+fn round6_data_source_refresh_reads_literal_inputs() {
+    let fixture = data_source_refresh_fixture().file(
+        "data.crn",
+        "let roles = read mock.iam.Roles { name_regex = 'public-query' }\n",
+    );
+    let hash = state_hash(&fixture);
+    reset_log(&fixture);
+    let output = traced(
+        &fixture,
+        &["state", "refresh", "."],
+        &[("CARINA_MOCK_FUNCTION_FAIL", "true".into())],
+    );
+    private_output(&fixture, &output);
+    success(&output);
+    assert!(!output_text(&output).contains("skipped refreshing data source"));
+    assert!(
+        log(&fixture)
+            .lines()
+            .any(|line| line == "read iam.Roles.roles"),
+        "{}",
+        log(&fixture)
+    );
+    assert_managed_data_source_fixture_refreshed(&fixture, &hash);
+}
+
+#[test]
+fn round6_data_source_refresh_keeps_apply_time_deferral_notice() {
+    let fixture = data_source_refresh_fixture()
+        .file(
+            "producer.crn",
+            "let producer = mock.test.resource { name = 'producer' }\n",
+        )
+        .file(
+            "data.crn",
+            "let roles = read mock.iam.Roles { name_regex = producer.identifier }\n",
+        );
+    let hash = state_hash(&fixture);
+    reset_log(&fixture);
+    let output = traced(
+        &fixture,
+        &["state", "refresh", "."],
+        &[("CARINA_MOCK_FUNCTION_FAIL", "true".into())],
+    );
+    private_output(&fixture, &output);
+    success(&output);
+    let text = output_text(&output);
+    let notices = text
+        .lines()
+        .filter(|line| line.starts_with("Warning: skipped refreshing data source"))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        notices,
+        [
+            "Warning: skipped refreshing data source mock.iam.Roles.roles because its inputs depend on missing or deferred state bindings: producer.identifier"
+        ],
+        "{text}"
+    );
+    assert!(
+        !log(&fixture)
+            .lines()
+            .any(|line| line == "read iam.Roles.roles")
+    );
+    assert_managed_data_source_fixture_refreshed(&fixture, &hash);
+}
+
+#[test]
+fn round6_resolved_data_source_provider_input_is_read_at_plan_and_apply() {
+    for args in [vec!["plan", "."], vec!["apply", "--auto-approve", "."]] {
+        let fixture = data_source_refresh_fixture()
+            .file("data.crn", "let roles = read mock.iam.Roles { name_regex = secret(mock.kms.decrypt('PF4759_ENCRYPTED_INPUT')) }\n");
+        reset_log(&fixture);
+        let output = traced(&fixture, &args, &[]);
+        private_output(&fixture, &output);
+        success(&output);
+        assert_eq!(calls(&fixture), ["call_function mock.kms.decrypt"]);
+        assert!(
+            log(&fixture)
+                .lines()
+                .any(|line| line == "read iam.Roles.roles"),
+            "{}",
+            log(&fixture)
+        );
+        assert!(!output_text(&output).contains("skipped refreshing data source"));
+        state_hash(&fixture);
+    }
 }
 
 fn unbound_function_loop(source: &str, ciphertext: &str) -> String {

@@ -16,13 +16,32 @@ pub struct UnresolvedDataSourceInput {
     pub attribute: String,
     paths: Vec<AccessPath>,
     bindings: Vec<AbsoluteBindingAddress>,
-    unknowns: Vec<ApplyTimeUnknown>,
+    unknowns: Vec<UnresolvedDataSourceValue>,
     #[serde(default = "secret_scope")]
     diagnostic_scope: crate::resource::DiagnosticScope,
 }
 
 fn secret_scope() -> crate::resource::DiagnosticScope {
     crate::resource::DiagnosticScope::Secret
+}
+
+/// Unknown query values retain only the reason for deferral. A function recipe,
+/// its arguments and its eventual result are never diagnostic or saved material.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+enum UnresolvedDataSourceValue {
+    ProviderFunction,
+    // Preserve the existing ApplyTimeUnknown representation in saved plans.
+    #[serde(untagged)]
+    ApplyTime(ApplyTimeUnknown),
+}
+
+impl std::fmt::Display for UnresolvedDataSourceValue {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ProviderFunction => formatter.write_str("provider function call"),
+            Self::ApplyTime(reason) => std::fmt::Display::fmt(reason, formatter),
+        }
+    }
 }
 
 impl UnresolvedDataSourceInput {
@@ -55,7 +74,7 @@ impl UnresolvedDataSourceInput {
             if scope.is_secret() {
                 input.diagnostic_scope = scope;
             }
-            input.unknowns.push(reason.clone());
+            input.unknowns.push(reason);
         });
         (!input.paths.is_empty() || !input.bindings.is_empty() || !input.unknowns.is_empty())
             .then_some(input)
@@ -109,13 +128,16 @@ impl std::fmt::Debug for UnresolvedDataSourceInput {
 fn visit_unknowns(
     value: &crate::resource::Value,
     scope: crate::resource::DiagnosticScope,
-    f: &mut impl FnMut(&ApplyTimeUnknown, crate::resource::DiagnosticScope),
+    f: &mut impl FnMut(UnresolvedDataSourceValue, crate::resource::DiagnosticScope),
 ) {
     use crate::resource::{ConcreteValue, DeferredValue, InterpolationPart, Value};
     match value {
-        Value::Deferred(DeferredValue::ProviderFunction(_)) => {}
-
-        Value::Deferred(DeferredValue::Unknown(reason)) => f(reason, scope),
+        Value::Deferred(DeferredValue::ProviderFunction(_)) => {
+            f(UnresolvedDataSourceValue::ProviderFunction, scope)
+        }
+        Value::Deferred(DeferredValue::Unknown(reason)) => {
+            f(UnresolvedDataSourceValue::ApplyTime(reason.clone()), scope)
+        }
         Value::Concrete(ConcreteValue::List(items)) => {
             for item in items {
                 visit_unknowns(item, scope, f);
@@ -557,6 +579,103 @@ mod tests {
         let mut data_source = DataSource::with_provider("mock", "iam.Roles", identity, None);
         data_source.binding = Some(absolute_binding(binding));
         data_source
+    }
+
+    fn provider_function_input() -> crate::resource::Value {
+        use crate::parser::retained::ExprKind;
+        use crate::resource::{AuthoredValue, ConcreteValue, DeferredValue, PublicValue, Value};
+        let inventory = crate::parser::parse_syntax_inventory(
+            "provider mock {} mock.Resource { value = secret(mock.kms.decrypt('CIPHERTEXT_CANARY')) }",
+            std::path::Path::new("data-source-function.crn"),
+        ).unwrap();
+        let mut nodes = inventory
+            .syntax()
+            .expressions()
+            .roots()
+            .iter()
+            .collect::<Vec<_>>();
+        let location = loop {
+            let node = nodes.pop().unwrap();
+            if matches!(node.authored_kind(), ExprKind::ProviderCall { .. }) {
+                break node.location();
+            }
+            nodes.extend(node.authored_children());
+        };
+        let arguments = inventory
+            .syntax()
+            .provider_argument_syntax(location)
+            .unwrap()
+            .lower(vec![
+                PublicValue::admit(AuthoredValue::Concrete(ConcreteValue::String(
+                    "CIPHERTEXT_CANARY".into(),
+                )))
+                .unwrap(),
+            ])
+            .unwrap();
+        Value::Deferred(DeferredValue::ProviderFunction(
+            inventory.syntax().secret_uses().allowed_positions()[0].provider_call(
+                "mock".into(),
+                "kms.decrypt".into(),
+                arguments,
+                None,
+            ),
+        ))
+    }
+
+    #[test]
+    fn round6_provider_function_is_an_unknown_data_source_input() {
+        let input = UnresolvedDataSourceInput::collect("name_regex", &provider_function_input())
+            .expect("a pending provider call must defer the read");
+        assert!(input.has_unknowns());
+        assert_eq!(
+            input.diagnostic_references(),
+            ["unknown(provider function call)"]
+        );
+    }
+
+    #[test]
+    fn round6_provider_function_unknown_round_trips_without_arguments() {
+        let input = UnresolvedDataSourceInput::collect("name_regex", &provider_function_input())
+            .expect("a pending provider call must defer the read");
+        let encoded = serde_json::to_value(&input).unwrap();
+        let decoded: UnresolvedDataSourceInput = serde_json::from_value(encoded.clone()).unwrap();
+        assert_eq!(input, decoded);
+        assert!(decoded.has_unknowns());
+        assert_eq!(
+            decoded.diagnostic_references(),
+            ["unknown(provider function call)"]
+        );
+        assert!(!encoded.to_string().contains("CIPHERTEXT_CANARY"));
+        assert!(!format!("{input:?}").contains("CIPHERTEXT_CANARY"));
+    }
+
+    #[test]
+    fn round6_apply_unknown_wire_shape_is_unchanged() {
+        let reason = ApplyTimeUnknown::PendingReRead(crate::resource::PendingReRead::not_found());
+        let input = UnresolvedDataSourceInput::collect(
+            "name_regex",
+            &crate::resource::Value::Deferred(crate::resource::DeferredValue::Unknown(
+                reason.clone(),
+            )),
+        )
+        .unwrap();
+        let encoded = serde_json::to_value(&input).unwrap();
+        assert_eq!(
+            encoded["unknowns"],
+            serde_json::to_value(vec![reason]).unwrap()
+        );
+        let decoded: UnresolvedDataSourceInput = serde_json::from_value(encoded).unwrap();
+        assert_eq!(input, decoded);
+    }
+
+    #[test]
+    fn round6_known_secret_data_source_input_is_not_deferred() {
+        let value = crate::resource::Value::Deferred(crate::resource::DeferredValue::Secret(
+            crate::resource::SecretPayload::from_observation(crate::resource::Value::Concrete(
+                crate::resource::ConcreteValue::String("RESOLVED_RETURN_CANARY".into()),
+            )),
+        ));
+        assert!(UnresolvedDataSourceInput::collect("name_regex", &value).is_none());
     }
 
     #[test]
