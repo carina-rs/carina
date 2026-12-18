@@ -36,7 +36,7 @@ You can serve a registry yourself without any server software. Every file a clie
 
 The hostname is part of the provider's identity. `carina-providers.lock` records it, and the same `namespace/name` on another host is a different provider, so choose a hostname you will keep. The client never reads documentation pages, so a self-hosted registry may serve its own pages for your docs, or none.
 
-The client verifies a self-hosted registry the same way as the official one: it checks each binary's SHA-256 against the `shasum` the registry serves for that version, verifies a Sigstore signature when one is present, and pins what it saw in the lock file. Provider credentials are separate from this: AWS-kind providers obtain host-resolved credentials through a typed import (see [The sandbox](/providers/writing/overview/#the-sandbox)). Other providers should accept settings as `provider` block attributes; local builds require an explicit trust grant to receive credentials.
+The client verifies a self-hosted registry the same way as the official one: it checks each binary's SHA-256 against the `shasum` the registry serves for that version, verifies a Sigstore signature when one is present, and pins what it saw in the lock file. Provider credentials are separate from this: every provider receives credentials as Secret attributes of its `provider` block, supplied by `env("NAME")` or by default variable names the user consents to at `carina init` (see [Declared secret defaults](/providers/writing/overview/#declared-secret-defaults)). Only a provider signed by the `carina-rs` organization receives that consent without a prompt.
 
 ## Trusting a self-hosted host
 

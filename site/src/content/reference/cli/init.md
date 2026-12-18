@@ -22,7 +22,7 @@ carina init [OPTIONS] [PATH]
 
 Every installed or cached remote provider artifact is checked against the SHA-256 recorded in `carina-providers.lock`, and `validate`, `plan` and `apply` check the installed copy again before loading it. If a cached copy does not match, `init` stops without changing the lock file, removes the mismatched copy, and asks you to run `carina init` again to download a verified one. If a freshly downloaded artifact does not match the pin, the origin changed the artifact after it was pinned; confirm the change is legitimate before removing that provider's entry from the lock file and running `carina init` again. A cached artifact that has no lock entry is never trusted; `init` downloads it from the origin instead. A `file://` provider is loaded from the copy installed by `init`; its recorded SHA-256 is informational for egress consent, which remains bound to the source path and declaration.
 
-For official `carina-rs` providers, `init` also records the verified artifact for the current user under `~/.carina/trust/` (override with `CARINA_TRUST_RECORD_DIR`). These providers fail to load until the user running Carina has run `carina init`. See [Installation](/getting-started/installation/) for details.
+For every remote provider, `init` also records the verified artifact for the current user under `~/.carina/trust/` (override with `CARINA_TRUST_RECORD_DIR`). Cached copies are reused only when this record exists, so the first `init` after upgrading Carina may download remote providers again. A provider signed by the `carina-rs` organization receives consent without a prompt only when this record matches the installed bytes. See [Installation](/getting-started/installation/) for details.
 
 Concurrent `carina init` runs in the same project are serialized: a second run waits and prints `Waiting for provider install lock at <path> (held by another carina process)...`.
 
@@ -30,7 +30,7 @@ Concurrent `carina init` runs in the same project are serialized: a second run w
 
 An HTTP provider embeds the hostname patterns it may contact in its WASM component. `init` validates the declaration from the exact installed bytes and records the normalized, sorted hosts under `[provider.egress]` in `carina-providers.lock`.
 
-For a verified, allow-listed `carina-rs` provider, the verified signature is enough to record a new or changed declaration without prompting. For a local or other provider, `init` displays the declaration and asks `y/N` on a terminal. In a non-interactive process it fails unless the source is named by the repeatable `--accept-egress <SOURCE>` option or `CARINA_ACCEPT_EGRESS`.
+For a remote provider whose verified signer belongs to the `carina-rs` organization, the signature is enough to record a new or changed declaration without prompting. For a local or other provider, `init` displays the declaration and asks `y/N` on a terminal. In a non-interactive process it fails unless the source is named by the repeatable `--accept-egress <SOURCE>` option or `CARINA_ACCEPT_EGRESS`.
 
 Consent belongs to the canonical source and declaration, not to the provider block's configured name. When explicitly consented hosts are unchanged across a new build of the same source, `init` prints `egress hosts unchanged` and carries the consent forward. When they change, it displays the added and removed patterns and asks again. A `**.` pattern is called out because it permits a host at any depth below its suffix.
 
@@ -149,8 +149,9 @@ carina init --migrate-state --force
 
 A provider may declare default environment variable names for its secret configuration
 attributes. Init reads these names from the component bytes without running the provider
-or reading environment values. Other than verified, allow-listed carina-rs providers,
-each source needs consent: init displays the attribute and ordered candidates, then asks
+or reading environment values. Other than remote providers whose verified signer belongs
+to the `carina-rs` organization, each source needs consent, including a GitHub source
+under `github.com/carina-rs/`, which is not signature-checked: init displays the attribute and ordered candidates, then asks
 `Allow? [y/N]` on a terminal. Refusal leaves the existing provider lock intact.
 
 Use repeatable `--accept-credentials <SOURCE>` or comma-separated

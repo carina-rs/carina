@@ -352,8 +352,8 @@ values. Preserve the embedded `carina:credentials` section in packaging. See
 [secret configuration schemas](/providers/writing/schemas/#secret-provider-configuration)
 and [init consent](/reference/cli/init/#provider-credential-consent).
 
-The SDK owns the WIT 0.4.0 bindings. Service credentials arrive as Secret config
-attributes, without guest environment variables or a service-specific trust grant.
+The SDK owns the WIT 0.5.0 bindings. Service credentials arrive as Secret config
+attributes, never as guest environment variables.
 For authenticated HTTP requests, call `register_secret(SecretMaterial::new(value))`
 and use the returned `RegisteredSecret` with `authorize_bearer` or `authorize_header`;
 see [receiving secret configuration](/providers/writing/implementing-operations/#receiving-secret-configuration).

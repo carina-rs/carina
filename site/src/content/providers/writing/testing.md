@@ -338,7 +338,7 @@ Updates, attribute removal and replacement need more than one configuration. Kee
 
 Run acceptance tests in an account that holds nothing else, and make the script destroy what it created even when a step fails or the run is interrupted. A test that leaves resources behind costs money and can break the next run. Point `source` at the build under test with a `file://` URL, which step 1 installs, and use a release build of `carina`: loading a component in a debug build is slow.
 
-A local build cannot link the host AWS credential import by default, and metadata is unavailable to every guest. For an AWS or AWSCC acceptance run, set `CARINA_TRUST_LOCAL_PROVIDER=/absolute/path/to/provider.wasm=aws` for every `apply`, `plan` and `destroy` command, or pass the equivalent repeatable `--trust-local-provider` flag to each command. The environment variable separates multiple entries with `:` on Unix and `;` on Windows. Re-run `carina init` after rebuilding so the installed bytes still match the granted source file.
+A local build needs explicit egress and credential consent. In a non-interactive script, pass the component's source to step 1 as `carina init --accept-egress <SOURCE> --accept-credentials <SOURCE>`, or set `CARINA_ACCEPT_EGRESS` and `CARINA_ACCEPT_CREDENTIALS`. Export the credentials the provider declares, for an AWS provider `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and `AWS_SESSION_TOKEN`, before the run; metadata endpoints are unavailable to every guest.
 
 ## Next steps
 
@@ -372,9 +372,9 @@ selected-name SecretEnv markers, saved replay and read/delete paths. A fallback-
 change must reject replay even when the value is identical. See
 [init consent](/reference/cli/init/#provider-credential-consent).
 
-For WIT 0.4.0 providers, test acknowledged `register_secret` registration with both
+For WIT 0.5.0 providers, test acknowledged `register_secret` registration with both
 `authorize_bearer` and raw `authorize_header` requests. Include failed registration,
 invalid headers and repeated host/guest registration; no failure may return a
 usable request or reveal material in errors or Debug. Check config masking before
 registration as well as afterwards, and verify credential names are absent from
-the guest environment. AWS providers retain their typed credential-import tests.
+the guest environment.

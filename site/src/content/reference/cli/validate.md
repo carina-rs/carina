@@ -2,7 +2,7 @@
 title: validate
 ---
 
-Validate configuration syntax, types, schemas, and module resolution without provider resource operations. Provider functions are checked without executing them. The old `decrypt()` spelling is rejected before evaluation.
+Validate configuration syntax, types, schemas, and module resolution without provider resource operations. Provider functions are checked without executing them. A bare `decrypt()` call is rejected before evaluation.
 
 ## Usage
 

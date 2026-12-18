@@ -549,10 +549,18 @@ A plain `let` binding cannot shadow the default instance used by a call.
 Modules use the same provider-instance routing as their resources.
 
 Arguments must be public and known at validate time. Literals, public `let`
-values, `env(...)`, interpolation and pure built-in functions of those values
-are allowed. Resource outputs known only after apply, data-source attributes
-and upstream-state exports are rejected, including through a `let` and even
-when a data-source or upstream value is already available.
+values, `env(...)`, interpolation, static conditionals, and built-in or user
+functions of those values are allowed. Resource outputs known only after apply
+(including resources made by `for` or `if`), data-source attributes,
+upstream-state exports, module arguments and module outputs, loop variables and
+function parameters are rejected, including through a `let` and even when a
+data-source or upstream value is already available:
+
+```text
+mock.kms.decrypt(): arguments must be known at plan time; src.identifier is known only after apply
+mock.kms.decrypt(): arguments must be known at plan time; v is a module argument, which is not known at validate
+```
+
 Checked conversions (`value as Type`) are unsupported in provider function
 arguments and report `conversion is not supported at this position`.
 
@@ -568,10 +576,20 @@ calls a provider function. Plan and live apply call the authored instance after
 initialization, including through aliases and modules. Saved-plan apply calls
 again during secret-hash verification and fails before changes if the result
 changed. Destroy, state refresh and state bucket deletion never call functions.
+`carina state refresh` therefore does not read a data source whose input calls a
+provider function; it prints a warning, refreshes everything else and exits 0:
+
+```text
+Warning: skipped refreshing data source mock.iam.Roles.roles because its inputs depend on missing or deferred state bindings: unknown(provider function call)
+```
+
+Plan and apply call the function and then read the data source.
 
 Results appear as `(secret)` in text and as the existing secret hash in saved
 plans and state. The plaintext is registered for masking before host consumers
-receive it. Providers must declare String returns; other return types fail
+receive it. Only the result is masked: arguments are configuration text and
+appear as written in diagnostics, for example in a provider error that quotes a
+key alias. Providers must declare String returns; other return types fail
 schema admission. A result outside the declared return type is a provider error.
 
 For an anonymous resource's address, a provider call contributes a fixed label
@@ -594,7 +612,7 @@ mock.kms.decrypt is a function, not a resource type; write it as secret(mock.kms
 Messages use the authored alias when one is present. A provider declaring no
 functions reports `provider <instance> declares no function kms.decrypt`.
 
-The old `decrypt(...)` built-in has been removed in every position, including
-pipes and calls inside `secret(...)`. Write `secret(aws.kms.decrypt('...'))`
-using the instance whose configuration and credentials should be used.
-The function name `decrypt` remains reserved and cannot be defined with `fn`.
+`decrypt` is a reserved name. A bare `decrypt(...)` call is rejected in every
+position, including pipes and calls inside `secret(...)`, and it cannot be
+defined with `fn`. Write `secret(aws.kms.decrypt('...'))` using the instance
+whose configuration and credentials should be used.
