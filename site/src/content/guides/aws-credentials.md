@@ -141,7 +141,13 @@ Resolved key ARNs are comparison-only. Resource payloads and state retain their 
 
 ## Decrypting KMS ciphertext
 
-The `aws` provider declares a `kms.decrypt` function. Call it through a provider instance inside `secret(...)`, for example `secret(aws.kms.decrypt('AQICAH...'))` for the default instance. The call uses that instance's keys, region and `assume_role`, and takes an optional key ID as its second argument:
+The `aws` provider declares a `kms.decrypt` function. Call it through a provider instance inside `secret(...)`. With the default instance:
+
+```crn
+password = secret(aws.kms.decrypt('AQICAH...'))
+```
+
+The call uses that instance's keys, region and `assume_role`, and takes an optional key ID as its second argument:
 
 ```crn
 password = secret(us.kms.decrypt('AQICAH...', 'alias/app'))
