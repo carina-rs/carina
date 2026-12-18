@@ -58,6 +58,20 @@ fn assert_diagnostics(fixture: Fixture) {
         .filter(|(_, finding)| finding.severity == Some(DiagnosticSeverity::ERROR))
         .collect::<Vec<_>>();
     match &fixture.expected {
+        Expected::AnonymousFunctionCollision => {
+            let message = errors
+                .iter()
+                .find_map(|(_, finding)| {
+                    finding
+                        .message
+                        .starts_with(ANONYMOUS_FUNCTION_COLLISION_PREFIX)
+                        .then_some(finding.message.as_str())
+                })
+                .unwrap_or_else(|| {
+                    panic!("expected the anonymous identity collision: {errors:#?}")
+                });
+            assert_anonymous_function_collision(message);
+        }
         Expected::Accept => assert!(errors.is_empty(), "{:?}: {errors:#?}", fixture.availability),
         Expected::MissingResourceSchema(instance) => {
             // Row 47 defers declaration classification without suppressing

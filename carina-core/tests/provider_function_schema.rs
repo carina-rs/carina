@@ -3,7 +3,10 @@
 use carina_core::protocol_convert::{
     protocol_to_provider_schema_witness, provider_schema_to_protocol, resource_schema_to_protocol,
 };
-use carina_core::schema::{ResourceSchema, ValidatedConfigSchema, ValidatedProviderSchemaWitness};
+use carina_core::schema::{
+    AttributeType, FunctionDeclaration, ProviderSchemaValidationError, ResourceSchema,
+    ValidatedConfigSchema, ValidatedProviderSchemaWitness,
+};
 use carina_provider_protocol::types::ProviderSchemaEnvelope;
 use serde_json::{Value, json};
 
@@ -192,21 +195,74 @@ fn provider_functions_schema_rejects_resource_type_collision() {
 }
 
 #[test]
-fn round2_function_returns_must_be_scalar() {
-    for returns in [
-        json!({"type": "list", "element_type": string_type(), "ordered": true, "elements": "allow_duplicates"}),
-        json!({"type": "map", "inner": string_type(), "key": string_type()}),
-        json!({"type": "struct", "name": "Result", "fields": [], "field_groups": [], "input_rules": []}),
+fn round4_function_collection_returns_must_be_string() {
+    for (returns, type_name) in [
+        (
+            json!({"type": "list", "element_type": string_type(), "ordered": true, "elements": "allow_duplicates"}),
+            "List<String>",
+        ),
+        (
+            json!({"type": "map", "inner": string_type(), "key": string_type()}),
+            "Map<String>",
+        ),
+        (
+            json!({"type": "struct", "name": "Result", "fields": [], "field_groups": [], "input_rules": []}),
+            "Struct(Result)",
+        ),
     ] {
         let mut declaration = function("kms.decrypt");
         declaration["returns"]["type"] = returns.clone();
         let error = admit(envelope(json!([declaration])))
-            .expect_err("non-scalar function return must fail declaration admission");
-        assert!(
-            error.contains("function kms.decrypt") && error.contains("scalar"),
-            "{returns}: {error}"
+            .expect_err("non-String function return must fail declaration admission");
+        assert_eq!(
+            error,
+            format!(
+                "function kms.decrypt must declare a String secret return type, got {type_name}"
+            ),
+            "{returns}"
         );
     }
+}
+
+fn reject_function_return(
+    returns: AttributeType,
+    type_name: &str,
+) -> ProviderSchemaValidationError {
+    let error = ValidatedProviderSchemaWitness::new_with_functions(
+        Vec::new(),
+        ValidatedConfigSchema::default(),
+        Default::default(),
+        Vec::new(),
+        vec![FunctionDeclaration::new("kms.decrypt", returns)],
+    )
+    .expect_err("only String-returning functions can be admitted");
+    assert_eq!(
+        error.to_string(),
+        format!("function kms.decrypt must declare a String secret return type, got {type_name}")
+    );
+    assert_eq!(
+        error,
+        ProviderSchemaValidationError::FunctionReturnType {
+            function: "kms.decrypt".into(),
+            declared_type: type_name.into(),
+        }
+    );
+    error
+}
+
+#[test]
+fn round4_function_returns_reject_int() {
+    reject_function_return(AttributeType::int(), "Int");
+}
+
+#[test]
+fn round4_function_returns_reject_bool() {
+    reject_function_return(AttributeType::bool(), "Bool");
+}
+
+#[test]
+fn round4_function_returns_reject_float() {
+    reject_function_return(AttributeType::float(), "Float");
 }
 
 #[test]

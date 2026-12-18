@@ -11234,6 +11234,10 @@ pub enum ProviderSchemaValidationError {
     FunctionDeclaration {
         message: String,
     },
+    FunctionReturnType {
+        function: String,
+        declared_type: String,
+    },
     BuiltinTypeCollision {
         identity: TypeIdentity,
     },
@@ -11289,6 +11293,15 @@ impl fmt::Display for ProviderSchemaValidationError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::FunctionDeclaration { message } => formatter.write_str(message),
+            Self::FunctionReturnType {
+                function,
+                declared_type,
+            } => write!(
+                formatter,
+                "function {} must declare a String secret return type, got {}",
+                DiagnosticText::new(function),
+                DiagnosticText::new(declared_type),
+            ),
             Self::BuiltinTypeCollision { identity } => write!(
                 formatter,
                 "custom type `{identity}` conflicts with the built-in declaration; use the core types constructor (including its scalar kind and validator) or choose a different identity",

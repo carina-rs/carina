@@ -21,6 +21,24 @@ pub const MODULE_ARGUMENT_MESSAGE: &str = "mock.kms.decrypt(): arguments must be
 pub const CONVERSION_ARGUMENT_MESSAGE: &str = "conversion is not supported at this position";
 pub const COLLISION_MESSAGE: &str =
     "mock is both a let binding and a provider instance; rename the let binding";
+pub const ANONYMOUS_FUNCTION_COLLISION_PREFIX: &str = "Anonymous resource identifier collision: 'mock.test.resource' and 'mock.test.resource' produce the same identifier '";
+
+pub fn assert_anonymous_function_collision(message: &str) {
+    let identifier = message
+        .strip_prefix(ANONYMOUS_FUNCTION_COLLISION_PREFIX)
+        .and_then(|rest| rest.strip_suffix("'. Use `let` bindings to give them distinct names."))
+        .expect("the existing collision diagnostic must explain the let-name repair");
+    let suffix = identifier.strip_prefix("mock_test_resource_").unwrap();
+    assert_eq!(suffix.len(), 8, "{message}");
+    assert!(
+        suffix.bytes().all(|byte| byte.is_ascii_hexdigit()),
+        "{message}"
+    );
+    for protected in ["C1", "C2", "PF4759_PRIVATE_RETURN"] {
+        assert!(!message.contains(protected), "{message}");
+    }
+    eprintln!("Measured anonymous identity diagnostic: {message}");
+}
 
 #[derive(Clone, Copy, Debug)]
 pub enum Availability {
@@ -49,6 +67,7 @@ impl Availability {
 #[derive(Clone, Debug)]
 pub enum Expected {
     Accept,
+    AnonymousFunctionCollision,
     Message(String),
     SingleMessage(String),
     SyntaxError,
@@ -431,6 +450,18 @@ macro_rules! provider_function_cases {
         $case!(row61b_conversion_of_function_parameter, |a| Fixture::new(a,
             "fn build(p: String) { mock.test.resource { name = 'fn' comment = secret(mock.kms.decrypt(p as mock.Name)) } }\n")
             .reject("mock.kms.decrypt(): arguments must be known at plan time; p is not known at validate"));
+        $case!(row62_anonymous_function_identity_is_available_without_a_call, |a| Fixture::new(a,
+            "mock.test.resource { name = secret(mock.kms.decrypt('C1')) }\n"));
+        $case!(row62b_anonymous_function_ciphertexts_collide, |a| {
+            let mut fixture = Fixture::new(a,
+                "mock.test.resource { name = secret(mock.kms.decrypt('C1')) }\n")
+                .file("second.crn", "mock.test.resource { name = secret(mock.kms.decrypt('C2')) }\n");
+            fixture.expected = Expected::AnonymousFunctionCollision;
+            fixture
+        });
+        $case!(row62c_named_function_ciphertexts_are_distinct, |a| Fixture::new(a,
+            "let a = mock.test.resource { name = secret(mock.kms.decrypt('C1')) }\n")
+            .file("second.crn", "let b = mock.test.resource { name = secret(mock.kms.decrypt('C2')) }\n"));
         $case!(review_provider_call_piped_into_secret, |a| Fixture::resource(a, "comment = mock.kms.decrypt('AQID') |> secret()")
             .reject(UNWRAPPED_MESSAGE));
         $case!(review_parenthesized_provider_payload, |a| Fixture::resource(a, "comment = secret((mock.kms.decrypt('AQID')))")

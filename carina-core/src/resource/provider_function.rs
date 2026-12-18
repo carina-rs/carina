@@ -71,14 +71,8 @@ impl ProviderFunctionCall {
         component(&mut hasher, b"carina-provider-function-v1");
         component(&mut hasher, self.instance.as_bytes());
         component(&mut hasher, self.function.as_bytes());
-        let arguments = self.args.values().collect::<Vec<_>>();
-        hasher.update((arguments.len() as u64).to_le_bytes());
-        for argument in arguments {
-            component(
-                &mut hasher,
-                crate::identifier::deterministic_value_string(&argument).as_bytes(),
-            );
-        }
+        // Identity describes the authored route, without argument or result
+        // material. Re-encrypting a value must not change its resource address.
         format!("ProviderFunction({})", hex::encode(&hasher.finalize()[..8]))
     }
 
@@ -431,8 +425,7 @@ mod tests {
         )
     }
 
-    #[test]
-    fn round2_provider_function_identity_label_is_stable() {
+    fn recipe_with_ciphertext(ciphertext: &str) -> ProviderFunctionCall {
         use crate::parser::retained::ExprKind;
         let inventory = crate::parser::parse_syntax_inventory(
             "provider mock {} mock.Resource { value = secret(mock.kms.decrypt('ciphertext')) }",
@@ -458,18 +451,47 @@ mod tests {
             .unwrap()
             .lower(vec![
                 PublicValue::admit(AuthoredValue::Concrete(ConcreteValue::String(
-                    "ciphertext".into(),
+                    ciphertext.into(),
                 )))
                 .unwrap(),
             ])
             .unwrap();
-        let call = inventory.syntax().secret_uses().allowed_positions()[0].provider_call(
+        inventory.syntax().secret_uses().allowed_positions()[0].provider_call(
             "mock".into(),
             "kms.decrypt".into(),
             args,
             None,
+        )
+    }
+
+    #[test]
+    fn round2_provider_function_identity_label_is_stable() {
+        assert_eq!(
+            recipe_with_ciphertext("ciphertext").identity_label(),
+            "ProviderFunction(9c0127db15f31ee5)"
         );
-        assert_eq!(call.identity_label(), "ProviderFunction(9d0412cd30fd472e)");
+    }
+
+    #[test]
+    fn round4_provider_function_identity_ignores_arguments() {
+        let first = recipe_with_ciphertext("C1");
+        let second = recipe_with_ciphertext("C2");
+        assert_eq!(first.identity_label(), second.identity_label());
+        assert!(
+            !first.same_operation(&second),
+            "execution caching must still distinguish arguments"
+        );
+    }
+
+    #[test]
+    fn round4_provider_function_identity_distinguishes_instance_and_function() {
+        let first = recipe_with_ciphertext("C1");
+        let mut second = first.clone();
+        second.instance = "us".into();
+        assert_ne!(first.identity_label(), second.identity_label());
+        second.instance = first.instance.clone();
+        second.function = "decrypt".into();
+        assert_ne!(first.identity_label(), second.identity_label());
     }
 
     #[test]

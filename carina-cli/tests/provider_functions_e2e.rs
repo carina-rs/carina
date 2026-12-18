@@ -24,6 +24,18 @@ fn assert_report(fixture: &Fixture, output: &Output) {
         .map(Vec::as_slice)
         .unwrap_or_default();
     match &fixture.expected {
+        Expected::AnonymousFunctionCollision => {
+            assert_eq!(output.status.code(), Some(1), "{text}");
+            let message = errors
+                .iter()
+                .find_map(|finding| {
+                    finding["message"]
+                        .as_str()
+                        .filter(|message| message.starts_with(ANONYMOUS_FUNCTION_COLLISION_PREFIX))
+                })
+                .unwrap_or_else(|| panic!("expected the anonymous identity collision: {text}"));
+            assert_anonymous_function_collision(message);
+        }
         Expected::Accept | Expected::MissingResourceSchema(_) => {
             if let Expected::MissingResourceSchema(instance) = &fixture.expected {
                 assert!(

@@ -281,10 +281,11 @@ pub(super) fn admit_functions(
             let types = ValidatedConfigSchema::validate(types)
                 .map_err(|error| invalid(format!("function {name}: {error}")))?;
             let returns = types.parts()["$return"].attr_type.clone();
-            if !scalar_return(&returns, &mut ShapeWalkBudget::new(256)) {
-                return Err(invalid(format!(
-                    "function {name} must declare a scalar secret return type"
-                )));
+            if !matches!(returns.raw_shape(), RawShape::String { .. }) {
+                return Err(ProviderSchemaValidationError::FunctionReturnType {
+                    function: name,
+                    declared_type: returns.type_name(),
+                });
             }
             let params = params
                 .into_iter()
@@ -310,27 +311,4 @@ fn function_word(word: &str) -> bool {
             .bytes()
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_')
         && word.split('_').all(|part| !part.is_empty())
-}
-
-fn scalar_return(ty: &CompiledAttributeType, budget: &mut ShapeWalkBudget) -> bool {
-    if !budget.take() {
-        return false;
-    }
-    match ty.raw_shape() {
-        RawShape::String { .. }
-        | RawShape::Int { .. }
-        | RawShape::Float { .. }
-        | RawShape::Bool
-        | RawShape::Duration
-        | RawShape::Reference { .. } => true,
-        RawShape::Enum { base, .. } => scalar_return(base, budget),
-        RawShape::Union(members) => {
-            !members.is_empty() && members.iter().all(|member| scalar_return(member, budget))
-        }
-        RawShape::List { .. }
-        | RawShape::Map { .. }
-        | RawShape::Struct { .. }
-        | RawShape::Ref(_)
-        | RawShape::UnloadedSchemaType(_) => false,
-    }
 }

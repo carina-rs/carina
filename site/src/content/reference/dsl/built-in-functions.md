@@ -571,7 +571,14 @@ changed. Destroy, state refresh and state bucket deletion never call functions.
 
 Results appear as `(secret)` in text and as the existing secret hash in saved
 plans and state. The plaintext is registered for masking before host consumers
-receive it. A map or list result fails the scalar `secret()` payload check.
+receive it. Providers must declare String returns; other return types fail
+schema admission. A result outside the declared return type is a provider error.
+
+For an anonymous resource's address, a provider call contributes a fixed label
+based on the instance and function name. Arguments and the returned value do
+not contribute, so re-encrypting the same value keeps the address. Two anonymous
+resources that differ only in a call's arguments collide; use `let` bindings to
+give them distinct names.
 
 With a provider declaring `kms.decrypt(ciphertext: String, key_id?: String)`,
 declaration errors include:

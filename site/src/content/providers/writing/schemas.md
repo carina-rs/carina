@@ -37,8 +37,9 @@ use `ValidatedProviderSchemaWitness::new_with_functions` directly.
 Function names contain one or two lower snake_case words separated by a dot.
 Names must be unique and cannot equal a resource type in the same provider.
 Parameter names must be unique, nonempty lower snake_case words; optional
-parameters must be trailing. Return types must be scalar, because sealed
-secrets cannot contain collections or structs. Compiled declarations are
+parameters must be trailing. Provider functions must declare a String return
+type. Admission rejects other types with an error naming the function and its
+declared type. Compiled declarations are
 immutable and are produced only by schema admission; `parts()` exposes a
 read-only view for transport.
 

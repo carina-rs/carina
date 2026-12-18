@@ -216,6 +216,77 @@ fn provider_functions_live_apply_calls_once_and_persists_only_the_hash() {
 }
 
 #[test]
+fn row62_reencrypting_an_anonymous_function_preserves_its_address() {
+    let fixture = project(BODY).file(
+        "main.crn",
+        "mock.test.resource { name = secret(mock.kms.decrypt('C1')) }\n",
+    );
+    let controls = [(
+        "CARINA_MOCK_FUNCTION_RESULT_JSON",
+        json!(PLAINTEXT).to_string(),
+    )];
+    let output = traced(&fixture, &["apply", "--auto-approve", "."], &controls);
+    private_output(&fixture, &output);
+    success(&output);
+    assert_eq!(calls(&fixture), ["call_function mock.kms.decrypt"]);
+    // Check the authored secret position independently of the mock's
+    // name-derived identifier output, whose sensitivity is a separate policy.
+    let state_before: Value =
+        serde_json::from_slice(&fs::read(fixture.path().join("carina.state.json")).unwrap())
+            .unwrap();
+    let identity = state_before["resources"][0]["identity"].as_str().unwrap();
+    assert!(identity.starts_with("mock_test_resource_"));
+    let name = &state_before["resources"][0]["current"]["attributes"]["name"];
+    assert_eq!(name.as_object().unwrap().len(), 1);
+    assert!(
+        name[PERSISTED_SECRET_KEY]
+            .as_str()
+            .unwrap()
+            .starts_with("$argon2id$")
+    );
+    let fixture = fixture.file(
+        "main.crn",
+        "mock.test.resource { name = secret(mock.kms.decrypt('C2')) }\n",
+    );
+    reset_log(&fixture);
+    let output = traced(&fixture, &["plan", "--out", "plan.json", "."], &controls);
+    private_output(&fixture, &output);
+    success(&output);
+    let text = output_text(&output);
+    assert!(
+        text.contains("No changes") || text.contains("Plan: 0 to add, 1 to change, 0 to destroy"),
+        "{text}"
+    );
+    assert!(
+        !text.contains("moved from:"),
+        "an unchanged address needs no reconciliation: {text}"
+    );
+    assert_eq!(calls(&fixture), ["call_function mock.kms.decrypt"]);
+    let plan: Value =
+        serde_json::from_slice(&fs::read(fixture.path().join("plan.json")).unwrap()).unwrap();
+    assert_eq!(
+        plan["sorted_resources"][0]["id"]["identity"], identity,
+        "re-encryption must preserve the authored anonymous address"
+    );
+    assert!(
+        plan["sorted_resources"][0]["attributes"]["name"]["RedactedSecret"]["hash"]
+            .as_str()
+            .unwrap()
+            .starts_with("$argon2id$")
+    );
+    let state_after: Value =
+        serde_json::from_slice(&fs::read(fixture.path().join("carina.state.json")).unwrap())
+            .unwrap();
+    assert_eq!(state_after, state_before);
+    for line in text
+        .lines()
+        .filter(|line| line.contains("No changes") || line.starts_with("Plan:"))
+    {
+        eprintln!("Measured re-encryption plan: {line}");
+    }
+}
+
+#[test]
 fn provider_functions_map_literal_value_is_secret() {
     let fixture = project("tags = { k = secret(mock.kms.decrypt('PF4759_ENCRYPTED_INPUT')) }");
     let output = traced(&fixture, &["apply", "--auto-approve", "."], &[]);
