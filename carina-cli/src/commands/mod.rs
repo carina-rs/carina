@@ -229,7 +229,7 @@ pub fn drift_error_message(
 /// so both surfaces report the same text.
 pub fn missing_provider_source_message(name: &str) -> String {
     format!(
-        "Provider '{}' has no source configured. Add `source = 'carina-rs/aws'` for a registry provider, or `source = 'github.com/owner/repo'` for a direct GitHub source.",
+        "Provider '{}' has no source configured. Add `source = 'namespace/name'` for a registry provider, or `source = 'github.com/owner/repo'` for a direct GitHub source.",
         name
     )
 }
@@ -2142,7 +2142,7 @@ mod tests {
     fn missing_provider_source_hint_advertises_registry_and_github_forms() {
         assert_eq!(
             missing_provider_source_message("aws"),
-            "Provider 'aws' has no source configured. Add `source = 'carina-rs/aws'` for a registry provider, or `source = 'github.com/owner/repo'` for a direct GitHub source."
+            "Provider 'aws' has no source configured. Add `source = 'namespace/name'` for a registry provider, or `source = 'github.com/owner/repo'` for a direct GitHub source."
         );
     }
 

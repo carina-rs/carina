@@ -122,7 +122,7 @@ fn render_detail_row_to_rows(rows: &mut Vec<Row<'_>>, row: &DetailRow, is_select
             spans.push(Span::raw(format!("{attribute}[{key:?}]: left as ")));
             spans.extend(value_spans(retained_value));
             spans.push(Span::raw(
-                " (AWS does not revert omitted keys; write the default value to revert)",
+                " (the provider does not revert omitted keys; write the default value to revert)",
             ));
             rows.push(Row::new(Indent::new(2), spans).highlighted(is_selected));
         }
