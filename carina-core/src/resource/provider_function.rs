@@ -120,6 +120,16 @@ impl ProviderFunctionRequest<'_> {
     }
 }
 
+#[cfg(test)]
+impl<'a> ProviderFunctionRequest<'a> {
+    pub(crate) fn fixture(
+        declaration: &'a crate::schema::FunctionDeclaration<crate::schema::Compiled>,
+        args: &'a [Value],
+    ) -> Self {
+        Self { declaration, args }
+    }
+}
+
 /// A real provider failure retains its complete, already masked error chain.
 #[derive(Clone, Debug)]
 pub struct ProviderFunctionFailure {

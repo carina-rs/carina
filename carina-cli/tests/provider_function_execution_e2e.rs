@@ -876,7 +876,34 @@ fn provider_functions_module_routes_alias_instance() {
 }
 
 #[test]
-fn provider_functions_error_is_rendered_once_without_arguments_or_result() {
+fn provider_functions_create_error_preserves_public_arguments_and_masks_the_result() {
+    let fixture = project(BODY).file(
+        "main.crn",
+        "let pf4791_arg = mock.test.resource {\n  name = 'pf4791_arg'\n  comment = secret(mock.kms.decrypt('pf4791_arg'))\n}\n",
+    );
+    let output = traced(
+        &fixture,
+        &["apply", "--auto-approve", "."],
+        &[(
+            "CARINA_MOCK_CREATE_FAIL_FOR",
+            "test.resource.pf4791_arg".into(),
+        )],
+    );
+    private_output(&fixture, &output);
+    assert!(!output.status.success(), "{}", output_text(&output));
+    let text = output_text(&output);
+    assert!(
+        !text.contains("mock-decrypted:pf4791_arg"),
+        "plaintext in command output"
+    );
+    assert!(
+        text.contains("requested create failure for test.resource.pf4791_arg"),
+        "{text}"
+    );
+}
+
+#[test]
+fn provider_functions_mock_error_without_echoed_arguments_is_rendered_once() {
     let fixture = project(BODY);
     let output = traced(
         &fixture,
