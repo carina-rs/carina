@@ -133,7 +133,7 @@ pub(crate) fn chunks_for_blocking_write(data: &[u8]) -> impl Iterator<Item = &[u
 /// and `content-length` spellings.
 ///
 /// If a `content-length` header is already present we leave it alone —
-/// either the SDK already framed the request correctly, or there is a
+/// either the caller already framed the request correctly, or there is a
 /// genuine mismatch and we want it to surface (e.g. as an HTTP error)
 /// rather than silently overwriting.
 pub(crate) fn inject_content_length_header(

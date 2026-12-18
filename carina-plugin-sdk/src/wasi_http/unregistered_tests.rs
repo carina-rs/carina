@@ -114,6 +114,13 @@ fn send_unregistered_does_not_grow_guest_secret_inventory() {
     assert_eq!(capture.finish().len(), REQUEST_COUNT);
     assert_eq!(take_http_events().len(), REQUEST_COUNT);
     assert!(inventory.is_empty());
+
+    diagnostics
+        .register_secret(crate::protected_material::SecretMaterial::new(
+            "inventory-canary".into(),
+        ))
+        .unwrap();
+    assert!(!inventory.is_empty());
 }
 
 #[test]

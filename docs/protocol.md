@@ -462,7 +462,7 @@ remain under caller control; the SDK exposes neither paired component alone.
 Each request the transport accepts emits one completed typed HTTP event,
 including early transport failures. Both `send_request` and `send_unregistered`
 take owned `Vec<u8>` bodies. An adapter wrapping a streaming SDK body type must
-reject unbuffered or already-taken bodies before calling the SDK; it must never
+reject unbuffered or already-taken bodies before calling `send_unregistered`; it must never
 send them as empty bodies (carina-rs/carina#4342). Rejected bodies do not enter
 the transport and produce no HTTP event.
 The default sink admits Debug/Trace only with that option; Error/Warn/Info remain
