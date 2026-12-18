@@ -2073,6 +2073,9 @@ pub(crate) fn deterministic_value_string<P: crate::resource::ValueKind, B: Bindi
             access.step().to_plaintext_dot_string()
         ),
         Value::Deferred(DeferredValue::Secret(inner)) => {
+            if let Some(label) = inner.provider_function_identity_label() {
+                return label.to_owned();
+            }
             let content = inner.value();
             content
                 .try_project_plaintext(|value| {

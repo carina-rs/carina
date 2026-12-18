@@ -376,7 +376,7 @@ impl AllowedSecretPosition {
                     args: &args,
                 })
                 .map_err(ProviderFunctionFailure::from)?;
-            let payload = self.seal_provider_result(output, declaration)?;
+            let payload = self.seal_provider_result(output, declaration, call)?;
             cache.push((call.clone(), payload.clone()));
             payload
         };

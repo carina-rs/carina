@@ -87,7 +87,16 @@ impl SecretReadResult for super::RedactedSecretHash {}
 #[derive(Clone)]
 pub struct SecretPayload<P: ValueShape, B: BindingAddress> {
     content: SecretContent<P, B>,
-    provider_variable: Option<String>,
+    provenance: SecretProvenance,
+}
+
+/// In-memory provenance travels with the protected value through every rewrite.
+/// It is neither secret hash material nor part of provider/state transport.
+#[derive(Clone)]
+enum SecretProvenance {
+    Value,
+    ProviderEnvironment(String),
+    ProviderFunction(String),
 }
 
 impl<P: ValueKind, B: BindingAddress> crate::resource::DifferEq for SecretPayload<P, B> {
@@ -141,7 +150,7 @@ impl<P: ValueKind, B: BindingAddress> crate::resource::DifferEq for ProviderEnvS
 
 impl<P: ValueKind, B: BindingAddress> ProviderEnvSecret<P, B> {
     fn from_parts(selected_variable: String, mut payload: SecretPayload<P, B>) -> Self {
-        payload.provider_variable = Some(selected_variable.clone());
+        payload.provenance = SecretProvenance::ProviderEnvironment(selected_variable.clone());
         Self {
             selected_variable,
             value: Value::Deferred(super::DeferredValue::Secret(payload)),
@@ -214,7 +223,7 @@ struct PendingSecretPayload<P: ValueShape, B: BindingAddress> {
 pub struct SecretValueRef<'a, P: ValueShape, B: BindingAddress> {
     value: &'a Value<P, B>,
     position: Option<&'a crate::validation::secret_uses::AllowedSecretPosition>,
-    provider_variable: Option<&'a String>,
+    provenance: &'a SecretProvenance,
 }
 
 /// No payload or value description can escape a failed authored mint.
@@ -248,7 +257,7 @@ impl crate::validation::secret_uses::AllowedSecretPosition {
         let mut value = value.into_value();
         mark_strings(&mut value);
         Ok(SecretPayload {
-            provider_variable: None,
+            provenance: SecretProvenance::Value,
             content: SecretContent::Pending(PendingSecretPayload {
                 value: Box::new(value),
                 position: self.clone(),
@@ -271,6 +280,7 @@ impl crate::validation::secret_uses::AllowedSecretPosition {
         &self,
         output: ProviderFunctionOutput<Bound>,
         declaration: &crate::schema::FunctionDeclaration<crate::schema::Compiled>,
+        call: &super::ProviderFunctionCall,
     ) -> Result<
         SecretPayload<super::NoPlaceholder, super::AbsoluteBindingAddress>,
         crate::resolver::ResolutionError,
@@ -282,7 +292,9 @@ impl crate::validation::secret_uses::AllowedSecretPosition {
         declaration.check_result(&value).map_err(|message| {
             super::ProviderFunctionFailure::from(crate::provider::HostError::invalid_input(message))
         })?;
-        self.seal_value(value).map_err(Into::into)
+        let mut payload = self.seal_value(value)?;
+        payload.provenance = SecretProvenance::ProviderFunction(call.identity_label());
+        Ok(payload)
     }
 
     fn seal_value<P: super::PlaceholderKind, B: BindingAddress>(
@@ -310,7 +322,7 @@ impl crate::validation::secret_uses::AllowedSecretPosition {
         let mut value = value;
         mark_strings(&mut value);
         Ok(SecretPayload {
-            provider_variable: None,
+            provenance: SecretProvenance::Value,
             content: if pending {
                 SecretContent::Pending(PendingSecretPayload {
                     value: Box::new(value),
@@ -333,7 +345,16 @@ impl<P: ValueShape, B: BindingAddress> SecretPayload<P, B> {
         SecretValueRef {
             value,
             position,
-            provider_variable: self.provider_variable.as_ref(),
+            provenance: &self.provenance,
+        }
+    }
+
+    /// Function identity is independent of resolution timing and protected
+    /// content. Only the provider-result mint can attach this provenance.
+    pub(crate) fn provider_function_identity_label(&self) -> Option<&str> {
+        match &self.provenance {
+            SecretProvenance::ProviderFunction(label) => Some(label),
+            SecretProvenance::Value | SecretProvenance::ProviderEnvironment(_) => None,
         }
     }
 
@@ -364,7 +385,7 @@ impl<P: ValueKind, B: BindingAddress> SecretPayload<P, B> {
         ProviderEnvSecret::from_parts(
             selected_variable,
             Self {
-                provider_variable: None,
+                provenance: SecretProvenance::Value,
                 content: SecretContent::Sealed(Box::new(Value::Concrete(
                     super::ConcreteValue::String(text),
                 ))),
@@ -373,7 +394,10 @@ impl<P: ValueKind, B: BindingAddress> SecretPayload<P, B> {
     }
 
     pub fn selected_provider_variable(&self) -> Option<&str> {
-        self.provider_variable.as_deref()
+        match &self.provenance {
+            SecretProvenance::ProviderEnvironment(variable) => Some(variable),
+            SecretProvenance::Value | SecretProvenance::ProviderFunction(_) => None,
+        }
     }
 
     /// Provider-env payloads are scalar strings in every parser/saved stage.
@@ -404,7 +428,7 @@ impl<P: ValueKind, B: BindingAddress> SecretPayload<P, B> {
             mut value => {
                 mark_strings(&mut value);
                 Self {
-                    provider_variable: None,
+                    provenance: SecretProvenance::Value,
                     content: SecretContent::Sealed(Box::new(value)),
                 }
             }
@@ -431,12 +455,16 @@ impl<P: ValueKind, B: BindingAddress> SecretValueRef<'_, P, B> {
                     value: Box::new(value),
                     position: position.clone(),
                 }),
-                provider_variable: None,
+                provenance: SecretProvenance::Value,
             },
             None => SecretPayload::raw(value),
         };
-        if let Some(variable) = self.provider_variable {
-            mapped.provider_variable = Some(variable.clone());
+        match self.provenance {
+            SecretProvenance::Value => {}
+            provenance @ (SecretProvenance::ProviderEnvironment(_)
+            | SecretProvenance::ProviderFunction(_)) => {
+                mapped.provenance = provenance.clone();
+            }
         }
         mapped
     }
@@ -454,6 +482,10 @@ impl<P: super::PlaceholderKind, B: BindingAddress> SecretPayload<P, B> {
                 pending
                     .position
                     .seal(super::PublicValue::admit(resolved)?)
+                    .map(|mut payload| {
+                        payload.provenance = self.provenance.clone();
+                        payload
+                    })
                     .map_err(Into::into)
             }
             SecretContent::Sealed(value) => {
@@ -591,7 +623,7 @@ impl<P: ValueKind, B: BindingAddress> SecretPayload<P, B> {
             let content = SecretValueRef {
                 value,
                 position,
-                provider_variable: self.provider_variable.as_ref(),
+                provenance: &self.provenance,
             };
             map(value)
                 .map(|mapped| content.preserve(mapped))
@@ -775,7 +807,7 @@ impl<P: ValueShape, B: BindingAddress> SecretPayload<P, B> {
         };
         SecretPayload {
             content,
-            provider_variable: self.provider_variable.clone(),
+            provenance: self.provenance.clone(),
         }
     }
 
@@ -806,6 +838,123 @@ impl std::error::Error for CollectionPayload {}
 mod tests {
     use super::*;
     use crate::resource::{AbsoluteBindingAddress, ConcreteValue, DeferredValue, NoPlaceholder};
+
+    fn function_result_fixture(
+        plaintext: &str,
+    ) -> (
+        crate::resource::ProviderFunctionCall,
+        SecretPayload<NoPlaceholder, AbsoluteBindingAddress>,
+    ) {
+        let inventory = crate::parser::parse_syntax_inventory(
+            "provider mock {} mock.Resource { value = secret(mock.kms.decrypt('ciphertext')) }",
+            std::path::Path::new("function-identity.crn"),
+        )
+        .unwrap();
+        let position = &inventory.syntax().secret_uses().allowed_positions()[0];
+        let call = position.provider_call(
+            "mock".into(),
+            "kms.decrypt".into(),
+            Default::default(),
+            None,
+        );
+        let witness = crate::schema::ValidatedProviderSchemaWitness::new_with_functions(
+            Vec::new(),
+            Default::default(),
+            Default::default(),
+            Vec::new(),
+            vec![crate::schema::FunctionDeclaration::new(
+                "kms.decrypt",
+                crate::schema::AttributeType::string(),
+            )],
+        )
+        .unwrap();
+        let output = ProviderFunctionOutput::<Bound> {
+            value: Value::Concrete(ConcreteValue::String(plaintext.into())),
+            state: std::marker::PhantomData,
+        };
+        let payload = position
+            .seal_provider_result(output, &witness.functions()[0], &call)
+            .unwrap();
+        (call, payload)
+    }
+
+    #[test]
+    fn round5_function_identity_survives_sealing_and_value_rewrites() {
+        let (call, payload) = function_result_fixture("PF4759_PRIVATE_RETURN");
+        let expected = crate::identifier::deterministic_value_string(&Value::<
+            NoPlaceholder,
+            AbsoluteBindingAddress,
+        >::Deferred(
+            DeferredValue::ProviderFunction(call),
+        ));
+        let value = Value::Deferred(DeferredValue::Secret(payload.clone()));
+        assert_eq!(
+            crate::identifier::deterministic_value_string(&value),
+            expected
+        );
+        let mapped: SecretPayload<NoPlaceholder, AbsoluteBindingAddress> = payload
+            .try_map(|value| Ok::<_, std::convert::Infallible>(value.clone()))
+            .unwrap();
+        assert_eq!(
+            crate::identifier::deterministic_value_string(&Value::Deferred(DeferredValue::Secret(
+                mapped
+            ))),
+            expected
+        );
+        let remapped = value
+            .clone()
+            .map_bindings(&mut |_| crate::resource::RelativeBindingName::new("unused"));
+        assert_eq!(
+            crate::identifier::deterministic_value_string(&remapped),
+            expected
+        );
+        let snapshot = crate::resource::state_value_snapshot(&value);
+        assert_eq!(
+            crate::identifier::deterministic_value_string(&snapshot),
+            expected
+        );
+        let resolved = payload
+            .resolve(
+                &crate::parser::ProviderContext::new(crate::EnvironmentSnapshot::empty()),
+                |value| Ok(value.clone()),
+            )
+            .unwrap();
+        assert_eq!(
+            crate::identifier::deterministic_value_string(&Value::Deferred(DeferredValue::Secret(
+                resolved
+            ))),
+            expected
+        );
+    }
+
+    #[test]
+    fn round5_function_identity_ignores_the_returned_plaintext() {
+        let (_, first) = function_result_fixture("FIRST_PRIVATE_RETURN");
+        let (_, second) = function_result_fixture("SECOND_PRIVATE_RETURN");
+        let first = Value::Deferred(DeferredValue::Secret(first));
+        let second = Value::Deferred(DeferredValue::Secret(second));
+        assert_eq!(
+            crate::identifier::deterministic_value_string(&first),
+            crate::identifier::deterministic_value_string(&second)
+        );
+        assert!(!crate::resource::DifferEq::differ_eq(&first, &second));
+    }
+
+    #[test]
+    fn round5_function_identity_provenance_does_not_change_secret_hashing() {
+        let (_, payload) = function_result_fixture("PF4759_PRIVATE_RETURN");
+        let ordinary = SecretPayload::from_observation(Value::Concrete(ConcreteValue::String(
+            "PF4759_PRIVATE_RETURN".into(),
+        )));
+        assert!(crate::resource::DifferEq::differ_eq(&payload, &ordinary));
+        let hash = ordinary.hash(None).unwrap();
+        assert!(payload.verify_hash(&hash).unwrap());
+        assert!(
+            crate::resource::PublicValue::admit(Value::Deferred(DeferredValue::Secret(payload)))
+                .is_err()
+        );
+    }
+
     #[test]
     fn returned_material_is_sealed_without_public_admission_and_collections_fail() {
         let inventory = crate::parser::parse_syntax_inventory(
@@ -814,6 +963,12 @@ mod tests {
         )
         .unwrap();
         let position = &inventory.syntax().secret_uses().allowed_positions()[0];
+        let call = position.provider_call(
+            "mock".into(),
+            "kms.decrypt".into(),
+            Default::default(),
+            None,
+        );
         let witness = crate::schema::ValidatedProviderSchemaWitness::new_with_functions(
             Vec::new(),
             Default::default(),
@@ -836,7 +991,7 @@ mod tests {
         text.diagnostic_sensitive = true;
         let value: Value = Value::Concrete(ConcreteValue::String(text));
         let payload = position
-            .seal_provider_result(registered(value), declaration)
+            .seal_provider_result(registered(value), declaration, &call)
             .unwrap();
         assert!(
             super::super::PublicValue::admit(Value::Deferred(DeferredValue::Secret(
@@ -851,7 +1006,7 @@ mod tests {
             Value::Concrete(ConcreteValue::Map(Default::default())),
         ] {
             assert!(matches!(
-                position.seal_provider_result(registered(value), declaration),
+                position.seal_provider_result(registered(value), declaration, &call),
                 Err(crate::resolver::ResolutionError::ProviderFunction(_))
             ));
         }

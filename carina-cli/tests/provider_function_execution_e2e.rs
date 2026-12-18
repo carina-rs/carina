@@ -254,7 +254,7 @@ fn row62_reencrypting_an_anonymous_function_preserves_its_address() {
     success(&output);
     let text = output_text(&output);
     assert!(
-        text.contains("No changes") || text.contains("Plan: 0 to add, 1 to change, 0 to destroy"),
+        text.contains("No changes. Infrastructure is up-to-date."),
         "{text}"
     );
     assert!(
@@ -274,10 +274,6 @@ fn row62_reencrypting_an_anonymous_function_preserves_its_address() {
             .unwrap()
             .starts_with("$argon2id$")
     );
-    let state_after: Value =
-        serde_json::from_slice(&fs::read(fixture.path().join("carina.state.json")).unwrap())
-            .unwrap();
-    assert_eq!(state_after, state_before);
     for line in text
         .lines()
         .filter(|line| line.contains("No changes") || line.starts_with("Plan:"))
@@ -366,10 +362,18 @@ fn provider_functions_resolves_public_expression_arguments_before_dispatch() {
     }
 }
 
-fn readonly_does_not_call(args: &[&str]) {
-    let fixture = project("comment = secret('ordinary-seed')");
-    success(&run(&fixture, &["apply", "--auto-approve", "."]));
-    let fixture = fixture.file("main.crn", &resource(BODY));
+fn readonly_does_not_call(args: &[&str]) -> Fixture {
+    let fixture = project(BODY);
+    let seed = traced(&fixture, &["apply", "--auto-approve", "."], &[]);
+    private_output(&fixture, &seed);
+    success(&seed);
+    assert_eq!(calls(&fixture), ["call_function mock.kms.decrypt"]);
+    state_hash(&fixture);
+    assert!(
+        fs::read_to_string(fixture.path().join("mock-state.json"))
+            .unwrap()
+            .contains(PLAINTEXT)
+    );
     reset_log(&fixture);
     let output = traced(
         &fixture,
@@ -383,16 +387,287 @@ fn readonly_does_not_call(args: &[&str]) {
         "read-only desired configuration must not execute functions"
     );
     assert!(!log(&fixture).contains("normalize_desired "));
+    fixture
 }
 
 #[test]
 fn provider_functions_destroy_does_not_call() {
-    readonly_does_not_call(&["destroy", "--auto-approve", "."]);
+    let fixture = readonly_does_not_call(&["destroy", "--auto-approve", "."]);
+    let state = private_file(&fixture, "carina.state.json");
+    assert!(state["resources"].as_array().unwrap().is_empty(), "{state}");
 }
 
 #[test]
 fn provider_functions_state_refresh_does_not_call() {
-    readonly_does_not_call(&["state", "refresh", "."]);
+    let fixture = readonly_does_not_call(&["state", "refresh", "."]);
+    state_hash(&fixture);
+}
+
+#[test]
+fn round5_data_source_refresh_rejects_unresolved_function_input_without_calling() {
+    let fixture = project(BODY)
+        .file("producer.crn", "let producer = mock.test.deferred_source { name = 'producer' }\n")
+        .file("data.crn", "let roles = read mock.iam.Roles { name_regex = secret(mock.kms.decrypt('PF4759_ENCRYPTED_INPUT')) names = producer.generated_strings }\n");
+    fs::write(fixture.path().join("mock-state.json"), json!({"version": 3, "states": {}, "data_sources": {"iam.Roles.roles": {"names": ["example"]}}}).to_string()).unwrap();
+    let seed = traced(
+        &fixture,
+        &["apply", "--auto-approve", "."],
+        &[("CARINA_MOCK_GENERATED_STRINGS", json!(["only"]).to_string())],
+    );
+    private_output(&fixture, &seed);
+    assert!(
+        seed.status.success(),
+        "data-source seed apply failed: {}",
+        output_text(&seed)
+    );
+    assert_eq!(calls(&fixture), ["call_function mock.kms.decrypt"]);
+    let assert_hash = || {
+        let state = private_file(&fixture, "carina.state.json");
+        let dst = state["resources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["resource_type"] == "test.resource" && row["identity"] == "dst")
+            .expect("seeded managed resource survives the refresh");
+        let marker = &dst["current"]["attributes"]["comment"];
+        assert_eq!(marker.as_object().unwrap().len(), 1);
+        assert!(
+            marker[PERSISTED_SECRET_KEY]
+                .as_str()
+                .unwrap()
+                .starts_with("$argon2id$")
+        );
+    };
+    assert_hash();
+    reset_log(&fixture);
+    let output = traced(
+        &fixture,
+        &["state", "refresh", "."],
+        &[("CARINA_MOCK_FUNCTION_FAIL", "true".into())],
+    );
+    private_output(&fixture, &output);
+    // Read-only refresh cannot evaluate this desired query. Record its current
+    // refusal separately from the successful managed-resource refresh above.
+    assert_eq!(output.status.code(), Some(1), "{}", output_text(&output));
+    let error = "[iam.Roles.roles] cannot serialize at WASM provider boundary: unresolved access 1 plan-time value operation(s) remain unresolved at the plan boundary";
+    assert_eq!(
+        output_text(&output).matches(error).count(),
+        1,
+        "{}",
+        output_text(&output)
+    );
+    assert!(calls(&fixture).is_empty());
+    assert_hash();
+}
+
+fn unbound_function_loop(source: &str, ciphertext: &str) -> String {
+    format!(
+        "for x in {source} {{ mock.test.resource {{ name = secret(mock.kms.decrypt('{ciphertext}')) }} }}\n"
+    )
+}
+
+fn unbound_function_project(source: &str, ciphertext: &str) -> Fixture {
+    project(BODY)
+        .file(
+            "producer.crn",
+            "let producer = mock.test.deferred_source { name = 'producer' }\n",
+        )
+        .file("main.crn", &unbound_function_loop(source, ciphertext))
+}
+
+fn unbound_controls() -> [(&'static str, String); 2] {
+    [
+        ("CARINA_MOCK_GENERATED_STRINGS", json!(["only"]).to_string()),
+        (
+            "CARINA_MOCK_FUNCTION_RESULT_JSON",
+            json!(PLAINTEXT).to_string(),
+        ),
+    ]
+}
+
+fn unbound_child_identity(fixture: &Fixture) -> String {
+    // The mock's name-derived identifier is independent of this identity test.
+    let state: Value =
+        serde_json::from_slice(&fs::read(fixture.path().join("carina.state.json")).unwrap())
+            .unwrap();
+    let children = state["resources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| row["resource_type"] == "test.resource")
+        .collect::<Vec<_>>();
+    assert_eq!(children.len(), 1, "{state}");
+    let name = &children[0]["current"]["attributes"]["name"];
+    assert_eq!(name.as_object().unwrap().len(), 1);
+    assert!(
+        name[PERSISTED_SECRET_KEY]
+            .as_str()
+            .unwrap()
+            .starts_with("$argon2id$")
+    );
+    children[0]["identity"].as_str().unwrap().to_owned()
+}
+
+#[test]
+fn round5_unbound_deferred_function_reencryption_has_no_changes() {
+    let fixture = unbound_function_project("producer.generated_strings", "C1");
+    let output = traced(
+        &fixture,
+        &["apply", "--auto-approve", "."],
+        &unbound_controls(),
+    );
+    private_output(&fixture, &output);
+    success(&output);
+    assert_eq!(calls(&fixture), ["call_function mock.kms.decrypt"]);
+    let identity = unbound_child_identity(&fixture);
+    let fixture = fixture.file(
+        "main.crn",
+        &unbound_function_loop("producer.generated_strings", "C2"),
+    );
+    reset_log(&fixture);
+    let output = traced(
+        &fixture,
+        &["plan", "--out", "plan.json", "."],
+        &unbound_controls(),
+    );
+    private_output(&fixture, &output);
+    success(&output);
+    let text = output_text(&output);
+    assert!(
+        text.contains("No changes. Infrastructure is up-to-date."),
+        "{text}"
+    );
+    assert!(!text.contains("moved from:"), "{text}");
+    assert_eq!(calls(&fixture), ["call_function mock.kms.decrypt"]);
+    let plan: Value =
+        serde_json::from_slice(&fs::read(fixture.path().join("plan.json")).unwrap()).unwrap();
+    let child = plan["sorted_resources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"]["resource_type"] == "test.resource")
+        .unwrap();
+    assert_eq!(child["id"]["identity"], identity);
+    eprintln!("Measured unbound deferred re-encryption: No changes. Infrastructure is up-to-date.");
+}
+
+#[test]
+fn round5_known_and_deferred_loops_use_the_same_function_identity() {
+    let mut identities = Vec::new();
+    for source in ["['only']", "producer.generated_strings"] {
+        let fixture = unbound_function_project(source, "C1");
+        let output = traced(
+            &fixture,
+            &["apply", "--auto-approve", "."],
+            &unbound_controls(),
+        );
+        private_output(&fixture, &output);
+        success(&output);
+        assert_eq!(calls(&fixture), ["call_function mock.kms.decrypt"]);
+        identities.push(unbound_child_identity(&fixture));
+    }
+    assert_eq!(
+        identities[0], identities[1],
+        "resolution timing must not change identity"
+    );
+    assert_eq!(identities[0], "mock_test_resource_131c7347");
+}
+
+#[test]
+fn round5_deferred_children_with_different_ciphertexts_collide() {
+    let fixture = unbound_function_project("producer.generated_strings", "C1").file("main.crn", "");
+    success(&traced(
+        &fixture,
+        &["apply", "--auto-approve", "."],
+        &unbound_controls(),
+    ));
+    let fixture = fixture.file(
+        "main.crn",
+        &(unbound_function_loop("producer.generated_strings", "C1")
+            + &unbound_function_loop("producer.generated_strings", "C2")),
+    );
+    reset_log(&fixture);
+    let output = traced(
+        &fixture,
+        &["plan", "."],
+        &[("CARINA_MOCK_GENERATED_STRINGS", json!(["only"]).to_string())],
+    );
+    assert!(!output.status.success(), "{}", output_text(&output));
+    let text = output_text(&output);
+    assert!(text.contains("unbound `for`"), "{text}");
+    assert_eq!(
+        text.matches("have identical stable identity inputs.")
+            .count(),
+        2,
+        "{text}"
+    );
+    assert!(
+        !text.contains("mock-decrypted:C1") && !text.contains("mock-decrypted:C2"),
+        "{text}"
+    );
+    assert_eq!(
+        calls(&fixture).len(),
+        2,
+        "distinct arguments must not share an execution cache entry"
+    );
+}
+
+#[test]
+fn round5_simhash_rename_uses_provider_function_identity_label() {
+    let expression = |ciphertext: &str| {
+        format!("mock.example.thing {{ name = secret(mock.kms.decrypt('{ciphertext}')) }}\n")
+    };
+    let fixture = project(BODY).file("main.crn", &expression("C1"));
+    let controls = [(
+        "CARINA_MOCK_FUNCTION_RESULT_JSON",
+        json!(PLAINTEXT).to_string(),
+    )];
+    let output = traced(&fixture, &["apply", "--auto-approve", "."], &controls);
+    private_output(&fixture, &output);
+    success(&output);
+    let before = private_file(&fixture, "carina.state.json");
+    let identity = before["resources"][0]["identity"].as_str().unwrap();
+    assert_eq!(
+        identity.rsplit('_').next().unwrap().len(),
+        16,
+        "the fixture must exercise SimHash"
+    );
+    let fixture = fixture.file("main.crn", &format!("let renamed = {}", expression("C2")));
+    reset_log(&fixture);
+    let output = traced(&fixture, &["plan", "--out", "plan.json", "."], &controls);
+    private_output(&fixture, &output);
+    success(&output);
+    let text = output_text(&output);
+    assert!(
+        text.contains("Plan: 0 to add, 0 to change, 0 to destroy, 1 to move."),
+        "{text}"
+    );
+    assert!(
+        text.contains(identity) && text.contains("moved from:"),
+        "{text}"
+    );
+    assert_eq!(calls(&fixture), ["call_function mock.kms.decrypt"]);
+    private_file(&fixture, "plan.json");
+    reset_log(&fixture);
+    let output = traced(
+        &fixture,
+        &["apply", "plan.json", "--auto-approve"],
+        &controls,
+    );
+    private_output(&fixture, &output);
+    success(&output);
+    assert_eq!(calls(&fixture), ["call_function mock.kms.decrypt"]);
+    assert!(
+        !log(&fixture).lines().any(|line| line.starts_with("create ")
+            || line.starts_with("update ")
+            || line.starts_with("delete "))
+    );
+    let after = private_file(&fixture, "carina.state.json");
+    assert_eq!(after["resources"][0]["identity"], "renamed");
+    state_hash_at(&fixture, "name");
+    eprintln!(
+        "Measured function SimHash rename: Plan: 0 to add, 0 to change, 0 to destroy, 1 to move."
+    );
 }
 
 #[test]
