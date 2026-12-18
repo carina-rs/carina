@@ -943,6 +943,8 @@ struct ProviderEvidence {
 /// inventory to match every referenced type exactly and the provider-artifact
 /// keys to match the providers implied by the saved provider configurations.
 ///
+/// Format 55 records provider instance keys without reference scopes.
+///
 /// Format 37 requires relative diagnostic files (or null) and line numbers
 /// on every deferred-for template.
 ///
@@ -957,8 +959,8 @@ struct ProviderEvidence {
 ///
 /// Format 33 adds typed keyed-list release effects.
 ///
-/// Format 32 adds the create-outcome-unknown marker for provider protocol v13.
-/// Format 55 records provider instance keys without reference scopes.
+/// Format 32 records provider-instance reference-scope evidence and the
+/// create-outcome-unknown marker for provider protocol v13.
 ///
 /// Format 31 persists authored `ignore_changes` paths for schema-time
 /// re-resolution. Format 30 was never emitted; provider protocol v13 uses

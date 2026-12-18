@@ -8403,8 +8403,8 @@ impl ProviderRouter {
         self.providers.keys().cloned().collect()
     }
 
-    /// Resolve the owner schema and initialized provider comparison context in
-    /// one typed step.
+    /// Resolve the owner schema for an initialized provider route in one
+    /// typed step.
     pub fn comparison_for<'a>(
         &'a self,
         registry: &'a SchemaRegistry,
