@@ -170,13 +170,10 @@ impl ProviderFactory for OfflineConsumer {
     fn create_provider(
         &self,
         _: &ProviderSession,
-        _: InitializeOutcomeMint,
     ) -> BoxFuture<'_, ProviderResult<ProviderInitialization>> {
         self.0.fetch_add(1, Ordering::SeqCst);
         let provider =
             ConfiguredBuiltinMock::new(Default::default(), MockScope::memory()).create_provider();
-        Box::pin(
-            async move { Ok(InitializeOutcome::unavailable().with_provider(Box::new(provider))) },
-        )
+        Box::pin(async move { Ok(InitializeOutcome::new().with_provider(Box::new(provider))) })
     }
 }

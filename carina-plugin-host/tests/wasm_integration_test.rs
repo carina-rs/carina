@@ -87,7 +87,6 @@ impl ProviderFactory for MalformedConfigFactory {
     fn create_provider(
         &self,
         _: &carina_core::provider::ProviderSession,
-        _: carina_core::provider::InitializeOutcomeMint,
     ) -> BoxFuture<
         '_,
         carina_core::provider::ProviderResult<carina_core::provider::ProviderInitialization>,
@@ -112,7 +111,6 @@ impl ProviderFactory for MalformedConfigFactory {
                 )],
             ))
             .unwrap(),
-            Default::default(),
             Vec::new(),
         )
         .unwrap()
@@ -1340,57 +1338,6 @@ async fn wasm_schema_preserves_unique_list_refinement() {
             }
         ),
         "{error:?}"
-    );
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn initialized_reference_scope_is_kept_per_provider_instance() {
-    let path = skip_if_no_wasm!();
-    let (factory, _cache) = load_factory(&path).await;
-    let tokyo_attributes = indexmap::IndexMap::from([(
-        "__mock_reference_scope_region__".to_string(),
-        Value::Concrete(ConcreteValue::String("ap-northeast-1".into())),
-    )]);
-    let virginia_attributes = indexmap::IndexMap::from([(
-        "__mock_reference_scope_region__".to_string(),
-        Value::Concrete(ConcreteValue::String("us-east-1".into())),
-    )]);
-
-    let _tokyo = factory
-        .initialize_fixture(None, &ready_config(&factory, &tokyo_attributes))
-        .await
-        .expect("default provider should initialize");
-    let _virginia = factory
-        .initialize_fixture(
-            Some("virginia"),
-            &ready_config(&factory, &virginia_attributes),
-        )
-        .await
-        .expect("named provider should initialize");
-
-    assert_eq!(
-        factory.initialized_reference_scope_for_test(None).await,
-        Some(
-            carina_provider_protocol::types::ReferenceScope::available(
-                "mock",
-                "ap-northeast-1",
-                "test-account",
-            )
-            .expect("fixture scope is valid"),
-        )
-    );
-    assert_eq!(
-        factory
-            .initialized_reference_scope_for_test(Some("virginia"))
-            .await,
-        Some(
-            carina_provider_protocol::types::ReferenceScope::available(
-                "mock",
-                "us-east-1",
-                "test-account",
-            )
-            .expect("fixture scope is valid"),
-        )
     );
 }
 
@@ -7023,8 +6970,8 @@ async fn undeclared_provider_config_keys_reject_before_native_and_wasm_factories
     );
     let wasm_attributes = indexmap::IndexMap::from([
         (
-            "__mock_reference_scope_region__".into(),
-            Value::Concrete(ConcreteValue::String("region".into())),
+            "reference_table".into(),
+            Value::Concrete(ConcreteValue::String("{}".into())),
         ),
         (
             "__mock_validate_config_cause__".into(),
@@ -7037,7 +6984,7 @@ async fn undeclared_provider_config_keys_reject_before_native_and_wasm_factories
         (
             &factory as &dyn ProviderFactory,
             wasm_attributes,
-            Some("__mock_reference_scope_region__"),
+            Some("reference_table"),
         ),
         (
             &native as &dyn ProviderFactory,

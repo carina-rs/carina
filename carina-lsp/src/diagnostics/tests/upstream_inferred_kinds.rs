@@ -19,7 +19,6 @@ impl ProviderFactory for Factory {
         carina_core::schema::ValidatedProviderSchemaWitness::new(
             self.schemas(),
             Default::default(),
-            Default::default(),
             Vec::new(),
         )
         .unwrap()
@@ -34,7 +33,6 @@ impl ProviderFactory for Factory {
     fn create_provider(
         &self,
         _: &ProviderSession,
-        _: InitializeOutcomeMint,
     ) -> BoxFuture<'_, ProviderResult<ProviderInitialization>> {
         unreachable!("diagnostics never initializes providers")
     }

@@ -20,14 +20,12 @@ impl ProviderFactory for BoundaryFactory {
     fn create_provider(
         &self,
         config: &carina_core::provider::ProviderSession,
-        mint: carina_core::provider::InitializeOutcomeMint,
     ) -> BoxFuture<'_, ProviderResult<carina_core::provider::ProviderInitialization>> {
-        TypedRefMockFactory.create_provider(config, mint)
+        TypedRefMockFactory.create_provider(config)
     }
     fn schema_witness(&self) -> carina_core::schema::ValidatedProviderSchemaWitness {
         carina_core::schema::ValidatedProviderSchemaWitness::new(
             self.schemas(),
-            Default::default(),
             Default::default(),
             vec![],
         )

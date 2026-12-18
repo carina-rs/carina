@@ -806,7 +806,6 @@ impl ProviderFactory for EnumShadowFactory {
     fn create_provider(
         &self,
         _config: &carina_core::provider::ProviderSession,
-        _initialize_outcome: carina_core::provider::InitializeOutcomeMint,
     ) -> std::pin::Pin<
         Box<
             dyn std::future::Future<
@@ -823,7 +822,6 @@ impl ProviderFactory for EnumShadowFactory {
     fn schema_witness(&self) -> carina_core::schema::ValidatedProviderSchemaWitness {
         carina_core::schema::ValidatedProviderSchemaWitness::new(
             self.schemas(),
-            Default::default(),
             Default::default(),
             Vec::new(),
         )

@@ -70,7 +70,7 @@ The SDK is not on crates.io; depend on it from git. Replace `<carina-rev>` with 
 use std::collections::BTreeMap;
 
 use carina_plugin_sdk::core::schema::{
-    AttributeSchema, AttributeType, ReferenceForms, ResourceSchema, ValidatedConfigSchema,
+    AttributeSchema, AttributeType, ResourceSchema, ValidatedConfigSchema,
     ValidatedResourceSchema,
 };
 use carina_plugin_sdk::types::*;
@@ -133,10 +133,6 @@ impl CarinaProvider for HelloProvider {
             .expect("the greeting schema is valid")]
     }
 
-    fn reference_forms(&self) -> ReferenceForms {
-        ReferenceForms::new()
-    }
-
     fn assignability_edges(&self) -> Vec<carina_plugin_sdk::core::schema::AssignabilityEdge> {
         Vec::new()
     }
@@ -149,11 +145,8 @@ impl CarinaProvider for HelloProvider {
         Ok(())
     }
 
-    fn initialize(
-        &mut self,
-        _attrs: &BTreeMap<String, Value>,
-    ) -> Result<ReferenceScope, ProviderError> {
-        Ok(ReferenceScope::Unavailable)
+    fn initialize(&mut self, _attrs: &BTreeMap<String, Value>) -> Result<(), ProviderError> {
+        Ok(())
     }
 
     fn read(

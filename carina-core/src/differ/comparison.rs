@@ -9,7 +9,7 @@ use indexmap::IndexMap;
 
 use crate::explicit::{ExplicitFieldsView, ExplicitFieldsViewNode, ExplicitProjection};
 use crate::numeric::compare_int_float;
-use crate::provider::{InitializedProvider, NestedWriteOnlyRecord, ReferenceScope};
+use crate::provider::{InitializedProvider, NestedWriteOnlyRecord};
 use crate::references::{ReferenceOperand, ReferenceSide};
 use crate::resource::knowledge::is_known_public;
 use crate::resource::{
@@ -19,8 +19,7 @@ use crate::resource::{
 };
 use crate::schema::{
     CompiledAttributeType as AttributeType, CompiledResourceSchema as ResourceSchema, DslTransform,
-    LeafPath, OwnerBoundResourceSchema, ReferenceForm, ReferenceForms, TypeIdentity,
-    empty_defs_for_schema_walks,
+    LeafPath, OwnerBoundResourceSchema, TypeIdentity, empty_defs_for_schema_walks,
 };
 use crate::value::{PersistedValue, SerializationError, contains_secret};
 
@@ -72,19 +71,16 @@ impl ComparisonErrors<'_> {
     }
 }
 
-/// Scope and schema forms resolved from one initialized provider. This is not
+/// Comparison entry point admitted for one provider route. This is not
 /// a comparison context: callers must explicitly choose planning or observation.
 #[derive(Debug, Clone, Copy)]
-pub struct ComparisonSchema<'a> {
-    scope: &'a ReferenceScope,
-    reference_forms: &'a ReferenceForms,
-}
+pub struct ComparisonSchema;
 
 /// Shared comparison core parameterized by an explicit reference equality policy.
 /// Planning entry points accept only [`PlanningComparison`].
 #[derive(Debug, Clone, Copy)]
 pub struct ComparisonContext<'a, R: ReferenceEquality> {
-    schema: ComparisonSchema<'a>,
+    schema: ComparisonSchema,
     references: R,
     errors: ComparisonErrors<'a>,
     path: &'a str,
@@ -252,27 +248,21 @@ struct ReferenceComparisonSession<'a> {
     error: std::cell::RefCell<Option<ComparisonError>>,
 }
 
-impl<'a> ComparisonSchema<'a> {
+impl ComparisonSchema {
     pub(crate) fn from_initialized_provider(
-        provider: &'a InitializedProvider,
-        schema: OwnerBoundResourceSchema<'a>,
+        _provider: &InitializedProvider,
+        _schema: OwnerBoundResourceSchema<'_>,
     ) -> Self {
-        Self::from_scope_and_forms(provider.reference_scope(), schema.reference_forms())
+        Self::new()
     }
 
-    pub(crate) fn from_scope_and_forms(
-        scope: &'a ReferenceScope,
-        reference_forms: &'a ReferenceForms,
-    ) -> Self {
-        Self {
-            scope,
-            reference_forms,
-        }
+    pub(crate) fn new() -> Self {
+        Self
     }
 
     #[cfg(any(test, feature = "test-utils"))]
-    pub fn for_test(scope: &'a ReferenceScope, reference_forms: &'a ReferenceForms) -> Self {
-        Self::from_scope_and_forms(scope, reference_forms)
+    pub fn for_test() -> Self {
+        Self::new()
     }
 
     fn context<'s, R: ReferenceEquality>(
@@ -340,7 +330,7 @@ impl<'a> ComparisonSchema<'a> {
 
     #[cfg(any(test, feature = "test-utils"))]
     #[doc(hidden)]
-    pub fn observation_for_test(self) -> ObservationComparison<'a> {
+    pub fn observation_for_test(self) -> ObservationComparison<'static> {
         ComparisonContext {
             schema: self,
             references: ObservationEquality,
@@ -393,8 +383,8 @@ impl<'a> ComparisonSchema<'a> {
 
 impl<'a> ObservationComparison<'a> {
     #[cfg(any(test, feature = "test-utils"))]
-    pub fn for_test(scope: &'a ReferenceScope, reference_forms: &'a ReferenceForms) -> Self {
-        ComparisonSchema::for_test(scope, reference_forms).observation_for_test()
+    pub fn for_test() -> Self {
+        ComparisonSchema::for_test().observation_for_test()
     }
 }
 
@@ -809,37 +799,15 @@ impl<R: ReferenceEquality> ComparisonContext<'_, R> {
         path
     }
 
-    fn reference_form(&self, identity: &TypeIdentity) -> Option<&ReferenceForm> {
-        self.schema.reference_forms.get(identity)
-    }
-
-    /// Canonicalize the protocol's unqualified reference form.
-    ///
-    /// `{name}` denotes exactly one bare segment: it contains neither `:` nor
-    /// `/`. Values containing either delimiter are already qualified or path
-    /// forms and compare exactly; they are never expanded and can never equal
-    /// a bare name through reference-form canonicalization.
+    /// Apply the declared DSL spelling transform before comparing strings.
     pub(crate) fn canonical_string<'b>(
         &self,
         value: &'b str,
-        identity: Option<&TypeIdentity>,
         to_dsl: Option<&DslTransform>,
     ) -> Cow<'b, str> {
-        let transformed = to_dsl
+        to_dsl
             .map(|transform| transform.apply(value))
-            .unwrap_or(Cow::Borrowed(value));
-        let Some(form) = identity.and_then(|identity| self.reference_form(identity)) else {
-            return transformed;
-        };
-        if transformed.is_empty() || transformed.contains(':') || transformed.contains('/') {
-            return transformed;
-        }
-        match form {
-            ReferenceForm::Template { long } => long
-                .render(self.schema.scope, transformed.as_ref())
-                .map(Cow::Owned)
-                .unwrap_or(transformed),
-        }
+            .unwrap_or(Cow::Borrowed(value))
     }
 }
 
@@ -906,9 +874,9 @@ pub(crate) fn type_aware_equal<
 }
 
 impl<'a, R: ReferenceEquality> ComparisonContext<'a, R> {
-    /// The same initialized provider scope and reference forms, without changing
+    /// The same comparison entry point, without changing
     /// this context's observation/authoring/planning policy.
-    pub fn schema(&self) -> ComparisonSchema<'a> {
+    pub fn schema(&self) -> ComparisonSchema {
         self.schema
     }
 
@@ -950,7 +918,7 @@ pub fn public_final_desired_matches_provider(
     desired: &crate::validation::admission::final_input::FinalDesiredAttributes,
     key: &str,
     schema: Option<&ResourceSchema>,
-    scope: &ComparisonSchema<'_>,
+    scope: &ComparisonSchema,
 ) -> bool {
     let Some(desired_value) = desired.attributes().get(key).filter(|v| is_known_public(v)) else {
         return false;
@@ -1105,24 +1073,23 @@ fn type_aware_equal_on_path<'a, R: ReferenceEquality>(
                 crate::schema::Shape::Float { .. } | crate::schema::Shape::Int { .. },
             ) => compare_int_float(*i, *f) == Ordering::Equal,
 
-            // Preserve provider/API-to-DSL transform equality first, then
-            // consult the identity's reference form under this initialized
-            // provider instance's scope.
+            // Preserve provider/API-to-DSL transform equality.
             (
                 Value::Concrete(ConcreteValue::String(sa)),
                 Value::Concrete(ConcreteValue::String(sb)),
                 crate::schema::Shape::String {
                     identity_layer:
                         crate::schema::StringIdentityParts {
-                            identity, to_dsl, ..
+                            identity: _identity,
+                            to_dsl,
+                            ..
                         },
                     ..
                 },
             ) => {
                 let a = sa.expose_plaintext();
                 let b = sb.expose_plaintext();
-                context.canonical_string(a, identity, to_dsl)
-                    == context.canonical_string(b, identity, to_dsl)
+                context.canonical_string(a, to_dsl) == context.canonical_string(b, to_dsl)
             }
 
             (

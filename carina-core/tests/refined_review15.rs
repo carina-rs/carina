@@ -23,7 +23,7 @@ fn round15_float_identity_ranges_must_agree_within_one_owner() {
     let config =
         ValidatedConfigSchema::validate(BTreeMap::from([("rate".into(), rate(10.0))])).unwrap();
     assert!(matches!(
-        ValidatedProviderSchemaWitness::new(vec![resource], config, Default::default(), vec![]),
+        ValidatedProviderSchemaWitness::new(vec![resource], config, vec![]),
         Err(ProviderSchemaValidationError::ConflictingIdentityDeclarations { .. })
     ));
 }

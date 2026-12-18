@@ -45,7 +45,6 @@ impl ProviderFactory for Factory {
     fn create_provider(
         &self,
         _: &ProviderSession,
-        _: InitializeOutcomeMint,
     ) -> BoxFuture<'_, ProviderResult<ProviderInitialization>> {
         Box::pin(async { panic!("schema-only fixture") })
     }
@@ -58,13 +57,7 @@ impl ProviderFactory for Factory {
         ]
     }
     fn schema_witness(&self) -> ValidatedProviderSchemaWitness {
-        ValidatedProviderSchemaWitness::new(
-            self.schemas(),
-            config_schema(),
-            Default::default(),
-            vec![],
-        )
-        .unwrap()
+        ValidatedProviderSchemaWitness::new(self.schemas(), config_schema(), vec![]).unwrap()
     }
 }
 pub fn snapshot() -> LoadedProviderSnapshot {
@@ -167,9 +160,8 @@ impl ProviderFactory for DefaultFactory {
     fn create_provider(
         &self,
         session: &ProviderSession,
-        mint: InitializeOutcomeMint,
     ) -> BoxFuture<'_, ProviderResult<ProviderInitialization>> {
-        Factory.create_provider(session, mint)
+        Factory.create_provider(session)
     }
 }
 

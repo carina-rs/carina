@@ -24,7 +24,6 @@ impl ProviderFactory for NamedAnnotationCompletionFactory {
     fn create_provider(
         &self,
         _: &carina_core::provider::ProviderSession,
-        _: carina_core::provider::InitializeOutcomeMint,
     ) -> carina_core::provider::BoxFuture<
         '_,
         carina_core::provider::ProviderResult<carina_core::provider::ProviderInitialization>,
@@ -44,7 +43,6 @@ impl ProviderFactory for NamedAnnotationCompletionFactory {
     fn schema_witness(&self) -> carina_core::schema::ValidatedProviderSchemaWitness {
         carina_core::schema::ValidatedProviderSchemaWitness::new(
             self.schemas(),
-            Default::default(),
             Default::default(),
             vec![],
         )
@@ -3451,7 +3449,6 @@ for _, account_id in orgs.accounts {
             carina_core::schema::ValidatedProviderSchemaWitness::new(
                 self.schemas(),
                 Default::default(),
-                Default::default(),
                 Vec::new(),
             )
             .unwrap()
@@ -3466,7 +3463,6 @@ for _, account_id in orgs.accounts {
         fn create_provider(
             &self,
             _: &carina_core::provider::ProviderSession,
-            _: carina_core::provider::InitializeOutcomeMint,
         ) -> carina_core::provider::BoxFuture<
             '_,
             carina_core::provider::ProviderResult<carina_core::provider::ProviderInitialization>,
@@ -3950,7 +3946,6 @@ fn completion_uses_the_directory_partial_catalog_instead_of_the_document_catalog
         fn create_provider(
             &self,
             _: &carina_core::provider::ProviderSession,
-            _: carina_core::provider::InitializeOutcomeMint,
         ) -> carina_core::provider::BoxFuture<
             '_,
             carina_core::provider::ProviderResult<carina_core::provider::ProviderInitialization>,
@@ -3964,7 +3959,6 @@ fn completion_uses_the_directory_partial_catalog_instead_of_the_document_catalog
         fn schema_witness(&self) -> carina_core::schema::ValidatedProviderSchemaWitness {
             carina_core::schema::ValidatedProviderSchemaWitness::new(
                 self.schemas(),
-                Default::default(),
                 Default::default(),
                 Vec::new(),
             )

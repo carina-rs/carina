@@ -69,7 +69,6 @@ pub trait Api {
 
 use std::collections::BTreeMap;
 
-use carina_plugin_sdk::core::schema::ReferenceForms;
 use carina_plugin_sdk::types::*;
 use carina_plugin_sdk::core::provider_text::{ProviderDiagnostic, ProviderText};
 use carina_plugin_sdk::{
@@ -93,19 +92,12 @@ impl<A: Api> CarinaProvider for WidgetProvider<A> {
     type UpdateToken = Never;
     type DeleteToken = Never;
 
-    fn reference_forms(&self) -> ReferenceForms {
-        ReferenceForms::new()
-    }
-
     fn assignability_edges(&self) -> Vec<carina_plugin_sdk::core::schema::AssignabilityEdge> {
         Vec::new()
     }
 
-    fn initialize(
-        &mut self,
-        _attrs: &BTreeMap<String, Value>,
-    ) -> Result<ReferenceScope, ProviderError> {
-        Ok(ReferenceScope::Unavailable)
+    fn initialize(&mut self, _attrs: &BTreeMap<String, Value>) -> Result<(), ProviderError> {
+        Ok(())
     }
 
     // info, schemas, and the operations below
@@ -113,14 +105,6 @@ impl<A: Api> CarinaProvider for WidgetProvider<A> {
 ```
 
 `CreateToken` is defined below. Updates and deletes finish in one call, so their token types are `Never`.
-
-When an initialized instance knows its reference namespace, return
-`ReferenceScope::available(partition, region, account)` from `initialize`.
-It returns `ReferenceScopeError` when a value is empty or contains `{` or `}`;
-map that error to a `ProviderError` for the trait method. Return
-`ReferenceScope::Unavailable` when the namespace is not known; under
-`Unavailable`, the provider's reference forms are inert and do not expand
-short names during comparison.
 
 The component exports one concrete type, for example `export_provider!(WidgetProvider<HttpApi>, http, egress: ["api.example.com"])` with your real client as `HttpApi`; the `http` form requires an egress declaration, and the SDK supplies its WASI bindings. `export_provider!` builds the provider with `Default`, so that type needs a `Default` implementation, written in the same crate as `WidgetProvider` (Rust's orphan rule rejects it in a separate binary crate), and the client should take its endpoint and credentials in `initialize`, from the `provider` block. See [Writing a Provider](/providers/writing/overview/#what-a-provider-is) for the declaration grammar and consent model.
 
@@ -629,7 +613,7 @@ A schema with `kind: SchemaKind::DataSource` declares a data source. The host ca
 
 ## Other trait methods
 
-`reference_forms` is required; return `ReferenceForms::new()` when the provider declares no short-to-long reference forms. `assignability_edges` is also required; return `Vec::new()` when the provider declares no directional identity relations. `functions` and `call_function` have defaults that declare no functions; see [Secret-returning functions](/providers/writing/schemas/#secret-returning-functions). `normalize_desired`, `normalize_state` and `hydrate_read_state` are optional hooks for providers whose API changes values on the way in or out. Their default implementations return the values unchanged, so implement them only when you need them.
+`assignability_edges` is required; return `Vec::new()` when the provider declares no directional identity relations. `functions` and `call_function` have defaults that declare no functions; see [Secret-returning functions](/providers/writing/schemas/#secret-returning-functions). `normalize_desired`, `normalize_state` and `hydrate_read_state` are optional hooks for providers whose API changes values on the way in or out. Their default implementations return the values unchanged, so implement them only when you need them.
 
 Desired normalization uses the same `DesiredView` on both routes. Each route stages its edits in an owner and applies them only after a successful `finish()`. A failed finish leaves the original resource unchanged.
 

@@ -87,9 +87,6 @@ impl CarinaProvider for SecretProvider {
     type CreateToken = Never;
     type UpdateToken = Never;
     type DeleteToken = Never;
-    fn reference_forms(&self) -> carina_plugin_sdk::core::schema::ReferenceForms {
-        BTreeMap::new()
-    }
     fn assignability_edges(&self) -> Vec<carina_plugin_sdk::core::schema::AssignabilityEdge> {
         Vec::new()
     }
@@ -151,10 +148,7 @@ impl CarinaProvider for SecretProvider {
         let _ = attrs;
         Ok(())
     }
-    fn initialize(
-        &mut self,
-        attrs: &BTreeMap<String, Value>,
-    ) -> Result<ReferenceScope, ProviderError> {
+    fn initialize(&mut self, attrs: &BTreeMap<String, Value>) -> Result<(), ProviderError> {
         self.tokens = ["api_token", "opt_token"]
             .into_iter()
             .filter_map(|key| match attrs.get(key) {
@@ -205,7 +199,7 @@ impl CarinaProvider for SecretProvider {
         if self.tokens.is_empty() {
             return Err(self.error("initialize missing token"));
         }
-        Ok(ReferenceScope::Unavailable)
+        Ok(())
     }
     fn read(
         &self,
@@ -299,5 +293,36 @@ impl CarinaProvider for SecretProvider {
         pending: PendingDelete<Never>,
     ) -> Result<DeleteOutcome<Never>, ProviderError> {
         match pending.token {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn saved_plan_fixture_records_current_schema_fingerprint() {
+        let cache =
+            carina_plugin_sdk::ProviderSchemaCache::from_provider(&SecretProvider::default())
+                .unwrap();
+        let mut registry = carina_plugin_sdk::core::schema::SchemaRegistry::new();
+        registry
+            .insert_provider_witness("acme", cache.witness())
+            .unwrap();
+        let schema = registry
+            .get(
+                "acme",
+                "test.widget",
+                carina_plugin_sdk::core::schema::SchemaKind::Resource,
+            )
+            .unwrap();
+        let fixture = include_str!(
+            "../../carina-cli/tests/fixtures/provider_secrets/wire_round_trip/carina.v55.plan.json"
+        );
+        let fingerprint = schema.semantic_fingerprint();
+        assert!(
+            fixture.contains(&format!("\"present\": \"{fingerprint}\"")),
+            "saved plan fixture must record schema fingerprint {fingerprint}",
+        );
     }
 }

@@ -695,7 +695,6 @@ impl carina_core::provider::ProviderFactory for ConfigurableMockFactory {
         carina_core::schema::ValidatedProviderSchemaWitness::new(
             self.schemas(),
             self.config.schema.clone(),
-            Default::default(),
             Vec::new(),
         )
         .unwrap()
@@ -703,7 +702,6 @@ impl carina_core::provider::ProviderFactory for ConfigurableMockFactory {
     fn create_provider(
         &self,
         session: &carina_core::provider::ProviderSession,
-        _: carina_core::provider::InitializeOutcomeMint,
     ) -> carina_core::provider::BoxFuture<
         '_,
         carina_core::provider::ProviderResult<carina_core::provider::ProviderInitialization>,
@@ -714,8 +712,7 @@ impl carina_core::provider::ProviderFactory for ConfigurableMockFactory {
         );
         let provider = self.provider.create_provider();
         Box::pin(async {
-            Ok(carina_core::provider::InitializeOutcome::unavailable()
-                .with_provider(Box::new(provider)))
+            Ok(carina_core::provider::InitializeOutcome::new().with_provider(Box::new(provider)))
         })
     }
 }

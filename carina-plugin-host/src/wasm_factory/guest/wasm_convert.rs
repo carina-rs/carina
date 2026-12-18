@@ -1256,22 +1256,6 @@ fn wit_to_core_resume_pending(
     })
 }
 
-pub(crate) fn wit_to_core_reference_scope(
-    scope: wit::ReferenceScope,
-) -> Result<proto::ReferenceScope, proto::ReferenceScopeError> {
-    match scope {
-        wit::ReferenceScope::Available(values) => {
-            let wit::ReferenceScopeValues {
-                partition,
-                region,
-                account,
-            } = values;
-            proto::ReferenceScope::available(partition, region, account)
-        }
-        wit::ReferenceScope::Unavailable => Ok(proto::ReferenceScope::Unavailable),
-    }
-}
-
 fn wit_to_core_observation(
     observation: wit::Observation,
     id: &CoreResourceId,
@@ -2221,7 +2205,7 @@ mod tests {
         #[test]
         fn host_rejects_current_envelope_missing_required_edges() {
             let error = json_to_provider_schema(
-                r#"{"resources":[],"reference_forms":[],"functions":[]}"#,
+                r#"{"resources":[],"functions":[]}"#,
                 CoreValidatedConfigSchema::default(),
             )
             .expect_err("current protocol must require assignability_edges");
@@ -2323,41 +2307,6 @@ mod tests {
             assert_eq!(resume.token, token);
             assert_eq!(resume.poll_after_secs, 9);
         }
-    }
-
-    #[test]
-    fn reference_scope_transport_preserves_both_closed_variants() {
-        let available = wit::ReferenceScope::Available(wit::ReferenceScopeValues {
-            partition: "aws".to_string(),
-            region: "ap-northeast-1".to_string(),
-            account: "123456789012".to_string(),
-        });
-        assert_eq!(
-            wit_to_core_reference_scope(available).expect("valid scope must cross the boundary"),
-            proto::ReferenceScope::available("aws", "ap-northeast-1", "123456789012")
-                .expect("fixture scope is valid")
-        );
-        assert_eq!(
-            wit_to_core_reference_scope(wit::ReferenceScope::Unavailable)
-                .expect("unavailable is always valid"),
-            proto::ReferenceScope::Unavailable
-        );
-    }
-
-    #[test]
-    fn reference_scope_transport_rejects_invalid_guest_values() {
-        let invalid = wit::ReferenceScope::Available(wit::ReferenceScopeValues {
-            partition: "aws{name}".to_string(),
-            region: String::new(),
-            account: "123456789012".to_string(),
-        });
-
-        assert_eq!(
-            wit_to_core_reference_scope(invalid).unwrap_err(),
-            proto::ReferenceScopeError::ContainsBrace {
-                field: proto::ReferenceScopeField::Partition,
-            }
-        );
     }
 
     #[test]
@@ -2794,7 +2743,7 @@ mod tests {
         let mut json = serde_json::to_value(proto::ProviderSchemaEnvelope {
             functions: vec![],
             resources: vec![resource],
-            reference_forms: Vec::new(),
+
             assignability_edges: Vec::new(),
         })
         .unwrap();
@@ -2880,7 +2829,6 @@ mod tests {
             let guest_witness = carina_core::schema::ValidatedProviderSchemaWitness::new(
                 vec![schema],
                 carina_core::schema::ValidatedConfigSchema::default(),
-                Default::default(),
                 Vec::new(),
             )
             .unwrap();
@@ -2903,10 +2851,9 @@ mod tests {
     }
 
     #[test]
-    fn host_provider_schema_decode_retains_reference_forms_and_unique_reference_lists() {
+    fn host_provider_schema_decode_retains_unique_reference_lists() {
         use carina_core::schema::{
-            ListElements, ReferenceForm, ReferenceForms, ReferenceTemplate, TypeIdentity,
-            ValidatedConfigSchema, ValidatedProviderSchemaWitness,
+            ListElements, TypeIdentity, ValidatedConfigSchema, ValidatedProviderSchemaWitness,
         };
 
         let identity = TypeIdentity::new(Some("test"), ["Widget"], "Name");
@@ -2940,30 +2887,15 @@ mod tests {
             )
             .validate()
             .unwrap();
-        let form = ReferenceForm::Template {
-            long: ReferenceTemplate::new(
-                "arn:{partition}:service:{region}:{account}:widget/{name}",
-            )
-            .unwrap(),
-        };
         let witness = ValidatedProviderSchemaWitness::new(
             vec![schema],
             CoreValidatedConfigSchema::default(),
-            ReferenceForms::from([
-                (identity.clone(), form.clone()),
-                (reference_identity.clone(), form.clone()),
-            ]),
             Vec::new(),
         )
         .unwrap();
         let json = carina_plugin_sdk::provider_schema_to_json(&witness).unwrap();
 
         let decoded = json_to_provider_schema(&json, ValidatedConfigSchema::default()).unwrap();
-        assert_eq!(decoded.reference_forms().get(&identity), Some(&form));
-        assert_eq!(
-            decoded.reference_forms().get(&reference_identity),
-            Some(&form)
-        );
         let reencoded = carina_plugin_sdk::provider_schema_to_json(&decoded).unwrap();
         assert_eq!(
             serde_json::from_str::<serde_json::Value>(&json).unwrap(),
@@ -3038,7 +2970,6 @@ mod tests {
         let witness = carina_core::schema::ValidatedProviderSchemaWitness::new(
             vec![schema],
             ValidatedConfigSchema::default(),
-            Default::default(),
             Vec::new(),
         )
         .unwrap();
@@ -7863,7 +7794,6 @@ mod pattern_mode_roundtrip_tests {
         let witness = ValidatedProviderSchemaWitness::new(
             vec![resource.validate().unwrap()],
             config.clone(),
-            BTreeMap::new(),
             vec![],
         )
         .unwrap();
@@ -7936,7 +7866,6 @@ mod conditional_input_rule_roundtrip_tests {
         let witness = ValidatedProviderSchemaWitness::new(
             vec![schema],
             ValidatedConfigSchema::default(),
-            BTreeMap::new(),
             vec![],
         )
         .unwrap();

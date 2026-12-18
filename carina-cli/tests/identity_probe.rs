@@ -30,8 +30,8 @@ use carina_cli::identity_probe::{
 };
 use carina_core::EnvironmentSnapshot;
 use carina_core::provider::{
-    BoxFuture, CanonicalProviderConfigAttributes, InitializeOutcomeMint, ProviderFactory,
-    ProviderInitialization, ProviderResult, ProviderSession, ProviderValidationInputs,
+    BoxFuture, CanonicalProviderConfigAttributes, ProviderFactory, ProviderInitialization,
+    ProviderResult, ProviderSession, ProviderValidationInputs,
 };
 use carina_core::schema::{
     AttributeSchema, AttributeType, ResourceSchema, ValidatedConfigSchema,
@@ -74,7 +74,6 @@ impl ProviderFactory for ProbeFactory {
     fn create_provider(
         &self,
         _: &ProviderSession,
-        _: InitializeOutcomeMint,
     ) -> BoxFuture<'_, ProviderResult<ProviderInitialization>> {
         panic!("the identity probe must never initialize a provider")
     }
@@ -124,13 +123,8 @@ impl ProviderFactory for ProbeFactory {
     }
 
     fn schema_witness(&self) -> ValidatedProviderSchemaWitness {
-        ValidatedProviderSchemaWitness::new(
-            self.schemas(),
-            Self::config_schema(),
-            Default::default(),
-            Vec::new(),
-        )
-        .unwrap()
+        ValidatedProviderSchemaWitness::new(self.schemas(), Self::config_schema(), Vec::new())
+            .unwrap()
     }
 }
 

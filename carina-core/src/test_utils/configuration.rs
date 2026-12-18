@@ -96,13 +96,11 @@ impl ProviderFactory for ConfigFactory {
     }
     fn schema_witness(&self) -> ValidatedProviderSchemaWitness {
         self.witnesses.fetch_add(1, Ordering::SeqCst);
-        ValidatedProviderSchemaWitness::new(vec![], self.schema.clone(), Default::default(), vec![])
-            .unwrap()
+        ValidatedProviderSchemaWitness::new(vec![], self.schema.clone(), vec![]).unwrap()
     }
     fn create_provider(
         &self,
         session: &ProviderSession,
-        _: InitializeOutcomeMint,
     ) -> BoxFuture<'_, ProviderResult<ProviderInitialization>> {
         {
             let seen = self.seen.lock().unwrap();
@@ -117,8 +115,7 @@ impl ProviderFactory for ConfigFactory {
         Box::pin(async {
             #[cfg(not(target_arch = "wasm32"))]
             {
-                Ok(InitializeOutcome::unavailable()
-                    .with_provider(super::provider_text::idle_provider()))
+                Ok(InitializeOutcome::new().with_provider(super::provider_text::idle_provider()))
             }
             #[cfg(target_arch = "wasm32")]
             {

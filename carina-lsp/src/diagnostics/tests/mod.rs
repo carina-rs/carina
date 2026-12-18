@@ -100,7 +100,6 @@ impl ProviderFactory for RegionConfigFactory {
     fn create_provider(
         &self,
         _config: &carina_core::provider::ProviderSession,
-        _initialize_outcome: carina_core::provider::InitializeOutcomeMint,
     ) -> std::pin::Pin<
         Box<
             dyn std::future::Future<
@@ -140,7 +139,6 @@ impl ProviderFactory for RegionConfigFactory {
                 ],
             ))
             .expect("test provider config schema must be valid"),
-            Default::default(),
             Vec::new(),
         )
         .unwrap()
@@ -248,7 +246,6 @@ impl ProviderFactory for SuspendedValidationFactory {
     fn create_provider(
         &self,
         _config: &carina_core::provider::ProviderSession,
-        _initialize_outcome: carina_core::provider::InitializeOutcomeMint,
     ) -> std::pin::Pin<
         Box<
             dyn std::future::Future<
@@ -274,7 +271,6 @@ impl ProviderFactory for SuspendedValidationFactory {
                 )],
             ))
             .expect("test provider config schema must be valid"),
-            Default::default(),
             Vec::new(),
         )
         .unwrap()
@@ -350,7 +346,6 @@ impl ProviderFactory for EnumDeclaredCustomTypeFactory {
     fn create_provider(
         &self,
         _config: &carina_core::provider::ProviderSession,
-        _initialize_outcome: carina_core::provider::InitializeOutcomeMint,
     ) -> std::pin::Pin<
         Box<
             dyn std::future::Future<
@@ -369,7 +364,6 @@ impl ProviderFactory for EnumDeclaredCustomTypeFactory {
     fn schema_witness(&self) -> carina_core::schema::ValidatedProviderSchemaWitness {
         carina_core::schema::ValidatedProviderSchemaWitness::new(
             self.schemas(),
-            Default::default(),
             Default::default(),
             Vec::new(),
         )
@@ -455,7 +449,6 @@ impl ProviderFactory for SharedRoleArnFactory {
     fn create_provider(
         &self,
         _config: &carina_core::provider::ProviderSession,
-        _initialize_outcome: carina_core::provider::InitializeOutcomeMint,
     ) -> carina_core::provider::BoxFuture<
         '_,
         carina_core::provider::ProviderResult<carina_core::provider::ProviderInitialization>,
@@ -466,7 +459,6 @@ impl ProviderFactory for SharedRoleArnFactory {
     fn schema_witness(&self) -> carina_core::schema::ValidatedProviderSchemaWitness {
         carina_core::schema::ValidatedProviderSchemaWitness::new(
             self.schemas(),
-            Default::default(),
             Default::default(),
             Vec::new(),
         )
@@ -550,7 +542,6 @@ impl ProviderFactory for BareTypeFactory {
     fn create_provider(
         &self,
         _config: &carina_core::provider::ProviderSession,
-        _initialize_outcome: carina_core::provider::InitializeOutcomeMint,
     ) -> carina_core::provider::BoxFuture<
         '_,
         carina_core::provider::ProviderResult<carina_core::provider::ProviderInitialization>,
@@ -561,7 +552,6 @@ impl ProviderFactory for BareTypeFactory {
     fn schema_witness(&self) -> carina_core::schema::ValidatedProviderSchemaWitness {
         carina_core::schema::ValidatedProviderSchemaWitness::new(
             self.schemas(),
-            Default::default(),
             Default::default(),
             Vec::new(),
         )
@@ -894,7 +884,6 @@ impl ProviderFactory for SchemaFixtureFactory {
     fn create_provider(
         &self,
         _config: &carina_core::provider::ProviderSession,
-        _initialize_outcome: carina_core::provider::InitializeOutcomeMint,
     ) -> carina_core::provider::BoxFuture<
         '_,
         carina_core::provider::ProviderResult<carina_core::provider::ProviderInitialization>,
@@ -905,7 +894,6 @@ impl ProviderFactory for SchemaFixtureFactory {
     fn schema_witness(&self) -> carina_core::schema::ValidatedProviderSchemaWitness {
         carina_core::schema::ValidatedProviderSchemaWitness::new(
             self.schemas(),
-            Default::default(),
             Default::default(),
             Vec::new(),
         )

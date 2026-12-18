@@ -99,9 +99,6 @@ pub enum SchemaDecodeError {
         schema_issue_location: Option<Box<SchemaValidationIssueLocation>>,
         source: Option<Box<dyn Error + Send + Sync>>,
     },
-    DuplicateReferenceForm {
-        identity: TypeIdentity,
-    },
     InvalidProviderSchema(crate::schema::ProviderSchemaValidationError),
 }
 
@@ -246,7 +243,7 @@ impl SchemaDecodeError {
             } => {
                 attribute_path.insert(0, name.into());
             }
-            Self::DuplicateReferenceForm { identity: _ } | Self::InvalidProviderSchema(_) => {}
+            Self::InvalidProviderSchema(_error) => {}
         }
         self
     }
@@ -269,7 +266,7 @@ impl SchemaDecodeError {
                     path.into(),
                 )));
             }
-            Self::DuplicateReferenceForm { identity: _ } | Self::InvalidProviderSchema(_) => {}
+            Self::InvalidProviderSchema(_error) => {}
         }
         self
     }
@@ -283,7 +280,7 @@ impl SchemaDecodeError {
                 schema_issue_location: _schema_issue_location,
                 source: _source,
             } => *current = Some(resource_type.into()),
-            Self::DuplicateReferenceForm { identity: _ } | Self::InvalidProviderSchema(_) => {}
+            Self::InvalidProviderSchema(_error) => {}
         }
         self
     }
@@ -347,13 +344,6 @@ impl fmt::Display for SchemaDecodeError {
                     )?;
                 }
             }
-            Self::DuplicateReferenceForm { identity } => {
-                write!(
-                    formatter,
-                    "duplicate reference form identity `{}`",
-                    DiagnosticText::new(identity.to_string())
-                )?;
-            }
             Self::InvalidProviderSchema(error) => error.fmt(formatter)?,
         }
         Ok(())
@@ -372,7 +362,6 @@ impl Error for SchemaDecodeError {
             } => source
                 .as_deref()
                 .map(|source| source as &(dyn Error + 'static)),
-            Self::DuplicateReferenceForm { identity: _ } => None,
             Self::InvalidProviderSchema(_error) => None,
         }
     }
@@ -744,32 +733,16 @@ pub fn provider_schema_to_protocol(
         resources,
         functions,
         config: _config_exported_separately,
-        reference_forms,
         assignability_edges,
         assignability_closure: _derived_closure,
     } = witness.parts();
     let resources = resource_schemas_to_protocol(resources)?;
-    let reference_forms = reference_forms
-        .iter()
-        .map(|(identity, form)| {
-            let form = match form {
-                protocol::ReferenceForm::Template { long } => {
-                    protocol::ReferenceForm::Template { long: long.clone() }
-                }
-            };
-            protocol::ReferenceFormDeclaration {
-                identity: type_identity_to_protocol(identity),
-                form,
-            }
-        })
-        .collect();
     Ok(protocol::ProviderSchemaEnvelope {
         resources,
         functions: functions
             .iter()
             .map(function_to_protocol)
             .collect::<Result<_, _>>()?,
-        reference_forms,
         assignability_edges: assignability_edges
             .iter()
             .map(assignability_edge_to_protocol)
@@ -805,7 +778,7 @@ fn protocol_to_assignability_edge(
 }
 
 /// Decode the version-23 provider-schema envelope and jointly admit resource,
-/// config, reference-form, and assignability declarations.
+/// config, function, and assignability declarations.
 pub fn protocol_to_provider_schema_witness(
     envelope: &protocol::ProviderSchemaEnvelope,
     config: ValidatedConfigSchema,
@@ -813,23 +786,9 @@ pub fn protocol_to_provider_schema_witness(
     let protocol::ProviderSchemaEnvelope {
         resources,
         functions,
-        reference_forms,
         assignability_edges,
     } = envelope;
     let resources = protocol_to_resource_schemas(resources)?;
-    let mut forms = crate::schema::ReferenceForms::new();
-    for declaration in reference_forms {
-        let protocol::ReferenceFormDeclaration { identity, form } = declaration;
-        let identity = protocol_to_type_identity(identity);
-        let form = match form {
-            protocol::ReferenceForm::Template { long } => {
-                protocol::ReferenceForm::Template { long: long.clone() }
-            }
-        };
-        if forms.insert(identity.clone(), form).is_some() {
-            return Err(SchemaDecodeError::DuplicateReferenceForm { identity });
-        }
-    }
     let edges = assignability_edges
         .iter()
         .map(protocol_to_assignability_edge)
@@ -838,7 +797,7 @@ pub fn protocol_to_provider_schema_witness(
         .iter()
         .map(protocol_to_function)
         .collect::<Result<_, _>>()?;
-    ValidatedProviderSchemaWitness::new_with_functions(resources, config, forms, edges, functions)
+    ValidatedProviderSchemaWitness::new_with_functions(resources, config, edges, functions)
         .map_err(SchemaDecodeError::InvalidProviderSchema)
 }
 
@@ -3167,7 +3126,7 @@ mod tests {
 
     #[test]
     fn provider_text_invalid_provider_schema_child_is_rendered_once() {
-        let child = crate::schema::ProviderSchemaValidationError::DanglingReferenceForm {
+        let child = crate::schema::ProviderSchemaValidationError::DanglingAssignabilityEndpoint {
             identity: crate::schema::TypeIdentity::bare("missing\x1b[2J"),
         };
         let error = super::SchemaDecodeError::InvalidProviderSchema(child);
@@ -3485,10 +3444,7 @@ mod tests {
     use super::*;
     use crate::provider::{ProviderDirectiveSchema, ProviderDirectives, UpdatePatch};
     use crate::resource::{ModuleSource, PreventDestroy, ProviderResource, RedactedSecretHash};
-    use crate::schema::{
-        CompletionValue, ProviderSchemaValidationError, ReferenceForm, ReferenceForms,
-        ReferenceTemplate, ValidatedProviderSchemaWitness, ValidatorType,
-    };
+    use crate::schema::{CompletionValue, ValidatorType};
 
     #[test]
     fn map_length_round_trip_through_protocol_json() {
@@ -3591,22 +3547,9 @@ mod tests {
         }
     }
 
-    fn reference_identity(kind: &str) -> TypeIdentity {
-        TypeIdentity::new(Some("aws"), ["lambda", "Function"], kind)
-    }
-
     fn absolute_binding(binding: &str) -> crate::resource::AbsoluteBindingAddress {
         crate::resource::RootScope::new()
             .resolve(crate::resource::RelativeBindingName::new(binding))
-    }
-
-    fn reference_form() -> ReferenceForm {
-        ReferenceForm::Template {
-            long: ReferenceTemplate::new(
-                "arn:{partition}:lambda:{region}:{account}:function:{name}",
-            )
-            .unwrap(),
-        }
     }
 
     #[test]
@@ -3652,217 +3595,6 @@ mod tests {
                     .is_err()
             );
         }
-    }
-
-    fn schema_with_identified_type(
-        identity: &TypeIdentity,
-        attribute_type: DraftAttributeType,
-    ) -> ValidatedResourceSchema {
-        PatternResourceSchema::new("aws.lambda.Function")
-            .attribute(PatternAttributeSchema::optional("function", attribute_type).build())
-            .validate()
-            .unwrap_or_else(|error| panic!("fixture for {identity} must validate: {error}"))
-    }
-
-    fn protocol_identity(identity: &TypeIdentity) -> String {
-        identity.to_string()
-    }
-
-    fn envelope_with_form(
-        identity: &TypeIdentity,
-        schema: Option<ValidatedResourceSchema>,
-    ) -> protocol::ProviderSchemaEnvelope {
-        protocol::ProviderSchemaEnvelope {
-            functions: vec![],
-            resources: schema
-                .iter()
-                .map(resource_schema_to_protocol)
-                .collect::<Result<Vec<_>, _>>()
-                .unwrap(),
-            reference_forms: vec![protocol::ReferenceFormDeclaration {
-                identity: protocol_identity(identity),
-                form: reference_form(),
-            }],
-            assignability_edges: Vec::new(),
-        }
-    }
-
-    #[test]
-    fn provider_schema_envelope_round_trips_the_aggregate_witness() {
-        let first = reference_identity("Alias");
-        let second = reference_identity("Name");
-        let schema = PatternResourceSchema::new("aws.lambda.Function")
-            .attribute(
-                PatternAttributeSchema::optional(
-                    "alias",
-                    PatternAttributeType::refined_string(Some(first.clone()), None, None, None),
-                )
-                .build(),
-            )
-            .attribute(
-                PatternAttributeSchema::optional(
-                    "name",
-                    PatternAttributeType::refined_string(Some(second.clone()), None, None, None),
-                )
-                .build(),
-            )
-            .validate()
-            .unwrap();
-        let forms = ReferenceForms::from([
-            (second.clone(), reference_form()),
-            (first.clone(), reference_form()),
-        ]);
-        let config = ValidatedConfigSchema::default();
-        let witness =
-            ValidatedProviderSchemaWitness::new(vec![schema], config.clone(), forms, Vec::new())
-                .expect("refined String forms must be admitted");
-
-        let wire = provider_schema_to_protocol(&witness).expect("witness must encode");
-        assert_eq!(
-            wire.reference_forms
-                .iter()
-                .map(|record| record.identity.as_str())
-                .collect::<Vec<_>>(),
-            ["aws.lambda.Function.Alias", "aws.lambda.Function.Name"],
-            "BTreeMap order is the wire order",
-        );
-        let json = serde_json::to_string(&wire).expect("envelope must serialize");
-        let decoded_wire: protocol::ProviderSchemaEnvelope =
-            serde_json::from_str(&json).expect("envelope must deserialize");
-        let decoded = protocol_to_provider_schema_witness(&decoded_wire, config)
-            .expect("envelope must regain its aggregate witness");
-
-        assert_eq!(decoded.resources().len(), 1);
-        assert_eq!(decoded.reference_forms().len(), 2);
-        assert_eq!(
-            decoded.reference_forms().get(&first),
-            Some(&reference_form())
-        );
-        assert_eq!(
-            decoded.reference_forms().get(&second),
-            Some(&reference_form())
-        );
-    }
-
-    #[test]
-    fn provider_schema_envelope_decodes_form_and_attribute_identities_identically() {
-        let identity = TypeIdentity::new(None::<String>, ["shared"], "Name");
-        let schema = schema_with_identified_type(
-            &identity,
-            PatternAttributeType::refined_string(Some(identity.clone()), None, None, None),
-        );
-        let witness = ValidatedProviderSchemaWitness::new(
-            vec![schema],
-            ValidatedConfigSchema::default(),
-            ReferenceForms::from([(identity.clone(), reference_form())]),
-            Vec::new(),
-        )
-        .expect("the SDK-side aggregate identity is internally consistent");
-
-        let wire = provider_schema_to_protocol(&witness).expect("witness must encode");
-        let decoded = protocol_to_provider_schema_witness(&wire, ValidatedConfigSchema::default())
-            .expect("forms and attributes must take the same lossy dotted identity path");
-        let decoded_identity = TypeIdentity::from_dotted(&identity.to_string());
-
-        assert_eq!(
-            decoded.reference_forms().get(&decoded_identity),
-            Some(&reference_form())
-        );
-    }
-
-    #[test]
-    fn provider_schema_decode_rejects_duplicate_reference_form_identities() {
-        let identity = reference_identity("Name");
-        let schema = schema_with_identified_type(
-            &identity,
-            PatternAttributeType::refined_string(Some(identity.clone()), None, None, None),
-        );
-        let mut wire = envelope_with_form(&identity, Some(schema));
-        wire.reference_forms.push(wire.reference_forms[0].clone());
-
-        assert!(matches!(
-            protocol_to_provider_schema_witness(&wire, ValidatedConfigSchema::default()),
-            Err(SchemaDecodeError::DuplicateReferenceForm { identity: actual })
-                if actual == identity
-        ));
-    }
-
-    #[test]
-    fn provider_schema_decode_rejects_dangling_reference_form_identities() {
-        let identity = reference_identity("Name");
-        let wire = envelope_with_form(&identity, None);
-
-        assert!(matches!(
-            protocol_to_provider_schema_witness(&wire, ValidatedConfigSchema::default()),
-            Err(SchemaDecodeError::InvalidProviderSchema(
-                ProviderSchemaValidationError::DanglingReferenceForm { identity: actual }
-            )) if actual == identity
-        ));
-    }
-
-    #[test]
-    fn provider_schema_decode_accepts_a_form_declared_by_provider_config() {
-        let identity = reference_identity("Endpoint");
-        let config = ValidatedConfigSchema::validate(BTreeMap::from([(
-            "endpoint".to_string(),
-            PatternAttributeType::refined_string(Some(identity.clone()), None, None, None),
-        )]))
-        .expect("config fixture must validate");
-        let wire = envelope_with_form(&identity, None);
-
-        let decoded = protocol_to_provider_schema_witness(&wire, config)
-            .expect("config identities belong to the same aggregate witness");
-
-        assert_eq!(
-            decoded.reference_forms().get(&identity),
-            Some(&reference_form())
-        );
-    }
-
-    #[test]
-    fn provider_schema_decode_rejects_int_reference_form_identities() {
-        let identity = reference_identity("Count");
-        let schema = schema_with_identified_type(
-            &identity,
-            PatternAttributeType::refined_int(Some(identity.clone()), None),
-        );
-        let wire = envelope_with_form(&identity, Some(schema));
-
-        assert!(matches!(
-            protocol_to_provider_schema_witness(&wire, ValidatedConfigSchema::default()),
-            Err(SchemaDecodeError::InvalidProviderSchema(
-                ProviderSchemaValidationError::NonStringReferenceForm {
-                    identity: actual,
-                    declaration: crate::schema::IdentifiedDeclarationKind::Int,
-                }
-            )) if actual == identity
-        ));
-    }
-
-    #[test]
-    fn provider_schema_decode_rejects_enum_reference_form_identities() {
-        let identity = reference_identity("Mode");
-        let schema = schema_with_identified_type(
-            &identity,
-            PatternAttributeType::enum_(
-                identity.clone(),
-                Some(vec!["enabled".to_string()]),
-                Vec::new(),
-                None,
-                None,
-            ),
-        );
-        let wire = envelope_with_form(&identity, Some(schema));
-
-        assert!(matches!(
-            protocol_to_provider_schema_witness(&wire, ValidatedConfigSchema::default()),
-            Err(SchemaDecodeError::InvalidProviderSchema(
-                ProviderSchemaValidationError::NonStringReferenceForm {
-                    identity: actual,
-                    declaration: crate::schema::IdentifiedDeclarationKind::Enum,
-                }
-            )) if actual == identity
-        ));
     }
 
     #[test]

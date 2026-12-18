@@ -368,7 +368,7 @@ struct DestroyCandidate<'a> {
 struct CreateCandidate<'schema> {
     id: ResolvedResourceId,
     schema: &'schema ValidatedResourceSchema,
-    comparison: carina_core::differ::ComparisonSchema<'schema>,
+    comparison: carina_core::differ::ComparisonSchema,
     create_only_values: DesiredCreateOnlyValues,
 }
 

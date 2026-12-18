@@ -97,7 +97,6 @@ impl ProviderFactory for RuntimeEdgeFactory {
         ValidatedProviderSchemaWitness::new(
             self.schemas(),
             Default::default(),
-            Default::default(),
             edges.assignability_edges().to_vec(),
         )
         .unwrap()
@@ -113,11 +112,10 @@ impl ProviderFactory for RuntimeEdgeFactory {
     fn create_provider(
         &self,
         _: &carina_core::provider::ProviderSession,
-        _: carina_core::provider::InitializeOutcomeMint,
     ) -> BoxFuture<'_, ProviderResult<carina_core::provider::ProviderInitialization>> {
         Box::pin(async {
             Ok(
-                carina_core::provider::InitializeOutcome::unavailable().with_provider(Box::new(
+                carina_core::provider::InitializeOutcome::new().with_provider(Box::new(
                     OutputMock {
                         output: Value::Concrete(ConcreteValue::String("good-value".into())),
                         creates: Mutex::new(Vec::new()),
@@ -267,13 +265,7 @@ impl ProviderFactory for ForwardFactory {
         ]
     }
     fn schema_witness(&self) -> ValidatedProviderSchemaWitness {
-        ValidatedProviderSchemaWitness::new(
-            self.schemas(),
-            Default::default(),
-            Default::default(),
-            Vec::new(),
-        )
-        .unwrap()
+        ValidatedProviderSchemaWitness::new(self.schemas(), Default::default(), Vec::new()).unwrap()
     }
 
     fn validate_config(
@@ -286,7 +278,6 @@ impl ProviderFactory for ForwardFactory {
     fn create_provider(
         &self,
         _: &carina_core::provider::ProviderSession,
-        _: carina_core::provider::InitializeOutcomeMint,
     ) -> BoxFuture<'_, ProviderResult<carina_core::provider::ProviderInitialization>> {
         Box::pin(async { unreachable!("validation only") })
     }

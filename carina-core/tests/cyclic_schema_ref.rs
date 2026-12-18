@@ -203,7 +203,6 @@ fn differ_treats_equal_cyclic_values_as_unchanged() {
                 .expect("comparison owner schema is valid"),
         ],
         ValidatedConfigSchema::default(),
-        Default::default(),
         Vec::new(),
     )
     .expect("comparison owner witness is valid");
@@ -270,7 +269,6 @@ fn differ_surfaces_a_real_change_inside_a_cyclic_value() {
                 .expect("comparison owner schema is valid"),
         ],
         ValidatedConfigSchema::default(),
-        Default::default(),
         Vec::new(),
     )
     .expect("comparison owner witness is valid");
@@ -350,7 +348,6 @@ fn resource_schema_validate_routes_ref_through_defs() {
     let witness = ValidatedProviderSchemaWitness::new(
         vec![schema],
         ValidatedConfigSchema::default(),
-        Default::default(),
         Vec::new(),
     )
     .expect("cyclic schema provider witness is valid");

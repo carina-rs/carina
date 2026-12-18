@@ -537,7 +537,7 @@ where
     )?;
     let raw_provider_configs = resolved_provider_configs.as_provider_configs();
     // Fixture planning still follows the production comparison path: every
-    // resource route has an initialized provider and an explicit scope.
+    // resource route has an initialized provider.
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(1)
         .enable_all()
@@ -1126,7 +1126,6 @@ impl ProviderFactory for FixtureProviderConfigFactory {
     fn create_provider(
         &self,
         _config: &carina_core::provider::ProviderSession,
-        _initialize_outcome: carina_core::provider::InitializeOutcomeMint,
     ) -> BoxFuture<'_, carina_core::provider::ProviderResult<ProviderInitialization>> {
         Box::pin(async { unreachable!("plan fixture does not instantiate providers") })
     }
@@ -1135,7 +1134,6 @@ impl ProviderFactory for FixtureProviderConfigFactory {
         carina_core::schema::ValidatedProviderSchemaWitness::new(
             self.schemas(),
             fixture_region_attribute_types(self.provider),
-            Default::default(),
             Vec::new(),
         )
         .unwrap()
@@ -1176,7 +1174,6 @@ impl ProviderFactory for ResolvedValueConstraintFixtureFactory {
     fn create_provider(
         &self,
         _config: &carina_core::provider::ProviderSession,
-        _initialize_outcome: carina_core::provider::InitializeOutcomeMint,
     ) -> BoxFuture<'_, carina_core::provider::ProviderResult<ProviderInitialization>> {
         Box::pin(async { unreachable!("plan fixture does not instantiate providers") })
     }
@@ -1184,7 +1181,6 @@ impl ProviderFactory for ResolvedValueConstraintFixtureFactory {
     fn schema_witness(&self) -> carina_core::schema::ValidatedProviderSchemaWitness {
         carina_core::schema::ValidatedProviderSchemaWitness::new(
             self.schemas(),
-            Default::default(),
             Default::default(),
             Vec::new(),
         )
@@ -1247,7 +1243,6 @@ impl ProviderFactory for BestFirstPairingFixtureFactory {
     fn create_provider(
         &self,
         _config: &carina_core::provider::ProviderSession,
-        _initialize_outcome: carina_core::provider::InitializeOutcomeMint,
     ) -> BoxFuture<'_, carina_core::provider::ProviderResult<ProviderInitialization>> {
         Box::pin(async { unreachable!("plan fixture does not instantiate providers") })
     }
@@ -1256,7 +1251,6 @@ impl ProviderFactory for BestFirstPairingFixtureFactory {
         carina_core::schema::ValidatedProviderSchemaWitness::new(
             self.schemas(),
             fixture_region_attribute_types(self.name()),
-            Default::default(),
             Vec::new(),
         )
         .unwrap()
@@ -1323,7 +1317,6 @@ impl ProviderFactory for ReplaceCreateOnlyFixtureFactory {
     fn create_provider(
         &self,
         _config: &carina_core::provider::ProviderSession,
-        _initialize_outcome: carina_core::provider::InitializeOutcomeMint,
     ) -> BoxFuture<'_, carina_core::provider::ProviderResult<ProviderInitialization>> {
         Box::pin(async { unreachable!("plan fixture does not instantiate providers") })
     }
@@ -1331,7 +1324,6 @@ impl ProviderFactory for ReplaceCreateOnlyFixtureFactory {
     fn schema_witness(&self) -> carina_core::schema::ValidatedProviderSchemaWitness {
         carina_core::schema::ValidatedProviderSchemaWitness::new(
             self.schemas(),
-            Default::default(),
             Default::default(),
             Vec::new(),
         )
@@ -1392,7 +1384,6 @@ impl ProviderFactory for PlanImageFixtureFactory {
     fn create_provider(
         &self,
         _config: &carina_core::provider::ProviderSession,
-        _initialize_outcome: carina_core::provider::InitializeOutcomeMint,
     ) -> BoxFuture<'_, carina_core::provider::ProviderResult<ProviderInitialization>> {
         Box::pin(async { unreachable!("plan fixture does not instantiate providers") })
     }
@@ -1400,7 +1391,6 @@ impl ProviderFactory for PlanImageFixtureFactory {
     fn schema_witness(&self) -> carina_core::schema::ValidatedProviderSchemaWitness {
         carina_core::schema::ValidatedProviderSchemaWitness::new(
             self.schemas(),
-            Default::default(),
             Default::default(),
             Vec::new(),
         )
@@ -1451,7 +1441,6 @@ impl ProviderFactory for MovedClaimsPrecedeHeuristicsFixtureFactory {
     fn create_provider(
         &self,
         _config: &carina_core::provider::ProviderSession,
-        _initialize_outcome: carina_core::provider::InitializeOutcomeMint,
     ) -> BoxFuture<'_, carina_core::provider::ProviderResult<ProviderInitialization>> {
         Box::pin(async { unreachable!("plan fixture does not instantiate providers") })
     }
@@ -1460,7 +1449,6 @@ impl ProviderFactory for MovedClaimsPrecedeHeuristicsFixtureFactory {
         carina_core::schema::ValidatedProviderSchemaWitness::new(
             self.schemas(),
             fixture_region_attribute_types(self.name()),
-            Default::default(),
             Vec::new(),
         )
         .unwrap()
@@ -1509,7 +1497,6 @@ impl ProviderFactory for EnumDisplayFixtureFactory {
     fn create_provider(
         &self,
         _config: &carina_core::provider::ProviderSession,
-        _initialize_outcome: carina_core::provider::InitializeOutcomeMint,
     ) -> BoxFuture<'_, carina_core::provider::ProviderResult<ProviderInitialization>> {
         Box::pin(async { unreachable!("plan fixture does not instantiate providers") })
     }
@@ -1518,7 +1505,6 @@ impl ProviderFactory for EnumDisplayFixtureFactory {
         carina_core::schema::ValidatedProviderSchemaWitness::new(
             self.schemas(),
             fixture_region_attribute_types(self.name()),
-            Default::default(),
             Vec::new(),
         )
         .unwrap()
@@ -1575,7 +1561,6 @@ impl ProviderFactory for DynamicEnumFixtureFactory {
     fn create_provider(
         &self,
         _config: &carina_core::provider::ProviderSession,
-        _initialize_outcome: carina_core::provider::InitializeOutcomeMint,
     ) -> BoxFuture<'_, carina_core::provider::ProviderResult<ProviderInitialization>> {
         Box::pin(async { unreachable!("plan fixture does not instantiate providers") })
     }
@@ -1583,7 +1568,6 @@ impl ProviderFactory for DynamicEnumFixtureFactory {
     fn schema_witness(&self) -> carina_core::schema::ValidatedProviderSchemaWitness {
         carina_core::schema::ValidatedProviderSchemaWitness::new(
             self.schemas(),
-            Default::default(),
             Default::default(),
             Vec::new(),
         )
@@ -1629,7 +1613,6 @@ impl ProviderFactory for Route53HostedZoneFixtureFactory {
     fn create_provider(
         &self,
         _config: &carina_core::provider::ProviderSession,
-        _initialize_outcome: carina_core::provider::InitializeOutcomeMint,
     ) -> BoxFuture<'_, carina_core::provider::ProviderResult<ProviderInitialization>> {
         Box::pin(async { unreachable!("plan fixture does not instantiate providers") })
     }
@@ -1637,7 +1620,6 @@ impl ProviderFactory for Route53HostedZoneFixtureFactory {
     fn schema_witness(&self) -> carina_core::schema::ValidatedProviderSchemaWitness {
         carina_core::schema::ValidatedProviderSchemaWitness::new(
             self.schemas(),
-            Default::default(),
             Default::default(),
             Vec::new(),
         )

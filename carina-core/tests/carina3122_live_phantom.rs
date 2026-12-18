@@ -130,7 +130,6 @@ fn carina3122_live_distribution_readback_defaults_are_projected_away() {
                 .expect("comparison owner schema is valid"),
         ],
         ValidatedConfigSchema::default(),
-        Default::default(),
         Vec::new(),
     )
     .expect("comparison owner witness is valid");

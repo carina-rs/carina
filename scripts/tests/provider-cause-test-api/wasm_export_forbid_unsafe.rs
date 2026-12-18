@@ -5,8 +5,7 @@ use carina_plugin_sdk::types::*;
 use carina_plugin_sdk::{
     CarinaProvider, CreateAttempt, CreateStep, CreateVerdict, DeleteOutcome, Never, Pending,
     PendingDelete, Poll, PollRequest, PollVerdict, Resume, ResumeStep, ResumeVerdict,
-    UpdateOutcome,
-};
+    UpdateOutcome};
 use std::collections::BTreeMap;
 
 #[derive(Default)]
@@ -28,9 +27,6 @@ impl CarinaProvider for SafeProvider {
     fn schemas(&self) -> Vec<ValidatedResourceSchema> {
         Vec::new()
     }
-    fn reference_forms(&self) -> carina_plugin_sdk::core::schema::ReferenceForms {
-        BTreeMap::new()
-    }
     fn assignability_edges(&self) -> Vec<carina_plugin_sdk::core::schema::AssignabilityEdge> {
         Vec::new()
     }
@@ -40,8 +36,8 @@ impl CarinaProvider for SafeProvider {
     fn validate_config(&self, _: &BTreeMap<String, Value>) -> Result<(), ProviderError> {
         Ok(())
     }
-    fn initialize(&mut self, _: &BTreeMap<String, Value>) -> Result<ReferenceScope, ProviderError> {
-        Ok(ReferenceScope::Unavailable)
+    fn initialize(&mut self, _: &BTreeMap<String, Value>) -> Result<(), ProviderError> {
+        Ok(())
     }
     fn read(
         &self,

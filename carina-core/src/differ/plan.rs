@@ -969,7 +969,7 @@ pub fn create_plan(
 }
 
 /// Test-only entry point for focused provider fixtures that do not model an
-/// initialized provider instance. Comparisons use an unavailable scope.
+/// initialized provider instance. Comparison routes are admitted from fixture resources.
 #[cfg(any(test, feature = "test-utils"))]
 #[doc(hidden)]
 #[allow(clippy::too_many_arguments)]

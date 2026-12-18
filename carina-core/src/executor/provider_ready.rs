@@ -1900,7 +1900,6 @@ mod provider_config_tests {
         fn create_provider(
             &self,
             _config: &crate::provider::ProviderSession,
-            _initialize_outcome: crate::provider::InitializeOutcomeMint,
         ) -> BoxFuture<'_, ProviderResult<crate::provider::ProviderInitialization>> {
             unreachable!("config preparation tests do not create providers")
         }
@@ -1923,7 +1922,6 @@ mod provider_config_tests {
                     ),
                 )]))
                 .expect("test provider config schema must be valid"),
-                Default::default(),
                 Vec::new(),
             )
             .unwrap()
@@ -3294,7 +3292,6 @@ mod provider_config_tests {
         fn create_provider(
             &self,
             _config: &crate::provider::ProviderSession,
-            _initialize_outcome: crate::provider::InitializeOutcomeMint,
         ) -> BoxFuture<'_, ProviderResult<crate::provider::ProviderInitialization>> {
             unreachable!("routing tests do not create providers")
         }
@@ -3303,7 +3300,6 @@ mod provider_config_tests {
             crate::schema::ValidatedProviderSchemaWitness::new(
                 self.schemas(),
                 crate::schema::ValidatedConfigSchema::default(),
-                Default::default(),
                 Vec::new(),
             )
             .unwrap()
@@ -4178,7 +4174,6 @@ mod provider_config_tests {
         fn create_provider(
             &self,
             _config: &crate::provider::ProviderSession,
-            _initialize_outcome: crate::provider::InitializeOutcomeMint,
         ) -> BoxFuture<'_, ProviderResult<crate::provider::ProviderInitialization>> {
             unreachable!("config preparation tests do not create providers")
         }
@@ -4200,7 +4195,6 @@ mod provider_config_tests {
                     ),
                 )]))
                 .expect("test provider config schema must be valid"),
-                Default::default(),
                 Vec::new(),
             )
             .unwrap()
@@ -4302,7 +4296,6 @@ mod provider_config_tests {
         fn create_provider(
             &self,
             _config: &crate::provider::ProviderSession,
-            _initialize_outcome: crate::provider::InitializeOutcomeMint,
         ) -> BoxFuture<'_, ProviderResult<crate::provider::ProviderInitialization>> {
             unreachable!("config preparation tests do not create providers")
         }
@@ -4323,7 +4316,6 @@ mod provider_config_tests {
                     ),
                 )]))
                 .expect("test provider config schema must be valid"),
-                Default::default(),
                 Vec::new(),
             )
             .unwrap()
@@ -4425,7 +4417,6 @@ mod provider_config_tests {
             fn create_provider(
                 &self,
                 _config: &crate::provider::ProviderSession,
-                _initialize_outcome: crate::provider::InitializeOutcomeMint,
             ) -> BoxFuture<'_, ProviderResult<crate::provider::ProviderInitialization>>
             {
                 unreachable!("config preparation tests do not create providers")
@@ -4439,7 +4430,6 @@ mod provider_config_tests {
                         PatternAttributeType::string(),
                     )]))
                     .expect("test provider config schema must be valid"),
-                    Default::default(),
                     Vec::new(),
                 )
                 .unwrap()

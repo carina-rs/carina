@@ -799,7 +799,6 @@ pub fn builtin_schema_witness() -> ValidatedProviderSchemaWitness {
     ValidatedProviderSchemaWitness::new_with_functions(
         builtin_schemas(),
         ValidatedConfigSchema::default(),
-        Default::default(),
         Vec::new(),
         function_declarations(),
     )
@@ -868,13 +867,11 @@ impl carina_core::provider::ProviderFactory for ConfiguredBuiltinMock {
     fn create_provider(
         &self,
         session: &carina_core::provider::ProviderSession,
-        _: carina_core::provider::InitializeOutcomeMint,
     ) -> BoxFuture<'_, ProviderResult<carina_core::provider::ProviderInitialization>> {
         let mut provider = self.create_provider();
         provider.function_instance = session.binding().unwrap_or("mock").to_owned();
         Box::pin(async move {
-            Ok(carina_core::provider::InitializeOutcome::unavailable()
-                .with_provider(Box::new(provider)))
+            Ok(carina_core::provider::InitializeOutcome::new().with_provider(Box::new(provider)))
         })
     }
 }
@@ -910,7 +907,6 @@ impl carina_core::provider::ProviderFactory for MockNormalizer {
     fn create_provider(
         &self,
         _: &carina_core::provider::ProviderSession,
-        _: carina_core::provider::InitializeOutcomeMint,
     ) -> BoxFuture<'_, ProviderResult<carina_core::provider::ProviderInitialization>> {
         Box::pin(async {
             Err(ProviderError::internal(
@@ -921,7 +917,6 @@ impl carina_core::provider::ProviderFactory for MockNormalizer {
     fn create_normalizer(
         &self,
         _: &carina_core::provider::ProviderSession,
-        _: carina_core::provider::InitializeOutcomeMint,
     ) -> BoxFuture<'_, ProviderResult<Box<dyn ProviderNormalizer>>> {
         let normalizer = self.clone();
         Box::pin(async move { Ok(Box::new(normalizer) as Box<dyn ProviderNormalizer>) })
@@ -2387,7 +2382,6 @@ mod tests {
         );
         let witness = builtin_schema_witness();
         assert_eq!(witness.resources().len(), schemas.len());
-        assert!(witness.reference_forms().is_empty());
     }
 
     #[test]

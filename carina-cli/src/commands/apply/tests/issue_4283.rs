@@ -35,25 +35,24 @@ impl ProviderFactory for Factory {
     fn create_provider(
         &self,
         _: &carina_core::provider::ProviderSession,
-        _: carina_core::provider::InitializeOutcomeMint,
     ) -> BoxFuture<'_, ProviderResult<carina_core::provider::ProviderInitialization>> {
         let cloud = self.0.clone();
         Box::pin(async move {
-            Ok(carina_core::provider::InitializeOutcome::unavailable()
-                .with_provider(Box::new(Mock(cloud))))
+            Ok(
+                carina_core::provider::InitializeOutcome::new()
+                    .with_provider(Box::new(Mock(cloud))),
+            )
         })
     }
     fn create_normalizer(
         &self,
         _: &carina_core::provider::ProviderSession,
-        _: carina_core::provider::InitializeOutcomeMint,
     ) -> BoxFuture<'_, ProviderResult<Box<dyn ProviderNormalizer>>> {
         Box::pin(async { Ok(Box::new(NoopNormalizer) as Box<dyn ProviderNormalizer>) })
     }
     fn schema_witness(&self) -> carina_core::schema::ValidatedProviderSchemaWitness {
         carina_core::schema::ValidatedProviderSchemaWitness::new(
             self.schemas(),
-            Default::default(),
             Default::default(),
             Vec::new(),
         )

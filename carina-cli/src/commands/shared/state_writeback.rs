@@ -2651,16 +2651,13 @@ mod apply_state_save_tests {
         let mut provider = ProviderRouter::new();
         provider.add_provider(
             "mock".to_string(),
-            crate::provider_text_fixtures::initialized_with_scope(
-                Box::new(
-                    carina_provider_mock::ConfiguredBuiltinMock::new(
-                        carina_provider_mock::MockBehavior::default(),
-                        carina_provider_mock::MockScope::memory(),
-                    )
-                    .create_provider(),
-                ),
-                carina_core::provider::ReferenceScope::Unavailable,
-            ),
+            crate::provider_text_fixtures::initialized(Box::new(
+                carina_provider_mock::ConfiguredBuiltinMock::new(
+                    carina_provider_mock::MockBehavior::default(),
+                    carina_provider_mock::MockScope::memory(),
+                )
+                .create_provider(),
+            )),
         );
 
         let result = ApplyStateSaveInputs::new(
@@ -2726,10 +2723,9 @@ mod apply_state_save_tests {
         let mut provider = ProviderRouter::new();
         provider.add_provider(
             "mock".into(),
-            crate::provider_text_fixtures::initialized_with_scope(
-                Box::new(runtime.builtin_mock().unwrap().create_provider()),
-                carina_core::provider::ReferenceScope::Unavailable,
-            ),
+            crate::provider_text_fixtures::initialized(Box::new(
+                runtime.builtin_mock().unwrap().create_provider(),
+            )),
         );
         let rules = |key: &str, default: bool| {
             let mut fields = indexmap::IndexMap::from([(

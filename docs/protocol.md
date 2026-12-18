@@ -58,6 +58,14 @@ the result is secret: arguments come from the configuration and are not
 registered, so they may appear in diagnostics. Errors must not contain the result
 or plaintext derived from it, and unknown names must return `invalid-input`.
 
+Protocol 30 also removes host-expanded reference templates: `initialize`
+returns `result<_, provider-error>` without `initialize-result` or
+`reference-scope`, the provider-schema envelope no longer carries
+`reference_forms`, and short and long reference forms are matched only through
+the provider's `resolve-references` export. Saved-plan format 55 no longer
+records provider reference scopes, and the schema fingerprint encoding is
+`carina-resource-schema-semantic-v14`.
+
 ## Version 29
 
 Each provider configuration attribute is a record with `attr_type` and a

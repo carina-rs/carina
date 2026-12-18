@@ -23,8 +23,7 @@ use carina_provider_protocol::CompletedOperation;
 pub use carina_provider_protocol::ReadBackEnd;
 use carina_provider_protocol::types as protocol_types;
 pub use carina_provider_protocol::types::{
-    AppliedIdentifier, CreateProgress, EmptyAppliedIdentifier, PendingToken, ReferenceScope,
-    ReferenceScopeError, ReferenceScopeField, ReferenceScopeValues, Sent,
+    AppliedIdentifier, CreateProgress, EmptyAppliedIdentifier, PendingToken, Sent,
 };
 pub use carina_provider_protocol::types::{
     ProviderError as WireProviderError, ProviderErrorKind as WireProviderErrorKind,
@@ -7641,14 +7640,9 @@ pub(crate) fn merge_default_tags_with_placeholders<S, D, P: crate::resource::Pla
     Ok(())
 }
 
-/// The opaque result of initializing one provider instance.
-///
-/// Native providers can state honestly that no reference scope is available.
-/// An available scope requires the one-shot mint that core passes into the
-/// factory initialization step.
-pub struct InitializeOutcome {
-    pub(crate) reference_scope: ReferenceScope,
-}
+/// The outcome of initializing one provider instance.
+#[derive(Default)]
+pub struct InitializeOutcome;
 
 /// Raw provider plus the opaque outcome of its initialization transition.
 pub struct ProviderInitialization {
@@ -7663,10 +7657,8 @@ impl ProviderInitialization {
 }
 
 impl InitializeOutcome {
-    pub fn unavailable() -> Self {
-        Self {
-            reference_scope: ReferenceScope::Unavailable,
-        }
+    pub fn new() -> Self {
+        Self
     }
 
     pub fn with_provider(self, provider: Box<dyn Provider>) -> ProviderInitialization {
@@ -7677,62 +7669,17 @@ impl InitializeOutcome {
     }
 }
 
-/// One-shot capability supplied only while the admitted construction owner
-/// initializes a provider or its normalizer. Its private field prevents callers from minting an available
-/// initialization outcome outside that transition.
-#[doc(hidden)]
-pub struct InitializeOutcomeMint {
-    _private: (),
-}
-
-impl InitializeOutcomeMint {
-    pub(crate) fn new() -> Self {
-        Self { _private: () }
-    }
-
-    pub fn available(
-        self,
-        partition: impl Into<String>,
-        region: impl Into<String>,
-        account: impl Into<String>,
-    ) -> Result<InitializeOutcome, ReferenceScopeError> {
-        ReferenceScope::available(partition, region, account)
-            .map(|reference_scope| InitializeOutcome { reference_scope })
-    }
-}
-
-/// A provider implementation paired with the outcome returned by that exact
-/// initialized instance.
-///
-/// The fields are private so a routed provider cannot exist without an
-/// explicit scope. Comparison contexts borrow this witness rather than a raw
-/// provider, which makes scope selection part of the type-level call path.
-///
-/// Downstream code cannot pair an arbitrary provider with an available scope:
-///
-/// ```compile_fail
-/// use carina_core::provider::{
-///     InitializeOutcomeMint, InitializedProvider, Provider,
-/// };
-///
-/// fn forge(provider: Box<dyn Provider>) -> InitializedProvider {
-///     let mint = InitializeOutcomeMint { _private: () };
-///     let outcome = mint.available("aws", "us-east-1", "123456789012");
-///     InitializedProvider::new(provider, outcome)
-/// }
-/// ```
+/// A provider implementation admitted after successful initialization.
 #[derive(Clone)]
 pub struct InitializedProvider {
     pub(crate) provider: Arc<ProviderBoundary<'static>>,
-    pub(crate) reference_scope: ReferenceScope,
 }
 
 impl InitializedProvider {
     #[cfg(any(test, feature = "test-utils"))]
-    pub(crate) fn for_test(provider: Box<dyn Provider>, reference_scope: ReferenceScope) -> Self {
+    pub(crate) fn for_test(provider: Box<dyn Provider>) -> Self {
         struct Factory {
             provider: std::sync::Mutex<Option<Box<dyn Provider>>>,
-            scope: ReferenceScope,
         }
         impl ProviderFactory for Factory {
             fn name(&self) -> &str {
@@ -7756,7 +7703,6 @@ impl InitializedProvider {
                 ValidatedProviderSchemaWitness::new(
                     Vec::new(),
                     ValidatedConfigSchema::default(),
-                    Default::default(),
                     Vec::new(),
                 )
                 .unwrap()
@@ -7764,19 +7710,14 @@ impl InitializedProvider {
             fn create_provider(
                 &self,
                 _: &crate::provider::ProviderSession,
-                _: InitializeOutcomeMint,
             ) -> BoxFuture<'_, ProviderResult<ProviderInitialization>> {
                 let provider = self.provider.lock().unwrap().take().unwrap();
-                let reference_scope = self.scope.clone();
-                Box::pin(async move {
-                    Ok(InitializeOutcome { reference_scope }.with_provider(provider))
-                })
+                Box::pin(async move { Ok(InitializeOutcome::new().with_provider(provider)) })
             }
         }
         futures::executor::block_on(ProviderBoundary::initialize_for_test(
             &Factory {
                 provider: std::sync::Mutex::new(Some(provider)),
-                scope: reference_scope,
             },
             &ProviderPlan::state_only().test_session("", None, None),
         ))
@@ -7785,9 +7726,6 @@ impl InitializedProvider {
     pub fn into_boundary(self) -> ProviderBoundary<'static> {
         Arc::try_unwrap(self.provider)
             .unwrap_or_else(|_| unreachable!("initialized boundary is uniquely owned"))
-    }
-    pub fn reference_scope(&self) -> &ReferenceScope {
-        &self.reference_scope
     }
 
     pub fn provider(&self) -> &(dyn HostProvider + 'static) {
@@ -8148,7 +8086,7 @@ impl From<ComparisonResolutionError> for HostError {
 #[derive(Debug, Clone, Copy)]
 pub struct ResolvedComparison<'a> {
     owner_schema: crate::schema::OwnerBoundResourceSchema<'a>,
-    context: crate::differ::ComparisonSchema<'a>,
+    context: crate::differ::ComparisonSchema,
 }
 
 impl<'a> ResolvedComparison<'a> {
@@ -8156,7 +8094,7 @@ impl<'a> ResolvedComparison<'a> {
         self.owner_schema
     }
 
-    pub fn context(&self) -> &crate::differ::ComparisonSchema<'a> {
+    pub fn context(&self) -> &crate::differ::ComparisonSchema {
         &self.context
     }
 }
@@ -8176,19 +8114,15 @@ pub trait ResourceComparisonResolver {
 /// Comparison resolver for schema-only, provider-I/O-free workflows.
 ///
 /// Provider routes are admitted explicitly from the finalized resource set.
-/// Reference scope remains unavailable because obtaining account/region scope
-/// may require provider initialization; ordinary typed and transformed values
-/// still use the same production comparison implementation.
+/// Typed and transformed values use the production comparison implementation.
 pub struct MetadataComparisonResolver {
     routes: HashSet<ProviderInstanceKey>,
-    reference_scope: ReferenceScope,
 }
 
 impl MetadataComparisonResolver {
     pub fn new<'a>(ids: impl IntoIterator<Item = &'a ResourceId>) -> Self {
         Self {
             routes: ids.into_iter().map(ProviderInstanceKey::from).collect(),
-            reference_scope: ReferenceScope::Unavailable,
         }
     }
 }
@@ -8218,10 +8152,7 @@ impl ResourceComparisonResolver for MetadataComparisonResolver {
         }
         Ok(ResolvedComparison {
             owner_schema: schema,
-            context: crate::differ::ComparisonSchema::from_scope_and_forms(
-                &self.reference_scope,
-                schema.reference_forms(),
-            ),
+            context: crate::differ::ComparisonSchema::new(),
         })
     }
 }
@@ -8248,9 +8179,7 @@ impl From<&ResourceId> for ResolvedComparisonKey {
 struct ResolvedComparisonData {
     owner: crate::parser::SchemaTypeOwner,
     schema: ValidatedResourceSchema,
-    reference_forms: crate::schema::ReferenceForms,
     assignability_edges: Vec<crate::schema::AssignabilityEdge>,
-    scope: ReferenceScope,
 }
 
 /// Apply-start witness containing every comparison state writeback may need.
@@ -8275,15 +8204,11 @@ impl ResolvedComparisonTable {
         let owner_schema = crate::schema::OwnerBoundResourceSchema::new(
             &data.owner,
             &data.schema,
-            &data.reference_forms,
             &data.assignability_edges,
         );
         Ok(ResolvedComparison {
             owner_schema,
-            context: crate::differ::ComparisonSchema::from_scope_and_forms(
-                &data.scope,
-                &data.reference_forms,
-            ),
+            context: crate::differ::ComparisonSchema::new(),
         })
     }
 }
@@ -8291,27 +8216,14 @@ impl ResolvedComparisonTable {
 /// Build the complete schema/router pair used by comparison-focused tests.
 ///
 /// Every requested resource type receives an empty schema when the fixture did
-/// not declare one, and every provider route receives an unavailable-scope
-/// initialized provider. Tests therefore exercise the production comparison
+/// not declare one, and every provider route receives an initialized provider.
+/// Tests therefore exercise the production comparison
 /// resolver without duplicating schema admission or route setup.
 #[cfg(any(test, feature = "test-utils"))]
 #[doc(hidden)]
 pub fn comparison_fixture_for_test<'a>(
     registry: &SchemaRegistry,
     ids: impl IntoIterator<Item = &'a ResourceId>,
-) -> (SchemaRegistry, ProviderRouter) {
-    comparison_fixture_with_scope_for_test(registry, ids, ReferenceScope::Unavailable)
-}
-
-/// Build a comparison fixture with one explicit scope for every requested
-/// route. Reference-form tests use this to exercise the production resolver
-/// without constructing a dispatch-capable provider.
-#[cfg(any(test, feature = "test-utils"))]
-#[doc(hidden)]
-pub fn comparison_fixture_with_scope_for_test<'a>(
-    registry: &SchemaRegistry,
-    ids: impl IntoIterator<Item = &'a ResourceId>,
-    reference_scope: ReferenceScope,
 ) -> (SchemaRegistry, ProviderRouter) {
     let ids = ids.into_iter().cloned().collect::<Vec<_>>();
     let mut registry = registry.clone();
@@ -8345,10 +8257,7 @@ pub fn comparison_fixture_with_scope_for_test<'a>(
     for route in routes {
         router.add_provider_instance(
             route,
-            InitializedProvider::for_test(
-                Box::new(ComparisonFixtureProvider),
-                reference_scope.clone(),
-            ),
+            InitializedProvider::for_test(Box::new(ComparisonFixtureProvider)),
         );
     }
     (registry, router)
@@ -8531,12 +8440,9 @@ impl ProviderRouter {
             .map(InitializedProvider::provider)
     }
 
-    /// Return the exact scope of every initialized provider instance.
-    pub fn provider_scopes(&self) -> BTreeMap<ProviderInstanceKey, ReferenceScope> {
-        self.providers
-            .iter()
-            .map(|(key, provider)| (key.clone(), provider.reference_scope().clone()))
-            .collect()
+    /// Return the routes of every successfully initialized provider instance.
+    pub fn provider_instances(&self) -> BTreeSet<ProviderInstanceKey> {
+        self.providers.keys().cloned().collect()
     }
 
     /// Mint the comparison context for one resource and its owner-bound
@@ -8545,7 +8451,7 @@ impl ProviderRouter {
         &'a self,
         id: &ResourceId,
         schema: crate::schema::OwnerBoundResourceSchema<'a>,
-    ) -> HostResult<crate::differ::ComparisonSchema<'a>> {
+    ) -> HostResult<crate::differ::ComparisonSchema> {
         self.resolve_comparison(id, schema)
             .map(|resolved| resolved.context)
             .map_err(HostError::from)
@@ -8580,19 +8486,12 @@ impl ProviderRouter {
             let resolved = self.comparison_for(registry, id)?;
             let owner_schema = resolved.owner_schema();
             let key = ResolvedComparisonKey::from(id);
-            let provider = self.providers.get(&key.instance).ok_or_else(|| {
-                ComparisonResolutionError::UnknownProviderInstance {
-                    instance: key.instance.clone(),
-                }
-            })?;
             entries.insert(
                 key,
                 ResolvedComparisonData {
                     owner: owner_schema.schema_type_owner().clone(),
                     schema: owner_schema.schema().clone(),
-                    reference_forms: owner_schema.reference_forms().clone(),
                     assignability_edges: owner_schema.assignability_edges().to_vec(),
-                    scope: provider.reference_scope().clone(),
                 },
             );
         }
@@ -9246,7 +9145,6 @@ pub trait ProviderFactory: Send + Sync {
     fn create_provider(
         &self,
         config: &crate::provider::ProviderSession,
-        initialize_outcome: InitializeOutcomeMint,
     ) -> BoxFuture<'_, ProviderResult<ProviderInitialization>>;
 
     /// Create a normalizer instance from configuration attributes.
@@ -9259,7 +9157,6 @@ pub trait ProviderFactory: Send + Sync {
     fn create_normalizer(
         &self,
         _config: &crate::provider::ProviderSession,
-        _: crate::provider::InitializeOutcomeMint,
     ) -> BoxFuture<'_, ProviderResult<Box<dyn ProviderNormalizer>>> {
         Box::pin(async { Ok(Box::new(NoopNormalizer) as Box<dyn ProviderNormalizer>) })
     }
@@ -9270,7 +9167,7 @@ pub trait ProviderFactory: Send + Sync {
     /// Return the provider-level aggregate schema witness.
     ///
     /// Configuration admission, registry ownership, custom-type recognition
-    /// and reference forms all derive from this one snapshot.
+    /// and assignability declarations all derive from this one snapshot.
     fn schema_witness(&self) -> crate::schema::ValidatedProviderSchemaWitness;
 
     /// Attribute names (beyond schema create-only properties) that contribute
@@ -10770,14 +10667,13 @@ mod tests {
 
         use crate::parser::SchemaTypeOwner;
         use crate::provider::{
-            BoxFuture, CanonicalProviderConfigAttributes, InitializeOutcomeMint, ProviderError,
-            ProviderFactory, ProviderInitialization, ProviderResult,
-            loaded_provider_snapshot_from_factories,
+            BoxFuture, CanonicalProviderConfigAttributes, ProviderError, ProviderFactory,
+            ProviderInitialization, ProviderResult, loaded_provider_snapshot_from_factories,
         };
         use crate::schema::{
-            AssignabilityEdge, AttributeSchema, AttributeType, ReferenceForms, ResourceSchema,
-            SchemaRegistry, TypeIdentity, TypeInSchema, ValidatedConfigSchema,
-            ValidatedProviderSchemaWitness, ValidatedResourceSchema,
+            AssignabilityEdge, AttributeSchema, AttributeType, ResourceSchema, SchemaRegistry,
+            TypeIdentity, TypeInSchema, ValidatedConfigSchema, ValidatedProviderSchemaWitness,
+            ValidatedResourceSchema,
         };
 
         fn identity(kind: &str) -> TypeIdentity {
@@ -10823,7 +10719,6 @@ mod tests {
             fn create_provider(
                 &self,
                 _: &crate::provider::ProviderSession,
-                _: InitializeOutcomeMint,
             ) -> BoxFuture<'_, ProviderResult<ProviderInitialization>> {
                 Box::pin(async { Err(ProviderError::internal("schema-only test")) })
             }
@@ -10844,7 +10739,6 @@ mod tests {
             let witness = ValidatedProviderSchemaWitness::new(
                 vec![resource],
                 ValidatedConfigSchema::default(),
-                ReferenceForms::new(),
                 edges
                     .iter()
                     .map(|(source, sink)| {
@@ -10892,7 +10786,6 @@ mod tests {
                     ("enum".into(), enumeration),
                 ]))
                 .unwrap(),
-                Default::default(),
                 Vec::new(),
             )
             .unwrap();
@@ -11206,7 +11099,7 @@ mod tests {
     type DeferredValue = crate::resource::ExpandedDeferredValue;
 
     fn initialized(provider: impl Provider + 'static) -> InitializedProvider {
-        InitializedProvider::for_test(Box::new(provider), ReferenceScope::Unavailable)
+        InitializedProvider::for_test(Box::new(provider))
     }
 
     #[test]
@@ -11765,7 +11658,6 @@ mod tests {
                     ),
                 )]))
                 .expect("config-only custom type must validate"),
-                Default::default(),
                 Vec::new(),
             )
             .unwrap()
@@ -11786,7 +11678,6 @@ mod tests {
         fn create_provider(
             &self,
             _config: &crate::provider::ProviderSession,
-            _initialize_outcome: crate::provider::InitializeOutcomeMint,
         ) -> BoxFuture<'_, ProviderResult<ProviderInitialization>> {
             Box::pin(async { Err(ProviderError::internal("not used")) })
         }
@@ -11835,7 +11726,6 @@ mod tests {
             fn create_provider(
                 &self,
                 _: &ProviderSession,
-                _: InitializeOutcomeMint,
             ) -> BoxFuture<'_, ProviderResult<ProviderInitialization>> {
                 Box::pin(async { Err(ProviderError::internal("not used")) })
             }
@@ -12012,7 +11902,6 @@ mod tests {
                     kind.identified_type(identity.clone()),
                 )]))
                 .unwrap(),
-                Default::default(),
                 Vec::new(),
             )
             .unwrap(),
@@ -12126,7 +12015,6 @@ mod tests {
             ValidatedProviderSchemaWitness::new(
                 self.schemas(),
                 ValidatedConfigSchema::default(),
-                Default::default(),
                 Vec::new(),
             )
             .expect("snapshot fixture must expose one valid aggregate witness")
@@ -12143,7 +12031,6 @@ mod tests {
         fn create_provider(
             &self,
             _config: &crate::provider::ProviderSession,
-            _initialize_outcome: InitializeOutcomeMint,
         ) -> BoxFuture<'_, ProviderResult<ProviderInitialization>> {
             Box::pin(async { Err(ProviderError::internal("not used")) })
         }
@@ -16656,10 +16543,8 @@ mod tests {
         );
     }
 
-    fn reference_form_registry(owner: &str) -> (crate::schema::SchemaRegistry, AttributeType) {
-        use crate::schema::{
-            ReferenceForm, ReferenceForms, ReferenceTemplate, ValidatedProviderSchemaWitness,
-        };
+    fn comparison_registry(owner: &str) -> (crate::schema::SchemaRegistry, AttributeType) {
+        use crate::schema::ValidatedProviderSchemaWitness;
 
         let identity = TypeIdentity::new(Some(owner), ["lambda", "Function"], "Name");
         let attr_type =
@@ -16668,19 +16553,9 @@ mod tests {
             .attribute(PatternAttributeSchema::optional("function_name", attr_type.clone()).build())
             .validate()
             .expect("fixture schema must validate");
-        let forms = ReferenceForms::from([(
-            identity,
-            ReferenceForm::Template {
-                long: ReferenceTemplate::new(
-                    "arn:{partition}:lambda:{region}:{account}:function:{name}",
-                )
-                .expect("fixture reference template must validate"),
-            },
-        )]);
         let witness = ValidatedProviderSchemaWitness::new(
             vec![schema],
             ValidatedConfigSchema::default(),
-            forms,
             Vec::new(),
         )
         .expect("fixture provider schema must validate");
@@ -16696,70 +16571,17 @@ mod tests {
         (registry, attr_type)
     }
 
-    fn reference_scope(region: &str) -> ReferenceScope {
-        ReferenceScope::available("aws", region, "123456789012").expect("fixture scope is valid")
-    }
-
     fn string_value(value: &str) -> Value {
         Value::Concrete(ConcreteValue::String(value.into()))
     }
 
     #[test]
-    fn comparison_context_routes_by_provider_kind_and_named_instance() {
-        let (registry, attr_type) = reference_form_registry("mock");
-        let schema = registry
-            .get(
-                "mock",
-                "lambda.Permission",
-                crate::schema::SchemaKind::Resource,
-            )
-            .expect("fixture schema must be registered");
-        let mut router = ProviderRouter::new();
-        router.add_provider_instance(
-            ProviderInstanceKey::new("mock", Some("east".to_string())),
-            InitializedProvider::for_test(Box::new(MockProvider), reference_scope("us-east-1")),
-        );
-        router.add_provider_instance(
-            ProviderInstanceKey::new("mock", Some("west".to_string())),
-            InitializedProvider::for_test(Box::new(MockProvider), reference_scope("us-west-2")),
-        );
-        let id = ResourceId::with_provider_identity(
-            "mock",
-            "lambda.Permission",
-            "invoke",
-            Some("west".to_string()),
-        );
-
-        let context = router
-            .comparison_context_for(&id, schema)
-            .expect("the named provider instance must supply its scope")
-            .observation_for_test();
-        let name = string_value("processor");
-        let west_arn = string_value("arn:aws:lambda:us-west-2:123456789012:function:processor");
-        let east_arn = string_value("arn:aws:lambda:us-east-1:123456789012:function:processor");
-        assert!(crate::differ::type_aware_equal(
-            &name,
-            &west_arn,
-            Some(&attr_type),
-            crate::schema::empty_defs_for_schema_walks(),
-            &context,
-        ));
-        assert!(!crate::differ::type_aware_equal(
-            &name,
-            &east_arn,
-            Some(&attr_type),
-            crate::schema::empty_defs_for_schema_walks(),
-            &context,
-        ));
-    }
-
-    #[test]
     fn comparison_context_resolves_a_pending_id_by_instance_and_resource_type() {
-        let (registry, _attr_type) = reference_form_registry("mock");
+        let (registry, _attr_type) = comparison_registry("mock");
         let mut router = ProviderRouter::new();
         router.add_provider_instance(
             ProviderInstanceKey::new("mock", Some("west".to_string())),
-            InitializedProvider::for_test(Box::new(MockProvider), reference_scope("us-west-2")),
+            InitializedProvider::for_test(Box::new(MockProvider)),
         );
         let pending = ResourceId::pending_with_provider(
             "mock",
@@ -16780,11 +16602,11 @@ mod tests {
 
     #[test]
     fn resolved_comparison_table_reuses_a_pending_ids_type_context_after_resolution() {
-        let (registry, _attr_type) = reference_form_registry("mock");
+        let (registry, _attr_type) = comparison_registry("mock");
         let mut router = ProviderRouter::new();
         router.add_provider_instance(
             ProviderInstanceKey::new("mock", Some("west".to_string())),
-            InitializedProvider::for_test(Box::new(MockProvider), reference_scope("us-west-2")),
+            InitializedProvider::for_test(Box::new(MockProvider)),
         );
         let pending = ResourceId::pending_with_provider(
             "mock",
@@ -16810,7 +16632,7 @@ mod tests {
 
     #[test]
     fn comparison_context_rejects_a_schema_owned_by_another_provider() {
-        let (registry, _attr_type) = reference_form_registry("mock");
+        let (registry, _attr_type) = comparison_registry("mock");
         let schema = registry
             .get(
                 "mock",
@@ -16827,7 +16649,7 @@ mod tests {
         );
 
         let error = match router.comparison_context_for(&id, schema) {
-            Ok(_) => panic!("a provider must not compare through another owner's form table"),
+            Ok(_) => panic!("a provider must not compare through another owner's schema"),
             Err(error) => error,
         };
         assert!(
@@ -16842,7 +16664,7 @@ mod tests {
         let mut router = ProviderRouter::new();
         router.add_provider(
             "mock".to_string(),
-            InitializedProvider::for_test(Box::new(MockProvider), ReferenceScope::Unavailable),
+            InitializedProvider::for_test(Box::new(MockProvider)),
         );
         let registry = crate::schema::SchemaRegistry::new();
         let id = ResourceId::with_provider_identity("mock", "lambda.Permission", "invoke", None);
@@ -16921,7 +16743,6 @@ mod tests {
             fn create_provider(
                 &self,
                 _config: &crate::provider::ProviderSession,
-                _initialize_outcome: crate::provider::InitializeOutcomeMint,
             ) -> BoxFuture<'_, ProviderResult<ProviderInitialization>> {
                 Box::pin(async {
                     Err(ProviderError::invalid_input(
@@ -16934,7 +16755,6 @@ mod tests {
             fn schema_witness(&self) -> crate::schema::ValidatedProviderSchemaWitness {
                 crate::schema::ValidatedProviderSchemaWitness::new(
                     self.schemas(),
-                    Default::default(),
                     Default::default(),
                     Vec::new(),
                 )
@@ -17019,21 +16839,19 @@ mod tests {
             fn create_provider(
                 &self,
                 _config: &crate::provider::ProviderSession,
-                _initialize_outcome: crate::provider::InitializeOutcomeMint,
             ) -> BoxFuture<'_, ProviderResult<ProviderInitialization>> {
                 self.calls
                     .lock()
                     .unwrap()
                     .push(_config.binding().map(|s| s.to_string()));
                 Box::pin(async {
-                    Ok(InitializeOutcome::unavailable()
+                    Ok(InitializeOutcome::new()
                         .with_provider(Box::new(MockProvider) as Box<dyn Provider>))
                 })
             }
             fn schema_witness(&self) -> crate::schema::ValidatedProviderSchemaWitness {
                 crate::schema::ValidatedProviderSchemaWitness::new(
                     self.schemas(),
-                    Default::default(),
                     Default::default(),
                     Vec::new(),
                 )

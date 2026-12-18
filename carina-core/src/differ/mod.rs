@@ -1004,12 +1004,8 @@ pub fn exact_comparison_context_for_tests() -> ObservationComparison<'static> {
 }
 
 #[cfg(any(test, feature = "test-utils"))]
-pub fn exact_comparison_schema_for_tests() -> ComparisonSchema<'static> {
-    use std::sync::LazyLock;
-    static SCOPE: crate::provider::ReferenceScope = crate::provider::ReferenceScope::Unavailable;
-    static FORMS: LazyLock<crate::schema::ReferenceForms> =
-        LazyLock::new(crate::schema::ReferenceForms::new);
-    ComparisonSchema::for_test(&SCOPE, &FORMS)
+pub fn exact_comparison_schema_for_tests() -> ComparisonSchema {
+    ComparisonSchema::for_test()
 }
 
 #[cfg(test)]
@@ -1665,7 +1661,7 @@ pub fn diff_for_test<P: crate::resource::StateValueLeaf>(
     saved_attrs: &LiftedSavedAttrs,
     prev_explicit: Option<&crate::explicit::ExplicitFieldsView>,
     schema: Option<&ResourceSchema>,
-    context_schema: &ComparisonSchema<'_>,
+    context_schema: &ComparisonSchema,
     references: &crate::references::ResolvedReferences,
 ) -> PlanComparisonResult<Diff> {
     let current = &current.to_snapshot();
@@ -1781,7 +1777,7 @@ pub(crate) fn diff_test<P: crate::resource::StateValueLeaf>(
     saved: Option<&BTreeMap<String, crate::resource::SnapshotValue>>,
     prev_explicit: Option<&crate::explicit::ExplicitFieldsView>,
     schema: Option<&ResourceSchema>,
-    context_schema: &ComparisonSchema<'_>,
+    context_schema: &ComparisonSchema,
 ) -> Diff {
     let current = &current.to_snapshot();
     let current_attributes = match schema {

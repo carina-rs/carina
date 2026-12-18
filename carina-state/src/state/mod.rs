@@ -97,7 +97,7 @@ enum PreviousSecretHashAuthority<'a> {
 #[derive(Clone, Copy)]
 struct DesiredValueComparison<'a> {
     schema: Option<&'a ResourceSchema>,
-    context: carina_core::differ::ComparisonSchema<'a>,
+    context: carina_core::differ::ComparisonSchema,
 }
 
 /// Whether desired provides a fully concrete public value for an attribute.

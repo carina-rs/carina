@@ -2221,13 +2221,11 @@ fn schema_canonical_value_string<P: crate::resource::ValueKind, B: BindingAddres
 }
 
 /// Canonical comparison spelling for one create-only value under the owning
-/// resource's schema and initialized provider scope.
+/// resource's schema and initialized provider route.
 ///
-/// In particular, refined reference strings use the same
-/// [`ObservationComparison::canonical_string`] projection as `type_aware_equal`,
-/// so a bare reference and its long form cannot compare equal while producing
-/// different prefix-match keys. Resolved candidates do not use this key; they
-/// compare only through `type_aware_equal`.
+/// Refined strings use the same DSL spelling transform as `type_aware_equal`,
+/// so equivalent spellings produce the same prefix-match keys. Resolved
+/// candidates compare directly through `type_aware_equal`.
 fn canonical_create_only_value_string<P: crate::resource::ValueKind>(
     value: &Value<P>,
     attr_type: Option<&AttributeType>,
@@ -2243,13 +2241,15 @@ fn canonical_create_only_value_string<P: crate::resource::ValueKind>(
             Some(Shape::String {
                 identity_layer:
                     crate::schema::StringIdentityParts {
-                        identity, to_dsl, ..
+                        identity: _identity,
+                        to_dsl,
+                        ..
                     },
                 ..
             }),
         ) => Some(
             context
-                .canonical_string(value.expose_plaintext(), identity, to_dsl)
+                .canonical_string(value.expose_plaintext(), to_dsl)
                 .into_owned(),
         ),
         _ => schema_canonical_value_string(value, attr_type, defs),

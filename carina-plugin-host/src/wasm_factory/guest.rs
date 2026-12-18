@@ -511,8 +511,7 @@ mod version_checked_bindings {
             &self,
             store: &mut Store<HostState>,
             attrs: &[(String, wit_types::Value)],
-        ) -> wasmtime::Result<Result<wit_types::InitializeResult, wit_types::ProviderError>>
-        {
+        ) -> wasmtime::Result<Result<(), wit_types::ProviderError>> {
             match &self.raw {
                 RawWasmBindings::Basic(b) => {
                     b.carina_provider_provider()
@@ -1489,8 +1488,7 @@ impl WasmProviderFactory {
         )
         .await?;
         let wit_attrs = wasm_convert::checked_attributes_to_wit(config.wire_attributes());
-        let initialize_result = live
-            .store
+        live.store
             .call(|store| live.bindings.call_initialize(store, &wit_attrs))
             .await
             .map_err(|source| WasmProviderInstanceError::WallBudgetExceeded {
@@ -1505,13 +1503,8 @@ impl WasmProviderFactory {
                     ),
                 )
             })?;
-        let wit_types::InitializeResult { reference_scope } = initialize_result;
 
-        Ok(InitializedWasmInstance {
-            instance: live,
-            reference_scope: wasm_convert::wit_to_core_reference_scope(reference_scope)
-                .map_err(WasmProviderInstanceError::InitializeReferenceScope)?,
-        })
+        Ok(InitializedWasmInstance { instance: live })
     }
 }
 
@@ -4531,8 +4524,7 @@ pub(super) mod tests {
         use super::*;
         use carina_core::parser::SchemaTypeOwner;
         use carina_core::schema::{
-            AssignabilityEdge, AttributeSchema, AttributeType, ReferenceForms, ResourceSchema,
-            SchemaRegistry,
+            AssignabilityEdge, AttributeSchema, AttributeType, ResourceSchema, SchemaRegistry,
         };
 
         #[test]
@@ -4558,7 +4550,6 @@ pub(super) mod tests {
             let guest = ValidatedProviderSchemaWitness::new(
                 vec![resource],
                 ValidatedConfigSchema::default(),
-                ReferenceForms::new(),
                 edges.clone(),
             )
             .unwrap();
@@ -5010,9 +5001,6 @@ pub(super) mod tests {
     fn protocol_v20_wit_surface_compiles() {
         fn assert_type<T>() {}
 
-        assert_type::<wit_types::ReferenceScopeValues>();
-        assert_type::<wit_types::ReferenceScope>();
-        assert_type::<wit_types::InitializeResult>();
         assert_type::<wit_types::Observation>();
         assert_type::<wit_types::SentAttributes>();
         assert_type::<wit_types::PendingCreate>();
@@ -10498,7 +10486,6 @@ pub(super) mod tests {
                     )
                     .unwrap()
                 },
-                Default::default(),
                 Vec::new(),
             )
             .unwrap()
@@ -10506,7 +10493,6 @@ pub(super) mod tests {
         fn create_provider(
             &self,
             _: &carina_core::provider::ProviderSession,
-            _: carina_core::provider::InitializeOutcomeMint,
         ) -> BoxFuture<'_, ProviderResult<carina_core::provider::ProviderInitialization>> {
             unreachable!()
         }

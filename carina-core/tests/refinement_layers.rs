@@ -18,7 +18,6 @@ fn provider(
                 .unwrap(),
         ],
         ValidatedConfigSchema::validate(BTreeMap::new()).unwrap(),
-        BTreeMap::new(),
         vec![],
     )
 }

@@ -10,10 +10,7 @@ use crate::resource::{
     ModuleSource, PendingReRead, ReReadReason, RelativeBindingName, ResourceIdentity, RootScope,
     ValueString,
 };
-use crate::schema::{
-    DslTransform, ReferenceForm, ReferenceForms, ReferenceTemplate, SchemaRegistry, TypeIdentity,
-    ValidatedConfigSchema, ValidatedProviderSchemaWitness, enum_identity,
-};
+use crate::schema::{DslTransform, SchemaRegistry, ValidatedConfigSchema, enum_identity};
 use crate::schema::{
     PatternAttributeSchema, PatternAttributeType, PatternResourceSchema, PatternStructField,
 };
@@ -7397,89 +7394,6 @@ fn make_sso_instance_registry() -> SchemaRegistry {
     r
 }
 
-fn lambda_permission_reference_registry() -> SchemaRegistry {
-    let identity = TypeIdentity::new(Some("mock"), ["lambda", "Function"], "Name");
-    let schema = PatternResourceSchema::new("lambda.Permission").attribute(
-        PatternAttributeSchema::optional(
-            "function_name",
-            PatternAttributeType::refined_string(Some(identity.clone()), None, None, None),
-        )
-        .create_only()
-        .build(),
-    );
-    let forms = ReferenceForms::from([(
-        identity,
-        ReferenceForm::Template {
-            long: ReferenceTemplate::new(
-                "arn:{partition}:lambda:{region}:{account}:function:{name}",
-            )
-            .expect("reference template must be valid"),
-        },
-    )]);
-    let witness = ValidatedProviderSchemaWitness::new(
-        vec![schema.validate().expect("schema fixture must be valid")],
-        ValidatedConfigSchema::default(),
-        forms,
-        Vec::new(),
-    )
-    .expect("provider schema witness must be valid");
-    let mut registry = SchemaRegistry::new();
-    registry
-        .insert_provider_witness("mock", &witness)
-        .expect("fixture provider witness must have one owner");
-    registry
-}
-
-fn detect_reference_form_rename(
-    resource: Resource,
-    registry: &SchemaRegistry,
-    state_entry: AnonymousIdStateInfo,
-) -> Vec<(ResolvedResourceId, ResolvedResourceId)> {
-    let resources = [resource];
-    let claims = StateBlockClaims::empty();
-    let candidates = resources
-        .iter()
-        .map(|resource| resource.id.clone())
-        .collect::<HashSet<_>>();
-    let claimed_origins = AnonymousToNamedClaimedOrigins::default();
-    let providers = CanonicalizedProviderConfigs::from_configs_for_test(Vec::new());
-    let scope = crate::provider::ReferenceScope::available("aws", "us-east-1", "123456789012")
-        .expect("reference scope must be valid");
-    let (_, comparison_provider) = crate::provider::comparison_fixture_with_scope_for_test(
-        registry,
-        resources.iter().map(|resource| &resource.id),
-        scope,
-    );
-    let detection = super::detect_anonymous_to_named_renames(
-        AnonymousToNamedCandidates::new(&resources, &candidates, &claimed_origins),
-        IdentityEvaluationContext {
-            schemas: registry,
-            provider_context: &crate::parser::ProviderContext::new(
-                crate::EnvironmentSnapshot::empty(),
-            ),
-        },
-        &comparison_provider,
-        AnonymousToNamedStateLookup::new(
-            &|provider, resource_type| {
-                claims.screen_entries(
-                    provider,
-                    resource_type,
-                    [state_entry.clone()],
-                    AnonymousIdStateInfo::name,
-                )
-            },
-            &|_binding| Vec::new(),
-        ),
-        &providers,
-        &|_provider| Vec::new(),
-        &claims,
-    )
-    .expect("reference-form comparison must resolve");
-    let (moves, contests) = detection.into_parts();
-    assert!(contests.is_empty());
-    moves.into_iter().map(ResolvedMove::into_parts).collect()
-}
-
 #[test]
 fn test_detect_rename_unique_match_by_create_only_attrs() {
     // Scenario: state has an anonymous sso.instance with name="carina-rs".
@@ -7517,66 +7431,6 @@ fn test_detect_rename_unique_match_by_create_only_attrs() {
     assert_eq!(renames.len(), 1);
     assert_eq!(renames[0].0.identity_str(), "sso_instance_0ac0620303071530");
     assert_eq!(renames[0].1.identity_str(), "sso");
-}
-
-#[test]
-fn test_detect_rename_reference_form_matches_bare_name_and_arn() {
-    let registry = lambda_permission_reference_registry();
-    let mut resource = Resource::with_provider("mock", "lambda.Permission", "invoke", None);
-    resource.binding = Some(absolute_binding("invoke"));
-    resource.set_attr("function_name", concrete_string("processor"));
-    let state_entry = anonymous_state_entry(
-        &registry,
-        "mock",
-        "lambda.Permission",
-        "mock_lambda_permission_01234567",
-        None,
-        None,
-        [(
-            "function_name",
-            concrete_string("arn:aws:lambda:us-east-1:123456789012:function:processor"),
-        )],
-    );
-
-    let renames = detect_reference_form_rename(resource, &registry, state_entry);
-
-    assert_eq!(renames.len(), 1);
-    assert_eq!(
-        renames[0].0.identity_str(),
-        "mock_lambda_permission_01234567"
-    );
-    assert_eq!(renames[0].1.identity_str(), "invoke");
-}
-
-#[test]
-fn test_detect_rename_reference_form_prefix_uses_canonical_candidate_key() {
-    let registry = lambda_permission_reference_registry();
-    let mut resource = Resource::with_provider("mock", "lambda.Permission", "invoke", None);
-    resource.binding = Some(absolute_binding("invoke"));
-    resource
-        .prefixes
-        .insert("function_name".to_string(), "processor-".to_string());
-    let state_entry = anonymous_state_entry(
-        &registry,
-        "mock",
-        "lambda.Permission",
-        "mock_lambda_permission_01234567",
-        None,
-        None,
-        [(
-            "function_name",
-            concrete_string("arn:aws:lambda:us-east-1:123456789012:function:processor-prod"),
-        )],
-    );
-
-    let renames = detect_reference_form_rename(resource, &registry, state_entry);
-
-    assert_eq!(renames.len(), 1);
-    assert_eq!(
-        renames[0].0.identity_str(),
-        "mock_lambda_permission_01234567"
-    );
-    assert_eq!(renames[0].1.identity_str(), "invoke");
 }
 
 #[test]

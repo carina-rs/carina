@@ -2749,7 +2749,6 @@ mod identity_member_obligations {
                 ("target".into(), target.clone()),
             ]))
             .unwrap(),
-            Default::default(),
             vec![
                 crate::schema::AssignabilityEdge::new(
                     TypeIdentity::from_dotted("test.NewArn"),

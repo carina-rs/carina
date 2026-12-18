@@ -411,7 +411,6 @@ impl ProviderFactory for ConfigFactory {
     fn create_provider(
         &self,
         _: &crate::provider::ProviderSession,
-        _: crate::provider::InitializeOutcomeMint,
     ) -> BoxFuture<'_, ProviderResult<ProviderInitialization>> {
         panic!("invalid configuration must not initialize a provider")
     }
@@ -426,7 +425,6 @@ impl ProviderFactory for ConfigFactory {
                 crate::schema::AttributeType::map(crate::schema::AttributeType::duration()),
             )]))
             .unwrap(),
-            Default::default(),
             Vec::new(),
         )
         .unwrap()

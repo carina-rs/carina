@@ -27,7 +27,7 @@ fn function(name: &str) -> Value {
 
 fn envelope(functions: Value) -> Value {
     json!({
-        "resources": [], "reference_forms": [], "assignability_edges": [],
+        "resources": [], "assignability_edges": [],
         "functions": functions
     })
 }
@@ -231,7 +231,6 @@ fn reject_function_return(
     let error = ValidatedProviderSchemaWitness::new_with_functions(
         Vec::new(),
         ValidatedConfigSchema::default(),
-        Default::default(),
         Vec::new(),
         vec![FunctionDeclaration::new("kms.decrypt", returns)],
     )
@@ -316,7 +315,6 @@ fn round2_function_builders_and_read_only_parts_preserve_admitted_metadata() {
     let witness = ValidatedProviderSchemaWitness::new_with_functions(
         vec![],
         ValidatedConfigSchema::default(),
-        Default::default(),
         vec![],
         vec![declaration],
     )

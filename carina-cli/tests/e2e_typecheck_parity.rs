@@ -4103,13 +4103,12 @@ impl ProviderFactory for TestProviderFactory {
     fn create_provider(
         &self,
         _config: &carina_core::provider::ProviderSession,
-        _initialize_outcome: carina_core::provider::InitializeOutcomeMint,
     ) -> BoxFuture<
         '_,
         carina_core::provider::ProviderResult<carina_core::provider::ProviderInitialization>,
     > {
         Box::pin(async {
-            Ok(carina_core::provider::InitializeOutcome::unavailable()
+            Ok(carina_core::provider::InitializeOutcome::new()
                 .with_provider(Box::new(NoopProvider)))
         })
     }
@@ -4117,7 +4116,6 @@ impl ProviderFactory for TestProviderFactory {
     fn create_normalizer(
         &self,
         _config: &carina_core::provider::ProviderSession,
-        _: carina_core::provider::InitializeOutcomeMint,
     ) -> BoxFuture<'_, ProviderResult<Box<dyn ProviderNormalizer>>> {
         Box::pin(async { Ok(Box::new(NoopNormalizer) as Box<dyn ProviderNormalizer>) })
     }
@@ -4125,7 +4123,6 @@ impl ProviderFactory for TestProviderFactory {
     fn schema_witness(&self) -> carina_core::schema::ValidatedProviderSchemaWitness {
         carina_core::schema::ValidatedProviderSchemaWitness::new(
             self.schemas(),
-            Default::default(),
             Default::default(),
             Vec::new(),
         )
@@ -6190,27 +6187,24 @@ impl ProviderFactory for WasmStyleProviderFactory {
     fn create_provider(
         &self,
         _config: &carina_core::provider::ProviderSession,
-        _initialize_outcome: carina_core::provider::InitializeOutcomeMint,
     ) -> BoxFuture<
         '_,
         carina_core::provider::ProviderResult<carina_core::provider::ProviderInitialization>,
     > {
         Box::pin(async {
-            Ok(carina_core::provider::InitializeOutcome::unavailable()
+            Ok(carina_core::provider::InitializeOutcome::new()
                 .with_provider(Box::new(NoopProvider)))
         })
     }
     fn create_normalizer(
         &self,
         _config: &carina_core::provider::ProviderSession,
-        _: carina_core::provider::InitializeOutcomeMint,
     ) -> BoxFuture<'_, ProviderResult<Box<dyn ProviderNormalizer>>> {
         Box::pin(async { Ok(Box::new(NoopNormalizer) as Box<dyn ProviderNormalizer>) })
     }
     fn schema_witness(&self) -> carina_core::schema::ValidatedProviderSchemaWitness {
         carina_core::schema::ValidatedProviderSchemaWitness::new(
             self.schemas(),
-            Default::default(),
             Default::default(),
             Vec::new(),
         )
@@ -7133,7 +7127,6 @@ impl ProviderFactory for Round1ConfigFactory {
     fn create_provider(
         &self,
         _: &carina_core::provider::ProviderSession,
-        _: carina_core::provider::InitializeOutcomeMint,
     ) -> BoxFuture<'_, ProviderResult<carina_core::provider::ProviderInitialization>> {
         unreachable!("validation does not create providers")
     }
@@ -7155,7 +7148,6 @@ impl ProviderFactory for Round1ConfigFactory {
                 )]))
                 .unwrap()
             },
-            Default::default(),
             Vec::new(),
         )
         .unwrap()

@@ -19,7 +19,6 @@ fn assignability_edges_deserialization_cannot_bypass_constructor_validation() {
     assert!(
         serde_json::from_value::<ProviderSchemaEnvelope>(serde_json::json!({
             "resources": [],
-            "reference_forms": [],
             "functions": [],
             "assignability_edges": [{
                 "source": "semantic.Bucket.Name",
@@ -34,7 +33,6 @@ fn assignability_edges_deserialization_cannot_bypass_constructor_validation() {
 fn assignability_edges_field_is_required_even_when_empty() {
     let error = serde_json::from_value::<ProviderSchemaEnvelope>(serde_json::json!({
         "resources": [],
-        "reference_forms": [],
         "functions": [],
     }))
     .expect_err("omitting assignability_edges must not silently mean no edges");
@@ -45,7 +43,6 @@ fn assignability_edges_field_is_required_even_when_empty() {
 fn assignability_edges_wire_json_round_trip_retains_declarations() {
     let json = serde_json::json!({
         "resources": [],
-        "reference_forms": [],
         "functions": [],
         "assignability_edges": [
             {"source": "semantic.Bucket.NewName", "sink": "semantic.Bucket.Name"},
@@ -64,4 +61,23 @@ fn assignability_edges_protocol_version_is_current() {
 #[test]
 fn assignability_edges_min_supported_protocol_version_is_current() {
     assert_eq!(carina_provider_protocol::MIN_SUPPORTED_PROTOCOL_VERSION, 30);
+}
+
+#[test]
+fn provider_schema_envelope_rejects_missing_and_unknown_fields() {
+    let complete = serde_json::json!({
+        "resources": [],
+        "assignability_edges": [],
+        "functions": [],
+    });
+    for field in ["resources", "assignability_edges", "functions"] {
+        let mut incomplete = complete.clone();
+        incomplete.as_object_mut().unwrap().remove(field);
+        let error = serde_json::from_value::<ProviderSchemaEnvelope>(incomplete).unwrap_err();
+        assert!(error.to_string().contains(field), "{error}");
+    }
+    let mut unknown = complete;
+    unknown["unexpected"] = serde_json::json!([]);
+    let error = serde_json::from_value::<ProviderSchemaEnvelope>(unknown).unwrap_err();
+    assert!(error.to_string().contains("unknown field"), "{error}");
 }

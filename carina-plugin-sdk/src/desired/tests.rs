@@ -949,7 +949,6 @@ async fn provider_ready_inputs_are_infallible_and_preserve_checked_scalar_and_se
         let witness = carina_core::schema::ValidatedProviderSchemaWitness::new(
             vec![schema],
             carina_core::schema::ValidatedConfigSchema::validate(Default::default()).unwrap(),
-            Default::default(),
             Vec::new(),
         )
         .unwrap();

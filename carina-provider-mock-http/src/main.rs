@@ -100,10 +100,6 @@ impl CarinaProvider for MockHttpProvider {
         ]
     }
 
-    fn reference_forms(&self) -> carina_plugin_sdk::core::schema::ReferenceForms {
-        BTreeMap::new()
-    }
-
     fn assignability_edges(&self) -> Vec<carina_plugin_sdk::core::schema::AssignabilityEdge> {
         Vec::new()
     }
@@ -123,11 +119,8 @@ impl CarinaProvider for MockHttpProvider {
         Ok(())
     }
 
-    fn initialize(
-        &mut self,
-        _attrs: &BTreeMap<String, Value>,
-    ) -> Result<ReferenceScope, ProviderError> {
-        Ok(ReferenceScope::Unavailable)
+    fn initialize(&mut self, _attrs: &BTreeMap<String, Value>) -> Result<(), ProviderError> {
+        Ok(())
     }
 
     fn read(

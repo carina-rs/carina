@@ -959,14 +959,16 @@ fn append_schema_pairing_hashes<R: ReferenceEquality>(
         Shape::String {
             identity_layer:
                 crate::schema::StringIdentityParts {
-                    identity, to_dsl, ..
+                    identity: _identity,
+                    to_dsl,
+                    ..
                 },
             ..
         } => {
             if let Value::Concrete(ConcreteValue::String(text)) = value {
                 hashes.push(pairing_component_hash(
                     0x01,
-                    &context.canonical_string(text.expose_plaintext(), identity, to_dsl),
+                    &context.canonical_string(text.expose_plaintext(), to_dsl),
                 ));
             }
         }

@@ -10350,7 +10350,6 @@ impl crate::provider::ProviderFactory for RecordingFactory {
     fn create_provider(
         &self,
         _config: &crate::provider::ProviderSession,
-        _initialize_outcome: crate::provider::InitializeOutcomeMint,
     ) -> futures::future::BoxFuture<
         '_,
         crate::provider::ProviderResult<crate::provider::ProviderInitialization>,
@@ -10383,7 +10382,6 @@ impl crate::provider::ProviderFactory for RecordingFactory {
                 ),
             ]))
             .unwrap(),
-            Default::default(),
             Vec::new(),
         )
         .unwrap()
@@ -10495,7 +10493,6 @@ fn validate_provider_config_canonicalizes_enum_before_plugin_call() {
         fn create_provider(
             &self,
             _config: &crate::provider::ProviderSession,
-            _initialize_outcome: crate::provider::InitializeOutcomeMint,
         ) -> futures::future::BoxFuture<
             '_,
             crate::provider::ProviderResult<crate::provider::ProviderInitialization>,
@@ -10517,7 +10514,6 @@ fn validate_provider_config_canonicalizes_enum_before_plugin_call() {
                     ),
                 )]))
                 .expect("test provider config schema must be valid"),
-                Default::default(),
                 Vec::new(),
             )
             .unwrap()

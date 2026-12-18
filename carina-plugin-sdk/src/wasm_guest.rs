@@ -1266,20 +1266,6 @@ macro_rules! export_provider {
                 }
             }
 
-            fn proto_to_wit_reference_scope(
-                scope: proto::ReferenceScope,
-            ) -> wit_types::ReferenceScope {
-                match scope {
-                    proto::ReferenceScope::Available(values) => wit_types::ReferenceScope::Available(
-                        wit_types::ReferenceScopeValues {
-                            partition: values.partition().to_string(),
-                            region: values.region().to_string(),
-                            account: values.account().to_string(),
-                        },
-                    ),
-                    proto::ReferenceScope::Unavailable => wit_types::ReferenceScope::Unavailable,
-                }
-            }
 
             fn proto_to_wit_created_state(
                 identifier: proto::AppliedIdentifier,
@@ -2198,16 +2184,13 @@ macro_rules! export_provider {
 
                 fn initialize(
                     attrs: Vec<(String, wit_types::Value)>,
-                ) -> Result<wit_types::InitializeResult, wit_types::ProviderError> {
+                ) -> Result<(), wit_types::ProviderError> {
                     $crate::wasm_guest::enter_export();
                     let map = wit_to_proto_value_map(&attrs).map_err(|error| {
                         boundary_decode_to_provider_error("initialize", None, error)
                     })?;
                     let mut provider = get_provider().lock().unwrap();
                     $crate::CarinaProvider::initialize(&mut *provider, &map)
-                        .map(|reference_scope| wit_types::InitializeResult {
-                            reference_scope: proto_to_wit_reference_scope(reference_scope),
-                        })
                         .map_err(proto_to_wit_provider_error)
                 }
 

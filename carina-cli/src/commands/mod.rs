@@ -2517,22 +2517,19 @@ child { values = [source] }
         fn create_provider(
             &self,
             _config: &carina_core::provider::ProviderSession,
-            _initialize_outcome: carina_core::provider::InitializeOutcomeMint,
         ) -> carina_core::provider::BoxFuture<
             '_,
             carina_core::provider::ProviderResult<carina_core::provider::ProviderInitialization>,
         > {
             Box::pin(async {
                 Ok(
-                    carina_core::provider::InitializeOutcome::unavailable().with_provider(
-                        Box::new(
-                            carina_provider_mock::ConfiguredBuiltinMock::new(
-                                carina_provider_mock::MockBehavior::default(),
-                                carina_provider_mock::MockScope::memory(),
-                            )
-                            .create_provider(),
-                        ),
-                    ),
+                    carina_core::provider::InitializeOutcome::new().with_provider(Box::new(
+                        carina_provider_mock::ConfiguredBuiltinMock::new(
+                            carina_provider_mock::MockBehavior::default(),
+                            carina_provider_mock::MockScope::memory(),
+                        )
+                        .create_provider(),
+                    )),
                 )
             })
         }
@@ -2540,7 +2537,6 @@ child { values = [source] }
         fn create_normalizer(
             &self,
             _config: &carina_core::provider::ProviderSession,
-            _: carina_core::provider::InitializeOutcomeMint,
         ) -> carina_core::provider::BoxFuture<
             '_,
             carina_core::provider::ProviderResult<
@@ -2556,7 +2552,6 @@ child { values = [source] }
         fn schema_witness(&self) -> carina_core::schema::ValidatedProviderSchemaWitness {
             carina_core::schema::ValidatedProviderSchemaWitness::new(
                 self.schemas(),
-                Default::default(),
                 Default::default(),
                 Vec::new(),
             )

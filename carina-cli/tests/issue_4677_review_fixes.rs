@@ -31,7 +31,6 @@ impl ProviderFactory for PrefixFactory {
     fn create_provider(
         &self,
         _: &carina_core::provider::ProviderSession,
-        _: carina_core::provider::InitializeOutcomeMint,
     ) -> BoxFuture<'_, ProviderResult<ProviderInitialization>> {
         Box::pin(async { unreachable!("schema-only admission fixture") })
     }
@@ -79,13 +78,7 @@ impl ProviderFactory for PrefixFactory {
         .collect()
     }
     fn schema_witness(&self) -> ValidatedProviderSchemaWitness {
-        ValidatedProviderSchemaWitness::new(
-            self.schemas(),
-            Default::default(),
-            Default::default(),
-            Vec::new(),
-        )
-        .unwrap()
+        ValidatedProviderSchemaWitness::new(self.schemas(), Default::default(), Vec::new()).unwrap()
     }
 }
 fn factories() -> Vec<Box<dyn ProviderFactory>> {

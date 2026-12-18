@@ -478,9 +478,9 @@ impl ProviderBoundary<'static> {
         let factory = construction.factory();
         let session = construction.session();
         session.install_event_schemas(construction.witness())?;
-        let (provider, outcome) = session
+        let (provider, _outcome) = session
             .diagnostics
-            .dispatch(|| factory.create_provider(session, InitializeOutcomeMint::new()))
+            .dispatch(|| factory.create_provider(session))
             .await
             .map_err(|error| error.with_secrets(&session.secrets))?
             .into_parts();
@@ -493,7 +493,6 @@ impl ProviderBoundary<'static> {
                 secrets: session.secrets.clone(),
                 diagnostics: session.diagnostics.clone(),
             }),
-            reference_scope: outcome.reference_scope,
         })
     }
     pub async fn initialize_normalizer(
@@ -506,7 +505,7 @@ impl ProviderBoundary<'static> {
         session.install_event_schemas(construction.witness())?;
         let ext = session
             .diagnostics
-            .dispatch(|| factory.create_normalizer(session, InitializeOutcomeMint::new()))
+            .dispatch(|| factory.create_normalizer(session))
             .await
             .map_err(|error| error.with_secrets(&session.secrets))?;
         let mut schemas = crate::schema::SchemaRegistry::new();
@@ -899,7 +898,6 @@ mod function_result_tests {
         let boundary = ProviderBoundary::fixture(FunctionProvider);
         let witness = ValidatedProviderSchemaWitness::new_with_functions(
             Vec::new(),
-            Default::default(),
             Default::default(),
             Vec::new(),
             vec![

@@ -146,7 +146,6 @@ pub fn rebind_state_only(error: ProviderError) -> HostError {
 }
 
 struct NativeFactory {
-    scope: ReferenceScope,
     normalizer: Mutex<Option<Box<dyn ProviderNormalizer>>>,
     provider: Mutex<Option<Box<dyn Provider>>>,
     schemas: Vec<ValidatedResourceSchema>,
@@ -174,7 +173,6 @@ impl ProviderFactory for NativeFactory {
         ValidatedProviderSchemaWitness::new(
             self.schemas.clone(),
             ValidatedConfigSchema::default(),
-            Default::default(),
             Vec::new(),
         )
         .unwrap()
@@ -182,21 +180,14 @@ impl ProviderFactory for NativeFactory {
     fn create_provider(
         &self,
         _: &ProviderSession,
-        mint: InitializeOutcomeMint,
     ) -> BoxFuture<'_, ProviderResult<ProviderInitialization>> {
         let provider = self.provider.lock().unwrap().take().unwrap();
-        let outcome = match &self.scope {
-            ReferenceScope::Unavailable => InitializeOutcome::unavailable(),
-            ReferenceScope::Available(values) => mint
-                .available(values.partition(), values.region(), values.account())
-                .unwrap(),
-        };
+        let outcome = InitializeOutcome::new();
         Box::pin(async move { Ok(outcome.with_provider(provider)) })
     }
     fn create_normalizer(
         &self,
         _: &ProviderSession,
-        _: crate::provider::InitializeOutcomeMint,
     ) -> BoxFuture<'_, ProviderResult<Box<dyn ProviderNormalizer>>> {
         let normalizer = self
             .normalizer
@@ -216,7 +207,6 @@ pub fn initialized_with_context(
 ) -> InitializedProvider {
     block_on(ProviderBoundary::initialize_for_test(
         &NativeFactory {
-            scope: ReferenceScope::Unavailable,
             normalizer: Mutex::new(None),
             provider: Mutex::new(Some(provider)),
             schemas: Vec::new(),
@@ -353,7 +343,6 @@ fn fixture(payload: Payload, context: &Context) -> InitializedProvider {
         .unwrap();
     block_on(ProviderBoundary::initialize_for_test(
         &NativeFactory {
-            scope: ReferenceScope::Unavailable,
             normalizer: Mutex::new(None),
             provider: Mutex::new(Some(Box::new(Fixture(Mutex::new(Some(payload)))))),
             schemas: vec![schema],
@@ -599,7 +588,6 @@ pub fn normalizer_with_context(
     let session = fixture_session(owner, None, None, &[desired], &[]);
     block_on(ProviderBoundary::initialize_normalizer_for_test(
         &NativeFactory {
-            scope: ReferenceScope::Unavailable,
             provider: Mutex::new(None),
             normalizer: Mutex::new(Some(ext)),
             schemas: Vec::new(),
@@ -645,7 +633,6 @@ pub fn initialized_for_desired<S, D>(
         .collect();
     block_on(ProviderBoundary::initialize_for_test(
         &NativeFactory {
-            scope: ReferenceScope::Unavailable,
             normalizer: Mutex::new(None),
             provider: Mutex::new(Some(provider)),
             schemas,
@@ -672,7 +659,6 @@ pub fn boundary_with_components(
     );
     let session = ProviderPlan::state_only().test_session(&name, None, None);
     let factory = NativeFactory {
-        scope: ReferenceScope::Unavailable,
         provider: Mutex::new(Some(provider)),
         normalizer: Mutex::new(Some(normalizer)),
         schemas: schemas
@@ -685,26 +671,6 @@ pub fn boundary_with_components(
     block_on(ProviderBoundary::initialize_for_test(&factory, &session))
         .unwrap()
         .into_boundary()
-}
-
-/// Scope fixtures still enter through core's factory mint and fixed session.
-pub fn initialized_with_scope(
-    provider: Box<dyn Provider>,
-    scope: ReferenceScope,
-) -> InitializedProvider {
-    let context = context(&[]);
-    let factory = NativeFactory {
-        scope,
-        provider: Mutex::new(Some(provider)),
-        normalizer: Mutex::new(None),
-        schemas: Vec::new(),
-        name: "text-fixture".into(),
-    };
-    block_on(ProviderBoundary::initialize_for_test(
-        &factory,
-        context.session(),
-    ))
-    .unwrap()
 }
 
 /// Capture a real scheduler-minted attempt through the host boundary.

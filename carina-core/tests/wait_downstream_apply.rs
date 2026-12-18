@@ -167,7 +167,6 @@ fn fixture_schemas(resources: &[Resource]) -> SchemaRegistry {
         let witness = ValidatedProviderSchemaWitness::new(
             vec![schema.validate().expect("fixture schema is valid")],
             ValidatedConfigSchema::default(),
-            Default::default(),
             Vec::new(),
         )
         .expect("fixture provider witness is valid");
@@ -193,13 +192,7 @@ fn fixture_provider(resources: &[Resource]) -> ProviderRouter {
         .collect::<std::collections::BTreeSet<_>>();
     let mut provider = ProviderRouter::new();
     for route in routes {
-        provider.add_provider_instance(
-            route,
-            text_fixtures::initialized_with_scope(
-                Box::new(MockProvider),
-                carina_core::provider::ReferenceScope::Unavailable,
-            ),
-        );
+        provider.add_provider_instance(route, text_fixtures::initialized(Box::new(MockProvider)));
     }
     provider
 }

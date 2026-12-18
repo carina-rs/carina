@@ -2930,106 +2930,6 @@ mod tests {
             .expect("secret tag carries a digest")
     }
 
-    #[test]
-    fn state_refresh_counts_reference_form_equivalent_value_as_unchanged() {
-        let color_mode = crate::output_style::ColorMode::Plain;
-        use carina_core::provider::{ProviderRouter, ReferenceScope};
-        use carina_core::schema::{
-            ReferenceForm, ReferenceForms, ReferenceTemplate, TypeIdentity, ValidatedConfigSchema,
-            ValidatedProviderSchemaWitness,
-        };
-
-        let identity = TypeIdentity::new(Some("aws"), ["lambda", "Function"], "Name");
-        let schema = ResourceSchema::new("lambda.Permission").attribute(
-            AttributeSchema::optional(
-                "function_name",
-                AttributeType::refined_string(Some(identity.clone()), None, None, None),
-            )
-            .build(),
-        );
-        let forms = ReferenceForms::from([(
-            identity,
-            ReferenceForm::Template {
-                long: ReferenceTemplate::new(
-                    "arn:{partition}:lambda:{region}:{account}:function:{name}",
-                )
-                .expect("valid reference template"),
-            },
-        )]);
-        let witness = ValidatedProviderSchemaWitness::new(
-            vec![schema.validate().expect("valid schema")],
-            ValidatedConfigSchema::default(),
-            forms,
-            Vec::new(),
-        )
-        .expect("valid provider schema witness");
-        let mut schemas = SchemaRegistry::new();
-        schemas
-            .insert_provider_witness("aws", &witness)
-            .expect("fixture owner has one validated witness");
-
-        let desired = resolved(
-            Resource::with_provider("aws", "lambda.Permission", "invoke", None).with_attribute(
-                "function_name",
-                Value::Concrete(ConcreteValue::String("processor".into())),
-            ),
-        );
-        let mut state = StateFile::new();
-        state
-            .upsert_resource(
-                ResourceState::try_applied("lambda.Permission", "invoke", "aws", "permission-id")
-                    .expect("fixture identifier is non-empty")
-                    .with_attribute(
-                        "function_name",
-                        json!("arn:aws:lambda:us-east-1:123456789012:function:processor"),
-                    ),
-            )
-            .expect("state fixture is valid");
-        let fresh = Current::from_state(
-            State::<carina_core::resource::NoPlaceholder>::existing(
-                desired.id.clone(),
-                HashMap::from([(
-                    "function_name".to_string(),
-                    Value::Concrete(ConcreteValue::String("processor".into())),
-                )]),
-            )
-            .with_identifier("permission-id"),
-        );
-        let mut provider = ProviderRouter::new();
-        provider.add_provider(
-            "aws".to_string(),
-            crate::provider_text_fixtures::initialized_with_scope(
-                Box::new(
-                    carina_provider_mock::ConfiguredBuiltinMock::new(
-                        carina_provider_mock::MockBehavior::default(),
-                        carina_provider_mock::MockScope::memory(),
-                    )
-                    .create_provider(),
-                ),
-                ReferenceScope::available("aws", "us-east-1", "123456789012")
-                    .expect("fixture scope is valid"),
-            ),
-        );
-        let mut counts = StateRefreshCounts::default();
-
-        diff_display_update_resource_with_provider(
-            color_mode,
-            &ResolvedResourceId::new(desired.id.clone()),
-            &fresh,
-            &mut state,
-            Some(&desired),
-            None,
-            &schemas,
-            &provider,
-            "",
-            &mut counts,
-        )
-        .expect("state refresh comparison succeeds");
-
-        assert_eq!(counts.updated, 0);
-        assert_eq!(counts.unchanged, 1);
-    }
-
     struct ModuleConstraintRefreshBackend {
         state: StateFile,
     }
@@ -3464,11 +3364,10 @@ mod tests {
         fn create_provider(
             &self,
             _config: &carina_core::provider::ProviderSession,
-            _initialize_outcome: carina_core::provider::InitializeOutcomeMint,
         ) -> BoxFuture<'_, ProviderResult<carina_core::provider::ProviderInitialization>> {
             let reads = self.reads.clone();
             Box::pin(async move {
-                Ok(carina_core::provider::InitializeOutcome::unavailable()
+                Ok(carina_core::provider::InitializeOutcome::new()
                     .with_provider(Box::new(ModuleConstraintRefreshProvider { reads })))
             })
         }
@@ -3476,7 +3375,6 @@ mod tests {
         fn schema_witness(&self) -> carina_core::schema::ValidatedProviderSchemaWitness {
             carina_core::schema::ValidatedProviderSchemaWitness::new(
                 self.schemas(),
-                Default::default(),
                 Default::default(),
                 Vec::new(),
             )
@@ -3597,15 +3495,14 @@ mod tests {
         fn create_provider(
             &self,
             _config: &carina_core::provider::ProviderSession,
-            _initialize_outcome: carina_core::provider::InitializeOutcomeMint,
         ) -> BoxFuture<'_, ProviderResult<carina_core::provider::ProviderInitialization>> {
             let reads = self.reads.clone();
             let trigger = self.trigger.clone();
             Box::pin(async move {
                 Ok(
-                    carina_core::provider::InitializeOutcome::unavailable().with_provider(
-                        Box::new(CancellingDataSourceRefreshProvider { reads, trigger }),
-                    ),
+                    carina_core::provider::InitializeOutcome::new().with_provider(Box::new(
+                        CancellingDataSourceRefreshProvider { reads, trigger },
+                    )),
                 )
             })
         }
@@ -3613,7 +3510,6 @@ mod tests {
         fn schema_witness(&self) -> carina_core::schema::ValidatedProviderSchemaWitness {
             carina_core::schema::ValidatedProviderSchemaWitness::new(
                 self.schemas(),
-                Default::default(),
                 Default::default(),
                 Vec::new(),
             )

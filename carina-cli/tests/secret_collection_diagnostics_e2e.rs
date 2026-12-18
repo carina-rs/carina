@@ -4,8 +4,8 @@ use std::sync::Arc;
 
 use carina_cli::wiring::LoadedProviderFactory;
 use carina_core::provider::{
-    BoxFuture, CanonicalProviderConfigAttributes, InitializeOutcomeMint, ProviderFactory,
-    ProviderInitialization, ProviderResult, loaded_provider_snapshot_from_factories,
+    BoxFuture, CanonicalProviderConfigAttributes, ProviderFactory, ProviderInitialization,
+    ProviderResult, loaded_provider_snapshot_from_factories,
 };
 use carina_core::schema::{
     AttributeSchema, AttributeType, ResourceSchema, SchemaRegistry, TypeIdentity,
@@ -36,19 +36,12 @@ impl ProviderFactory for CollectionFactory {
     fn create_provider(
         &self,
         _: &carina_core::provider::ProviderSession,
-        _: InitializeOutcomeMint,
     ) -> BoxFuture<'_, ProviderResult<ProviderInitialization>> {
         Box::pin(async { panic!("validation must not instantiate providers") })
     }
 
     fn schema_witness(&self) -> ValidatedProviderSchemaWitness {
-        ValidatedProviderSchemaWitness::new(
-            self.schemas(),
-            Default::default(),
-            Default::default(),
-            Vec::new(),
-        )
-        .unwrap()
+        ValidatedProviderSchemaWitness::new(self.schemas(), Default::default(), Vec::new()).unwrap()
     }
 
     fn schemas(&self) -> Vec<ValidatedResourceSchema> {

@@ -2,8 +2,8 @@
 
 use carina_cli::wiring::LoadedProviderFactory;
 use carina_core::provider::{
-    BoxFuture, CanonicalProviderConfigAttributes, InitializeOutcomeMint, ProviderFactory,
-    ProviderInitialization, ProviderResult,
+    BoxFuture, CanonicalProviderConfigAttributes, ProviderFactory, ProviderInitialization,
+    ProviderResult,
 };
 use carina_core::schema::{
     AttributeSchema, AttributeType, ResourceSchema, ValidatedProviderSchemaWitness,
@@ -32,19 +32,12 @@ impl ProviderFactory for MapBoundsFactory {
     fn create_provider(
         &self,
         _: &carina_core::provider::ProviderSession,
-        _: InitializeOutcomeMint,
     ) -> BoxFuture<'_, ProviderResult<ProviderInitialization>> {
         Box::pin(async { panic!("validation must not instantiate providers") })
     }
 
     fn schema_witness(&self) -> ValidatedProviderSchemaWitness {
-        ValidatedProviderSchemaWitness::new(
-            self.schemas(),
-            Default::default(),
-            Default::default(),
-            Vec::new(),
-        )
-        .unwrap()
+        ValidatedProviderSchemaWitness::new(self.schemas(), Default::default(), Vec::new()).unwrap()
     }
 
     fn schemas(&self) -> Vec<ValidatedResourceSchema> {

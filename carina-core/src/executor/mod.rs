@@ -2133,7 +2133,7 @@ pub async fn execute_live_plan(
 }
 
 /// Test-only execution entry point for focused provider fixtures without an
-/// initialized provider instance. Comparisons use an unavailable scope.
+/// initialized provider instance. Comparison routes are admitted from fixture resources.
 #[cfg(any(test, feature = "test-utils"))]
 #[doc(hidden)]
 pub async fn execute_live_plan_for_test(

@@ -16,7 +16,6 @@ fn schema_fingerprints(edges: Vec<carina_core::schema::AssignabilityEdge>) -> Ve
         }
         .schemas(),
         Default::default(),
-        Default::default(),
         edges,
     )
     .unwrap();

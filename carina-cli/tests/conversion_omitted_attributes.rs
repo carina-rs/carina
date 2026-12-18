@@ -74,27 +74,19 @@ impl ProviderFactory for OmittedFactory {
     fn create_provider(
         &self,
         session: &ProviderSession,
-        mint: InitializeOutcomeMint,
     ) -> BoxFuture<'_, ProviderResult<ProviderInitialization>> {
-        self.inner.create_provider(session, mint)
+        self.inner.create_provider(session)
     }
 
     fn create_normalizer(
         &self,
         session: &ProviderSession,
-        mint: InitializeOutcomeMint,
     ) -> BoxFuture<'_, ProviderResult<Box<dyn ProviderNormalizer>>> {
-        self.inner.create_normalizer(session, mint)
+        self.inner.create_normalizer(session)
     }
 
     fn schema_witness(&self) -> ValidatedProviderSchemaWitness {
-        ValidatedProviderSchemaWitness::new(
-            self.schemas(),
-            Default::default(),
-            Default::default(),
-            vec![],
-        )
-        .unwrap()
+        ValidatedProviderSchemaWitness::new(self.schemas(), Default::default(), vec![]).unwrap()
     }
 
     fn schemas(&self) -> Vec<ValidatedResourceSchema> {
