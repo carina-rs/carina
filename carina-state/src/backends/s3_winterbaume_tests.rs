@@ -14,6 +14,7 @@
 //! bucket auto-create, and single-holder lock acquire/release).
 
 use super::S3Backend;
+use super::s3::AwsError;
 use crate::{BackendError, StateBackend, StateFile, read_published_exports};
 use aws_sdk_s3::Client;
 use aws_sdk_s3::primitives::ByteStream;
@@ -600,7 +601,13 @@ async fn create_bucket_error_preserves_aws_operation_bucket_and_service_details(
         .await
         .expect_err("CreateBucket must return the structured AWS error");
 
-    assert!(matches!(error, BackendError::Aws(_)), "{error:?}");
+    let BackendError::Storage(storage_error) = &error else {
+        panic!("CreateBucket failure must preserve typed storage context")
+    };
+    assert!(
+        storage_error.downcast_ref::<AwsError>().is_some(),
+        "{error:?}"
+    );
     let rendered = error.to_string();
     assert!(rendered.contains("s3.CreateBucket"), "{rendered}");
     assert!(rendered.contains(TEST_BUCKET), "{rendered}");
@@ -1759,9 +1766,12 @@ async fn state_bucket_delete_selection_preserves_key_error_and_can_be_retried() 
         .empty_and_delete_with_client(client.clone(), TEST_REGION.into())
         .await
         .expect_err("per-key failure must stop bucket deletion");
-    let BackendError::Aws(error) = error else {
+    let BackendError::Storage(error) = error else {
         panic!("batch failure must preserve typed AWS context")
     };
+    let error = error
+        .downcast_ref::<AwsError>()
+        .expect("batch failure must preserve typed AWS context");
     assert_eq!(error.operation, "s3.DeleteObjects");
     assert_eq!(error.bucket.as_deref(), Some(TEST_BUCKET));
     assert_eq!(error.key.as_deref(), Some("state.json"));
@@ -1882,9 +1892,12 @@ async fn state_bucket_delete_selection_reports_bucket_missing_at_final_delete() 
         .empty_and_delete_with_client(client, TEST_REGION.into())
         .await
         .expect_err("a missing bucket at DeleteBucket is still an error");
-    let BackendError::Aws(error) = error else {
+    let BackendError::Storage(error) = error else {
         panic!("DeleteBucket failure must preserve AWS context")
     };
+    let error = error
+        .downcast_ref::<AwsError>()
+        .expect("DeleteBucket failure must preserve typed AWS context");
     assert_eq!(error.operation, "s3.DeleteBucket");
     assert_eq!(error.bucket.as_deref(), Some(TEST_BUCKET));
     assert_eq!(error.status, Some(404));

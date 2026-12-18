@@ -234,7 +234,7 @@ pub enum StateCommands {
 
     /// Forget a create-outcome-unknown row after confirming the resource is absent
     Forget {
-        /// Namespaced resource type, for example awscc.ec2.Vpc
+        /// Namespaced resource type, for example <provider>.<service>.<Type>
         resource_type: String,
 
         /// Resource identity
@@ -417,7 +417,7 @@ fn state_forget_address(
 ) -> Result<StateBlockAddress, AppError> {
     let type_path = ResourceTypePath::parse(namespaced_type).ok_or_else(|| {
         AppError::Config(format!(
-            "Invalid resource type '{namespaced_type}'; expected a namespaced type such as awscc.ec2.Vpc"
+            "Invalid resource type '{namespaced_type}'; expected a namespaced type such as <provider>.<service>.<Type>"
         ))
     })?;
     let identity = ResourceIdentity::try_from(identity.to_owned())?;
@@ -4041,6 +4041,15 @@ mod tests {
             .to_string(),
         )
         .expect("outcome-unknown fixture with deposed generation must decode")
+    }
+
+    #[test]
+    fn state_forget_address_rejects_non_namespaced_type() {
+        let error = state_forget_address("bad", "x").unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "Invalid resource type 'bad'; expected a namespaced type such as <provider>.<service>.<Type>"
+        );
     }
 
     #[test]

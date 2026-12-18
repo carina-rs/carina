@@ -2146,7 +2146,7 @@ fn render_detail_row_value(
         } => {
             writeln!(
                 out,
-                "{}{} {}[{:?}]: left as {} (AWS does not revert omitted keys; write the default value to revert)",
+                "{}{} {}[{:?}]: left as {} (the provider does not revert omitted keys; write the default value to revert)",
                 attr_prefix,
                 "!".yellow(color_mode).bold(color_mode),
                 attribute,

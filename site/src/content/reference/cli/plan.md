@@ -354,7 +354,7 @@ Carina shows an authored key removed from configuration as a release instead of
 as a misleading deletion:
 
 ```text
-! target_group_attributes["stickiness.enabled"]: left as 'true' (AWS does not revert omitted keys; write the default value to revert)
+! target_group_attributes["stickiness.enabled"]: left as 'true' (the provider does not revert omitted keys; write the default value to revert)
 ```
 
 Applying a release makes no provider API call for that key. It only stops

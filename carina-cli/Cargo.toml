@@ -29,7 +29,6 @@ carina-provider-mock = { path = "../carina-provider-mock" }
 carina-provider-resolver = { path = "../carina-provider-resolver" }
 carina-state = { path = "../carina-state" }
 carina-tui = { path = "../carina-tui" }
-aws-sdk-s3 = "1"
 base64 = "0.22"
 chrono = "0.4"
 clap = { version = "4", features = ["derive"] }
@@ -52,6 +51,7 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "io-
 tokio-util = "0.7"
 
 [dev-dependencies]
+aws-sdk-s3 = "1"
 aws-smithy-runtime-api = "1"
 aws-smithy-types = "1"
 proc-macro2 = "1"
