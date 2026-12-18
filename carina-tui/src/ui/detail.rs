@@ -122,7 +122,7 @@ fn render_detail_row_to_rows(rows: &mut Vec<Row<'_>>, row: &DetailRow, is_select
             spans.push(Span::raw(format!("{attribute}[{key:?}]: left as ")));
             spans.extend(value_spans(retained_value));
             spans.push(Span::raw(
-                " (AWS does not revert omitted keys; write the default value to revert)",
+                " (the provider does not revert omitted keys; write the default value to revert)",
             ));
             rows.push(Row::new(Indent::new(2), spans).highlighted(is_selected));
         }
@@ -387,6 +387,27 @@ mod tests {
                 "cell at row {row}, column {column} is not highlighted"
             );
         }
+    }
+
+    #[test]
+    fn released_list_key_renders_revert_guidance() {
+        let row = DetailRow::ReleasedListKey {
+            attribute: "attributes".to_string(),
+            key: "example".to_string(),
+            retained_value: carina_core::value::render_fixture_value(&Value::Concrete(
+                ConcreteValue::String("retained".into()),
+            )),
+        };
+        let mut rows = Vec::new();
+
+        render_detail_row_to_rows(&mut rows, &row, false);
+        let lines = into_lines(rows);
+        let rendered = line_text(&lines[0]);
+
+        assert!(rendered.contains("left as"));
+        assert!(rendered.contains(
+            "(the provider does not revert omitted keys; write the default value to revert)"
+        ));
     }
 
     #[test]

@@ -144,7 +144,7 @@ fn output_text(output: &Output) -> String {
 
 fn assert_release(text: &str, key: &str, value: &str) {
     let expected = format!(
-        "! {ATTRIBUTE}[\"{key}\"]: left as '{value}' (AWS does not revert omitted keys; write the default value to revert)"
+        "! {ATTRIBUTE}[\"{key}\"]: left as '{value}' (the provider does not revert omitted keys; write the default value to revert)"
     );
     assert!(text.contains(&expected), "missing release row:\n{text}");
     assert!(

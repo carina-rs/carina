@@ -3359,7 +3359,7 @@ fn snapshot_keyed_partial_update_release() {
 
     assert!(
         output.contains(
-            "! target_group_attributes[\"b\"]: left as '2' (AWS does not revert omitted keys; write the default value to revert)"
+            "! target_group_attributes[\"b\"]: left as '2' (the provider does not revert omitted keys; write the default value to revert)"
         ),
         "key release row missing from plan output:\n{output}"
     );

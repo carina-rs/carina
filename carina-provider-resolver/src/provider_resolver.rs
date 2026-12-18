@@ -2427,7 +2427,7 @@ define_lock_file_error! {
         hostname: String,
     } => Self::MissingRegistryHostRecord {
         project_dir: PathBuf::from("."),
-        provider: "carina-rs/aws".into(),
+        provider: "example/provider".into(),
         hostname: "registry.carina-rs.dev".into(),
     },
     RegistryHostKeyConflict {
@@ -2467,7 +2467,7 @@ define_lock_file_error! {
         source: Box<RegistryIdentityPinConflict>,
     } => Self::RegistryIdentityPinConflict {
         path: PathBuf::from("carina-providers.lock"),
-        provider: "carina-rs/aws".into(),
+        provider: "example/provider".into(),
         source: Box::new(RegistryIdentityPinConflict {
             left: Box::new(CurrentSignerPins {
                 source: SourcePin {

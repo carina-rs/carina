@@ -3,13 +3,6 @@
 # Counts are exact per-token occurrences (including repeats on one line) and must be positive.
 # Remove stale entries and tokens as code is removed.
 # Owners are fixed in the checker (or permanent for the S3 state backend).
-carina-cli/Cargo.toml | aws-sdk-s3=1 | carina#4775 | S3 SDK used only by test-utils code
-carina-cli/src/commands/mod.rs | aws=1 | carina#4775 | Provider-specific hints and examples
-carina-cli/src/commands/state.rs | awscc=1 | carina#4775 | Provider-specific hints and examples
-carina-cli/src/display/mod.rs | AWS=1 | carina#4775 | Provider-specific hints and examples
 carina-provider-protocol/src/types.rs | Region=7 | carina#4775 | reference templates fixed to partition/region/account
-carina-provider-resolver/src/provider_resolver.rs | aws=2 | carina#4775 | display-sample data for define_lock_file_error!, used only by tests but not cfg-gated
 carina-state/Cargo.toml | aws-config=1,aws-sdk-s3=1 | permanent | S3 state backend
-carina-state/src/backend.rs | AWS=1,Aws=2,AwsError=4,aws_err_display=2,aws_message=7,aws_request_id=1,aws_sdk_s3=7,with_aws_message=1 | carina#4775 | S3 error variant lives in the shared backend module
-carina-state/src/backends/s3.rs | AWS_REGION=1,Aws=18,AwsError=19,Region=1,aws_config=6,aws_message=1,aws_sdk_s3=19 | permanent | S3 state backend
-carina-tui/src/ui/detail.rs | AWS=1 | carina#4775 | Provider-specific hints and examples
+carina-state/src/backends/s3.rs | AWS=1,AWS_REGION=1,AwsError=25,Region=1,aws_config=6,aws_err_display=2,aws_message=8,aws_request_id=1,aws_sdk_s3=26,with_aws_message=2 | permanent | S3 state backend

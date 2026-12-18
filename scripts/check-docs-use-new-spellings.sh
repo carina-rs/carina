@@ -37,14 +37,14 @@ check_file() {
       }
 
       # Match a lowercase resource immediately after a known service.
-      if ($0 ~ /(^|[^[:alnum:]_.\/])(aws|awscc)\.(ec2|s3|iam|sso|logs|sqs)\.[a-z][a-z0-9_]*([^[:alnum:]_]|$)/) {
+      if ($0 ~ /(^|[^[:alnum:]_.\/])(aws|awscc)\.(ec2|s3|iam|sso|logs|sqs)\.[a-z][a-z0-9_]*([^[:alnum:]_(]|$)/) {
         bad = 1
       }
 
       # Match service-less lowercase resource paths. Requiring every segment from
       # the provider through the final segment to be lowercase avoids PascalCase
       # type paths with lowercase enum value tails.
-      if ($0 ~ /(^|[^[:alnum:]_.\/-])(aws|awscc)(\.[a-z][a-z0-9_]*)+([^[:alnum:]_.]|$)/) {
+      if ($0 ~ /(^|[^[:alnum:]_.\/-])(aws|awscc)(\.[a-z][a-z0-9_]*)+([^[:alnum:]_.(]|$)/) {
         bad = 1
       }
 
