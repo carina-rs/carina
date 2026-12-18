@@ -539,7 +539,7 @@ impl Provider<super::Bound> for ProviderBoundary<'_> {
         request: crate::provider::ProviderFunctionRequest<'_>,
     ) -> HostResult<crate::resource::ProviderFunctionOutput<super::Bound>> {
         self.secrets
-            .extend(&RedactionSet::collect_secret(request.arguments().iter()));
+            .extend(&RedactionSet::collect(request.arguments().iter()));
         let result = self
             .diagnostics
             .dispatch_sync(|| self.provider.call_function(request));
@@ -827,6 +827,105 @@ mod schema_install_tests {
 mod function_result_tests {
     use super::*;
     use crate::resource::{ConcreteValue, ProviderFunctionOutput, Value};
+    use crate::schema::{
+        AttributeType, FunctionDeclaration, FunctionParameter, ValidatedProviderSchemaWitness,
+    };
+
+    struct FunctionProvider;
+
+    impl Provider for FunctionProvider {
+        fn name(&self) -> &str {
+            "mock"
+        }
+
+        fn call_function(
+            &self,
+            _: ProviderFunctionRequest<'_>,
+        ) -> ProviderResult<ProviderFunctionOutput> {
+            Ok(ProviderFunctionOutput::new(Value::Concrete(
+                ConcreteValue::String("PF4791_RESULT_CANARY".into()),
+            )))
+        }
+
+        fn read(
+            &self,
+            _: &ResourceId,
+            _: &AppliedIdentifier,
+            _: ReadRequest,
+        ) -> BoxFuture<'_, ProviderResult<ReadOutcome>> {
+            unreachable!()
+        }
+
+        fn read_data_source(
+            &self,
+            _: &ProviderReadyDataSource,
+        ) -> BoxFuture<'_, ProviderResult<State>> {
+            unreachable!()
+        }
+
+        fn create(
+            &self,
+            _: &ResourceId,
+            _: CreateRequest,
+            _: CreateAttempt,
+        ) -> BoxFuture<'_, Result<CreateOutcome, CreateFailure>> {
+            unreachable!()
+        }
+
+        fn resume_create(
+            &self,
+            _: ResumeCreateRequest,
+        ) -> BoxFuture<'_, Result<ResumeOutcome, ResumeFailure>> {
+            unreachable!()
+        }
+
+        fn update(
+            &self,
+            _: &ResourceId,
+            _: &AppliedIdentifier,
+            _: UpdateRequest,
+            _: UpdateAttempt,
+        ) -> BoxFuture<'_, ProviderResult<UpdateOutcome>> {
+            unreachable!()
+        }
+
+        fn delete(&self, _: DeleteAttempt) -> BoxFuture<'_, ProviderResult<()>> {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn provider_function_arguments_remain_public_while_the_result_is_masked() {
+        let boundary = ProviderBoundary::fixture(FunctionProvider);
+        let witness = ValidatedProviderSchemaWitness::new_with_functions(
+            Vec::new(),
+            Default::default(),
+            Default::default(),
+            Vec::new(),
+            vec![
+                FunctionDeclaration::new("kms.decrypt", AttributeType::string()).parameter(
+                    FunctionParameter::required("ciphertext", AttributeType::string()),
+                ),
+            ],
+        )
+        .unwrap();
+        let arguments = [Value::Concrete(ConcreteValue::String(
+            "PF4791_ARG_CANARY".into(),
+        ))];
+        boundary
+            .call_function(ProviderFunctionRequest::fixture(
+                &witness.functions()[0],
+                &arguments,
+            ))
+            .unwrap();
+
+        let text = ProviderError::internal("arg PF4791_ARG_CANARY result PF4791_RESULT_CANARY")
+            .with_secrets(&boundary.secrets)
+            .to_string();
+        assert!(text.contains("PF4791_ARG_CANARY"), "{text}");
+        assert!(!text.contains("PF4791_RESULT_CANARY"), "{text}");
+        assert!(text.contains("result (secret)"), "{text}");
+    }
 
     #[test]
     fn provider_function_result_registration_masks_the_complete_error_chain() {
