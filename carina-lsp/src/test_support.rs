@@ -133,7 +133,7 @@ impl ProviderFactory for SnapshotFactory {
     fn create_provider(
         &self,
         session: &ProviderSession,
-    ) -> BoxFuture<'_, ProviderResult<ProviderInitialization>> {
+    ) -> BoxFuture<'_, ProviderResult<Box<dyn Provider>>> {
         self.inner()
             .expect("schema-only fixtures do not construct providers")
             .create_provider(session)

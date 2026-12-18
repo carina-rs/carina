@@ -33,7 +33,7 @@ impl ProviderFactory for Factory {
     fn create_provider(
         &self,
         _: &ProviderSession,
-    ) -> BoxFuture<'_, ProviderResult<ProviderInitialization>> {
+    ) -> BoxFuture<'_, ProviderResult<Box<dyn Provider>>> {
         unreachable!("diagnostics never initializes providers")
     }
 }

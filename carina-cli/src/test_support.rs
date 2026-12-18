@@ -704,16 +704,14 @@ impl carina_core::provider::ProviderFactory for ConfigurableMockFactory {
         session: &carina_core::provider::ProviderSession,
     ) -> carina_core::provider::BoxFuture<
         '_,
-        carina_core::provider::ProviderResult<carina_core::provider::ProviderInitialization>,
+        carina_core::provider::ProviderResult<Box<dyn carina_core::provider::Provider>>,
     > {
         carina_core::assert_differ_eq!(
             self.config.seen.lock().unwrap().last(),
             Some(session.configuration().attributes())
         );
         let provider = self.provider.create_provider();
-        Box::pin(async {
-            Ok(carina_core::provider::InitializeOutcome::new().with_provider(Box::new(provider)))
-        })
+        Box::pin(async { Ok(Box::new(provider) as Box<dyn carina_core::provider::Provider>) })
     }
 }
 

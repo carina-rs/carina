@@ -1286,28 +1286,28 @@ fn create_plan_parts(
                 let resolved_comparison =
                     comparison_provider.comparison_for(registry, &resource.id)?;
                 let owner_schema = resolved_comparison.owner_schema();
-                let context = resolved_comparison.context();
                 let validated_schema = owner_schema.schema();
                 let schema = validated_schema.as_schema();
                 let masked =
                     comparison_desired.masked_comparison(current_attributes, saved, Some(schema));
-                let result = context.with_references(references, &resource.id, |context| {
-                    diff_present_with_releases(
-                        comparison_desired,
-                        present,
-                        ExistingComparisonInputs {
-                            masked: &masked,
-                            current_attributes,
-                            saved,
-                            nested_write_only: saved_attrs.nested_write_only(&resource.id),
-                            prev_explicit: prev_explicit_for_resource,
-                            schema: Some(schema),
-                            context,
-                            observations: &context.observation(),
-                        },
-                        validated_schema,
-                    )
-                })?;
+                let result =
+                    PlanningComparison::with_references(references, &resource.id, |context| {
+                        diff_present_with_releases(
+                            comparison_desired,
+                            present,
+                            ExistingComparisonInputs {
+                                masked: &masked,
+                                current_attributes,
+                                saved,
+                                nested_write_only: saved_attrs.nested_write_only(&resource.id),
+                                prev_explicit: prev_explicit_for_resource,
+                                schema: Some(schema),
+                                context,
+                                observations: &context.observation(),
+                            },
+                            validated_schema,
+                        )
+                    })?;
                 match result.diff {
                     PresentDiff::Update {
                         id,
@@ -1351,8 +1351,10 @@ fn create_plan_parts(
                         }
 
                         let identifier = present.identifier().clone();
-                        let changed_create_only =
-                            context.with_references(references, &resource.id, |context| {
+                        let changed_create_only = PlanningComparison::with_references(
+                            references,
+                            &resource.id,
+                            |context| {
                                 let authored_views =
                                     super::comparison::project_authored_attribute_views(
                                         &masked,
@@ -1367,7 +1369,8 @@ fn create_plan_parts(
                                     schema,
                                     context,
                                 )
-                            })?;
+                            },
+                        )?;
 
                         if let Some(changed_create_only) =
                             ChangedCreateOnly::new(changed_create_only)
@@ -2018,7 +2021,7 @@ fn promote_pending_replaces_for_dependents(
             let desired = PlanInputDesired::with_resource_schema(resource, Some(schema));
             let masked =
                 desired.masked_comparison(current.comparison_attributes(), None, Some(schema));
-            let create_only_refs = resolved_comparison.context().with_references(
+            let create_only_refs = crate::differ::PlanningComparison::with_references(
                 references,
                 &resource.id,
                 |context| {

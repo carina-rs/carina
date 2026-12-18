@@ -169,7 +169,6 @@ impl TryFrom<RawAssignabilityEdgeDeclaration> for AssignabilityEdgeDeclaration {
 
 /// Resource schemas and provider-wide assignability and function declarations.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct ProviderSchemaEnvelope {
     pub resources: Vec<ResourceSchema>,
     /// Required even for providers that declare no identity edges.

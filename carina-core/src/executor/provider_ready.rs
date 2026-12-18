@@ -1900,7 +1900,7 @@ mod provider_config_tests {
         fn create_provider(
             &self,
             _config: &crate::provider::ProviderSession,
-        ) -> BoxFuture<'_, ProviderResult<crate::provider::ProviderInitialization>> {
+        ) -> BoxFuture<'_, ProviderResult<Box<dyn crate::provider::Provider>>> {
             unreachable!("config preparation tests do not create providers")
         }
 
@@ -3292,7 +3292,7 @@ mod provider_config_tests {
         fn create_provider(
             &self,
             _config: &crate::provider::ProviderSession,
-        ) -> BoxFuture<'_, ProviderResult<crate::provider::ProviderInitialization>> {
+        ) -> BoxFuture<'_, ProviderResult<Box<dyn crate::provider::Provider>>> {
             unreachable!("routing tests do not create providers")
         }
 
@@ -4174,7 +4174,7 @@ mod provider_config_tests {
         fn create_provider(
             &self,
             _config: &crate::provider::ProviderSession,
-        ) -> BoxFuture<'_, ProviderResult<crate::provider::ProviderInitialization>> {
+        ) -> BoxFuture<'_, ProviderResult<Box<dyn crate::provider::Provider>>> {
             unreachable!("config preparation tests do not create providers")
         }
 
@@ -4296,7 +4296,7 @@ mod provider_config_tests {
         fn create_provider(
             &self,
             _config: &crate::provider::ProviderSession,
-        ) -> BoxFuture<'_, ProviderResult<crate::provider::ProviderInitialization>> {
+        ) -> BoxFuture<'_, ProviderResult<Box<dyn crate::provider::Provider>>> {
             unreachable!("config preparation tests do not create providers")
         }
 
@@ -4417,8 +4417,7 @@ mod provider_config_tests {
             fn create_provider(
                 &self,
                 _config: &crate::provider::ProviderSession,
-            ) -> BoxFuture<'_, ProviderResult<crate::provider::ProviderInitialization>>
-            {
+            ) -> BoxFuture<'_, ProviderResult<Box<dyn crate::provider::Provider>>> {
                 unreachable!("config preparation tests do not create providers")
             }
 

@@ -214,13 +214,8 @@ fn differ_treats_equal_cyclic_values_as_unchanged() {
         "test".into(),
         text_fixtures::initialized(text_fixtures::idle_provider()),
     );
-    let comparison = providers
-        .comparison_context_for(
-            &id,
-            schemas
-                .get("test", "wafv2.WebACL", SchemaKind::Resource)
-                .expect("comparison owner schema is registered"),
-        )
+    providers
+        .comparison_for(&schemas, &id)
         .expect("comparison provider route is initialized");
 
     let desired = resolve_resource(desired, &schemas);
@@ -230,7 +225,6 @@ fn differ_treats_equal_cyclic_values_as_unchanged() {
         &saved,
         None,
         Some(witness.resources()[0].as_schema()),
-        &comparison,
         &carina_core::references::prepare_empty_for_tests(),
     )
     .unwrap();
@@ -280,13 +274,8 @@ fn differ_surfaces_a_real_change_inside_a_cyclic_value() {
         "test".into(),
         text_fixtures::initialized(text_fixtures::idle_provider()),
     );
-    let comparison = providers
-        .comparison_context_for(
-            &id,
-            schemas
-                .get("test", "wafv2.WebACL", SchemaKind::Resource)
-                .expect("comparison owner schema is registered"),
-        )
+    providers
+        .comparison_for(&schemas, &id)
         .expect("comparison provider route is initialized");
 
     let desired = resolve_resource(desired, &schemas);
@@ -296,7 +285,6 @@ fn differ_surfaces_a_real_change_inside_a_cyclic_value() {
         &saved,
         None,
         Some(witness.resources()[0].as_schema()),
-        &comparison,
         &carina_core::references::prepare_empty_for_tests(),
     )
     .unwrap();

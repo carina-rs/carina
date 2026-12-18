@@ -810,7 +810,7 @@ impl ProviderFactory for EnumShadowFactory {
         Box<
             dyn std::future::Future<
                     Output = carina_core::provider::ProviderResult<
-                        carina_core::provider::ProviderInitialization,
+                        Box<dyn carina_core::provider::Provider>,
                     >,
                 > + Send
                 + '_,

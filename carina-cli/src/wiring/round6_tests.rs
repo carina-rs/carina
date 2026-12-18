@@ -36,7 +36,7 @@ impl ProviderFactory for NamedFactory {
     fn create_provider(
         &self,
         _: &ProviderSession,
-    ) -> BoxFuture<'_, ProviderResult<ProviderInitialization>> {
+    ) -> BoxFuture<'_, ProviderResult<Box<dyn Provider>>> {
         unreachable!()
     }
     fn create_normalizer(

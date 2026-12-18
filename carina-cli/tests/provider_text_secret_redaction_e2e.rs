@@ -975,7 +975,7 @@ fn round4_state_only_destroy_uses_desired_set_and_keeps_public_config() {
         fn create_provider(
             &self,
             session: &ProviderSession,
-        ) -> BoxFuture<'_, ProviderResult<ProviderInitialization>> {
+        ) -> BoxFuture<'_, ProviderResult<Box<dyn Provider>>> {
             // State holds only secret hashes, so this resource's plaintext was
             // never sent in this run and cannot appear in provider text.
             let mut writer = carina_core::provider_text::RedactingLineWriter::new(
@@ -987,7 +987,9 @@ fn round4_state_only_destroy_uses_desired_set_and_keeps_public_config() {
                 .unwrap();
             writer.finish().unwrap();
             let provider = EchoMock::new(Failure::StateOnly).with_delete_counter(self.0.clone());
-            Box::pin(async move { Ok(InitializeOutcome::new().with_provider(Box::new(provider))) })
+            Box::pin(
+                async move { Ok(Box::new(provider) as Box<dyn carina_core::provider::Provider>) },
+            )
         }
     }
     if let Some(stderr) = in_child(

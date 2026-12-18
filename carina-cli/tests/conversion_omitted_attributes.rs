@@ -74,7 +74,7 @@ impl ProviderFactory for OmittedFactory {
     fn create_provider(
         &self,
         session: &ProviderSession,
-    ) -> BoxFuture<'_, ProviderResult<ProviderInitialization>> {
+    ) -> BoxFuture<'_, ProviderResult<Box<dyn Provider>>> {
         self.inner.create_provider(session)
     }
 

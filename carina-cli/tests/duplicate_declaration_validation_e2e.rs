@@ -30,7 +30,7 @@ impl ProviderFactory for DuplicateTestFactory {
     fn create_provider(
         &self,
         _config: &carina_core::provider::ProviderSession,
-    ) -> BoxFuture<'_, ProviderResult<carina_core::provider::ProviderInitialization>> {
+    ) -> BoxFuture<'_, ProviderResult<Box<dyn carina_core::provider::Provider>>> {
         Box::pin(async { panic!("validation tests never instantiate providers") })
     }
 

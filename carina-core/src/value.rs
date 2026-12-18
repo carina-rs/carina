@@ -7351,14 +7351,7 @@ mod tests {
         );
         let current = crate::resource::SnapshotState::existing(desired.id.clone(), attributes);
         assert!(matches!(
-            crate::differ::diff_test(
-                &desired,
-                &current,
-                None,
-                None,
-                Some(schema.as_schema()),
-                &crate::differ::exact_comparison_schema_for_tests()
-            ),
+            crate::differ::diff_test(&desired, &current, None, None, Some(schema.as_schema()),),
             crate::differ::Diff::NoChange(_)
         ));
     }
@@ -7405,14 +7398,7 @@ mod tests {
         );
         let current = crate::resource::SnapshotState::existing(desired.id.clone(), attributes);
         assert!(matches!(
-            crate::differ::diff_test(
-                &desired,
-                &current,
-                None,
-                None,
-                Some(schema.as_schema()),
-                &crate::differ::exact_comparison_schema_for_tests()
-            ),
+            crate::differ::diff_test(&desired, &current, None, None, Some(schema.as_schema()),),
             crate::differ::Diff::NoChange(_)
         ));
         let collision = Value::Concrete(ConcreteValue::Map(IndexMap::from([
@@ -14334,7 +14320,6 @@ mod tests {
                     .unwrap()
                     .as_schema(),
             ),
-            &crate::differ::exact_comparison_schema_for_tests(),
         );
         assert!(
             matches!(result, Diff::NoChange(_)),

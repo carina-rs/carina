@@ -1,6 +1,6 @@
 use carina_core::provider::{
-    BoxFuture, CanonicalProviderConfigAttributes, ProviderFactory, ProviderInitialization,
-    ProviderResult, ProviderSession, ProviderValidationInputs,
+    BoxFuture, CanonicalProviderConfigAttributes, Provider, ProviderFactory, ProviderResult,
+    ProviderSession, ProviderValidationInputs,
 };
 use carina_core::schema::{
     AttributeType, ValidatedConfigSchema, ValidatedProviderSchemaWitness, ValidatedResourceSchema,
@@ -30,7 +30,7 @@ impl ProviderFactory for DurationConfiguration<'_> {
     fn create_provider(
         &self,
         session: &ProviderSession,
-    ) -> BoxFuture<'_, ProviderResult<ProviderInitialization>> {
+    ) -> BoxFuture<'_, ProviderResult<Box<dyn Provider>>> {
         self.0.create_provider(session)
     }
 

@@ -1773,7 +1773,7 @@ impl ProviderFactory for AliasFactory {
     fn create_provider(
         &self,
         _config: &crate::provider::ProviderSession,
-    ) -> BoxFuture<'_, ProviderResult<crate::provider::ProviderInitialization>> {
+    ) -> BoxFuture<'_, ProviderResult<Box<dyn crate::provider::Provider>>> {
         unreachable!("test factory does not create providers")
     }
     fn schema_witness(&self) -> crate::schema::ValidatedProviderSchemaWitness {

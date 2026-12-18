@@ -1989,10 +1989,9 @@ impl ProviderFactory for FailBCreateFactory {
     fn create_provider(
         &self,
         _config: &carina_core::provider::ProviderSession,
-    ) -> BoxFuture<'_, ProviderResult<carina_core::provider::ProviderInitialization>> {
+    ) -> BoxFuture<'_, ProviderResult<Box<dyn carina_core::provider::Provider>>> {
         Box::pin(async {
-            Ok(carina_core::provider::InitializeOutcome::new()
-                .with_provider(Box::new(FailBCreateProvider)))
+            Ok(Box::new(FailBCreateProvider) as Box<dyn carina_core::provider::Provider>)
         })
     }
 
@@ -2469,11 +2468,11 @@ impl ProviderFactory for ApplyTimeReadFactory {
     fn create_provider(
         &self,
         _config: &carina_core::provider::ProviderSession,
-    ) -> BoxFuture<'_, ProviderResult<carina_core::provider::ProviderInitialization>> {
+    ) -> BoxFuture<'_, ProviderResult<Box<dyn carina_core::provider::Provider>>> {
         let shared = self.shared.clone();
         Box::pin(async move {
-            Ok(carina_core::provider::InitializeOutcome::new()
-                .with_provider(Box::new(ApplyTimeReadProvider { shared })))
+            Ok(Box::new(ApplyTimeReadProvider { shared })
+                as Box<dyn carina_core::provider::Provider>)
         })
     }
 
@@ -2741,11 +2740,11 @@ impl ProviderFactory for ApplyCascadeAwsccFactory {
     fn create_provider(
         &self,
         _config: &carina_core::provider::ProviderSession,
-    ) -> BoxFuture<'_, ProviderResult<carina_core::provider::ProviderInitialization>> {
+    ) -> BoxFuture<'_, ProviderResult<Box<dyn carina_core::provider::Provider>>> {
         let shared = self.shared.clone();
         Box::pin(async move {
-            Ok(carina_core::provider::InitializeOutcome::new()
-                .with_provider(Box::new(ApplyCascadeProvider { shared })))
+            Ok(Box::new(ApplyCascadeProvider { shared })
+                as Box<dyn carina_core::provider::Provider>)
         })
     }
 
@@ -6972,7 +6971,6 @@ fn block_unique_name_attribute_no_diff_when_hydrated() {
         &saved,
         Some(&crate::test_support::stored_authoring_fixture(prev_explicit.clone(), None).view()),
         Some(schema.as_schema()),
-        &carina_core::differ::exact_comparison_schema_for_tests(),
         &carina_core::references::prepare_empty_for_tests(),
     )
     .unwrap();

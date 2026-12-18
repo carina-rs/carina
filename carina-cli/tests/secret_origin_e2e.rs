@@ -1,7 +1,6 @@
 use carina_cli::wiring::LoadedProviderFactory;
 use carina_core::provider::{
-    BoxFuture, CanonicalProviderConfigAttributes, ProviderFactory, ProviderInitialization,
-    ProviderResult,
+    BoxFuture, CanonicalProviderConfigAttributes, Provider, ProviderFactory, ProviderResult,
 };
 use carina_core::schema::{ValidatedProviderSchemaWitness, ValidatedResourceSchema};
 
@@ -37,7 +36,7 @@ impl ProviderFactory for SecretFactory {
     fn create_provider(
         &self,
         _: &carina_core::provider::ProviderSession,
-    ) -> BoxFuture<'_, ProviderResult<ProviderInitialization>> {
+    ) -> BoxFuture<'_, ProviderResult<Box<dyn Provider>>> {
         Box::pin(async { panic!("validation never instantiates providers") })
     }
 }

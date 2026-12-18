@@ -32,12 +32,7 @@ fn concrete_string(value: impl Into<ValueString>) -> Value {
 }
 
 fn canonical_create_only_value_string_for_test(value: &Value) -> Option<String> {
-    canonical_create_only_value_string(
-        value,
-        None,
-        crate::schema::empty_defs_for_schema_walks(),
-        &crate::differ::exact_comparison_context_for_tests(),
-    )
+    canonical_create_only_value_string(value, None, crate::schema::empty_defs_for_schema_walks())
 }
 
 fn anonymous_state_entry<I, K, P: crate::resource::StateValueLeaf>(

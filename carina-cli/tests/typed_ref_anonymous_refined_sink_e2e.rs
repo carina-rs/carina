@@ -62,17 +62,13 @@ impl ProviderFactory for TypedRefMockFactory {
     fn create_provider(
         &self,
         _: &carina_core::provider::ProviderSession,
-    ) -> BoxFuture<'_, ProviderResult<carina_core::provider::ProviderInitialization>> {
+    ) -> BoxFuture<'_, ProviderResult<Box<dyn carina_core::provider::Provider>>> {
         Box::pin(async {
-            Ok(
-                carina_core::provider::InitializeOutcome::new().with_provider(Box::new(
-                    OutputMock {
-                        output: Value::Concrete(ConcreteValue::String("good-value".into())),
-                        port: 80,
-                        creates: Mutex::new(Vec::new()),
-                    },
-                )),
-            )
+            Ok(Box::new(OutputMock {
+                output: Value::Concrete(ConcreteValue::String("good-value".into())),
+                port: 80,
+                creates: Mutex::new(Vec::new()),
+            }) as Box<dyn carina_core::provider::Provider>)
         })
     }
 

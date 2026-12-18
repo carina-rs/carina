@@ -1898,9 +1898,10 @@ fn build_state_after_apply_with_comparisons<S: Clone>(
             .comparison_for(&resource.id)
             .map_err(AppError::from)?;
         let owner_schema = resolved_comparison.owner_schema();
-        let comparison_schema = resolved_comparison.context();
-        let resource_state =
-            comparison_schema.with_authoring(references, &resource.id, |comparison| {
+        let resource_state = carina_core::differ::AuthoringComparison::with_authoring(
+            references,
+            &resource.id,
+            |comparison| {
                 let schema = Some(owner_schema.schema().as_schema());
                 Ok::<_, AppError>(match &planned.source {
                     UpsertSource::Complete { state, request } => {
@@ -1989,7 +1990,8 @@ fn build_state_after_apply_with_comparisons<S: Clone>(
                         )
                     }
                 })
-            })??;
+            },
+        )??;
         state.upsert_resource(resource_state)?;
     }
 
@@ -2753,21 +2755,19 @@ mod apply_state_save_tests {
         )
         .with_identifier("id-123");
         let comparison = provider.comparison_for(&schemas, &id).unwrap();
-        let row = comparison
-            .context()
-            .with_observation(|observation| {
-                ResourceState::from_provider_state_for_resource_and_schema(
-                    &resource,
-                    &previous,
-                    None,
-                    Some(comparison.owner_schema().schema().as_schema()),
-                    RowBasis::Imported,
-                    None,
-                    observation,
-                )
-            })
-            .unwrap()
-            .unwrap();
+        let row = carina_core::differ::ObservationComparison::with_observation(|observation| {
+            ResourceState::from_provider_state_for_resource_and_schema(
+                &resource,
+                &previous,
+                None,
+                Some(comparison.owner_schema().schema().as_schema()),
+                RowBasis::Imported,
+                None,
+                observation,
+            )
+        })
+        .unwrap()
+        .unwrap();
         let prior_explicit = row.stored_explicit_for_test().authored_for_assertion();
         let mut state = StateFile::new();
         state.upsert_resource(row).unwrap();

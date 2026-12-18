@@ -867,12 +867,10 @@ impl carina_core::provider::ProviderFactory for ConfiguredBuiltinMock {
     fn create_provider(
         &self,
         session: &carina_core::provider::ProviderSession,
-    ) -> BoxFuture<'_, ProviderResult<carina_core::provider::ProviderInitialization>> {
+    ) -> BoxFuture<'_, ProviderResult<Box<dyn carina_core::provider::Provider>>> {
         let mut provider = self.create_provider();
         provider.function_instance = session.binding().unwrap_or("mock").to_owned();
-        Box::pin(async move {
-            Ok(carina_core::provider::InitializeOutcome::new().with_provider(Box::new(provider)))
-        })
+        Box::pin(async move { Ok(Box::new(provider) as Box<dyn carina_core::provider::Provider>) })
     }
 }
 
@@ -907,7 +905,7 @@ impl carina_core::provider::ProviderFactory for MockNormalizer {
     fn create_provider(
         &self,
         _: &carina_core::provider::ProviderSession,
-    ) -> BoxFuture<'_, ProviderResult<carina_core::provider::ProviderInitialization>> {
+    ) -> BoxFuture<'_, ProviderResult<Box<dyn carina_core::provider::Provider>>> {
         Box::pin(async {
             Err(ProviderError::internal(
                 "normalizer-only factory cannot create providers",

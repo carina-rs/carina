@@ -478,12 +478,11 @@ impl ProviderBoundary<'static> {
         let factory = construction.factory();
         let session = construction.session();
         session.install_event_schemas(construction.witness())?;
-        let (provider, _outcome) = session
+        let provider = session
             .diagnostics
             .dispatch(|| factory.create_provider(session))
             .await
-            .map_err(|error| error.with_secrets(&session.secrets))?
-            .into_parts();
+            .map_err(|error| error.with_secrets(&session.secrets))?;
         let normalizer = Self::initialize_normalizer(construction).await?;
         Ok(InitializedProvider {
             provider: std::sync::Arc::new(Self {

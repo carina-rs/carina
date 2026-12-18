@@ -1,8 +1,8 @@
 use std::sync::Arc;
 
 use carina_core::provider::{
-    BoxFuture, CanonicalProviderConfigAttributes, ProviderError, ProviderFactory,
-    ProviderInitialization, ProviderResult,
+    BoxFuture, CanonicalProviderConfigAttributes, Provider, ProviderError, ProviderFactory,
+    ProviderResult,
 };
 use carina_core::schema::{
     AssignabilityEdge, AttributeSchema, AttributeType, ResourceSchema, SchemaRegistry,
@@ -40,7 +40,7 @@ impl ProviderFactory for EdgeFactory {
     fn create_provider(
         &self,
         _: &carina_core::provider::ProviderSession,
-    ) -> BoxFuture<'_, ProviderResult<ProviderInitialization>> {
+    ) -> BoxFuture<'_, ProviderResult<Box<dyn Provider>>> {
         Box::pin(async { Err(ProviderError::internal("schema-only identity edge fixture")) })
     }
     fn schemas(&self) -> Vec<ValidatedResourceSchema> {

@@ -1,7 +1,7 @@
 use super::*;
 use crate::provider::{
-    BoxFuture, CanonicalProviderConfigAttributes, LoadedProviderSnapshot, ProviderFactory,
-    ProviderInitialization, ProviderResult,
+    BoxFuture, CanonicalProviderConfigAttributes, LoadedProviderSnapshot, Provider,
+    ProviderFactory, ProviderResult,
 };
 use crate::schema::{
     AttributeSchema, AttributeType as DraftType, RawShape, ResourceSchema, SchemaKind,
@@ -36,7 +36,7 @@ impl ProviderFactory for Factory {
     fn create_provider(
         &self,
         _: &crate::provider::ProviderSession,
-    ) -> BoxFuture<'_, ProviderResult<ProviderInitialization>> {
+    ) -> BoxFuture<'_, ProviderResult<Box<dyn Provider>>> {
         Box::pin(async { panic!("annotation fixtures only validate") })
     }
     fn schemas(&self) -> Vec<ValidatedResourceSchema> {

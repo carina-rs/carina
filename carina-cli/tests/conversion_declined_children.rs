@@ -25,7 +25,7 @@ impl ProviderFactory for ChildFactory {
     fn create_provider(
         &self,
         session: &ProviderSession,
-    ) -> BoxFuture<'_, ProviderResult<ProviderInitialization>> {
+    ) -> BoxFuture<'_, ProviderResult<Box<dyn Provider>>> {
         self.inner.create_provider(session)
     }
     fn create_normalizer(

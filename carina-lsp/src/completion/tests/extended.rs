@@ -26,7 +26,7 @@ impl ProviderFactory for NamedAnnotationCompletionFactory {
         _: &carina_core::provider::ProviderSession,
     ) -> carina_core::provider::BoxFuture<
         '_,
-        carina_core::provider::ProviderResult<carina_core::provider::ProviderInitialization>,
+        carina_core::provider::ProviderResult<Box<dyn carina_core::provider::Provider>>,
     > {
         Box::pin(async { panic!("completion does not initialize providers") })
     }
@@ -3465,7 +3465,7 @@ for _, account_id in orgs.accounts {
             _: &carina_core::provider::ProviderSession,
         ) -> carina_core::provider::BoxFuture<
             '_,
-            carina_core::provider::ProviderResult<carina_core::provider::ProviderInitialization>,
+            carina_core::provider::ProviderResult<Box<dyn carina_core::provider::Provider>>,
         > {
             Box::pin(async { unreachable!("completion does not initialize providers") })
         }
@@ -3948,7 +3948,7 @@ fn completion_uses_the_directory_partial_catalog_instead_of_the_document_catalog
             _: &carina_core::provider::ProviderSession,
         ) -> carina_core::provider::BoxFuture<
             '_,
-            carina_core::provider::ProviderResult<carina_core::provider::ProviderInitialization>,
+            carina_core::provider::ProviderResult<Box<dyn carina_core::provider::Provider>>,
         > {
             Box::pin(async {
                 Err(carina_core::provider::ProviderError::internal(

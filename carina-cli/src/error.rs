@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use carina_core::hint::ProjectCommand;
 use carina_core::plan::PlanError;
-use carina_core::provider::HostError;
+use carina_core::provider::{HostError, ProviderInstanceKey};
 use carina_core::resource::{ResolvedResourceId, ResourceId};
 use carina_state::BackendError;
 
@@ -360,6 +360,29 @@ impl std::fmt::Display for SavedPlanProviderArtifactMismatchError {
 }
 
 impl std::error::Error for SavedPlanProviderArtifactMismatchError {}
+
+/// A provider instance recorded in a saved plan was not initialized.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SavedPlanProviderInstanceMismatchError {
+    pub instance: ProviderInstanceKey,
+    pub replan_command: String,
+}
+
+impl std::fmt::Display for SavedPlanProviderInstanceMismatchError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let instance = match self.instance.provider_instance() {
+            Some(binding) => format!("{}.{}", self.instance.provider(), binding),
+            None => format!("{} (default)", self.instance.provider()),
+        };
+        write!(
+            formatter,
+            "Provider instance mismatch for `{instance}`: recorded in the saved plan but not initialized.\nRe-run `{}` to produce a new saved plan before applying.",
+            self.replan_command,
+        )
+    }
+}
+
+impl std::error::Error for SavedPlanProviderInstanceMismatchError {}
 
 /// The state-locked directive diff no longer matches the exact set recorded
 /// in a saved plan.
@@ -1446,6 +1469,10 @@ pub enum AppError {
     #[error("{0}")]
     SavedPlanProviderArtifactMismatch(SavedPlanProviderArtifactMismatchError),
 
+    /// A saved plan's recorded provider instances differ from the apply router.
+    #[error("{0}")]
+    SavedPlanProviderInstanceMismatch(Box<SavedPlanProviderInstanceMismatchError>),
+
     /// Locked state implies a different state-only directive update set than
     /// the one approved in the saved plan.
     #[error(transparent)]
@@ -1807,6 +1834,7 @@ fn parse_failures_for_display(error: &AppError) -> Option<Vec<&carina_core::pars
         | AppError::SavedPlanProviderEvidence(_)
         | AppError::SavedPlanSchemaMismatch(_)
         | AppError::SavedPlanProviderArtifactMismatch(_)
+        | AppError::SavedPlanProviderInstanceMismatch(_)
         | AppError::SavedPlanDirectiveChangesMismatch(_)
         | AppError::PartialSuccess(_)
         | AppError::Interrupted

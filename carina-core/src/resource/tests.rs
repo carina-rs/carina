@@ -2603,19 +2603,10 @@ fn enum_pairing_hashes_keep_dotted_strings_literal() {
     let dotted = Value::Concrete(ConcreteValue::String("A.json".into()));
     let api = Value::Concrete(ConcreteValue::String("json".into()));
     let defs = crate::schema::empty_defs_for_schema_walks();
-    let context = crate::differ::exact_comparison_context_for_tests();
-    let dotted_hashes = super::snapshot_comparison::pairing_hashes(
-        &dotted.to_snapshot(),
-        Some(&attr_type),
-        defs,
-        &context,
-    );
-    let api_hashes = super::snapshot_comparison::pairing_hashes(
-        &api.to_snapshot(),
-        Some(&attr_type),
-        defs,
-        &context,
-    );
+    let dotted_hashes =
+        super::snapshot_comparison::pairing_hashes(&dotted.to_snapshot(), Some(&attr_type), defs);
+    let api_hashes =
+        super::snapshot_comparison::pairing_hashes(&api.to_snapshot(), Some(&attr_type), defs);
 
     assert!(
         dotted_hashes.iter().all(|hash| !api_hashes.contains(hash)),

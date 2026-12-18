@@ -30,14 +30,7 @@ fn diff_test<P: crate::resource::StateValueLeaf>(
     prev_explicit: Option<&ExplicitFieldsView>,
     schema: Option<&ResourceSchema>,
 ) -> Diff {
-    super::diff_test(
-        desired,
-        current,
-        saved,
-        prev_explicit,
-        schema,
-        &super::exact_comparison_schema_for_tests(),
-    )
+    super::diff_test(desired, current, saved, prev_explicit, schema)
 }
 
 fn existing_state(id: ResourceId, attributes: HashMap<String, Value>) -> State {

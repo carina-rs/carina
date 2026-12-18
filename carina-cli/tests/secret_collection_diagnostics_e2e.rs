@@ -4,8 +4,8 @@ use std::sync::Arc;
 
 use carina_cli::wiring::LoadedProviderFactory;
 use carina_core::provider::{
-    BoxFuture, CanonicalProviderConfigAttributes, ProviderFactory, ProviderInitialization,
-    ProviderResult, loaded_provider_snapshot_from_factories,
+    BoxFuture, CanonicalProviderConfigAttributes, Provider, ProviderFactory, ProviderResult,
+    loaded_provider_snapshot_from_factories,
 };
 use carina_core::schema::{
     AttributeSchema, AttributeType, ResourceSchema, SchemaRegistry, TypeIdentity,
@@ -36,7 +36,7 @@ impl ProviderFactory for CollectionFactory {
     fn create_provider(
         &self,
         _: &carina_core::provider::ProviderSession,
-    ) -> BoxFuture<'_, ProviderResult<ProviderInitialization>> {
+    ) -> BoxFuture<'_, ProviderResult<Box<dyn Provider>>> {
         Box::pin(async { panic!("validation must not instantiate providers") })
     }
 

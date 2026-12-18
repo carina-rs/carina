@@ -64,7 +64,7 @@ fn assignability_edges_min_supported_protocol_version_is_current() {
 }
 
 #[test]
-fn provider_schema_envelope_rejects_missing_and_unknown_fields() {
+fn provider_schema_envelope_requires_known_fields_and_accepts_unknown_fields() {
     let complete = serde_json::json!({
         "resources": [],
         "assignability_edges": [],
@@ -76,8 +76,9 @@ fn provider_schema_envelope_rejects_missing_and_unknown_fields() {
         let error = serde_json::from_value::<ProviderSchemaEnvelope>(incomplete).unwrap_err();
         assert!(error.to_string().contains(field), "{error}");
     }
-    let mut unknown = complete;
-    unknown["unexpected"] = serde_json::json!([]);
-    let error = serde_json::from_value::<ProviderSchemaEnvelope>(unknown).unwrap_err();
-    assert!(error.to_string().contains("unknown field"), "{error}");
+    let mut extended = complete.clone();
+    extended["unexpected"] = serde_json::json!([]);
+    let envelope = serde_json::from_value::<ProviderSchemaEnvelope>(extended)
+        .expect("unknown envelope fields are accepted");
+    assert_eq!(serde_json::to_value(envelope).unwrap(), complete);
 }

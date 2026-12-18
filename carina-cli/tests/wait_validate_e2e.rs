@@ -53,11 +53,8 @@ impl ProviderFactory for WaitTestFactory {
     fn create_provider(
         &self,
         _config: &carina_core::provider::ProviderSession,
-    ) -> BoxFuture<'_, ProviderResult<carina_core::provider::ProviderInitialization>> {
-        Box::pin(async {
-            Ok(carina_core::provider::InitializeOutcome::new()
-                .with_provider(Box::new(NoopProvider)))
-        })
+    ) -> BoxFuture<'_, ProviderResult<Box<dyn carina_core::provider::Provider>>> {
+        Box::pin(async { Ok(Box::new(NoopProvider) as Box<dyn carina_core::provider::Provider>) })
     }
     fn create_normalizer(
         &self,

@@ -3935,6 +3935,10 @@ impl<P> ReloadedPlanFile<SnapshotLeaf, P> {
     }
 }
 impl<V: PlanValueKind, P> ReloadedPlanFile<V, P> {
+    pub(crate) fn provider_instances(&self) -> &PlanProviderInstances {
+        &self.evidence.provider_instances.0
+    }
+
     pub(crate) fn try_map_plan<Q, E>(
         self,
         transform: impl FnOnce(P) -> Result<Q, E>,
@@ -7663,7 +7667,7 @@ mod load_upstream_states_tests {
             _: &carina_core::provider::ProviderSession,
         ) -> carina_core::provider::BoxFuture<
             '_,
-            carina_core::provider::ProviderResult<carina_core::provider::ProviderInitialization>,
+            carina_core::provider::ProviderResult<Box<dyn carina_core::provider::Provider>>,
         > {
             unreachable!(
                 "upstream admission uses installed metadata without provider initialization"
@@ -8019,7 +8023,7 @@ mod load_upstream_states_tests {
     }
 
     #[tokio::test]
-    async fn provider_reference_scope_ignores_default_tag_upstream_values() {
+    async fn read_only_provider_configs_ignore_default_tag_upstream_values() {
         let temp = tempfile::tempdir().unwrap();
         let referenced = temp.path().join("referenced");
         let unrelated = temp.path().join("unrelated");
@@ -8074,7 +8078,7 @@ mod load_upstream_states_tests {
     }
 
     #[tokio::test]
-    async fn provider_reference_scope_follows_resource_refs_to_upstream_state() {
+    async fn read_only_provider_configs_load_upstreams_through_resource_refs() {
         let (_temp, downstream, parsed) =
             crate::provider_upstream_test_support::provider_upstream_fixture();
         let mut parsed = parsed
@@ -8116,7 +8120,9 @@ mod load_upstream_states_tests {
             &crate::wiring::RuntimeCredentialCatalog::from_consented([]),
         )
         .await
-        .expect("provider scope must load upstreams reached through resource attributes");
+        .expect(
+            "read-only provider configs must load upstreams reached through resource attributes",
+        );
 
         carina_core::assert_differ_eq!(
             inputs.configs().configurations()[0]
@@ -8130,7 +8136,7 @@ mod load_upstream_states_tests {
     }
 
     #[test]
-    fn provider_reference_scope_resource_walk_is_cycle_safe() {
+    fn read_only_provider_config_upstream_walk_is_cycle_safe() {
         let mut parsed = carina_core::parser::ExpandedInferredFile::default();
         parsed.providers.push(ProviderConfig {
             name: "test".to_string(),

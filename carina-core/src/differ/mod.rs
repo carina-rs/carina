@@ -242,7 +242,6 @@ pub(crate) fn managed_binding_stability_for_resources<'a, D: 'a + Clone>(
         let current_attributes = current.comparison_attributes();
         let resolved_comparison = provider.comparison_for(registry, &resource.id)?;
         let owner_schema = resolved_comparison.owner_schema();
-        let context = resolved_comparison.context();
         let schema = owner_schema.schema();
         let desired_attributes = CanonicalComparisonAttributes::canonicalize(
             resource.resolved_attributes(),
@@ -254,7 +253,7 @@ pub(crate) fn managed_binding_stability_for_resources<'a, D: 'a + Clone>(
             comparison_saved.get(&resource.id),
             Some(schema.as_schema()),
         );
-        let diff = context.with_references(references, &resource.id, |context| {
+        let diff = PlanningComparison::with_references(references, &resource.id, |context| {
             diff_present_resource_with_releases(
                 resource,
                 &desired_attributes,
@@ -299,7 +298,7 @@ pub(crate) fn managed_binding_stability_for_resources<'a, D: 'a + Clone>(
             );
             continue;
         }
-        if context.with_references(references, &resource.id, |context| {
+        if PlanningComparison::with_references(references, &resource.id, |context| {
             let authored_views = comparison::project_authored_attribute_views(
                 &masked,
                 prev_explicit.get(&resource.id),
@@ -993,19 +992,14 @@ use crate::plan::Plan;
 #[cfg(test)]
 use crate::schema::CompiledAttributeType as AttributeType;
 pub use comparison::{
-    AuthoringComparison, AuthoringEquality, ComparisonContext, ComparisonError, ComparisonSchema,
+    AuthoringComparison, AuthoringEquality, ComparisonContext, ComparisonError,
     ObservationComparison, ObservationEquality, PlanningComparison, PlanningEquality,
     ReferenceEquality, public_final_desired_matches_provider,
 };
 
 #[cfg(any(test, feature = "test-utils"))]
 pub fn exact_comparison_context_for_tests() -> ObservationComparison<'static> {
-    exact_comparison_schema_for_tests().observation_for_test()
-}
-
-#[cfg(any(test, feature = "test-utils"))]
-pub fn exact_comparison_schema_for_tests() -> ComparisonSchema {
-    ComparisonSchema::for_test()
+    ObservationComparison::for_test()
 }
 
 #[cfg(test)]
@@ -1021,8 +1015,8 @@ pub(crate) use comparison::ApplyTimeCreateOnlyChange;
 // and executor patch construction uses the same key/value gate.
 pub(crate) use comparison::{
     ApplyTimeComparisonError, AttrComparison, LeafProvenance, OperandOrigins, RenderedChanges,
-    TypedAttr, find_apply_time_changed_attributes, key_should_enter_patch,
-    secret_grafted_comparison_view, type_aware_equal,
+    SavedPlanComparison, TypedAttr, canonical_string, find_apply_time_changed_attributes,
+    key_should_enter_patch, secret_grafted_comparison_view, type_aware_equal,
 };
 
 /// Returns true when `binding` is one direct child emitted by the deferred-for
@@ -1661,11 +1655,10 @@ pub fn diff_for_test<P: crate::resource::StateValueLeaf>(
     saved_attrs: &LiftedSavedAttrs,
     prev_explicit: Option<&crate::explicit::ExplicitFieldsView>,
     schema: Option<&ResourceSchema>,
-    context_schema: &ComparisonSchema,
     references: &crate::references::ResolvedReferences,
 ) -> PlanComparisonResult<Diff> {
     let current = &current.to_snapshot();
-    context_schema.with_references(references, &desired.id, |context| {
+    crate::differ::PlanningComparison::with_references(references, &desired.id, |context| {
         diff_with_comparison_schema(
             desired,
             current,
@@ -1777,7 +1770,6 @@ pub(crate) fn diff_test<P: crate::resource::StateValueLeaf>(
     saved: Option<&BTreeMap<String, crate::resource::SnapshotValue>>,
     prev_explicit: Option<&crate::explicit::ExplicitFieldsView>,
     schema: Option<&ResourceSchema>,
-    context_schema: &ComparisonSchema,
 ) -> Diff {
     let current = &current.to_snapshot();
     let current_attributes = match schema {
@@ -1804,28 +1796,27 @@ pub(crate) fn diff_test<P: crate::resource::StateValueLeaf>(
             saved.as_ref(),
             schema,
         );
-    context_schema
-        .with_references(
-            &crate::references::prepare_empty_for_tests(),
-            &desired.id,
-            |context| {
-                diff_with_saved_parts(
-                    &ResolvedResource::new(desired.clone().into_value_snapshot()),
-                    current,
-                    ExistingComparisonInputs {
-                        masked: &masked,
-                        current_attributes: &current_attributes,
-                        saved: saved.as_ref(),
-                        nested_write_only: &NestedWriteOnlyRecord::new(),
-                        prev_explicit,
-                        schema,
-                        context,
-                        observations: &context.observation(),
-                    },
-                )
-            },
-        )
-        .expect("test differ requires prepared reference pairs")
+    crate::differ::PlanningComparison::with_references(
+        &crate::references::prepare_empty_for_tests(),
+        &desired.id,
+        |context| {
+            diff_with_saved_parts(
+                &ResolvedResource::new(desired.clone().into_value_snapshot()),
+                current,
+                ExistingComparisonInputs {
+                    masked: &masked,
+                    current_attributes: &current_attributes,
+                    saved: saved.as_ref(),
+                    nested_write_only: &NestedWriteOnlyRecord::new(),
+                    prev_explicit,
+                    schema,
+                    context,
+                    observations: &context.observation(),
+                },
+            )
+        },
+    )
+    .expect("test differ requires prepared reference pairs")
 }
 
 #[cfg(test)]

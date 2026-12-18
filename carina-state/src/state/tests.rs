@@ -122,10 +122,7 @@ fn accepted_grafted_tags_update_for_test(
 fn desired_value_comparison_for_test(
     schema: Option<&ResourceSchema>,
 ) -> DesiredValueComparison<'_> {
-    DesiredValueComparison {
-        schema,
-        context: exact_comparison_context().schema(),
-    }
+    DesiredValueComparison { schema }
 }
 
 use carina_core::resource::Directives;
@@ -626,7 +623,6 @@ fn diff<P: StateValueLeaf>(
         saved_attrs,
         prev_explicit,
         schema,
-        &carina_core::differ::exact_comparison_schema_for_tests(),
         &carina_core::references::prepare_empty_for_tests(),
     )
     .unwrap()

@@ -11200,25 +11200,13 @@ impl ValidatedConfigSchema {
 /// This is distinct from [`RefinedScalarKind`]: an enum with a String base is
 /// transported through the String scalar bridge, but it is not a refined
 /// String declaration.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IdentifiedDeclarationKind {
     String,
     Int,
     Float,
     Reference,
     Enum,
-}
-
-impl fmt::Display for IdentifiedDeclarationKind {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(match self {
-            Self::String => "refined String",
-            Self::Int => "refined Int",
-            Self::Float => "refined Float",
-            Self::Reference => "Reference",
-            Self::Enum => "Enum",
-        })
-    }
 }
 
 /// Failure to build one provider's aggregate schema witness.

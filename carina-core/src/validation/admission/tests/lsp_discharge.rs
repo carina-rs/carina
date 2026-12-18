@@ -32,7 +32,7 @@ impl ProviderFactory for SchemaFixtureFactory {
         _config: &crate::provider::ProviderSession,
     ) -> crate::provider::BoxFuture<
         '_,
-        crate::provider::ProviderResult<crate::provider::ProviderInitialization>,
+        crate::provider::ProviderResult<Box<dyn crate::provider::Provider>>,
     > {
         unimplemented!("schema fixture factories do not construct providers")
     }

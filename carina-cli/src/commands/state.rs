@@ -2591,9 +2591,8 @@ fn diff_display_update_resource_with_provider(
 
     let resolved_comparison = provider.comparison_for(schemas, id.as_inner())?;
     let owner_schema = resolved_comparison.owner_schema();
-    let (refreshed_resource_state, has_changes, changes) = resolved_comparison
-        .context()
-        .with_observation(|comparison| {
+    let (refreshed_resource_state, has_changes, changes) =
+        carina_core::differ::ObservationComparison::with_observation(|comparison| {
             let resource_schema = Some(owner_schema.schema().as_schema());
 
             let refreshed_resource_state = if exists {
@@ -3364,11 +3363,11 @@ mod tests {
         fn create_provider(
             &self,
             _config: &carina_core::provider::ProviderSession,
-        ) -> BoxFuture<'_, ProviderResult<carina_core::provider::ProviderInitialization>> {
+        ) -> BoxFuture<'_, ProviderResult<Box<dyn carina_core::provider::Provider>>> {
             let reads = self.reads.clone();
             Box::pin(async move {
-                Ok(carina_core::provider::InitializeOutcome::new()
-                    .with_provider(Box::new(ModuleConstraintRefreshProvider { reads })))
+                Ok(Box::new(ModuleConstraintRefreshProvider { reads })
+                    as Box<dyn carina_core::provider::Provider>)
             })
         }
 
@@ -3495,14 +3494,13 @@ mod tests {
         fn create_provider(
             &self,
             _config: &carina_core::provider::ProviderSession,
-        ) -> BoxFuture<'_, ProviderResult<carina_core::provider::ProviderInitialization>> {
+        ) -> BoxFuture<'_, ProviderResult<Box<dyn carina_core::provider::Provider>>> {
             let reads = self.reads.clone();
             let trigger = self.trigger.clone();
             Box::pin(async move {
                 Ok(
-                    carina_core::provider::InitializeOutcome::new().with_provider(Box::new(
-                        CancellingDataSourceRefreshProvider { reads, trigger },
-                    )),
+                    Box::new(CancellingDataSourceRefreshProvider { reads, trigger })
+                        as Box<dyn carina_core::provider::Provider>,
                 )
             })
         }
@@ -6347,7 +6345,6 @@ mod tests {
                 schemas
                     .get_for(&desired)
                     .map(|schema| schema.schema().as_schema()),
-                &carina_core::differ::exact_comparison_schema_for_tests(),
                 &carina_core::references::prepare_empty_for_tests(),
             )
             .unwrap(),
@@ -6460,7 +6457,6 @@ mod tests {
             schemas
                 .get_for(&desired)
                 .map(|schema| schema.schema().as_schema()),
-            &carina_core::differ::exact_comparison_schema_for_tests(),
             &carina_core::references::prepare_empty_for_tests(),
         )
         .unwrap()
@@ -6517,7 +6513,6 @@ mod tests {
             &prior_saved,
             Some(&prior.explicit_view()),
             None,
-            &carina_core::differ::exact_comparison_schema_for_tests(),
             &carina_core::references::prepare_empty_for_tests(),
         )
         .unwrap()
@@ -6575,7 +6570,6 @@ mod tests {
                 &saved,
                 Some(&view),
                 None,
-                &carina_core::differ::exact_comparison_schema_for_tests(),
                 &carina_core::references::prepare_empty_for_tests(),
             )
             .unwrap(),

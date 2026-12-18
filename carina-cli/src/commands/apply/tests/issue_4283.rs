@@ -35,14 +35,11 @@ impl ProviderFactory for Factory {
     fn create_provider(
         &self,
         _: &carina_core::provider::ProviderSession,
-    ) -> BoxFuture<'_, ProviderResult<carina_core::provider::ProviderInitialization>> {
+    ) -> BoxFuture<'_, ProviderResult<Box<dyn carina_core::provider::Provider>>> {
         let cloud = self.0.clone();
-        Box::pin(async move {
-            Ok(
-                carina_core::provider::InitializeOutcome::new()
-                    .with_provider(Box::new(Mock(cloud))),
-            )
-        })
+        Box::pin(
+            async move { Ok(Box::new(Mock(cloud)) as Box<dyn carina_core::provider::Provider>) },
+        )
     }
     fn create_normalizer(
         &self,

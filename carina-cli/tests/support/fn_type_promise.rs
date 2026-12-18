@@ -3,8 +3,8 @@
 use std::path::{Path, PathBuf};
 
 use carina_core::provider::{
-    BoxFuture, CanonicalProviderConfigAttributes, ProviderFactory, ProviderInitialization,
-    ProviderResult, ProviderSession, ProviderValidationInputs,
+    BoxFuture, CanonicalProviderConfigAttributes, Provider, ProviderFactory, ProviderResult,
+    ProviderSession, ProviderValidationInputs,
 };
 use carina_core::schema::{
     AttributeSchema, AttributeType, PatternMatch, PatternSpec, ResourceSchema, TypeIdentity,
@@ -145,7 +145,7 @@ impl ProviderFactory for PromiseFactory {
     fn create_provider(
         &self,
         _: &ProviderSession,
-    ) -> BoxFuture<'_, ProviderResult<ProviderInitialization>> {
+    ) -> BoxFuture<'_, ProviderResult<Box<dyn Provider>>> {
         panic!("validate must use schemas without initializing the provider")
     }
 

@@ -1905,9 +1905,10 @@ pub(crate) fn build_detail_rows_by_instance<S, V: crate::resource::PlanValueKind
             );
             match comparisons {
                 DetailComparisons::Planning(references) => {
-                    resolved
-                        .context()
-                        .with_references(references, &to.id, |comparison| {
+                    crate::differ::PlanningComparison::with_references(
+                        references,
+                        &to.id,
+                        |comparison| {
                             build_update_rows(
                                 historical,
                                 &raw_comparison,
@@ -1919,10 +1920,11 @@ pub(crate) fn build_detail_rows_by_instance<S, V: crate::resource::PlanValueKind
                                 comparison.tracking_rows(&rendered_changes),
                                 false,
                             )
-                        })?
+                        },
+                    )?
                 }
                 DetailComparisons::RecordedEffects => {
-                    resolved.context().with_recorded_effects(|comparison| {
+                    crate::differ::SavedPlanComparison::with_recorded_effects(|comparison| {
                         build_update_rows(
                             historical,
                             &raw_comparison,
@@ -2908,27 +2910,25 @@ pub(crate) fn build_replace_detail_rows_from_display<S, D, V: crate::resource::P
     let rendered_changes = std::cell::RefCell::new(crate::differ::RenderedChanges::new());
     let mut rows = match comparisons {
         DetailComparisons::Planning(references) => {
-            resolved
-                .context()
-                .with_references(references, &to.id, |comparison| {
-                    build_replace_rows_from_attributes(
-                        &historical_attributes.attributes,
-                        &raw_comparison,
-                        historical_attributes.stored_attributes.as_ref(),
-                        &historical_attributes.nested_write_only,
-                        to,
-                        &comparison_attributes,
-                        replacement.changed_create_only,
-                        replacement.cascade_ref_hints,
-                        Some(schema),
-                        detail,
-                        explicit,
-                        comparison.tracking_rows(&rendered_changes),
-                    )
-                })?
+            crate::differ::PlanningComparison::with_references(references, &to.id, |comparison| {
+                build_replace_rows_from_attributes(
+                    &historical_attributes.attributes,
+                    &raw_comparison,
+                    historical_attributes.stored_attributes.as_ref(),
+                    &historical_attributes.nested_write_only,
+                    to,
+                    &comparison_attributes,
+                    replacement.changed_create_only,
+                    replacement.cascade_ref_hints,
+                    Some(schema),
+                    detail,
+                    explicit,
+                    comparison.tracking_rows(&rendered_changes),
+                )
+            })?
         }
         DetailComparisons::RecordedEffects => {
-            resolved.context().with_recorded_effects(|comparison| {
+            crate::differ::SavedPlanComparison::with_recorded_effects(|comparison| {
                 build_replace_rows_from_attributes(
                     &historical_attributes.attributes,
                     &raw_comparison,
@@ -4174,22 +4174,21 @@ mod tests {
     ) -> Vec<MapDiffEntryIR> {
         let old_value = old_value.map(Value::to_snapshot);
         let new_value = new_value.to_snapshot();
-        crate::differ::exact_comparison_schema_for_tests()
-            .with_references(
-                &crate::references::prepare_empty_for_tests(),
-                &ResourceId::with_identity("test.Resource", "example"),
-                |comparison| {
-                    super::compute_map_diff_entries(
-                        old_value.as_ref(),
-                        &new_value,
-                        attr_type,
-                        defs,
-                        detail,
-                        *comparison,
-                    )
-                },
-            )
-            .unwrap()
+        crate::differ::PlanningComparison::with_references(
+            &crate::references::prepare_empty_for_tests(),
+            &ResourceId::with_identity("test.Resource", "example"),
+            |comparison| {
+                super::compute_map_diff_entries(
+                    old_value.as_ref(),
+                    &new_value,
+                    attr_type,
+                    defs,
+                    detail,
+                    *comparison,
+                )
+            },
+        )
+        .unwrap()
     }
 
     fn compute_list_of_maps_diff_parts(
@@ -4206,22 +4205,21 @@ mod tests {
     ) {
         let old_value = old_value.map(Value::to_snapshot);
         let new_value = new_value.to_snapshot();
-        crate::differ::exact_comparison_schema_for_tests()
-            .with_references(
-                &crate::references::prepare_empty_for_tests(),
-                &ResourceId::with_identity("test.Resource", "example"),
-                |comparison| {
-                    super::compute_list_of_maps_diff_parts(
-                        old_value.as_ref(),
-                        &new_value,
-                        attr_type,
-                        defs,
-                        detail,
-                        *comparison,
-                    )
-                },
-            )
-            .unwrap()
+        crate::differ::PlanningComparison::with_references(
+            &crate::references::prepare_empty_for_tests(),
+            &ResourceId::with_identity("test.Resource", "example"),
+            |comparison| {
+                super::compute_list_of_maps_diff_parts(
+                    old_value.as_ref(),
+                    &new_value,
+                    attr_type,
+                    defs,
+                    detail,
+                    *comparison,
+                )
+            },
+        )
+        .unwrap()
     }
 
     fn resolved(resource: Resource) -> ResolvedResource {
@@ -5052,34 +5050,33 @@ mod tests {
         let comparison_attributes = CanonicalComparisonAttributes::from_unschematized(
             crate::resource::UnschematizedComparisonAttributes::new(to.resolved_attributes()),
         );
-        crate::differ::exact_comparison_schema_for_tests()
-            .with_references(
-                &crate::references::prepare_empty_for_tests(),
-                &id,
-                |comparison| {
-                    build_replace_rows_from_attributes(
-                        &crate::test_support::snapshot_attributes((from.attributes).clone()),
-                        &CanonicalComparisonAttributes::from_unschematized(
-                            crate::resource::UnschematizedComparisonAttributes::new(
-                                from.attributes.clone(),
-                            ),
+        crate::differ::PlanningComparison::with_references(
+            &crate::references::prepare_empty_for_tests(),
+            &id,
+            |comparison| {
+                build_replace_rows_from_attributes(
+                    &crate::test_support::snapshot_attributes((from.attributes).clone()),
+                    &CanonicalComparisonAttributes::from_unschematized(
+                        crate::resource::UnschematizedComparisonAttributes::new(
+                            from.attributes.clone(),
                         ),
-                        Some(&crate::test_support::snapshot_attributes(
-                            (from.attributes).clone(),
-                        )),
-                        &NestedWriteOnlyRecord::new(),
-                        &to,
-                        &comparison_attributes,
-                        &changed_create_only,
-                        &cascade_ref_hints,
-                        None,
-                        detail,
-                        prev_explicit.and_then(|map| map.get(&id)),
-                        *comparison,
-                    )
-                },
-            )
-            .unwrap()
+                    ),
+                    Some(&crate::test_support::snapshot_attributes(
+                        (from.attributes).clone(),
+                    )),
+                    &NestedWriteOnlyRecord::new(),
+                    &to,
+                    &comparison_attributes,
+                    &changed_create_only,
+                    &cascade_ref_hints,
+                    None,
+                    detail,
+                    prev_explicit.and_then(|map| map.get(&id)),
+                    *comparison,
+                )
+            },
+        )
+        .unwrap()
     }
 
     fn empty_struct_comparison_registry() -> SchemaRegistry {

@@ -89,7 +89,7 @@ impl ProviderFactory for MalformedConfigFactory {
         _: &carina_core::provider::ProviderSession,
     ) -> BoxFuture<
         '_,
-        carina_core::provider::ProviderResult<carina_core::provider::ProviderInitialization>,
+        carina_core::provider::ProviderResult<Box<dyn carina_core::provider::Provider>>,
     > {
         panic!("invalid config must not initialize")
     }
@@ -6065,7 +6065,6 @@ async fn test_wasm_hydrate_read_state_write_only_legacy_secret_plans_no_change()
         &saved_attrs,
         None,
         None,
-        &carina_core::differ::exact_comparison_schema_for_tests(),
         &carina_core::references::prepare_empty_for_tests(),
     )
     .unwrap();

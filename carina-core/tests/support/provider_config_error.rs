@@ -45,7 +45,7 @@ impl ProviderFactory for NativeConfigErrorFactory {
     fn create_provider(
         &self,
         _: &ProviderSession,
-    ) -> BoxFuture<'_, ProviderResult<ProviderInitialization>> {
+    ) -> BoxFuture<'_, ProviderResult<Box<dyn Provider>>> {
         unreachable!("failed configuration must not initialize a provider")
     }
 }

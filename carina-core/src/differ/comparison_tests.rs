@@ -53,24 +53,23 @@ fn find_changed_attributes<'a, P: crate::resource::StateValueLeaf + 'a>(
             .map(|(key, value)| (key.clone(), value.to_snapshot()))
             .collect()
     });
-    super::exact_comparison_schema_for_tests()
-        .with_references(
-            &crate::references::prepare_empty_for_tests(),
-            &ResourceId::with_identity("test.Resource", "example"),
-            |context| {
-                super::comparison::find_changed_attributes(
-                    &desired,
-                    &current,
-                    saved.as_ref(),
-                    nested_write_only,
-                    prev_explicit.as_ref(),
-                    schema,
-                    context,
-                    &exact_comparison_context(),
-                )
-            },
-        )
-        .unwrap()
+    crate::differ::PlanningComparison::with_references(
+        &crate::references::prepare_empty_for_tests(),
+        &ResourceId::with_identity("test.Resource", "example"),
+        |context| {
+            super::comparison::find_changed_attributes(
+                &desired,
+                &current,
+                saved.as_ref(),
+                nested_write_only,
+                prev_explicit.as_ref(),
+                schema,
+                context,
+                &exact_comparison_context(),
+            )
+        },
+    )
+    .unwrap()
 }
 
 fn key_should_enter_patch(
@@ -96,14 +95,7 @@ fn diff_test<P: crate::resource::StateValueLeaf>(
     schema: Option<&ResourceSchema>,
 ) -> Diff {
     let prev_explicit = prev_explicit.map(|node| ExplicitFieldsView { node: node.clone() });
-    super::diff_test(
-        desired,
-        current,
-        saved,
-        prev_explicit.as_ref(),
-        schema,
-        &super::exact_comparison_schema_for_tests(),
-    )
+    super::diff_test(desired, current, saved, prev_explicit.as_ref(), schema)
 }
 
 fn resolved_ignored_resource(
@@ -175,7 +167,6 @@ fn ignored_top_level_readable_and_create_only_attributes_do_not_diff() {
             &saved,
             None,
             Some(schema),
-            &super::exact_comparison_schema_for_tests(),
             &crate::references::prepare_empty_for_tests(),
         )
         .unwrap(),
@@ -210,7 +201,6 @@ fn resolved_ignore_changes_without_comparison_schema_does_not_panic() {
             &saved,
             None,
             None,
-            &super::exact_comparison_schema_for_tests(),
             &crate::references::prepare_empty_for_tests(),
         )
         .unwrap(),
@@ -272,7 +262,6 @@ fn ignored_readable_struct_leaf_does_not_hide_changed_sibling() {
         &saved,
         None,
         Some(schema),
-        &super::exact_comparison_schema_for_tests(),
         &crate::references::prepare_empty_for_tests(),
     )
     .unwrap()

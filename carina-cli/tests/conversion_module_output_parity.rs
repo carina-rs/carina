@@ -20,7 +20,7 @@ impl ProviderFactory for ConversionFactory {
     fn create_provider(
         &self,
         _: &ProviderSession,
-    ) -> BoxFuture<'_, ProviderResult<ProviderInitialization>> {
+    ) -> BoxFuture<'_, ProviderResult<Box<dyn Provider>>> {
         unimplemented!("validation fixture never constructs a provider")
     }
     fn create_normalizer(
@@ -734,7 +734,7 @@ impl ProviderFactory for Round4ReloadFactory {
     fn create_provider(
         &self,
         session: &ProviderSession,
-    ) -> BoxFuture<'_, ProviderResult<ProviderInitialization>> {
+    ) -> BoxFuture<'_, ProviderResult<Box<dyn Provider>>> {
         self.inner.create_provider(session)
     }
     fn create_normalizer(

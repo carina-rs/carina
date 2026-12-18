@@ -7640,35 +7640,6 @@ pub(crate) fn merge_default_tags_with_placeholders<S, D, P: crate::resource::Pla
     Ok(())
 }
 
-/// The outcome of initializing one provider instance.
-#[derive(Default)]
-pub struct InitializeOutcome;
-
-/// Raw provider plus the opaque outcome of its initialization transition.
-pub struct ProviderInitialization {
-    provider: Box<dyn Provider>,
-    outcome: InitializeOutcome,
-}
-
-impl ProviderInitialization {
-    pub(crate) fn into_parts(self) -> (Box<dyn Provider>, InitializeOutcome) {
-        (self.provider, self.outcome)
-    }
-}
-
-impl InitializeOutcome {
-    pub fn new() -> Self {
-        Self
-    }
-
-    pub fn with_provider(self, provider: Box<dyn Provider>) -> ProviderInitialization {
-        ProviderInitialization {
-            provider,
-            outcome: self,
-        }
-    }
-}
-
 /// A provider implementation admitted after successful initialization.
 #[derive(Clone)]
 pub struct InitializedProvider {
@@ -7710,9 +7681,9 @@ impl InitializedProvider {
             fn create_provider(
                 &self,
                 _: &crate::provider::ProviderSession,
-            ) -> BoxFuture<'_, ProviderResult<ProviderInitialization>> {
+            ) -> BoxFuture<'_, ProviderResult<Box<dyn Provider>>> {
                 let provider = self.provider.lock().unwrap().take().unwrap();
-                Box::pin(async move { Ok(InitializeOutcome::new().with_provider(provider)) })
+                Box::pin(async move { Ok(provider) })
             }
         }
         futures::executor::block_on(ProviderBoundary::initialize_for_test(
@@ -7734,9 +7705,6 @@ impl InitializedProvider {
 }
 
 /// Provider normalizers without CRUD-capable initialized instances.
-///
-/// Normalizer-only loading returns this type. It deliberately has no API that
-/// can mint a [`crate::differ::ComparisonSchema`].
 pub struct ConfiguredNormalizer<N = Box<dyn ProviderNormalizer>> {
     pub(crate) diagnostic_inputs: ProviderValidationInputs,
     pub(crate) route: Option<ProviderInstanceKey>,
@@ -8081,21 +8049,15 @@ impl From<ComparisonResolutionError> for HostError {
     }
 }
 
-/// One owner schema paired with the initialized provider context that may
-/// compare values under that schema.
+/// An owner-bound schema whose provider route has been resolved for comparison.
 #[derive(Debug, Clone, Copy)]
 pub struct ResolvedComparison<'a> {
     owner_schema: crate::schema::OwnerBoundResourceSchema<'a>,
-    context: crate::differ::ComparisonSchema,
 }
 
 impl<'a> ResolvedComparison<'a> {
     pub fn owner_schema(self) -> crate::schema::OwnerBoundResourceSchema<'a> {
         self.owner_schema
-    }
-
-    pub fn context(&self) -> &crate::differ::ComparisonSchema {
-        &self.context
     }
 }
 
@@ -8152,7 +8114,6 @@ impl ResourceComparisonResolver for MetadataComparisonResolver {
         }
         Ok(ResolvedComparison {
             owner_schema: schema,
-            context: crate::differ::ComparisonSchema::new(),
         })
     }
 }
@@ -8206,10 +8167,7 @@ impl ResolvedComparisonTable {
             &data.schema,
             &data.assignability_edges,
         );
-        Ok(ResolvedComparison {
-            owner_schema,
-            context: crate::differ::ComparisonSchema::new(),
-        })
+        Ok(ResolvedComparison { owner_schema })
     }
 }
 
@@ -8445,18 +8403,6 @@ impl ProviderRouter {
         self.providers.keys().cloned().collect()
     }
 
-    /// Mint the comparison context for one resource and its owner-bound
-    /// schema. Both the instance route and schema owner must agree.
-    pub fn comparison_context_for<'a>(
-        &'a self,
-        id: &ResourceId,
-        schema: crate::schema::OwnerBoundResourceSchema<'a>,
-    ) -> HostResult<crate::differ::ComparisonSchema> {
-        self.resolve_comparison(id, schema)
-            .map(|resolved| resolved.context)
-            .map_err(HostError::from)
-    }
-
     /// Resolve the owner schema and initialized provider comparison context in
     /// one typed step.
     pub fn comparison_for<'a>(
@@ -8498,7 +8444,7 @@ impl ProviderRouter {
         Ok(ResolvedComparisonTable { entries })
     }
 
-    fn resolve_comparison<'a>(
+    pub(crate) fn resolve_comparison<'a>(
         &'a self,
         id: &ResourceId,
         schema: crate::schema::OwnerBoundResourceSchema<'a>,
@@ -8510,14 +8456,13 @@ impl ProviderRouter {
                 owner: schema.owner().to_string(),
             });
         }
-        let provider = self.providers.get(&key).ok_or_else(|| {
+        self.providers.get(&key).ok_or_else(|| {
             ComparisonResolutionError::UnknownProviderInstance {
                 instance: key.clone(),
             }
         })?;
         Ok(ResolvedComparison {
             owner_schema: schema,
-            context: crate::differ::ComparisonSchema::from_initialized_provider(provider, schema),
         })
     }
 }
@@ -9145,7 +9090,7 @@ pub trait ProviderFactory: Send + Sync {
     fn create_provider(
         &self,
         config: &crate::provider::ProviderSession,
-    ) -> BoxFuture<'_, ProviderResult<ProviderInitialization>>;
+    ) -> BoxFuture<'_, ProviderResult<Box<dyn Provider>>>;
 
     /// Create a normalizer instance from configuration attributes.
     ///
@@ -10667,8 +10612,8 @@ mod tests {
 
         use crate::parser::SchemaTypeOwner;
         use crate::provider::{
-            BoxFuture, CanonicalProviderConfigAttributes, ProviderError, ProviderFactory,
-            ProviderInitialization, ProviderResult, loaded_provider_snapshot_from_factories,
+            BoxFuture, CanonicalProviderConfigAttributes, Provider, ProviderError, ProviderFactory,
+            ProviderResult, loaded_provider_snapshot_from_factories,
         };
         use crate::schema::{
             AssignabilityEdge, AttributeSchema, AttributeType, ResourceSchema, SchemaRegistry,
@@ -10719,7 +10664,7 @@ mod tests {
             fn create_provider(
                 &self,
                 _: &crate::provider::ProviderSession,
-            ) -> BoxFuture<'_, ProviderResult<ProviderInitialization>> {
+            ) -> BoxFuture<'_, ProviderResult<Box<dyn Provider>>> {
                 Box::pin(async { Err(ProviderError::internal("schema-only test")) })
             }
         }
@@ -11678,7 +11623,7 @@ mod tests {
         fn create_provider(
             &self,
             _config: &crate::provider::ProviderSession,
-        ) -> BoxFuture<'_, ProviderResult<ProviderInitialization>> {
+        ) -> BoxFuture<'_, ProviderResult<Box<dyn Provider>>> {
             Box::pin(async { Err(ProviderError::internal("not used")) })
         }
     }
@@ -11726,7 +11671,7 @@ mod tests {
             fn create_provider(
                 &self,
                 _: &ProviderSession,
-            ) -> BoxFuture<'_, ProviderResult<ProviderInitialization>> {
+            ) -> BoxFuture<'_, ProviderResult<Box<dyn Provider>>> {
                 Box::pin(async { Err(ProviderError::internal("not used")) })
             }
         }
@@ -12031,7 +11976,7 @@ mod tests {
         fn create_provider(
             &self,
             _config: &crate::provider::ProviderSession,
-        ) -> BoxFuture<'_, ProviderResult<ProviderInitialization>> {
+        ) -> BoxFuture<'_, ProviderResult<Box<dyn Provider>>> {
             Box::pin(async { Err(ProviderError::internal("not used")) })
         }
     }
@@ -16648,7 +16593,7 @@ mod tests {
             Some("west".to_string()),
         );
 
-        let error = match router.comparison_context_for(&id, schema) {
+        let error = match router.resolve_comparison(&id, schema) {
             Ok(_) => panic!("a provider must not compare through another owner's schema"),
             Err(error) => error,
         };
@@ -16743,7 +16688,7 @@ mod tests {
             fn create_provider(
                 &self,
                 _config: &crate::provider::ProviderSession,
-            ) -> BoxFuture<'_, ProviderResult<ProviderInitialization>> {
+            ) -> BoxFuture<'_, ProviderResult<Box<dyn Provider>>> {
                 Box::pin(async {
                     Err(ProviderError::invalid_input(
                         "AWS account ID '019115212452' is not in the provider's \
@@ -16839,14 +16784,14 @@ mod tests {
             fn create_provider(
                 &self,
                 _config: &crate::provider::ProviderSession,
-            ) -> BoxFuture<'_, ProviderResult<ProviderInitialization>> {
+            ) -> BoxFuture<'_, ProviderResult<Box<dyn Provider>>> {
                 self.calls
                     .lock()
                     .unwrap()
                     .push(_config.binding().map(|s| s.to_string()));
                 Box::pin(async {
-                    Ok(InitializeOutcome::new()
-                        .with_provider(Box::new(MockProvider) as Box<dyn Provider>))
+                    Ok(Box::new(MockProvider) as Box<dyn Provider>
+                        as Box<dyn crate::provider::Provider>)
                 })
             }
             fn schema_witness(&self) -> crate::schema::ValidatedProviderSchemaWitness {

@@ -20,7 +20,7 @@ impl ProviderFactory for UnionProbeFactory {
     fn create_provider(
         &self,
         _: &ProviderSession,
-    ) -> BoxFuture<'_, ProviderResult<ProviderInitialization>> {
+    ) -> BoxFuture<'_, ProviderResult<Box<dyn Provider>>> {
         panic!("schema-only validation")
     }
     fn schemas(&self) -> Vec<ValidatedResourceSchema> {

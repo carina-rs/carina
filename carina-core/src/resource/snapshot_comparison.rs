@@ -697,7 +697,7 @@ where
             Value::Concrete(ConcreteValue::Map(map)) => {
                 for (key, value) in map {
                     let field_type = map_entry_subtype(attr_type, key, defs);
-                    for value_hash in pairing_hashes(value, field_type, defs, context) {
+                    for value_hash in pairing_hashes(value, field_type, defs) {
                         map_field_buckets
                             .entry(key)
                             .or_default()
@@ -708,7 +708,7 @@ where
                 }
             }
             value => {
-                for value_hash in pairing_hashes(value, attr_type, defs, context) {
+                for value_hash in pairing_hashes(value, attr_type, defs) {
                     value_buckets
                         .entry(value_hash)
                         .or_default()
@@ -808,7 +808,7 @@ where
             Value::Concrete(ConcreteValue::Map(map)) => {
                 for (key, value) in map {
                     let field_type = map_entry_subtype(attr_type, key, defs);
-                    let value_hashes = pairing_hashes(value, field_type, defs, context);
+                    let value_hashes = pairing_hashes(value, field_type, defs);
                     let field_is_universal =
                         universal_map_fields
                             .get(key.as_str())
@@ -843,7 +843,7 @@ where
                 }
             }
             value => {
-                let value_hashes = pairing_hashes(value, attr_type, defs, context);
+                let value_hashes = pairing_hashes(value, attr_type, defs);
                 let value_is_universal = value_hashes.iter().any(|value_hash| {
                     universal_values
                         .get(value_hash)
@@ -887,11 +887,10 @@ where
     }
 }
 
-pub(super) fn pairing_hashes<R: ReferenceEquality>(
+pub(super) fn pairing_hashes(
     value: &Value,
     attr_type: Option<&AttributeType>,
     defs: &BTreeMap<String, AttributeType>,
-    context: &ComparisonContext<'_, R>,
 ) -> Vec<u64> {
     let mut hashes = vec![value.canonical_hash()];
     if value.secret_hash().is_some() {
@@ -912,7 +911,7 @@ pub(super) fn pairing_hashes<R: ReferenceEquality>(
                     content
                         .try_project_plaintext(|value| {
                             Ok::<_, std::convert::Infallible>(pairing_hashes(
-                                value, attr_type, defs, context,
+                                value, attr_type, defs,
                             ))
                         })
                         .unwrap(),
@@ -927,7 +926,7 @@ pub(super) fn pairing_hashes<R: ReferenceEquality>(
         _ => {}
     }
     if let Some(attr_type) = attr_type {
-        append_schema_pairing_hashes(value, attr_type, defs, context, &mut hashes, 0);
+        append_schema_pairing_hashes(value, attr_type, defs, &mut hashes, 0);
     }
     hashes.sort_unstable();
     hashes.dedup();
@@ -938,11 +937,10 @@ fn secret_state_pairing_hash() -> u64 {
     pairing_component_hash(0x08, &RedactedSecretHash::V2_MARKER_PREFIX)
 }
 
-fn append_schema_pairing_hashes<R: ReferenceEquality>(
+fn append_schema_pairing_hashes(
     value: &Value,
     attr_type: &AttributeType,
     defs: &BTreeMap<String, AttributeType>,
-    context: &ComparisonContext<'_, R>,
     hashes: &mut Vec<u64>,
     depth: usize,
 ) {
@@ -957,18 +955,13 @@ fn append_schema_pairing_hashes<R: ReferenceEquality>(
             hashes.push(pairing_component_hash(0x09, &0_u8));
         }
         Shape::String {
-            identity_layer:
-                crate::schema::StringIdentityParts {
-                    identity: _identity,
-                    to_dsl,
-                    ..
-                },
+            identity_layer: crate::schema::StringIdentityParts { to_dsl, .. },
             ..
         } => {
             if let Value::Concrete(ConcreteValue::String(text)) = value {
                 hashes.push(pairing_component_hash(
                     0x01,
-                    &context.canonical_string(text.expose_plaintext(), to_dsl),
+                    &crate::differ::canonical_string(text.expose_plaintext(), to_dsl),
                 ));
             }
         }
@@ -1033,14 +1026,7 @@ fn append_schema_pairing_hashes<R: ReferenceEquality>(
             let members = crate::schema::union_members_with_defs(attr_type, defs)
                 .expect("Shape::Union must expose union members internally");
             for member in members.iter().flatten() {
-                append_schema_pairing_hashes(
-                    value,
-                    member.as_attr(),
-                    defs,
-                    context,
-                    hashes,
-                    depth + 1,
-                );
+                append_schema_pairing_hashes(value, member.as_attr(), defs, hashes, depth + 1);
             }
         }
     }

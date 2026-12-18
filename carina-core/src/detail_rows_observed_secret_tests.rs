@@ -371,28 +371,27 @@ fn observed_secret_nested_replace_rows_keep_changed_and_unchanged_marks() {
     let to = CanonicalComparisonAttributes::from_unschematized(
         crate::resource::UnschematizedComparisonAttributes::new(desired.resolved_attributes()),
     );
-    let rows = crate::differ::exact_comparison_schema_for_tests()
-        .with_references(
-            &crate::references::prepare_empty_for_tests(),
-            &desired.id,
-            |comparison| {
-                build_replace_rows_from_attributes(
-                    &historical,
-                    &current,
-                    None,
-                    &NestedWriteOnlyRecord::new(),
-                    &desired,
-                    &to,
-                    &["config".into()],
-                    &[],
-                    None,
-                    DetailLevel::Full,
-                    None,
-                    *comparison,
-                )
-            },
-        )
-        .unwrap();
+    let rows = crate::differ::PlanningComparison::with_references(
+        &crate::references::prepare_empty_for_tests(),
+        &desired.id,
+        |comparison| {
+            build_replace_rows_from_attributes(
+                &historical,
+                &current,
+                None,
+                &NestedWriteOnlyRecord::new(),
+                &desired,
+                &to,
+                &["config".into()],
+                &[],
+                None,
+                DetailLevel::Full,
+                None,
+                *comparison,
+            )
+        },
+    )
+    .unwrap();
     let [
         DetailRow::MapDiffForcesReplacement { key, entries },
         DetailRow::HiddenUnchanged { count: 1 },

@@ -1493,9 +1493,10 @@ async fn missing_needed_witness_entry_is_typed_error_in_plan_and_binding_stabili
         .router
         .comparison_for(&fixture.registry, &fixture.desired[0].id)
         .unwrap();
-    let error = comparison
-        .context()
-        .with_references(&witness, &fixture.desired[0].id, |context| {
+    let error = crate::differ::PlanningComparison::with_references(
+        &witness,
+        &fixture.desired[0].id,
+        |context| {
             crate::differ::diff(
                 &fixture.desired[0],
                 current.state(),
@@ -1504,8 +1505,9 @@ async fn missing_needed_witness_entry_is_typed_error_in_plan_and_binding_stabili
                 comparison,
                 context,
             )
-        })
-        .unwrap_err();
+        },
+    )
+    .unwrap_err();
     let crate::differ::ComparisonError::Reference(error) = error else {
         panic!("expected typed reference comparison failure");
     };
@@ -2475,9 +2477,10 @@ async fn reference_list_writeback_preserves_authored_fields_across_alias_and_arn
         .router
         .comparison_for(&fixture.registry, &fixture.desired[0].id)
         .unwrap();
-    let carried = comparison
-        .context()
-        .with_authoring(Some(&references), &fixture.desired[0].id, |authoring| {
+    let carried = crate::differ::AuthoringComparison::with_authoring(
+        Some(&references),
+        &fixture.desired[0].id,
+        |authoring| {
             crate::explicit::build_carried_from_resource_for_stored_values(
                 fixture.desired[0].as_resource(),
                 &crate::test_support::available_attributes(
@@ -2493,8 +2496,9 @@ async fn reference_list_writeback_preserves_authored_fields_across_alias_and_arn
                 Some(comparison.owner_schema().schema().as_schema()),
                 authoring,
             )
-        })
-        .expect("authoring comparison must succeed");
+        },
+    )
+    .expect("authoring comparison must succeed");
     let carried = carried.view();
     let ExplicitFieldsViewNode::Struct { children } = carried.node else {
         panic!("resource authoring")
@@ -2508,9 +2512,10 @@ async fn reference_list_writeback_preserves_authored_fields_across_alias_and_arn
         "{elements:?}"
     );
     let calls_before = fixture.calls.lock().unwrap().len();
-    let fallback = comparison
-        .context()
-        .with_authoring(None, &fixture.desired[0].id, |authoring| {
+    let fallback = crate::differ::AuthoringComparison::with_authoring(
+        None,
+        &fixture.desired[0].id,
+        |authoring| {
             crate::explicit::build_carried_from_resource_for_stored_values(
                 fixture.desired[0].as_resource(),
                 &crate::test_support::available_attributes(
@@ -2526,8 +2531,9 @@ async fn reference_list_writeback_preserves_authored_fields_across_alias_and_arn
                 Some(comparison.owner_schema().schema().as_schema()),
                 authoring,
             )
-        })
-        .expect("authoring comparison must succeed");
+        },
+    )
+    .expect("authoring comparison must succeed");
     let fallback = fallback.view();
     let ExplicitFieldsViewNode::Struct { children } = fallback.node else {
         panic!("resource authoring")
@@ -2793,7 +2799,7 @@ impl ProviderFactory for ReferenceValidationFactory {
     fn create_provider(
         &self,
         _: &crate::provider::ProviderSession,
-    ) -> BoxFuture<'_, ProviderResult<ProviderInitialization>> {
+    ) -> BoxFuture<'_, ProviderResult<Box<dyn Provider>>> {
         unimplemented!()
     }
     fn validate_custom_type(

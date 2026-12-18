@@ -56,7 +56,7 @@ impl ProviderFactory for MeasuringFactory {
         &self,
         _: &ProviderSession,
 
-    ) -> BoxFuture<'_, ProviderResult<ProviderInitialization>> {
+    ) -> BoxFuture<'_, ProviderResult<Box<dyn Provider>>> {
         let inner = carina_provider_mock::ConfiguredBuiltinMock::new(
             Default::default(),
             carina_provider_mock::MockScope::memory(),
@@ -65,10 +65,10 @@ impl ProviderFactory for MeasuringFactory {
         let events = self.events.clone();
         Box::pin(async move {
             Ok(
-                InitializeOutcome::new().with_provider(Box::new(MeasuringProvider {
+                Box::new(MeasuringProvider {
                     inner: Box::new(inner),
                     events,
-                })),
+                }) as Box<dyn carina_core::provider::Provider>,
             )
         })
     }

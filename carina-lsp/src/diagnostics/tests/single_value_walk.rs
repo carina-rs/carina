@@ -1,7 +1,7 @@
 use super::*;
 use carina_core::provider::{
-    BoxFuture, CanonicalCustomTypeValue, CanonicalProviderConfigAttributes, ProviderError,
-    ProviderInitialization, ProviderResult,
+    BoxFuture, CanonicalCustomTypeValue, CanonicalProviderConfigAttributes, Provider,
+    ProviderError, ProviderResult,
 };
 use carina_core::schema::{
     AttributeSchema, AttributeType, ResourceSchema, StructField, TypeIdentity,
@@ -58,7 +58,7 @@ impl ProviderFactory for WalkFactory {
     fn create_provider(
         &self,
         _: &carina_core::provider::ProviderSession,
-    ) -> BoxFuture<'_, ProviderResult<ProviderInitialization>> {
+    ) -> BoxFuture<'_, ProviderResult<Box<dyn Provider>>> {
         Box::pin(async { Err(ProviderError::internal("unused test factory")) })
     }
 }
