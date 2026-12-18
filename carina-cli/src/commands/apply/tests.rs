@@ -9926,6 +9926,26 @@ fn saved_plan_walk_failure_retains_its_source_instead_of_reporting_unavailable()
 }
 
 #[test]
+fn saved_plan_provider_instance_mismatch_is_not_wrapped_during_secret_preparation() {
+    let target = ApplyTarget::SavedPlan {
+        plan_file: Path::new("plan.json"),
+        source_dir: Path::new("infra"),
+    };
+    let expected = crate::error::SavedPlanProviderInstanceMismatchError {
+        instance: carina_core::provider::ProviderInstanceKey::new("mock", Some("east".into())),
+        replan_command: target.replan_command().to_string(),
+    };
+    let prepared = saved_plan_secret_preparation_error(
+        AppError::SavedPlanProviderInstanceMismatch(Box::new(expected.clone())),
+        target,
+    );
+    let AppError::SavedPlanProviderInstanceMismatch(mismatch) = prepared else {
+        panic!("expected unwrapped provider instance mismatch, got {prepared:?}");
+    };
+    assert_eq!(*mismatch, expected);
+}
+
+#[test]
 fn saved_plan_provider_config_conversion_error_keeps_its_diagnostic_during_secret_preparation() {
     let saved = deserialize_saved_provider_configs(vec![ProviderConfig {
         name: "mock".into(),

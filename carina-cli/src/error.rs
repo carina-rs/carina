@@ -1469,7 +1469,7 @@ pub enum AppError {
     #[error("{0}")]
     SavedPlanProviderArtifactMismatch(SavedPlanProviderArtifactMismatchError),
 
-    /// A saved plan's recorded provider instances differ from the apply router.
+    /// A provider instance recorded in a saved plan was not initialized at apply.
     #[error("{0}")]
     SavedPlanProviderInstanceMismatch(Box<SavedPlanProviderInstanceMismatchError>),
 

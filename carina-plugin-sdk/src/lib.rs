@@ -1751,7 +1751,6 @@ mod tests {
     fn default_reference_resolver_rejects_every_unsupported_identity() {
         let provider = TestProvider {
             resources: Vec::new(),
-
             ..Default::default()
         };
         let requests = ["First", "Second"]
@@ -1777,7 +1776,6 @@ mod tests {
     #[derive(Default)]
     struct TestProvider {
         resources: Vec<ValidatedResourceSchema>,
-
         edges: Vec<carina_core::schema::AssignabilityEdge>,
         assignability_edge_calls: Cell<usize>,
         config_failure: Option<ProviderError>,
@@ -2303,7 +2301,6 @@ mod tests {
     fn identifierless_dispatch_ends_invalid_read_back_before_calling_provider() {
         let provider = TestProvider {
             resources: Vec::new(),
-
             ..Default::default()
         };
         let resource = crud_resource(BTreeMap::new());
@@ -2358,7 +2355,6 @@ mod tests {
     fn poll_dispatch_rejects_backward_phase_transition() {
         let provider = TestProvider {
             resources: Vec::new(),
-
             ..Default::default()
         };
         let resource = crud_resource(BTreeMap::new());
@@ -2399,7 +2395,6 @@ mod tests {
     fn resume_dispatch_rejects_backward_phase_transition() {
         let provider = TestProvider {
             resources: Vec::new(),
-
             ..Default::default()
         };
         let resource = crud_resource(BTreeMap::new());
@@ -2439,7 +2434,6 @@ mod tests {
     fn poll_dispatch_accepts_forward_read_back_transition() {
         let provider = TestProvider {
             resources: Vec::new(),
-
             ..Default::default()
         };
         let resource = crud_resource(BTreeMap::new());
@@ -2480,7 +2474,6 @@ mod tests {
     fn resume_dispatch_accepts_forward_read_back_transition() {
         let provider = TestProvider {
             resources: Vec::new(),
-
             ..Default::default()
         };
         let resource = crud_resource(BTreeMap::new());
@@ -2570,7 +2563,6 @@ mod tests {
     fn poll_dispatch_preserves_matching_continuations_in_both_phases() {
         let provider = TestProvider {
             resources: Vec::new(),
-
             ..Default::default()
         };
         let resource = crud_resource(BTreeMap::new());
@@ -2609,7 +2601,6 @@ mod tests {
     fn resume_dispatch_preserves_matching_continuations_in_both_phases() {
         let provider = TestProvider {
             resources: Vec::new(),
-
             ..Default::default()
         };
         let resource = crud_resource(BTreeMap::new());

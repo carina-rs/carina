@@ -1266,7 +1266,6 @@ macro_rules! export_provider {
                 }
             }
 
-
             fn proto_to_wit_created_state(
                 identifier: proto::AppliedIdentifier,
                 attributes: BTreeMap<String, proto::Value>,

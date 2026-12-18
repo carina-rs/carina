@@ -7543,7 +7543,7 @@ mod load_upstream_states_tests {
     }
 
     #[tokio::test]
-    async fn review_4_provider_scope_admits_only_referenced_export_keys() {
+    async fn read_only_provider_configs_load_only_referenced_upstream_export_keys() {
         let (_temp, downstream, parsed) =
             crate::provider_upstream_test_support::provider_upstream_fixture();
         let upstream = downstream.parent().unwrap().join("upstream");

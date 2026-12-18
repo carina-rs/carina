@@ -201,6 +201,7 @@ fn saved_plan_secret_preparation_error(
 ) -> AppError {
     match source {
         error @ (AppError::SavedPlanSecretVerification(_)
+        | AppError::SavedPlanProviderInstanceMismatch(_)
         | AppError::SavedProviderConfig { .. }
         | AppError::ValueWalk { .. }) => error,
         error => saved_plan_secret_evaluation_error(error, apply_target),

@@ -2743,7 +2743,6 @@ mod tests {
         let mut json = serde_json::to_value(proto::ProviderSchemaEnvelope {
             functions: vec![],
             resources: vec![resource],
-
             assignability_edges: Vec::new(),
         })
         .unwrap();
