@@ -539,7 +539,7 @@ impl Provider<super::Bound> for ProviderBoundary<'_> {
         request: crate::provider::ProviderFunctionRequest<'_>,
     ) -> HostResult<crate::resource::ProviderFunctionOutput<super::Bound>> {
         self.secrets
-            .extend(&RedactionSet::collect_secret(request.arguments().iter()));
+            .extend(&RedactionSet::collect(request.arguments().iter()));
         let result = self
             .diagnostics
             .dispatch_sync(|| self.provider.call_function(request));
