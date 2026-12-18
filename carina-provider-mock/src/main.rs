@@ -2284,8 +2284,13 @@ mod configuration_tests {
         // unique_values is the deliberate schema-only host uniqueness fixture;
         // every other setting below is consumed by the guest.
         assert!(schema.parts().contains_key("unique_values"));
-        assert_eq!(schema.parts().len(), 10);
+        assert_eq!(schema.parts().len(), 12);
         for (key, value) in [
+            (
+                "__mock_function_log__",
+                ConcreteValue::String("functions.log".into()),
+            ),
+            ("__mock_function_fail__", ConcreteValue::Bool(true)),
             (
                 "__mock_reference_scope_region__",
                 ConcreteValue::String("region".into()),

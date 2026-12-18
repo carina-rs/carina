@@ -2221,7 +2221,7 @@ mod tests {
         #[test]
         fn host_rejects_current_envelope_missing_required_edges() {
             let error = json_to_provider_schema(
-                r#"{"resources":[],"reference_forms":[]}"#,
+                r#"{"resources":[],"reference_forms":[],"functions":[]}"#,
                 CoreValidatedConfigSchema::default(),
             )
             .expect_err("current protocol must require assignability_edges");
