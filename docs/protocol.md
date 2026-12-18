@@ -40,12 +40,17 @@ Protocol 30 requires WIT `carina:provider@0.5.0`. It removes the
 `aws-credentials` interface, the `carina-provider-aws` world, the `aws-session`
 protected material, `plan-op`, and `required-permissions`.
 
-The SDK removes `AwsSessionSource`, `AwsSessionMaterial`, and `AwsSessionFuture`.
-`AwsSdkParts::new(source, diagnostics)` becomes `AwsSdkParts::new(diagnostics)`
-and installs only the HTTP client. Providers must configure their SDK credentials
-provider themselves from their declared credential attributes. They must call
-`register_secret` for any credential derived in the guest, such as a session token
-returned by an STS call, so it remains masked in diagnostics.
+The SDK removes `AwsSessionSource`, `AwsSessionMaterial`, `AwsSessionFuture`,
+`AwsSdkParts`, and its cloud-specific HTTP adapter. Providers build their own
+adapters on the public
+`wasi_http::send_unregistered(diagnostics, request, RequestTimeouts)` entry point
+for externally signed, fully buffered HTTP requests. It shares the transport
+and HTTP diagnostics with `send_request(RegisteredRequest)` but checks no secret
+registration. Providers configure their SDK's credential source from their
+declared credential attributes and must call `register_secret` before sending
+for any credential derived in the guest, such as a session token returned by a
+token service, so it remains masked in diagnostics.
+This SDK API change does not alter the wire protocol.
 
 The provider interface adds
 `call-function(name, args) -> result<value, provider-error>`, and every schema
@@ -463,9 +468,11 @@ remain under caller control; the SDK exposes neither paired component alone.
 
 `CARINA_WASI_HTTP_TRACE=1` is a host-only option and is never forwarded to guests.
 Each request the transport accepts emits one completed typed HTTP event,
-including early transport failures. A body rejected by `TryFrom<&SdkBody>` is
-returned to the SDK as a user `ConnectorError` with `UnbufferedRequestBody` as its
-source, without an HTTP event.
+including early transport failures. Both `send_request` and `send_unregistered`
+take owned `Vec<u8>` bodies. An adapter wrapping a streaming SDK body type must
+reject unbuffered or already-taken bodies before calling `send_unregistered`; it must never
+send them as empty bodies (carina-rs/carina#4342). Rejected bodies do not enter
+the transport and produce no HTTP event.
 The default sink admits Debug/Trace only with that option; Error/Warn/Info remain
 visible. Native calls and WASM exports share per-call event budgets, separate trace
 quotas and a fixed host-authored suppression notice. Only the first panic per call

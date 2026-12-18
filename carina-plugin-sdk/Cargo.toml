@@ -9,15 +9,9 @@ license = "MIT"
 workspace = true
 
 [features]
-aws = [
-    "dep:aws-smithy-runtime-api", "dep:aws-smithy-types", "dep:aws-types",
-]
-test-utils = ["aws", "dep:wasi"]
+test-utils = ["dep:wasi"]
 
 [dependencies]
-aws-smithy-runtime-api = { version = "1", features = ["client", "http-1x"], optional = true }
-aws-smithy-types = { version = "1", optional = true }
-aws-types = { version = "1", optional = true }
 carina-core = { path = "../carina-core" }
 carina-provider-protocol = { path = "../carina-provider-protocol" }
 http = "1"
@@ -33,11 +27,6 @@ carina-plugin-bindings-provider = { path = "../carina-plugin-bindings-provider" 
 wasi = "0.14"
 
 [dev-dependencies]
-aws-credential-types = "1"
-aws-sigv4 = "1"
 carina-core = { path = "../carina-core", features = ["test-utils", "provider-host"] }
 tokio = { version = "1", features = ["macros", "rt"] }
 wasi = "0.14"
-aws-smithy-runtime-api = { version = "1", features = ["client", "http-1x", "test-util"] }
-aws-smithy-types = { version = "1", features = ["http-body-1-x"] }
-aws-types = "1"

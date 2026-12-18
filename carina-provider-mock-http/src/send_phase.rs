@@ -37,13 +37,6 @@ impl ProbeKind {
     }
 
     #[cfg(target_arch = "wasm32")]
-    fn runtime_components_expectation(self) -> &'static str {
-        match self {
-            Self::HttpWorld => "HTTP probe runtime components must be valid",
-        }
-    }
-
-    #[cfg(target_arch = "wasm32")]
     fn url_expectation(self) -> &'static str {
         match self {
             Self::HttpWorld => "HTTP probe URL must be valid",
@@ -55,11 +48,6 @@ impl ProbeKind {
         match self {
             Self::HttpWorld => "HTTP probe method must be valid",
         }
-    }
-
-    #[cfg(target_arch = "wasm32")]
-    fn checks_connector_error_kind(self) -> bool {
-        matches!(self, Self::HttpWorld)
     }
 
     fn identifier(self) -> &'static str {
@@ -206,70 +194,35 @@ impl ProbedCreate {
 pub fn wasi_http_send_phase(url: &str, method: &str, body: &str, kind: ProbeKind) -> String {
     #[cfg(target_arch = "wasm32")]
     {
-        use std::error::Error as _;
         use std::time::Duration;
 
-        use aws_smithy_runtime_api::client::http::{
-            HttpClient, HttpConnector, HttpConnectorSettings,
+        use carina_plugin_sdk::wasi_http::{RequestTimeouts, SendPhase, send_unregistered};
+
+        let url_expectation = kind.url_expectation();
+        let method_expectation = kind.method_expectation();
+        let request = http::Request::builder()
+            .uri(url.parse::<http::Uri>().expect(url_expectation))
+            .method(http::Method::from_bytes(method.as_bytes()).expect(method_expectation))
+            .body(body.as_bytes().to_vec())
+            .expect("HTTP probe request must be valid");
+        // Keep first-byte and between-bytes timeouts short for the silent-server
+        // host/guest contract test.
+        let timeouts = RequestTimeouts {
+            connect: Some(Duration::from_secs(1)),
+            first_byte: Some(Duration::from_secs(1)),
+            between_bytes: Some(Duration::from_secs(1)),
         };
-        use aws_smithy_runtime_api::client::orchestrator::HttpRequest;
-        use aws_smithy_runtime_api::client::result::SdkError;
-        use aws_smithy_runtime_api::client::runtime_components::RuntimeComponentsBuilder;
-        use carina_plugin_sdk::wasi_http::{AwsSdkParts, SendPhase, TransportFailure};
-
-        let components = RuntimeComponentsBuilder::for_tests()
-            .build()
-            .expect(kind.runtime_components_expectation());
-        let settings = HttpConnectorSettings::builder()
-            .connect_timeout(Duration::from_secs(1))
-            // Keep the first-byte timeout short for the silent-server
-            // host/guest contract test.
-            .read_timeout(Duration::from_secs(1))
-            .build();
-        let config = AwsSdkParts::new(carina_plugin_sdk::ProviderDiagnostics::guest())
-            .apply(Default::default())
-            .build();
-        let connector = config
-            .http_client()
-            .expect("the paired SDK setup installs an HTTP client")
-            .http_connector(&settings, &components);
-        let mut request = HttpRequest::get(url).expect(kind.url_expectation());
-        request.set_method(method).expect(kind.method_expectation());
-        *request.body_mut() = body.as_bytes().to_vec().into();
-
-        match futures::executor::block_on(connector.call(request)) {
+        match send_unregistered(
+            &carina_plugin_sdk::ProviderDiagnostics::guest(),
+            request,
+            timeouts,
+        ) {
             Ok(response) if response.status().is_success() => "success".to_string(),
             Ok(response) => format!("status:{}", response.status().as_u16()),
-            Err(error) => {
-                let sdk_error: SdkError<(), ()> = SdkError::dispatch_failure(error);
-                let SdkError::DispatchFailure(dispatch) = &sdk_error else {
-                    unreachable!("the probe wraps a connector error as a dispatch failure")
-                };
-                let connector_error = dispatch
-                    .as_connector_error()
-                    .expect("dispatch failure must retain its connector error");
-                let Some(source) = connector_error.source() else {
-                    return "missing_transport_failure_source".to_string();
-                };
-                let Some(failure) = source.downcast_ref::<TransportFailure>() else {
-                    return format!("unexpected_transport_failure_source:{source}");
-                };
-
+            Err(failure) => {
                 let phase = match failure.phase() {
-                    SendPhase::NotSent => {
-                        if kind.checks_connector_error_kind() {
-                            assert!(connector_error.is_io());
-                        }
-                        "not_sent"
-                    }
-                    SendPhase::MaybeSent => {
-                        if kind.checks_connector_error_kind() {
-                            assert!(!connector_error.is_timeout());
-                            assert!(!connector_error.is_io());
-                            assert!(connector_error.is_other());
-                        }
-                        "maybe_sent"
-                    }
+                    SendPhase::NotSent => "not_sent",
+                    SendPhase::MaybeSent => "maybe_sent",
                 };
                 let code = failure.code().map_or_else(
                     || "none".to_string(),

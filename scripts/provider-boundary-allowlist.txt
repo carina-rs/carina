@@ -3,8 +3,5 @@
 # Counts are exact per-token occurrences (including repeats on one line) and must be positive.
 # Remove stale entries and tokens as code is removed.
 # Owners are fixed in the checker (or permanent for the S3 state backend).
-carina-plugin-sdk/Cargo.toml | aws=2,aws-smithy-runtime-api=2,aws-smithy-types=2,aws-types=2 | carina#4775 | AWS SDK HTTP adapter; moves to the providers in stage 3
-carina-plugin-sdk/src/wasi_http.rs | AwsSdkParts=2,aws=22,aws_smithy_runtime_api=6,aws_smithy_types=1,aws_types=2 | carina#4775 | AWS SDK HTTP adapter; moves to the providers in stage 3
-carina-plugin-sdk/src/wasi_http_body.rs | AWS=1,aws=4,aws_smithy_types=2 | carina#4775 | AWS SDK HTTP adapter; moves to the providers in stage 3
 carina-state/Cargo.toml | aws-config=1,aws-sdk-s3=1 | permanent | S3 state backend
 carina-state/src/backends/s3.rs | AWS=1,AWS_REGION=1,AwsError=25,Region=1,aws_config=6,aws_err_display=2,aws_message=8,aws_request_id=1,aws_sdk_s3=26,with_aws_message=2 | permanent | S3 state backend
