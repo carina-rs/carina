@@ -390,6 +390,27 @@ mod tests {
     }
 
     #[test]
+    fn released_list_key_renders_revert_guidance() {
+        let row = DetailRow::ReleasedListKey {
+            attribute: "attributes".to_string(),
+            key: "example".to_string(),
+            retained_value: carina_core::value::render_fixture_value(&Value::Concrete(
+                ConcreteValue::String("retained".into()),
+            )),
+        };
+        let mut rows = Vec::new();
+
+        render_detail_row_to_rows(&mut rows, &row, false);
+        let lines = into_lines(rows);
+        let rendered = line_text(&lines[0]);
+
+        assert!(rendered.contains("left as"));
+        assert!(rendered.contains(
+            "(the provider does not revert omitted keys; write the default value to revert)"
+        ));
+    }
+
+    #[test]
     fn removed_row_keeps_indentation_unstyled() {
         let row = DetailRow::Removed {
             key: "legacy".to_string(),
