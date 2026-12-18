@@ -21,13 +21,12 @@ use carina_plugin_sdk::core::schema::{
     AttributeType, FunctionDeclaration, FunctionParameter,
     ValidatedConfigSchema, ValidatedProviderSchemaWitness,
 };
-use std::collections::BTreeMap;
 
 let functions = vec![FunctionDeclaration::new("kms.decrypt", AttributeType::string())
     .parameter(FunctionParameter::required("ciphertext", AttributeType::string()))
     .parameter(FunctionParameter::optional("key_id", AttributeType::string()))];
 let witness = ValidatedProviderSchemaWitness::new_with_functions(
-    Vec::new(), ValidatedConfigSchema::default(), BTreeMap::new(), Vec::new(), functions,
+    Vec::new(), ValidatedConfigSchema::default(), Vec::new(), functions,
 ).unwrap();
 assert_eq!(witness.functions()[0].name(), "kms.decrypt");
 ```
