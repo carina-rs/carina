@@ -73,8 +73,8 @@
 //! ```compile_fail,E0308
 //! use carina_plugin_sdk::{ProviderDiagnostics, ProviderEvent, EventLevel};
 //! use carina_core::provider::ProviderError;
-//! use aws_smithy_runtime_api::client::result::SdkError;
-//! fn reject(error: &SdkError<std::io::Error>) {
+//! use carina_plugin_sdk::wasi_http::TransportFailure;
+//! fn reject(error: &TransportFailure) {
 //!     let _ = ProviderEvent::failure(EventLevel::Warn, "retry".into(), error);
 //! }
 //! ```

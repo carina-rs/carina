@@ -3,9 +3,8 @@
 //! # Three invariants enforced here
 //!
 //! 1. **Only fully buffered request bodies enter the transport** —
-//!    `TryFrom<&SdkBody>` rejects streaming or already-taken AWS SDK bodies
-//!    with `UnbufferedRequestBody`, without consuming or polling them
-//!    (carina-rs/carina#4342).
+//!    Both public entry points accept owned `Vec<u8>` bodies, so streaming
+//!    or already-consumed bodies cannot be passed to the transport.
 //! 2. **Every buffered body crosses the wasi:http boundary with an explicit
 //!    `Content-Length`** — see `RequestBody` / `inject_content_length_header`
 //!    below (carina-rs/carina#3254).
@@ -15,8 +14,8 @@
 //!    wasi:io contract caps a single `blocking-write-and-flush` at
 //!    4096 bytes; the host `wasmtime-wasi-io` returns a *trap* (not a
 //!    recoverable error) on overflow, which leaves the WASM instance
-//!    re-entry-locked. A 4157-byte CloudControl `UpdateResource` body
-//!    triggered this; the splitter restores the contract.
+//!    re-entry-locked. A 4157-byte request body triggered this; the splitter
+//!    restores the contract.
 //!
 //! # Why this exists
 //!
@@ -30,27 +29,17 @@
 //!   constructs a `HostOutgoingBody` with `size = None`, and hyper's
 //!   HTTP/1.1 client falls back to `Transfer-Encoding: chunked`.
 //!
-//! The AWS SDK Rust does **not** consistently emit `Content-Length: 0` for
-//! body-less DELETE operations. When such a request crosses the
-//! wasi:http boundary, the host has no length signal and hyper sends the
-//! DELETE with `Transfer-Encoding: chunked`. S3 rejects body-less DELETE
-//! framed this way — it sits on the socket until the 20s server-side
-//! idle cutoff fires (`HTTP 400 RequestTimeout`). Every body-less DELETE
-//! the WASM provider makes pays the same 20s penalty.
-//!
-//! That's the chain pinned by the diagnosis in carina-rs/carina#3254
-//! (PRs #3257 / #3261 / #3264 / #3268 all merged). The bytes never reach
-//! S3 on time because hyper waits for a chunked terminator that the
-//! body never produces.
+//! Callers may omit `Content-Length: 0` for body-less DELETE requests.
+//! Without a length signal, the host can use chunked encoding and wait for
+//! a body terminator, causing a server-side timeout (carina-rs/carina#3254).
 //!
 //! # The fix
 //!
 //! Restore the invariant at the wasi:http boundary: **every outgoing
 //! request body crosses the boundary with an explicit `Content-Length`**.
-//! The synchronous `WasiHttpConnector` accepts only bodies whose bytes are
-//! already in memory. Streaming and already-taken SDK bodies are rejected
-//! before sending as user connector errors; they are never treated as empty
-//! bodies. The header is added when missing and left alone when already present.
+//! Both `send_request` and `send_unregistered` accept only bodies whose bytes
+//! are already in memory. The header is added when missing and left alone
+//! when already present.
 //!
 //! The classification is encoded as a tagged union so the broken state
 //! ("body bytes known but Content-Length missing") is unrepresentable
@@ -61,9 +50,8 @@
 /// The body of an outgoing request, classified by what we know about its
 /// size at the wasi:http boundary.
 ///
-/// Only fully buffered bodies can be represented. AWS SDK bodies must pass
-/// the fallible `TryFrom<&SdkBody>` conversion; the generic HTTP adapter
-/// supplies owned bytes through `From<Vec<u8>>`.
+/// Only fully buffered bodies can be represented. Both public HTTP entry
+/// points supply owned bytes through `From<Vec<u8>>`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum RequestBody {
     /// No request body. The SDK either passed no bytes or passed a
@@ -83,37 +71,6 @@ impl From<Vec<u8>> for RequestBody {
         } else {
             RequestBody::Sized(bytes)
         }
-    }
-}
-
-/// The AWS SDK body's bytes are not in memory (streaming or already taken).
-///
-/// The synchronous WASI HTTP transport cannot send these bodies. This error
-/// carries no request or payload contents.
-#[cfg(feature = "aws")]
-#[derive(Debug)]
-pub struct UnbufferedRequestBody;
-
-#[cfg(feature = "aws")]
-impl std::fmt::Display for UnbufferedRequestBody {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(
-            "AWS SDK request body bytes are not in memory (streaming or already taken); \
-             the WASI HTTP transport requires a fully buffered body",
-        )
-    }
-}
-
-#[cfg(feature = "aws")]
-impl std::error::Error for UnbufferedRequestBody {}
-
-#[cfg(feature = "aws")]
-impl TryFrom<&aws_smithy_types::body::SdkBody> for RequestBody {
-    type Error = UnbufferedRequestBody;
-
-    fn try_from(body: &aws_smithy_types::body::SdkBody) -> Result<Self, Self::Error> {
-        let bytes = body.bytes().ok_or(UnbufferedRequestBody)?;
-        Ok(Self::from(bytes.to_vec()))
     }
 }
 
@@ -166,8 +123,8 @@ pub(crate) fn chunks_for_blocking_write(data: &[u8]) -> impl Iterator<Item = &[u
 ///
 /// Headers come in as the `(name, value-bytes)` list that
 /// `wasi::http::types::Fields::from_list` accepts. Matching is
-/// case-insensitive on the header name to handle the AWS SDK's
-/// historical mix of `Content-Length` / `content-length` spellings.
+/// case-insensitive on the header name to accept both `Content-Length`
+/// and `content-length` spellings.
 ///
 /// If a `content-length` header is already present we leave it alone —
 /// either the SDK already framed the request correctly, or there is a
@@ -207,25 +164,6 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "aws")]
-    #[test]
-    fn sdk_body_empty_is_empty() {
-        let body = aws_smithy_types::body::SdkBody::empty();
-        assert_eq!(RequestBody::try_from(&body).unwrap(), RequestBody::Empty);
-        assert_eq!(body.bytes(), Some(&b""[..]));
-    }
-
-    #[cfg(feature = "aws")]
-    #[test]
-    fn sdk_body_non_empty_is_sized() {
-        let body = aws_smithy_types::body::SdkBody::from("hello");
-        assert_eq!(
-            RequestBody::try_from(&body).unwrap(),
-            RequestBody::Sized(b"hello".to_vec())
-        );
-        assert_eq!(body.bytes(), Some(&b"hello"[..]));
-    }
-
     #[test]
     fn content_length_matches_byte_count() {
         assert_eq!(RequestBody::Empty.content_length(), 0);
@@ -236,7 +174,7 @@ mod tests {
     fn empty_body_injects_content_length_zero() {
         let mut headers: Vec<(String, Vec<u8>)> = vec![
             ("host".to_string(), b"example.com".to_vec()),
-            ("x-amz-date".to_string(), b"20260526T000000Z".to_vec()),
+            ("x-request-id".to_string(), b"request-123".to_vec()),
         ];
         inject_content_length_header(&mut headers, &RequestBody::Empty);
         let cl = headers
@@ -296,9 +234,7 @@ mod tests {
 
     #[test]
     fn chunks_over_limit_yields_multiple_bounded_chunks() {
-        // 4157-byte body — the size of the CloudControl `UpdateResource`
-        // call that triggered carina-rs/carina#3318 on the real
-        // `awscc.iam.RolePolicy` update.
+        // A 4157-byte request body triggered carina-rs/carina#3318.
         let data = vec![0xEF; 4157];
         let chunks: Vec<&[u8]> = chunks_for_blocking_write(&data).collect();
         assert_eq!(chunks.len(), 2);
@@ -333,8 +269,7 @@ mod tests {
 
     #[test]
     fn case_insensitive_existing_content_length_is_detected() {
-        // The AWS SDK has historically emitted both `Content-Length`
-        // and `content-length`; either spelling must inhibit injection.
+        // Either header spelling must inhibit injection.
         for existing_name in ["content-length", "Content-Length", "CONTENT-LENGTH"] {
             let mut headers: Vec<(String, Vec<u8>)> =
                 vec![(existing_name.to_string(), b"5".to_vec())];

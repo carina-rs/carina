@@ -7,9 +7,6 @@ carina-cli/Cargo.toml | aws-sdk-s3=1 | carina#4775 | S3 SDK used only by test-ut
 carina-cli/src/commands/mod.rs | aws=1 | carina#4775 | Provider-specific hints and examples
 carina-cli/src/commands/state.rs | awscc=1 | carina#4775 | Provider-specific hints and examples
 carina-cli/src/display/mod.rs | AWS=1 | carina#4775 | Provider-specific hints and examples
-carina-plugin-sdk/Cargo.toml | aws=2,aws-smithy-runtime-api=2,aws-smithy-types=2,aws-types=2 | carina#4775 | AWS SDK HTTP adapter; moves to the providers in stage 3
-carina-plugin-sdk/src/wasi_http.rs | AwsSdkParts=2,aws=22,aws_smithy_runtime_api=6,aws_smithy_types=1,aws_types=2 | carina#4775 | AWS SDK HTTP adapter; moves to the providers in stage 3
-carina-plugin-sdk/src/wasi_http_body.rs | AWS=1,aws=4,aws_smithy_types=2 | carina#4775 | AWS SDK HTTP adapter; moves to the providers in stage 3
 carina-provider-protocol/src/types.rs | Region=7 | carina#4775 | reference templates fixed to partition/region/account
 carina-provider-resolver/src/provider_resolver.rs | aws=2 | carina#4775 | display-sample data for define_lock_file_error!, used only by tests but not cfg-gated
 carina-state/Cargo.toml | aws-config=1,aws-sdk-s3=1 | permanent | S3 state backend

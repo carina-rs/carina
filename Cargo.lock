@@ -1149,11 +1149,6 @@ dependencies = [
 name = "carina-plugin-sdk"
 version = "0.20.0"
 dependencies = [
- "aws-credential-types",
- "aws-sigv4",
- "aws-smithy-runtime-api",
- "aws-smithy-types",
- "aws-types",
  "carina-core",
  "carina-plugin-bindings-diagnostics",
  "carina-plugin-bindings-http",
@@ -1187,10 +1182,8 @@ dependencies = [
 name = "carina-provider-mock-http"
 version = "0.20.0"
 dependencies = [
- "aws-smithy-runtime-api",
  "carina-plugin-sdk",
  "carina-provider-mock",
- "futures",
  "http 1.4.0",
  "serde",
  "serde_json",

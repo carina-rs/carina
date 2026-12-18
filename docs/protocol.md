@@ -47,6 +47,13 @@ provider themselves from their declared credential attributes. They must call
 `register_secret` for any credential derived in the guest, such as a session token
 returned by an STS call, so it remains masked in diagnostics.
 
+The SDK also removes its cloud-specific HTTP adapter and adds the public
+`wasi_http::send_unregistered(diagnostics, request, RequestTimeouts)` entry point
+for externally signed, fully buffered HTTP requests. It shares the transport
+and HTTP diagnostics with `send_request(RegisteredRequest)` but checks no
+secret registration; providers must register secrets before sending for masking.
+This SDK API change does not alter the wire protocol.
+
 The provider interface adds
 `call-function(name, args) -> result<value, provider-error>`, and every schema
 envelope carries a required `functions` list (no serde default; `[]` when the

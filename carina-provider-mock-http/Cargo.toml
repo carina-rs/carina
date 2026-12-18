@@ -25,12 +25,10 @@ name = "carina-provider-mock-http-secret-defaults"
 path = "src/bin/secret_defaults.rs"
 
 [dependencies]
-carina-plugin-sdk = { path = "../carina-plugin-sdk", features = ["aws"] }
+carina-plugin-sdk = { path = "../carina-plugin-sdk" }
 carina-provider-mock = { path = "../carina-provider-mock" }
 serde = { version = "1", features = ["derive"] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 http = "1"
-aws-smithy-runtime-api = { version = "1", features = ["client", "http-1x", "test-util"] }
-futures = "0.3"
 serde_json = "1"

@@ -1,56 +1,30 @@
 //! WASM HTTP transport over `wasi:http/outgoing-handler`.
 //!
-//! The wasi:http transport core ([`execute`]) is provider-agnostic: it
-//! takes a neutral [`WasiRequest`] (`http`-crate-shaped: method, uri,
-//! headers, body) and returns a [`WasiResponse`]. Two adapters sit on
-//! top:
+//! The wasi:http transport core ([`execute`]) takes a provider-neutral
+//! [`WasiRequest`] (method, URI, headers, body) and returns a [`WasiResponse`].
+//! Two public entry points share this core:
 //!
-//! - [`send_request`] — the **generic** entry point any provider can
-//!   use with a `RegisteredRequest` prepared by an acknowledged
-//!   `RegisteredSecret` (`authorize_bearer` or `authorize_header`),
-//!   without an AWS SDK dependency.
-//! - `AwsSdkParts` (with feature `aws`) — installs its `WasiHttpClient` on one config builder. The client implements `HttpClient` by
-//!   translating its `HttpRequest`/`SdkBody` into the same neutral core,
-//!   so AWS SDK operations work inside a WASM component too.
+//! - [`send_request`] accepts a [`RegisteredRequest`] prepared by an
+//!   acknowledged `RegisteredSecret` (`authorize_bearer` or `authorize_header`).
+//! - [`send_unregistered`] accepts an `http::Request<Vec<u8>>`, including
+//!   externally signed requests, without checking secret registration.
 //!
-//! Both adapters send fully buffered bodies with explicit `Content-Length`
+//! Both entry points send fully buffered bodies with explicit `Content-Length`
 //! framing. Each request the transport accepts emits one completed HTTP event,
-//! including early transport failures. The synchronous AWS connector rejects
-//! streaming or already-taken SDK bodies before conversion to a transport
-//! request. The SDK receives a user `ConnectorError` with `UnbufferedRequestBody`
-//! as its source, without an HTTP event. The connector does not consume or poll
-//! those bodies.
+//! including early transport failures.
 //!
 //! Keeping the wasi:http body-framing fixes (carina#3254 Content-Length,
 //! carina#3320 handle-before-write ordering, carina#3318 blocking-write
-//! chunking) in the single [`execute`] core means every caller — AWS SDK
-//! or generic — gets them; a new provider cannot reintroduce the bugs by
-//! re-implementing the transport.
+//! chunking) in the single [`execute`] core means every caller gets them;
+//! a new provider cannot reintroduce the bugs by re-implementing the transport.
 //!
 //! Production code compiles this module only for `target_arch = "wasm32"`;
-//! native test builds compile it as well to exercise connector classification.
+//! native test and `test-utils` builds also exercise transport behavior.
 
 use std::fmt;
-#[cfg(feature = "aws")]
-use std::time::Duration;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::protected_material::RegisteredRequest;
-#[cfg(feature = "aws")]
-use aws_smithy_runtime_api::client::http::{
-    HttpClient, HttpConnector, HttpConnectorFuture, HttpConnectorSettings, SharedHttpClient,
-    SharedHttpConnector,
-};
-#[cfg(feature = "aws")]
-use aws_smithy_runtime_api::client::orchestrator::HttpRequest;
-#[cfg(feature = "aws")]
-use aws_smithy_runtime_api::client::result::ConnectorError;
-#[cfg(feature = "aws")]
-use aws_smithy_runtime_api::client::runtime_components::RuntimeComponents;
-#[cfg(feature = "aws")]
-use aws_smithy_runtime_api::http::Response;
-#[cfg(feature = "aws")]
-use aws_smithy_types::body::SdkBody;
 
 use wasi::http::outgoing_handler;
 use wasi::http::types::{
@@ -59,8 +33,6 @@ use wasi::http::types::{
 };
 use wasi::io::streams::StreamError;
 
-#[cfg(feature = "aws")]
-pub use crate::wasi_http_body::UnbufferedRequestBody;
 use crate::wasi_http_body::{
     BLOCKING_WRITE_AND_FLUSH_MAX_BYTES, RequestBody, chunks_for_blocking_write,
     inject_content_length_header,
@@ -175,8 +147,8 @@ impl ResponseBodyError {
     }
 }
 
-/// A typed wasi:http transport failure retained as an AWS connector source.
-#[derive(Debug)]
+/// A typed wasi:http transport failure retaining its send phase and error code.
+#[derive(Clone, Debug)]
 pub struct TransportFailure {
     phase: SendPhase,
     code: Option<ErrorCode>,
@@ -202,6 +174,15 @@ impl TransportFailure {
     }
     pub fn code(&self) -> Option<&ErrorCode> {
         self.code.as_ref()
+    }
+
+    /// Construct a canned transport failure for downstream adapter tests.
+    #[cfg(feature = "test-utils")]
+    pub fn for_test(phase: SendPhase) -> Self {
+        match phase {
+            SendPhase::NotSent => PreSendError::new("test request was not sent").into(),
+            SendPhase::MaybeSent => Self::maybe_sent("test request may have been sent", None),
+        }
     }
 }
 impl From<PreSendError> for TransportFailure {
@@ -229,163 +210,46 @@ impl fmt::Display for TransportFailure {
 }
 impl std::error::Error for TransportFailure {}
 
-/// Return the send phase carried by a connector error from this transport.
+/// Optional timeouts for a provider's HTTP request.
 ///
-/// Only a [`TransportFailure`] that is the direct source of the connector error
-/// counts. A transport failure nested deeper under another error returns
-/// `None`, which callers must treat as unknown or [`SendPhase::MaybeSent`].
-#[cfg(feature = "aws")]
-pub fn send_phase_of(error: &ConnectorError) -> Option<SendPhase> {
-    std::error::Error::source(error)
-        .and_then(|source| source.downcast_ref::<TransportFailure>())
-        .map(TransportFailure::phase)
+/// An unset field leaves the corresponding timeout to the host's default.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RequestTimeouts {
+    pub connect: Option<Duration>,
+    pub first_byte: Option<Duration>,
+    pub between_bytes: Option<Duration>,
 }
 
-/// Install the WASI HTTP client on an SDK config builder.
-/// Providers configure and register their own credentials separately.
-///
-/// ```compile_fail,E0616
-/// use carina_plugin_sdk::wasi_http::AwsSdkParts;
-/// use aws_smithy_runtime_api::client::http::SharedHttpClient;
-/// fn extract_client(parts: AwsSdkParts) -> SharedHttpClient { parts.http_client }
-/// ```
-///
-/// ```
-/// use carina_core::provider::ProviderValidationInputs;
-/// use carina_plugin_sdk::{ProviderDiagnostics, wasi_http::AwsSdkParts};
-/// let inputs = ProviderValidationInputs::for_schema("example");
-/// let config = AwsSdkParts::new(ProviderDiagnostics::for_validation(&inputs))
-///     .apply(Default::default()).build();
-/// assert!(config.http_client().is_some());
-/// assert!(config.credentials_provider().is_none());
-/// ```
-#[cfg(feature = "aws")]
-pub struct AwsSdkParts {
-    http_client: SharedHttpClient,
-}
-#[cfg(feature = "aws")]
-impl AwsSdkParts {
-    pub fn new(diagnostics: crate::ProviderDiagnostics) -> Self {
-        Self {
-            http_client: WasiHttpClient::shared(diagnostics),
-        }
-    }
-
-    /// Replace the HTTP client, preserving the provider's other configuration.
-    pub fn apply(self, builder: aws_types::sdk_config::Builder) -> aws_types::sdk_config::Builder {
-        builder.http_client(self.http_client)
+impl RequestTimeouts {
+    fn as_nanos(&self) -> [Option<u64>; 3] {
+        [self.connect, self.first_byte, self.between_bytes]
+            .map(|timeout| timeout.map(|duration| duration.as_nanos() as u64))
     }
 }
 
-/// An HTTP client that uses wasi:http/outgoing-handler for making requests.
-///
-/// This is intended to be used as the HTTP client for the AWS SDK when running
-/// inside a WASM component. The host (via wasmtime-wasi-http) provides the
-/// actual HTTP implementation.
-/// Providers configure signing credentials on their SDK builders.
-///
-/// ```compile_fail,E0624
-/// use carina_plugin_sdk::{ProviderDiagnostics, wasi_http::WasiHttpClient};
-/// fn bypass(diagnostics: ProviderDiagnostics) { let _ = WasiHttpClient::new(diagnostics); }
-/// ```
-/// ```compile_fail,E0624
-/// use carina_plugin_sdk::{ProviderDiagnostics, wasi_http::WasiHttpClient};
-/// fn bypass(diagnostics: ProviderDiagnostics) { let _ = WasiHttpClient::shared(diagnostics); }
-/// ```
-#[derive(Clone)]
-#[cfg(feature = "aws")]
-pub struct WasiHttpClient {
-    diagnostics: crate::ProviderDiagnostics,
-}
-
-#[cfg(feature = "aws")]
-impl fmt::Debug for WasiHttpClient {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("WasiHttpClient").finish()
-    }
-}
-
-#[cfg(feature = "aws")]
-impl WasiHttpClient {
-    /// Create a new WasiHttpClient.
-    fn new(diagnostics: crate::ProviderDiagnostics) -> Self {
-        Self { diagnostics }
-    }
-
-    /// Create a SharedHttpClient for use with aws-config.
-    fn shared(diagnostics: crate::ProviderDiagnostics) -> SharedHttpClient {
-        SharedHttpClient::new(Self::new(diagnostics))
-    }
-}
-
-#[cfg(feature = "aws")]
-impl HttpClient for WasiHttpClient {
-    fn http_connector(
-        &self,
-        settings: &HttpConnectorSettings,
-        _components: &RuntimeComponents,
-    ) -> SharedHttpConnector {
-        SharedHttpConnector::new(WasiHttpConnector {
-            connect_timeout: settings.connect_timeout(),
-            read_timeout: settings.read_timeout(),
-            diagnostics: self.diagnostics.clone(),
-        })
-    }
-}
-
-/// An HTTP connector that carries SDK-supplied timeouts into wasi:http requests.
-#[derive(Clone)]
-#[cfg(feature = "aws")]
-struct WasiHttpConnector {
-    diagnostics: crate::ProviderDiagnostics,
-    connect_timeout: Option<Duration>,
-    read_timeout: Option<Duration>,
-}
-
-#[cfg(feature = "aws")]
-impl fmt::Debug for WasiHttpConnector {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("WasiHttpConnector")
-            .field("connect_timeout", &self.connect_timeout)
-            .field("read_timeout", &self.read_timeout)
-            .finish()
-    }
-}
-
-#[cfg(feature = "aws")]
-impl HttpConnector for WasiHttpConnector {
-    fn call(&self, request: HttpRequest) -> HttpConnectorFuture {
-        let options = build_request_options(self.connect_timeout, self.read_timeout);
-        HttpConnectorFuture::ready(make_request(request, options, &self.diagnostics))
-    }
-}
-
-/// Build wasi:http RequestOptions from SDK-supplied timeouts.
-///
-/// wasi:http Duration is nanoseconds (u64), so we convert from std::time::Duration.
-#[cfg(feature = "aws")]
-fn build_request_options(
-    connect_timeout: Option<Duration>,
-    read_timeout: Option<Duration>,
-) -> Option<RequestOptions> {
-    if connect_timeout.is_none() && read_timeout.is_none() {
+/// Build wasi:http options, whose duration values are nanoseconds (u64).
+fn build_request_options(timeouts: &RequestTimeouts) -> Option<RequestOptions> {
+    let [connect, first_byte, between_bytes] = timeouts.as_nanos();
+    if connect.is_none() && first_byte.is_none() && between_bytes.is_none() {
         return None;
     }
     let opts = RequestOptions::new();
-    if let Some(t) = connect_timeout {
-        let _ = opts.set_connect_timeout(Some(t.as_nanos() as u64));
+    if let Some(timeout) = connect {
+        let _ = opts.set_connect_timeout(Some(timeout));
     }
-    if let Some(t) = read_timeout {
-        let _ = opts.set_first_byte_timeout(Some(t.as_nanos() as u64));
-        let _ = opts.set_between_bytes_timeout(Some(t.as_nanos() as u64));
+    if let Some(timeout) = first_byte {
+        let _ = opts.set_first_byte_timeout(Some(timeout));
+    }
+    if let Some(timeout) = between_bytes {
+        let _ = opts.set_between_bytes_timeout(Some(timeout));
     }
     Some(opts)
 }
 
 /// A provider-agnostic HTTP request for the wasi:http transport core.
 ///
-/// Internal to this module — callers go through [`send_request`] (generic)
-/// or `WasiHttpClient` (AWS SDK, feature `aws`), never construct this directly, so they
+/// Internal to this module — callers go through [`send_request`] or
+/// [`send_unregistered`], never construct this directly, so they
 /// cannot bypass the body-framing fixes in [`execute`].
 struct WasiRequest {
     /// HTTP method, uppercase (`GET`, `PUT`, ...).
@@ -399,6 +263,7 @@ struct WasiRequest {
 }
 
 /// The response from the wasi:http transport core. Internal to this module.
+#[derive(Clone)]
 struct WasiResponse {
     /// HTTP status code.
     status: u16,
@@ -408,30 +273,118 @@ struct WasiResponse {
     body: Vec<u8>,
 }
 
-#[cfg(feature = "aws")]
-fn connector_error(error: TransportFailure) -> ConnectorError {
-    let phase = error.phase();
-    let source = Box::new(error);
-    if phase == SendPhase::NotSent {
-        ConnectorError::io(source)
-    } else {
-        ConnectorError::other(source, None)
+/// A read-only snapshot of a buffered request after Content-Length injection.
+#[cfg(all(feature = "test-utils", not(target_arch = "wasm32")))]
+pub struct CapturedRequest {
+    method: String,
+    uri: String,
+    headers: Vec<(String, Vec<u8>)>,
+    body: Vec<u8>,
+}
+
+#[cfg(all(feature = "test-utils", not(target_arch = "wasm32")))]
+impl CapturedRequest {
+    pub fn method(&self) -> &str {
+        &self.method
+    }
+    pub fn uri(&self) -> &str {
+        &self.uri
+    }
+    pub fn headers(&self) -> &[(String, Vec<u8>)] {
+        &self.headers
+    }
+    pub fn body(&self) -> &[u8] {
+        &self.body
     }
 }
 
-/// Build a transport connector error for downstream native tests.
-///
-/// This test-only helper exists so downstream tests can exercise the
-/// [`SendPhase::NotSent`] branch using the same construction as production.
-#[cfg(feature = "test-utils")]
-pub fn transport_connector_error_for_test(phase: SendPhase) -> ConnectorError {
-    let failure = match phase {
-        SendPhase::NotSent => PreSendError::new("test request was not sent").into(),
-        SendPhase::MaybeSent => {
-            TransportFailure::maybe_sent("test request may have been sent", None)
-        }
+#[cfg(all(feature = "test-utils", not(target_arch = "wasm32")))]
+struct NativeCaptureState {
+    requests: Vec<CapturedRequest>,
+    response: Result<WasiResponse, TransportFailure>,
+}
+
+#[cfg(all(feature = "test-utils", not(target_arch = "wasm32")))]
+thread_local! {
+    static NATIVE_CAPTURE: std::cell::RefCell<Option<NativeCaptureState>> = const {
+        std::cell::RefCell::new(None)
     };
-    connector_error(failure)
+}
+
+/// Replace WASI I/O with a repeatable canned response on the current thread.
+///
+/// While this guard lives, both public entry points record requests after
+/// Content-Length injection. Dropping it restores normal transport behavior;
+/// [`Self::finish`] also returns the captured requests. The guard cannot move
+/// to another thread. Only one capture may be active on a thread at a time.
+#[cfg(all(feature = "test-utils", not(target_arch = "wasm32")))]
+pub struct NativeRequestCapture {
+    _thread_bound: std::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+#[cfg(all(feature = "test-utils", not(target_arch = "wasm32")))]
+impl NativeRequestCapture {
+    /// Start capturing requests, returning this response or failure for each.
+    ///
+    /// # Panics
+    /// Panics if the current thread already has an active capture.
+    pub fn start(response: Result<http::Response<Vec<u8>>, TransportFailure>) -> Self {
+        let response = response.map(|response| {
+            let (parts, body) = response.into_parts();
+            WasiResponse {
+                status: parts.status.as_u16(),
+                headers: parts
+                    .headers
+                    .iter()
+                    .map(|(name, value)| {
+                        (
+                            name.as_str().to_string(),
+                            String::from_utf8_lossy(value.as_bytes()).into_owned(),
+                        )
+                    })
+                    .collect(),
+                body,
+            }
+        });
+        NATIVE_CAPTURE.with_borrow_mut(|slot| {
+            assert!(slot.is_none(), "a native request capture is already active");
+            *slot = Some(NativeCaptureState {
+                requests: Vec::new(),
+                response,
+            });
+        });
+        Self {
+            _thread_bound: std::marker::PhantomData,
+        }
+    }
+
+    /// Stop capturing and return the requests in send order.
+    pub fn finish(self) -> Vec<CapturedRequest> {
+        NATIVE_CAPTURE.with_borrow_mut(|slot| slot.take().unwrap().requests)
+    }
+}
+
+#[cfg(all(feature = "test-utils", not(target_arch = "wasm32")))]
+impl Drop for NativeRequestCapture {
+    fn drop(&mut self) {
+        NATIVE_CAPTURE.with_borrow_mut(|slot| {
+            slot.take();
+        });
+    }
+}
+
+#[cfg(all(feature = "test-utils", not(target_arch = "wasm32")))]
+fn capture_native_request(request: &WasiRequest) -> Option<Result<WasiResponse, TransportFailure>> {
+    NATIVE_CAPTURE.with_borrow_mut(|slot| {
+        let state = slot.as_mut()?;
+        state.requests.push(CapturedRequest {
+            method: request.method.clone(),
+            uri: request.uri.clone(),
+            headers: request.headers.clone(),
+            body: request.body.as_bytes().to_vec(),
+        });
+        Some(state.response.clone())
+    })
 }
 
 struct PreparedRequest {
@@ -446,7 +399,7 @@ fn prepare_request(request: WasiRequest) -> Result<PreparedRequest, PreSendError
     let WasiRequest {
         method,
         uri,
-        mut headers,
+        headers,
         body,
     } = request;
 
@@ -454,9 +407,6 @@ fn prepare_request(request: WasiRequest) -> Result<PreparedRequest, PreSendError
         .parse::<http::Uri>()
         .map_err(|error| PreSendError::new(format!("Invalid URI: {error}")))?;
 
-    // Preserve the body's explicit length signal so body-less requests do not
-    // fall back to chunked transfer encoding at the wasi:http boundary.
-    inject_content_length_header(&mut headers, &body);
     let fields = Fields::from_list(&headers)
         .map_err(|error| PreSendError::new(format!("Failed to create headers: {error:?}")))?;
     let outgoing_request = OutgoingRequest::new(fields);
@@ -513,10 +463,9 @@ fn prepare_request(request: WasiRequest) -> Result<PreparedRequest, PreSendError
     })
 }
 
-/// The single wasi:http transport core. Both the generic
-/// [`send_request`] and the AWS SDK `WasiHttpClient` (feature `aws`) funnel through
-/// here, so the body-framing fixes (carina#3254 / #3320 / #3318) apply
-/// to every caller.
+/// Input to the single wasi:http transport core. Both [`send_request`] and
+/// [`send_unregistered`] funnel through here, so the body-framing fixes
+/// (carina#3254 / #3320 / #3318) apply to every caller.
 struct WasiTransportRequest {
     request: WasiRequest,
     #[cfg(target_arch = "wasm32")]
@@ -527,7 +476,7 @@ fn phase_ms(start: Instant) -> u64 {
 }
 fn execute(
     transport: WasiTransportRequest,
-    options: Option<RequestOptions>,
+    timeouts: RequestTimeouts,
 ) -> Result<WasiResponse, TransportFailure> {
     let WasiTransportRequest {
         request,
@@ -536,11 +485,13 @@ fn execute(
     } = transport;
     execute_observed(
         request,
-        |request, phases| execute_request(request, options, phases),
+        |request, phases| execute_request(request, &timeouts, phases),
         |event| {
             #[cfg(target_arch = "wasm32")]
             diagnostics.http(event);
-            #[cfg(not(target_arch = "wasm32"))]
+            #[cfg(all(test, feature = "test-utils", not(target_arch = "wasm32")))]
+            unregistered_tests::record_http_event(event);
+            #[cfg(all(not(target_arch = "wasm32"), not(all(test, feature = "test-utils"))))]
             let _ = event;
         },
     )
@@ -624,14 +575,18 @@ fn trace_transport_code(
 }
 
 fn execute_request(
-    request: WasiRequest,
-    options: Option<RequestOptions>,
+    mut request: WasiRequest,
+    timeouts: &RequestTimeouts,
     phases_ms: &mut [u64; 7],
 ) -> Result<WasiResponse, TransportFailure> {
-    #[cfg(all(test, feature = "aws", not(target_arch = "wasm32")))]
-    if let Some(response) = tests::capture_native_request(&request) {
+    // Preserve explicit length framing for every caller, including native
+    // captures, before constructing the wasi:http request resources.
+    inject_content_length_header(&mut request.headers, &request.body);
+    #[cfg(all(feature = "test-utils", not(target_arch = "wasm32")))]
+    if let Some(response) = capture_native_request(&request) {
         return response;
     }
+    let options = build_request_options(timeouts);
     let req_start = Instant::now();
     let PreparedRequest {
         outgoing_request,
@@ -677,17 +632,16 @@ fn execute_request(
     Ok(response)
 }
 
-/// Issue a plain HTTP request over wasi:http, using only `http`-crate
-/// types — no AWS SDK dependency.
+/// Issue an HTTP request prepared with an acknowledged registered secret.
 ///
 /// This is the generic transport for providers that talk to a REST API
 /// directly (e.g. the GitHub provider). The request body is taken by
 /// value; the response body is fully buffered into the returned
 /// `http::Response<Vec<u8>>`.
 ///
-/// Errors retain their typed send phase so non-AWS providers can make the
-/// same resend-safety decision as the AWS SDK path. The body-framing fixes in
-/// [`execute`] (carina#3254 / #3320 / #3318) apply to both paths.
+/// Errors retain their typed send phase for resend-safety decisions. Both
+/// public entry points share the body-framing fixes in [`execute`]
+/// (carina#3254 / #3320 / #3318).
 pub fn send_request(
     registered: RegisteredRequest,
 ) -> Result<http::Response<Vec<u8>>, TransportFailure> {
@@ -696,6 +650,46 @@ pub fn send_request(
         #[cfg(target_arch = "wasm32")]
         diagnostics,
     } = registered;
+    send_http_request(
+        request,
+        RequestTimeouts::default(),
+        #[cfg(target_arch = "wasm32")]
+        diagnostics,
+    )
+}
+
+/// Send a fully buffered request without any secret-registration guarantee.
+///
+/// This entry point is meant for requests signed by an external signer, for
+/// example a cloud SDK. The SDK does not check that anything on this request
+/// is registered. Masking of secrets in diagnostics depends on the provider
+/// calling [`crate::ProviderDiagnostics::register_secret`] before sending.
+/// Prefer [`send_request`] with a [`RegisteredRequest`] when a secret goes in
+/// a header.
+///
+/// The response body is fully buffered. Transport failures retain their typed
+/// send phase, and every accepted request emits exactly one HTTP diagnostic
+/// event through the same transport core as [`send_request`].
+pub fn send_unregistered(
+    diagnostics: &crate::ProviderDiagnostics,
+    request: http::Request<Vec<u8>>,
+    timeouts: RequestTimeouts,
+) -> Result<http::Response<Vec<u8>>, TransportFailure> {
+    #[cfg(not(target_arch = "wasm32"))]
+    let _ = diagnostics;
+    send_http_request(
+        request,
+        timeouts,
+        #[cfg(target_arch = "wasm32")]
+        diagnostics.clone(),
+    )
+}
+
+fn send_http_request(
+    request: http::Request<Vec<u8>>,
+    timeouts: RequestTimeouts,
+    #[cfg(target_arch = "wasm32")] diagnostics: crate::ProviderDiagnostics,
+) -> Result<http::Response<Vec<u8>>, TransportFailure> {
     let (parts, body) = request.into_parts();
     let headers = parts
         .headers
@@ -715,7 +709,7 @@ pub fn send_request(
             #[cfg(target_arch = "wasm32")]
             diagnostics,
         },
-        None,
+        timeouts,
     )?)
     .map_err(Into::into)
 }
@@ -730,63 +724,6 @@ fn build_http_response(
     builder
         .body(wasi_resp.body)
         .map_err(|e| ResponseBodyError::new(format!("Failed to build response: {e}"), None))
-}
-
-/// Convert an AWS SDK HttpRequest to a [`WasiRequest`], run it through the
-/// wasi:http transport core, and convert the response back to the SDK's
-/// `Response<SdkBody>`.
-#[cfg(feature = "aws")]
-fn make_request(
-    request: HttpRequest,
-    options: Option<RequestOptions>,
-    _diagnostics: &crate::ProviderDiagnostics,
-) -> Result<Response<SdkBody>, ConnectorError> {
-    let body = RequestBody::try_from(request.body())
-        .map_err(|error| ConnectorError::user(Box::new(error)))?;
-    let headers = request
-        .headers()
-        .iter()
-        .map(|(k, v)| (k.to_string(), v.as_bytes().to_vec()))
-        .collect();
-    let wasi_req = WasiRequest {
-        method: request.method().to_string(),
-        uri: request.uri().to_string(),
-        headers,
-        body,
-    };
-
-    let wasi_resp = execute(
-        WasiTransportRequest {
-            request: wasi_req,
-            #[cfg(target_arch = "wasm32")]
-            diagnostics: _diagnostics.clone(),
-        },
-        options,
-    )
-    .map_err(connector_error)?;
-    build_sdk_response(wasi_resp).map_err(|error| connector_error(error.into()))
-}
-
-#[cfg(feature = "aws")]
-fn build_sdk_response(wasi_resp: WasiResponse) -> Result<Response<SdkBody>, ResponseBodyError> {
-    // Build the AWS SDK Response
-    let mut sdk_response = Response::new(
-        aws_smithy_runtime_api::http::StatusCode::try_from(wasi_resp.status).map_err(|e| {
-            ResponseBodyError::new(format!("Failed to convert response status: {e}"), None)
-        })?,
-        SdkBody::from(wasi_resp.body),
-    );
-
-    for (key, value) in wasi_resp.headers {
-        sdk_response
-            .headers_mut()
-            .try_append(key, value)
-            .map_err(|e| {
-                ResponseBodyError::new(format!("Failed to append response header: {e}"), None)
-            })?;
-    }
-
-    Ok(sdk_response)
 }
 
 /// Resolve the response future's state and any body write/finish failure.
@@ -907,261 +844,11 @@ fn read_body(body: &IncomingBody) -> Result<Vec<u8>, ResponseBodyError> {
     Ok(buf)
 }
 
+#[cfg(all(test, feature = "test-utils", not(target_arch = "wasm32")))]
+mod unregistered_tests;
+
 #[cfg(test)]
 mod tests {
-    // The request still crosses the paired provider and real WASI connector;
-    // only the final WASI host I/O is replaced in this native test harness.
-    #[cfg(all(feature = "aws", not(target_arch = "wasm32")))]
-    thread_local! {
-        static NATIVE_REQUESTS: std::cell::RefCell<Option<Vec<super::WasiRequest>>> = const {
-            std::cell::RefCell::new(None)
-        };
-    }
-    #[cfg(all(feature = "aws", not(target_arch = "wasm32")))]
-    pub(super) fn capture_native_request(
-        request: &super::WasiRequest,
-    ) -> Option<Result<super::WasiResponse, super::TransportFailure>> {
-        NATIVE_REQUESTS.with_borrow_mut(|requests| {
-            let requests = requests.as_mut()?;
-            requests.push(super::WasiRequest {
-                method: request.method.clone(),
-                uri: request.uri.clone(),
-                headers: request.headers.clone(),
-                body: request.body.clone(),
-            });
-            Some(Ok(super::WasiResponse {
-                status: 200,
-                headers: Vec::new(),
-                body: Vec::new(),
-            }))
-        })
-    }
-    #[cfg(all(feature = "aws", not(target_arch = "wasm32")))]
-    struct NativeRequestCapture;
-    #[cfg(all(feature = "aws", not(target_arch = "wasm32")))]
-    impl NativeRequestCapture {
-        fn start() -> Self {
-            NATIVE_REQUESTS.with_borrow_mut(|slot| {
-                assert!(slot.replace(Vec::new()).is_none());
-            });
-            Self
-        }
-        fn finish(self) -> Vec<super::WasiRequest> {
-            NATIVE_REQUESTS.with_borrow_mut(|slot| slot.take().unwrap())
-        }
-    }
-    #[cfg(all(feature = "aws", not(target_arch = "wasm32")))]
-    impl Drop for NativeRequestCapture {
-        fn drop(&mut self) {
-            NATIVE_REQUESTS.with_borrow_mut(|slot| {
-                slot.take();
-            });
-        }
-    }
-
-    #[cfg(all(feature = "aws", not(target_arch = "wasm32")))]
-    #[tokio::test]
-    async fn unbuffered_sdk_body_is_rejected_before_send() {
-        let session =
-            carina_core::provider::ProviderPlan::state_only().test_session("native", None, None);
-        let connector = WasiHttpConnector {
-            diagnostics: crate::ProviderDiagnostics::from_session(&session),
-            connect_timeout: None,
-            read_timeout: None,
-        };
-        for body in [
-            SdkBody::taken(),
-            SdkBody::from_body_1_x(SdkBody::from("streamed payload")),
-            SdkBody::retryable(|| SdkBody::from_body_1_x(SdkBody::from("streamed payload"))),
-        ] {
-            let capture = NativeRequestCapture::start();
-            let request = HttpRequest::try_from(
-                http::Request::builder()
-                    .method("PUT")
-                    .uri("https://example.com/object")
-                    .body(body)
-                    .unwrap(),
-            )
-            .unwrap();
-
-            let result = connector.call(request).await;
-            assert!(capture.finish().is_empty(), "unbuffered body reached send");
-            let error = result.expect_err("unbuffered SDK body must be rejected");
-            assert!(error.is_user());
-            assert!(!error.is_io());
-            assert!(!error.is_timeout());
-            assert!(
-                error
-                    .source()
-                    .is_some_and(|source| source.is::<UnbufferedRequestBody>()),
-                "typed unbuffered-body error must remain in the source chain"
-            );
-        }
-    }
-
-    #[cfg(all(feature = "aws", not(target_arch = "wasm32")))]
-    #[tokio::test]
-    async fn buffered_sdk_bodies_keep_their_length_framing() {
-        let session =
-            carina_core::provider::ProviderPlan::state_only().test_session("native", None, None);
-        let connector = WasiHttpConnector {
-            diagnostics: crate::ProviderDiagnostics::from_session(&session),
-            connect_timeout: None,
-            read_timeout: None,
-        };
-        for (body, expected) in [
-            (SdkBody::empty(), RequestBody::Empty),
-            (SdkBody::from(Vec::new()), RequestBody::Empty),
-            (
-                SdkBody::from("hello"),
-                RequestBody::Sized(b"hello".to_vec()),
-            ),
-        ] {
-            let capture = NativeRequestCapture::start();
-            let request = HttpRequest::try_from(
-                http::Request::builder()
-                    .method("PUT")
-                    .uri("https://example.com/object")
-                    .body(body)
-                    .unwrap(),
-            )
-            .unwrap();
-
-            assert_eq!(
-                connector.call(request).await.unwrap().status().as_u16(),
-                200
-            );
-            let requests = capture.finish();
-            assert_eq!(requests.len(), 1);
-            let request = requests.first().unwrap();
-            assert_eq!(request.body, expected);
-        }
-    }
-
-    #[cfg(all(feature = "aws", not(target_arch = "wasm32")))]
-    #[tokio::test]
-    async fn two_thousand_signed_requests_do_not_grow_the_inventory() {
-        use crate::ProviderDiagnostics;
-        use crate::protected_material::SecretMaterial;
-        use aws_credential_types::provider::ProvideCredentials;
-        use aws_sigv4::{
-            http_request::{SignableBody, SignableRequest, SigningSettings, sign},
-            sign::v4,
-        };
-        use aws_smithy_runtime_api::client::{
-            http::{HttpClient, HttpConnector, HttpConnectorSettings},
-            orchestrator::HttpRequest,
-            runtime_components::RuntimeComponentsBuilder,
-        };
-        use aws_smithy_types::body::SdkBody;
-        use carina_core::provider::ProviderPlan;
-        use std::time::{Duration, UNIX_EPOCH};
-
-        let session = ProviderPlan::state_only().test_session("native", None, None);
-        let diagnostics = ProviderDiagnostics::from_session(&session);
-        for secret in ["long-lived-access", "long-lived-key", "long-lived-session"] {
-            diagnostics
-                .register_secret(SecretMaterial::new(secret.into()))
-                .unwrap();
-        }
-        let config = super::AwsSdkParts::new(diagnostics.clone())
-            .apply(aws_types::SdkConfig::builder().credentials_provider(
-                aws_credential_types::provider::SharedCredentialsProvider::new(
-                    aws_credential_types::Credentials::new(
-                        "long-lived-access",
-                        "long-lived-key",
-                        Some("long-lived-session".into()),
-                        None,
-                        "example-source",
-                    ),
-                ),
-            ))
-            .build();
-        let components = RuntimeComponentsBuilder::for_tests().build().unwrap();
-        let connector = config
-            .http_client()
-            .unwrap()
-            .http_connector(&HttpConnectorSettings::default(), &components);
-        let secret = diagnostics
-            .register_secret(SecretMaterial::new("long-lived-service-secret".into()))
-            .unwrap();
-        let capture = NativeRequestCapture::start();
-        for index in 0..2000 {
-            let mut request = http::Request::builder()
-                .uri(format!("https://example.com/?Action=DescribeVpcs&list-type=2&X-Amz-Signature=sig{index}"))
-                .body(Vec::new()).unwrap();
-            let identity = config
-                .credentials_provider()
-                .unwrap()
-                .provide_credentials()
-                .await
-                .unwrap()
-                .into();
-            let parameters = v4::SigningParams::builder()
-                .identity(&identity)
-                .region("us-east-1")
-                .name("ec2")
-                .time(UNIX_EPOCH + Duration::from_secs(1_700_000_000))
-                .settings(SigningSettings::default())
-                .build()
-                .unwrap()
-                .into();
-            let uri = request.uri().to_string();
-            let signable = SignableRequest::new(
-                request.method().as_str(),
-                &uri,
-                std::iter::empty(),
-                SignableBody::Bytes(request.body()),
-            )
-            .unwrap();
-            let (instructions, _signature) = sign(signable, &parameters).unwrap().into_parts();
-            instructions.apply_to_request_http1x(&mut request);
-            let request = HttpRequest::try_from(request.map(SdkBody::from)).unwrap();
-            let response = connector.call(request).await.unwrap();
-            assert_eq!(response.status().as_u16(), 200, "AWS request {index}");
-            assert!(
-                secret
-                    .authorize_bearer(http::Request::new(Vec::new()))
-                    .is_ok(),
-                "service request {index}"
-            );
-        }
-        let requests = capture.finish();
-        assert_eq!(requests.len(), 2000);
-        for (index, request) in requests.iter().enumerate() {
-            assert_eq!(request.method, "GET");
-            assert!(
-                request
-                    .uri
-                    .ends_with(&format!("X-Amz-Signature=sig{index}"))
-            );
-            let authorization = request
-                .headers
-                .iter()
-                .find(|(name, _)| name == "authorization")
-                .unwrap();
-            let authorization = std::str::from_utf8(&authorization.1).unwrap();
-            assert!(authorization.starts_with("AWS4-HMAC-SHA256 Credential=long-lived-access/"));
-            assert!(authorization.contains("Signature="));
-            assert!(
-                request
-                    .headers
-                    .iter()
-                    .any(|(name, value)| name == "x-amz-security-token"
-                        && value == b"long-lived-session")
-            );
-        }
-        assert!(
-            !session
-                .guest_inventory()
-                .would_exceed_secret_limit(&session.guest_inputs(), 4)
-        );
-        assert!(
-            session
-                .guest_inventory()
-                .would_exceed_secret_limit(&session.guest_inputs(), 3)
-        );
-    }
     #[test]
     fn completed_http_trace_contains_headers_and_timings_once() {
         let request = super::WasiRequest {
@@ -1228,35 +915,11 @@ mod tests {
             assert_eq!(events[0].phases_ms, [0; 7]);
         }
     }
-    #[cfg(feature = "aws")]
-    use std::error::Error as _;
-
-    #[cfg(feature = "aws")]
+    use super::*;
     use wasi::http::types::{DnsErrorPayload, FieldSizePayload, TlsAlertReceivedPayload};
 
-    use super::*;
-
-    #[cfg(feature = "aws")]
-    #[derive(Debug)]
-    struct WrappedTransportFailure(TransportFailure);
-
-    #[cfg(feature = "aws")]
-    impl fmt::Display for WrappedTransportFailure {
-        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            f.write_str("wrapped transport failure")
-        }
-    }
-
-    #[cfg(feature = "aws")]
-    impl std::error::Error for WrappedTransportFailure {
-        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-            Some(&self.0)
-        }
-    }
-
-    #[cfg(feature = "aws")]
     #[test]
-    fn every_error_code_maps_to_the_expected_connector_category_and_source() {
+    fn every_error_code_preserves_the_expected_send_phase_and_transport_code() {
         let field_size = || FieldSizePayload {
             field_name: Some("x-test".to_string()),
             field_size: Some(1),
@@ -1356,59 +1019,12 @@ mod tests {
 
         for (code, expected_phase) in cases {
             let expected_code = format!("{code:?}");
-            let error = connector_error(TransportFailure::from_code("transport failed", code));
-
-            match expected_phase {
-                SendPhase::NotSent => assert!(error.is_io(), "{expected_code}"),
-                SendPhase::MaybeSent => {
-                    assert!(error.is_other(), "{expected_code}");
-                    assert!(!error.is_timeout(), "{expected_code}");
-                    assert!(!error.is_io(), "{expected_code}");
-                }
-            }
-
-            let failure = error
-                .source()
-                .and_then(|source| source.downcast_ref::<TransportFailure>())
-                .expect("connector source must retain the transport failure");
+            let failure = TransportFailure::from_code("transport failed", code);
             assert_eq!(failure.phase(), expected_phase, "{expected_code}");
             assert_eq!(
                 failure.code().map(|code| format!("{code:?}")),
                 Some(expected_code)
             );
-        }
-    }
-
-    #[cfg(feature = "aws")]
-    #[test]
-    fn send_phase_of_accepts_direct_transport_failures_and_rejects_wrapped_or_foreign_sources() {
-        let not_sent = connector_error(PreSendError::new("request was not sent").into());
-        assert_eq!(send_phase_of(&not_sent), Some(SendPhase::NotSent));
-
-        let maybe_sent = connector_error(TransportFailure::maybe_sent(
-            "request may have been sent",
-            None,
-        ));
-        assert_eq!(send_phase_of(&maybe_sent), Some(SendPhase::MaybeSent));
-
-        let wrapped_not_sent = ConnectorError::io(Box::new(WrappedTransportFailure(
-            PreSendError::new("request was not sent").into(),
-        )));
-        assert_eq!(send_phase_of(&wrapped_not_sent), None);
-
-        let foreign = ConnectorError::other(
-            Box::new(std::io::Error::other("foreign connector error")),
-            None,
-        );
-        assert_eq!(send_phase_of(&foreign), None);
-    }
-
-    #[cfg(feature = "test-utils")]
-    #[test]
-    fn transport_connector_error_for_test_preserves_send_phase() {
-        for phase in [SendPhase::NotSent, SendPhase::MaybeSent] {
-            let error = transport_connector_error_for_test(phase);
-            assert_eq!(send_phase_of(&error), Some(phase));
         }
     }
 
