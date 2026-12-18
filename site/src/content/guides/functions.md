@@ -130,7 +130,7 @@ saved-plan apply can mutate a provider.
 See the [security function reference](/reference/dsl/built-in-functions/#secret)
 for allowed and rejected `.crn` examples with measured validation errors.
 
-Provider function calls, for example `secret(aws.kms.decrypt('...'))`, must be the whole payload of `secret()`. Their arguments must be public and known at validate time; data-source attributes and upstream-state exports are rejected even if a value is available. `decrypt()` is no longer built in, and the name remains reserved for function definitions. Carina checks the declaration, argument count and types when the provider schema is available. Plan and live apply call the initialized instance; applying a saved plan calls it again and verifies the saved secret hash. Validate, destroy and state refresh do not execute provider functions. See [provider functions](/reference/dsl/built-in-functions/#provider-functions).
+Provider function calls, for example `secret(aws.kms.decrypt('...'))`, must be the whole payload of `secret()`. Their arguments must be public and known at validate time; data-source attributes and upstream-state exports are rejected even if a value is available. `decrypt` is a reserved name: a bare `decrypt()` call and a `fn decrypt` definition are rejected. Carina checks the declaration, argument count and types when the provider schema is available. Plan and live apply call the initialized instance; applying a saved plan calls it again and verifies the saved secret hash. Validate, destroy and state refresh do not execute provider functions. See [provider functions](/reference/dsl/built-in-functions/#provider-functions).
 
 ## User-defined functions
 

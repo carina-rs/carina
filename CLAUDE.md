@@ -945,7 +945,10 @@ type each bullet names; read that type's rustdoc for the details.
   `authorize_header` produce `RegisteredRequest`. `AwsSdkParts::new(diagnostics)`
   installs only the SDK HTTP client; providers configure their own credentials.
   WIT 0.5.0 uses the ordinary or HTTP world and has no credential import.
-  Its mandatory function export rejects undeclared names without echoing arguments. The
+  Its mandatory function export rejects undeclared names without echoing arguments.
+  A provider function call registers only its result as protected material
+  (`FunctionResultRegistration`); arguments are configuration text and are
+  collected like any other request value, not forced secret (carina#4791). The
   `provider-host` feature boundary, including the wasm32 `compile_error!`, is
   held by the provider-diagnostic-host-api fixtures of
   `scripts/check-provider-cause-test-api.sh` and by the manifest check in

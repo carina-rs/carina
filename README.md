@@ -390,17 +390,16 @@ AWS providers are distributed as separate repositories under [carina-rs](https:/
 - [carina-provider-aws](https://github.com/carina-rs/carina-provider-aws) — AWS provider (Smithy-based codegen)
 - [carina-provider-awscc](https://github.com/carina-rs/carina-provider-awscc) — AWS Cloud Control provider
 
-Configure valid AWS credentials via:
-
-- Environment variables (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`)
-- AWS credentials file (`~/.aws/credentials`)
-- IAM roles (when running on AWS)
-
-### Using with aws-vault
+The providers read AWS keys only from `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and the optional `AWS_SESSION_TOKEN`. They do not read `AWS_PROFILE`, `~/.aws`, SSO sessions or instance metadata, so export a profile's keys before running Carina:
 
 ```bash
 aws-vault exec myprofile -- carina apply
+# or
+eval "$(aws configure export-credentials --profile myprofile --format env)"
+carina apply
 ```
+
+The S3 state backend uses the full AWS default credential chain. See the [AWS Credentials guide](https://carina-rs.dev/guides/aws-credentials/).
 
 ## Commands
 

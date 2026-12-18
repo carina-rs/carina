@@ -629,7 +629,7 @@ A schema with `kind: SchemaKind::DataSource` declares a data source. The host ca
 
 ## Other trait methods
 
-`reference_forms` is required; return `ReferenceForms::new()` when the provider declares no short-to-long reference forms. `assignability_edges` is also required; return `Vec::new()` when the provider declares no directional identity relations. `required_permissions` is not read by the CLI at present; return an empty list unless your provider manages AWS resources. `normalize_desired`, `normalize_state` and `hydrate_read_state` are optional hooks for providers whose API changes values on the way in or out. Their default implementations return the values unchanged, so implement them only when you need them.
+`reference_forms` is required; return `ReferenceForms::new()` when the provider declares no short-to-long reference forms. `assignability_edges` is also required; return `Vec::new()` when the provider declares no directional identity relations. `functions` and `call_function` have defaults that declare no functions; see [Secret-returning functions](/providers/writing/schemas/#secret-returning-functions). `normalize_desired`, `normalize_state` and `hydrate_read_state` are optional hooks for providers whose API changes values on the way in or out. Their default implementations return the values unchanged, so implement them only when you need them.
 
 Desired normalization uses the same `DesiredView` on both routes. Each route stages its edits in an owner and applies them only after a successful `finish()`. A failed finish leaves the original resource unchanged.
 
@@ -737,7 +737,7 @@ With `credentials: { api_token: ["ACME_TOKEN", "ACME_TOKEN_FALLBACK"] }` in
 selects the first nonempty consented candidate only when the user omitted the
 attribute. Explicit `env("NAME")` never falls back. Validate and LSP withhold secret
 attributes; callbacks must allow those analysis inputs. Host masking is installed
-before runtime callbacks receive values. WIT 0.4.0 generic guest registration APIs
+before runtime callbacks receive values. WIT 0.5.0 generic guest registration APIs
 remain available; default metadata does not change the guest interface.
 
 For HTTP authentication, register the received value and retain the acknowledged

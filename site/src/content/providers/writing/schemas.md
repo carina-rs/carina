@@ -59,12 +59,15 @@ none. An entry has this JSON shape (only `secret` is accepted as the return kind
 
 The SDK checks the cached declaration before dispatching the handler. Unknown
 names and invalid arguments return `invalid-input`, without echoing argument
-values. It registers returned secret material before returning over WIT.
-Handlers must also keep arguments and results out of errors and diagnostics.
+values. It registers the returned value as protected material before returning
+over WIT, so the host masks it in diagnostics. Only the result is secret:
+arguments are written in the configuration and are not masked, so they may
+appear in errors. Keep the result, and any plaintext derived from it, out of
+errors and diagnostics.
 Calls use the initialized instance's configuration and credentials. They must be
 read-only and deterministic: saved-plan verification calls again and compares
 the existing secret hash. See [provider functions](/reference/dsl/built-in-functions/#provider-functions)
-for call syntax and execution timing. Protocol 30 and WIT 0.5.0 are unchanged.
+for call syntax and execution timing.
 
 ## Secret provider configuration
 

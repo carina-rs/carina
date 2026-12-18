@@ -9,13 +9,12 @@ This section covers writing a provider, building it, and using it from a local f
 
 ## What a provider is
 
-A provider is a [WebAssembly component](https://component-model.bytecodealliance.org/) built for the `wasm32-wasip2` target. Carina (the host) loads it into a sandbox and calls it through the interface defined in [carina-plugin-wit](https://github.com/carina-rs/carina-plugin-wit). It exports one of three WIT worlds:
+A provider is a [WebAssembly component](https://component-model.bytecodealliance.org/) built for the `wasm32-wasip2` target. Carina (the host) loads it into a sandbox and calls it through the interface defined in [carina-plugin-wit](https://github.com/carina-rs/carina-plugin-wit). It exports one of two WIT worlds:
 
 | World | Use it when |
 |-------|-------------|
 | `carina-provider` | The provider needs no network access. |
 | `carina-provider-with-http` | The provider calls an HTTP API through `wasi:http` and declares the hosts it may reach. |
-| `carina-provider-aws` | An AWS-kind provider needs `wasi:http` plus host-resolved AWS base credentials. |
 
 The `carina-plugin-sdk` crate defines a `CarinaProvider` trait and supplies bindings generated in Carina-owned crates from the SDK revision's WIT and binding generator. Its `export_provider!` macro connects those bindings to your implementation. Your provider needs no WIT submodule, `wit-bindgen` dependency, or direct dependency on the binding crates. The SDK re-exports the request and schema types from `carina-provider-protocol`.
 
@@ -37,23 +36,13 @@ The HTTP form embeds a versioned `carina:egress` custom section in the component
 - `*.example.com` matches one label, such as `api.example.com`, but not `v1.api.example.com`.
 - `**.example.com` matches one or more labels at any depth below `example.com`. It does not match `example.com` itself.
 
-Wildcards are allowed only as the complete leftmost label and cannot sit directly above a public suffix. IP literals, localhost, metadata and link-local names, non-ASCII labels, empty labels, and labels longer than 63 bytes are rejected. DNS resolution is checked separately: loopback, unspecified, link-local, and cloud metadata addresses are always denied. Private IPv4, IPv6, and CGNAT addresses are denied except for AWS-kind providers, which need them for VPC interface endpoints and PrivateLink.
+Wildcards are allowed only as the complete leftmost label and cannot sit directly above a public suffix. IP literals, localhost, metadata and link-local names, non-ASCII labels, empty labels, and labels longer than 63 bytes are rejected. DNS resolution is checked separately: loopback, unspecified, link-local, cloud metadata, private IPv4 and IPv6, and CGNAT addresses are denied for every provider, with no exception and no setting. A request whose host resolves to a private address fails with an error that names the resolved address and the private ranges; this happens, for example, when a VPC interface endpoint with private DNS answers for a service's host name.
 
-An AWS provider uses the same egress declaration but selects the AWS world:
-
-```rust
-carina_plugin_sdk::export_provider!(
-    MyAwsProvider,
-    aws,
-    egress: ["**.amazonaws.com", "**.amazonaws.com.cn"],
-);
-```
-
-Call `carina_plugin_sdk::aws_credentials::current()` to obtain the current base credentials. The SDK-side type exposes accessors but redacts secret fields from `Debug`. Native builds return a typed error so provider unit tests still compile. At runtime, only a component loaded with the AWS trust kind can link this import. Schema-only loading links the import without resolving credentials and returns `ProviderFailed` if the provider calls it while schemas are loading. See [AWS Credentials](/guides/aws-credentials/) for the user-facing chain and refresh behavior.
+A provider that needs credentials, such as an AWS provider, uses the same HTTP world. It declares the credentials as Secret attributes of its configuration and, optionally, default environment variable names; see [Declared secret defaults](#declared-secret-defaults). The host never resolves cloud credentials for a provider. See [AWS Credentials](/guides/aws-credentials/) for how the official AWS providers use this.
 
 In native provider tests, validate declaration patterns with `carina_plugin_sdk::protocol::HostPattern::parse`.
 
-`carina init` copies the normalized declaration into `carina-providers.lock`. A declaration from a verified, allow-listed `carina-rs` provider is recorded without a prompt. Other providers require explicit consent; see [`carina init`](/reference/cli/init/#provider-egress-consent). Runtime operations fail closed when the record is absent or stale, while schema loading for `validate` and the LSP never receives network access.
+`carina init` copies the normalized declaration into `carina-providers.lock`. A declaration from a remote provider whose verified signer belongs to the `carina-rs` organization is recorded without a prompt. Other providers require explicit consent; see [`carina init`](/reference/cli/init/#provider-egress-consent). Runtime operations fail closed when the record is absent or stale, while schema loading for `validate` and the LSP never receives network access.
 
 ### Non-Rust components
 
@@ -79,7 +68,8 @@ When a command such as `carina plan` loads a provider, the host:
 1. Calls `info` to get the provider's name and the protocol version it was built against, and rejects it if that version is not supported (see [Protocol version](#protocol-version)).
 2. Calls `schemas` to get every resource type the provider manages. Schemas cross the boundary as JSON, and the host validates them when it decodes them, so a malformed schema fails at load, not halfway through an apply.
 3. Validates the `provider` block's attributes against the types from `provider_config_attribute_types`, then calls `validate_config` for checks the types cannot express, and `initialize` once for each `provider` block, with that block's configuration.
-4. Calls `read`, `create`, `update` and `delete` as the plan requires.
+4. Calls `call_function` for each [provider function](/providers/writing/schemas/#secret-returning-functions) the configuration uses, after `initialize`, during `plan`, `apply` and saved-plan verification.
+5. Calls `read`, `create`, `update` and `delete` as the plan requires.
 
 ## The provider executes; Carina decides
 
@@ -139,24 +129,19 @@ Each method consumes its handle. The `u32` is the poll delay in seconds.
 
 ## The sandbox
 
-A provider runs with no filesystem access. It sees only these environment variables:
-
-- `HOME` and `RUST_LOG`, for every provider.
-- `AWS_REGION`, `AWS_DEFAULT_REGION`, and `AWS_ENDPOINT_URL`, only for an AWS-kind provider. AWS credential variables are never passed; the AWS world receives credentials through its typed import.
+A provider runs with no filesystem access. It sees only the `HOME` and `RUST_LOG` environment variables. Credential variables reach a provider only as declared Secret configuration attributes, never through its environment.
 
 Guest stdout and stderr are discarded. Use the SDK's typed `ProviderDiagnostics` channel for warnings and other diagnostics. `CARINA_WASI_HTTP_TRACE=1` is a host-only option: it enables redacted typed HTTP traces in host output and is never forwarded to the guest.
 
-For a remote provider, the host hashes the bytes being loaded and looks for that SHA-256 and canonical source in a user-owned record under `~/.carina/trust/`. It then applies the fixed official-source allow-list. Registry records are written only after the registry signature verifies, and a signer recorded for the source must belong to `carina-rs`. A `carina-providers.lock` file or `.carina/` directory shipped in a repository cannot create this record and does not grant credentials. This also applies in CI: restoring `.carina/` without the trust directory makes official providers fail before their WebAssembly code runs, so the job must run `carina init` or persist the trust directory (`CARINA_TRUST_RECORD_DIR` can relocate it). An absent, unreadable, malformed, or non-`carina-rs` record produces an error that tells the user to run `carina init`.
+For a remote provider, the host hashes the bytes being loaded and looks for that SHA-256 and canonical source in a user-owned record under `~/.carina/trust/`, written by this user's `carina init`. Registry records are written only after the registry signature verifies. Only a record whose current signer pin belongs to the `carina-rs` organization grants egress and credential consent without a prompt. A missing record, an unsigned source (such as a GitHub source, including one under `github.com/carina-rs/`) or a local file needs explicit consent at `carina init`. An existing but unreadable or malformed record is a load error that tells the user to run `carina init`. A `carina-providers.lock` file or `.carina/` directory shipped in a repository cannot create a record. In CI, run `carina init` or persist the trust directory (`CARINA_TRUST_RECORD_DIR` can relocate it).
 
-A local `file://` AWS build receives no AWS credential import unless its canonical source path is granted with `--trust-local-provider <PATH=aws>` or `CARINA_TRUST_LOCAL_PROVIDER`; Carina checks that the bytes being loaded still match that source file. A stale entry in `CARINA_TRUST_LOCAL_PROVIDER` makes provider-loading commands fail until it is fixed or removed. Declare ordinary settings as Public attributes of the `provider` block. Declare service credentials as Secret attributes, supplied by direct `env("NAME")` or consented defaults. The host masks config secrets before callbacks; they never enter the guest environment. `secret()` remain validation errors in provider configuration. AWS credentials use the typed host import described above. For sensitive resource inputs, users write `secret(env('NAME'))` directly at the resource attribute or a literal map/struct field along its literal path; see the [security function reference](/reference/dsl/built-in-functions/#secret).
+A local `file://` build needs explicit egress and credential consent at `carina init`, given at the prompt or with `--accept-egress` / `--accept-credentials` (`CARINA_ACCEPT_EGRESS` / `CARINA_ACCEPT_CREDENTIALS`). Declare ordinary settings as Public attributes of the `provider` block. Declare service credentials as Secret attributes, supplied by direct `env("NAME")` or consented defaults. The host masks config secrets before callbacks; they never enter the guest environment. `secret()` remain validation errors in provider configuration. For sensitive resource inputs, users write `secret(env('NAME'))` directly at the resource attribute or a literal map/struct field along its literal path; see the [security function reference](/reference/dsl/built-in-functions/#secret).
 
-Cloud metadata addresses are withheld from every provider kind. The host may use ECS or EC2 metadata as part of its own AWS SDK credential chain, but those endpoints and credentials are never exposed through guest networking or environment variables.
+Cloud metadata addresses are withheld from every provider. Only Carina's own S3 state backend uses the AWS default credential chain, which may include ECS or EC2 metadata; those endpoints and credentials are never exposed to providers.
 
 ## Protocol version
 
-Carina v0.20.0 speaks protocol 29 and requires at least 29, using WIT package 0.4.0. Carina v0.14.0, v0.14.1, v0.15.0, v0.16.0, v0.17.0, v0.18.0 and v0.19.0 speak protocol 28 and require at least 28, using WIT package 0.3.0. Protocol 28 carries a required exclusive error retryability class; message, cause and code never change that verdict. Protocol 27 requires separate identity and member constraint records for refined String and Int, and protocol 26 requires typed input-rule conditions and Struct-local rules. Released Carina v0.13.0 and v0.13.1 speak version 24. The SDK records the version it was built with in the provider's `info` response, so you do not set it yourself. Carina v0.12.0 and v0.12.1 speak version 23; v0.11.0 speaks version 21; v0.10.0 speaks version 19; v0.7.0 through v0.9.0 speak version 12. Protocol 24 requires [explicit pattern match modes, with reasons containing visible text for substring exceptions](/providers/writing/schemas/#attribute-types). Protocol 23 requires an `input_rules` array on every resource schema, `[]` when none are declared. Protocol 22 adds an optional entry-count bound to map attribute types. Protocol 21 requires provider-wide identity assignability declarations in the schema envelope and the SDK's `assignability_edges` method, including explicit empty collections. Protocol 25 introduced typed diagnostics and credential registration; older WIT packages are rejected before linking. AWS providers use `AwsSessionSource` with `AwsSdkParts` to register each refreshed credential generation and install its credentials provider and HTTP client together. Providers built for protocol 28 or earlier must rebuild against the current SDK.
-
-With the SDK `aws` feature, the public credential/configuration entry points are `AwsSessionMaterial`, `AwsSessionSource`, `AwsSessionFuture` and `AwsSdkParts`. A source wraps the complete AWS SDK `Credentials` with `AwsSessionMaterial::new(credentials)`; registration reads key/secret/token and returns those credentials unchanged, retaining expiry, account ID, provider name and feature/custom properties. Registration and its acknowledged snapshot remain internal. `AwsSdkParts::apply` installs the registering credentials provider and HTTP client together on one builder; the provider registers every generation before returning signing credentials and preserves expiry. Later changes through AWS config APIs remain under caller control.
+Carina v0.21.0 speaks protocol 30 and requires at least 30, using WIT package 0.5.0. Protocol 30 removes the AWS credential interfaces and adds provider functions; every schema must carry a `functions` list. Carina v0.20.0 speaks protocol 29 and requires at least 29, using WIT package 0.4.0. Carina v0.14.0, v0.14.1, v0.15.0, v0.16.0, v0.17.0, v0.18.0 and v0.19.0 speak protocol 28 and require at least 28, using WIT package 0.3.0. Protocol 28 carries a required exclusive error retryability class; message, cause and code never change that verdict. Protocol 27 requires separate identity and member constraint records for refined String and Int, and protocol 26 requires typed input-rule conditions and Struct-local rules. Released Carina v0.13.0 and v0.13.1 speak version 24. The SDK records the version it was built with in the provider's `info` response, so you do not set it yourself. Carina v0.12.0 and v0.12.1 speak version 23; v0.11.0 speaks version 21; v0.10.0 speaks version 19; v0.7.0 through v0.9.0 speak version 12. Protocol 24 requires [explicit pattern match modes, with reasons containing visible text for substring exceptions](/providers/writing/schemas/#attribute-types). Protocol 23 requires an `input_rules` array on every resource schema, `[]` when none are declared. Protocol 22 adds an optional entry-count bound to map attribute types. Protocol 21 requires provider-wide identity assignability declarations in the schema envelope and the SDK's `assignability_edges` method, including explicit empty collections. Protocol 25 introduced typed diagnostics and credential registration; older WIT packages are rejected before linking. Providers built for protocol 29 or earlier must rebuild against the current SDK.
 
 Protocol 26 introduced required `InputRule.condition` and Struct `input_rules` arrays to the protocol-25 diagnostics contract, retaining WIT 0.2.0. CreateOnly input-rule violations are validate/LSP warnings with `(rejected if this resource is created)` wording and plan errors only at create-capable sites; EveryWrite violations remain errors. Protocol 27 adds separate identity/member layers for String and Int. Carina v0.14.0, v0.14.1, v0.15.0, v0.16.0, v0.17.0, v0.18.0 and v0.19.0 require the matching protocol-28 SDK; v0.13.1 remains protocol 24/24. Schema fingerprint encoding stays v13.
 
@@ -185,10 +170,10 @@ consent is independent of egress; see [init](/reference/cli/init/#provider-crede
 
 ## Generic secret registration
 
-The current SDK uses WIT `carina:provider@0.4.0` and protocol 29. Register a secret
+The current SDK uses WIT `carina:provider@0.5.0` and protocol 30. Register a secret
 with `ProviderDiagnostics::register_secret(SecretMaterial::new(value))` to obtain
 an opaque `RegisteredSecret`. Its `authorize_bearer` and `authorize_header` methods
 create `RegisteredRequest` values for the buffered WASI HTTP transport. Registration
 is required for provider-created secrets and harmless for config secrets already
 masked by the host. No service-specific trust class or environment allowlist is
-needed; verified official sources retain signed consent without a prompt.
+needed; remote providers signed by the `carina-rs` organization receive consent without a prompt.

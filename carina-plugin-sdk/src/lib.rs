@@ -1288,7 +1288,9 @@ pub trait CarinaProvider {
     }
 
     /// Dispatch only names and arguments admitted by the cached declaration.
-    /// Errors must never contain argument or result material.
+    /// Only the result is secret: errors must not contain the result or
+    /// plaintext derived from it. Arguments come from the configuration and
+    /// may appear in diagnostics.
     fn call_function(
         &self,
         name: &str,

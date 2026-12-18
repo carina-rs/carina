@@ -48,11 +48,15 @@ provider themselves from their declared credential attributes. They must call
 returned by an STS call, so it remains masked in diagnostics.
 
 The provider interface adds
-`call-function(name, args) -> result<value, provider-error>`. No host caller exists
-yet in this version; a later change will call it. Callers will invoke it only after
-initialize succeeds, pass positional arguments, and register the result as secret.
-Errors must never contain arguments or results, and unknown names must return
-`invalid-input`.
+`call-function(name, args) -> result<value, provider-error>`, and every schema
+envelope carries a required `functions` list (no serde default; `[]` when the
+provider declares none). A declared function must return a String; schema
+admission rejects any other return type. The host calls `call-function` only
+after initialize succeeds, during plan, live apply and saved-plan verification,
+with positional arguments, and registers the result as protected material. Only
+the result is secret: arguments come from the configuration and are not
+registered, so they may appear in diagnostics. Errors must not contain the result
+or plaintext derived from it, and unknown names must return `invalid-input`.
 
 ## Version 29
 
