@@ -136,6 +136,36 @@ read aws.s3.Bucket {
 ```
 EOF
 
+provider_function="$fixture_dir/provider-function.md"
+cat > "$provider_function" <<'EOF'
+```crn
+password = secret(aws.kms.decrypt('AQICAH...'))
+```
+EOF
+
+known_service_function="$fixture_dir/known-service-function.md"
+cat > "$known_service_function" <<'EOF'
+```crn
+password = secret(aws.s3.get_object('k'))
+```
+EOF
+
+resource_next_to_function="$fixture_dir/resource-next-to-function.md"
+cat > "$resource_next_to_function" <<'EOF'
+```crn
+let x = aws.vpc {
+}
+password = secret(aws.kms.decrypt('x'))
+```
+EOF
+
+resource_with_function="$fixture_dir/resource-with-function.md"
+cat > "$resource_with_function" <<'EOF'
+```crn
+vpc: aws.ec2.vpc = secret(aws.kms.decrypt('x'))
+```
+EOF
+
 prose_only="$fixture_dir/prose-only.md"
 cat > "$prose_only" <<'EOF'
 The old aws.vpc spelling was replaced by the current resource name.
@@ -200,7 +230,11 @@ assert_rejected "pre-#3707 README excerpt" "$readme_excerpt"
 assert_rejected "old spelling in a text fence" "$text_old_spelling"
 assert_rejected "service-less filename in an untagged fence" "$untagged_file_tree"
 assert_rejected "old spelling after an exempt fence" "$fence_state_reset"
+assert_rejected "old resource next to a provider function call" "$resource_next_to_function"
+assert_rejected "old resource on the same line as a provider function call" "$resource_with_function"
 assert_accepted "current spellings in hcl and crn fences" "$current_spellings"
+assert_accepted "provider function call in a crn fence" "$provider_function"
+assert_accepted "known-service function call in a crn fence" "$known_service_function"
 assert_accepted "old spelling in prose" "$prose_only"
 assert_accepted "AWS URLs in a bash fence" "$url_examples"
 assert_accepted "native Rust type annotations" "$native_rust"
