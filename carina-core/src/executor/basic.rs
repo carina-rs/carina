@@ -123,6 +123,7 @@ impl<'a, S> StartedBasicEffectResult<'a, S> {
 /// Groups the counters, result maps, and binding state that are threaded
 /// through every call to `process_basic_result`, reducing parameter count.
 pub(super) struct ExecutionState<'a, S> {
+    pub(super) schemas: &'a crate::schema::SchemaRegistry,
     pub(super) idx: usize,
     pub(super) accumulator: &'a mut ExecutionAccumulator<S>,
     pub(super) failed_indices: &'a mut std::collections::HashSet<usize>,
@@ -793,6 +794,7 @@ pub(super) fn process_basic_result<S: Clone>(
         outcome,
     } = result;
     let idx = exec.idx;
+    let schemas = exec.schemas;
     let failed_indices = &mut *exec.failed_indices;
     let pending_refreshes = &mut *exec.pending_refreshes;
     match outcome {
@@ -811,6 +813,7 @@ pub(super) fn process_basic_result<S: Clone>(
                     &state,
                     BindingCompleteness::Complete,
                     crate::binding_index::BindingValueSource::Managed,
+                    schemas,
                 );
             });
             let state = *state;
@@ -848,6 +851,7 @@ pub(super) fn process_basic_result<S: Clone>(
                     &state,
                     BindingCompleteness::Complete,
                     crate::binding_index::BindingValueSource::Managed,
+                    schemas,
                 );
             });
             exec.accumulator.insert_published(
@@ -878,6 +882,7 @@ pub(super) fn process_basic_result<S: Clone>(
                     &state,
                     completeness,
                     crate::binding_index::BindingValueSource::Managed,
+                    schemas,
                 );
                 accumulated
                     .partial_diagnostics
@@ -924,6 +929,7 @@ pub(super) fn process_basic_result<S: Clone>(
                     &state,
                     completeness,
                     crate::binding_index::BindingValueSource::Managed,
+                    schemas,
                 );
                 accumulated
                     .partial_diagnostics
@@ -1537,6 +1543,7 @@ mod process_basic_result_tests {
         let mut failed_indices = HashSet::new();
         let mut pending_refreshes = HashMap::new();
         let mut exec = ExecutionState {
+            schemas: &crate::schema::SchemaRegistry::new(),
             idx: 7,
             accumulator: &mut accumulator,
             failed_indices: &mut failed_indices,
@@ -1647,6 +1654,7 @@ mod process_basic_result_tests {
         let mut failed_indices = HashSet::new();
         let mut pending_refreshes = HashMap::new();
         let mut exec = ExecutionState {
+            schemas: &crate::schema::SchemaRegistry::new(),
             idx: 0,
             accumulator: &mut accumulator,
             failed_indices: &mut failed_indices,
@@ -1705,6 +1713,7 @@ mod process_basic_result_tests {
         let mut failed_indices = HashSet::new();
         let mut pending_refreshes = HashMap::new();
         let mut exec = ExecutionState {
+            schemas: &crate::schema::SchemaRegistry::new(),
             idx: 0,
             accumulator: &mut accumulator,
             failed_indices: &mut failed_indices,
@@ -1769,6 +1778,7 @@ mod process_basic_result_tests {
         let mut failed_indices = HashSet::new();
         let mut pending_refreshes = HashMap::new();
         let mut exec = ExecutionState {
+            schemas: &crate::schema::SchemaRegistry::new(),
             idx: 0,
             accumulator: &mut accumulator,
             failed_indices: &mut failed_indices,

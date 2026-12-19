@@ -9,7 +9,8 @@ use std::collections::HashMap;
 use indexmap::IndexMap;
 
 use crate::binding_index::{
-    BindingAttributeAbsence, BindingValueSource, ManagedAttributeAbsenceReason, ResolvedBindings,
+    BindingAttributeAbsence, BindingValueSource, ManagedAttributeAbsenceReason,
+    ManagedAttributeInputMode, ResolvedBindings,
 };
 #[cfg(test)]
 use crate::resource::State;
@@ -54,13 +55,15 @@ pub enum ResolutionError {
     )]
     MissingUpstreamExport { binding: String, export: String },
     #[error(
-        "`{binding}.{attribute}` refers to an attribute that `{producer}` does not have: {reason}. Set `{attribute}` on `{producer}`, or remove the reference."
+        "{}",
+        missing_managed_attribute_message(binding, attribute, producer, reason, mode)
     )]
     MissingManagedAttribute {
         binding: String,
         attribute: String,
         producer: String,
         reason: ManagedAttributeAbsenceReason,
+        mode: ManagedAttributeInputMode,
     },
     #[error("{0}")]
     Message(String),
@@ -77,6 +80,36 @@ pub enum ResolutionError {
     },
 }
 
+fn missing_managed_attribute_message(
+    binding: &str,
+    attribute: &str,
+    producer: &str,
+    reason: &ManagedAttributeAbsenceReason,
+    mode: &ManagedAttributeInputMode,
+) -> String {
+    let explanation = match (reason, mode) {
+        (ManagedAttributeAbsenceReason::RemovedByPlan, _) => "it is removed by this plan",
+        (ManagedAttributeAbsenceReason::NotReturned, ManagedAttributeInputMode::UserSettable) => {
+            "it is not set in the configuration and the provider did not return it"
+        }
+        (
+            ManagedAttributeAbsenceReason::NotReturned,
+            ManagedAttributeInputMode::ProviderPopulated | ManagedAttributeInputMode::Unknown,
+        ) => "the provider did not return it",
+    };
+    let guidance = match mode {
+        ManagedAttributeInputMode::UserSettable => {
+            format!("Set `{attribute}` on `{producer}`, or remove the reference.")
+        }
+        ManagedAttributeInputMode::ProviderPopulated | ManagedAttributeInputMode::Unknown => {
+            format!("Remove the reference, or use `{binding}.{attribute} ?? <default>`.")
+        }
+    };
+    format!(
+        "`{binding}.{attribute}` refers to an attribute that `{producer}` does not have: {explanation}. {guidance}"
+    )
+}
+
 /// A required managed read proved absent by the binding view. Construction is
 /// confined to the resolver; choosing an authored consumer turns it into an
 /// error, while module output evaluation retains its pending value.
@@ -86,6 +119,7 @@ pub struct ManagedAttributeRead {
     attribute: String,
     producer: String,
     reason: ManagedAttributeAbsenceReason,
+    mode: ManagedAttributeInputMode,
     location: Option<crate::parser::DeclarationLocation>,
 }
 
@@ -96,6 +130,7 @@ impl ManagedAttributeRead {
             attribute: self.attribute,
             producer: self.producer,
             reason: self.reason,
+            mode: self.mode,
         };
         match self.location {
             Some(location) => {
@@ -1096,7 +1131,7 @@ pub(crate) fn plan_reference_status<P: PlaceholderKind, B: BindingAddress, E>(
         return Ok(pending());
     }
     let absence_is_definitive =
-        bindings.attribute_fallback_absence_is_definitive(binding.as_str(), path.attribute());
+        bindings.attribute_snapshot_absence_is_definitive(binding.as_str(), path.attribute());
     let selection_error = |error| PlanReferenceResolution::SelectionError {
         error,
         absence_is_definitive,
@@ -1162,18 +1197,6 @@ pub fn resolve_required_ref_value_status<P: PlaceholderKind, B: BindingAddress>(
     config: &dyn crate::validation::deferred_types::ProviderTypeCheckContext,
 ) -> Result<ExpressionResolution<P, B>, ResolutionError> {
     resolve_ref_value_status(value, bindings, config)?.required()
-}
-
-/// Resolve a value using binding data and a provider-aware builtin context.
-///
-/// Export validation uses this entry point to resolve references and pure
-/// built-in arguments through the current provider type-check context.
-pub fn resolve_ref_value_with_config<P: PlaceholderKind, B: BindingAddress>(
-    value: &Value<P, B>,
-    bindings: &ResolvedBindings<P, B>,
-    config: &dyn crate::validation::deferred_types::ProviderTypeCheckContext,
-) -> Result<ResolvedExpression<Value<P, B>>, ResolutionError> {
-    resolve_ref_value_inner(value, bindings, RuntimeContext::Session(config))
 }
 
 /// Select the miss policy for a path-shaped reference. A missing source is not
@@ -1320,6 +1343,7 @@ impl<B: BindingAddress> BindingAttributeAbsence<B> {
                 witness,
                 producer,
                 reason,
+                mode,
             } => {
                 config
                     .managed_absence
@@ -1329,6 +1353,7 @@ impl<B: BindingAddress> BindingAttributeAbsence<B> {
                         attribute: path.attribute().to_owned(),
                         producer,
                         reason,
+                        mode,
                         location: path
                             .reference_locations()
                             .map(|locations| locations.occurrence().clone()),
@@ -2817,6 +2842,7 @@ mod tests {
             attribute: "comment".into(),
             producer: "src".into(),
             reason: ManagedAttributeAbsenceReason::NotReturned,
+            mode: ManagedAttributeInputMode::UserSettable,
         };
         let deferred = ResolutionError::DeferredForExpansion(Box::new(
             crate::parser::DeferredForExpansionError::Evaluation {
@@ -2872,6 +2898,7 @@ mod tests {
             attribute: "extra".into(),
             producer: "up".into(),
             reason: ManagedAttributeAbsenceReason::NotReturned,
+            mode: ManagedAttributeInputMode::Unknown,
         };
         crate::validation::deferred_types::with_session_for_test(
             &crate::parser::LoadedProviderContext::empty_for_test(),
@@ -3304,10 +3331,8 @@ mod tests {
                 &crate::parser::LoadedProviderContext::empty_for_test(),
                 |session| resolve_ref_value_status(&missing_refreshable, &bindings, session)
             ),
-            Ok(ValueResolution::Present(Value::Concrete(
-                ConcreteValue::String("fallback".into())
-            ))),
-            "coalesce uses the observed miss while a required provider-output read remains pending",
+            Ok(ValueResolution::Unknown(missing_refreshable)),
+            "a refreshable output stays pending for coalesce as well as required reads",
         );
 
         crate::assert_differ_eq!(
@@ -3429,6 +3454,7 @@ mod tests {
             &state,
             crate::binding_index::BindingCompleteness::Complete,
             crate::binding_index::BindingValueSource::Managed,
+            &crate::schema::SchemaRegistry::new(),
         );
         let default = Value::Concrete(ConcreteValue::String("fallback".into()));
         let expression = coalesce(

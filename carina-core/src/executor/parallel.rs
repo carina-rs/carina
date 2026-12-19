@@ -1378,6 +1378,7 @@ pub(super) async fn execute_effects_sequential<
                                 &state,
                                 crate::binding_index::BindingCompleteness::Complete,
                                 crate::binding_index::BindingValueSource::Managed,
+                                input.schemas,
                             );
                             if let DeferredChildAction::Move { from, .. } = action.as_ref() {
                                 result.managed_current.remove(from.as_inner());
@@ -1419,6 +1420,7 @@ pub(super) async fn execute_effects_sequential<
                 let completion = process_basic_result(
                     *basic,
                     &mut ExecutionState {
+                        schemas: input.schemas,
                         idx: finished_idx,
                         accumulator: &mut accumulated,
                         failed_indices: &mut failed_indices,
@@ -1497,6 +1499,7 @@ pub(super) async fn execute_effects_sequential<
                                     &state,
                                     crate::binding_index::BindingCompleteness::Complete,
                                     source,
+                                    input.schemas,
                                 );
                             });
                             accumulated.insert_published(

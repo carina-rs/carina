@@ -2030,12 +2030,54 @@ pub enum BindingValueSource<B: BindingAddress = AbsoluteBindingAddress> {
 }
 
 /// Why a managed resource cannot supply a missing attribute.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ManagedAttributeAbsenceReason {
-    #[error("it is removed by this plan")]
     RemovedByPlan,
-    #[error("it is not set in the configuration and the provider did not return it")]
     NotReturned,
+}
+
+/// Effective producer-schema permission retained for a missing managed read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ManagedAttributeInputMode {
+    UserSettable,
+    ProviderPopulated,
+    Unknown,
+}
+
+/// Schema-derived modes travel with observations, including attributes absent
+/// from the returned snapshot. Unknown schemas never prove a field settable.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ManagedAttributeModes(
+    std::sync::Arc<BTreeMap<String, ManagedAttributeInputMode>>,
+);
+
+impl ManagedAttributeModes {
+    pub(crate) fn from_schema(schema: Option<&crate::schema::ValidatedResourceSchema>) -> Self {
+        Self(std::sync::Arc::new(
+            schema
+                .into_iter()
+                .flat_map(|schema| schema.effective_attributes())
+                .map(|attribute| {
+                    let mode = match attribute.effective_input_mode() {
+                        crate::schema::InputMode::Optional | crate::schema::InputMode::Required => {
+                            ManagedAttributeInputMode::UserSettable
+                        }
+                        crate::schema::InputMode::ProviderPopulated => {
+                            ManagedAttributeInputMode::ProviderPopulated
+                        }
+                    };
+                    (attribute.name().to_owned(), mode)
+                })
+                .collect(),
+        ))
+    }
+
+    fn get(&self, attribute: &str) -> ManagedAttributeInputMode {
+        self.0
+            .get(attribute)
+            .copied()
+            .unwrap_or(ManagedAttributeInputMode::Unknown)
+    }
 }
 
 /// A binding miss retains both its proof and its required-read semantics.
@@ -2046,6 +2088,7 @@ pub(crate) enum BindingAttributeAbsence<B: BindingAddress> {
         witness: crate::resource::knowledge::RequiredAbsenceWitness<B>,
         producer: String,
         reason: ManagedAttributeAbsenceReason,
+        mode: ManagedAttributeInputMode,
     },
     Upstream(crate::resource::knowledge::AbsenceWitness<B>),
     OtherLocal(crate::resource::knowledge::AbsenceWitness<B>),
@@ -2086,19 +2129,21 @@ impl<B: BindingAddress> BindingValueSource<B> {
         binding: &str,
         witness: crate::resource::knowledge::RequiredAbsenceWitness<B>,
         reason: ManagedAttributeAbsenceReason,
+        mode: ManagedAttributeInputMode,
     ) -> BindingAttributeAbsence<B> {
         match self {
             Self::Managed => BindingAttributeAbsence::Managed {
                 witness,
                 producer: binding.to_owned(),
                 reason,
+                mode,
             },
             Self::Upstream => BindingAttributeAbsence::Upstream(witness.into_fallback()),
             Self::DataSource | Self::Composition => {
                 BindingAttributeAbsence::OtherLocal(witness.into_fallback())
             }
             Self::WaitAlias { target, source } => {
-                match source.attribute_absence(target.as_str(), witness, reason) {
+                match source.attribute_absence(target.as_str(), witness, reason, mode) {
                     managed @ BindingAttributeAbsence::Managed { .. } => managed,
                     // Non-managed aliases keep their historical deferred reads.
                     BindingAttributeAbsence::Upstream(witness)
@@ -2216,8 +2261,8 @@ impl BindingCompleteness {
 
     fn attribute_absence_known(&self, attribute: &str) -> bool {
         match self {
-            Self::Complete => true,
-            Self::Unplanned | Self::Incomplete => false,
+            Self::Complete | Self::Unplanned => true,
+            Self::Incomplete => false,
             // The replacement policy lives here: its provider may return a
             // previously absent attribute. New resources stay Incomplete.
             Self::Replaced => false,
@@ -2225,10 +2270,11 @@ impl BindingCompleteness {
         }
     }
 
-    fn fallback_absence_known(&self, attribute: &str) -> bool {
-        // Pre-stability observations may select a fallback. Every other view
-        // shares the required-read policy, including the replacement choice.
-        matches!(self, Self::Unplanned) || self.attribute_absence_known(attribute)
+    fn permits_required_absence(&self) -> bool {
+        match self {
+            Self::Unplanned => false,
+            Self::Complete | Self::Incomplete | Self::Replaced | Self::PartialReadBack(_) => true,
+        }
     }
 
     fn all_attributes_known(&self) -> bool {
@@ -2328,9 +2374,17 @@ pub struct ResolvedBinding<
     /// which validate required pre-apply references must retain the taint so
     /// an unresolved reference cannot make a secret export appear public.
     removed_sensitive_attributes: HashSet<String>,
+    attribute_modes: ManagedAttributeModes,
 }
 
 impl<P: PlaceholderKind, B: BindingAddress> ResolvedBinding<P, B> {
+    fn attribute_absence_is_definitive(&self, attribute: &str) -> bool {
+        !self.refreshable_attributes.contains(attribute)
+            && (self.changed_attributes.contains(attribute)
+                || self.definitive_attributes.contains(attribute)
+                || self.completeness.attribute_absence_known(attribute))
+    }
+
     /// Changed authored values describe the desired view, not a provider
     /// snapshot: nested provider-filled fields can still be unpublished.
     fn attribute_snapshot_is_known(&self, attribute: &str) -> bool {
@@ -2465,6 +2519,7 @@ impl ResolvedBindings {
                 changed_attributes,
                 refreshable_attributes,
                 removed_sensitive_attributes,
+                attribute_modes,
             } = binding;
             let attributes = attributes
                 .iter()
@@ -2488,6 +2543,7 @@ impl ResolvedBindings {
                     changed_attributes: changed_attributes.clone(),
                     refreshable_attributes: refreshable_attributes.clone(),
                     removed_sensitive_attributes: removed_sensitive_attributes.clone(),
+                    attribute_modes: attribute_modes.clone(),
                 },
             );
         }
@@ -2516,6 +2572,7 @@ impl ResolvedBindings {
                     changed_attributes: HashSet::new(),
                     refreshable_attributes: HashSet::new(),
                     removed_sensitive_attributes: HashSet::new(),
+                    attribute_modes: ManagedAttributeModes::default(),
                 },
             )]),
         };
@@ -2583,6 +2640,7 @@ impl<P: PlaceholderKind, B: BindingAddress> ResolvedBindings<P, B> {
                     } else {
                         ManagedAttributeAbsenceReason::NotReturned
                     },
+                    binding.attribute_modes.get(path.attribute()),
                 ))
             }
             Some(crate::resource::knowledge::BindingMissEvidence::FallbackOnly(witness)) => {
@@ -2611,27 +2669,19 @@ impl<P: PlaceholderKind, B: BindingAddress> ResolvedBindings<P, B> {
     /// Whether a missing attribute can fail a required authored read.
     pub fn attribute_absence_is_definitive(&self, name: &str, attribute: &str) -> bool {
         self.by_name.get(name).is_some_and(|binding| {
-            (binding.changed_attributes.contains(attribute)
-                && !binding.definitive_attributes.contains(attribute))
-                || ((binding.definitive_attributes.contains(attribute)
-                    || (!binding.changed_attributes.contains(attribute)
-                        && binding.completeness.attribute_absence_known(attribute)))
-                    && !binding.refreshable_attributes.contains(attribute))
+            binding.completeness.permits_required_absence()
+                && binding.attribute_absence_is_definitive(attribute)
         })
     }
 
-    pub(crate) fn attribute_fallback_absence_is_definitive(
+    pub(crate) fn attribute_snapshot_absence_is_definitive(
         &self,
         name: &str,
         attribute: &str,
     ) -> bool {
-        self.by_name.get(name).is_some_and(|binding| {
-            (binding.changed_attributes.contains(attribute)
-                && !binding.definitive_attributes.contains(attribute))
-                || binding.definitive_attributes.contains(attribute)
-                || (!binding.changed_attributes.contains(attribute)
-                    && binding.completeness.fallback_absence_known(attribute))
-        })
+        self.by_name
+            .get(name)
+            .is_some_and(|binding| binding.attribute_absence_is_definitive(attribute))
     }
 
     pub fn removed_attribute_was_sensitive(&self, name: &str, attribute: &str) -> bool {
@@ -2664,6 +2714,7 @@ impl<P: PlaceholderKind, B: BindingAddress> ResolvedBindings<P, B> {
                     changed_attributes: target.changed_attributes,
                     refreshable_attributes: target.refreshable_attributes,
                     removed_sensitive_attributes: target.removed_sensitive_attributes,
+                    attribute_modes: target.attribute_modes,
                 },
             );
         }
@@ -2799,6 +2850,7 @@ impl ResolvedBindings<ParserPlaceholder> {
                     changed_attributes: HashSet::new(),
                     refreshable_attributes: HashSet::new(),
                     removed_sensitive_attributes: HashSet::new(),
+                    attribute_modes: ManagedAttributeModes::default(),
                 },
             );
         }
@@ -2823,6 +2875,7 @@ impl ResolvedBindings<ParserPlaceholder> {
                     changed_attributes: HashSet::new(),
                     refreshable_attributes: HashSet::new(),
                     removed_sensitive_attributes: HashSet::new(),
+                    attribute_modes: ManagedAttributeModes::default(),
                 },
             );
         }
@@ -2852,6 +2905,7 @@ impl ResolvedBindings<ParserPlaceholder> {
                     changed_attributes: HashSet::new(),
                     refreshable_attributes: HashSet::new(),
                     removed_sensitive_attributes: HashSet::new(),
+                    attribute_modes: ManagedAttributeModes::default(),
                 },
             );
         }
@@ -3200,6 +3254,10 @@ impl ResolvedBindings {
             };
             let mut completeness = BindingCompleteness::Incomplete;
             let mut removed_sensitive_attributes = HashSet::new();
+            let attribute_modes = managed_current
+                .get(&resource.id)
+                .map(|current| current.attribute_modes().clone())
+                .unwrap_or_default();
             if let Some(current) = managed_current.get(&resource.id) {
                 match current.current() {
                     crate::resource::Current::Absent(_absent) => {}
@@ -3237,6 +3295,7 @@ impl ResolvedBindings {
                     changed_attributes,
                     refreshable_attributes,
                     removed_sensitive_attributes,
+                    attribute_modes,
                 },
             );
         }
@@ -3255,6 +3314,7 @@ impl ResolvedBindings {
                     changed_attributes: HashSet::new(),
                     refreshable_attributes: HashSet::new(),
                     removed_sensitive_attributes: HashSet::new(),
+                    attribute_modes: ManagedAttributeModes::default(),
                 },
             );
         }
@@ -3377,6 +3437,7 @@ impl ResolvedBindings {
                     changed_attributes: HashSet::new(),
                     refreshable_attributes: HashSet::new(),
                     removed_sensitive_attributes: HashSet::new(),
+                    attribute_modes: ManagedAttributeModes::default(),
                 },
             );
         }
@@ -3470,6 +3531,7 @@ impl ResolvedBindings {
                     changed_attributes: HashSet::new(),
                     refreshable_attributes: HashSet::new(),
                     removed_sensitive_attributes: HashSet::new(),
+                    attribute_modes: ManagedAttributeModes::default(),
                 },
             );
         }
@@ -3496,6 +3558,7 @@ impl ResolvedBindings {
                     changed_attributes: HashSet::new(),
                     refreshable_attributes: HashSet::new(),
                     removed_sensitive_attributes: HashSet::new(),
+                    attribute_modes: ManagedAttributeModes::default(),
                 },
             );
         }
@@ -3671,8 +3734,18 @@ impl ResolvedBindings {
         state: &State<P>,
         completeness: BindingCompleteness,
         source: BindingValueSource,
+        schemas: &crate::schema::SchemaRegistry,
     ) {
-        self.record_observation(binding, resource_attrs, state, completeness, source);
+        let modes = ManagedAttributeModes::from_schema(
+            schemas
+                .get(
+                    &state.id.provider,
+                    &state.id.resource_type,
+                    crate::schema::SchemaKind::Resource,
+                )
+                .map(|schema| schema.schema()),
+        );
+        self.record_observation(binding, resource_attrs, state, completeness, source, modes);
     }
 
     pub(crate) fn record_data_source_read<S, D, P: crate::resource::StateValueLeaf>(
@@ -3692,6 +3765,7 @@ impl ResolvedBindings {
             state,
             BindingCompleteness::Complete,
             BindingValueSource::DataSource,
+            ManagedAttributeModes::default(),
         );
     }
 
@@ -3702,6 +3776,7 @@ impl ResolvedBindings {
         state: &State<P>,
         completeness: BindingCompleteness,
         source: BindingValueSource,
+        attribute_modes: ManagedAttributeModes,
     ) {
         let Some(name) = binding else {
             return;
@@ -3725,6 +3800,7 @@ impl ResolvedBindings {
                 changed_attributes: HashSet::new(),
                 refreshable_attributes: HashSet::new(),
                 removed_sensitive_attributes: HashSet::new(),
+                attribute_modes,
             },
         );
     }
@@ -3851,6 +3927,7 @@ impl ResolvedBindings {
                 changed_attributes: HashSet::new(),
                 refreshable_attributes: HashSet::new(),
                 removed_sensitive_attributes: HashSet::new(),
+                attribute_modes: ManagedAttributeModes::default(),
             },
         );
     }
@@ -4001,6 +4078,7 @@ impl<'a> IterableBindings<'a> {
                                 changed_attributes: HashSet::new(),
                                 refreshable_attributes: HashSet::new(),
                                 removed_sensitive_attributes: HashSet::new(),
+                                attribute_modes: ManagedAttributeModes::default(),
                             },
                         )
                     })
@@ -5782,6 +5860,7 @@ mod resolved_bindings_tests {
                     &state,
                     BindingCompleteness::Complete,
                     observed_source,
+                    &crate::schema::SchemaRegistry::new(),
                 );
                 assert_eq!(bindings.source("ready"), Some(&expected));
             }
@@ -5801,6 +5880,7 @@ mod resolved_bindings_tests {
             &state,
             BindingCompleteness::Complete,
             BindingValueSource::DataSource,
+            &crate::schema::SchemaRegistry::new(),
         );
         assert_eq!(
             bindings.source("query"),
@@ -5962,6 +6042,7 @@ let item = mock.Widget { name = "local" comment = secret(value) }
                     &state,
                     BindingCompleteness::Complete,
                     crate::binding_index::BindingValueSource::Managed,
+                    &crate::schema::SchemaRegistry::new(),
                 );
                 let attributes = bindings
                     .get(resource.binding.as_ref().unwrap().as_str())
@@ -6717,6 +6798,7 @@ let item = mock.Widget { name = "local" comment = secret(value) }
             &state,
             BindingCompleteness::Complete,
             crate::binding_index::BindingValueSource::Managed,
+            &crate::schema::SchemaRegistry::new(),
         );
 
         let attrs = resolved.get("vpc").expect("vpc binding present");
@@ -6764,6 +6846,7 @@ let item = mock.Widget { name = "local" comment = secret(value) }
             &state,
             BindingCompleteness::Complete,
             crate::binding_index::BindingValueSource::Managed,
+            &crate::schema::SchemaRegistry::new(),
         );
 
         crate::assert_differ_eq!(
@@ -6809,6 +6892,7 @@ let item = mock.Widget { name = "local" comment = secret(value) }
             &state,
             BindingCompleteness::Complete,
             crate::binding_index::BindingValueSource::Managed,
+            &crate::schema::SchemaRegistry::new(),
         );
         let reference = crate::resource::apply_postfix_access(
             Value::root_resource_ref("item", "l", Vec::new()),
@@ -6844,6 +6928,7 @@ let item = mock.Widget { name = "local" comment = secret(value) }
             &state,
             BindingCompleteness::Complete,
             source,
+            &crate::schema::SchemaRegistry::new(),
         );
         crate::assert_differ_eq!(
             resolve(&bindings),
@@ -6916,6 +7001,7 @@ let item = mock.Widget { name = "local" comment = secret(value) }
             &state,
             BindingCompleteness::Complete,
             crate::binding_index::BindingValueSource::Managed,
+            &crate::schema::SchemaRegistry::new(),
         );
         assert!(resolved.get("anon").is_none());
     }
@@ -6971,6 +7057,7 @@ let item = mock.Widget { name = "local" comment = secret(value) }
             &extra_state,
             BindingCompleteness::Complete,
             crate::binding_index::BindingValueSource::Managed,
+            &crate::schema::SchemaRegistry::new(),
         );
 
         assert!(child.get("subnet").is_some());

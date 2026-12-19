@@ -3286,7 +3286,7 @@ impl<B: BindingAddress> AbsenceWitness<B> {
         path: &AccessPath<B>,
         bindings: &ResolvedBindings<P, B>,
     ) -> Option<Self> {
-        (bindings.attribute_fallback_absence_is_definitive(path.binding(), path.attribute())
+        (bindings.attribute_snapshot_absence_is_definitive(path.binding(), path.attribute())
             && bindings
                 .get(path.binding())
                 .is_some_and(|attrs| !attrs.contains_key(path.attribute())))
@@ -3754,6 +3754,7 @@ mod classification_contract {
                             attribute,
                             producer,
                             reason,
+                            mode,
                         }),
                         Some(expected),
                     ) => {
@@ -3761,6 +3762,10 @@ mod classification_contract {
                         assert_eq!(attribute, "output");
                         assert_eq!(producer, "producer");
                         assert_eq!(reason, expected);
+                        assert_eq!(
+                            mode,
+                            crate::binding_index::ManagedAttributeInputMode::Unknown
+                        );
                     }
                     (Ok(crate::resolver::ValueResolution::Unknown(_)), None) => {}
                     (status, expected) => {

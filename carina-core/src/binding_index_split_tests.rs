@@ -318,7 +318,101 @@ fn known_plan_stability_refines_prior_and_new_resource_absence() {
             bindings.attribute_absence_is_definitive("a", missing),
             absent
         );
+        assert_eq!(
+            bindings.attribute_snapshot_absence_is_definitive("a", missing),
+            absent
+        );
     }
+}
+
+#[test]
+fn managed_attribute_modes_follow_observations_and_wait_aliases() {
+    use crate::binding_index::{
+        BindingCompleteness, BindingValueSource, LivePreApplyInputs, ManagedAttributeInputMode,
+        SecretPreservingAttributes, WaitAliasSpec,
+    };
+    use crate::schema::{
+        PatternAttributeSchema, PatternAttributeType, PatternResourceSchema, SchemaRegistry,
+    };
+
+    let mut schemas = SchemaRegistry::new();
+    schemas.insert(
+        "mock",
+        PatternResourceSchema::new("Widget")
+            .attribute(
+                PatternAttributeSchema::optional("comment", PatternAttributeType::string()).build(),
+            )
+            .attribute(
+                PatternAttributeSchema::provider_populated(
+                    "identifier",
+                    PatternAttributeType::string(),
+                )
+                .build(),
+            )
+            .validate()
+            .unwrap(),
+    );
+    let managed = [Resource::with_provider("mock", "Widget", "src", None)
+        .with_absolute_binding(absolute_binding("src"))];
+    let state: State = State::existing(managed[0].id.clone(), HashMap::new()).with_identifier("id");
+    let current = crate::resource::into_plan_input_current_map_from_states(
+        HashMap::from([(managed[0].id.clone(), state.clone())]),
+        &schemas,
+        &managed,
+    );
+    let observed = ResolvedBindings::post_observation_live(LivePreApplyInputs {
+        managed: &managed,
+        compositions: &[],
+        managed_current: &current,
+        data_source_values: &crate::data_source_value::DataSourceValues::empty(),
+        remote_bindings: &Default::default(),
+        wait_aliases: &[WaitAliasSpec {
+            binding: absolute_binding("ready"),
+            target: absolute_binding("src"),
+        }],
+    });
+    let mut applied = ResolvedBindings::default();
+    let empty = HashMap::<String, Value>::new();
+    let attributes = SecretPreservingAttributes::from_provider_values(&empty, &empty);
+    applied.record_applied(
+        Some("src"),
+        &attributes,
+        &state,
+        BindingCompleteness::Complete,
+        BindingValueSource::Managed,
+        &schemas,
+    );
+    crate::validation::deferred_types::with_session_for_test(
+        &crate::parser::LoadedProviderContext::empty_for_test(),
+        |session| {
+            for (bindings, names) in [(&observed, &["src", "ready"][..]), (&applied, &["src"][..])]
+            {
+                for name in names {
+                    for (attribute, expected) in [
+                        ("comment", ManagedAttributeInputMode::UserSettable),
+                        ("identifier", ManagedAttributeInputMode::ProviderPopulated),
+                    ] {
+                        let error = crate::resolver::resolve_required_ref_value_status(
+                            &Value::root_resource_ref(*name, attribute, vec![]),
+                            bindings,
+                            session,
+                        )
+                        .unwrap_err();
+                        let crate::resolver::ResolutionError::MissingManagedAttribute {
+                            mode,
+                            producer,
+                            ..
+                        } = error
+                        else {
+                            panic!("expected the typed managed absence");
+                        };
+                        assert_eq!(mode, expected);
+                        assert_eq!(producer, "src");
+                    }
+                }
+            }
+        },
+    );
 }
 
 #[test]
@@ -374,7 +468,7 @@ fn final_plan_refines_unplanned_absence_and_keeps_new_and_replaced_values_pendin
         for name in ["a", "ready"] {
             assert_eq!(bindings.completeness(name), Some(&expected));
             assert_eq!(
-                bindings.attribute_fallback_absence_is_definitive(name, "comment"),
+                bindings.attribute_snapshot_absence_is_definitive(name, "comment"),
                 present && !create
             );
             assert_eq!(

@@ -608,6 +608,112 @@ fn absent_binding_updating_source_unset_attribute_plan_fails() {
 }
 
 #[test]
+fn absent_binding_updating_refreshable_output_coalesce_stays_pending() {
+    let scenario = Scenario::new();
+    fs::write(
+        scenario.project.join("main.crn"),
+        "let src = mock.test.resource { name = \"src\" comment = \"a\" }\n",
+    )
+    .unwrap();
+    scenario.init();
+    assert_success("initial source apply", &scenario.apply());
+    scenario.remove_source_output("identifier");
+    fs::write(
+        scenario.project.join("main.crn"),
+        "let src = mock.test.resource { name = \"src\" comment = \"b\" }\n\
+         mock.test.resource { name = \"dst2\" comment = src.identifier ?? \"fb\" }\n",
+    )
+    .unwrap();
+
+    let plan = scenario.run(&["plan", "."]);
+    assert_success("refreshable output coalesce plan", &plan);
+    let text = output_text(&plan);
+    assert!(text.contains("comment: src.identifier ?? 'fb'"), "{text}");
+}
+
+#[test]
+fn absent_binding_settable_attribute_keeps_configuration_guidance() {
+    let scenario = Scenario::new();
+    scenario.apply_source(false);
+    scenario.write_reference(false);
+    let plan = scenario.run(&["plan", "."]);
+    assert_eq!(plan.status.code(), Some(1), "{}", output_text(&plan));
+    assert!(output_text(&plan).contains(
+        "`src.comment` refers to an attribute that `src` does not have: it is not set in the configuration and the provider did not return it. Set `comment` on `src`, or remove the reference."
+    ));
+}
+
+fn assert_provider_output_guidance(output: &Output) {
+    let text = output_text(output);
+    assert_eq!(output.status.code(), Some(1), "{text}");
+    assert!(
+        text.contains("`src.identifier` refers to an attribute that `src` does not have: the provider did not return it. Remove the reference, or use `src.identifier ?? <default>`."),
+        "{text}"
+    );
+    assert!(!text.contains("Set `identifier`"), "{text}");
+    assert!(!text.contains("not set in the configuration"), "{text}");
+    assert!(!text.contains("wait"), "{text}");
+}
+
+#[test]
+fn absent_binding_provider_output_uses_output_guidance_at_plan_and_apply() {
+    for route in ["plan", "live-apply", "saved-apply"] {
+        let scenario = Scenario::new();
+        scenario.apply_source(false);
+        scenario.remove_source_output("identifier");
+        let update = if route == "plan" {
+            ""
+        } else {
+            "comment = \"updated\""
+        };
+        fs::write(
+            scenario.project.join("main.crn"),
+            format!(
+                "let src = mock.test.resource {{ name = \"src\" {update} }}\n\
+                 mock.test.resource {{ name = \"dst2\" comment = src.identifier }}\n"
+            ),
+        )
+        .unwrap();
+        match route {
+            "plan" => assert_provider_output_guidance(&scenario.run(&["plan", "."])),
+            "live-apply" => assert_provider_output_guidance(&scenario.apply()),
+            "saved-apply" => {
+                assert_success(
+                    "refreshable output saved plan",
+                    &scenario.run(&["plan", ".", "--out", "saved-plan.json"]),
+                );
+                assert_provider_output_guidance(&scenario.run(&[
+                    "apply",
+                    "saved-plan.json",
+                    "--auto-approve",
+                ]));
+            }
+            _ => unreachable!("the fixture enumerates its routes"),
+        }
+    }
+}
+
+#[test]
+fn absent_binding_provider_output_export_reuses_output_guidance() {
+    let scenario = Scenario::new();
+    scenario.apply_source(false);
+    scenario.remove_source_output("identifier");
+    fs::write(
+        scenario.project.join("exports.crn"),
+        "exports { a: String = src.name x: String = src.identifier }\n",
+    )
+    .unwrap();
+
+    let refresh = scenario.run(&["state", "refresh", "."]);
+    assert_provider_output_guidance(&refresh);
+    assert!(output_text(&refresh).contains("export x not written:"));
+    assert_eq!(
+        scenario.state()["exports"],
+        serde_json::json!({ "a": "src" })
+    );
+}
+
+#[test]
 fn absent_binding_updating_source_missing_refreshable_output_plans() {
     let scenario = Scenario::new();
     scenario.apply_source(false);
