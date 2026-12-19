@@ -61,6 +61,9 @@ use crate::commands::shared::incremental_state_saver::{FinalStateBase, Increment
 use crate::commands::shared::lock_heartbeat::{
     HeartbeatOutcome, StateLock, StateLockMode, StateLockRef, with_lock_heartbeat,
 };
+use crate::commands::shared::managed_refresh::{
+    ManagedRefreshRead, MissingStateRetirements, format_missing_removal_reasons,
+};
 use crate::commands::shared::plan_errors::render_plan_errors;
 use crate::commands::shared::progress::{
     FailedOutcome, NonFailureOutcome, ProgressBackend, ProgressGuard, ProgressSink, RefreshPhase,
@@ -76,7 +79,7 @@ use crate::display::{format_destroy_plan_with_delete_instances, format_effect};
 use crate::error::{AppError, DestroyDependencyAnalysisError};
 use crate::wiring::{
     ProviderLoad, ValidatedConfig, get_read_only_provider_with_ctx,
-    refresh_loaded_orphan_with_retry, refresh_loaded_resource_with_retry,
+    observe_loaded_orphan_with_retry, observe_loaded_resource_with_retry,
 };
 
 struct DestroyInFlight<'a, F> {
@@ -529,6 +532,7 @@ validated_config.provider_plan())
     // Build managed current state -- either from the provider or the state file.
     let mut managed_current: HashMap<ResourceId, Current> = HashMap::new();
     let mut orphans = carina_core::differ::Orphans::new();
+    let mut missing_retirements = MissingStateRetirements::default();
 
     if refresh {
         let progress_backend = ProgressBackend::new(color_mode, ProgressSink::Human);
@@ -569,7 +573,7 @@ validated_config.provider_plan())
                 };
                 let progress = refresh_phase.begin(&resource.id);
                 refresh_in_flight.push(async move {
-                    let current = refresh_loaded_resource_with_retry(
+                    let current = observe_loaded_resource_with_retry(
                         provider_ref,
                         loaded,
                         persisted_state,
@@ -616,7 +620,7 @@ validated_config.provider_plan())
                     }
                 }
             };
-            let result: Result<(ResourceId, Current), AppError> = match next {
+            let result: Result<(ResourceId, ManagedRefreshRead<Current>), AppError> = match next {
                 CleanupInterrupted::Completed(Some(result)) => result,
                 CleanupInterrupted::Completed(None) => break,
                 CleanupInterrupted::Abandoned => {
@@ -628,8 +632,9 @@ validated_config.provider_plan())
             if refresh_cancelled {
                 continue;
             }
-            let (id, current) = result?;
-            managed_current.insert(id, current);
+            let (id, observed) = result?;
+            missing_retirements.record(observed.not_found);
+            managed_current.insert(id, observed.value);
         }
         drop(refresh_in_flight);
         drop(resource_iter);
@@ -667,7 +672,7 @@ validated_config.provider_plan())
                     };
                     let progress = refresh_phase.begin(&id);
                     orphan_in_flight.push(async move {
-                        let refreshed = refresh_loaded_orphan_with_retry(
+                        let refreshed = observe_loaded_orphan_with_retry(
                             provider_ref,
                             orphan,
                             persisted_state,
@@ -714,7 +719,7 @@ validated_config.provider_plan())
                         }
                     }
                 };
-                let result: Result<(ResolvedResourceId, carina_core::differ::Orphan), AppError> = match next {
+                let result: Result<(ResolvedResourceId, ManagedRefreshRead<carina_core::differ::Orphan>), AppError> = match next {
                     CleanupInterrupted::Completed(Some(result)) => result,
                     CleanupInterrupted::Completed(None) => break,
                     CleanupInterrupted::Abandoned => {
@@ -726,7 +731,9 @@ validated_config.provider_plan())
                 if refresh_cancelled {
                     continue;
                 }
-                let (id, loaded) = result?;
+                let (id, observed) = result?;
+                missing_retirements.record(observed.not_found);
+                let loaded = observed.value;
                 orphans.insert(id.clone(), loaded.clone());
                 let current = loaded.into_current();
                 let exists = match &current {
@@ -884,6 +891,7 @@ validated_config.provider_plan())
 
     if delete_effects.is_empty()
         && prepared_rows.removed.is_empty()
+        && missing_retirements.is_empty()
         && prevent_destroy_resources.is_empty()
     {
         println!("{}", "No resources to destroy.".green(color_mode));
@@ -892,6 +900,9 @@ validated_config.provider_plan())
 
     // Build a Plan from the delete effects for tree display
     let mut destroy_plan = Plan::new();
+    for id in missing_retirements.ids() {
+        destroy_plan.add(Effect::Remove { id });
+    }
     for id in prepared_rows.removed.ids() {
         destroy_plan.add(Effect::Remove { id: id.clone() });
     }
@@ -913,6 +924,8 @@ validated_config.provider_plan())
             &provider,
         )?
     );
+
+    print!("{}", format_missing_removal_reasons(destroy_plan.effects(), &managed_current));
 
     // Show prevent_destroy resources
     if !prevent_destroy_resources.is_empty() {
@@ -974,7 +987,7 @@ validated_config.provider_plan())
         )));
     }
 
-    if should_skip_destroy_execution(delete_effects.len() + prepared_rows.removed.ids().count()) {
+    if should_skip_destroy_execution(delete_effects.len() + prepared_rows.removed.ids().count() + missing_retirements.ids().count()) {
         println!(
             "{}",
             "All resources are protected. Nothing to destroy.".yellow(color_mode)
@@ -1028,6 +1041,13 @@ validated_config.provider_plan())
         if delete_effects.is_empty() {
             println!("Removed {} resource(s) from state.", prepared_rows.removed.ids().count());
         }
+    }
+
+    if !missing_retirements.is_empty() {
+        missing_retirements.persist(
+            state_file.as_mut().expect("retirement came from persisted state"),
+            &mid_run_writer,
+        ).await?;
     }
 
     if !delete_effects.is_empty() {

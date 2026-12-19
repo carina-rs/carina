@@ -5883,6 +5883,12 @@ pub(crate) async fn run_plan_using(
         }
     };
 
+    let missing_removal_reasons =
+        crate::commands::shared::managed_refresh::format_missing_removal_reasons(
+            planned.checked().effects(),
+            &ctx.managed_current,
+        );
+
     // Resolve exports against the same pre-apply binding view used for their
     // display and reject secrets that were hidden behind references during
     // the earlier syntax-level validation pass.
@@ -5978,6 +5984,7 @@ pub(crate) async fn run_plan_using(
                 format_persisted_directive_changes(color_mode, &directive_changes)
             );
         }
+        eprint!("{missing_removal_reasons}");
         eprint!("{}", ctx.name_override_cleanup);
         moved_hints.eprint(color_mode);
         Some(plan_file)
@@ -6004,6 +6011,11 @@ pub(crate) async fn run_plan_using(
                     &ctx.provider,
                 )?;
             }
+        }
+        if tui {
+            eprint!("{missing_removal_reasons}");
+        } else {
+            print!("{missing_removal_reasons}");
         }
         if tui {
             eprint!("{}", ctx.name_override_cleanup);

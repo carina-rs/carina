@@ -389,6 +389,7 @@ pub(crate) struct ApplyStateSaveInputs<S = ModuleSource> {
     references: Option<carina_core::references::ResolvedReferences>,
     final_desired: Option<crate::wiring::ReleaseWitness>,
     name_override_cleanup: carina_core::name_override::NameOverrideCleanup,
+    missing_retirements: super::managed_refresh::MissingStateRetirements,
 }
 
 impl<S: Clone> ApplyStateSaveInputs<S> {
@@ -410,6 +411,7 @@ impl<S: Clone> ApplyStateSaveInputs<S> {
             references: None,
             final_desired: None,
             name_override_cleanup: Default::default(),
+            missing_retirements: Default::default(),
         })
     }
 
@@ -431,6 +433,17 @@ impl<S: Clone> ApplyStateSaveInputs<S> {
         cleanup: carina_core::name_override::NameOverrideCleanup,
     ) -> Self {
         self.name_override_cleanup = cleanup;
+        self
+    }
+
+    pub(crate) fn with_missing_retirements(
+        mut self,
+        missing: super::managed_refresh::MissingStateRetirements,
+    ) -> Self {
+        // Automatic removals use live evidence exclusively. Keep them out of
+        // the ordinary explicit-Remove cleanup path in every state rebuild.
+        self.plan.retain(|effect| !matches!(effect, Effect::Remove { id } if missing.get(id.as_inner()).is_some()));
+        self.missing_retirements = missing;
         self
     }
 
@@ -468,6 +481,7 @@ impl<S: Clone> ApplyStateSaveInputs<S> {
         result: &ExecutionResult<S>,
     ) -> Result<StateFile, AppError> {
         state.apply_name_override_cleanup(&self.name_override_cleanup);
+        self.missing_retirements.apply_to(&mut state)?;
         let mut state = build_state_after_apply_with_comparisons(
             ApplyStateSave {
                 state_file: state,

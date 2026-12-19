@@ -809,6 +809,7 @@ where
                     state_block_claims: &state_block_claims,
                     resolved_state_block_targets: &resolved_state_block_targets,
                     preparation_errors: None,
+                    missing_retirements: None,
                 },
                 crate::wiring::RowRequest::None,
             ),

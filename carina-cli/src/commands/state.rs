@@ -53,6 +53,10 @@ use super::{
 use crate::commands::plan::load_and_resolve_refresh_provider_configs;
 use crate::commands::shared::finalize::{FinalizationContext, release_lock_after_execute};
 use crate::commands::shared::lock_heartbeat::{StateLock, StateLockMode, StateLockRef};
+use crate::commands::shared::managed_refresh::{
+    ManagedReadPolicy, ManagedRefreshRead, MissingStateRetirements, read_managed_observation,
+    retire_confirmed_missing,
+};
 use crate::commands::shared::progress::{
     ProgressBackend, ProgressSink, RefreshPhase, emit_newline_on_interrupt,
 };
@@ -63,7 +67,7 @@ use crate::error::AppError;
 #[cfg(test)]
 use crate::wiring::ValidatedConfig;
 use crate::wiring::{
-    ProviderLoad, get_read_only_provider_with_ctx, refresh_loaded_orphan_with_retry,
+    ProviderLoad, get_read_only_provider_with_ctx, observe_loaded_orphan_with_retry,
 };
 use carina_core::hint::ProjectCommand;
 
@@ -1559,11 +1563,14 @@ pub(crate) async fn run_state_refresh_locked(
             Current::Absent(_state) => {}
         }
     }
+    let mut missing_retirements = MissingStateRetirements::default();
     let (managed_states, mut already_refreshed) = refresh_existing_resources_until_cancelled(
         #[cfg(test)]
         ctx.runtime(),
         &provider,
         managed_reads,
+        state_file.as_ref(),
+        &mut missing_retirements,
         &cancel,
     )
     .await?;
@@ -1584,7 +1591,7 @@ pub(crate) async fn run_state_refresh_locked(
     let loaded_orphans = prepared_rows
         .refreshable
         .build_orphans(&pre_expansion_desired_ids);
-    let (refreshed_orphans, refreshed_orphan_ids) = refresh_orphans_until_cancelled(
+    let (refreshed_orphans, refreshed_orphan_ids) = refresh_orphans_observing_until_cancelled(
         #[cfg(test)]
         ctx.runtime(),
         &provider,
@@ -1592,6 +1599,7 @@ pub(crate) async fn run_state_refresh_locked(
         state_file.as_ref(),
         ctx.schemas(),
         &cancel,
+        &mut missing_retirements,
     )
     .await?;
     for (id, loaded) in refreshed_orphans.iter() {
@@ -1868,6 +1876,7 @@ pub(crate) async fn run_state_refresh_locked(
             &provider,
             "",
             &mut refresh_counts,
+            &missing_retirements,
         )?;
     }
 
@@ -1891,6 +1900,7 @@ pub(crate) async fn run_state_refresh_locked(
             &provider,
             " (orphan)",
             &mut refresh_counts,
+            &missing_retirements,
         )?;
     }
 
@@ -2061,6 +2071,8 @@ async fn refresh_existing_resources_until_cancelled(
     #[cfg(test)] runtime: &crate::runtime::CommandRuntime,
     provider: &dyn HostProvider,
     reads: Vec<carina_state::RefreshTarget>,
+    state_file: Option<&StateFile>,
+    missing_retirements: &mut MissingStateRetirements,
     cancel: &ShutdownToken,
 ) -> Result<(HashMap<ResourceId, Current>, HashSet<ResourceId>), AppError> {
     let mut managed_current = HashMap::new();
@@ -2089,15 +2101,14 @@ async fn refresh_existing_resources_until_cancelled(
             };
             in_flight.push(async move {
                 let id = target.id().clone();
-                let fresh_state = provider
-                    .read(
-                        target.id(),
-                        target.identifier(),
-                        carina_core::provider::ReadRequest,
-                    )
-                    .await
-                    .map_err(AppError::Provider)?
-                    .into_state();
+                let fresh_state = read_managed_observation(
+                    provider,
+                    &target,
+                    state_file,
+                    ManagedReadPolicy::Direct,
+                )
+                .await
+                .map_err(AppError::Provider)?;
                 Ok((id, fresh_state))
             });
         }
@@ -2135,7 +2146,7 @@ async fn refresh_existing_resources_until_cancelled(
                 }
             }
         };
-        let result: Result<(ResourceId, SnapshotState), AppError> = match next {
+        let result: Result<(ResourceId, ManagedRefreshRead), AppError> = match next {
             CleanupInterrupted::Completed(Some(result)) => result,
             CleanupInterrupted::Completed(None) => break,
             CleanupInterrupted::Abandoned => {
@@ -2150,7 +2161,8 @@ async fn refresh_existing_resources_until_cancelled(
 
         let (id, state) = result?;
         refreshed.insert(id.clone());
-        managed_current.insert(id, Current::from_snapshot(state));
+        missing_retirements.record(state.not_found);
+        managed_current.insert(id, Current::from_snapshot(state.value));
     }
 
     drop(in_flight);
@@ -2163,13 +2175,35 @@ async fn refresh_existing_resources_until_cancelled(
     Ok((managed_current, refreshed))
 }
 
+#[cfg(test)]
 async fn refresh_orphans_until_cancelled(
+    runtime: &crate::runtime::CommandRuntime,
+    provider: &dyn HostProvider,
+    loaded: carina_state::RefreshableOrphans,
+    state_file: Option<&StateFile>,
+    schemas: &carina_core::schema::SchemaRegistry,
+    cancel: &ShutdownToken,
+) -> Result<(LoadedOrphans, HashSet<ResourceId>), AppError> {
+    refresh_orphans_observing_until_cancelled(
+        runtime,
+        provider,
+        loaded,
+        state_file,
+        schemas,
+        cancel,
+        &mut MissingStateRetirements::default(),
+    )
+    .await
+}
+
+async fn refresh_orphans_observing_until_cancelled(
     #[cfg(test)] runtime: &crate::runtime::CommandRuntime,
     provider: &dyn HostProvider,
     loaded: carina_state::RefreshableOrphans,
     state_file: Option<&StateFile>,
     schemas: &carina_core::schema::SchemaRegistry,
     cancel: &ShutdownToken,
+    missing_retirements: &mut MissingStateRetirements,
 ) -> Result<(LoadedOrphans, HashSet<ResourceId>), AppError> {
     let mut entries = loaded.into_iter();
     let mut in_flight = FuturesUnordered::new();
@@ -2204,7 +2238,7 @@ async fn refresh_orphans_until_cancelled(
             };
             in_flight.push(async move {
                 let loaded =
-                    refresh_loaded_orphan_with_retry(provider, loaded, state_file, schemas)
+                    observe_loaded_orphan_with_retry(provider, loaded, state_file, schemas)
                         .await
                         .map_err(AppError::Provider)?;
                 Ok((id, loaded, provider_read))
@@ -2242,14 +2276,15 @@ async fn refresh_orphans_until_cancelled(
                 }
             }
         };
-        let result: Result<(ResolvedResourceId, Orphan, bool), AppError> = match next {
-            CleanupInterrupted::Completed(Some(result)) => result,
-            CleanupInterrupted::Completed(None) => break,
-            CleanupInterrupted::Abandoned => {
-                refresh_cancelled = true;
-                break;
-            }
-        };
+        let result: Result<(ResolvedResourceId, ManagedRefreshRead<Orphan>, bool), AppError> =
+            match next {
+                CleanupInterrupted::Completed(Some(result)) => result,
+                CleanupInterrupted::Completed(None) => break,
+                CleanupInterrupted::Abandoned => {
+                    refresh_cancelled = true;
+                    break;
+                }
+            };
 
         if refresh_cancelled {
             continue;
@@ -2258,7 +2293,8 @@ async fn refresh_orphans_until_cancelled(
         if provider_read {
             refreshed.insert(id.as_inner().clone());
         }
-        refreshed_orphans.insert(id, loaded);
+        missing_retirements.record(loaded.not_found);
+        refreshed_orphans.insert(id, loaded.value);
     }
 
     drop(in_flight);
@@ -2548,6 +2584,7 @@ fn diff_display_update_resource_with_provider(
     provider: &ProviderRouter,
     label_suffix: &str,
     counts: &mut StateRefreshCounts,
+    missing_retirements: &MissingStateRetirements,
 ) -> Result<(), AppError> {
     let identity = id.identity();
     let existing = state.find_resource(&id.provider, &id.resource_type, id.identity_str());
@@ -2588,6 +2625,11 @@ fn diff_display_update_resource_with_provider(
             return Ok(());
         }
     };
+
+    if !exists && missing_retirements.get(id.as_inner()).is_none() {
+        counts.unchanged += 1;
+        return Ok(());
+    }
 
     let resolved_comparison = provider.comparison_for(schemas, id.as_inner())?;
     let owner_schema = resolved_comparison.owner_schema();
@@ -2756,7 +2798,12 @@ fn diff_display_update_resource_with_provider(
     if let Some(resource_state) = refreshed_resource_state {
         state.upsert_resource(resource_state)?;
     } else {
-        state.remove_resource(&id.provider, &id.resource_type, identity.as_str());
+        retire_confirmed_missing(
+            state,
+            missing_retirements
+                .get(id.as_inner())
+                .expect("absent refresh has live evidence"),
+        )?;
     }
 
     Ok(())
@@ -2792,6 +2839,7 @@ fn diff_display_update_resource(
         &provider,
         label_suffix,
         counts,
+        &MissingStateRetirements::default(),
     )
 }
 

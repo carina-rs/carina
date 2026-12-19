@@ -1942,6 +1942,16 @@ impl Provider for MockProvider {
         let id = id.clone();
         let identifier = identifier.clone();
         Box::pin(async move {
+            if self
+                .behavior
+                .read_fail_for
+                .as_ref()
+                .is_some_and(|selector| selector.matches(&id))
+            {
+                return Err(ProviderError::api_error(format!(
+                    "CARINA_MOCK_READ_FAIL_FOR requested read failure for {id}"
+                )));
+            }
             let outcome = if let Some(attributes) = self
                 .read_attributes(&id, MockReadTarget::Managed(&identifier))
                 .await?
@@ -4191,6 +4201,38 @@ mod tests {
                 .any(|line| line == "create test.resource.blocked"),
             "failed create must not emit CARINA_MOCK_OP_LOG entry, got: {log:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn read_fail_for_returns_provider_error_even_when_object_is_missing() {
+        for selector in ["*", "test.resource.r", "mock.test.resource.r"] {
+            let controls = carina_core::EnvironmentSnapshot::new([(
+                "CARINA_MOCK_READ_FAIL_FOR".to_owned(),
+                selector.into(),
+            )]);
+            let provider = ConfiguredBuiltinMock::new(
+                decode_controls(&controls).behavior,
+                MockScope::memory(),
+            )
+            .create_provider();
+            let id = ResourceId::with_provider_identity("mock", "test.resource", "r", None);
+            let identifier = AppliedIdentifier::new("missing-id").unwrap();
+            assert!(matches!(
+                provider.read(&id, &identifier, ReadRequest).await,
+                Err(ProviderError::ApiError(_))
+            ));
+            if selector != "*" {
+                let other =
+                    ResourceId::with_provider_identity("mock", "test.resource", "other", None);
+                assert!(matches!(
+                    provider
+                        .read(&other, &identifier, ReadRequest)
+                        .await
+                        .unwrap(),
+                    ReadOutcome::NotFound { .. }
+                ));
+            }
+        }
     }
 
     #[test]

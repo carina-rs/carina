@@ -1003,6 +1003,7 @@ async fn post_expansion_seam_carries_non_empty_preparation_diagnostics() {
                 state_block_claims: &state_block_claims,
                 resolved_state_block_targets: &resolved_state_block_targets,
                 preparation_errors: Some(preparation_errors),
+                missing_retirements: None,
             },
         ),
         crate::wiring::RowRequest::Render(carina_core::detail_rows::DetailLevel::Full),
@@ -4961,6 +4962,61 @@ async fn read_with_retry_translates_not_found_to_state_not_found() {
     assert!(!state.exists);
     assert_eq!(state.id, id);
     assert_eq!(state.identifier, None);
+}
+
+#[tokio::test]
+async fn confirmed_missing_canonical_not_found_preserves_direct_and_retry_policies() {
+    use crate::commands::shared::managed_refresh::{
+        ManagedReadPolicy, read_managed_observation, retire_confirmed_missing,
+    };
+    for retry in [false, true] {
+        let provider = std::sync::Arc::new(ReadWithRetryProvider::new(ReadBehavior::NotFound));
+        let boundary =
+            crate::provider_text_fixtures::boundary(Box::new(std::sync::Arc::clone(&provider)));
+        let id = ResourceId::with_provider_identity("test", "test.Resource", "gone", None);
+        let mut state = carina_state::StateFile::new();
+        state
+            .upsert_resource(
+                carina_state::ResourceState::try_applied(
+                    "test.Resource",
+                    "gone",
+                    "test",
+                    "gone-id",
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let target = carina_state::PreparedRows::from_state(
+            Some(&state),
+            &carina_state::ResolvedRemovedClaims::resolve(&[], None),
+        )
+        .refreshable
+        .current(&id)
+        .unwrap()
+        .read_target()
+        .unwrap();
+        let policy = if retry {
+            ManagedReadPolicy::Retry
+        } else {
+            ManagedReadPolicy::Direct
+        };
+        let result = read_managed_observation(&boundary, &target, Some(&state), policy).await;
+        if retry {
+            let evidence = result
+                .unwrap()
+                .not_found
+                .expect("canonical retry normalization mints evidence");
+            assert!(retire_confirmed_missing(&mut state, &evidence).unwrap());
+            assert!(state.resources().is_empty());
+        } else {
+            assert!(matches!(
+                result,
+                Err(carina_core::provider::HostError::NotFound(_))
+            ));
+            assert_eq!(state.resources().len(), 1);
+        }
+        assert_eq!(provider.read_calls(), 1);
+    }
 }
 
 #[tokio::test]

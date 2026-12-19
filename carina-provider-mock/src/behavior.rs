@@ -135,6 +135,7 @@ pub struct MockBehavior {
     pub resume_mode: ResumeMode,
     pub create_sent: SentAttributes,
     pub create_fail_for: Option<String>,
+    pub read_fail_for: Option<ResourceSelector>,
     pub update_fail_for: Option<ResourceSelector>,
     pub delete_fail_for: Option<ResourceSelector>,
     pub delete_fail_identifier: Option<String>,
@@ -230,6 +231,7 @@ pub fn decode_controls(environment: &carina_core::EnvironmentSnapshot) -> Decode
                 Some(_) | None => SentAttributes::All,
             },
             create_fail_for: text("CREATE_FAIL_FOR"),
+            read_fail_for: text("READ_FAIL_FOR").map(ResourceSelector::parse),
             update_fail_for: text("UPDATE_FAIL_FOR").map(ResourceSelector::parse),
             delete_fail_for: text("DELETE_FAIL_FOR").map(ResourceSelector::parse),
             delete_fail_identifier: text("DELETE_FAIL_IDENTIFIER"),
@@ -283,6 +285,26 @@ fn split_list(value: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn read_fail_for_decodes_exact_and_wildcard_selectors() {
+        assert_eq!(
+            decode_controls(&carina_core::EnvironmentSnapshot::empty())
+                .behavior
+                .read_fail_for,
+            None
+        );
+        for selector in ["*", "test.resource.r", "mock.test.resource.r"] {
+            let values = carina_core::EnvironmentSnapshot::new([(
+                "CARINA_MOCK_READ_FAIL_FOR".to_owned(),
+                selector.into(),
+            )]);
+            assert_eq!(
+                decode_controls(&values).behavior.read_fail_for,
+                Some(ResourceSelector::parse(selector))
+            );
+        }
+    }
 
     #[test]
     fn identifier_suffix_control_is_independent_of_create_mode() {
@@ -403,6 +425,7 @@ mod tests {
                     ["name".to_owned(), "password".to_owned()].into()
                 ),
                 create_fail_for: Some("test.resource.a".to_owned()),
+                read_fail_for: None,
                 update_fail_for: Some(ResourceSelector::Any),
                 delete_fail_for: Some(ResourceSelector::Address("mock.test.resource.a".to_owned())),
                 delete_fail_identifier: Some("old-id".to_owned()),

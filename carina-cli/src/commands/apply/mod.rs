@@ -68,6 +68,9 @@ use crate::commands::shared::lock_heartbeat::{
     HeartbeatOutcome, StateLock, StateLockMode, StateLockPreparation, StateLockRef,
     UnlockedStateLock, with_lock_heartbeat,
 };
+use crate::commands::shared::managed_refresh::{
+    ManagedRefreshRead, MissingStateRetirements, format_missing_removal_reasons,
+};
 use crate::commands::shared::observer::CliObserver;
 use crate::commands::shared::progress::{
     ProgressBackend, ProgressSink, RefreshPhase, emit_newline_on_interrupt, format_duration,
@@ -87,7 +90,7 @@ use crate::error::{
 use crate::plan_summary::PlanChangeSummary;
 use crate::wiring::{
     ProjectedPhase1RefreshInputs, ProviderLoad, ValidatedConfig, get_provider_with_ctx,
-    read_managed_state_with_retry, refresh_loaded_orphan_with_retry,
+    observe_loaded_orphan_with_retry, read_managed_state_with_retry,
 };
 #[cfg(test)]
 use crate::wiring::{ValidatedWiring, WiringContext, read_with_retry};
@@ -2079,6 +2082,7 @@ async fn run_apply_locked_owned(
             // automatic move transfer below so old-address entries are present
             // for the shared resolved-move path to transfer.
             let mut orphans = Orphans::new();
+            let mut missing_retirements = MissingStateRetirements::default();
             // Ids the orphan pass already live-read this run. A for-loop child
             // applied previously is in state but not yet a desired resource at
             // orphan time (expansion is post-refresh); the orphan pass live-reads
@@ -2090,10 +2094,16 @@ async fn run_apply_locked_owned(
             if persisted_state.is_some() {
                 let loaded_orphans = expansion_prelude.loaded_orphans(std::iter::empty());
                 let orphan_results: Vec<
-                    Result<(ResolvedResourceId, carina_core::differ::Orphan), AppError>,
+                    Result<
+                        (
+                            ResolvedResourceId,
+                            ManagedRefreshRead<carina_core::differ::Orphan>,
+                        ),
+                        AppError,
+                    >,
                 > = stream::iter(loaded_orphans)
                     .map(|(id, loaded)| async move {
-                        let refreshed = refresh_loaded_orphan_with_retry(
+                        let refreshed = observe_loaded_orphan_with_retry(
                             provider_ref,
                             loaded,
                             persisted_state,
@@ -2108,7 +2118,9 @@ async fn run_apply_locked_owned(
                     .await;
                 let mut refreshed_orphans = carina_state::LoadedOrphans::default();
                 for result in orphan_results {
-                    let (id, loaded) = result?;
+                    let (id, observed) = result?;
+                    missing_retirements.record(observed.not_found);
+                    let loaded = observed.value;
                     let exists = match loaded.current() {
                         Current::Absent(_state) => false,
                         Current::Present(_present) => true,
@@ -2162,6 +2174,7 @@ async fn run_apply_locked_owned(
                     state_block_claims: &state_block_claims,
                     resolved_state_block_targets: &resolved_state_block_targets,
                     preparation_errors: None,
+                    missing_retirements: Some(&missing_retirements),
                 },
                 crate::wiring::RowRequest::Render(carina_core::detail_rows::DetailLevel::Full),
             )
@@ -2393,6 +2406,10 @@ async fn run_apply_locked_owned(
                 None,
                 &provider,
             )?;
+            print!(
+                "{}",
+                format_missing_removal_reasons(execution_plan.effects(), &managed_current)
+            );
             let moved_hints = crate::moved_hint::detect_moved_block_hints(
                 execution_plan,
                 &managed_current,
@@ -2423,6 +2440,7 @@ async fn run_apply_locked_owned(
             // `ProviderNormalizer`; the same object is passed in both positions
             // so apply re-normalizes with exactly the plan-time normalizer
             // (carina#3060). They must stay the same object.
+            let missing_retirements = missing_retirements.for_effects(execution_plan.effects());
             let observer = observer_factory(color_mode, execution_plan, project_display);
             let provider = Arc::new(provider);
             let state_save_inputs = Arc::new(
@@ -2435,8 +2453,22 @@ async fn run_apply_locked_owned(
                 )?
                 .with_reference_evidence(Some(plan.references().clone()))
                 .with_final_desired(final_desired)
-                .with_name_override_cleanup(name_override_cleanup),
+                .with_name_override_cleanup(name_override_cleanup)
+                .with_missing_retirements(missing_retirements.clone()),
             );
+            if !missing_retirements.is_empty() {
+                if cancel.phase() != carina_core::shutdown::ShutdownPhase::Running {
+                    return Err(AppError::Interrupted);
+                }
+                missing_retirements
+                    .persist(
+                        state_file
+                            .as_mut()
+                            .expect("live retirement came from persisted state"),
+                        &mid_run_writer,
+                    )
+                    .await?;
+            }
             let saver = start_apply_state_saver(
                 state_file.into_file(),
                 mid_run_writer,
@@ -2449,7 +2481,8 @@ async fn run_apply_locked_owned(
             // Remove, Move, and keyed-list release need no provider call.
             // Report them now; every checkpoint's state writeback materializes
             // them from the plan.
-            let state_only_success_count = execute_state_only_effects(color_mode, execution_plan);
+            let state_only_success_count =
+                execute_state_only_effects(color_mode, execution_plan, &missing_retirements);
             let outcome = execute_effects_with_observer(
                 plan.checked(),
                 &pre_resolve_compositions,
@@ -3645,6 +3678,7 @@ async fn run_apply_from_plan_locked_owned(
 
             let validated_plan = validated_plan.verify_provider_instances(provider, apply_target)?;
             let wiring = validated_plan.context();
+            let missing_retirements = validated_plan.confirm_missing_retirements(state_file.as_ref()).await?;
 
             // Drift detection: re-read actual infrastructure state and compare against planned states
             println!(
@@ -3931,6 +3965,7 @@ async fn run_apply_from_plan_locked_owned(
                 &provider,
                 carina_core::detail_rows::DetailComparisons::RecordedEffects,
             )?;
+            print!("{}", format_missing_removal_reasons(plan.effects(), &managed_current));
             let moved_hints = crate::moved_hint::detect_moved_block_hints(
                 plan,
                 &managed_current,
@@ -3979,7 +4014,17 @@ async fn run_apply_from_plan_locked_owned(
                 wiring.schemas().clone(),
                 Some(rehydrated_plan_file.planned_secret_hashes().clone()),
                 provider.as_ref(),
-            )?.with_name_override_cleanup(name_override_cleanup));
+            )?.with_name_override_cleanup(name_override_cleanup)
+                .with_missing_retirements(missing_retirements.clone()));
+            if !missing_retirements.is_empty() {
+                if cancel.phase() != carina_core::shutdown::ShutdownPhase::Running {
+                    return Err(AppError::Interrupted);
+                }
+                missing_retirements.persist(
+                    state_file.as_mut().expect("saved retirement came from persisted state"),
+                    &mid_run_writer,
+                ).await?;
+            }
             let saver =
                 start_apply_state_saver(state_file, mid_run_writer, Arc::clone(&state_save_inputs));
             let publisher = saver.publisher();
@@ -3989,7 +4034,7 @@ async fn run_apply_from_plan_locked_owned(
             // Remove, Move, and keyed-list release need no provider call.
             // Report them now; every checkpoint's state writeback materializes
             // them from the plan.
-            let state_only_success_count = execute_state_only_effects(color_mode, plan);
+            let state_only_success_count = execute_state_only_effects(color_mode, plan, &missing_retirements);
             let outcome = execute_rehydrated_saved_plan(
                 &checked_plan_file,
                 plan_compositions,

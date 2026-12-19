@@ -1,0 +1,540 @@
+use std::{
+    fs,
+    path::PathBuf,
+    process::{Command, Output},
+};
+
+use serde_json::Value;
+use tempfile::TempDir;
+
+#[path = "support/mock_state.rs"]
+mod mock_state;
+
+const REMOVED: &str = "Removed mock.test.resource r from state: resource no longer exists";
+
+struct Scenario {
+    project: TempDir,
+}
+
+impl Scenario {
+    fn new(fixture: &str) -> Self {
+        let scenario = Self {
+            project: tempfile::tempdir().unwrap(),
+        };
+        scenario.configure(fixture);
+        scenario.success(&["init", "."]);
+        scenario.success(&["apply", "--auto-approve", "."]);
+        scenario
+    }
+
+    fn configure(&self, fixture: &str) {
+        let source = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/missing_resource_state")
+            .join(fixture);
+        for file in ["backend.crn", "providers.crn", "main.crn"] {
+            fs::copy(source.join(file), self.project.path().join(file)).unwrap();
+        }
+    }
+
+    fn run(&self, args: &[&str], controls: &[(&str, &str)]) -> Output {
+        Command::new(env!("CARGO_BIN_EXE_carina"))
+            .current_dir(self.project.path())
+            .env("NO_COLOR", "1")
+            .env_remove("CLICOLOR_FORCE")
+            .env(
+                "CARINA_MOCK_STATE_FILE",
+                self.project.path().join("mock-state.json"),
+            )
+            .env(
+                "CARINA_MOCK_DELETE_LOG",
+                self.project.path().join("deletes.log"),
+            )
+            .envs(controls.iter().copied())
+            .args(args)
+            .output()
+            .expect("run carina")
+    }
+
+    fn success(&self, args: &[&str]) -> String {
+        let output = self.run(args, &[]);
+        assert!(output.status.success(), "{args:?}: {}", text(&output));
+        text(&output)
+    }
+
+    fn state_bytes(&self) -> Vec<u8> {
+        fs::read(self.project.path().join("carina.state.json")).unwrap()
+    }
+
+    fn state(&self) -> Value {
+        serde_json::from_slice(&self.state_bytes()).unwrap()
+    }
+
+    fn remove_object(&self, identity: &str) -> (String, Value) {
+        let identifier = mock_state::identifier(self.project.path(), identity);
+        let file = self.project.path().join("mock-state.json");
+        let mut state: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        let object = state["states"]
+            .as_object_mut()
+            .unwrap()
+            .remove(&identifier)
+            .unwrap();
+        fs::write(file, serde_json::to_vec_pretty(&state).unwrap()).unwrap();
+        (identifier, object)
+    }
+
+    fn assert_retired(&self) {
+        assert!(
+            self.state()["resources"].as_array().unwrap().is_empty(),
+            "missing resource state row must be retired: {}",
+            self.state()
+        );
+    }
+
+    fn assert_no_delete(&self) {
+        assert!(
+            !self.project.path().join("deletes.log").exists(),
+            "state-only retirement must not call provider delete"
+        );
+    }
+
+    fn saved_orphan(&self) {
+        self.remove_object("r");
+        self.configure("orphan");
+        self.success(&["plan", "--out", "missing.plan.json", "."]);
+    }
+}
+
+fn text(output: &Output) -> String {
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    )
+}
+
+#[test]
+fn destroy_retires_only_absent_current_row() {
+    for orphan in [false, true] {
+        let s = Scenario::new("single");
+        let serial = s.state()["serial"].as_u64().unwrap();
+        s.remove_object("r");
+        if orphan {
+            s.configure("orphan");
+        }
+        let output = s.success(&["destroy", "--auto-approve", "."]);
+        assert!(
+            output.contains(REMOVED),
+            "destroy must explain retirement: {output}"
+        );
+        s.assert_retired();
+        assert!(s.state()["serial"].as_u64().unwrap() > serial);
+        s.assert_no_delete();
+    }
+}
+
+#[test]
+fn destroy_retires_absent_and_deletes_present() {
+    let s = Scenario::new("mixed");
+    s.remove_object("r");
+    let output = s.success(&["destroy", "--auto-approve", "."]);
+    assert!(
+        output.contains(REMOVED),
+        "destroy must explain retirement: {output}"
+    );
+    s.assert_retired();
+    let deletes = fs::read_to_string(s.project.path().join("deletes.log")).unwrap();
+    assert!(deletes.contains("test.resource.s"), "{deletes}");
+    assert!(!deletes.contains("test.resource.r"), "{deletes}");
+}
+
+#[test]
+fn destroy_read_failure_preserves_absent_row() {
+    let s = Scenario::new("single");
+    s.remove_object("r");
+    let before = s.state_bytes();
+    let output = s.run(
+        &["destroy", "--auto-approve", "."],
+        &[("CARINA_MOCK_READ_FAIL_FOR", "test.resource.r")],
+    );
+    assert!(
+        !output.status.success(),
+        "destroy must fail on read error: {}",
+        text(&output)
+    );
+    assert_eq!(s.state_bytes(), before);
+    s.assert_no_delete();
+}
+
+#[test]
+fn orphan_plan_is_read_only_and_apply_retires() {
+    let s = Scenario::new("single");
+    s.remove_object("r");
+    s.configure("orphan");
+    let before = s.state_bytes();
+    let output = s.run(&["plan", "--detailed-exitcode", "."], &[]);
+    assert_eq!(
+        output.status.code(),
+        Some(2),
+        "orphan plan must show removal: {}",
+        text(&output)
+    );
+    let plan = text(&output);
+    println!("Orphan plan:\n{plan}");
+    assert!(
+        plan.contains("mock.test.resource")
+            && plan.contains("remove from state")
+            && plan.contains("resource no longer exists"),
+        "plan must show address, removal and reason: {plan}"
+    );
+    assert_eq!(
+        s.state_bytes(),
+        before,
+        "plan must preserve state bytes and serial"
+    );
+    let output = s.success(&["apply", "--auto-approve", "."]);
+    assert!(
+        output.contains(REMOVED),
+        "apply must explain retirement: {output}"
+    );
+    s.assert_retired();
+    s.assert_no_delete();
+}
+
+#[test]
+fn orphan_read_failure_preserves_row() {
+    let s = Scenario::new("single");
+    s.remove_object("r");
+    s.configure("orphan");
+    let before = s.state_bytes();
+    for args in [vec!["plan", "."], vec!["apply", "--auto-approve", "."]] {
+        let output = s.run(
+            &args,
+            &[("CARINA_MOCK_READ_FAIL_FOR", "mock.test.resource.r")],
+        );
+        assert!(
+            !output.status.success(),
+            "orphan read failure must fail {args:?}: {}",
+            text(&output)
+        );
+        assert_eq!(s.state_bytes(), before);
+    }
+    s.assert_no_delete();
+}
+
+#[test]
+fn config_present_absent_is_recreated() {
+    let s = Scenario::new("single");
+    let (identifier, _) = s.remove_object("r");
+    let output = s.success(&["apply", "--auto-approve", "."]);
+    assert!(!output.contains(REMOVED), "{output}");
+    assert_eq!(s.state()["resources"].as_array().unwrap().len(), 1);
+    let recreated_identifier = mock_state::identifier(s.project.path(), "r");
+    assert_ne!(
+        recreated_identifier, identifier,
+        "recreation must record the new provider instance"
+    );
+    let store: Value =
+        serde_json::from_slice(&fs::read(s.project.path().join("mock-state.json")).unwrap())
+            .unwrap();
+    assert!(
+        store["states"].get(recreated_identifier).is_some(),
+        "configured resource must be recreated"
+    );
+    assert!(
+        store["states"].get(identifier).is_none(),
+        "the old provider instance remains absent"
+    );
+}
+
+#[test]
+fn retirement_survives_later_create_failure() {
+    let s = Scenario::new("single");
+    s.remove_object("r");
+    s.configure("create_failure");
+    let output = s.run(
+        &["apply", "--auto-approve", "."],
+        &[("CARINA_MOCK_CREATE_FAIL_FOR", "test.resource.bad")],
+    );
+    assert!(
+        !output.status.success(),
+        "injected create must fail: {}",
+        text(&output)
+    );
+    s.assert_retired();
+    assert!(
+        text(&output).contains(REMOVED),
+        "apply must explain retirement: {}",
+        text(&output)
+    );
+    s.assert_no_delete();
+}
+
+#[test]
+fn saved_plan_retires_still_missing_row() {
+    let s = Scenario::new("single");
+    s.saved_orphan();
+    let output = s.success(&["apply", "--auto-approve", "missing.plan.json"]);
+    assert!(
+        output.contains(REMOVED),
+        "saved apply must explain retirement: {output}"
+    );
+    s.assert_retired();
+    s.assert_no_delete();
+}
+
+#[test]
+fn saved_plan_reappeared_resource_is_drift() {
+    let s = Scenario::new("single");
+    let (identifier, object) = s.remove_object("r");
+    s.configure("orphan");
+    s.success(&["plan", "--out", "missing.plan.json", "."]);
+    let file = s.project.path().join("mock-state.json");
+    let mut store: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    store["states"][identifier] = object;
+    fs::write(file, serde_json::to_vec_pretty(&store).unwrap()).unwrap();
+    let before = s.state_bytes();
+    let output = s.run(&["apply", "--auto-approve", "missing.plan.json"], &[]);
+    assert!(
+        !output.status.success(),
+        "saved apply must reject reappeared resource: {}",
+        text(&output)
+    );
+    assert!(
+        text(&output).to_lowercase().contains("drift") || text(&output).contains("replan"),
+        "{}",
+        text(&output)
+    );
+    assert_eq!(s.state_bytes(), before);
+    s.assert_no_delete();
+}
+
+#[test]
+fn saved_plan_read_failure_preserves_row() {
+    let s = Scenario::new("single");
+    s.saved_orphan();
+    let before = s.state_bytes();
+    let output = s.run(
+        &["apply", "--auto-approve", "missing.plan.json"],
+        &[("CARINA_MOCK_READ_FAIL_FOR", "*")],
+    );
+    assert!(
+        !output.status.success(),
+        "saved apply must fail on read error: {}",
+        text(&output)
+    );
+    assert_eq!(s.state_bytes(), before);
+    s.assert_no_delete();
+}
+
+#[test]
+fn synthesized_absence_never_removes_a_row() {
+    let s = Scenario::new("single");
+    s.configure("mixed");
+    let before = s.state_bytes();
+    let plan = s.success(&["plan", "."]);
+    assert!(!plan.contains("remove from state"), "{plan}");
+    assert_eq!(s.state_bytes(), before);
+    let output = s.success(&["apply", "--auto-approve", "."]);
+    assert!(!output.contains(REMOVED), "{output}");
+    assert_eq!(s.state()["resources"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn state_refresh_missing_row_output_stays_identical() {
+    let s = Scenario::new("single");
+    s.remove_object("r");
+    let output = s.success(&["state", "refresh", "."]);
+    assert!(
+        output.contains("mock.test.resource \"r\":\n    - resource no longer exists\n"),
+        "{output}"
+    );
+    assert!(
+        output.contains("State refreshed: 1 resource updated, 0 resources unchanged"),
+        "{output}"
+    );
+    assert!(
+        !output.contains(REMOVED),
+        "state refresh retains its existing output: {output}"
+    );
+    s.assert_retired();
+}
+
+#[test]
+fn cached_plan_and_destroy_do_not_retire_without_a_live_read() {
+    let s = Scenario::new("single");
+    s.remove_object("r");
+    s.configure("orphan");
+    let before = s.state_bytes();
+    let plan = s.success(&["plan", "--refresh=false", "."]);
+    assert!(!plan.contains("remove from state"), "{plan}");
+    assert_eq!(s.state_bytes(), before);
+    let output = s.success(&["destroy", "--refresh=false", "--auto-approve", "."]);
+    assert!(!output.contains(REMOVED), "{output}");
+    s.assert_retired();
+    assert!(
+        s.project.path().join("deletes.log").exists(),
+        "cached destroy retains its provider-delete behavior"
+    );
+}
+
+#[test]
+fn mixed_read_failure_keeps_all_rows_before_mutation() {
+    for args in [
+        vec!["apply", "--auto-approve", "."],
+        vec!["destroy", "--auto-approve", "."],
+        vec!["state", "refresh", "."],
+    ] {
+        let s = Scenario::new("mixed");
+        s.remove_object("r");
+        s.configure("orphan");
+        let before = s.state_bytes();
+        let output = s.run(&args, &[("CARINA_MOCK_READ_FAIL_FOR", "test.resource.s")]);
+        assert!(
+            !output.status.success(),
+            "mixed read failure must fail {args:?}: {}",
+            text(&output)
+        );
+        assert_eq!(
+            s.state_bytes(),
+            before,
+            "a failed refresh phase must not retire other rows"
+        );
+        s.assert_no_delete();
+    }
+}
+
+#[test]
+fn saved_plan_rejects_changed_route_and_unreadable_current() {
+    for route_changed in [true, false] {
+        let s = Scenario::new("single");
+        s.saved_orphan();
+        let mut state = s.state();
+        if route_changed {
+            state["resources"][0]["directives"]["provider_instance"] = Value::from("alias");
+        } else {
+            state["resources"][0]["current"]["kind"] = Value::from("missing_identifier");
+            state["resources"][0]["current"]
+                .as_object_mut()
+                .unwrap()
+                .remove("identifier");
+        }
+        fs::write(
+            s.project.path().join("carina.state.json"),
+            serde_json::to_vec_pretty(&state).unwrap(),
+        )
+        .unwrap();
+        let before = s.state_bytes();
+        let output = s.run(&["apply", "--auto-approve", "missing.plan.json"], &[]);
+        assert!(
+            !output.status.success(),
+            "changed persisted target must require replan: {}",
+            text(&output)
+        );
+        assert!(
+            text(&output).contains("persisted lifecycle or provider route changed"),
+            "{}",
+            text(&output)
+        );
+        assert_eq!(s.state_bytes(), before);
+        s.assert_no_delete();
+    }
+}
+
+#[test]
+fn old_empty_saved_plan_does_not_infer_removal_from_snapshot() {
+    let s = Scenario::new("single");
+    s.saved_orphan();
+    let file = s.project.path().join("missing.plan.json");
+    let mut plan: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    assert_eq!(plan["plan"]["effects"].as_array().unwrap().len(), 1);
+    assert!(
+        plan["plan"]["effects"][0].get("Remove").is_some(),
+        "automatic intent uses existing Remove"
+    );
+    plan["plan"]["effects"] = Value::Array(vec![]);
+    fs::write(file, serde_json::to_vec_pretty(&plan).unwrap()).unwrap();
+    let before = s.state_bytes();
+    let output = s.success(&["apply", "--auto-approve", "missing.plan.json"]);
+    assert!(!output.contains(REMOVED), "{output}");
+    assert_eq!(s.state_bytes(), before);
+    s.assert_no_delete();
+}
+
+#[test]
+fn explicit_removed_is_providerless_and_state_forget_still_refuses() {
+    let s = Scenario::new("single");
+    s.remove_object("r");
+    let before = s.state_bytes();
+    let output = s.run(
+        &[
+            "state",
+            "forget",
+            "mock.test.resource",
+            "r",
+            "--auto-approve",
+            ".",
+        ],
+        &[],
+    );
+    assert!(
+        !output.status.success(),
+        "ordinary applied rows cannot use state forget: {}",
+        text(&output)
+    );
+    assert_eq!(s.state_bytes(), before);
+    s.configure("orphan");
+    fs::write(
+        s.project.path().join("main.crn"),
+        "removed { from = mock.test.resource 'r' }\n",
+    )
+    .unwrap();
+    let output = s.run(
+        &["apply", "--auto-approve", "."],
+        &[("CARINA_MOCK_READ_FAIL_FOR", "*")],
+    );
+    assert!(
+        output.status.success(),
+        "explicit removed must skip provider reads: {}",
+        text(&output)
+    );
+    s.assert_retired();
+    s.assert_no_delete();
+}
+
+#[test]
+fn retained_deferred_loop_child_is_still_configured() {
+    let s = Scenario::new("deferred_seed");
+    let state = s.state();
+    let rows = state["resources"].as_array().unwrap();
+    assert_eq!(
+        rows.len(),
+        2,
+        "seed apply must create the source and its child"
+    );
+    for row in rows {
+        s.remove_object(row["identity"].as_str().unwrap());
+    }
+    s.configure("deferred_unknown");
+    let before = s.state_bytes();
+    let plan = s.success(&["plan", "--out", "deferred.plan.json", "."]);
+    assert!(
+        !plan.contains("remove from state"),
+        "a retained deferred loop can still produce its child: {plan}"
+    );
+    let saved: Value =
+        serde_json::from_slice(&fs::read(s.project.path().join("deferred.plan.json")).unwrap())
+            .unwrap();
+    let effects = saved["plan"]["effects"].as_array().unwrap();
+    assert!(
+        effects
+            .iter()
+            .any(|effect| effect.get("DeferredCreate").is_some()),
+        "fixture must retain an unresolved loop: {saved}"
+    );
+    assert!(
+        !effects.iter().any(|effect| effect.get("Remove").is_some()),
+        "provisional children are not final orphans: {saved}"
+    );
+    assert_eq!(s.state_bytes(), before);
+    s.assert_no_delete();
+}

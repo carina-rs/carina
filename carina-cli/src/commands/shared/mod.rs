@@ -12,6 +12,7 @@ pub(crate) mod effect_execution;
 pub(crate) mod finalize;
 pub(crate) mod incremental_state_saver;
 pub(crate) mod lock_heartbeat;
+pub(crate) mod managed_refresh;
 pub(crate) mod observer;
 pub(crate) mod plan_errors;
 pub(crate) mod progress;

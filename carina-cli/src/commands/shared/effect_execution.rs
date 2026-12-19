@@ -188,9 +188,16 @@ fn format_state_only_effect_line<S>(
 pub(crate) fn execute_state_only_effects<S>(
     color_mode: crate::output_style::ColorMode,
     plan: &carina_core::plan::AdmittedPlan<S>,
+    missing: &super::managed_refresh::MissingStateRetirements,
 ) -> usize {
     let mut completed = 0;
     for effect in plan.effects().iter() {
+        if let Effect::Remove { id } = effect
+            && missing.get(id.as_inner()).is_some()
+        {
+            completed += 1;
+            continue;
+        }
         if let Some(line) = format_state_only_effect_line(color_mode, effect) {
             println!("{}", line);
             completed += 1;

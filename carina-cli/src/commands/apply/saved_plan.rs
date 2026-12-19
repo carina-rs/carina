@@ -1038,6 +1038,76 @@ pub(super) struct InitializedDesiredPlan {
 }
 
 impl InitializedDesiredPlan {
+    /// A saved absent snapshot records removal intent, never read authority.
+    /// Rebuild each target exclusively from the state loaded under the lock.
+    pub(super) async fn confirm_missing_retirements(
+        &self,
+        state_file: Option<&StateFile>,
+    ) -> Result<crate::commands::shared::managed_refresh::MissingStateRetirements, AppError> {
+        use crate::commands::shared::managed_refresh::{
+            ManagedReadPolicy, MissingStateRetirements, read_managed_observation,
+        };
+        let mut missing = MissingStateRetirements::default();
+        let rows = carina_state::PreparedRows::from_state(
+            state_file,
+            &carina_state::ResolvedRemovedClaims::resolve(&[], None),
+        )
+        .refreshable;
+        for effect in self.observation_plan().effects() {
+            let carina_core::effect::Effect::Remove { id } = effect else {
+                continue;
+            };
+            let automatic = self.current_states().iter().any(|entry| {
+                let ReloadedCurrentStateEntry::Managed {
+                    id: saved_id,
+                    current,
+                } = entry;
+                saved_id == id.as_inner() && matches!(current.as_ref(), Current::Absent(_))
+            });
+            if !automatic {
+                continue;
+            }
+            if self
+                .sorted_resources()
+                .iter()
+                .any(|resource| &resource.id == id.as_inner())
+            {
+                return Err(AppError::Validation(format!(
+                    "Saved plan contains an automatic removal for configured resource {}; create a new plan before applying",
+                    id.human(),
+                )));
+            }
+            let Some(state) = state_file else { continue };
+            let Some(row) = state.find_resource(&id.provider, &id.resource_type, id.identity_str())
+            else {
+                continue;
+            };
+            if !row.has_current_instance() {
+                continue;
+            }
+            let target = rows.current(id.as_inner()).and_then(|row| row.read_target()).ok_or_else(|| {
+                AppError::Validation(format!(
+                    "Cannot confirm saved removal for {}: persisted lifecycle or provider route changed; create a new plan before applying",
+                    id.human(),
+                ))
+            })?;
+            let observed = read_managed_observation(
+                self.provider(),
+                &target,
+                state_file,
+                ManagedReadPolicy::Retry,
+            )
+            .await
+            .map_err(AppError::Provider)?;
+            let evidence = observed.not_found.ok_or_else(|| AppError::Validation(format!(
+                "Infrastructure drift detected for {}: the resource exists again; create a new plan before applying",
+                id.human(),
+            )))?;
+            missing.record(Some(evidence));
+        }
+        Ok(missing)
+    }
+
     pub(super) fn observation_plan(&self) -> &carina_core::plan::Plan<SavedModuleSource> {
         self.plan.plan.observation_plan()
     }
