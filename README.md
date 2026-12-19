@@ -35,7 +35,7 @@ The binary will be available at `target/release/carina`.
 
 ### Verifying a release archive
 
-Release archives on the [GitHub Releases page](https://github.com/carina-rs/carina/releases) carry a build provenance attestation and can be checked with the GitHub CLI:
+Release archives on the [GitHub Releases page](https://github.com/carina-rs/carina/releases), starting with v0.22.0, carry a build provenance attestation and can be checked with the GitHub CLI:
 
 ```bash
 gh attestation verify carina-<version>-<platform>.tar.gz -R carina-rs/carina
