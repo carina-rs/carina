@@ -8310,9 +8310,7 @@ pub(super) mod tests {
         let denial = trap
             .downcast_ref::<EgressDenied>()
             .expect("the trap must retain the typed egress denial");
-        // Compare the variant name so this regression also compiles before
-        // the production refusal variant is introduced.
-        assert_eq!(format!("{:?}", denial.reason), "PlainHttpRefused");
+        assert_eq!(denial.reason, DestinationDenied::PlainHttpRefused);
         assert_eq!(denial.destination, "sts.amazonaws.com");
         let rendered = denial.to_string();
         assert!(
