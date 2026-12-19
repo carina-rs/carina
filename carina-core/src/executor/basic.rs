@@ -1811,7 +1811,7 @@ mod assert_known_attribute_tests {
     //! the kind-aware diagnostic added for carina#3334 (upstream_state
     //! binding gets a remediation that is actually actionable, not
     //! `wait`). The end-to-end executor variant lives at
-    //! `executor::tests::test_chained_index_then_field_unresolved_at_apply_fails_with_clear_error`;
+    //! `executor::tests::test_chained_index_then_field_missing_after_create_reports_absence_without_wait_hint`;
     //! these tests cover the deferred-variant matrix without going
     //! through the executor + mock provider scaffolding.
     use super::*;

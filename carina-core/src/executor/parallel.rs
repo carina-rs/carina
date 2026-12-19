@@ -1152,14 +1152,14 @@ pub(super) async fn execute_effects_sequential<
                                     Some(crate::binding_index::BindingValueSource::WaitAlias {
                                         target,
                                         source: _,
-                                    }) => target.as_str().to_string(),
+                                    }) => target.clone(),
                                     Some(
                                         crate::binding_index::BindingValueSource::Managed
                                         | crate::binding_index::BindingValueSource::DataSource
                                         | crate::binding_index::BindingValueSource::Composition
                                         | crate::binding_index::BindingValueSource::Upstream,
                                     )
-                                    | None => wait.target().id().identity_str().to_string(),
+                                    | None => wait.target().id().binding_address(),
                                 };
                             let binding = wait.id().identity_str().to_string();
                             let outcome = super::wait::execute_wait_effect(
@@ -1487,7 +1487,7 @@ pub(super) async fn execute_effects_sequential<
                     match accumulated
                         .result()
                         .bindings
-                        .secret_preserving_wait_snapshot(&binding, &target_binding, &state)
+                        .secret_preserving_wait_snapshot(&target_binding, &state)
                     {
                         Ok((attrs, source)) => {
                             started.succeeded(Some(&state), duration);

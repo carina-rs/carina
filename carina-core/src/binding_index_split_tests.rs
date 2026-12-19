@@ -382,11 +382,24 @@ fn managed_attribute_modes_follow_observations_and_wait_aliases() {
         BindingValueSource::Managed,
         &schemas,
     );
+    let (wait_attributes, wait_source) = applied
+        .secret_preserving_wait_snapshot(&absolute_binding("src"), &state)
+        .unwrap();
+    applied.record_applied(
+        Some("ready"),
+        &wait_attributes,
+        &state,
+        BindingCompleteness::Complete,
+        wait_source,
+        &schemas,
+    );
     crate::validation::deferred_types::with_session_for_test(
         &crate::parser::LoadedProviderContext::empty_for_test(),
         |session| {
-            for (bindings, names) in [(&observed, &["src", "ready"][..]), (&applied, &["src"][..])]
-            {
+            for (bindings, names) in [
+                (&observed, &["src", "ready"][..]),
+                (&applied, &["src", "ready"][..]),
+            ] {
                 for name in names {
                     for (attribute, expected) in [
                         ("comment", ManagedAttributeInputMode::UserSettable),

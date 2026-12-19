@@ -3809,30 +3809,22 @@ impl ResolvedBindings {
     /// as the secret-shape authority. The caller resolves the wait alias to
     /// its target before dispatch, then this lookup happens again at completion
     /// so a just-created or just-updated target supplies the current shape.
-    /// Return its provenance with the snapshot, retaining the wait alias when
-    /// present. A synthetic wait without an alias inherits the target's source.
+    /// Return the wait-to-target provenance even when this is the first
+    /// observation of the wait binding. A wait is never a configurable producer.
     pub(crate) fn secret_preserving_wait_snapshot<P: crate::resource::StateValueLeaf>(
         &self,
-        wait_binding: &str,
-        target_binding: &str,
+        target_binding: &AbsoluteBindingAddress,
         state: &State<P>,
     ) -> Result<(SecretPreservingAttributes, BindingValueSource), String> {
-        let target = self.by_name.get(target_binding).ok_or_else(|| {
+        let target = self.by_name.get(target_binding.as_str()).ok_or_else(|| {
             format!("wait target binding `{target_binding}` is unavailable after completion")
         })?;
-        let source = match self.source(wait_binding) {
-            Some(source @ BindingValueSource::WaitAlias { .. }) => source,
-            Some(
-                BindingValueSource::Managed
-                | BindingValueSource::DataSource
-                | BindingValueSource::Composition
-                | BindingValueSource::Upstream,
-            )
-            | None => &target.source,
-        };
         Ok((
             SecretPreservingAttributes::from_provider_values(&target.attributes, &state.attributes),
-            source.clone(),
+            BindingValueSource::WaitAlias {
+                target: target_binding.clone(),
+                source: Box::new(target.source.clone()),
+            },
         ))
     }
 
@@ -5834,24 +5826,22 @@ mod resolved_bindings_tests {
                     source.clone(),
                     BindingCompleteness::Complete,
                 );
-                let expected = if alias_present {
+                if alias_present {
                     bindings.layer_wait_aliases(&[WaitAliasSpec {
                         binding: absolute_binding("ready"),
                         target: absolute_binding("target"),
                     }]);
-                    BindingValueSource::WaitAlias {
-                        target: absolute_binding("target"),
-                        source: Box::new(source.clone()),
-                    }
-                } else {
-                    source.clone()
+                }
+                let expected = BindingValueSource::WaitAlias {
+                    target: absolute_binding("target"),
+                    source: Box::new(source.clone()),
                 };
                 let state = State::existing(
                     ResourceId::with_identity("test.resource", "target"),
                     HashMap::<String, Value>::new(),
                 );
                 let (attributes, observed_source) = bindings
-                    .secret_preserving_wait_snapshot("ready", "target", &state)
+                    .secret_preserving_wait_snapshot(&absolute_binding("target"), &state)
                     .unwrap();
                 assert_eq!(observed_source, expected);
                 bindings.record_applied(
@@ -6920,7 +6910,7 @@ let item = mock.Widget { name = "local" comment = secret(value) }
             "item.l[1] must keep its original public secrecy"
         );
         let (waiting, source) = bindings
-            .secret_preserving_wait_snapshot("item", "item", &state)
+            .secret_preserving_wait_snapshot(&absolute_binding("item"), &state)
             .unwrap();
         bindings.record_applied(
             Some("item"),
@@ -6968,9 +6958,15 @@ let item = mock.Widget { name = "local" comment = secret(value) }
             )]),
         );
         let (snapshot, source) = bindings
-            .secret_preserving_wait_snapshot("item", "item", &state)
+            .secret_preserving_wait_snapshot(&absolute_binding("item"), &state)
             .unwrap();
-        assert_eq!(source, BindingValueSource::Managed);
+        assert_eq!(
+            source,
+            BindingValueSource::WaitAlias {
+                target: absolute_binding("item"),
+                source: Box::new(BindingValueSource::Managed),
+            }
+        );
         let crate::resource::Value::Concrete(crate::resource::ConcreteValue::List(values)) =
             &snapshot.values()["l"]
         else {

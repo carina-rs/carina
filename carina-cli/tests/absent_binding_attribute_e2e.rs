@@ -810,6 +810,40 @@ fn absent_binding_does_not_block_destroy_or_state_refresh() {
 }
 
 #[test]
+fn absent_binding_wait_observation_names_waited_resource_at_apply() {
+    for saved in [false, true] {
+        let scenario = Scenario::new();
+        fs::write(
+            scenario.project.join("main.crn"),
+            "let src = mock.test.resource { name = \"src\" }\n\
+             let ready = wait src { until = src.name == \"src\" }\n\
+             mock.test.resource { name = \"dst\" comment = ready.comment }\n",
+        )
+        .unwrap();
+        scenario.init();
+        let apply = if saved {
+            assert_success(
+                "new source and wait saved plan",
+                &scenario.run(&["plan", ".", "--out", "saved-plan.json"]),
+            );
+            scenario.run(&["apply", "saved-plan.json", "--auto-approve"])
+        } else {
+            assert_success("new source and wait plan", &scenario.run(&["plan", "."]));
+            scenario.apply()
+        };
+
+        assert_absent_attribute_reference_error(&apply, false, "ready.comment");
+        let text = output_text(&apply);
+        assert!(
+            text.contains("attribute that `src` does not have"),
+            "{text}"
+        );
+        assert!(!text.contains("Set `comment` on `ready`"), "{text}");
+        assert!(!text.contains("add a `wait`"), "{text}");
+    }
+}
+
+#[test]
 fn absent_binding_wait_alias_preserves_managed_source() {
     for initial_comment in [Some(true), Some(false), None] {
         let scenario = Scenario::new();
