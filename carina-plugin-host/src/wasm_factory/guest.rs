@@ -6850,13 +6850,13 @@ pub(super) mod tests {
             );
             hooks.stderr = stderr;
             let request = hyper::Request::builder()
-                .uri(format!("http://service.amazonaws.com/{SECRET}/public"))
+                .uri(format!("https://service.amazonaws.com/{SECRET}/public"))
                 .body(empty_outgoing_body())
                 .unwrap();
             let mut response = wasmtime_wasi_http::p2::WasiHttpHooks::send_request(
                 &mut hooks,
                 request,
-                test_outgoing_request_config(false),
+                test_outgoing_request_config(true),
             )
             .unwrap();
             response.ready().await;
@@ -8200,10 +8200,87 @@ pub(super) mod tests {
         ));
     }
 
-    #[tokio::test]
-    async fn production_plain_http_is_denied_before_tcp_connect() {
-        use wasmtime_wasi::p2::Pollable;
+    #[test]
+    fn plain_http_is_refused_before_dns_resolution() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        for test_route in [
+            None,
+            Some(HttpTestRoute::new(
+                "service.amazonaws.com".to_string(),
+                "192.0.2.1:80".parse().unwrap(),
+            )),
+            Some(HttpTestRoute::new(
+                "other.amazonaws.com".to_string(),
+                "127.0.0.1:80".parse().unwrap(),
+            )),
+            Some(HttpTestRoute::new(
+                "service.amazonaws.com".to_string(),
+                "127.0.0.1:81".parse().unwrap(),
+            )),
+        ] {
+            let mut hooks = AllowListHttpHooks::with_resolver(
+                local_provider_label("mock_http"),
+                amazonaws_network(),
+                Arc::new(CountingResolver {
+                    calls: Arc::clone(&calls),
+                }),
+            );
+            hooks.test_route = test_route;
+            let request = hyper::Request::builder()
+                .uri("http://service.amazonaws.com/")
+                .body(empty_outgoing_body())
+                .unwrap();
 
+            let error = wasmtime_wasi_http::p2::WasiHttpHooks::send_request(
+                &mut hooks,
+                request,
+                test_outgoing_request_config(false),
+            )
+            .expect_err("plain HTTP must be refused synchronously before spawning a request");
+            let trap = error
+                .downcast()
+                .expect_err("plain HTTP refusal must trap instead of returning an ErrorCode");
+            let denial = trap
+                .downcast_ref::<EgressDenied>()
+                .expect("the trap must retain the typed egress denial");
+            assert_eq!(denial.reason, DestinationDenied::PlainHttpRefused);
+            assert_eq!(denial.destination, "service.amazonaws.com");
+            assert_eq!(calls.load(Ordering::Relaxed), 0);
+        }
+    }
+
+    #[test]
+    fn plain_http_with_failing_dns_still_gets_plain_http_refused() {
+        let mut hooks = AllowListHttpHooks::with_resolver(
+            local_provider_label("mock_http"),
+            amazonaws_network(),
+            Arc::new(StubResolver {
+                addresses: HashMap::new(),
+            }),
+        );
+        let request = hyper::Request::builder()
+            .uri("http://service.amazonaws.com/")
+            .body(empty_outgoing_body())
+            .unwrap();
+
+        let error = wasmtime_wasi_http::p2::WasiHttpHooks::send_request(
+            &mut hooks,
+            request,
+            test_outgoing_request_config(false),
+        )
+        .expect_err("an unresolvable plain HTTP host must still be refused synchronously");
+        let trap = error
+            .downcast()
+            .expect_err("plain HTTP refusal must trap instead of returning a DNS ErrorCode");
+        let denial = trap
+            .downcast_ref::<EgressDenied>()
+            .expect("the trap must retain the typed egress denial");
+        assert_eq!(denial.reason, DestinationDenied::PlainHttpRefused);
+        assert_eq!(denial.destination, "service.amazonaws.com");
+    }
+
+    #[test]
+    fn production_plain_http_is_denied_before_tcp_connect() {
         let mut hooks = AllowListHttpHooks::with_resolver(
             local_provider_label("mock_http"),
             amazonaws_network(),
@@ -8224,12 +8301,11 @@ pub(super) mod tests {
             ..test_outgoing_request_config(false)
         };
 
-        let mut response =
+        let error =
             wasmtime_wasi_http::p2::WasiHttpHooks::send_request(&mut hooks, request, config)
-                .expect("the consented host should reach the spawned resolver task");
-        response.ready().await;
-        let trap = response
-            .unwrap_ready()
+                .expect_err("plain HTTP must be refused before spawning a request");
+        let trap = error
+            .downcast()
             .expect_err("plain HTTP must trap before TCP connect, not return a transport error");
         let denial = trap
             .downcast_ref::<EgressDenied>()
@@ -8317,6 +8393,44 @@ pub(super) mod tests {
         assert!(trap.downcast_ref::<EgressDenied>().is_some());
     }
 
+    #[tokio::test]
+    async fn https_test_route_does_not_bypass_address_vetting() {
+        use wasmtime_wasi::p2::Pollable;
+
+        let destination = SocketAddr::from((Ipv4Addr::LOCALHOST, 4443));
+        let mut hooks = AllowListHttpHooks::with_test_route(
+            local_provider_label("mock_http"),
+            amazonaws_network(),
+            Some(HttpTestRoute::new(
+                "service.amazonaws.com".to_string(),
+                destination,
+            )),
+        );
+        let request = hyper::Request::builder()
+            .uri("https://service.amazonaws.com:4443/")
+            .body(empty_outgoing_body())
+            .unwrap();
+
+        let mut response = wasmtime_wasi_http::p2::WasiHttpHooks::send_request(
+            &mut hooks,
+            request,
+            test_outgoing_request_config(true),
+        )
+        .expect("the consented TLS host should reach address vetting");
+        response.ready().await;
+        let trap = response
+            .unwrap_ready()
+            .expect_err("TLS test routes must not bypass production address vetting");
+        let denial = trap
+            .downcast_ref::<EgressDenied>()
+            .expect("the task trap must retain the typed egress denial");
+        assert_eq!(
+            denial.reason,
+            DestinationDenied::LoopbackAddressDenied(destination.ip())
+        );
+        assert_eq!(denial.destination, "service.amazonaws.com");
+    }
+
     #[tokio::test(start_paused = true)]
     async fn dns_resolution_respects_connect_timeout() {
         use wasmtime_wasi::p2::Pollable;
@@ -8328,12 +8442,12 @@ pub(super) mod tests {
             Arc::new(NeverResolver),
         );
         let request = hyper::Request::builder()
-            .uri("http://service.amazonaws.com/")
+            .uri("https://service.amazonaws.com/")
             .body(empty_outgoing_body())
             .unwrap();
         let config = wasmtime_wasi_http::p2::types::OutgoingRequestConfig {
             connect_timeout: std::time::Duration::from_millis(10),
-            ..test_outgoing_request_config(false)
+            ..test_outgoing_request_config(true)
         };
 
         let mut response =
@@ -8365,10 +8479,10 @@ pub(super) mod tests {
             }),
         );
         let request = hyper::Request::builder()
-            .uri("http://service.amazonaws.com/")
+            .uri("https://service.amazonaws.com/")
             .body(empty_outgoing_body())
             .unwrap();
-        let config = test_outgoing_request_config(false);
+        let config = test_outgoing_request_config(true);
 
         let mut response =
             wasmtime_wasi_http::p2::WasiHttpHooks::send_request(&mut hooks, request, config)
@@ -8394,14 +8508,14 @@ pub(super) mod tests {
             }),
         );
         let request = hyper::Request::builder()
-            .uri("http://service.amazonaws.com/")
+            .uri("https://service.amazonaws.com/")
             .body(empty_outgoing_body())
             .unwrap();
 
         let mut response = wasmtime_wasi_http::p2::WasiHttpHooks::send_request(
             &mut hooks,
             request,
-            test_outgoing_request_config(false),
+            test_outgoing_request_config(true),
         )
         .expect("an allow-listed hostname should reach resolution");
         response.ready().await;

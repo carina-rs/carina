@@ -4,6 +4,7 @@ mod diagnostics;
 pub use diagnostics::SchemaDecodeError;
 pub use diagnostics::{MetadataDiagnostic, MetadataLoadDiagnostic};
 use guest::{guest_stderr, guest_store};
+use requested_transport::{RequestedTransport, TlsRequested};
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
@@ -1173,12 +1174,35 @@ struct VettedDestination {
     rest: Vec<SocketAddr>,
 }
 
-impl VettedDestination {
-    fn into_transport(self, use_tls: bool) -> Result<VettedTransport, (DestinationDenied, String)> {
-        if use_tls {
-            Ok(VettedTransport::Tls(self))
-        } else {
-            Err((DestinationDenied::PlainHttpRefused, self.host))
+mod requested_transport {
+    #[cfg(any(test, feature = "test-utils"))]
+    use super::{HttpTestDestination, ResolvedAddresses};
+
+    /// Proof that the synchronous transport check accepted a TLS request.
+    /// The private field prevents construction outside this module.
+    pub(super) struct TlsRequested {
+        _private: (),
+    }
+
+    pub(super) enum RequestedTransport {
+        Tls(TlsRequested),
+        #[cfg(any(test, feature = "test-utils"))]
+        PlainHttpTestRoute(HttpTestDestination),
+    }
+
+    impl RequestedTransport {
+        pub(super) fn check(
+            use_tls: bool,
+            #[cfg(any(test, feature = "test-utils"))] test_resolution: Option<&ResolvedAddresses>,
+        ) -> Option<Self> {
+            if use_tls {
+                return Some(Self::Tls(TlsRequested { _private: () }));
+            }
+            #[cfg(any(test, feature = "test-utils"))]
+            if let Some(ResolvedAddresses::HttpTestRoute(destination)) = test_resolution {
+                return Some(Self::PlainHttpTestRoute(*destination));
+            }
+            None
         }
     }
 }
@@ -1187,7 +1211,10 @@ impl VettedDestination {
 /// construct only TLS; the test-only plaintext variant requires a loopback
 /// `HttpTestDestination` rather than a production-vetted destination.
 enum VettedTransport {
-    Tls(VettedDestination),
+    Tls {
+        destination: VettedDestination,
+        _requested: TlsRequested,
+    },
     #[cfg(any(test, feature = "test-utils"))]
     PlainHttpTestRoute(HttpTestDestination),
 }
@@ -1196,7 +1223,8 @@ enum VettedTransport {
 ///
 /// Its configured variant and constructors exist only with `test` or
 /// `test-utils`. Only loopback destinations authorize plaintext; other route
-/// destinations still undergo production address vetting and require TLS.
+/// destinations can supply deterministic TLS resolution answers, which still
+/// undergo production address vetting.
 /// Keeping routes on the factory prevents parallel tests from changing one
 /// another's outbound policy.
 #[derive(Clone, Debug)]
@@ -1243,15 +1271,12 @@ impl HttpTestRoute {
             Self::Configured {
                 host: route_host,
                 destination,
-            } if !use_tls
-                && route_host.eq_ignore_ascii_case(host)
-                && destination.port() == port =>
-            {
-                Some(match HttpTestDestination::loopback(*destination) {
-                    Some(destination) => ResolvedAddresses::HttpTestRoute(destination),
-                    None => ResolvedAddresses::Standard(vec![*destination]),
-                })
-            }
+            } if route_host.eq_ignore_ascii_case(host) && destination.port() == port => Some(
+                match (use_tls, HttpTestDestination::loopback(*destination)) {
+                    (false, Some(destination)) => ResolvedAddresses::HttpTestRoute(destination),
+                    _ => ResolvedAddresses::Standard(vec![*destination]),
+                },
+            ),
             Self::Configured {
                 host: _,
                 destination: _,
@@ -1260,9 +1285,9 @@ impl HttpTestRoute {
     }
 }
 
+#[cfg(any(test, feature = "test-utils"))]
 enum ResolvedAddresses {
     Standard(Vec<SocketAddr>),
-    #[cfg(any(test, feature = "test-utils"))]
     HttpTestRoute(HttpTestDestination),
 }
 
@@ -1515,10 +1540,6 @@ impl wasmtime_wasi_http::p2::WasiHttpHooks for AllowListHttpHooks {
                 return Err(ErrorCode::HttpRequestUriInvalid.into());
             }
         };
-        let port = request
-            .uri()
-            .port_u16()
-            .unwrap_or(if config.use_tls { 443 } else { 80 });
         let allowed_host = check_host(&self.network, host).map_err(|reason| {
             wasmtime_wasi_http::p2::HttpError::trap(EgressDenied::new(
                 Arc::clone(&self.label),
@@ -1526,11 +1547,27 @@ impl wasmtime_wasi_http::p2::WasiHttpHooks for AllowListHttpHooks {
                 reason,
             ))
         })?;
+        let port = request
+            .uri()
+            .port_u16()
+            .unwrap_or(if config.use_tls { 443 } else { 80 });
         #[cfg(any(test, feature = "test-utils"))]
         let test_resolution = self
             .test_route
             .as_ref()
             .and_then(|route| route.resolution_for(host, port, config.use_tls));
+        let requested_transport = RequestedTransport::check(
+            config.use_tls,
+            #[cfg(any(test, feature = "test-utils"))]
+            test_resolution.as_ref(),
+        )
+        .ok_or_else(|| {
+            wasmtime_wasi_http::p2::HttpError::trap(EgressDenied::new(
+                Arc::clone(&self.label),
+                host.to_string(),
+                DestinationDenied::PlainHttpRefused,
+            ))
+        })?;
         let label = Arc::clone(&self.label);
         let resolver = Arc::clone(&self.resolver);
         let stderr = self.stderr.clone();
@@ -1549,39 +1586,47 @@ impl wasmtime_wasi_http::p2::WasiHttpHooks for AllowListHttpHooks {
         let handle = wasmtime_wasi::runtime::spawn(async move {
             let handler_start = std::time::Instant::now();
             let trace = trace_state.is_some();
-            let resolved = async {
-                #[cfg(any(test, feature = "test-utils"))]
-                if let Some(resolution) = test_resolution {
-                    return Ok::<_, ErrorCode>(resolution);
-                }
+            let transport = match requested_transport {
+                RequestedTransport::Tls(tls_requested) => {
+                    let resolved = async {
+                        #[cfg(any(test, feature = "test-utils"))]
+                        if let Some(ResolvedAddresses::Standard(addresses)) = test_resolution {
+                            return Ok::<_, ErrorCode>(addresses);
+                        }
 
-                let host = &allowed_host.host;
-                let addresses = tokio::time::timeout(
-                    config.connect_timeout.min(HTTP_API_REQUEST_TIMEOUT),
-                    resolver.resolve(host.clone(), port),
-                )
-                .await
-                .map_err(|_| {
-                    log::warn!("{}", http_resolution_warning(host, None));
-                    ErrorCode::ConnectionTimeout
-                })?
-                .map_err(|error| {
-                    log::warn!("{}", http_resolution_warning(host, Some(&error)));
-                    dns_error_code()
-                })?;
-                Ok::<_, ErrorCode>(ResolvedAddresses::Standard(addresses))
-            }
-            .await;
-            let transport = match resolved {
-                Err(error) => Ok(Err(error)),
-                Ok(ResolvedAddresses::Standard(resolved)) => match resolved.split_first() {
-                    None => Ok(Err(dns_error_code())),
-                    Some((first, rest)) => vet_resolved_destination(allowed_host, *first, rest)
-                        .and_then(|destination| destination.into_transport(config.use_tls))
-                        .map(Ok),
-                },
+                        let host = &allowed_host.host;
+                        tokio::time::timeout(
+                            config.connect_timeout.min(HTTP_API_REQUEST_TIMEOUT),
+                            resolver.resolve(host.clone(), port),
+                        )
+                        .await
+                        .map_err(|_| {
+                            log::warn!("{}", http_resolution_warning(host, None));
+                            ErrorCode::ConnectionTimeout
+                        })?
+                        .map_err(|error| {
+                            log::warn!("{}", http_resolution_warning(host, Some(&error)));
+                            dns_error_code()
+                        })
+                    }
+                    .await;
+                    match resolved {
+                        Err(error) => Ok(Err(error)),
+                        Ok(resolved) => match resolved.split_first() {
+                            None => Ok(Err(dns_error_code())),
+                            Some((first, rest)) => {
+                                vet_resolved_destination(allowed_host, *first, rest)
+                                    .map(|destination| VettedTransport::Tls {
+                                        destination,
+                                        _requested: tls_requested,
+                                    })
+                                    .map(Ok)
+                            }
+                        },
+                    }
+                }
                 #[cfg(any(test, feature = "test-utils"))]
-                Ok(ResolvedAddresses::HttpTestRoute(destination)) => {
+                RequestedTransport::PlainHttpTestRoute(destination) => {
                     Ok(Ok(VettedTransport::PlainHttpTestRoute(destination)))
                 }
             };
@@ -1715,7 +1760,7 @@ async fn send_request_handler(
     });
 
     let (first, rest): (_, &[SocketAddr]) = match &transport {
-        VettedTransport::Tls(destination) => (destination.first, &destination.rest),
+        VettedTransport::Tls { destination, .. } => (destination.first, &destination.rest),
         #[cfg(any(test, feature = "test-utils"))]
         VettedTransport::PlainHttpTestRoute(destination) => (destination.address(), &[]),
     };
@@ -1738,7 +1783,10 @@ async fn send_request_handler(
     let tcp_connect_ms = ms(phase_start);
 
     let (mut sender, worker, tls_handshake_ms, http_handshake_ms) = match transport {
-        VettedTransport::Tls(VettedDestination { host, .. }) => {
+        VettedTransport::Tls {
+            destination: VettedDestination { host, .. },
+            ..
+        } => {
             use rustls::pki_types::ServerName;
 
             let root_cert_store = rustls::RootCertStore {

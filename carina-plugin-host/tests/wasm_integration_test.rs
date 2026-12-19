@@ -1688,7 +1688,7 @@ async fn post_resolution_metadata_denial_traps_and_poisons_the_provider_instance
     );
     let resource = http_send_phase_resource(
         "wasi-http-resolved-metadata-denied",
-        "http://resolved-metadata.invalid/latest/api/token",
+        "https://resolved-metadata.invalid:80/latest/api/token",
         "PUT",
         "",
     );
