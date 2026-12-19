@@ -67,7 +67,7 @@ After upgrading Carina, the first `carina init` may therefore download remote pr
 
 Commit the lock file; `carina init --upgrade` re-resolves versions from the constraints, and `carina init --locked` fails if the lock does not cover every provider (for CI). `validate`, `plan`, and `apply` do not download anything — they fail with `Run carina init` if a provider is missing. A remote provider whose verified signer belongs to the `carina-rs` organization receives egress and credential consent without a prompt only when the exact bytes match this user's trust record. A `carina-providers.lock` file or `.carina/` directory shipped in a repository cannot create that record. Without the record, the provider needs explicit consent like any other source. If the record exists but is unreadable or malformed, Carina fails before running the provider, reports that the verification record is unusable, and tells you to run `carina init`.
 
-In CI, run `carina init` in the job or persist `~/.carina/trust/` together with `.carina/`; set `CARINA_TRUST_RECORD_DIR` when the CI cache uses another location. Provider credentials are covered in [AWS Credentials](/guides/aws-credentials/).
+In CI, run `carina init` in the job or persist `~/.carina/trust/` together with `.carina/`; set `CARINA_TRUST_RECORD_DIR` when the CI cache uses another location. Provider credentials are covered in [AWS Credentials](/guides/aws-credentials/), and what a provider can and cannot do once installed in [Provider Sandbox](/guides/provider-sandbox/).
 
 `source` takes one of three forms:
 
