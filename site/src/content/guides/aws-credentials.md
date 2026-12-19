@@ -105,7 +105,7 @@ carina init --accept-credentials file:///abs/path/carina-provider-aws.wasm \
   --accept-egress file:///abs/path/carina-provider-aws.wasm
 ```
 
-A local build also needs [egress consent](/reference/cli/init/#provider-egress-consent) for the AWS host names it declares. See [Provider credential consent](/reference/cli/init/#provider-credential-consent) for what the lock records and when consent must be renewed.
+A local build also needs [egress consent](/reference/cli/init/#provider-egress-consent) for the AWS host names it declares. A provider can use the keys it receives for anything they allow while it runs; see [Provider Sandbox](/guides/provider-sandbox/) for what the sandbox does and does not limit. See [Provider credential consent](/reference/cli/init/#provider-credential-consent) for what the lock records and when consent must be renewed.
 
 To read keys from other variable names, set the provider's credential attributes with `env(...)`. An authored name replaces the default list for that attribute and needs no additional consent:
 
