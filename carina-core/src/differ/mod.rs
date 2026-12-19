@@ -33,7 +33,7 @@ use crate::schema::{
 #[doc(hidden)]
 pub use plan::create_plan_for_test;
 pub use plan::{
-    CascadeDependents, CascadeSource, DeferredCreateTargets, PendingCascadePlan, PendingWaitPlan,
+    CascadeDependents, CascadeSource, DeferredCreateTargets, PendingCascadePlan,
     ResolvedDeferredCreateTargets, block_deletes_on_prior_consumer_updates, create_plan,
     create_plan_with_cascades,
 };

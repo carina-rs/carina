@@ -143,7 +143,11 @@ fn fixture_write_authority(
         .check_inputs(schemas, &HashMap::new())
         .expect("fixture plan admission");
     let scheduled = checked.schedule(&HashMap::new());
-    let dependencies = build_scheduler_deps(&scheduled, std::iter::empty());
+    let dependencies = build_scheduler_deps(
+        &scheduled,
+        std::iter::empty(),
+        &crate::effect::deps::ApplyGraphInputs::before_reads(),
+    );
     assert!(dependencies.unresolved.is_empty());
     let failures = FailureView::new(scheduled.effects(), &dependencies.deps_of, &HashSet::new());
     let ready = release_ready_effect(&scheduled, 0, &HashSet::new(), &failures)
@@ -436,7 +440,11 @@ pub(crate) fn release_basic_for_test<S: Clone>(
     index: usize,
     completed: &HashSet<usize>,
 ) -> Option<ScheduledBasicEffect<S>> {
-    let dependencies = build_scheduler_deps(scheduled, std::iter::empty());
+    let dependencies = build_scheduler_deps(
+        scheduled,
+        std::iter::empty(),
+        &crate::effect::deps::ApplyGraphInputs::before_reads(),
+    );
     let failures = FailureView::new(scheduled.effects(), &dependencies.deps_of, &HashSet::new());
     release_ready_effect(scheduled, index, completed, &failures)?
         .ok()?
@@ -576,11 +584,12 @@ impl PreparationNodes {
         effects: &[Effect<S>],
         admitted: &crate::replacement::AdmittedReplacementEffects<S>,
         origins: impl IntoIterator<Item = &'a ResolvedResourceId>,
+        apply_inputs: &crate::effect::deps::ApplyGraphInputs,
     ) -> SchedulerDeps {
         let SchedulerDeps {
             deps_of,
             mut unresolved,
-        } = build_scheduler_deps(admitted, origins);
+        } = build_scheduler_deps(admitted, origins, apply_inputs);
         let mut deps = deps_of
             .into_iter()
             .map(|(index, dependencies)| {
@@ -686,11 +695,13 @@ pub(super) fn failure_display_name<S>(effect: &Effect<S>) -> Option<String> {
 pub(super) fn build_scheduler_deps<'a, S: Clone>(
     admitted: &crate::replacement::AdmittedReplacementEffects<S>,
     unresolved_resources: impl IntoIterator<Item = &'a ResolvedResourceId>,
+    apply_inputs: &crate::effect::deps::ApplyGraphInputs,
 ) -> SchedulerDeps {
-    let (analysis, unresolved) = match admitted.dependency_analysis(unresolved_resources) {
-        Ok(analysis) => (analysis, Vec::new()),
-        Err(failure) => failure.into_parts(),
-    };
+    let (analysis, unresolved) =
+        match admitted.dependency_analysis(unresolved_resources, apply_inputs) {
+            Ok(analysis) => (analysis, Vec::new()),
+            Err(failure) => failure.into_parts(),
+        };
     let deps_of = analysis.into_deps_of();
     SchedulerDeps {
         deps_of,

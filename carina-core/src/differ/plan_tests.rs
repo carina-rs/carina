@@ -5116,8 +5116,106 @@ fn wait_emitted_when_only_reader_is_a_data_source_read() {
         )),
         "a data-source Read must retain its required Wait effect",
     );
-    plan.dependency_analysis(std::iter::empty())
+    plan.dependency_analysis_for_test(std::iter::empty())
         .expect("a wait read only by a data source must have no unresolved required dependency");
+}
+
+#[test]
+fn wait_omitted_when_only_reader_completed_during_plan() {
+    use crate::data_source_value::{DataSourceValue, DataSourceValues};
+
+    let schemas = string_wait_schemas("mock");
+    let context = crate::parser::ProviderContext::new(crate::EnvironmentSnapshot::empty());
+    let parsed = crate::parser::parse(
+        r#"let cert = mock.acm.Certificate { status = "ready"  domain_name = "example.test" }
+let cert_issued = wait cert { until = cert.status == "notyet" }
+let lookup = read mock.iam.Roles { name_regex = cert_issued.domain_name }
+"#,
+        &context,
+    )
+    .unwrap()
+    .into_expanded(&schemas, &context)
+    .unwrap();
+    let graph = crate::resolved_graph::resolve_expanded_graph(parsed.clone().into()).unwrap();
+    let managed = parsed
+        .resources
+        .iter()
+        .cloned()
+        .map(|resource| graph.resolve_resource(resource, &schemas))
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    let sources = parsed
+        .data_sources
+        .iter()
+        .cloned()
+        .map(|source| graph.resolve_data_source(source))
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    let waits = parsed
+        .wait_bindings
+        .iter()
+        .map(|wait| graph.resolve_wait_binding(wait))
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    let values = DataSourceValues::from_data_sources(&parsed.data_sources, |source| {
+        DataSourceValue::read(crate::resource::SnapshotState::existing(
+            source.id.clone(),
+            [],
+        ))
+    });
+    let (schemas, provider) = crate::provider::comparison_fixture_for_test(
+        &schemas,
+        managed.iter().map(|resource| &resource.id),
+    );
+    let cert = &parsed.resources[0];
+    let state = existing_state(
+        cert.id.clone(),
+        cert.attributes
+            .iter()
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect(),
+    );
+    let current = crate::resource::into_plan_input_current_map_from_states(
+        HashMap::from([(cert.id.clone(), state)]),
+        &schemas,
+        &[],
+    );
+    let desired = crate::resource::plan_input_desired_resources(&managed, &schemas);
+    let cascade_sources = CascadeSource::collect_for_test(&managed);
+    let plan = create_plan_with_cascades(
+        &desired,
+        CascadeDependents::new(
+            &cascade_sources,
+            ResolvedDeferredCreateTargets::default(),
+            &values,
+        ),
+        &sources,
+        &provider,
+        PlanPriorStates::new(&current, &Orphans::new()),
+        &HashMap::new(),
+        &schemas,
+        &empty_lifted_saved_attrs(),
+        &HashMap::new(),
+        &waits,
+        &HashSet::new(),
+        &crate::references::prepare_empty_for_tests(),
+    )
+    .unwrap()
+    .finish(std::iter::empty(), |_| {});
+
+    assert!(!plan.has_errors(), "{plan:?}");
+    assert!(
+        plan.effects()
+            .iter()
+            .any(|effect| matches!(effect, Effect::Read { .. }))
+    );
+    assert!(
+        !plan.effects().iter().any(Effect::is_wait),
+        "a read completed during plan must not retain its Wait effect",
+    );
+    assert!(plan.satisfied_waits().is_empty());
+    plan.dependency_analysis(std::iter::empty(), &values.apply_graph_inputs())
+        .expect("an ordering-only completed read must not require an omitted wait");
 }
 
 #[test]
@@ -6110,7 +6208,7 @@ fn wait_satisfaction_recorded_for_replaced_consumer_and_unchanged_target() {
         crate::resolved_graph::wait_scheduler_id(&absolute_binding("ready")).as_resolved()
     );
     let target = resolved_id(&ResourceId::with_identity("test", "r"));
-    plan.dependency_analysis([&target]).unwrap();
+    plan.dependency_analysis_for_test([&target]).unwrap();
 }
 
 #[test]
@@ -6120,7 +6218,7 @@ fn wait_emitted_for_replaced_target_and_consumer_despite_satisfied_cached_state(
     assert!(plan.effects().iter().any(Effect::is_wait), "{plan:?}");
     assert!(plan.satisfied_waits().is_empty());
     let deps = plan
-        .dependency_analysis(std::iter::empty())
+        .dependency_analysis_for_test(std::iter::empty())
         .unwrap()
         .into_deps_of();
     let target = plan

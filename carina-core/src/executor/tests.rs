@@ -435,6 +435,7 @@ fn exported_plan_scheduler_edges_match_the_real_executor_scheduler() {
                 .unwrap()
                 .schedule(&Default::default()),
             &borrowed,
+            &crate::effect::deps::ApplyGraphInputs::before_reads(),
         );
 
         assert_eq!(actual, expected, "scheduler-edge export drifted for {case}");
@@ -9934,7 +9935,7 @@ fn test_build_dependency_levels_consistent_with_dependency_map() {
 
     let levels = build_dependency_levels(plan.effects(), &HashMap::new());
     let dep_map = plan
-        .dependency_analysis(std::iter::empty())
+        .dependency_analysis_for_test(std::iter::empty())
         .expect("dependency analysis must resolve")
         .into_deps_of();
 
@@ -10125,7 +10126,7 @@ fn test_dependency_analysis_respects_delete_dependencies() {
     });
 
     let deps = plan
-        .dependency_analysis(std::iter::empty())
+        .dependency_analysis_for_test(std::iter::empty())
         .expect("dependency analysis must resolve")
         .into_deps_of();
 
@@ -10623,7 +10624,7 @@ async fn cascading_replacement_child_create_uses_new_parent_binding() {
     assert_eq!(plan.replace_display_info().count(), 2);
 
     let deps = plan
-        .dependency_analysis(unresolved_resources.keys())
+        .dependency_analysis_for_test(unresolved_resources.keys())
         .expect("dependency analysis must resolve")
         .into_deps_of();
     let vpc_create_idx = plan
@@ -14361,7 +14362,7 @@ fn review_4283_deferred_requirements_apply_to_one_concrete_sibling() {
                 let children = &materialized.effects()[existing.effects().len()..];
                 assert_eq!(children.len(), 2);
                 let graph = materialized
-                    .dependency_analysis(std::iter::empty())
+                    .dependency_analysis_for_test(std::iter::empty())
                     .unwrap();
                 for (index, effect) in children.iter().enumerate() {
                     let Effect::Create(child) = effect else {

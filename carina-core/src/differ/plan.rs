@@ -1,7 +1,9 @@
 //! Plan generation from diffs and cascading update logic.
 
 use crate::resource::{PersistedDirectives, ResolvedDependencies};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+
+use crate::effect::deps::ApplyGraphInputs;
 
 use crate::effect::{
     ChangedCreateOnly, DeferredCreatePayload, DeferredReplaceDelete, DeferredReplacePayload,
@@ -250,7 +252,7 @@ impl CascadeSource {
 pub struct CascadeDependents<'a> {
     managed: &'a [CascadeSource],
     deferred: ResolvedDeferredCreateTargets,
-    apply_time_reads: HashSet<ResourceId>,
+    apply_time_reads: ApplyGraphInputs,
 }
 
 impl<'a> CascadeDependents<'a> {
@@ -264,7 +266,7 @@ impl<'a> CascadeDependents<'a> {
         Self {
             managed,
             deferred,
-            apply_time_reads: values.deferred_reads().map(|(id, _)| id.clone()).collect(),
+            apply_time_reads: values.apply_graph_inputs(),
         }
     }
 
@@ -314,8 +316,8 @@ impl<'a> CascadeDependents<'a> {
 /// }
 /// ```
 #[must_use = "finish planning to emit the retained deferred targets"]
-pub struct PendingCascadePlan<P = PendingWaitPlan<'static>> {
-    plan: P,
+pub struct PendingCascadePlan {
+    plan: PendingWaitPlan<'static>,
     deferred: ResolvedDeferredCreateTargets,
     registry: SchemaRegistry,
 }
@@ -334,12 +336,12 @@ impl PendingCascadePlan {
             deferred,
             registry,
         } = self;
-        let mut plan = plan.finish(&registry, |plan| {
+        let (mut plan, apply_inputs) = plan.finish(&registry, |plan| {
             complete(&mut crate::planning_state::PlanFinalization { plan });
             add_deferred_create_effects(plan, deferred);
             plan.own_deferred_child_ops();
         })?;
-        let analysis = plan.dependency_analysis(desired_ids);
+        let analysis = plan.dependency_analysis(desired_ids, &apply_inputs);
         let analysis = match analysis {
             Ok(analysis) => analysis,
             Err(failure) => failure.into_parts().0,
@@ -358,36 +360,6 @@ impl PendingCascadePlan {
     ) -> crate::input_rules::FinalizedPlan {
         self.try_finish(desired_ids, complete)
             .expect("fixture wait finalization must succeed")
-    }
-}
-
-// Hand-built input-admission fixtures have no authored wait declarations. Give
-// their raw plans the same finalization path without exposing a production
-// constructor that could discard pending waits.
-#[cfg(test)]
-impl PendingCascadePlan<Plan> {
-    pub(crate) fn finish<'a>(
-        self,
-        desired_ids: impl IntoIterator<Item = &'a ResolvedResourceId>,
-        complete: impl FnOnce(&mut crate::planning_state::PlanFinalization<'_>),
-    ) -> crate::input_rules::FinalizedPlan {
-        let Self {
-            plan,
-            deferred,
-            registry,
-        } = self;
-        PendingCascadePlan {
-            plan: PendingWaitPlan {
-                plan,
-                wait_bindings: Vec::new(),
-                current_states: HashMap::new(),
-                known_bindings: HashMap::new(),
-                provider: PendingWaitProvider::Routed(ProviderRouter::new()),
-            },
-            deferred,
-            registry,
-        }
-        .finish(desired_ids, complete)
     }
 }
 
@@ -985,6 +957,9 @@ pub(super) fn filter_non_removable_removals<S, D>(
 ///         saved, &HashMap::new(), &[]);
 /// }
 /// ```
+/// This low-level entry does not pre-read data sources: every supplied query
+/// remains apply-time work. Callers with pre-read outcomes use
+/// [`create_plan_with_cascades`] and retain those outcomes in [`CascadeDependents`].
 pub fn create_plan(
     managed: &[ResolvedResource],
     data_sources: &[ResolvedDataSource],
@@ -1088,11 +1063,12 @@ pub(crate) fn create_plan_with_provider(
         managed,
         data_sources,
         PendingWaitProvider::Borrowed(provider),
+        ApplyGraphInputs::before_reads(),
         managed_current,
         wait_bindings,
         directives_map,
     );
-    plan.finish(registry, |_| {})
+    plan.finish(registry, |_| {}).map(|(plan, _)| plan)
 }
 
 /// Cascade replacements and retain their deferred targets in the returned
@@ -1144,6 +1120,7 @@ pub fn create_plan_with_cascades(
         managed.authored(),
         data_sources,
         PendingWaitProvider::Routed(provider.clone()),
+        dependents.apply_time_reads,
         managed_current,
         wait_bindings,
         directives_map,
@@ -1662,6 +1639,7 @@ impl PlanBuild {
         authored_managed: &[ResolvedResource],
         data_sources: &[ResolvedDataSource],
         provider: PendingWaitProvider<'provider>,
+        apply_inputs: ApplyGraphInputs,
         current_states: HashMap<ResourceId, PlanInputCurrent>,
         wait_bindings: &[ResolvedWaitBinding],
         prior_directives: &HashMap<ResourceId, PersistedDirectives>,
@@ -1680,6 +1658,7 @@ impl PlanBuild {
         PendingWaitPlan {
             plan,
             wait_bindings: wait_bindings.to_vec(),
+            apply_inputs,
             current_states,
             known_bindings: known_binding_names(authored_managed, data_sources),
             provider,
@@ -1692,9 +1671,10 @@ impl PlanBuild {
 /// There is no raw-plan accessor or conversion. Completing all remaining
 /// effects and lowering waits is one consuming transition, shared by the direct
 /// and cascading planning routes.
-pub struct PendingWaitPlan<'provider> {
+struct PendingWaitPlan<'provider> {
     plan: Plan,
     wait_bindings: Vec<ResolvedWaitBinding>,
+    apply_inputs: ApplyGraphInputs,
     current_states: HashMap<ResourceId, PlanInputCurrent>,
     known_bindings: HashMap<AbsoluteBindingAddress, ResolvedResourceId>,
     provider: PendingWaitProvider<'provider>,
@@ -1703,6 +1683,21 @@ pub struct PendingWaitPlan<'provider> {
 enum PendingWaitProvider<'provider> {
     Borrowed(&'provider dyn crate::provider::HostProvider),
     Routed(ProviderRouter),
+}
+
+#[cfg(test)]
+impl PendingWaitPlan<'static> {
+    /// Hand-built admission fixtures have no authored wait declarations.
+    fn for_test(plan: Plan) -> Self {
+        Self {
+            plan,
+            wait_bindings: Vec::new(),
+            apply_inputs: ApplyGraphInputs::before_reads(),
+            current_states: HashMap::new(),
+            known_bindings: HashMap::new(),
+            provider: PendingWaitProvider::Routed(ProviderRouter::new()),
+        }
+    }
 }
 
 impl PendingWaitProvider<'_> {
@@ -1719,26 +1714,21 @@ impl PendingWaitPlan<'_> {
         self,
         registry: &SchemaRegistry,
         complete: impl FnOnce(&mut Plan),
-    ) -> super::PlanComparisonResult<Plan> {
+    ) -> super::PlanComparisonResult<(Plan, ApplyGraphInputs)> {
         let Self {
             mut plan,
             wait_bindings,
+            apply_inputs,
             current_states,
             known_bindings,
             provider,
         } = self;
         complete(&mut plan);
-        let mut pending_waits = VecDeque::from(wait_bindings);
-        let mut unchecked_waits = pending_waits.len();
         // Lower each `wait` declaration into an `Effect::Wait`.
         //
         // Target and explicit dependencies crossed the fallible address
         // resolution boundary before the differ.
-        while unchecked_waits > 0 {
-            let wb = pending_waits
-                .pop_front()
-                .expect("an unfinished wait pass has a pending declaration");
-            unchecked_waits -= 1;
+        for wb in wait_bindings {
             let target = wb.target_id.clone();
             let target_id = target.id();
             let diagnostic_id = target_id.as_inner().clone();
@@ -1781,13 +1771,13 @@ impl PendingWaitPlan<'_> {
             // edges only after every ordinary and deferred effect exists.
             let gates_a_pending_change = plan.effects().iter().any(|effect| {
                 effect.scheduler_id() != *wb.id.as_resolved()
-                    && effect
-                        .apply_edges()
+                    && apply_inputs
+                        .apply_edges(effect)
+                        .wait_gating_edges()
                         .iter()
                         .any(|edge| edge.target() == wb.id.as_resolved())
             });
             if !gates_a_pending_change {
-                pending_waits.push_back(wb);
                 continue;
             }
             let schema_timeout = schema.and_then(|s| s.as_schema().default_wait_timeout);
@@ -1875,12 +1865,9 @@ impl PendingWaitPlan<'_> {
                 interval,
                 explicit_dependencies,
             });
-            // A wait can itself depend on another wait. Revisit unselected
-            // declarations after adding its edges, regardless of source order.
-            unchecked_waits = pending_waits.len();
         }
         prepare_plan_replacements(&mut plan, registry);
-        Ok(plan)
+        Ok((plan, apply_inputs))
     }
 }
 
@@ -1962,7 +1949,9 @@ fn promote_referenced_replaces_to_cbd(
         .effects()
         .iter()
         .filter_map(|effect| match effect {
-            Effect::Read { resource } if dependents.apply_time_reads.contains(&resource.id) => {
+            Effect::Read { resource }
+                if dependents.apply_time_reads.read_runs_at_apply(&resource.id) =>
+            {
                 Some((
                     ResolvedResourceId::new(resource.id.clone()),
                     resource

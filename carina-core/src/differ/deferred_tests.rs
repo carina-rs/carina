@@ -117,9 +117,10 @@ let rs = for x in producer.generated_strings {
         )),
         "a DeferredCreate must retain its required Wait effect",
     );
-    plan.dependency_analysis(std::iter::empty()).expect(
-        "a wait read only by a deferred create must have no unresolved required dependency",
-    );
+    plan.dependency_analysis_for_test(std::iter::empty())
+        .expect(
+            "a wait read only by a deferred create must have no unresolved required dependency",
+        );
 }
 
 fn deferred_replace_test_template() -> crate::parser::DeferredForExpression {

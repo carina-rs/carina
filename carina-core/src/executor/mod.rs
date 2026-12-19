@@ -83,7 +83,7 @@ pub struct PlanSchedulerEndpoint {
 /// ```compile_fail,E0308
 /// use carina_core::{executor::build_plan_scheduler_dependency_edges, plan::AdmittedPlan};
 /// fn unspecialized(plan: &AdmittedPlan) {
-///     build_plan_scheduler_dependency_edges(plan, &Default::default());
+///     build_plan_scheduler_dependency_edges(plan, &Default::default(), &carina_core::effect::deps::ApplyGraphInputs::before_reads());
 /// }
 /// ```
 ///
@@ -92,17 +92,18 @@ pub struct PlanSchedulerEndpoint {
 /// ```compile_fail,E0308
 /// use carina_core::{executor::build_plan_scheduler_dependency_edges, replacement::ScheduledEffects};
 /// fn unattached(scheduled: &ScheduledEffects) {
-///     build_plan_scheduler_dependency_edges(scheduled, &Default::default());
+///     build_plan_scheduler_dependency_edges(scheduled, &Default::default(), &carina_core::effect::deps::ApplyGraphInputs::before_reads());
 /// }
 /// ```
 pub fn build_plan_scheduler_dependency_edges(
     scheduled: &crate::replacement::ScheduledPlan<'_>,
     unresolved_resources: &HashMap<ResolvedResourceId, &UnresolvedResource>,
+    apply_inputs: &crate::effect::deps::ApplyGraphInputs,
 ) -> BTreeSet<(PlanSchedulerEndpoint, PlanSchedulerEndpoint)> {
     let (admitted, deferred_replace_teardowns, source_effect_indices) =
         scheduled.clone().expand_deferred_replacements();
     let scheduler::SchedulerDeps { deps_of, .. } =
-        scheduler::build_scheduler_deps(&admitted, unresolved_resources.keys());
+        scheduler::build_scheduler_deps(&admitted, unresolved_resources.keys(), apply_inputs);
 
     deps_of
         .into_iter()

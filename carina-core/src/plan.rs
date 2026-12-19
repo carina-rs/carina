@@ -2114,11 +2114,27 @@ impl<S: Clone> Plan<S> {
     pub fn dependency_analysis<'a>(
         &self,
         unresolved: impl IntoIterator<Item = &'a ResolvedResourceId>,
+        apply_inputs: &crate::effect::deps::ApplyGraphInputs,
     ) -> Result<
         crate::effect::deps::DependencyAnalysis,
         crate::effect::deps::DependencyAnalysisFailure,
     > {
-        self.scheduling_effects().dependency_analysis(unresolved)
+        self.scheduling_effects()
+            .dependency_analysis(unresolved, apply_inputs)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn dependency_analysis_for_test<'a>(
+        &self,
+        unresolved: impl IntoIterator<Item = &'a ResolvedResourceId>,
+    ) -> Result<
+        crate::effect::deps::DependencyAnalysis,
+        crate::effect::deps::DependencyAnalysisFailure,
+    > {
+        self.dependency_analysis(
+            unresolved,
+            &crate::effect::deps::ApplyGraphInputs::before_reads(),
+        )
     }
 }
 
