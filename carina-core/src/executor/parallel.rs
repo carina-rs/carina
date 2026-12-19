@@ -1151,9 +1151,12 @@ pub(super) async fn execute_effects_sequential<
                                 match binding_snapshot.source(wait.id().identity_str()) {
                                     Some(crate::binding_index::BindingValueSource::WaitAlias {
                                         target,
+                                        source: _,
                                     }) => target.as_str().to_string(),
                                     Some(
-                                        crate::binding_index::BindingValueSource::Local
+                                        crate::binding_index::BindingValueSource::Managed
+                                        | crate::binding_index::BindingValueSource::DataSource
+                                        | crate::binding_index::BindingValueSource::Composition
                                         | crate::binding_index::BindingValueSource::Upstream,
                                     )
                                     | None => wait.target().id().identity_str().to_string(),
@@ -1374,6 +1377,7 @@ pub(super) async fn execute_effects_sequential<
                                 &attributes,
                                 &state,
                                 crate::binding_index::BindingCompleteness::Complete,
+                                crate::binding_index::BindingValueSource::Managed,
                             );
                             if let DeferredChildAction::Move { from, .. } = action.as_ref() {
                                 result.managed_current.remove(from.as_inner());
@@ -1443,12 +1447,9 @@ pub(super) async fn execute_effects_sequential<
                     started.succeeded(Some(&state), duration);
                     accumulated.mutate(|result| {
                         result.success_count += 1;
-                        result.bindings.record_applied(
-                            resource.binding.as_ref().map(|binding| binding.as_str()),
-                            &resolved_attrs,
-                            &state,
-                            crate::binding_index::BindingCompleteness::Complete,
-                        );
+                        result
+                            .bindings
+                            .record_data_source_read(&resource, &resolved_attrs, &state);
                         result
                             .data_source_states
                             .insert(resource.id.clone(), state.clone());
@@ -1484,9 +1485,9 @@ pub(super) async fn execute_effects_sequential<
                     match accumulated
                         .result()
                         .bindings
-                        .secret_preserving_wait_snapshot(&target_binding, &state)
+                        .secret_preserving_wait_snapshot(&binding, &target_binding, &state)
                     {
-                        Ok(attrs) => {
+                        Ok((attrs, source)) => {
                             started.succeeded(Some(&state), duration);
                             accumulated.mutate(|result| {
                                 result.success_count += 1;
@@ -1495,6 +1496,7 @@ pub(super) async fn execute_effects_sequential<
                                     &attrs,
                                     &state,
                                     crate::binding_index::BindingCompleteness::Complete,
+                                    source,
                                 );
                             });
                             accumulated.insert_published(

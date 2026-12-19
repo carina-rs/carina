@@ -3930,6 +3930,8 @@ pub fn detect_legacy_loop_address_moves(
 /// references like `route_table_id = private_rtb.id` and longer access paths.
 #[derive(Clone)]
 pub struct AnonymousIdBindingStateInfo {
+    /// The producer's kind, including identifier-less legacy data-source rows.
+    pub kind: crate::schema::SchemaKind,
     /// The resource name stored in state. Let-bound resources are usually
     /// named by their binding (`private_rtb`, `inst.x`).
     pub name: String,
@@ -3963,7 +3965,10 @@ fn resolve_deferred_create_only_value(
         bindings.set_historical_with_completeness(
             binding.as_str(),
             entry.attribute_values.clone(),
-            BindingValueSource::Local,
+            match entry.kind {
+                crate::schema::SchemaKind::Resource => BindingValueSource::Managed,
+                crate::schema::SchemaKind::DataSource => BindingValueSource::DataSource,
+            },
             BindingCompleteness::Complete,
         );
     }
@@ -3979,6 +3984,7 @@ fn resolve_deferred_create_only_value(
             | crate::resolver::ResolutionError::ProviderFunction(_)
             | crate::resolver::ResolutionError::CollectionPayload(_)
             | crate::resolver::ResolutionError::MissingUpstreamExport { .. }
+            | crate::resolver::ResolutionError::MissingManagedAttribute { .. }
             | crate::resolver::ResolutionError::Knowledge(_)
             | crate::resolver::ResolutionError::AdmissionConstraints(_)
             | crate::resolver::ResolutionError::DeferredForExpansion(_)

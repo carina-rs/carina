@@ -3541,6 +3541,74 @@ struct ProviderAttributeBindings {
     parser: std::collections::BTreeMap<String, std::collections::BTreeMap<String, RuntimeValue>>,
 }
 
+#[cfg(test)]
+mod provider_attribute_binding_tests {
+    use super::*;
+    use crate::binding_index::BindingValueSource;
+    use crate::resource::{
+        LiveComposition, LiveCompositionSignature, ResolvedResourceId, RootScope,
+    };
+
+    fn fixture() -> File<(), NoPlaceholder, LoopSlot, (), AbsoluteBindingAddress> {
+        let scope = RootScope::new();
+        let mut file = File::default();
+        file.resources.push(
+            crate::resource::Resource::with_provider("mock", "test.resource", "managed", None)
+                .with_absolute_binding(scope.resolve(RelativeBindingName::new("managed"))),
+        );
+        let mut data_source =
+            crate::resource::DataSource::with_provider("mock", "test.Lookup", "query", None);
+        data_source.binding = Some(scope.resolve(RelativeBindingName::new("query")));
+        file.data_sources.push(data_source);
+        file.compositions.push(LiveComposition {
+            id: ResolvedResourceId::new(crate::resource::ResourceId::with_identity(
+                "_virtual.module",
+                "component",
+            )),
+            signature: LiveCompositionSignature {
+                arguments: IndexMap::new(),
+                attributes: IndexMap::new(),
+                pending_constraints: Vec::new(),
+            },
+            binding: Some(scope.resolve(RelativeBindingName::new("component"))),
+            dependency_bindings: BTreeSet::new(),
+            module_name: "component".into(),
+            instance: "component".into(),
+            call_path: Default::default(),
+            quoted_string_attrs: HashSet::new(),
+            declaration: Default::default(),
+        });
+        file
+    }
+
+    #[test]
+    fn provider_attribute_bindings_keep_managed_provenance() {
+        let bindings = ProviderAttributeBindings::new(&fixture(), &Default::default());
+        assert_eq!(
+            bindings.resolved.source("managed"),
+            Some(&BindingValueSource::Managed)
+        );
+    }
+
+    #[test]
+    fn provider_attribute_bindings_keep_data_source_provenance() {
+        let bindings = ProviderAttributeBindings::new(&fixture(), &Default::default());
+        assert_eq!(
+            bindings.resolved.source("query"),
+            Some(&BindingValueSource::DataSource)
+        );
+    }
+
+    #[test]
+    fn provider_attribute_bindings_keep_composition_provenance() {
+        let bindings = ProviderAttributeBindings::new(&fixture(), &Default::default());
+        assert_eq!(
+            bindings.resolved.source("component"),
+            Some(&BindingValueSource::Composition)
+        );
+    }
+}
+
 impl ProviderAttributeBindings {
     fn new<E, D>(
         parsed: &super::File<E, NoPlaceholder, LoopSlot, D, AbsoluteBindingAddress>,
@@ -3550,30 +3618,39 @@ impl ProviderAttributeBindings {
         let mut parser = std::collections::BTreeMap::new();
         for rref in parsed.iter_top_level_resources() {
             if let Some(binding) = rref.binding() {
-                let attributes = match rref {
-                    super::TopLevelResourceRef::Resource(resource) => resource
-                        .resolved_attributes()
-                        .into_iter()
-                        .collect::<std::collections::BTreeMap<_, _>>(),
-                    super::TopLevelResourceRef::DataSource(data_source) => data_source
-                        .attributes
-                        .iter()
-                        .map(|(key, value)| (key.clone(), value.clone()))
-                        .collect(),
-                    super::TopLevelResourceRef::LiveComposition(composition) => composition
-                        .signature
-                        .attributes
-                        .iter()
-                        .filter_map(|(name, attribute)| {
-                            attribute.value().map(|value| (name.clone(), value))
-                        })
-                        .collect(),
+                let (attributes, source) = match rref {
+                    super::TopLevelResourceRef::Resource(resource) => (
+                        resource
+                            .resolved_attributes()
+                            .into_iter()
+                            .collect::<std::collections::BTreeMap<_, _>>(),
+                        crate::binding_index::BindingValueSource::Managed,
+                    ),
+                    super::TopLevelResourceRef::DataSource(data_source) => (
+                        data_source
+                            .attributes
+                            .iter()
+                            .map(|(key, value)| (key.clone(), value.clone()))
+                            .collect(),
+                        crate::binding_index::BindingValueSource::DataSource,
+                    ),
+                    super::TopLevelResourceRef::LiveComposition(composition) => (
+                        composition
+                            .signature
+                            .attributes
+                            .iter()
+                            .filter_map(|(name, attribute)| {
+                                attribute.value().map(|value| (name.clone(), value))
+                            })
+                            .collect(),
+                        crate::binding_index::BindingValueSource::Composition,
+                    ),
                 };
                 parser.insert(binding.to_string(), attributes.clone());
                 resolved.set_values_with_completeness(
                     binding,
                     attributes,
-                    crate::binding_index::BindingValueSource::Local,
+                    source,
                     crate::binding_index::BindingCompleteness::Incomplete,
                 );
             }

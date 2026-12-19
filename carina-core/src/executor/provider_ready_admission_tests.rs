@@ -391,7 +391,7 @@ async fn check_apply_errors(attr: AttributeType, authored: Value) {
     bindings.set(
         "producer",
         HashMap::from([("output".into(), text(PLAINTEXT))]),
-        crate::binding_index::BindingValueSource::Local,
+        crate::binding_index::BindingValueSource::Managed,
     );
     let module_gate = ModuleConstraintGate::from_live_compositions(&[]);
     crate::validation::deferred_types::with_session_for_test_async(

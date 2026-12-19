@@ -8587,7 +8587,7 @@ fn post_apply_export_resolution_retains_checked_upstreams_and_refreshes_locals()
     pre_bindings.set_with_completeness(
         "r",
         [("identifier".into(), string("old-local"))],
-        BindingValueSource::Local,
+        BindingValueSource::Managed,
         BindingCompleteness::Complete,
     );
     pre_bindings.set(
@@ -8665,7 +8665,7 @@ fn post_apply_export_resolution_retains_checked_upstreams_and_refreshes_locals()
         post_bindings.set_with_completeness(
             "r",
             [("identifier".into(), string("new-local"))],
-            BindingValueSource::Local,
+            BindingValueSource::Managed,
             BindingCompleteness::Complete,
         );
         let resolved = crate::validation::deferred_types::with_session_for_test(

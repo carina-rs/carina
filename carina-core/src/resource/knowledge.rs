@@ -296,7 +296,7 @@ mod decision_contract {
         bindings.set(
             "cycle",
             HashMap::from([("value".into(), required.clone())]),
-            crate::binding_index::BindingValueSource::Local,
+            crate::binding_index::BindingValueSource::Managed,
         );
         let mut errors = Vec::new();
         let classified = collect_classified_attributes(
@@ -3624,7 +3624,8 @@ mod classification_contract {
     fn plan_reference_phase_uses_real_managed_stability_and_wait_alias_facts() {
         use crate::{
             binding_index::{
-                LivePreApplyInputs, ManagedBindingStability, ResolvedBindings, WaitAliasSpec,
+                LivePreApplyInputs, ManagedAttributeAbsenceReason, ManagedBindingStability,
+                ResolvedBindings, WaitAliasSpec,
             },
             data_source_value::DataSourceValues,
             resource::{Current, Resource, RootScope, State},
@@ -3661,16 +3662,20 @@ mod classification_contract {
             changed_attributes: HashSet::from(["output".into()]),
             refreshable_attributes: HashSet::new(),
         };
-        for (present, stability, _expected) in [
+        for (present, stability, expected_absence) in [
+            (false, ManagedBindingStability::NoPlannedEffect, None),
             (
-                false,
+                true,
                 ManagedBindingStability::NoPlannedEffect,
-                Phase::Apply,
+                Some(ManagedAttributeAbsenceReason::NotReturned),
             ),
-            (true, ManagedBindingStability::NoPlannedEffect, Phase::Apply),
-            (true, unavailable, Phase::Apply),
-            (true, updating, Phase::Apply),
-            (true, removed, Phase::Apply),
+            (true, unavailable, None),
+            (true, updating, None),
+            (
+                true,
+                removed,
+                Some(ManagedAttributeAbsenceReason::RemovedByPlan),
+            ),
         ] {
             let empty = HashMap::new();
             let bindings = ResolvedBindings::pre_apply_live_with_stability(
@@ -3706,14 +3711,28 @@ mod classification_contract {
                     &value,
                     &bindings,
                     &crate::parser::ProviderContext::new(crate::EnvironmentSnapshot::empty()),
-                )
-                .unwrap();
-                let expected = match status {
-                    crate::resolver::ValueResolution::Present(_) => Phase::Plan,
-                    crate::resolver::ValueResolution::Absent(_)
-                    | crate::resolver::ValueResolution::Unknown(_) => Phase::Apply,
-                };
-                assert_eq!(pending.phase(), expected, "{name}, present={present}");
+                );
+                match (status, expected_absence) {
+                    (
+                        Err(crate::resolver::ResolutionError::MissingManagedAttribute {
+                            binding,
+                            attribute,
+                            producer,
+                            reason,
+                        }),
+                        Some(expected),
+                    ) => {
+                        assert_eq!(binding, name);
+                        assert_eq!(attribute, "output");
+                        assert_eq!(producer, "producer");
+                        assert_eq!(reason, expected);
+                    }
+                    (Ok(crate::resolver::ValueResolution::Unknown(_)), None) => {}
+                    (status, expected) => {
+                        panic!("unexpected resolution: {status:?}, expected absence: {expected:?}")
+                    }
+                }
+                assert_eq!(pending.phase(), Phase::Apply, "{name}, present={present}");
             }
             let authored = Value::Deferred(DeferredValue::ResourceRef {
                 path: crate::resource::AccessPath::from_binding(producer.clone(), "name", vec![]),

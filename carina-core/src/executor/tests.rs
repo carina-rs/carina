@@ -4048,7 +4048,7 @@ async fn invalid_secret_create_value_is_masked_and_never_reaches_provider() {
                 )),
             )),
         )]),
-        BindingValueSource::Local,
+        BindingValueSource::Managed,
     );
     let mut plan = Plan::new();
     plan.add(create_effect(resource));
@@ -4223,7 +4223,7 @@ async fn runtime_integer_arithmetic_failures_abort_before_dependent_provider_cal
                 "value".to_string(),
                 Value::Concrete(ConcreteValue::Int(published_rhs)),
             )]),
-            BindingValueSource::Local,
+            BindingValueSource::Managed,
         );
         let observer = MockObserver::new();
         let input = ExecutionInput {
@@ -5569,7 +5569,7 @@ async fn nested_forwarded_module_constraint_blocks_provider_dispatch() {
             "value".to_string(),
             Value::Concrete(ConcreteValue::String("bad".into())),
         )]),
-        BindingValueSource::Local,
+        BindingValueSource::Managed,
     );
     let mut plan = Plan::new();
     plan.add(create_effect(resource));
@@ -5842,7 +5842,7 @@ async fn module_constraint_rechecks_after_binding_changes_in_same_apply() {
             "value".to_string(),
             Value::Concrete(ConcreteValue::String("good".into())),
         )]),
-        BindingValueSource::Local,
+        BindingValueSource::Managed,
     );
     provider.push_create(Ok(ok_state(&first_id)));
     provider.push_create(Ok(State::existing(
@@ -6038,7 +6038,7 @@ async fn terminal_module_constraint_sweep_rejects_unconsumed_violation() {
             "value".to_string(),
             Value::Concrete(ConcreteValue::String("bad".into())),
         )]),
-        BindingValueSource::Local,
+        BindingValueSource::Managed,
     );
     let plan = Plan::new();
     let observer = MockObserver::new();
@@ -6339,7 +6339,7 @@ fn module_constraint_resolution_keeps_unavailable_secret_typed() {
     bindings.set_historical_with_completeness(
         "history",
         std::collections::BTreeMap::from([("secret".into(), hash)]),
-        BindingValueSource::Local,
+        BindingValueSource::Managed,
         BindingCompleteness::Complete,
     );
     crate::validation::deferred_types::with_session_for_test(
@@ -7216,7 +7216,7 @@ async fn apply_gate_revalidates_plan_normalized_literal() {
             "value".to_string(),
             Value::Concrete(ConcreteValue::String("known-at-apply".into())),
         )]),
-        BindingValueSource::Local,
+        BindingValueSource::Managed,
     );
     let input = ExecutionInput {
         provider_context: crate::parser::ProviderContext::clone(
@@ -8094,7 +8094,7 @@ async fn test_apply_effective_changed_includes_resource_ref_changed_during_resol
             "description".to_string(),
             Value::Concrete(ConcreteValue::String("new".into())),
         )]),
-        BindingValueSource::Local,
+        BindingValueSource::Managed,
     );
     let input = ExecutionInput {
         provider_context: crate::parser::ProviderContext::clone(
@@ -11290,7 +11290,7 @@ async fn test_apply_rejects_wrong_shape_access_without_wait_guidance() {
             "identifier".to_string(),
             Value::Concrete(ConcreteValue::String("q-123".into())),
         )]),
-        crate::binding_index::BindingValueSource::Local,
+        crate::binding_index::BindingValueSource::DataSource,
     );
 
     let input = ExecutionInput {
@@ -14934,7 +14934,7 @@ async fn plan_normalized_secret_reference_keeps_apply_constraint_checks() {
                 )),
             )),
         )]),
-        BindingValueSource::Local,
+        BindingValueSource::Managed,
     );
     let mut plan = Plan::new();
     plan.add(create_effect(resource));

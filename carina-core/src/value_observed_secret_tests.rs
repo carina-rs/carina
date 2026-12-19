@@ -632,6 +632,7 @@ fn for_value_keys_observed_secret_knowledge_plan_apply() {
         &protected_attributes,
         &current,
         BindingCompleteness::Complete,
+        crate::binding_index::BindingValueSource::Managed,
     );
     let context = crate::parser::ProviderContext::new(crate::EnvironmentSnapshot::empty());
     for bindings in [planned, applied] {

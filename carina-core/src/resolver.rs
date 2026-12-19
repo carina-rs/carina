@@ -7,9 +7,12 @@ use std::collections::HashMap;
 
 use indexmap::IndexMap;
 
-use crate::binding_index::{BindingValueSource, ResolvedBindings};
+use crate::binding_index::{
+    BindingAttributeAbsence, BindingValueSource, ManagedAttributeAbsenceReason, ResolvedBindings,
+};
 #[cfg(test)]
 use crate::resource::State;
+use crate::resource::knowledge::AbsenceWitness;
 use crate::resource::{
     AbsoluteBindingAddress, AccessMissPolicy, BindingAddress, ConcreteValue, DataSource,
     DeferredValue, InterpolationPart, LiveComposition, NoPlaceholder, PlaceholderKind,
@@ -49,6 +52,15 @@ pub enum ResolutionError {
         "upstream_state '{binding}': export '{export}' is not in the upstream's saved state; apply the upstream first"
     )]
     MissingUpstreamExport { binding: String, export: String },
+    #[error(
+        "`{binding}.{attribute}` refers to an attribute that `{producer}` does not have: {reason}. Set `{attribute}` on `{producer}`, or remove the reference."
+    )]
+    MissingManagedAttribute {
+        binding: String,
+        attribute: String,
+        producer: String,
+        reason: ManagedAttributeAbsenceReason,
+    },
     #[error("{0}")]
     Message(String),
     #[error(transparent)]
@@ -105,6 +117,7 @@ impl ResolutionError {
             | Self::InsideSecret {}
             | Self::UnavailableSecret(_)
             | Self::MissingUpstreamExport { .. }
+            | Self::MissingManagedAttribute { .. }
             | Self::Message(_)
             | Self::Knowledge(_)
             | Self::AdmissionConstraints(_) => None,
@@ -123,6 +136,37 @@ impl ResolutionError {
             },
             _ => false,
         }
+    }
+
+    fn is_missing_managed_attribute(&self) -> bool {
+        match self {
+            Self::MissingManagedAttribute { .. } => true,
+            Self::Context { error, .. } => error.is_missing_managed_attribute(),
+            Self::DeferredForExpansion(error) => match error.as_ref() {
+                crate::parser::DeferredForExpansionError::Evaluation { error, .. } => {
+                    error.is_missing_managed_attribute()
+                }
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    fn at_resource_attribute(self, resource: &Resource, attribute: &str) -> Self {
+        if self.is_missing_managed_attribute() {
+            let label = resource
+                .binding
+                .as_ref()
+                .map(|binding| binding.as_str())
+                .or_else(|| match resource.get_attr("name") {
+                    Some(Value::Concrete(ConcreteValue::String(name))) => name.diagnostic_literal(),
+                    _ => None,
+                })
+                .map(str::to_owned)
+                .unwrap_or_else(|| resource.id.to_string());
+            return self.with_context(format!("resource `{label}`, attribute `{attribute}`: "));
+        }
+        self.at_public_slot(&resource.authored_slots, attribute)
     }
 
     pub(crate) fn is_public_boundary_error(&self) -> bool {
@@ -194,6 +238,7 @@ impl crate::resource::InsideSecret for ResolutionError {
             }
             Self::InsideSecret {}
             | Self::MissingUpstreamExport { .. }
+            | Self::MissingManagedAttribute { .. }
             | Self::Message(_)
             | Self::Knowledge(_)
             | Self::DeferredForExpansion(_)
@@ -270,6 +315,7 @@ impl From<crate::parser::ParseError> for ResolutionError {
                     error @ (Self::SecretInPublicPosition(_)
                     | Self::CollectionPayload(_)
                     | Self::MissingUpstreamExport { .. }
+                    | Self::MissingManagedAttribute { .. }
                     | Self::Knowledge(_)
                     | Self::AdmissionConstraints(_)
                     | Self::DeferredForExpansion(_)
@@ -288,6 +334,7 @@ impl From<crate::parser::ParseError> for ResolutionError {
                     error @ (Self::SecretInPublicPosition(_)
                     | Self::CollectionPayload(_)
                     | Self::MissingUpstreamExport { .. }
+                    | Self::MissingManagedAttribute { .. }
                     | Self::Knowledge(_)
                     | Self::AdmissionConstraints(_)
                     | Self::DeferredForExpansion(_)
@@ -427,7 +474,7 @@ pub fn resolve_refs_with_state_and_remote(
         let mut resolved_attrs: indexmap::IndexMap<String, Value> = indexmap::IndexMap::new();
         for (key, value) in &resource.attributes {
             let resolved = resolve_ref_value(value, bindings, config)
-                .map_err(|error| error.at_public_slot(&resource.authored_slots, key))?;
+                .map_err(|error| error.at_resource_attribute(resource, key))?;
             resolved_attrs.insert(key.clone(), resolved);
         }
         resource.attributes = resolved_attrs;
@@ -773,6 +820,7 @@ pub fn resolve_value_for_plan(
         Err(error)
             if error.is_public_boundary_error()
                 || error.is_missing_upstream_export()
+                || error.is_missing_managed_attribute()
                 || error.provider_function_error().is_some() =>
         {
             return Err(error);
@@ -782,7 +830,8 @@ pub fn resolve_value_for_plan(
             | ResolutionError::UnavailableSecret(_)
             | ResolutionError::SecretInPublicPosition(_)
             | ResolutionError::CollectionPayload(_)
-            | ResolutionError::MissingUpstreamExport { .. }),
+            | ResolutionError::MissingUpstreamExport { .. }
+            | ResolutionError::MissingManagedAttribute { .. }),
         ) => return Err(error),
         Err(
             ResolutionError::Message(_)
@@ -815,7 +864,7 @@ pub(crate) fn project_ref_value_status<P: PlaceholderKind, B: BindingAddress>(
     value: &Value<P, B>,
     bindings: &ResolvedBindings<P, B>,
     context: &crate::parser::ProviderContext,
-) -> Result<ValueResolution<P, B>, ResolutionError> {
+) -> Result<ExpressionResolution<P, B>, ResolutionError> {
     resolve_ref_value_status_inner(value, bindings, RuntimeContext::Projection(context), false)
 }
 
@@ -834,19 +883,23 @@ impl<'a> RuntimeContext<'a> {
     }
 }
 
-/// Three-state result used by null/missing coalescing. A missing value is not
-/// interchangeable with a value whose producing snapshot is still incomplete.
+/// Three-state lookup/evaluation result. The payloads retain the evidence
+/// appropriate to each boundary, including borrowed binding snapshots.
+/// A missing value is not interchangeable with an incomplete snapshot.
 #[derive(Debug, Clone)]
-pub enum ValueResolution<
-    P: PlaceholderKind = NoPlaceholder,
-    B: BindingAddress = AbsoluteBindingAddress,
-> {
-    Present(Value<P, B>),
-    Absent(crate::resource::knowledge::AbsenceWitness<B>),
-    Unknown(Value<P, B>),
+pub enum ValueResolution<T = Value, A = AbsenceWitness, U = T> {
+    Present(T),
+    Absent(A),
+    Unknown(U),
 }
 
-impl<P: PlaceholderKind, B: BindingAddress> crate::resource::DifferEq for ValueResolution<P, B> {
+/// Expression resolution retains an absence witness in the binding domain.
+pub type ExpressionResolution<P = NoPlaceholder, B = AbsoluteBindingAddress> =
+    ValueResolution<Value<P, B>, AbsenceWitness<B>>;
+
+impl<T: crate::resource::DifferEq, A: PartialEq, U: crate::resource::DifferEq>
+    crate::resource::DifferEq for ValueResolution<T, A, U>
+{
     fn differ_eq(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Present(left_0), Self::Present(right_0)) => {
@@ -871,7 +924,7 @@ impl<P: PlaceholderKind, B: BindingAddress> crate::resource::DifferEq for ValueR
 pub(crate) enum PlanReferenceResolution<P: PlaceholderKind, B: BindingAddress> {
     Present(Value<P, B>),
     Pending(crate::resource::knowledge::Phase),
-    Absent(crate::resource::knowledge::AbsenceWitness<B>),
+    Absent(BindingAttributeAbsence<B>),
     SelectionError {
         error: ValueAccessError,
         absence_is_definitive: bool,
@@ -892,7 +945,7 @@ pub(crate) fn plan_reference_status<P: PlaceholderKind, B: BindingAddress, E>(
     bindings: &ResolvedBindings<P, B>,
     mut evaluate: impl FnMut(Value<P, B>, bool) -> Result<ReferenceEvaluation<P, B>, E>,
 ) -> Result<PlanReferenceResolution<P, B>, ReferenceError<E>> {
-    use crate::resource::knowledge::{AbsenceWitness, Phase};
+    use crate::resource::knowledge::Phase;
     let pending = || PlanReferenceResolution::Pending(Phase::Apply);
     let Some(attributes) = bindings.get(binding.as_str()) else {
         return Ok(pending());
@@ -919,11 +972,10 @@ pub(crate) fn plan_reference_status<P: PlaceholderKind, B: BindingAddress, E>(
             })
             .map_err(ReferenceError::Evaluation);
     };
-    let Some(attribute) = attributes.get(path.attribute()) else {
-        return Ok(match AbsenceWitness::binding_miss(path, bindings) {
-            Some(witness) => PlanReferenceResolution::Absent(witness),
-            None => pending(),
-        });
+    let attribute = match bindings.lookup_attribute(path) {
+        ValueResolution::Present(attribute) => attribute,
+        ValueResolution::Absent(absence) => return Ok(PlanReferenceResolution::Absent(absence)),
+        ValueResolution::Unknown(()) => return Ok(pending()),
     };
     if !bindings.attribute_value_is_definitive(binding.as_str(), path.attribute()) {
         return Ok(pending());
@@ -985,7 +1037,7 @@ pub fn resolve_ref_value_status<P: PlaceholderKind, B: BindingAddress>(
     value: &Value<P, B>,
     bindings: &ResolvedBindings<P, B>,
     config: &dyn crate::validation::deferred_types::ProviderTypeCheckContext,
-) -> Result<ValueResolution<P, B>, ResolutionError> {
+) -> Result<ExpressionResolution<P, B>, ResolutionError> {
     resolve_ref_value_status_inner(value, bindings, RuntimeContext::Session(config), false)
 }
 
@@ -1011,7 +1063,9 @@ fn binding_access_miss_policy<P: PlaceholderKind, B: BindingAddress>(
         return AccessMissPolicy::Error;
     };
     match source {
-        BindingValueSource::Local => AccessMissPolicy::Defer,
+        BindingValueSource::Managed
+        | BindingValueSource::DataSource
+        | BindingValueSource::Composition => AccessMissPolicy::Defer,
         BindingValueSource::Upstream => AccessMissPolicy::Error,
         BindingValueSource::WaitAlias { .. } => AccessMissPolicy::Defer,
     }
@@ -1055,7 +1109,7 @@ fn resolve_ref_value_status_inner<P: PlaceholderKind, B: BindingAddress>(
     bindings: &ResolvedBindings<P, B>,
     config: RuntimeContext<'_>,
     allow_absent_default: bool,
-) -> Result<ValueResolution<P, B>, ResolutionError> {
+) -> Result<ExpressionResolution<P, B>, ResolutionError> {
     resolve_ref_value_status_in(
         value,
         bindings,
@@ -1096,6 +1150,32 @@ fn authored_read_error<B: BindingAddress>(
             crate::parser::Located::new(locations.occurrence().clone(), "").to_string(),
         ),
         None => error,
+    }
+}
+
+impl<B: BindingAddress> BindingAttributeAbsence<B> {
+    fn required_reference(
+        self,
+        path: &crate::resource::AccessPath<B>,
+    ) -> Result<AbsenceWitness<B>, ResolutionError> {
+        let error = match self {
+            Self::Managed {
+                witness: _,
+                producer,
+                reason,
+            } => ResolutionError::MissingManagedAttribute {
+                binding: path.binding().to_owned(),
+                attribute: path.attribute().to_owned(),
+                producer,
+                reason,
+            },
+            Self::Upstream(_) => ResolutionError::MissingUpstreamExport {
+                binding: path.binding().to_owned(),
+                export: path.attribute().to_owned(),
+            },
+            Self::OtherLocal(witness) => return Ok(witness),
+        };
+        Err(authored_read_error(error, path))
     }
 }
 
@@ -1173,7 +1253,8 @@ fn resolve_plan_reference<P: PlaceholderKind, B: BindingAddress>(
     selection: Option<&crate::resource::AccessPath<B>>,
     bindings: &ResolvedBindings<P, B>,
     config: ResolutionContext<'_, B>,
-) -> Result<ValueResolution<P, B>, ResolutionError> {
+    allow_absent_default: bool,
+) -> Result<ExpressionResolution<P, B>, ResolutionError> {
     use crate::resource::knowledge::{Classification, KnowledgeContext, Phase};
     let status = plan_reference_status(binding, selection, bindings, |value, resolve| {
         let value = if resolve {
@@ -1216,21 +1297,35 @@ fn resolve_plan_reference<P: PlaceholderKind, B: BindingAddress>(
             Ok(ValueResolution::Present(value.into_value()))
         }
         PlanReferenceResolution::Pending(_) => Ok(ValueResolution::Unknown(original.clone())),
-        PlanReferenceResolution::Absent(witness) => Ok(ValueResolution::Absent(witness)),
+        PlanReferenceResolution::Absent(absence) => Ok(ValueResolution::Absent(match selection {
+            Some(path) if !allow_absent_default => absence.required_reference(path)?,
+            Some(_) | None => absence.into_witness(),
+        })),
         PlanReferenceResolution::SelectionError {
             error,
             absence_is_definitive,
-        } => match crate::resource::knowledge::AbsenceWitness::selection_miss(&error) {
-            Some(witness) if absence_is_definitive => Ok(ValueResolution::Absent(witness)),
-            Some(_) => Ok(ValueResolution::Unknown(original.clone())),
-            None => Err(error
-                .format_for_path(
-                    &selection
-                        .map(ToString::to_string)
-                        .unwrap_or_else(|| binding.to_string()),
-                )
-                .into()),
-        },
+        } => {
+            let miss_policy = if allow_absent_default {
+                AccessMissPolicy::Defer
+            } else {
+                binding_access_miss_policy(binding.as_str(), bindings)
+            };
+            match (miss_policy, AbsenceWitness::selection_miss(&error)) {
+                (AccessMissPolicy::Defer, Some(witness)) if absence_is_definitive => {
+                    Ok(ValueResolution::Absent(witness))
+                }
+                (AccessMissPolicy::Defer, Some(_)) => {
+                    Ok(ValueResolution::Unknown(original.clone()))
+                }
+                (AccessMissPolicy::Error, _) | (AccessMissPolicy::Defer, None) => Err(error
+                    .format_for_path(
+                        &selection
+                            .map(ToString::to_string)
+                            .unwrap_or_else(|| binding.to_string()),
+                    )
+                    .into()),
+            }
+        }
     }
 }
 
@@ -1239,7 +1334,7 @@ fn resolve_ref_value_status_in<P: PlaceholderKind, B: BindingAddress>(
     bindings: &ResolvedBindings<P, B>,
     config: ResolutionContext<'_, B>,
     allow_absent_default: bool,
-) -> Result<ValueResolution<P, B>, ResolutionError> {
+) -> Result<ExpressionResolution<P, B>, ResolutionError> {
     match value {
         Value::Deferred(DeferredValue::ModuleIf(_)) => Err(
             "unresolved module-template conditional reached runtime resolver"
@@ -1385,30 +1480,16 @@ fn resolve_ref_value_status_in<P: PlaceholderKind, B: BindingAddress>(
                 }
             }
         }
-        Value::Deferred(DeferredValue::ResourceRef { path }) => {
-            let status = resolve_plan_reference(
-                value,
-                path.binding_address(),
-                Some(path),
-                bindings,
-                config,
-            )?;
-            // Required upstream reads, including deferred-for iterables, use
-            // the ordinary resolver's missing-export boundary. Optional reads
-            // retain the absence witness needed to select a coalesce default.
-            if !allow_absent_default
-                && matches!(status, ValueResolution::Absent(_))
-                && matches!(
-                    bindings.source(path.binding()),
-                    Some(BindingValueSource::Upstream)
-                )
-            {
-                return resolve_required_value_status(value, bindings, config);
-            }
-            Ok(status)
-        }
+        Value::Deferred(DeferredValue::ResourceRef { path }) => resolve_plan_reference(
+            value,
+            path.binding_address(),
+            Some(path),
+            bindings,
+            config,
+            allow_absent_default,
+        ),
         Value::Deferred(DeferredValue::BindingRef { binding }) => {
-            resolve_plan_reference(value, binding, None, bindings, config)
+            resolve_plan_reference(value, binding, None, bindings, config, allow_absent_default)
         }
         Value::Deferred(DeferredValue::Access(access)) => {
             let resolved_base = match resolve_ref_value_status_in(
@@ -1487,7 +1568,7 @@ fn resolve_required_value_status<P: PlaceholderKind, B: BindingAddress>(
     value: &Value<P, B>,
     bindings: &ResolvedBindings<P, B>,
     config: ResolutionContext<'_, B>,
-) -> Result<ValueResolution<P, B>, ResolutionError> {
+) -> Result<ExpressionResolution<P, B>, ResolutionError> {
     let resolved = resolve_ref_value_in(value, bindings, config)?;
     if resolved
         .knowledge(&crate::resource::knowledge::KnowledgeContext::validation())
@@ -1804,44 +1885,32 @@ fn resolve_ref_value_in<P: PlaceholderKind, B: BindingAddress>(
         }
         Value::Deferred(DeferredValue::ResourceRef { path }) => {
             let binding_name = path.binding();
-            let attribute_name = path.attribute();
-            if let Some(attrs) = bindings.get(binding_name)
-                && let Some(attr_value) = attrs.get(attribute_name)
-            {
-                let miss_policy = binding_access_miss_policy(binding_name, bindings);
-                return match resolve_public_binding_selection(
-                    attr_value,
-                    path,
-                    bindings,
-                    config,
-                    miss_policy,
-                ) {
-                    Ok(Some(selected)) => Ok(selected.into_value()),
-                    Ok(None) => Ok(value.clone()),
-                    Err(HistoricalSelectionError::Access(error)) => {
-                        Err(error.format_for_path(&path.to_string()).into())
+            match bindings.lookup_attribute(path) {
+                ValueResolution::Present(attr_value) => {
+                    let miss_policy = binding_access_miss_policy(binding_name, bindings);
+                    match resolve_public_binding_selection(
+                        attr_value,
+                        path,
+                        bindings,
+                        config,
+                        miss_policy,
+                    ) {
+                        Ok(Some(selected)) => Ok(selected.into_value()),
+                        Ok(None) => Ok(value.clone()),
+                        Err(HistoricalSelectionError::Access(error)) => {
+                            Err(error.format_for_path(&path.to_string()).into())
+                        }
+                        Err(HistoricalSelectionError::Resolution(error)) => {
+                            Err(authored_read_error(error, path))
+                        }
                     }
-                    Err(HistoricalSelectionError::Resolution(error)) => {
-                        Err(authored_read_error(error, path))
-                    }
-                };
+                }
+                ValueResolution::Absent(absence) => {
+                    absence.required_reference(path)?;
+                    Ok(value.clone())
+                }
+                ValueResolution::Unknown(()) => Ok(value.clone()),
             }
-            if matches!(
-                bindings.source(binding_name),
-                Some(BindingValueSource::Upstream)
-            ) && crate::resource::knowledge::AbsenceWitness::binding_miss(path, bindings)
-                .is_some()
-            {
-                return Err(authored_read_error(
-                    ResolutionError::MissingUpstreamExport {
-                        binding: binding_name.to_string(),
-                        export: attribute_name.to_string(),
-                    },
-                    path,
-                ));
-            }
-            // Local and incomplete bindings may still acquire the attribute.
-            Ok(value.clone())
         }
         Value::Deferred(DeferredValue::IntegerArithmetic(expression)) => {
             let lhs = resolve_ref_value_in(expression.lhs(), bindings, config)?;
@@ -2562,31 +2631,68 @@ mod tests {
     }
 
     #[test]
-    fn required_missing_upstream_export_keeps_local_and_incomplete_reads_deferred() {
+    fn required_missing_managed_attribute_errors_and_other_bindings_stay_deferred() {
         let reference = Value::root_resource_ref("up", "extra", Vec::new());
         let mut local = ResolvedBindings::default();
         local.set_with_completeness(
             "up",
             HashMap::new(),
-            BindingValueSource::Local,
+            BindingValueSource::Managed,
             BindingCompleteness::Complete,
         );
-        let mut incomplete = ResolvedBindings::default();
-        incomplete.set_with_completeness(
-            "up",
-            HashMap::new(),
-            BindingValueSource::Upstream,
-            BindingCompleteness::Incomplete,
+        let expected = ResolutionError::MissingManagedAttribute {
+            binding: "up".into(),
+            attribute: "extra".into(),
+            producer: "up".into(),
+            reason: ManagedAttributeAbsenceReason::NotReturned,
+        };
+        crate::validation::deferred_types::with_session_for_test(
+            &crate::parser::LoadedProviderContext::empty_for_test(),
+            |session| {
+                crate::assert_differ_eq!(
+                    resolve_ref_value(&reference, &local, session),
+                    Err(expected.clone()),
+                );
+                crate::assert_differ_eq!(
+                    resolve_value_for_plan(&reference, &local, session),
+                    Err(expected.clone()),
+                );
+                crate::assert_differ_eq!(
+                    resolve_ref_value_status(&reference, &local, session),
+                    Err(expected),
+                );
+                for (source, completeness) in [
+                    (BindingValueSource::Managed, BindingCompleteness::Incomplete),
+                    (
+                        BindingValueSource::Upstream,
+                        BindingCompleteness::Incomplete,
+                    ),
+                    (
+                        BindingValueSource::DataSource,
+                        BindingCompleteness::Complete,
+                    ),
+                    (
+                        BindingValueSource::Composition,
+                        BindingCompleteness::Complete,
+                    ),
+                ] {
+                    let mut bindings = ResolvedBindings::default();
+                    bindings.set_with_completeness("up", HashMap::new(), source, completeness);
+                    crate::assert_differ_eq!(
+                        resolve_ref_value(&reference, &bindings, session),
+                        Ok(reference.clone()),
+                    );
+                    crate::assert_differ_eq!(
+                        resolve_value_for_plan(&reference, &bindings, session),
+                        Ok(reference.clone()),
+                    );
+                }
+                crate::assert_differ_eq!(
+                    resolve_ref_value(&reference, &ResolvedBindings::default(), session),
+                    Ok(reference.clone()),
+                );
+            },
         );
-        for bindings in [local, incomplete, ResolvedBindings::default()] {
-            crate::assert_differ_eq!(
-                crate::validation::deferred_types::with_session_for_test(
-                    &crate::parser::LoadedProviderContext::empty_for_test(),
-                    |session| resolve_ref_value(&reference, &bindings, session),
-                ),
-                Ok(reference.clone()),
-            );
-        }
     }
 
     #[test]
@@ -2719,7 +2825,7 @@ mod tests {
             bindings.set_with_completeness(
                 "r",
                 attributes,
-                BindingValueSource::Local,
+                BindingValueSource::Managed,
                 BindingCompleteness::Complete,
             );
             for expression in [&left_grouped, &right_grouped] {
@@ -2834,7 +2940,7 @@ mod tests {
         bindings.set_with_completeness(
             "r",
             HashMap::new(),
-            BindingValueSource::Local,
+            BindingValueSource::Managed,
             BindingCompleteness::Complete,
         );
 
@@ -3093,6 +3199,7 @@ mod tests {
             &resolved,
             &state,
             crate::binding_index::BindingCompleteness::Complete,
+            crate::binding_index::BindingValueSource::Managed,
         );
         let default = Value::Concrete(ConcreteValue::String("fallback".into()));
         let expression = coalesce(
@@ -3817,7 +3924,7 @@ mod tests {
             Value::Concrete(ConcreteValue::String("a-b-c".into())),
         );
         let mut bindings = ResolvedBindings::default();
-        bindings.set("q", attrs, BindingValueSource::Local);
+        bindings.set("q", attrs, BindingValueSource::Managed);
         let value = crate::resource::apply_postfix_access(
             Value::Deferred(DeferredValue::FunctionCall {
                 name: crate::builtins::BuiltinFunction::split,
@@ -3953,6 +4060,14 @@ mod tests {
             ),
             expected
         );
+        for reference in [&resource_path, &postfix_access] {
+            let error = crate::validation::deferred_types::with_session_for_test(
+                &crate::parser::LoadedProviderContext::empty_for_test(),
+                |session| resolve_ref_value_status(reference, &bindings, session),
+            )
+            .expect_err("required upstream selections must keep their strict access error");
+            assert_eq!(error, expected.clone().unwrap_err());
+        }
     }
 
     #[test]
@@ -4968,7 +5083,7 @@ mod tests {
                     ),
                 ]))),
             )]),
-            BindingValueSource::Local,
+            BindingValueSource::Managed,
         );
         let config = crate::parser::ProviderContext::new(crate::EnvironmentSnapshot::empty());
         let reference = |key: Option<&str>| {

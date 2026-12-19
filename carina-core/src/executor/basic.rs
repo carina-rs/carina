@@ -806,6 +806,7 @@ pub(super) fn process_basic_result<S: Clone>(
                     request.resolved_desired_attributes(),
                     &state,
                     BindingCompleteness::Complete,
+                    crate::binding_index::BindingValueSource::Managed,
                 );
             });
             let state = *state;
@@ -842,6 +843,7 @@ pub(super) fn process_basic_result<S: Clone>(
                     created.resolved_desired_attributes(),
                     &state,
                     BindingCompleteness::Complete,
+                    crate::binding_index::BindingValueSource::Managed,
                 );
             });
             exec.accumulator.insert_published(
@@ -871,6 +873,7 @@ pub(super) fn process_basic_result<S: Clone>(
                     created.resolved_desired_attributes(),
                     &state,
                     completeness,
+                    crate::binding_index::BindingValueSource::Managed,
                 );
                 accumulated
                     .partial_diagnostics
@@ -916,6 +919,7 @@ pub(super) fn process_basic_result<S: Clone>(
                     request.resolved_desired_attributes(),
                     &state,
                     completeness,
+                    crate::binding_index::BindingValueSource::Managed,
                 );
                 accumulated
                     .partial_diagnostics
@@ -1957,7 +1961,7 @@ mod assert_known_attribute_tests {
             bindings.set_with_completeness(
                 "cert",
                 HashMap::new(),
-                BindingValueSource::Local,
+                BindingValueSource::Managed,
                 BindingCompleteness::PartialReadBack(
                     crate::binding_index::PartialReadBack::from_diagnostic(
                         crate::binding_index::AppliedOperation::Create,
@@ -2002,7 +2006,7 @@ mod assert_known_attribute_tests {
             bindings.set_with_completeness(
                 "cert",
                 HashMap::new(),
-                BindingValueSource::Local,
+                BindingValueSource::Managed,
                 crate::binding_index::BindingCompleteness::PartialReadBack(
                     crate::binding_index::PartialReadBack::from_diagnostic(
                         operation,
@@ -2044,7 +2048,7 @@ mod assert_known_attribute_tests {
         bindings.set_with_completeness(
             "cert",
             HashMap::new(),
-            BindingValueSource::Local,
+            BindingValueSource::Managed,
             crate::binding_index::BindingCompleteness::PartialReadBack(
                 crate::binding_index::PartialReadBack::from_diagnostic(
                     crate::binding_index::AppliedOperation::Create,
@@ -2160,7 +2164,7 @@ mod assert_known_attribute_tests {
             Value::Concrete(ConcreteValue::String("a-b-c".into())),
         );
         let mut bindings = ResolvedBindings::default();
-        bindings.set("q", attrs, BindingValueSource::Local);
+        bindings.set("q", attrs, BindingValueSource::Managed);
         let value = crate::resource::apply_postfix_access(
             Value::Deferred(DeferredValue::FunctionCall {
                 name: crate::builtins::BuiltinFunction::split,
@@ -2352,7 +2356,7 @@ mod assert_known_attribute_tests {
         ]));
 
         let mut bindings = ResolvedBindings::default();
-        bindings.set("cert", HashMap::new(), BindingValueSource::Local);
+        bindings.set("cert", HashMap::new(), BindingValueSource::Managed);
         bindings.set("infra", HashMap::new(), BindingValueSource::Upstream);
 
         let err = assert_known_attribute(&v, "policy_document", &bindings)
@@ -2377,7 +2381,7 @@ mod assert_known_attribute_tests {
     fn local_binding_keeps_existing_wait_block_hint() {
         let path = AccessPath::root_with_segments("cert", "domain_validation_options", vec![]);
         let v = Value::Deferred(DeferredValue::ResourceRef { path });
-        let bindings = bindings_with("cert", BindingValueSource::Local);
+        let bindings = bindings_with("cert", BindingValueSource::Managed);
 
         let err = assert_known_attribute(&v, "resource_records", &bindings)
             .expect_err("Local ResourceRef must still be rejected with wait hint");

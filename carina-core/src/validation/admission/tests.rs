@@ -763,7 +763,7 @@ fn issue_4362_resource_reference_admission_uses_anonymous_overlap() {
                                 resolved.set(
                                     "producer",
                                     HashMap::from([("output".into(), text(&resolved_value))]),
-                                    BindingValueSource::Local,
+                                    BindingValueSource::Managed,
                                 );
                                 let result = pending.clone().discharge(&resolved, session);
                                 assert_eq!(
@@ -842,7 +842,7 @@ fn issue_4362_sibling_destinations_retain_anonymous_value_checks() {
                 resolved.set(
                     "producer",
                     HashMap::from([("output".into(), text(&"a".repeat(length)))]),
-                    BindingValueSource::Local,
+                    BindingValueSource::Managed,
                 );
                 let result = pending.clone().discharge(&resolved, session);
                 assert_eq!(
@@ -1067,7 +1067,7 @@ fn discharge_checks_target_role_arn_and_preserves_error_and_path_once() {
             resolved.set(
                 "producer",
                 HashMap::from([("output".into(), text(""))]),
-                BindingValueSource::Local,
+                BindingValueSource::Managed,
             );
             let error = pending.discharge(&resolved, session).unwrap_err();
             let ResolutionError::AdmissionConstraints(findings) = error.resolution_error() else {
@@ -1138,7 +1138,7 @@ fn plan_retains_apply_sites_and_discharge_places_fitting_value() {
                 resolved.set(
                     "producer",
                     HashMap::from([("output".into(), text("fits"))]),
-                    BindingValueSource::Local,
+                    BindingValueSource::Managed,
                 );
                 let placed = pending.discharge(&resolved, session).unwrap();
                 crate::assert_differ_eq!(placed.value(), &text("fits"));
@@ -1408,7 +1408,7 @@ fn infra_case(binding: &str, nested: bool, uuid: bool) {
             resolved.set(
                 source_name,
                 HashMap::from([(source_attribute.into(), text(&output))]),
-                BindingValueSource::Local,
+                BindingValueSource::Managed,
             );
             let projection =
                 crate::resolver::resolve_ref_value(&symbolic, &resolved, session).unwrap();
@@ -1556,7 +1556,7 @@ fn pending_is_holdable_and_discharged_for_every_assignment_kind() {
         resolved.set(
             "producer",
             HashMap::from([("output".into(), text("ok"))]),
-            BindingValueSource::Local,
+            BindingValueSource::Managed,
         );
         crate::assert_differ_eq!(
             pending.discharge(&resolved, session).unwrap().value(),
@@ -1671,7 +1671,7 @@ fn nested_union_references_retain_local_paths() {
                 resolved.set(
                     "producer",
                     HashMap::from([("output".into(), text("long"))]),
-                    BindingValueSource::Local,
+                    BindingValueSource::Managed,
                 );
                 assert!(pending.discharge(&resolved, session).is_err());
             })
@@ -1706,7 +1706,7 @@ fn active_failure_is_an_error_but_unselected_fallback_failure_is_lazy() {
                 resolved.set(
                     "producer",
                     HashMap::from([("output".into(), text("selected"))]),
-                    BindingValueSource::Local,
+                    BindingValueSource::Managed,
                 );
                 let projection =
                     crate::resolver::resolve_ref_value(&fallback, &resolved, session).unwrap();
@@ -1820,7 +1820,7 @@ fn unavailable_reference_authority_cannot_be_erased_by_resolution() {
         resolved.set(
             "producer",
             HashMap::from([("output".into(), text("resolved"))]),
-            BindingValueSource::Local,
+            BindingValueSource::Managed,
         );
         assert!(pending.discharge(&resolved, session).is_err());
     });
@@ -1920,7 +1920,7 @@ fn partial_catalog_custom_type_error_on_discharge() {
         resolved.set(
             "producer",
             HashMap::from([("output".into(), text("fits"))]),
-            BindingValueSource::Local,
+            BindingValueSource::Managed,
         );
         assert_provider_catalog_error(pending.discharge(&resolved, session).unwrap_err());
     });
@@ -1961,7 +1961,7 @@ fn provider_apply_and_discharge_use_catalog_when_factory_arguments_differ() {
                 resolved.set(
                     "producer",
                     HashMap::from([("output".into(), text("rejected"))]),
-                    BindingValueSource::Local,
+                    BindingValueSource::Managed,
                 );
                 let expected =
                     TypeError::from(crate::parser::CustomTypeValidationError::Rejected {
@@ -2095,7 +2095,7 @@ fn schema_and_contract_lookups_agree_at_apply_and_discharge() {
                     resolved.set(
                         "producer",
                         HashMap::from([("output".into(), output.clone())]),
-                        BindingValueSource::Local,
+                        BindingValueSource::Managed,
                     );
                     let (candidate, boundary) = Candidate::apply(
                         output
@@ -2177,7 +2177,7 @@ fn data_source_attributes_use_the_same_local_obligation_and_discharge() {
         resolved.set(
             "producer",
             HashMap::from([("output".into(), text("fits"))]),
-            BindingValueSource::Local,
+            BindingValueSource::DataSource,
         );
         crate::assert_differ_eq!(
             pending
@@ -2190,7 +2190,7 @@ fn data_source_attributes_use_the_same_local_obligation_and_discharge() {
         resolved.set(
             "producer",
             HashMap::from([("output".into(), text(&"x".repeat(64)))]),
-            BindingValueSource::Local,
+            BindingValueSource::DataSource,
         );
         assert!(pending.discharge(&resolved, session).is_err());
     });
@@ -2494,7 +2494,7 @@ mod identity_member_obligations {
                     resolved.set(
                         "producer",
                         HashMap::from([("output".into(), text(value))]),
-                        BindingValueSource::Local,
+                        BindingValueSource::Managed,
                     );
                     let expected = validate(destination, &role_arn(text(value)), bindings, session);
                     assert_eq!(expected.is_ok(), valid, "{value}: {expected:?}");
@@ -2677,7 +2677,7 @@ mod identity_member_obligations {
                             resolved.set(
                                 "producer",
                                 HashMap::from([("output".into(), literal.clone())]),
-                                BindingValueSource::Local,
+                                BindingValueSource::Managed,
                             );
                             let expected = validate(destination, &literal, bindings, session);
                             assert_eq!(expected.is_ok(), value == 10, "{expected:?}");
@@ -2775,7 +2775,7 @@ mod identity_member_obligations {
                     resolved.set(
                         "producer",
                         HashMap::from([("output".into(), text("bad"))]),
-                        BindingValueSource::Local,
+                        BindingValueSource::Managed,
                     );
                     assert_eq!(
                         pending
@@ -2832,7 +2832,7 @@ fn every_assignment_kind_retains_the_same_member_obligation() {
                     resolved.set(
                         "producer",
                         HashMap::from([("output".into(), text(value))]),
-                        BindingValueSource::Local,
+                        BindingValueSource::Managed,
                     );
                     let expected = validate(&destination, &text(value), bindings, session);
                     assert_eq!(expected.is_ok(), valid);
@@ -2967,7 +2967,7 @@ fn round13_cross_owner_same_identity_defers_in_reference_and_declared_admission(
                             "A".repeat(length).into(),
                         )),
                     )]),
-                    BindingValueSource::Local,
+                    BindingValueSource::Managed,
                 );
                 let result = pending.discharge(&resolved, session);
                 assert_eq!(
@@ -3470,7 +3470,7 @@ pub(crate) fn check_conversion_pending_discharge(
                     "output".into(),
                     Value::Concrete(crate::resource::ConcreteValue::String(text.into())),
                 )]),
-                crate::binding_index::BindingValueSource::Local,
+                crate::binding_index::BindingValueSource::Managed,
             );
             let actual = crate::resolver::resolve_ref_value(
                 &Value::root_resource_ref("producer", "output", vec![]),
