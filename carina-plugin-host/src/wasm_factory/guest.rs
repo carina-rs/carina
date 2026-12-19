@@ -8201,6 +8201,59 @@ pub(super) mod tests {
     }
 
     #[tokio::test]
+    async fn production_plain_http_is_denied_before_tcp_connect() {
+        use wasmtime_wasi::p2::Pollable;
+
+        let mut hooks = AllowListHttpHooks::with_resolver(
+            local_provider_label("mock_http"),
+            amazonaws_network(),
+            Arc::new(StubResolver {
+                addresses: HashMap::from([(
+                    "sts.amazonaws.com".to_string(),
+                    vec!["192.0.2.1:80".parse().unwrap()],
+                )]),
+            }),
+        );
+        let request = hyper::Request::builder()
+            .uri("http://sts.amazonaws.com/secret-path?token=PROBE")
+            .header("authorization", "AWS4-HMAC-SHA256 Credential=PROBE")
+            .body(empty_outgoing_body())
+            .unwrap();
+        let config = wasmtime_wasi_http::p2::types::OutgoingRequestConfig {
+            connect_timeout: std::time::Duration::from_millis(10),
+            ..test_outgoing_request_config(false)
+        };
+
+        let mut response =
+            wasmtime_wasi_http::p2::WasiHttpHooks::send_request(&mut hooks, request, config)
+                .expect("the consented host should reach the spawned resolver task");
+        response.ready().await;
+        let trap = response
+            .unwrap_ready()
+            .expect_err("plain HTTP must trap before TCP connect, not return a transport error");
+        let denial = trap
+            .downcast_ref::<EgressDenied>()
+            .expect("the trap must retain the typed egress denial");
+        // Compare the variant name so this regression also compiles before
+        // the production refusal variant is introduced.
+        assert_eq!(format!("{:?}", denial.reason), "PlainHttpRefused");
+        assert_eq!(denial.destination, "sts.amazonaws.com");
+        let rendered = denial.to_string();
+        assert!(
+            rendered.contains("sts.amazonaws.com")
+                && rendered.contains("provider connections require TLS (https)")
+                && rendered.contains("plain HTTP is refused"),
+            "unexpected plain HTTP denial: {rendered}"
+        );
+        for secret in ["secret-path", "PROBE", "token", "authorization", "http://"] {
+            assert!(
+                !rendered.contains(secret),
+                "request contents leaked: {rendered}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn post_resolution_policy_denial_is_an_outer_trap() {
         use wasmtime_wasi::p2::Pollable;
 
