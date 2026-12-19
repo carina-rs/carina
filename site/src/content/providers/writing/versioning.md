@@ -23,6 +23,7 @@ Since v0.5.0, the first release that checks the version, every release has set t
 
 | Carina release | Protocol version | Oldest provider protocol it loads |
 |----------------|------------------|-----------------------------------|
+| v0.21.0 | 30 | 30 |
 | v0.20.0 | 29 | 29 |
 | v0.19.0 | 28 | 28 |
 | v0.18.0 | 28 | 28 |
