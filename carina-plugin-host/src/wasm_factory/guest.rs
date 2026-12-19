@@ -8500,12 +8500,7 @@ pub(super) mod tests {
                 }
                 None => panic!("the exact HTTP test route must select its destination"),
             };
-        let destination = VettedDestination::from_http_test_route(
-            AllowedHost {
-                host: "phase-test.invalid".to_string(),
-            },
-            test_destination,
-        );
+        let transport = VettedTransport::PlainHttpTestRoute(test_destination);
         let server = std::thread::spawn(move || {
             let mut stream = listener
                 .accept_within(std::time::Duration::from_secs(5))
@@ -8519,7 +8514,7 @@ pub(super) mod tests {
                 .expect("read request before close")
         });
 
-        let error = send_request_handler(request, config, destination, None)
+        let error = send_request_handler(request, config, transport, None)
             .await
             .expect_err("closing before a response should fail the request");
         let bytes_read = server.join().expect("loopback server should finish");
