@@ -102,6 +102,25 @@ impl Scenario {
         self.configure("orphan");
         self.success(&["plan", "--out", "missing.plan.json", "."]);
     }
+
+    fn depose_current(&self) -> Value {
+        let mut state = self.state();
+        let row = &mut state["resources"][0];
+        row["deposed"] = serde_json::json!([{
+            "key": "00000000-0000-4000-8000-000000000001",
+            "identifier": row["current"]["identifier"],
+            "attributes": row["current"]["attributes"],
+            "dependency_bindings": [],
+        }]);
+        row["current"] = serde_json::json!({"kind": "none"});
+        let deposed = row["deposed"].clone();
+        fs::write(
+            self.project.path().join("carina.state.json"),
+            serde_json::to_vec_pretty(&state).unwrap(),
+        )
+        .unwrap();
+        deposed
+    }
 }
 
 fn text(output: &Output) -> String {
@@ -149,6 +168,40 @@ fn destroy_missing_row_summary_reports_retirements() {
     assert!(
         output.contains("Destroy complete! 0 resources destroyed, 1 removed from state.\n"),
         "destroy completion must count state removals: {output}"
+    );
+    s.assert_retired();
+    s.assert_no_delete();
+}
+
+#[test]
+fn destroy_explicit_only_removed_output_stays_identical() {
+    let s = Scenario::new("single");
+    s.configure("orphan");
+    fs::write(
+        s.project.path().join("main.crn"),
+        "removed { from = mock.test.resource 'r' }\n",
+    )
+    .unwrap();
+    let output = s.run(
+        &["destroy", "--auto-approve", "."],
+        &[("CARINA_MOCK_READ_FAIL_FOR", "*")],
+    );
+    let rendered = text(&output);
+    assert!(output.status.success(), "{rendered}");
+    assert_eq!(
+        rendered,
+        format!(
+            concat!(
+                "Acquiring state lock...\n  ✓ Lock acquired\nUsing mock provider\n",
+                "Refreshing state...\n\nDestroy Plan:\n\n",
+                "  ~ mock.test.resource r (remove from state)\n\n",
+                "Plan: 0 to destroy.\n\nRemoved 1 resource(s) from state.\n\n",
+                "Saving state...\n  ✓ State saved (serial: {})\n\n",
+                "Destroy complete! 0 resources destroyed.\n  ✓ Lock released\n",
+            ),
+            s.state()["serial"],
+        ),
+        "explicit-only destroy must preserve main's output: {rendered}"
     );
     s.assert_retired();
     s.assert_no_delete();
@@ -217,7 +270,7 @@ fn destroy_read_failure_preserves_absent_row() {
 }
 
 #[test]
-fn missing_read_error_preserves_persisted_partial_markers() {
+fn failed_live_reads_preserve_rows_with_partial_read_markers() {
     use carina_core::resource::{PartialReadMarker, PendingReRead};
     for pending in [
         PendingReRead::not_found(),
@@ -410,6 +463,51 @@ fn saved_plan_retires_still_missing_row() {
 }
 
 #[test]
+fn saved_plan_after_state_refresh_reports_already_removed() {
+    let s = Scenario::new("single");
+    s.saved_orphan();
+    s.success(&["state", "refresh", "."]);
+    s.assert_retired();
+    let output = s.success(&["apply", "--auto-approve", "missing.plan.json"]);
+    assert!(
+        output.contains("mock.test.resource r: already removed from state\n"),
+        "{output}"
+    );
+    assert!(
+        output.contains("Apply complete! 0 changes applied.\n"),
+        "{output}"
+    );
+    assert!(!output.contains(REMOVED), "{output}");
+    s.assert_retired();
+    s.assert_no_delete();
+}
+
+#[test]
+fn saved_plan_deposed_only_row_reports_already_removed() {
+    let s = Scenario::new("single");
+    s.saved_orphan();
+    let deposed = s.depose_current();
+    let output = s.run(
+        &["apply", "--auto-approve", "missing.plan.json"],
+        &[("CARINA_MOCK_READ_FAIL_FOR", "*")],
+    );
+    let rendered = text(&output);
+    assert!(output.status.success(), "{rendered}");
+    assert!(
+        rendered.contains("mock.test.resource r: already removed from state\n"),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains("Apply complete! 0 changes applied.\n"),
+        "{rendered}"
+    );
+    assert!(!rendered.contains(REMOVED), "{rendered}");
+    assert_eq!(s.state()["resources"][0]["current"]["kind"], "none");
+    assert_eq!(s.state()["resources"][0]["deposed"], deposed);
+    s.assert_no_delete();
+}
+
+#[test]
 fn saved_plan_reappeared_resource_is_drift() {
     let s = Scenario::new("single");
     let (identifier, object) = s.remove_object("r");
@@ -454,6 +552,60 @@ fn saved_plan_read_failure_preserves_row() {
 }
 
 #[test]
+fn saved_plan_remove_without_absent_snapshot_requires_current_removed_claim() {
+    let s = Scenario::new("single");
+    s.saved_orphan();
+    let file = s.project.path().join("missing.plan.json");
+    let mut plan: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    assert_eq!(plan["plan"]["effects"].as_array().unwrap().len(), 1);
+    assert!(plan["plan"]["effects"][0].get("Remove").is_some());
+    assert_eq!(plan["current_states"].as_array().unwrap().len(), 1);
+    plan["current_states"] = serde_json::json!([]);
+    fs::write(file, serde_json::to_vec_pretty(&plan).unwrap()).unwrap();
+    let before = s.state_bytes();
+    let output = s.run(
+        &["apply", "--auto-approve", "missing.plan.json"],
+        &[("CARINA_MOCK_READ_FAIL_FOR", "*")],
+    );
+    let rendered = text(&output);
+    assert!(!output.status.success(), "{rendered}");
+    assert!(
+        rendered.contains("without an explicit `removed` claim or live not-found evidence"),
+        "{rendered}"
+    );
+    assert!(!rendered.contains("Applying changes..."), "{rendered}");
+    assert_eq!(s.state_bytes(), before);
+    s.assert_no_delete();
+}
+
+#[test]
+fn saved_plan_explicit_remove_requires_current_removed_declaration() {
+    let s = Scenario::new("single");
+    s.configure("orphan");
+    fs::write(
+        s.project.path().join("main.crn"),
+        "removed { from = mock.test.resource 'r' }\n",
+    )
+    .unwrap();
+    s.success(&["plan", "--out", "removed.plan.json", "."]);
+    s.configure("orphan");
+    let before = s.state_bytes();
+    let output = s.run(
+        &["apply", "--auto-approve", "removed.plan.json"],
+        &[("CARINA_MOCK_READ_FAIL_FOR", "*")],
+    );
+    let rendered = text(&output);
+    assert!(!output.status.success(), "{rendered}");
+    assert!(
+        rendered.contains("without an explicit `removed` claim or live not-found evidence"),
+        "{rendered}"
+    );
+    assert!(!rendered.contains("Applying changes..."), "{rendered}");
+    assert_eq!(s.state_bytes(), before);
+    s.assert_no_delete();
+}
+
+#[test]
 fn synthesized_absence_never_removes_a_row() {
     let s = Scenario::new("single");
     s.configure("mixed");
@@ -488,31 +640,44 @@ fn state_refresh_missing_row_output_stays_identical() {
 
 #[test]
 fn state_refresh_deposed_only_row_output_stays_identical() {
+    assert_deposed_only_refresh_output("orphan");
+}
+
+#[test]
+fn state_refresh_configured_deposed_only_row_output_stays_identical() {
+    assert_deposed_only_refresh_output("single");
+}
+
+fn assert_deposed_only_refresh_output(fixture: &str) {
     let s = Scenario::new("single");
-    let mut state = s.state();
-    let row = &mut state["resources"][0];
-    row["deposed"] = serde_json::json!([{
-        "key": "00000000-0000-4000-8000-000000000001",
-        "identifier": row["current"]["identifier"],
-        "attributes": row["current"]["attributes"],
-        "dependency_bindings": [],
-    }]);
-    row["current"] = serde_json::json!({"kind": "none"});
-    let deposed = row["deposed"].clone();
-    fs::write(
-        s.project.path().join("carina.state.json"),
-        serde_json::to_vec_pretty(&state).unwrap(),
-    )
-    .unwrap();
-    s.configure("orphan");
+    let deposed = s.depose_current();
+    s.configure(fixture);
     let output = s.success(&["state", "refresh", "."]);
     assert!(
-        output.contains("mock.test.resource \"r\" (orphan):\n    - resource no longer exists\n"),
-        "deposed-only rows must retain main's absence output: {output}"
+        !output.contains("mock.test.resource \"r\""),
+        "main prints no resource block for a deposed-only row: {output}"
     );
-    assert!(
-        output.contains("State refreshed: 1 resource updated, 0 resources unchanged,"),
-        "deposed-only rows must retain main's updated count: {output}"
+    assert_eq!(
+        output
+            .lines()
+            .find(|line| line.starts_with("State refreshed:")),
+        Some(
+            "State refreshed: 0 resources updated, 0 resources unchanged, 0 deposed generations reconciled (0 removed, 0 updated, 1 unchanged)."
+        ),
+        "deposed-only rows must retain main's exact summary: {output}"
+    );
+    assert_eq!(
+        output,
+        format!(
+            concat!(
+                "Acquiring state lock...\n  ✓ Lock acquired\nUsing mock provider\n\n",
+                "Refreshing state...\n\n",
+                "State refreshed: 0 resources updated, 0 resources unchanged, ",
+                "0 deposed generations reconciled (0 removed, 0 updated, 1 unchanged).\n",
+                "  ✓ State saved (serial: {})\n",
+            ),
+            s.state()["serial"],
+        ),
     );
     assert_eq!(s.state()["resources"][0]["current"]["kind"], "none");
     assert_eq!(s.state()["resources"][0]["deposed"], deposed);

@@ -264,16 +264,32 @@ impl MissingStateRetirements {
 pub(crate) struct ApplyStateRemovals {
     explicit: ResolvedRemovedClaims,
     missing: MissingStateRetirements,
+    already_removed: HashSet<ResolvedResourceId>,
 }
 
 pub(crate) enum RemovalAuthority<'a> {
     Explicit,
     ConfirmedMissing(&'a ConfirmedNotFound),
+    AlreadyRemoved,
 }
 
 impl ApplyStateRemovals {
     pub(crate) fn new(explicit: ResolvedRemovedClaims, missing: MissingStateRetirements) -> Self {
-        Self { explicit, missing }
+        Self {
+            explicit,
+            missing,
+            already_removed: HashSet::new(),
+        }
+    }
+
+    /// Saved automatic removals whose locked row has no current instance.
+    /// These effects grant no authority to clean up any persisted state.
+    pub(crate) fn with_already_removed(
+        mut self,
+        ids: impl IntoIterator<Item = ResolvedResourceId>,
+    ) -> Self {
+        self.already_removed.extend(ids);
+        self
     }
 
     pub(crate) fn authority(
@@ -282,6 +298,9 @@ impl ApplyStateRemovals {
     ) -> Result<RemovalAuthority<'_>, AppError> {
         if self.explicit.ids().any(|claimed| claimed == id) {
             return Ok(RemovalAuthority::Explicit);
+        }
+        if self.already_removed.contains(id) {
+            return Ok(RemovalAuthority::AlreadyRemoved);
         }
         self.missing.get(id.as_inner()).map(RemovalAuthority::ConfirmedMissing).ok_or_else(|| {
             AppError::Validation(format!(
@@ -306,10 +325,23 @@ impl ApplyStateRemovals {
         effects: &[Effect<S>],
     ) -> Result<(), AppError> {
         for effect in effects {
-            if let Effect::Remove { id } = effect
-                && let RemovalAuthority::ConfirmedMissing(evidence) = self.authority(id)?
-            {
-                retire_confirmed_missing(state, evidence)?;
+            if let Effect::Remove { id } = effect {
+                match self.authority(id)? {
+                    RemovalAuthority::ConfirmedMissing(evidence) => {
+                        retire_confirmed_missing(state, evidence)?;
+                    }
+                    RemovalAuthority::AlreadyRemoved
+                        if state
+                            .find_resource_for_id(id.as_inner())
+                            .is_some_and(|row| row.has_current_instance()) =>
+                    {
+                        return Err(AppError::Validation(format!(
+                            "Cannot skip saved removal for {}: the persisted current instance changed; create a new plan before applying",
+                            id.human(),
+                        )));
+                    }
+                    RemovalAuthority::Explicit | RemovalAuthority::AlreadyRemoved => {}
+                }
             }
         }
         Ok(())
@@ -442,6 +474,34 @@ mod tests {
         );
         assert!(no_evidence().apply_to(&mut state, plan.effects()).is_err());
         assert_eq!(serde_json::to_value(&state).unwrap(), before);
+    }
+
+    #[test]
+    fn already_removed_saved_effect_is_a_noop_and_cannot_retire_current() {
+        let id = ResolvedResourceId::with_provider_identity("mock", "test.resource", "r", None);
+        let mut plan: carina_core::plan::Plan = carina_core::plan::Plan::new();
+        plan.add(Effect::Remove { id: id.clone() });
+        let removals = ApplyStateRemovals::new(
+            ResolvedRemovedClaims::resolve(&[], None),
+            MissingStateRetirements::default(),
+        )
+        .with_already_removed([id]);
+        assert_eq!(
+            super::super::effect_execution::execute_state_only_effects(
+                crate::output_style::ColorMode::Plain,
+                plan.effects(),
+                &removals,
+            )
+            .unwrap(),
+            0,
+        );
+        let mut absent = StateFile::new();
+        removals.apply_to(&mut absent, plan.effects()).unwrap();
+        assert!(absent.resources().is_empty());
+        let mut current = state();
+        let before = serde_json::to_value(&current).unwrap();
+        assert!(removals.apply_to(&mut current, plan.effects()).is_err());
+        assert_eq!(serde_json::to_value(&current).unwrap(), before);
     }
 
     #[tokio::test]

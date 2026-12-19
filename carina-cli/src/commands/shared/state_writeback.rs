@@ -1818,8 +1818,9 @@ fn decompose_with_moved_origins<'a, S>(
         } else if let Effect::Remove { id } = effect {
             match removals.authority(id)? {
                 RemovalAuthority::Explicit => wb.add_cleanup(id.clone())?,
-                // The shared retirement function already handled this row.
-                RemovalAuthority::ConfirmedMissing(_) => {}
+                // Confirmed retirements use the shared function; already
+                // absent current instances must retain deposed generations.
+                RemovalAuthority::ConfirmedMissing(_) | RemovalAuthority::AlreadyRemoved => {}
             }
         } else {
             for id in effect.writeback_cleanup_ids(successfully_deleted) {

@@ -193,14 +193,18 @@ pub(crate) fn execute_state_only_effects<S>(
     removals.validate(effects)?;
     let mut completed = 0;
     for effect in effects {
-        if let Effect::Remove { id } = effect
-            && matches!(
-                removals.authority(id)?,
-                super::managed_refresh::RemovalAuthority::ConfirmedMissing(_)
-            )
-        {
-            completed += 1;
-            continue;
+        if let Effect::Remove { id } = effect {
+            match removals.authority(id)? {
+                super::managed_refresh::RemovalAuthority::ConfirmedMissing(_) => {
+                    completed += 1;
+                    continue;
+                }
+                super::managed_refresh::RemovalAuthority::AlreadyRemoved => {
+                    println!("{}: already removed from state", id.human());
+                    continue;
+                }
+                super::managed_refresh::RemovalAuthority::Explicit => {}
+            }
         }
         if let Some(line) = format_state_only_effect_line(color_mode, effect) {
             println!("{}", line);

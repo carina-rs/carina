@@ -967,7 +967,7 @@ validated_config.provider_plan())
         delete_effects.len(),
         prevent_destroy_resources.len(),
     );
-    let removed_count = prepared_rows.removed.ids().count() + missing_retirements.ids().count();
+    let removed_count = missing_retirements.ids().count();
     let mut summary = format!("Plan: {} to destroy", counts.to_destroy.to_string().red(color_mode));
     if removed_count > 0 {
         summary.push_str(&format!(", {} to remove from state", removed_count.to_string().yellow(color_mode)));

@@ -1759,7 +1759,7 @@ pub(crate) async fn run_state_refresh_locked(
     // Expansion can make a pre-expansion orphan desired. Keep orphan metadata
     // typed until this non-planning command needs one unified writeback view.
     let desired_ids: HashSet<ResourceId> = sorted_resources.iter().map(|r| r.id.clone()).collect();
-    let mut orphan_ids: Vec<ResolvedResourceId> = orphans
+    let orphan_ids: Vec<ResolvedResourceId> = orphans
         .keys()
         .filter(|id| !desired_ids.contains(*id))
         .cloned()
@@ -1856,29 +1856,6 @@ pub(crate) async fn run_state_refresh_locked(
     drop(refresh_phase);
 
     let mut refresh_counts = StateRefreshCounts::default();
-
-    // A deposed-only row has no current read target. Keep its historical
-    // absence display/count without granting authority to retire anything.
-    for row in state
-        .resources()
-        .iter()
-        .filter(|row| !row.has_current_instance())
-    {
-        let id = ResolvedResourceId::with_provider_identity(
-            row.provider.clone(),
-            row.resource_type.clone(),
-            row.identity.clone(),
-            row.directives.provider_instance.clone(),
-        );
-        if prepared_rows.refreshable.current(id.as_inner()).is_none() {
-            continue;
-        }
-        if !desired_ids.contains(id.as_inner()) && !orphan_ids.contains(&id) {
-            orphan_ids.push(id.clone());
-        }
-        let current = state.build_state_for_resource(id.as_inner());
-        managed_current.entry(id.into_inner()).or_insert(current);
-    }
 
     for resource in &resolved_resources {
         if missing_provider_identifier_ids.contains(&resource.id) {
@@ -2632,8 +2609,10 @@ fn diff_display_update_resource_with_provider(
         && existing_rs.has_current_instance()
         && missing_retirements.get(id.as_inner()).is_none()
     {
-        counts.unchanged += 1;
-        return Ok(());
+        return Err(AppError::Config(format!(
+            "Internal error: not-found read of persisted current row {} has no live not-found evidence",
+            id.human(),
+        )));
     }
 
     let resolved_comparison = provider.comparison_for(schemas, id.as_inner())?;
@@ -6032,6 +6011,36 @@ mod tests {
             .get("tags")
             .expect("tags should still be stored");
         assert_eq!(stored_again, stored_tags);
+    }
+
+    #[test]
+    fn state_refresh_not_found_without_evidence_is_an_internal_error() {
+        let id = ResolvedResourceId::with_provider_identity("mock", "test.resource", "r", None);
+        let mut state = StateFile::new();
+        state
+            .upsert_resource(
+                ResourceState::try_applied("test.resource", "r", "mock", "r-id").unwrap(),
+            )
+            .unwrap();
+        let before = serde_json::to_value(&state).unwrap();
+        let mut counts = StateRefreshCounts::default();
+        let error = diff_display_update_resource(
+            crate::output_style::ColorMode::Plain,
+            &id,
+            &Current::absent(id.as_inner().clone()),
+            &mut state,
+            None,
+            &SchemaRegistry::new(),
+            "",
+            &mut counts,
+        )
+        .expect_err("a persisted current row's not-found read must carry live evidence");
+        let message = error.to_string();
+        assert!(message.contains("Internal error"), "{message}");
+        assert!(message.contains("live not-found evidence"), "{message}");
+        assert_eq!(counts.updated, 0);
+        assert_eq!(counts.unchanged, 0);
+        assert_eq!(serde_json::to_value(&state).unwrap(), before);
     }
 
     #[test]

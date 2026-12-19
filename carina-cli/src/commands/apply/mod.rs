@@ -3425,6 +3425,20 @@ async fn run_apply_from_plan_using(
     let loaded_current_config =
         carina_core::config_loader::ProviderConfigurationSources::read(base_dir)
             .and_then(|sources| providers.load_saved_candidate_sources(sources, provider_context));
+    let current_removed_blocks = loaded_current_config.as_ref().ok().map(|config| {
+        config
+            .parsed
+            .parsed()
+            .state_blocks
+            .iter()
+            .filter_map(|block| {
+                let carina_core::parser::StateBlock::Removed { from } = block else {
+                    return None;
+                };
+                Some(carina_core::parser::StateBlock::Removed { from: from.clone() })
+            })
+            .collect()
+    });
     let (inspected_plan, parsed_backend) = match inspected_plan {
         InspectedPlanFile::Verified(plan) => {
             let parsed_backend = match loaded_current_config {
@@ -3433,7 +3447,10 @@ async fn run_apply_from_plan_using(
                 Err(_) => None,
             };
             (
-                ProviderBoundPlanFile::verified(plan, providers),
+                ProviderBoundPlanFile::verified(
+                    plan.with_current_removed_blocks(current_removed_blocks),
+                    providers,
+                ),
                 parsed_backend,
             )
         }
