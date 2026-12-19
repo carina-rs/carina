@@ -19,10 +19,12 @@ use crate::plan::{
 use crate::provider::{LiftedSavedAttrs, ProviderRouter};
 use crate::replacement::{Dependent, Dependents, ReplacementRequest, resolve_replacement};
 use crate::resolved_graph::{ExpandedBindingIndex, ExpandedGraphResolutionError};
+#[cfg(any(test, feature = "test-utils"))]
+use crate::resource::plan_input_desired_resources;
 use crate::resource::{
     AbsoluteBindingAddress, ConcreteValue, Current, Directives, PlanInputCurrent, PlanInputDesired,
     PlanInputDesiredResources, ResolvedDataSource, ResolvedResource, ResolvedResourceId, Resource,
-    ResourceId, SnapshotState as State, Value, plan_input_desired_resources,
+    ResourceId, SnapshotState as State, Value,
 };
 use crate::schema::{
     AttrTypeKind, CompiledAttributeType as AttributeType, CompiledResourceSchema as ResourceSchema,
@@ -50,6 +52,10 @@ mod creation_tests;
 #[cfg(test)]
 #[path = "cascade_source_tests.rs"]
 mod cascade_source_tests;
+
+#[cfg(test)]
+#[path = "wait_tests.rs"]
+mod wait_tests;
 
 /// The apply-time target set retained for one planning call.
 ///
@@ -317,9 +323,10 @@ impl<'a> CascadeDependents<'a> {
 /// ```
 #[must_use = "finish planning to emit the retained deferred targets"]
 pub struct PendingCascadePlan {
-    plan: PendingWaitPlan<'static>,
+    plan: PendingWaitPlan,
     deferred: ResolvedDeferredCreateTargets,
     registry: SchemaRegistry,
+    provider: ProviderRouter,
 }
 
 impl PendingCascadePlan {
@@ -335,8 +342,9 @@ impl PendingCascadePlan {
             plan,
             deferred,
             registry,
+            provider,
         } = self;
-        let (mut plan, apply_inputs) = plan.finish(&registry, |plan| {
+        let (mut plan, apply_inputs) = plan.finish(&registry, &provider, |plan| {
             complete(&mut crate::planning_state::PlanFinalization { plan });
             add_deferred_create_effects(plan, deferred);
             plan.own_deferred_child_ops();
@@ -960,6 +968,7 @@ pub(super) fn filter_non_removable_removals<S, D>(
 /// This low-level entry does not pre-read data sources: every supplied query
 /// remains apply-time work. Callers with pre-read outcomes use
 /// [`create_plan_with_cascades`] and retain those outcomes in [`CascadeDependents`].
+#[cfg(any(test, feature = "test-utils"))]
 pub fn create_plan(
     managed: &[ResolvedResource],
     data_sources: &[ResolvedDataSource],
@@ -1031,6 +1040,7 @@ pub fn create_plan_for_test(
     )
 }
 
+#[cfg(any(test, feature = "test-utils"))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn create_plan_with_provider(
     managed: &[ResolvedResource],
@@ -1062,13 +1072,13 @@ pub(crate) fn create_plan_with_provider(
     let plan = build.lower_replacements(
         managed,
         data_sources,
-        PendingWaitProvider::Borrowed(provider),
         ApplyGraphInputs::before_reads(),
         managed_current,
         wait_bindings,
         directives_map,
     );
-    plan.finish(registry, |_| {}).map(|(plan, _)| plan)
+    plan.finish(registry, provider, |_| {})
+        .map(|(plan, _)| plan)
 }
 
 /// Cascade replacements and retain their deferred targets in the returned
@@ -1119,7 +1129,6 @@ pub fn create_plan_with_cascades(
     let plan = build.lower_replacements(
         managed.authored(),
         data_sources,
-        PendingWaitProvider::Routed(provider.clone()),
         dependents.apply_time_reads,
         managed_current,
         wait_bindings,
@@ -1129,6 +1138,7 @@ pub fn create_plan_with_cascades(
         plan,
         deferred: dependents.deferred,
         registry: registry.clone(),
+        provider: provider.clone(),
     })
 }
 
@@ -1633,17 +1643,15 @@ fn pending_replace_from_parts(
 }
 
 impl PlanBuild {
-    #[allow(clippy::too_many_arguments)]
-    fn lower_replacements<'provider>(
+    fn lower_replacements(
         self,
         authored_managed: &[ResolvedResource],
         data_sources: &[ResolvedDataSource],
-        provider: PendingWaitProvider<'provider>,
         apply_inputs: ApplyGraphInputs,
         current_states: HashMap<ResourceId, PlanInputCurrent>,
         wait_bindings: &[ResolvedWaitBinding],
         prior_directives: &HashMap<ResourceId, PersistedDirectives>,
-    ) -> PendingWaitPlan<'provider> {
+    ) -> PendingWaitPlan {
         let Self {
             mut plan,
             pending_replaces,
@@ -1661,7 +1669,6 @@ impl PlanBuild {
             apply_inputs,
             current_states,
             known_bindings: known_binding_names(authored_managed, data_sources),
-            provider,
         }
     }
 }
@@ -1671,22 +1678,16 @@ impl PlanBuild {
 /// There is no raw-plan accessor or conversion. Completing all remaining
 /// effects and lowering waits is one consuming transition, shared by the direct
 /// and cascading planning routes.
-struct PendingWaitPlan<'provider> {
+struct PendingWaitPlan {
     plan: Plan,
     wait_bindings: Vec<ResolvedWaitBinding>,
     apply_inputs: ApplyGraphInputs,
     current_states: HashMap<ResourceId, PlanInputCurrent>,
     known_bindings: HashMap<AbsoluteBindingAddress, ResolvedResourceId>,
-    provider: PendingWaitProvider<'provider>,
-}
-
-enum PendingWaitProvider<'provider> {
-    Borrowed(&'provider dyn crate::provider::HostProvider),
-    Routed(ProviderRouter),
 }
 
 #[cfg(test)]
-impl PendingWaitPlan<'static> {
+impl PendingWaitPlan {
     /// Hand-built admission fixtures have no authored wait declarations.
     fn for_test(plan: Plan) -> Self {
         Self {
@@ -1695,24 +1696,15 @@ impl PendingWaitPlan<'static> {
             apply_inputs: ApplyGraphInputs::before_reads(),
             current_states: HashMap::new(),
             known_bindings: HashMap::new(),
-            provider: PendingWaitProvider::Routed(ProviderRouter::new()),
         }
     }
 }
 
-impl PendingWaitProvider<'_> {
-    fn as_host(&self) -> &dyn crate::provider::HostProvider {
-        match self {
-            Self::Borrowed(provider) => *provider,
-            Self::Routed(provider) => provider,
-        }
-    }
-}
-
-impl PendingWaitPlan<'_> {
+impl PendingWaitPlan {
     fn finish(
         self,
         registry: &SchemaRegistry,
+        provider: &dyn crate::provider::HostProvider,
         complete: impl FnOnce(&mut Plan),
     ) -> super::PlanComparisonResult<(Plan, ApplyGraphInputs)> {
         let Self {
@@ -1721,7 +1713,6 @@ impl PendingWaitPlan<'_> {
             apply_inputs,
             current_states,
             known_bindings,
-            provider,
         } = self;
         complete(&mut plan);
         // Lower each `wait` declaration into an `Effect::Wait`.
@@ -1796,19 +1787,7 @@ impl PendingWaitPlan<'_> {
             // Completed observations do not gate a wait, but cannot stand in
             // for a read that needed to observe the world after it held. Use
             // the same work decision for rejection and wait elision below.
-            let work = wait_has_work(&plan, &current_states, target_id, &until);
-            if !matches!(&work, Ok(false)) {
-                for reader in completed_readers {
-                    plan.add_error(PlanError::new(
-                        reader,
-                        PlanErrorKind::DataSourceReadBeforeWait {
-                            wait_binding: wait_binding.to_string(),
-                            target: diagnostic_id.clone(),
-                        },
-                    ));
-                }
-            }
-            let wait_has_work = match work {
+            let wait_has_work = match wait_has_work(&plan, &current_states, target_id, &until) {
                 Ok(work) => work,
                 Err(error) => {
                     plan.add_error(PlanError::new(
@@ -1818,6 +1797,18 @@ impl PendingWaitPlan<'_> {
                     continue;
                 }
             };
+            if wait_has_work {
+                for reader in completed_readers {
+                    plan.add_error(PlanError::new(
+                        reader,
+                        PlanErrorKind::DataSourceReadBeforeWait {
+                            wait_binding: wait_binding.to_string(),
+                            target: diagnostic_id.clone(),
+                            target_binding: wb.until_predicate.root.clone(),
+                        },
+                    ));
+                }
+            }
             if !gates_a_pending_change {
                 continue;
             }
@@ -1842,7 +1833,7 @@ impl PendingWaitPlan<'_> {
             // because `depends_on` is the user's source of truth and must never be
             // weakened by provider-derived knowledge.
             explicit_dependencies.extend(satisfier_augmentation(
-                provider.as_host(),
+                provider,
                 target_id.as_inner(),
                 &attr,
                 &known_bindings,
@@ -1864,7 +1855,7 @@ impl PendingWaitPlan<'_> {
 }
 
 /// The shared work predicate for completed-read rejection and wait lowering
-/// (#3358 / #4706). Missing state, a pending target mutation, or an unsatisfied
+/// (#3358 / #4706). Missing state, a pending remote mutation, or an unsatisfied
 /// cached predicate requires work. Secret evaluation failures remain typed.
 fn wait_has_work(
     plan: &Plan,
@@ -1887,14 +1878,30 @@ fn wait_has_work(
     Ok(cached_inputs
         .as_ref()
         .map(|inputs| {
-            let target_is_mutating = plan
-                .effects()
-                .iter()
-                .any(|e| e.resource_id() == target_id.as_inner() && e.is_mutating());
+            let target_attributes_may_change = plan.effects().iter().any(|effect| {
+                effect.resource_id() == target_id.as_inner() && can_change_remote_attributes(effect)
+            });
             let target_needs_wait = !until.evaluate(inputs);
-            target_is_mutating || target_needs_wait
+            target_attributes_may_change || target_needs_wait
         })
         .unwrap_or(true))
+}
+
+fn can_change_remote_attributes(effect: &Effect) -> bool {
+    match effect {
+        Effect::Read { .. } => false,            // Observes a data source.
+        Effect::Create(_) => true,               // Creates the remote object.
+        Effect::ResumeCreate { .. } => true,     // Continues an unfinished provider create.
+        Effect::Update { .. } => true,           // Writes remote attributes.
+        Effect::Delete { .. } => true,           // Removes the remote object.
+        Effect::Import { .. } => false,          // Reads and adopts an existing object into state.
+        Effect::Remove { .. } => false,          // Forgets local state without deleting the object.
+        Effect::Move { .. } => false,            // Changes only the local address.
+        Effect::ReleaseListKeys { .. } => false, // Changes only local ownership metadata.
+        Effect::Wait { .. } => false,            // Polls without writing remote attributes.
+        Effect::DeferredCreate(_) => true,       // Expands into provider creates.
+        Effect::DeferredReplace(_) => true,      // Expands into provider deletes and creates.
+    }
 }
 
 fn known_binding_names(

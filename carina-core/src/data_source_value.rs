@@ -242,6 +242,7 @@ impl DataSourceValue {
 /// cannot independently be reinterpreted as apply-time work.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum DataSourceReadTiming {
+    #[cfg(any(test, feature = "test-utils"))]
     BeforeReads,
     Outcomes(HashSet<ResourceId>),
 }
@@ -249,6 +250,7 @@ pub(crate) enum DataSourceReadTiming {
 impl DataSourceReadTiming {
     pub(crate) fn runs_at_apply(&self, id: &ResourceId) -> bool {
         match self {
+            #[cfg(any(test, feature = "test-utils"))]
             Self::BeforeReads => true,
             Self::Outcomes(apply_reads) => apply_reads.contains(id),
         }

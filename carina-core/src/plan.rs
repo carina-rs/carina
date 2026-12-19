@@ -209,6 +209,7 @@ pub enum PlanErrorKind {
     DataSourceReadBeforeWait {
         wait_binding: String,
         target: ResourceId,
+        target_binding: crate::resource::AbsoluteBindingAddress,
     },
     /// A schema value constraint failed after one or more authored
     /// references became known.
@@ -530,9 +531,10 @@ impl PlanErrorKind {
             Self::DataSourceReadBeforeWait {
                 wait_binding,
                 target,
+                target_binding,
             } => write!(
                 f,
-                "data source was read during planning before wait `{wait_binding}` on target `{target}` could hold; this combination is not supported yet"
+                "data source was read during planning before wait `{wait_binding}` on target `{target}` could hold; this combination is not supported yet. If the read does not need to wait, reference `{target_binding}` directly instead of `{wait_binding}`."
             ),
             Self::Knowledge { attribute, error } => write!(f, "{attribute}: {error}"),
             Self::ValueResolution { attribute, error } => write!(f, "{attribute}: {error}"),

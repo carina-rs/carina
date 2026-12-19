@@ -117,6 +117,7 @@ pub struct ApplyGraphInputs {
 impl ApplyGraphInputs {
     /// The low-level differ has not performed any pre-reads. Every query is
     /// still pending, even when its input values are already known.
+    #[cfg(any(test, feature = "test-utils"))]
     pub fn before_reads() -> Self {
         Self::from_read_timing(crate::data_source_value::DataSourceReadTiming::BeforeReads)
     }

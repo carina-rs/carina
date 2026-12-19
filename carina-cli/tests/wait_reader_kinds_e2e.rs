@@ -367,7 +367,7 @@ fn assert_completed_read_does_not_emit_wait(output: &Output) {
     );
 }
 
-const PLAN_READ_ERROR: &str = "mock.iam.Roles.lookup: data source was read during planning before wait `cert_issued` on target `mock.test.resource.cert` could hold; this combination is not supported yet";
+const PLAN_READ_ERROR: &str = "mock.iam.Roles.lookup: data source was read during planning before wait `cert_issued` on target `mock.test.resource.cert` could hold; this combination is not supported yet. If the read does not need to wait, reference `cert` directly instead of `cert_issued`.";
 
 fn assert_plan_read_error(output: &Output) {
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -598,4 +598,82 @@ fn wait_plan_time_read_plain_resource_update_live_apply() {
 #[test]
 fn wait_plan_time_read_plain_resource_update_saved_plan_apply() {
     supported_plan_time_read_apply(true, true);
+}
+
+fn moved_wait_target_apply(saved: bool) {
+    let scenario = Scenario::fresh(Reader::DataSource);
+    write_plan_read_configuration(&scenario, Some("ready"), None);
+    scenario.carina(&["apply", "--auto-approve", "."]);
+    fs::write(
+        scenario.project.join("main.crn"),
+        r#"moved { from = mock.test.resource 'cert'  to = mock.test.resource 'cert2' }
+let cert2 = mock.test.resource { name = "c"  comment = "ready" }
+let cert_issued = wait cert2 { until = cert2.comment == "ready"  timeout = 1s }
+"#,
+    )
+    .unwrap();
+    scenario.carina(&["validate", "."]);
+    assert_completed_read_does_not_emit_wait(&scenario.carina(&["plan", "."]));
+    let json = scenario.carina(&["plan", "--json", "."]);
+    let json: Value = serde_json::from_slice(&json.stdout).unwrap();
+    let effects = json["plan"]["effects"].as_array().unwrap();
+    assert!(
+        effects.iter().any(|effect| effect.get("Move").is_some()),
+        "{json:#}"
+    );
+    assert!(
+        effects.iter().any(|effect| effect.get("Read").is_some()),
+        "{json:#}"
+    );
+    assert!(
+        effects.iter().all(|effect| effect.get("Wait").is_none()),
+        "{json:#}"
+    );
+
+    fs::write(scenario.project.join("operations.log"), "").unwrap();
+    let apply = if saved {
+        assert_completed_read_does_not_emit_wait(&scenario.carina(&[
+            "plan",
+            "--out",
+            "moved.plan",
+            ".",
+        ]));
+        scenario.carina(&["apply", "--auto-approve", "moved.plan"])
+    } else {
+        scenario.carina(&["apply", "--auto-approve", "."])
+    };
+    let stdout = String::from_utf8_lossy(&apply.stdout);
+    assert!(!stdout.contains("Wait cert_issued"), "{stdout}");
+    let operations = fs::read_to_string(scenario.project.join("operations.log")).unwrap();
+    assert!(
+        operations.lines().all(|line| line.starts_with("read ")),
+        "a pure move must not mutate remote resources:\n{operations}",
+    );
+    assert_eq!(
+        operations
+            .lines()
+            .filter(|line| line.starts_with("read test.resource."))
+            .count(),
+        if saved { 2 } else { 1 },
+        "only planning refresh and saved-plan drift checking may read the target; no wait poll:\n{operations}",
+    );
+    assert_eq!(
+        operations
+            .lines()
+            .filter(|line| *line == "read iam.Roles.lookup")
+            .count(),
+        1,
+        "lookup must complete during planning:\n{operations}",
+    );
+    scenario.assert_no_changes();
+}
+
+#[test]
+fn wait_plan_time_read_moved_target_live_apply() {
+    moved_wait_target_apply(false);
+}
+
+#[test]
+fn wait_plan_time_read_moved_target_saved_plan_apply() {
+    moved_wait_target_apply(true);
 }

@@ -5247,7 +5247,7 @@ fn completed_wait_read_with_pending_wait_is_a_plan_error() {
             plan.errors()[0]
                 .display_with_project_dir(std::path::Path::new("."))
                 .to_string(),
-            "mock.iam.Roles.lookup: data source was read during planning before wait `cert_issued` on target `mock.acm.Certificate.cert` could hold; this combination is not supported yet",
+            "mock.iam.Roles.lookup: data source was read during planning before wait `cert_issued` on target `mock.acm.Certificate.cert` could hold; this combination is not supported yet. If the read does not need to wait, reference `cert` directly instead of `cert_issued`.",
         );
     }
 }
