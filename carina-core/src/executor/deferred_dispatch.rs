@@ -719,7 +719,12 @@ pub(super) fn materialize_deferred_create<
             .filter(|binding| {
                 matches!(
                     bindings.completeness(binding.as_str()),
-                    Some(BindingCompleteness::Incomplete | BindingCompleteness::PartialReadBack(_))
+                    Some(
+                        BindingCompleteness::Incomplete
+                            | BindingCompleteness::Unplanned
+                            | BindingCompleteness::Replaced
+                            | BindingCompleteness::PartialReadBack(_)
+                    )
                 )
             })
             .map(|binding| binding.to_string())

@@ -31,6 +31,293 @@ fn s(s: &str) -> Value {
 }
 
 #[test]
+fn managed_views_distinguish_observed_absence_from_unplanned_absence() {
+    use crate::binding_index::{
+        BindingCompleteness, LivePreApplyInputs, LivePreDataSourceReadInputs, SavedPreApplyInputs,
+        WaitAliasSpec,
+    };
+    use crate::data_source_value::DataSourceValues;
+
+    let managed = [make_managed("a", &[])];
+    let observed_current = crate::resource::into_plan_input_current_map_from_states(
+        HashMap::from([(
+            managed[0].id.clone(),
+            State::existing(
+                managed[0].id.clone(),
+                HashMap::from([("observed".into(), s("value"))]),
+            )
+            .with_identifier("source-id"),
+        )]),
+        &crate::schema::SchemaRegistry::new(),
+        &[],
+    );
+    let data = DataSourceValues::empty();
+    let remote = Default::default();
+    let aliases = [WaitAliasSpec {
+        binding: absolute_binding("ready"),
+        target: absolute_binding("a"),
+    }];
+    let saved = [crate::resource::SavedResource::from(
+        managed[0].clone().with_dependency_phase(()),
+    )];
+    let empty = HashMap::new();
+    for (present, current) in [(true, &observed_current), (false, &empty)] {
+        let inputs = || LivePreApplyInputs {
+            managed: &managed,
+            compositions: &[],
+            managed_current: current,
+            data_source_values: &data,
+            remote_bindings: &remote,
+            wait_aliases: &aliases,
+        };
+        let views = [
+            (false, ResolvedBindings::pre_apply_live(inputs())),
+            (true, ResolvedBindings::post_observation_live(inputs())),
+            (
+                true,
+                ResolvedBindings::pre_data_source_read_live(LivePreDataSourceReadInputs {
+                    managed: &managed,
+                    compositions: &[],
+                    data_sources: &[],
+                    managed_current: current,
+                    remote_bindings: &remote,
+                    wait_aliases: &aliases,
+                }),
+            ),
+            (
+                true,
+                ResolvedBindings::pre_apply_from_managed(
+                    managed.iter(),
+                    &[],
+                    current,
+                    &data,
+                    &remote,
+                    &aliases,
+                ),
+            ),
+            (
+                true,
+                ResolvedBindings::pre_data_source_read_from_managed(
+                    managed.iter(),
+                    &[],
+                    &[],
+                    current,
+                    &remote,
+                    &aliases,
+                ),
+            ),
+            (
+                false,
+                ResolvedBindings::pre_apply_saved(SavedPreApplyInputs {
+                    managed: &saved,
+                    compositions: &[],
+                    managed_current: current,
+                    data_source_values: &DataSourceValues::empty(),
+                    remote_bindings: &remote,
+                    wait_aliases: &aliases,
+                }),
+            ),
+        ];
+        crate::validation::deferred_types::with_session_for_test(
+            &crate::parser::LoadedProviderContext::empty_for_test(),
+            |session| {
+                for (observed, bindings) in views {
+                    let expected = if !present {
+                        BindingCompleteness::Incomplete
+                    } else if observed {
+                        BindingCompleteness::Complete
+                    } else {
+                        BindingCompleteness::Unplanned
+                    };
+                    for name in ["a", "ready"] {
+                        assert_eq!(bindings.completeness(name), Some(&expected));
+                        assert_eq!(
+                            bindings.attribute_absence_is_definitive(name, "comment"),
+                            observed && present
+                        );
+                        let missing = Value::root_resource_ref(name, "comment", vec![]);
+                        let fallback = Value::Deferred(DeferredValue::Coalesce {
+                            value: Box::new(missing.clone()),
+                            default: Box::new(s("fallback")),
+                        });
+                        if observed && present {
+                            assert!(matches!(
+                                resolve_ref_value_status(&missing, &bindings, session),
+                                Err(crate::resolver::ResolutionError::MissingManagedAttribute {
+                                    reason: crate::binding_index::ManagedAttributeAbsenceReason::NotReturned,
+                                    ..
+                                })
+                            ));
+                            crate::assert_differ_eq!(
+                                crate::resolver::resolve_value_for_plan(
+                                    &fallback, &bindings, session
+                                ),
+                                Ok(s("fallback")),
+                            );
+                        } else {
+                            for value in [&missing, &fallback] {
+                                assert!(matches!(
+                                    resolve_ref_value_status(value, &bindings, session),
+                                    Ok(ValueResolution::Unknown(_))
+                                ));
+                            }
+                        }
+                        assert_eq!(
+                            bindings.attribute_value_is_definitive(name, "observed"),
+                            present
+                        );
+                        let value = Value::root_resource_ref(name, "observed", vec![]);
+                        if present {
+                            crate::assert_differ_eq!(
+                                crate::resolver::resolve_value_for_plan(&value, &bindings, session),
+                                Ok(s("value")),
+                            );
+                        } else {
+                            assert!(matches!(
+                                resolve_ref_value_status(&value, &bindings, session),
+                                Ok(ValueResolution::Unknown(_))
+                            ));
+                        }
+                    }
+                }
+            },
+        );
+    }
+}
+
+#[test]
+fn known_plan_stability_refines_prior_and_new_resource_absence() {
+    use crate::binding_index::{LivePreApplyInputs, ManagedBindingStability};
+    let managed = [make_managed("a", &[])];
+    let current = crate::resource::into_plan_input_current_map_from_states(
+        HashMap::from([(
+            managed[0].id.clone(),
+            State::existing(
+                managed[0].id.clone(),
+                HashMap::from([("observed".into(), s("value"))]),
+            )
+            .with_identifier("source-id"),
+        )]),
+        &crate::schema::SchemaRegistry::new(),
+        &[],
+    );
+    for (present, stability, missing, absent) in [
+        (
+            true,
+            ManagedBindingStability::NoPlannedEffect,
+            "comment",
+            true,
+        ),
+        (true, ManagedBindingStability::Unavailable, "comment", false),
+        (
+            false,
+            ManagedBindingStability::Unavailable,
+            "comment",
+            false,
+        ),
+        (
+            true,
+            ManagedBindingStability::Updating {
+                changed_attributes: Default::default(),
+                refreshable_attributes: ["output".into()].into(),
+            },
+            "output",
+            false,
+        ),
+        (
+            true,
+            ManagedBindingStability::Updating {
+                changed_attributes: Default::default(),
+                refreshable_attributes: ["output".into()].into(),
+            },
+            "comment",
+            true,
+        ),
+    ] {
+        let empty = HashMap::new();
+        let bindings = ResolvedBindings::pre_apply_live_with_stability(
+            LivePreApplyInputs {
+                managed: &managed,
+                compositions: &[],
+                managed_current: if present { &current } else { &empty },
+                data_source_values: &crate::data_source_value::DataSourceValues::empty(),
+                remote_bindings: &Default::default(),
+                wait_aliases: &[],
+            },
+            &HashMap::from([(managed[0].id.clone(), stability)]),
+        );
+        assert_eq!(
+            bindings.attribute_absence_is_definitive("a", missing),
+            absent
+        );
+    }
+}
+
+#[test]
+fn final_plan_refines_unplanned_absence_and_keeps_new_and_replaced_values_pending() {
+    use crate::binding_index::{BindingCompleteness, LivePreApplyInputs, WaitAliasSpec};
+    let managed = [make_managed("a", &[])];
+    for (present, create, expected) in [
+        (true, false, BindingCompleteness::Complete),
+        (true, true, BindingCompleteness::Replaced),
+        (false, true, BindingCompleteness::Incomplete),
+    ] {
+        let current = crate::resource::into_plan_input_current_map_from_states(
+            if present {
+                HashMap::from([(
+                    managed[0].id.clone(),
+                    State::existing(
+                        managed[0].id.clone(),
+                        HashMap::from([("observed".into(), s("value"))]),
+                    )
+                    .with_identifier("source-id"),
+                )])
+            } else {
+                HashMap::new()
+            },
+            &crate::schema::SchemaRegistry::new(),
+            &[],
+        );
+        let mut bindings = ResolvedBindings::pre_apply_live(LivePreApplyInputs {
+            managed: &managed,
+            compositions: &[],
+            managed_current: &current,
+            data_source_values: &crate::data_source_value::DataSourceValues::empty(),
+            remote_bindings: &Default::default(),
+            wait_aliases: &[WaitAliasSpec {
+                binding: absolute_binding("ready"),
+                target: absolute_binding("a"),
+            }],
+        });
+        let mut plan = crate::plan::Plan::new();
+        if create {
+            plan.add(crate::effect::Effect::Create(
+                crate::resource::ResolvedResource::new(
+                    managed[0].clone().with_dependency_phase(()),
+                ),
+            ));
+        }
+        bindings.apply_plan_stability(
+            &managed,
+            &current,
+            &plan,
+            &crate::schema::SchemaRegistry::new(),
+        );
+        for name in ["a", "ready"] {
+            assert_eq!(bindings.completeness(name), Some(&expected));
+            assert_eq!(
+                bindings.attribute_absence_is_definitive(name, "comment"),
+                present && !create
+            );
+            assert_eq!(
+                bindings.attribute_value_is_definitive(name, "observed"),
+                present && !create
+            );
+        }
+    }
+}
+
+#[test]
 fn updating_changed_iterable_defers_missing_element_output() {
     use crate::binding_index::{LivePreApplyInputs, ManagedBindingStability};
     use crate::parser::{ProviderContext, parse};

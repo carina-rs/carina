@@ -87,6 +87,41 @@ impl Scenario {
         )
         .expect("state JSON")
     }
+
+    fn remove_source_output(&self, attribute: &str) {
+        let mut state = self.state();
+        let source = state["resources"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|resource| resource["binding"] == "src")
+            .expect("source row");
+        let identifier = source["current"]["identifier"].as_str().unwrap().to_owned();
+        assert!(
+            source["current"]["attributes"]
+                .as_object_mut()
+                .unwrap()
+                .remove(attribute)
+                .is_some()
+        );
+        fs::write(
+            self.project.join("carina.state.json"),
+            serde_json::to_vec_pretty(&state).unwrap(),
+        )
+        .unwrap();
+
+        // Keep refresh from restoring the output removed from the local row.
+        let path = self.project.join("mock-state.json");
+        let mut provider: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert!(
+            provider["states"][&identifier]
+                .as_object_mut()
+                .unwrap()
+                .remove(attribute)
+                .is_some()
+        );
+        fs::write(path, serde_json::to_vec_pretty(&provider).unwrap()).unwrap();
+    }
 }
 
 fn output_text(output: &Output) -> String {
@@ -210,6 +245,98 @@ fn absent_binding_applied_source_without_attribute_plan_fails() {
     }
 }
 
+#[test]
+fn absent_binding_replaced_source_plans_then_apply_reports_not_returned() {
+    let scenario = Scenario::new();
+    fs::write(
+        scenario.project.join("main.crn"),
+        "let src = mock.test.resource { name = \"src\" replacement_key = \"before\" }\n",
+    )
+    .unwrap();
+    scenario.init();
+    assert_success("initial source apply", &scenario.apply());
+    fs::write(
+        scenario.project.join("main.crn"),
+        "let src = mock.test.resource { name = \"src-after\" replacement_key = \"after\" }\n\
+         mock.test.resource { name = \"dst\" comment = src.comment }\n",
+    )
+    .unwrap();
+
+    let plan = scenario.run(&["plan", "."]);
+    assert_success("replacement source plan", &plan);
+    assert!(
+        output_text(&plan).contains("src.comment"),
+        "{}",
+        output_text(&plan)
+    );
+    assert_absent_attribute_error(&scenario.apply(), false);
+}
+
+#[test]
+fn absent_binding_updating_source_unset_attribute_plan_fails() {
+    let scenario = Scenario::new();
+    scenario.apply_source(false);
+    fs::write(
+        scenario.project.join("main.crn"),
+        "let src = mock.test.resource { name = \"src\" tags = { revision = \"after\" } }\n\
+         mock.test.resource { name = \"dst\" comment = src.comment }\n",
+    )
+    .unwrap();
+
+    assert_absent_attribute_error(&scenario.run(&["plan", "."]), false);
+}
+
+#[test]
+fn absent_binding_updating_source_missing_refreshable_output_plans() {
+    let scenario = Scenario::new();
+    scenario.apply_source(false);
+    scenario.remove_source_output("identifier");
+    fs::write(
+        scenario.project.join("main.crn"),
+        "let src = mock.test.resource { name = \"src\" tags = { revision = \"after\" } }\n\
+         mock.test.resource { name = \"dst\" comment = src.identifier }\n",
+    )
+    .unwrap();
+
+    let plan = scenario.run(&["plan", "."]);
+    assert_success("updating source refreshable output plan", &plan);
+    assert!(
+        output_text(&plan).contains("src.identifier"),
+        "{}",
+        output_text(&plan)
+    );
+}
+
+#[test]
+fn absent_binding_new_source_saved_apply_reports_not_returned() {
+    let scenario = Scenario::new();
+    scenario.write_reference(false);
+    scenario.init();
+    assert_success(
+        "new source saved plan",
+        &scenario.run(&["plan", ".", "--out", "saved-plan.json"]),
+    );
+
+    assert_absent_attribute_error(
+        &scenario.run(&["apply", "saved-plan.json", "--auto-approve"]),
+        false,
+    );
+}
+
+#[test]
+fn absent_binding_removed_attribute_interpolation_plan_fails() {
+    let scenario = Scenario::new();
+    scenario.apply_source(true);
+    fs::write(
+        scenario.project.join("main.crn"),
+        "let src = mock.test.resource { name = \"src\" }\n\
+         mock.test.resource { name = \"dst\" comment = \"${src.comment}\" }\n",
+    )
+    .unwrap();
+
+    assert_absent_attribute_error(&scenario.run(&["plan", "."]), true);
+}
+
 fn assert_fallback(comment: bool) {
     let scenario = Scenario::new();
     scenario.apply_source(comment);
@@ -285,6 +412,59 @@ fn absent_binding_wait_alias_preserves_managed_source() {
             "ready.comment",
         );
     }
+}
+
+#[test]
+fn absent_binding_observed_export_coalesce_survives_apply_and_refresh() {
+    let scenario = Scenario::new();
+    scenario.apply_source(false);
+    fs::write(
+        scenario.project.join("exports.crn"),
+        "exports { c = src.comment ?? \"fb\" }\n",
+    )
+    .unwrap();
+    assert_success("export fallback plan", &scenario.run(&["plan", "."]));
+    assert_success("export fallback apply", &scenario.apply());
+    assert_eq!(
+        scenario.state()["exports"],
+        serde_json::json!({ "c": "fb" })
+    );
+    assert_success(
+        "export fallback state refresh",
+        &scenario.run(&["state", "refresh", "."]),
+    );
+    assert_eq!(
+        scenario.state()["exports"],
+        serde_json::json!({ "c": "fb" })
+    );
+}
+
+#[test]
+fn absent_binding_data_source_input_coalesce_uses_observed_absence() {
+    let scenario = Scenario::new();
+    scenario.apply_source(false);
+    fs::write(
+        scenario.project.join("main.crn"),
+        "let src = mock.test.resource { name = \"src\" }\n\
+         let q = read mock.iam.Roles { name_regex = src.comment ?? \"x\" }\n\
+         mock.test.resource { name = \"dst\" comment = q.names[0] }\n",
+    )
+    .unwrap();
+    let path = scenario.project.join("mock-state.json");
+    let mut provider: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    provider["data_sources"]["iam.Roles.q"] = serde_json::json!({
+        "names_from_name_regex": true,
+        "names": ["unresolved-input"],
+    });
+    fs::write(path, serde_json::to_vec_pretty(&provider).unwrap()).unwrap();
+
+    let plan = scenario.run(&["plan", "."]);
+    assert_success("observed data-source input fallback plan", &plan);
+    let text = output_text(&plan);
+    assert!(
+        text.contains("comment: 'x'"),
+        "fallback input was not read during plan:\n{text}"
+    );
 }
 
 #[test]

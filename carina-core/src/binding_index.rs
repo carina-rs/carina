@@ -2062,6 +2062,14 @@ impl<B: BindingAddress> BindingAttributeAbsence<B> {
 }
 
 impl<B: BindingAddress> BindingValueSource<B> {
+    fn managed_alias_depth(&self) -> Option<usize> {
+        match self {
+            Self::Managed => Some(0),
+            Self::WaitAlias { source, .. } => source.managed_alias_depth().map(|depth| depth + 1),
+            Self::DataSource | Self::Composition | Self::Upstream => None,
+        }
+    }
+
     fn attribute_absence(
         &self,
         binding: &str,
@@ -2164,6 +2172,12 @@ pub enum BindingCompleteness {
     /// The snapshot was successfully loaded/read/applied. A missing key is
     /// definitive absence and may select a coalesce default.
     Complete,
+    /// Refreshed values are readable, but the plan's stability is not known.
+    /// A missing attribute remains pending until the plan refines this view.
+    Unplanned,
+    /// A prior complete snapshot belongs to a resource this plan recreates.
+    /// Prior provider values are unavailable to the replacement's consumers.
+    Replaced,
     /// The snapshot is provisional or unavailable. A missing key is unknown
     /// and must not select a coalesce default.
     Incomplete,
@@ -2174,8 +2188,19 @@ pub enum BindingCompleteness {
 impl BindingCompleteness {
     fn attribute_known(&self, attribute: &str) -> bool {
         match self {
+            Self::Complete | Self::Unplanned => true,
+            Self::Incomplete | Self::Replaced => false,
+            Self::PartialReadBack(partial) => !partial.attribute_is_missing(attribute),
+        }
+    }
+
+    fn attribute_absence_known(&self, attribute: &str) -> bool {
+        match self {
             Self::Complete => true,
-            Self::Incomplete => false,
+            Self::Unplanned | Self::Incomplete => false,
+            // The replacement policy lives here: its provider may return a
+            // previously absent attribute. New resources stay Incomplete.
+            Self::Replaced => false,
             Self::PartialReadBack(partial) => !partial.attribute_is_missing(attribute),
         }
     }
@@ -2210,6 +2235,46 @@ pub enum ManagedBindingStability {
         refreshable_attributes: HashSet<String>,
     },
     Unavailable,
+}
+
+impl ManagedBindingStability {
+    fn binding_completeness(&self) -> BindingCompleteness {
+        match self {
+            Self::NoPlannedEffect | Self::Updating { .. } => BindingCompleteness::Complete,
+            Self::Unavailable => BindingCompleteness::Replaced,
+        }
+    }
+}
+
+/// Observations, known plan effects, and a pending stability pass grant
+/// different evidence about missing managed attributes.
+#[derive(Clone, Copy)]
+enum ManagedBindingKnowledge<'a> {
+    /// Resolve the current provider snapshot, without pending plan effects.
+    Observed,
+    /// Plan stability has not yet been installed in this binding view.
+    Unplanned,
+    Planned(&'a HashMap<ResourceId, ManagedBindingStability>),
+}
+
+impl ManagedBindingKnowledge<'_> {
+    fn get(&self, id: &ResourceId) -> Option<&ManagedBindingStability> {
+        match self {
+            Self::Observed | Self::Unplanned => None,
+            Self::Planned(stability) => stability.get(id),
+        }
+    }
+
+    fn completeness(&self, id: &ResourceId) -> BindingCompleteness {
+        match self {
+            Self::Observed => BindingCompleteness::Complete,
+            Self::Unplanned => BindingCompleteness::Unplanned,
+            Self::Planned(stability) => stability.get(id).map_or(
+                BindingCompleteness::Complete,
+                ManagedBindingStability::binding_completeness,
+            ),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -2251,8 +2316,8 @@ impl<P: PlaceholderKind, B: BindingAddress> ResolvedBinding<P, B> {
     ) -> bool {
         !key.is_in(&self.changed_attributes)
             && match &self.completeness {
-                BindingCompleteness::Complete => true,
-                BindingCompleteness::Incomplete => false,
+                BindingCompleteness::Complete | BindingCompleteness::Unplanned => true,
+                BindingCompleteness::Incomplete | BindingCompleteness::Replaced => false,
                 BindingCompleteness::PartialReadBack(partial) => {
                     !partial.attribute_key_is_missing(key)
                 }
@@ -2516,7 +2581,9 @@ impl<P: PlaceholderKind, B: BindingAddress> ResolvedBindings<P, B> {
         self.by_name.get(name).is_some_and(|binding| {
             (binding.changed_attributes.contains(attribute)
                 && !binding.definitive_attributes.contains(attribute))
-                || (self.attribute_value_is_definitive(name, attribute)
+                || ((binding.definitive_attributes.contains(attribute)
+                    || (!binding.changed_attributes.contains(attribute)
+                        && binding.completeness.attribute_absence_known(attribute)))
                     && !binding.refreshable_attributes.contains(attribute))
         })
     }
@@ -2810,14 +2877,14 @@ impl ResolvedBindings<ParserPlaceholder, RelativeBindingName> {
 }
 
 impl ResolvedBindings {
-    /// Build the explicitly incomplete value view used to resolve query
-    /// inputs before provider reads run.
+    /// Resolve query inputs against the observed managed snapshot. Unread
+    /// data-source outputs remain incomplete until their provider reads run.
     pub fn pre_data_source_read_live(inputs: LivePreDataSourceReadInputs<'_>) -> Self {
         let mut bindings = Self::build_managed_core(
             inputs.managed,
             inputs.managed_current,
             inputs.remote_bindings,
-            &HashMap::new(),
+            ManagedBindingKnowledge::Observed,
         );
         bindings.layer_unread_data_source_bindings(inputs.data_sources);
         bindings.layer_live_compositions(inputs.compositions);
@@ -2838,7 +2905,7 @@ impl ResolvedBindings {
             managed,
             managed_current,
             remote_bindings,
-            &HashMap::new(),
+            ManagedBindingKnowledge::Observed,
         );
         bindings.layer_unread_data_source_bindings(data_sources);
         bindings.layer_live_compositions(compositions);
@@ -2846,9 +2913,8 @@ impl ResolvedBindings {
         bindings
     }
 
-    /// Borrowing pre-apply variant for a managed view assembled from multiple
-    /// owners. Unlike the unread-query constructor, this requires the total
-    /// typed data-source outcomes and therefore exposes completed read values.
+    /// Borrowing query-input view with observed managed snapshots and completed
+    /// typed data-source outcomes, for subsequent reads in the same refresh.
     pub fn pre_apply_from_managed<'a>(
         managed: impl IntoIterator<Item = &'a Resource>,
         compositions: &[LiveComposition],
@@ -2861,7 +2927,7 @@ impl ResolvedBindings {
             managed,
             managed_current,
             remote_bindings,
-            &HashMap::new(),
+            ManagedBindingKnowledge::Observed,
         );
         bindings.layer_data_source_bindings(data_source_values);
         bindings.layer_live_compositions(compositions);
@@ -2895,7 +2961,16 @@ impl ResolvedBindings {
     /// declaration validation, so the order is observable only in test
     /// code that constructs colliding inputs by hand.
     pub fn pre_apply_live<D>(inputs: LivePreApplyInputs<'_, D>) -> Self {
-        Self::pre_apply_live_with_stability(inputs, &HashMap::new())
+        let mut bindings = Self::build_managed_core(
+            inputs.managed,
+            inputs.managed_current,
+            inputs.remote_bindings,
+            ManagedBindingKnowledge::Unplanned,
+        );
+        bindings.layer_data_source_bindings(inputs.data_source_values);
+        bindings.layer_live_compositions(inputs.compositions);
+        bindings.layer_wait_aliases(inputs.wait_aliases);
+        bindings
     }
 
     /// Build the usual desired-first bindings after apply or refresh, except
@@ -2906,7 +2981,7 @@ impl ResolvedBindings {
             inputs.managed,
             inputs.managed_current,
             inputs.remote_bindings,
-            &HashMap::new(),
+            ManagedBindingKnowledge::Observed,
         );
         for resource in inputs.managed {
             let Some(binding_name) = resource.binding.as_ref() else {
@@ -2979,12 +3054,14 @@ impl ResolvedBindings {
         bindings
     }
 
+    /// Build the provisional saved-plan view before `apply_plan_stability`
+    /// installs the saved effects. Post-execution exports use Observed instead.
     pub fn pre_apply_saved(inputs: SavedPreApplyInputs<'_>) -> Self {
         let mut bindings = Self::build_managed_core(
             inputs.managed,
             inputs.managed_current,
             inputs.remote_bindings,
-            &HashMap::new(),
+            ManagedBindingKnowledge::Unplanned,
         );
         bindings.layer_data_source_bindings(inputs.data_source_values);
         bindings.layer_saved_compositions(inputs.compositions);
@@ -3006,7 +3083,7 @@ impl ResolvedBindings {
             inputs.managed,
             inputs.managed_current,
             inputs.remote_bindings,
-            managed_stability,
+            ManagedBindingKnowledge::Planned(managed_stability),
         );
         bindings.layer_data_source_bindings(inputs.data_source_values);
         bindings.layer_live_compositions(inputs.compositions);
@@ -3028,13 +3105,13 @@ impl ResolvedBindings {
         >],
         managed_current: &HashMap<ResourceId, PlanInputCurrent>,
         remote_bindings: &crate::upstream_exports::AdmittedRemoteBindings,
-        managed_stability: &HashMap<ResourceId, ManagedBindingStability>,
+        managed_knowledge: ManagedBindingKnowledge<'_>,
     ) -> Self {
         Self::build_managed_core_from_iter(
             managed.iter(),
             managed_current,
             remote_bindings,
-            managed_stability,
+            managed_knowledge,
         )
     }
 
@@ -3049,7 +3126,7 @@ impl ResolvedBindings {
         >,
         managed_current: &HashMap<ResourceId, PlanInputCurrent>,
         remote_bindings: &crate::upstream_exports::AdmittedRemoteBindings,
-        managed_stability: &HashMap<ResourceId, ManagedBindingStability>,
+        managed_knowledge: ManagedBindingKnowledge<'_>,
     ) -> Self {
         let mut by_name: HashMap<String, ResolvedBinding> = HashMap::new();
 
@@ -3063,7 +3140,7 @@ impl ResolvedBindings {
                 .map(|(key, value)| (key, value.to_snapshot()))
                 .collect::<BTreeMap<_, _>>();
             let definitive_attributes: HashSet<String> = merged.keys().cloned().collect();
-            let (changed_attributes, refreshable_attributes) = match managed_stability
+            let (changed_attributes, refreshable_attributes) = match managed_knowledge
                 .get(&resource.id)
             {
                 Some(ManagedBindingStability::Updating {
@@ -3081,7 +3158,7 @@ impl ResolvedBindings {
                 match current.current() {
                     crate::resource::Current::Absent(_absent) => {}
                     crate::resource::Current::Present(present) => {
-                        completeness = BindingCompleteness::Complete;
+                        completeness = managed_knowledge.completeness(&resource.id);
                         for (k, v) in &present.state().attributes {
                             if changed_attributes.contains(k) && !definitive_attributes.contains(k)
                             {
@@ -3093,13 +3170,6 @@ impl ResolvedBindings {
                                 continue;
                             }
                             merged.entry(k.clone()).or_insert_with(|| v.clone());
-                        }
-                        match managed_stability.get(&resource.id) {
-                            None | Some(ManagedBindingStability::NoPlannedEffect) => {}
-                            Some(ManagedBindingStability::Updating { .. }) => {}
-                            Some(ManagedBindingStability::Unavailable) => {
-                                completeness = BindingCompleteness::Incomplete;
-                            }
                         }
                     }
                     crate::resource::Current::CreateInFlight(_pending) => {}
@@ -3152,32 +3222,24 @@ impl ResolvedBindings {
     /// without duplicating the alias logic.
     fn layer_wait_aliases(&mut self, wait_aliases: &[WaitAliasSpec]) {
         for spec in wait_aliases {
-            let Some(target_entry) = self.by_name.get(spec.target.as_str()) else {
-                continue;
-            };
-            let snapshot = target_entry.attributes.clone();
-            let source = target_entry.source.clone();
-            let completeness = target_entry.completeness.clone();
-            let definitive_attributes = target_entry.definitive_attributes.clone();
-            let changed_attributes = target_entry.changed_attributes.clone();
-            let refreshable_attributes = target_entry.refreshable_attributes.clone();
-            let removed_sensitive_attributes = target_entry.removed_sensitive_attributes.clone();
-            self.by_name.insert(
-                spec.binding.as_str().to_string(),
-                ResolvedBinding {
-                    attributes: snapshot,
-                    source: BindingValueSource::WaitAlias {
-                        target: spec.target.clone(),
-                        source: Box::new(source),
-                    },
-                    completeness,
-                    definitive_attributes,
-                    changed_attributes,
-                    refreshable_attributes,
-                    removed_sensitive_attributes,
-                },
-            );
+            self.layer_wait_alias(spec.binding.as_str(), &spec.target);
         }
+    }
+
+    fn layer_wait_alias(&mut self, binding: &str, target: &AbsoluteBindingAddress) {
+        let Some(target_entry) = self.by_name.get(target.as_str()).cloned() else {
+            return;
+        };
+        self.by_name.insert(
+            binding.to_owned(),
+            ResolvedBinding {
+                source: BindingValueSource::WaitAlias {
+                    target: target.clone(),
+                    source: Box::new(target_entry.source),
+                },
+                ..target_entry
+            },
+        );
     }
 
     /// Typed post-apply layering (#3176): add composition
@@ -3459,8 +3521,15 @@ impl ResolvedBindings {
                         }
                     }
                 }
-                Some(ManagedBindingStability::Unavailable) => {
-                    binding.completeness = BindingCompleteness::Incomplete;
+                Some(stability @ ManagedBindingStability::Unavailable) => {
+                    binding.completeness =
+                        if managed_current.get(&resource.id).is_some_and(|current| {
+                            matches!(current.current(), crate::resource::Current::Present(_))
+                        }) {
+                            stability.binding_completeness()
+                        } else {
+                            BindingCompleteness::Incomplete
+                        };
                     binding.changed_attributes.clear();
                     binding.refreshable_attributes.clear();
                     binding.removed_sensitive_attributes.clear();
@@ -3490,6 +3559,26 @@ impl ResolvedBindings {
                     binding.definitive_attributes.insert(key.clone());
                 }
             }
+        }
+
+        // Alias snapshots must receive the same final plan evidence as their
+        // managed targets. Process inner aliases before aliases of aliases.
+        let mut aliases = self
+            .by_name
+            .iter()
+            .filter_map(|(name, binding)| {
+                let BindingValueSource::WaitAlias { target, .. } = &binding.source else {
+                    return None;
+                };
+                binding
+                    .source
+                    .managed_alias_depth()
+                    .map(|depth| (depth, name.clone(), target.clone()))
+            })
+            .collect::<Vec<_>>();
+        aliases.sort_by_key(|(depth, _, _)| *depth);
+        for (_, binding, target) in aliases {
+            self.layer_wait_alias(&binding, &target);
         }
     }
 
@@ -6353,7 +6442,7 @@ let item = mock.Widget { name = "local" comment = secret(value) }
     }
 
     #[test]
-    fn post_observation_changes_only_recorded_prefix_leaves() {
+    fn post_observation_preserves_merge_and_restores_observed_completeness() {
         let string = |text: &str| Value::Concrete(ConcreteValue::String(text.into()));
         let pending = Value::Deferred(DeferredValue::Unknown(ApplyTimeUnknown::PendingPrefixName(
             crate::resource::PendingPrefixName::new("a-".into()),
@@ -6440,7 +6529,14 @@ let item = mock.Widget { name = "local" comment = secret(value) }
                     }
                     for binding in ["r", "ready"] {
                         assert_same_binding_attributes(actual.get(binding).unwrap(), &expected);
-                        assert_eq!(actual.completeness(binding), main.completeness(binding));
+                        let expected = if current.get(&managed[0].id).is_some_and(|current| {
+                            matches!(current.current(), crate::resource::Current::Present(_))
+                        }) {
+                            BindingCompleteness::Complete
+                        } else {
+                            BindingCompleteness::Incomplete
+                        };
+                        assert_eq!(actual.completeness(binding), Some(&expected));
                     }
                 }
             }
@@ -6520,7 +6616,7 @@ let item = mock.Widget { name = "local" comment = secret(value) }
             );
             assert_eq!(
                 bindings.completeness("r"),
-                Some(&BindingCompleteness::Incomplete)
+                Some(&BindingCompleteness::Replaced)
             );
         }
     }

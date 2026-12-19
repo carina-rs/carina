@@ -146,9 +146,23 @@ impl ResolutionError {
                 crate::parser::DeferredForExpansionError::Evaluation { error, .. } => {
                     error.is_missing_managed_attribute()
                 }
-                _ => false,
+                crate::parser::DeferredForExpansionError::ForKey(_)
+                | crate::parser::DeferredForExpansionError::UnavailableSecret(_)
+                | crate::parser::DeferredForExpansionError::ShapeMismatch(_)
+                | crate::parser::DeferredForExpansionError::Directives(_)
+                | crate::parser::DeferredForExpansionError::ValueAccess { .. }
+                | crate::parser::DeferredForExpansionError::Resolution { .. }
+                | crate::parser::DeferredForExpansionError::Knowledge { .. } => false,
             },
-            _ => false,
+            Self::ProviderFunction(_)
+            | Self::SecretInPublicPosition(_)
+            | Self::CollectionPayload(_)
+            | Self::InsideSecret {}
+            | Self::UnavailableSecret(_)
+            | Self::MissingUpstreamExport { .. }
+            | Self::Message(_)
+            | Self::Knowledge(_)
+            | Self::AdmissionConstraints(_) => false,
         }
     }
 
@@ -2631,6 +2645,53 @@ mod tests {
     }
 
     #[test]
+    fn missing_managed_attribute_recognizes_context_and_deferred_wrappers() {
+        let missing = ResolutionError::MissingManagedAttribute {
+            binding: "src".into(),
+            attribute: "comment".into(),
+            producer: "src".into(),
+            reason: ManagedAttributeAbsenceReason::NotReturned,
+        };
+        let deferred = ResolutionError::DeferredForExpansion(Box::new(
+            crate::parser::DeferredForExpansionError::Evaluation {
+                line: 1,
+                expression: "src.comment".into(),
+                error: Box::new(missing.clone()),
+            },
+        ));
+        for error in [
+            missing.clone(),
+            ResolutionError::Context {
+                context: "outer: ".into(),
+                error: Box::new(missing),
+            },
+            deferred.clone(),
+            ResolutionError::Context {
+                context: "outer: ".into(),
+                error: Box::new(deferred),
+            },
+        ] {
+            assert!(error.is_missing_managed_attribute());
+        }
+        for error in [
+            ResolutionError::Message("ordinary failure".into()),
+            ResolutionError::MissingUpstreamExport {
+                binding: "up".into(),
+                export: "comment".into(),
+            },
+            ResolutionError::DeferredForExpansion(Box::new(
+                crate::parser::DeferredForExpansionError::Resolution {
+                    line: 1,
+                    expression: "other".into(),
+                    message: "ordinary failure".into(),
+                },
+            )),
+        ] {
+            assert!(!error.is_missing_managed_attribute());
+        }
+    }
+
+    #[test]
     fn required_missing_managed_attribute_errors_and_other_bindings_stay_deferred() {
         let reference = Value::root_resource_ref("up", "extra", Vec::new());
         let mut local = ResolvedBindings::default();
@@ -3159,17 +3220,17 @@ mod tests {
             &crate::schema::SchemaRegistry::new(),
             &resources,
         );
-        let bindings =
-            ResolvedBindings::pre_apply_live(crate::binding_index::LivePreApplyInputs::<
-                crate::resource::UnexpandedDependencyFields,
-            > {
+        let bindings = ResolvedBindings::pre_apply_live_with_stability(
+            crate::binding_index::LivePreApplyInputs::<crate::resource::UnexpandedDependencyFields> {
                 managed: &resources,
                 compositions: &[],
                 managed_current: &current,
                 data_source_values: &crate::data_source_value::DataSourceValues::empty(),
                 remote_bindings: &Default::default(),
                 wait_aliases: &[],
-            });
+            },
+            &HashMap::new(),
+        );
         let fallback = Value::Concrete(ConcreteValue::String("d".into()));
         let expression = coalesce(
             Value::root_resource_ref("producer", "comment", vec![]),
