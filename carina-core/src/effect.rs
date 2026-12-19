@@ -68,6 +68,17 @@ pub(crate) enum ScheduleEdge {
     BlockedByIfDelete(ResolvedResourceId),
 }
 
+impl ScheduleEdge {
+    pub(crate) fn target(&self) -> &ResolvedResourceId {
+        match self {
+            Self::DependsOn(target)
+            | Self::RequiredDependsOn(target)
+            | Self::BlockedBy(target)
+            | Self::BlockedByIfDelete(target) => target,
+        }
+    }
+}
+
 /// Equality key used by the scheduler's cross-phase failure propagation.
 /// Binding addresses, provider resource identities, and unbound loop targets
 /// stay distinct even when their display spellings happen to match.

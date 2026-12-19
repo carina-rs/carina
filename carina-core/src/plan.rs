@@ -1890,7 +1890,7 @@ impl<S, V: PlanValueKind> Plan<S, V> {
 
     /// Suppress current-instance deletes managed by state-only operations.
     ///
-    /// State-block adjustments run in [`crate::differ::PendingCascadePlan::finish`]
+    /// State-block adjustments run in [`crate::differ::PendingCascadePlan::try_finish`]
     /// before deferred targets absorb surviving deletes. Suppression therefore
     /// sees prior children as standalone deletes and preserves deposed cleanup.
     pub fn suppress_current_deletes(&mut self, ids: &HashSet<ResourceId>) {
