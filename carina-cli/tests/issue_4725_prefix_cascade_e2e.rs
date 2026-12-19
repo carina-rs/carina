@@ -122,6 +122,7 @@ d { key = cert.identifier }
                 "CARINA_MOCK_STATE_FILE",
                 self.project.join("mock-state.json"),
             )
+            .env("CARINA_MOCK_OP_LOG", self.project.join("operations.log"))
             .env("NO_COLOR", "1")
             .env_remove("CLICOLOR_FORCE")
             .args(args)
@@ -271,8 +272,8 @@ fn referenced_prefix_update_saved_apply_preserves_ordering() {
 }
 
 #[test]
-fn prefix_reading_unchanged_value_of_replaced_resource_pins_update_4734() {
-    // carina#4734 tracks the Update when the referenced prefix value is unchanged.
+fn prefix_reading_unchanged_value_of_replaced_resource_skips_update_4734() {
+    // carina#4734: replacing the source does not change an authored, known prefix.
     let scenario = Scenario::new();
     let main = r#"let cert = mock.test.resource {
   name_prefix = "cert-"
@@ -311,20 +312,30 @@ let z = mock.test.resource {
         "prefix source must be replaced before destruction:\n{stdout}"
     );
     assert!(
-        stdout.contains("└─ ~ mock.test.resource z"),
-        "unchanged referenced prefix must still plan an Update on z:\n{stdout}"
+        !stdout.contains("~ mock.test.resource z"),
+        "unchanged referenced prefix must not plan an Update on z:\n{stdout}"
     );
     assert!(
         !stdout.contains("name_prefix: (none)") && !stdout.contains("→ (removed)"),
         "consumer must keep its canonical name:\n{stdout}"
     );
 
+    fs::write(scenario.project.join("operations.log"), "").unwrap();
     let apply = scenario.carina(&["apply", "--auto-approve", "."]);
     assert_success("live carina apply with replaced prefix source", &apply);
     let stdout = String::from_utf8_lossy(&apply.stdout);
     assert!(
-        stdout.contains("✓ Update mock.test.resource z"),
-        "live apply must update z:\n{stdout}"
+        !stdout.contains("✓ Update mock.test.resource z"),
+        "live apply must preserve z without an Update:\n{stdout}"
+    );
+    let operations = fs::read_to_string(scenario.project.join("operations.log")).unwrap();
+    assert_eq!(
+        operations
+            .lines()
+            .filter(|line| !line.starts_with("read "))
+            .collect::<Vec<_>>(),
+        ["create test.resource.cert", "delete test.resource.cert"],
+        "{operations}",
     );
     let after = scenario.state();
     let consumer = after["resources"]

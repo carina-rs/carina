@@ -1,0 +1,4 @@
+let z = mock.test.resource {
+  name = "z"
+  comment = cert.comment
+}
