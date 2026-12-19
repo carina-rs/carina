@@ -1163,7 +1163,7 @@ impl ResolvedProviderConfigs {
                 if Self::references_only(value, upstream) {
                     continue;
                 }
-                let result = crate::resolver::resolve_ref_value(value, bindings, session)
+                let result = crate::resolver::resolve_deferred_ref_value(value, bindings, session)
                     .map_err(|error| ProviderConfigInvariantError::DefaultTagResolution {
                         provider: provider.name.clone(),
                         key: key.clone(),
@@ -3687,7 +3687,7 @@ impl ProviderAttributeBindings {
         )?;
         let expanded = parser_resolved.into_expanded()?;
         Ok(
-            crate::resource::PublicValue::admit(crate::resolver::resolve_ref_value_with_config(
+            crate::resource::PublicValue::admit(crate::resolver::resolve_deferred_ref_value(
                 &expanded,
                 &self.resolved,
                 session,

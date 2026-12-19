@@ -2043,25 +2043,36 @@ pub enum ManagedAttributeAbsenceReason {
 #[derive(Debug)]
 pub(crate) enum BindingAttributeAbsence<B: BindingAddress> {
     Managed {
-        witness: crate::resource::knowledge::AbsenceWitness<B>,
+        witness: crate::resource::knowledge::RequiredAbsenceWitness<B>,
         producer: String,
         reason: ManagedAttributeAbsenceReason,
     },
     Upstream(crate::resource::knowledge::AbsenceWitness<B>),
     OtherLocal(crate::resource::knowledge::AbsenceWitness<B>),
+    PendingRequired(crate::resource::knowledge::AbsenceWitness<B>),
 }
 
 impl<B: BindingAddress> BindingAttributeAbsence<B> {
     pub(crate) fn into_witness(self) -> crate::resource::knowledge::AbsenceWitness<B> {
         match self {
-            Self::Managed { witness, .. } | Self::Upstream(witness) | Self::OtherLocal(witness) => {
-                witness
-            }
+            Self::Managed { witness, .. } => witness.into_fallback(),
+            Self::Upstream(witness)
+            | Self::OtherLocal(witness)
+            | Self::PendingRequired(witness) => witness,
         }
     }
 }
 
 impl<B: BindingAddress> BindingValueSource<B> {
+    pub(crate) fn expression_position(&self) -> BindingExpressionPosition {
+        match self {
+            Self::Composition => BindingExpressionPosition::ModuleOutput,
+            Self::Managed | Self::DataSource | Self::Upstream => {
+                BindingExpressionPosition::Enclosing
+            }
+            Self::WaitAlias { source, .. } => source.expression_position(),
+        }
+    }
     fn managed_alias_depth(&self) -> Option<usize> {
         match self {
             Self::Managed => Some(0),
@@ -2073,7 +2084,7 @@ impl<B: BindingAddress> BindingValueSource<B> {
     fn attribute_absence(
         &self,
         binding: &str,
-        witness: crate::resource::knowledge::AbsenceWitness<B>,
+        witness: crate::resource::knowledge::RequiredAbsenceWitness<B>,
         reason: ManagedAttributeAbsenceReason,
     ) -> BindingAttributeAbsence<B> {
         match self {
@@ -2082,20 +2093,28 @@ impl<B: BindingAddress> BindingValueSource<B> {
                 producer: binding.to_owned(),
                 reason,
             },
-            Self::Upstream => BindingAttributeAbsence::Upstream(witness),
-            Self::DataSource | Self::Composition => BindingAttributeAbsence::OtherLocal(witness),
+            Self::Upstream => BindingAttributeAbsence::Upstream(witness.into_fallback()),
+            Self::DataSource | Self::Composition => {
+                BindingAttributeAbsence::OtherLocal(witness.into_fallback())
+            }
             Self::WaitAlias { target, source } => {
                 match source.attribute_absence(target.as_str(), witness, reason) {
                     managed @ BindingAttributeAbsence::Managed { .. } => managed,
                     // Non-managed aliases keep their historical deferred reads.
                     BindingAttributeAbsence::Upstream(witness)
-                    | BindingAttributeAbsence::OtherLocal(witness) => {
+                    | BindingAttributeAbsence::OtherLocal(witness)
+                    | BindingAttributeAbsence::PendingRequired(witness) => {
                         BindingAttributeAbsence::OtherLocal(witness)
                     }
                 }
             }
         }
     }
+}
+
+pub(crate) enum BindingExpressionPosition {
+    Enclosing,
+    ModuleOutput,
 }
 
 /// One entry in [`ResolvedBindings`]: the merged attribute map and the
@@ -2173,7 +2192,8 @@ pub enum BindingCompleteness {
     /// definitive absence and may select a coalesce default.
     Complete,
     /// Refreshed values are readable, but the plan's stability is not known.
-    /// A missing attribute remains pending until the plan refines this view.
+    /// Required missing reads await plan refinement; observed absence may
+    /// already select a coalesce fallback.
     Unplanned,
     /// A prior complete snapshot belongs to a resource this plan recreates.
     /// Prior provider values are unavailable to the replacement's consumers.
@@ -2201,6 +2221,14 @@ impl BindingCompleteness {
             // The replacement policy lives here: its provider may return a
             // previously absent attribute. New resources stay Incomplete.
             Self::Replaced => false,
+            Self::PartialReadBack(partial) => !partial.attribute_is_missing(attribute),
+        }
+    }
+
+    fn fallback_absence_known(&self, attribute: &str) -> bool {
+        match self {
+            Self::Complete | Self::Unplanned | Self::Replaced => true,
+            Self::Incomplete => false,
             Self::PartialReadBack(partial) => !partial.attribute_is_missing(attribute),
         }
     }
@@ -2250,7 +2278,7 @@ impl ManagedBindingStability {
 /// different evidence about missing managed attributes.
 #[derive(Clone, Copy)]
 enum ManagedBindingKnowledge<'a> {
-    /// Resolve the current provider snapshot, without pending plan effects.
+    /// Post-execution provider snapshot, without pending plan effects.
     Observed,
     /// Plan stability has not yet been installed in this binding view.
     Unplanned,
@@ -2494,7 +2522,8 @@ impl ResolvedBindings {
             )]),
         };
         for value in authored {
-            if let Err(error) = crate::resolver::resolve_ref_value(value, &provisional, context)
+            if let Err(error) =
+                crate::resolver::resolve_required_ref_value(value, &provisional, context)
                 && error.is_public_boundary_error()
             {
                 return Err(error);
@@ -2546,16 +2575,21 @@ impl<P: PlaceholderKind, B: BindingAddress> ResolvedBindings<P, B> {
         if let Some(value) = binding.attributes.get(path.attribute()) {
             return ValueResolution::Present(value);
         }
-        match crate::resource::knowledge::AbsenceWitness::binding_miss(path, self) {
-            Some(witness) => ValueResolution::Absent(binding.source.attribute_absence(
-                path.binding(),
-                witness,
-                if binding.changed_attributes.contains(path.attribute()) {
-                    ManagedAttributeAbsenceReason::RemovedByPlan
-                } else {
-                    ManagedAttributeAbsenceReason::NotReturned
-                },
-            )),
+        match crate::resource::knowledge::BindingMissEvidence::binding_miss(path, self) {
+            Some(crate::resource::knowledge::BindingMissEvidence::Required(witness)) => {
+                ValueResolution::Absent(binding.source.attribute_absence(
+                    path.binding(),
+                    witness,
+                    if binding.changed_attributes.contains(path.attribute()) {
+                        ManagedAttributeAbsenceReason::RemovedByPlan
+                    } else {
+                        ManagedAttributeAbsenceReason::NotReturned
+                    },
+                ))
+            }
+            Some(crate::resource::knowledge::BindingMissEvidence::FallbackOnly(witness)) => {
+                ValueResolution::Absent(BindingAttributeAbsence::PendingRequired(witness))
+            }
             None => ValueResolution::Unknown(()),
         }
     }
@@ -2576,7 +2610,7 @@ impl<P: PlaceholderKind, B: BindingAddress> ResolvedBindings<P, B> {
         })
     }
 
-    /// Whether a missing attribute is definitive absence.
+    /// Whether a missing attribute can fail a required authored read.
     pub fn attribute_absence_is_definitive(&self, name: &str, attribute: &str) -> bool {
         self.by_name.get(name).is_some_and(|binding| {
             (binding.changed_attributes.contains(attribute)
@@ -2585,6 +2619,20 @@ impl<P: PlaceholderKind, B: BindingAddress> ResolvedBindings<P, B> {
                     || (!binding.changed_attributes.contains(attribute)
                         && binding.completeness.attribute_absence_known(attribute)))
                     && !binding.refreshable_attributes.contains(attribute))
+        })
+    }
+
+    pub(crate) fn attribute_fallback_absence_is_definitive(
+        &self,
+        name: &str,
+        attribute: &str,
+    ) -> bool {
+        self.by_name.get(name).is_some_and(|binding| {
+            (binding.changed_attributes.contains(attribute)
+                && !binding.definitive_attributes.contains(attribute))
+                || binding.definitive_attributes.contains(attribute)
+                || (!binding.changed_attributes.contains(attribute)
+                    && binding.completeness.fallback_absence_known(attribute))
         })
     }
 
@@ -2877,14 +2925,14 @@ impl ResolvedBindings<ParserPlaceholder, RelativeBindingName> {
 }
 
 impl ResolvedBindings {
-    /// Resolve query inputs against the observed managed snapshot. Unread
-    /// data-source outputs remain incomplete until their provider reads run.
+    /// Query inputs use observed values and fallback absence while required
+    /// managed misses await plan stability. Unread query outputs stay incomplete.
     pub fn pre_data_source_read_live(inputs: LivePreDataSourceReadInputs<'_>) -> Self {
         let mut bindings = Self::build_managed_core(
             inputs.managed,
             inputs.managed_current,
             inputs.remote_bindings,
-            ManagedBindingKnowledge::Observed,
+            ManagedBindingKnowledge::Unplanned,
         );
         bindings.layer_unread_data_source_bindings(inputs.data_sources);
         bindings.layer_live_compositions(inputs.compositions);
@@ -2905,7 +2953,7 @@ impl ResolvedBindings {
             managed,
             managed_current,
             remote_bindings,
-            ManagedBindingKnowledge::Observed,
+            ManagedBindingKnowledge::Unplanned,
         );
         bindings.layer_unread_data_source_bindings(data_sources);
         bindings.layer_live_compositions(compositions);
@@ -2927,7 +2975,7 @@ impl ResolvedBindings {
             managed,
             managed_current,
             remote_bindings,
-            ManagedBindingKnowledge::Observed,
+            ManagedBindingKnowledge::Unplanned,
         );
         bindings.layer_data_source_bindings(data_source_values);
         bindings.layer_live_compositions(compositions);
@@ -3993,7 +4041,7 @@ impl<'a> IterableBindings<'a> {
         value: &Value,
         context: &crate::parser::ProviderContext,
     ) -> Result<crate::resolver::ValueResolution, crate::resolver::ResolutionError> {
-        crate::resolver::project_ref_value_status(value, self.bindings.as_ref(), context)
+        crate::resolver::project_deferred_ref_value_status(value, self.bindings.as_ref(), context)
     }
 
     /// Missing selections may be treated as final only when every binding
@@ -5765,7 +5813,7 @@ mod resolved_bindings_tests {
             &crate::parser::LoadedProviderContext::empty_for_test(),
             |session| {
                 crate::assert_differ_eq!(
-                    crate::resolver::resolve_ref_value(&reference, &bindings, session),
+                    crate::resolver::resolve_required_ref_value(&reference, &bindings, session),
                     Ok(reference.clone()),
                 );
             },
@@ -6776,7 +6824,11 @@ let item = mock.Widget { name = "local" comment = secret(value) }
         let resolve = |bindings: &ResolvedBindings| {
             crate::validation::deferred_types::with_session_for_test(
                 &crate::parser::LoadedProviderContext::empty_for_test(),
-                |session| crate::resolver::resolve_ref_value_status(&reference, bindings, session),
+                |session| {
+                    crate::resolver::resolve_required_ref_value_status(
+                        &reference, bindings, session,
+                    )
+                },
             )
             .unwrap()
         };
@@ -7273,7 +7325,7 @@ let item = mock.Widget { name = "local" comment = secret(value) }
         crate::assert_differ_eq!(
             crate::validation::deferred_types::with_session_for_test(
                 &crate::parser::LoadedProviderContext::empty_for_test(),
-                |session| crate::resolver::resolve_ref_value_status(
+                |session| crate::resolver::resolve_required_ref_value_status(
                     &expression,
                     &resolved,
                     session

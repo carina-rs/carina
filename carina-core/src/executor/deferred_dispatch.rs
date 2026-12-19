@@ -213,20 +213,23 @@ pub(super) async fn execute_deferred_takeover<S: Clone>(
             resource,
             identifier,
         } => {
-            let identifier =
-                match crate::resolver::resolve_ref_value_status(identifier, bindings, type_checks)
-                    .map_err(|error| {
-                    EffectFailureKind::execution_with_context(
-                        "Import identifier resolution failed",
-                        error,
-                    )
-                })? {
-                    crate::resolver::ValueResolution::Present(value)
-                    | crate::resolver::ValueResolution::Unknown(value) => value,
-                    // Let the shared import boundary diagnose an unresolved
-                    // identifier, including an absent reference.
-                    crate::resolver::ValueResolution::Absent(_) => identifier.clone(),
-                };
+            let identifier = match crate::resolver::resolve_required_ref_value_status(
+                identifier,
+                bindings,
+                type_checks,
+            )
+            .map_err(|error| {
+                EffectFailureKind::execution_with_context(
+                    "Import identifier resolution failed",
+                    error,
+                )
+            })? {
+                crate::resolver::ValueResolution::Present(value)
+                | crate::resolver::ValueResolution::Unknown(value) => value,
+                // Let the shared import boundary diagnose an unresolved
+                // identifier, including an absent reference.
+                crate::resolver::ValueResolution::Absent(_) => identifier.clone(),
+            };
             match execute_import(
                 &resource.resolved_id(),
                 &identifier,
@@ -736,7 +739,7 @@ pub(super) fn materialize_deferred_create<
         .reference_candidates()
         .into_iter()
         .collect::<Vec<_>>();
-    let iterable = match crate::resolver::resolve_ref_value_status(
+    let iterable = match crate::resolver::resolve_required_ref_value_status(
         &template.iterable,
         bindings,
         identity_inputs.type_checks,

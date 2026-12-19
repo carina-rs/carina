@@ -3,6 +3,7 @@
 //! Resolves `Value::ResourceRef` references by looking up bound resource attributes
 //! from both the DSL definition and current infrastructure state.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 
 use indexmap::IndexMap;
@@ -74,6 +75,60 @@ pub enum ResolutionError {
         context: String,
         error: Box<ResolutionError>,
     },
+}
+
+/// A required managed read proved absent by the binding view. Construction is
+/// confined to the resolver; choosing an authored consumer turns it into an
+/// error, while module output evaluation retains its pending value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManagedAttributeRead {
+    binding: String,
+    attribute: String,
+    producer: String,
+    reason: ManagedAttributeAbsenceReason,
+    location: Option<crate::parser::DeclarationLocation>,
+}
+
+impl ManagedAttributeRead {
+    pub fn into_error(self) -> ResolutionError {
+        let error = ResolutionError::MissingManagedAttribute {
+            binding: self.binding,
+            attribute: self.attribute,
+            producer: self.producer,
+            reason: self.reason,
+        };
+        match self.location {
+            Some(location) => {
+                error.with_context(crate::parser::Located::new(location, "").to_string())
+            }
+            None => error,
+        }
+    }
+}
+
+/// Resolution reports managed absence without choosing the consumer's policy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResolvedExpression<T> {
+    Value(T),
+    ManagedAbsence {
+        pending: T,
+        absence: ManagedAttributeRead,
+    },
+}
+
+impl<T> ResolvedExpression<T> {
+    pub fn required(self) -> Result<T, ResolutionError> {
+        match self {
+            Self::Value(value) => Ok(value),
+            Self::ManagedAbsence { absence, .. } => Err(absence.into_error()),
+        }
+    }
+
+    pub(crate) fn deferred(self) -> T {
+        match self {
+            Self::Value(value) | Self::ManagedAbsence { pending: value, .. } => value,
+        }
+    }
 }
 
 impl ResolutionError {
@@ -487,7 +542,7 @@ pub fn resolve_refs_with_state_and_remote(
     for resource in resources.iter_mut() {
         let mut resolved_attrs: indexmap::IndexMap<String, Value> = indexmap::IndexMap::new();
         for (key, value) in &resource.attributes {
-            let resolved = resolve_ref_value(value, bindings, config)
+            let resolved = resolve_required_ref_value(value, bindings, config)
                 .map_err(|error| error.at_resource_attribute(resource, key))?;
             resolved_attrs.insert(key.clone(), resolved);
         }
@@ -551,7 +606,7 @@ where
         },
     );
     for deferred in parsed.deferred_for_expressions().iter() {
-        resolve_ref_value(&deferred.iterable, &bindings, config)?;
+        resolve_deferred_ref_value(&deferred.iterable, &bindings, config)?;
     }
     // Materialize bodies whose iterable is known from loaded inputs. The
     // existing expander selects module conditionals and substitutes loop slots;
@@ -586,7 +641,9 @@ where
         expansion_trace: _expansion_trace, // Expansion provenance, not expression roots.
     } = &expanded;
     for provider in providers {
-        provider.try_map_value_stage(&mut |value| resolve_ref_value(value, &bindings, config))?;
+        provider.try_map_value_stage(&mut |value| {
+            resolve_deferred_ref_value(value, &bindings, config)
+        })?;
     }
     for resource in resources {
         resolve_managed_refs_with_state_and_remote(
@@ -603,22 +660,22 @@ where
         // output reads the argument. Unused arguments are not expression roots.
         for constraint in &composition.signature.pending_constraints {
             for (_, _, value) in constraint.expression().bound_arguments() {
-                resolve_ref_value(value, &bindings, config)?;
+                resolve_deferred_ref_value(value, &bindings, config)?;
             }
         }
         for attribute in composition.signature.attributes.values() {
             if let Some(value) = attribute.value() {
-                resolve_ref_value(&value, &bindings, config)?;
+                resolve_deferred_ref_value(&value, &bindings, config)?;
             }
         }
     }
     for argument in arguments {
         if let Some(value) = &argument.default {
-            resolve_ref_value(value, &bindings, config)?;
+            resolve_deferred_ref_value(value, &bindings, config)?;
         }
         for validation in &argument.validations {
             for (_, _, value) in validation.condition.bound_arguments() {
-                resolve_ref_value(value, &bindings, config)?;
+                resolve_deferred_ref_value(value, &bindings, config)?;
             }
         }
     }
@@ -628,40 +685,40 @@ where
             .as_ref()
             .and_then(crate::parser::BoundaryExpression::value)
         {
-            resolve_ref_value(value, &bindings, config)?;
+            resolve_deferred_ref_value(value, &bindings, config)?;
         }
     }
     for export in export_params {
         if let Some(value) = export.value() {
-            resolve_ref_value(value, &bindings, config)?;
+            resolve_deferred_ref_value(value, &bindings, config)?;
         }
     }
     if let Some(backend) = backend {
         for value in backend.attributes.values() {
-            resolve_ref_value(value, &bindings, config)?;
+            resolve_deferred_ref_value(value, &bindings, config)?;
         }
     }
     for block in state_blocks {
         if let crate::parser::StateBlock::Import { id, .. } = block {
-            resolve_ref_value(id, &bindings, config)?;
+            resolve_deferred_ref_value(id, &bindings, config)?;
         }
     }
     for require in requires {
         for (_, _, value) in require.condition.bound_arguments() {
-            resolve_ref_value(value, &bindings, config)?;
+            resolve_deferred_ref_value(value, &bindings, config)?;
         }
     }
     let template_bindings = bindings.with_placeholder_type()?;
     for deferred in deferred_for_phase.expressions.iter() {
-        resolve_ref_value(&deferred.iterable, &bindings, config)?;
+        resolve_deferred_ref_value(&deferred.iterable, &bindings, config)?;
         // Loop slots and local apply-time reads remain pending. Upstream misses
         // are definitive even when the iterable cannot yet materialize a child.
         for value in deferred.attributes().values() {
-            resolve_ref_value(value, &template_bindings, config)?;
+            resolve_deferred_ref_value(value, &template_bindings, config)?;
         }
     }
     for deferred in deferred_module_ifs {
-        resolve_ref_value(deferred.condition().value(), &bindings, config)?;
+        resolve_deferred_ref_value(deferred.condition().value(), &bindings, config)?;
         for branch in deferred.branches() {
             match branch {
                 crate::parser::DeferredIfBody::Resource(resource) => {
@@ -681,7 +738,7 @@ where
                 crate::parser::DeferredIfBody::ModuleCall(call) => {
                     for (_, argument) in call.arguments() {
                         argument.try_visit_values(&mut |value| {
-                            resolve_ref_value(value, &bindings, config).map(|_| ())
+                            resolve_deferred_ref_value(value, &bindings, config).map(|_| ())
                         })?;
                     }
                 }
@@ -726,7 +783,7 @@ pub fn resolve_data_source_refs(
     for data_source in data_sources.iter_mut() {
         let mut resolved_attrs: IndexMap<String, Value> = IndexMap::new();
         for (key, value) in &data_source.attributes {
-            let resolved = resolve_ref_value(value, bindings, config)
+            let resolved = resolve_required_ref_value(value, bindings, config)
                 .map_err(|error| error.at_public_slot(&data_source.authored_slots, key))?;
             resolved_attrs.insert(key.clone(), resolved);
         }
@@ -815,8 +872,9 @@ fn resolve_composition_attributes<A: RuntimeCompositionAttribute>(
             let Some(value) = attribute.runtime_value() else {
                 return Ok((key.clone(), attribute.clone()));
             };
-            let resolved =
-                crate::resource::PublicValue::admit(resolve_ref_value(&value, bindings, config)?)?;
+            let resolved = crate::resource::PublicValue::admit(resolve_deferred_ref_value(
+                &value, bindings, config,
+            )?)?;
             Ok((key.clone(), attribute.with_runtime_value(resolved)))
         })
         .collect()
@@ -829,33 +887,34 @@ pub fn resolve_value_for_plan(
     bindings: &ResolvedBindings,
     config: &dyn crate::validation::deferred_types::ProviderTypeCheckContext,
 ) -> Result<Value, ResolutionError> {
-    let resolved = match resolve_ref_value(value, bindings, config) {
-        Ok(value) => value,
-        Err(error)
-            if error.is_public_boundary_error()
-                || error.is_missing_upstream_export()
-                || error.is_missing_managed_attribute()
-                || error.provider_function_error().is_some() =>
-        {
-            return Err(error);
-        }
-        Err(
-            error @ (ResolutionError::ProviderFunction(_)
-            | ResolutionError::UnavailableSecret(_)
-            | ResolutionError::SecretInPublicPosition(_)
-            | ResolutionError::CollectionPayload(_)
-            | ResolutionError::MissingUpstreamExport { .. }
-            | ResolutionError::MissingManagedAttribute { .. }),
-        ) => return Err(error),
-        Err(
-            ResolutionError::Message(_)
-            | ResolutionError::InsideSecret { .. }
-            | ResolutionError::Knowledge(_)
-            | ResolutionError::AdmissionConstraints(_)
-            | ResolutionError::DeferredForExpansion(_)
-            | ResolutionError::Context { .. },
-        ) => value.clone(),
-    };
+    let resolved =
+        match resolve_ref_value(value, bindings, config).map(ResolvedExpression::deferred) {
+            Ok(value) => value,
+            Err(error)
+                if error.is_public_boundary_error()
+                    || error.is_missing_upstream_export()
+                    || error.is_missing_managed_attribute()
+                    || error.provider_function_error().is_some() =>
+            {
+                return Err(error);
+            }
+            Err(
+                error @ (ResolutionError::ProviderFunction(_)
+                | ResolutionError::UnavailableSecret(_)
+                | ResolutionError::SecretInPublicPosition(_)
+                | ResolutionError::CollectionPayload(_)
+                | ResolutionError::MissingUpstreamExport { .. }
+                | ResolutionError::MissingManagedAttribute { .. }),
+            ) => return Err(error),
+            Err(
+                ResolutionError::Message(_)
+                | ResolutionError::InsideSecret { .. }
+                | ResolutionError::Knowledge(_)
+                | ResolutionError::AdmissionConstraints(_)
+                | ResolutionError::DeferredForExpansion(_)
+                | ResolutionError::Context { .. },
+            ) => value.clone(),
+        };
     Ok(resolved)
 }
 
@@ -868,8 +927,25 @@ pub fn resolve_ref_value<P: PlaceholderKind, B: BindingAddress>(
     value: &Value<P, B>,
     bindings: &ResolvedBindings<P, B>,
     config: &dyn crate::validation::deferred_types::ProviderTypeCheckContext,
-) -> Result<Value<P, B>, ResolutionError> {
+) -> Result<ResolvedExpression<Value<P, B>>, ResolutionError> {
     resolve_ref_value_inner(value, bindings, RuntimeContext::Session(config))
+}
+
+/// Resolve an authored resource attribute or data-source input.
+pub fn resolve_required_ref_value<P: PlaceholderKind, B: BindingAddress>(
+    value: &Value<P, B>,
+    bindings: &ResolvedBindings<P, B>,
+    config: &dyn crate::validation::deferred_types::ProviderTypeCheckContext,
+) -> Result<Value<P, B>, ResolutionError> {
+    resolve_ref_value(value, bindings, config)?.required()
+}
+
+pub(crate) fn resolve_deferred_ref_value<P: PlaceholderKind, B: BindingAddress>(
+    value: &Value<P, B>,
+    bindings: &ResolvedBindings<P, B>,
+    config: &dyn crate::validation::deferred_types::ProviderTypeCheckContext,
+) -> Result<Value<P, B>, ResolutionError> {
+    Ok(resolve_ref_value(value, bindings, config)?.deferred())
 }
 
 /// Project binding data without evaluating user functions. Their annotated
@@ -878,8 +954,16 @@ pub(crate) fn project_ref_value_status<P: PlaceholderKind, B: BindingAddress>(
     value: &Value<P, B>,
     bindings: &ResolvedBindings<P, B>,
     context: &crate::parser::ProviderContext,
-) -> Result<ExpressionResolution<P, B>, ResolutionError> {
+) -> Result<ResolvedExpression<ExpressionResolution<P, B>>, ResolutionError> {
     resolve_ref_value_status_inner(value, bindings, RuntimeContext::Projection(context), false)
+}
+
+pub(crate) fn project_deferred_ref_value_status<P: PlaceholderKind, B: BindingAddress>(
+    value: &Value<P, B>,
+    bindings: &ResolvedBindings<P, B>,
+    context: &crate::parser::ProviderContext,
+) -> Result<ExpressionResolution<P, B>, ResolutionError> {
+    project_ref_value_status(value, bindings, context).map(ResolvedExpression::deferred)
 }
 
 #[derive(Clone, Copy)]
@@ -995,7 +1079,7 @@ pub(crate) fn plan_reference_status<P: PlaceholderKind, B: BindingAddress, E>(
         return Ok(pending());
     }
     let absence_is_definitive =
-        bindings.attribute_absence_is_definitive(binding.as_str(), path.attribute());
+        bindings.attribute_fallback_absence_is_definitive(binding.as_str(), path.attribute());
     let selection_error = |error| PlanReferenceResolution::SelectionError {
         error,
         absence_is_definitive,
@@ -1051,8 +1135,16 @@ pub fn resolve_ref_value_status<P: PlaceholderKind, B: BindingAddress>(
     value: &Value<P, B>,
     bindings: &ResolvedBindings<P, B>,
     config: &dyn crate::validation::deferred_types::ProviderTypeCheckContext,
-) -> Result<ExpressionResolution<P, B>, ResolutionError> {
+) -> Result<ResolvedExpression<ExpressionResolution<P, B>>, ResolutionError> {
     resolve_ref_value_status_inner(value, bindings, RuntimeContext::Session(config), false)
+}
+
+pub fn resolve_required_ref_value_status<P: PlaceholderKind, B: BindingAddress>(
+    value: &Value<P, B>,
+    bindings: &ResolvedBindings<P, B>,
+    config: &dyn crate::validation::deferred_types::ProviderTypeCheckContext,
+) -> Result<ExpressionResolution<P, B>, ResolutionError> {
+    resolve_ref_value_status(value, bindings, config)?.required()
 }
 
 /// Resolve a value using binding data and a provider-aware builtin context.
@@ -1063,7 +1155,7 @@ pub fn resolve_ref_value_with_config<P: PlaceholderKind, B: BindingAddress>(
     value: &Value<P, B>,
     bindings: &ResolvedBindings<P, B>,
     config: &dyn crate::validation::deferred_types::ProviderTypeCheckContext,
-) -> Result<Value<P, B>, ResolutionError> {
+) -> Result<ResolvedExpression<Value<P, B>>, ResolutionError> {
     resolve_ref_value_inner(value, bindings, RuntimeContext::Session(config))
 }
 
@@ -1090,6 +1182,7 @@ fn binding_access_miss_policy<P: PlaceholderKind, B: BindingAddress>(
 struct ResolutionContext<'a, B: BindingAddress> {
     runtime: RuntimeContext<'a>,
     definitions: &'a crate::value_walk::DefinitionMemo<B>,
+    managed_absence: &'a RefCell<Option<ManagedAttributeRead>>,
 }
 impl<B: BindingAddress> Copy for ResolutionContext<'_, B> {}
 impl<B: BindingAddress> Clone for ResolutionContext<'_, B> {
@@ -1107,15 +1200,10 @@ fn resolve_ref_value_inner<P: PlaceholderKind, B: BindingAddress>(
     value: &Value<P, B>,
     bindings: &ResolvedBindings<P, B>,
     config: RuntimeContext<'_>,
-) -> Result<Value<P, B>, ResolutionError> {
-    resolve_ref_value_in(
-        value,
-        bindings,
-        ResolutionContext {
-            runtime: config,
-            definitions: &Default::default(),
-        },
-    )
+) -> Result<ResolvedExpression<Value<P, B>>, ResolutionError> {
+    resolve_in_scope(config, &Default::default(), |context| {
+        resolve_ref_value_in(value, bindings, context)
+    })
 }
 
 fn resolve_ref_value_status_inner<P: PlaceholderKind, B: BindingAddress>(
@@ -1123,21 +1211,58 @@ fn resolve_ref_value_status_inner<P: PlaceholderKind, B: BindingAddress>(
     bindings: &ResolvedBindings<P, B>,
     config: RuntimeContext<'_>,
     allow_absent_default: bool,
-) -> Result<ExpressionResolution<P, B>, ResolutionError> {
-    resolve_ref_value_status_in(
-        value,
-        bindings,
-        ResolutionContext {
-            runtime: config,
-            definitions: &Default::default(),
+) -> Result<ResolvedExpression<ExpressionResolution<P, B>>, ResolutionError> {
+    resolve_in_scope(config, &Default::default(), |context| {
+        resolve_ref_value_status_in(value, bindings, context, allow_absent_default)
+    })
+}
+
+fn resolve_in_scope<B: BindingAddress, T>(
+    runtime: RuntimeContext<'_>,
+    definitions: &crate::value_walk::DefinitionMemo<B>,
+    evaluate: impl FnOnce(ResolutionContext<'_, B>) -> Result<T, ResolutionError>,
+) -> Result<ResolvedExpression<T>, ResolutionError> {
+    let managed_absence = RefCell::new(None);
+    let value = evaluate(ResolutionContext {
+        runtime,
+        definitions,
+        managed_absence: &managed_absence,
+    })?;
+    Ok(match managed_absence.into_inner() {
+        Some(absence) => ResolvedExpression::ManagedAbsence {
+            pending: value,
+            absence,
         },
-        allow_absent_default,
-    )
+        None => ResolvedExpression::Value(value),
+    })
 }
 
 enum HistoricalSelectionError {
     Access(ValueAccessError),
     Resolution(ResolutionError),
+}
+
+/// A module output is its own expression position. Its unresolved managed
+/// reads remain values instead of becoming failures of the outer consumer.
+fn resolve_binding_value<P: PlaceholderKind, B: BindingAddress>(
+    value: &Value<P, B>,
+    binding: &str,
+    bindings: &ResolvedBindings<P, B>,
+    config: ResolutionContext<'_, B>,
+) -> Result<Value<P, B>, ResolutionError> {
+    use crate::binding_index::BindingExpressionPosition;
+    let Some(source) = bindings.source(binding) else {
+        return Ok(value.clone());
+    };
+    match source.expression_position() {
+        BindingExpressionPosition::Enclosing => resolve_ref_value_in(value, bindings, config),
+        BindingExpressionPosition::ModuleOutput => {
+            resolve_in_scope(config.runtime, config.definitions, |scope| {
+                resolve_ref_value_in(value, bindings, scope)
+            })
+            .map(ResolvedExpression::deferred)
+        }
+    }
 }
 
 /// The sole attribute-to-public projection. Complete selection precedes
@@ -1168,28 +1293,41 @@ fn authored_read_error<B: BindingAddress>(
 }
 
 impl<B: BindingAddress> BindingAttributeAbsence<B> {
-    fn required_reference(
+    fn observe_required_read(
         self,
         path: &crate::resource::AccessPath<B>,
-    ) -> Result<AbsenceWitness<B>, ResolutionError> {
-        let error = match self {
+        config: ResolutionContext<'_, B>,
+    ) -> Result<Option<AbsenceWitness<B>>, ResolutionError> {
+        match self {
             Self::Managed {
                 witness: _,
                 producer,
                 reason,
-            } => ResolutionError::MissingManagedAttribute {
-                binding: path.binding().to_owned(),
-                attribute: path.attribute().to_owned(),
-                producer,
-                reason,
-            },
-            Self::Upstream(_) => ResolutionError::MissingUpstreamExport {
-                binding: path.binding().to_owned(),
-                export: path.attribute().to_owned(),
-            },
-            Self::OtherLocal(witness) => return Ok(witness),
-        };
-        Err(authored_read_error(error, path))
+            } => {
+                config
+                    .managed_absence
+                    .borrow_mut()
+                    .get_or_insert_with(|| ManagedAttributeRead {
+                        binding: path.binding().to_owned(),
+                        attribute: path.attribute().to_owned(),
+                        producer,
+                        reason,
+                        location: path
+                            .reference_locations()
+                            .map(|locations| locations.occurrence().clone()),
+                    });
+                Ok(None)
+            }
+            Self::Upstream(_) => Err(authored_read_error(
+                ResolutionError::MissingUpstreamExport {
+                    binding: path.binding().to_owned(),
+                    export: path.attribute().to_owned(),
+                },
+                path,
+            )),
+            Self::OtherLocal(witness) => Ok(Some(witness)),
+            Self::PendingRequired(_) => Ok(None),
+        }
     }
 }
 
@@ -1226,13 +1364,13 @@ fn resolve_public_binding_selection<P: PlaceholderKind, B: BindingAddress>(
             Err(crate::resource::SnapshotSelectionError::DeferredMiss(_)) => return Ok(None),
         }
     };
-    let mut resolved = resolve_ref_value_in(&selected, bindings, config)
+    let mut resolved = resolve_binding_value(&selected, path.binding(), bindings, config)
         .map_err(HistoricalSelectionError::Resolution)?;
     for segment in &path.segments()[selected_segments..] {
         resolved =
             match crate::resource::apply_value_path_segment(resolved, segment.clone(), 0, policy) {
                 Ok(ValuePathSegmentResult::Resolved(next)) => {
-                    resolve_ref_value_in(&next, bindings, config)
+                    resolve_binding_value(&next, path.binding(), bindings, config)
                         .map_err(HistoricalSelectionError::Resolution)?
                 }
                 Ok(
@@ -1272,7 +1410,7 @@ fn resolve_plan_reference<P: PlaceholderKind, B: BindingAddress>(
     use crate::resource::knowledge::{Classification, KnowledgeContext, Phase};
     let status = plan_reference_status(binding, selection, bindings, |value, resolve| {
         let value = if resolve {
-            resolve_ref_value_in(&value, bindings, config)?
+            resolve_binding_value(&value, binding.as_str(), bindings, config)?
         } else {
             value
         };
@@ -1311,10 +1449,15 @@ fn resolve_plan_reference<P: PlaceholderKind, B: BindingAddress>(
             Ok(ValueResolution::Present(value.into_value()))
         }
         PlanReferenceResolution::Pending(_) => Ok(ValueResolution::Unknown(original.clone())),
-        PlanReferenceResolution::Absent(absence) => Ok(ValueResolution::Absent(match selection {
-            Some(path) if !allow_absent_default => absence.required_reference(path)?,
-            Some(_) | None => absence.into_witness(),
-        })),
+        PlanReferenceResolution::Absent(absence) => match selection {
+            Some(path) if !allow_absent_default => {
+                Ok(match absence.observe_required_read(path, config)? {
+                    Some(witness) => ValueResolution::Absent(witness),
+                    None => ValueResolution::Unknown(original.clone()),
+                })
+            }
+            Some(_) | None => Ok(ValueResolution::Absent(absence.into_witness())),
+        },
         PlanReferenceResolution::SelectionError {
             error,
             absence_is_definitive,
@@ -1659,9 +1802,11 @@ fn evaluate_runtime_user_function_in<B: BindingAddress>(
 ) -> Result<Value<crate::resource::ParserPlaceholder, B>, crate::parser::ParseError> {
     #[cfg(test)]
     RUNTIME_FUNCTION_DEFINITION_WALK_COUNT.with(|count| count.set(count.get() + 1));
+    let managed_absence = RefCell::new(None);
     let runtime = ResolutionContext {
         runtime: RuntimeContext::Session(config),
         definitions,
+        managed_absence: &managed_absence,
     };
     let required = function
         .params
@@ -1920,7 +2065,7 @@ fn resolve_ref_value_in<P: PlaceholderKind, B: BindingAddress>(
                     }
                 }
                 ValueResolution::Absent(absence) => {
-                    absence.required_reference(path)?;
+                    absence.observe_required_read(path, config)?;
                     Ok(value.clone())
                 }
                 ValueResolution::Unknown(()) => Ok(value.clone()),
@@ -2138,6 +2283,10 @@ fn resolve_ref_value_in<P: PlaceholderKind, B: BindingAddress>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::{
+        resolve_required_ref_value as resolve_ref_value,
+        resolve_required_ref_value_status as resolve_ref_value_status,
+    };
     use crate::binding_index::{BindingCompleteness, SecretPreservingAttributes};
     use crate::parser::ParseErrorLeaf;
     use crate::resource::ResourceId;
@@ -2716,7 +2865,7 @@ mod tests {
                 );
                 crate::assert_differ_eq!(
                     resolve_value_for_plan(&reference, &local, session),
-                    Err(expected.clone()),
+                    Ok(reference.clone()),
                 );
                 crate::assert_differ_eq!(
                     resolve_ref_value_status(&reference, &local, session),
@@ -3138,8 +3287,10 @@ mod tests {
                 &crate::parser::LoadedProviderContext::empty_for_test(),
                 |session| resolve_ref_value_status(&missing_refreshable, &bindings, session)
             ),
-            Ok(ValueResolution::Unknown(missing_refreshable)),
-            "a missing provider-populated value may still appear during refresh",
+            Ok(ValueResolution::Present(Value::Concrete(
+                ConcreteValue::String("fallback".into())
+            ))),
+            "coalesce uses the observed miss while a required provider-output read remains pending",
         );
 
         crate::assert_differ_eq!(

@@ -1411,7 +1411,7 @@ fn infra_case(binding: &str, nested: bool, uuid: bool) {
                 BindingValueSource::Managed,
             );
             let projection =
-                crate::resolver::resolve_ref_value(&symbolic, &resolved, session).unwrap();
+                crate::resolver::resolve_required_ref_value(&symbolic, &resolved, session).unwrap();
             let proof = PlanResolved::try_from(
                 projection
                     .knowledge(&KnowledgeContext::plan(&resolved))
@@ -1709,7 +1709,8 @@ fn active_failure_is_an_error_but_unselected_fallback_failure_is_lazy() {
                     BindingValueSource::Managed,
                 );
                 let projection =
-                    crate::resolver::resolve_ref_value(&fallback, &resolved, session).unwrap();
+                    crate::resolver::resolve_required_ref_value(&fallback, &resolved, session)
+                        .unwrap();
                 let proof = PlanResolved::try_from(
                     projection
                         .knowledge(&KnowledgeContext::plan(&resolved))
@@ -3472,7 +3473,7 @@ pub(crate) fn check_conversion_pending_discharge(
                 )]),
                 crate::binding_index::BindingValueSource::Managed,
             );
-            let actual = crate::resolver::resolve_ref_value(
+            let actual = crate::resolver::resolve_required_ref_value(
                 &Value::root_resource_ref("producer", "output", vec![]),
                 &resolved,
                 session,
@@ -3489,7 +3490,7 @@ pub(crate) fn check_conversion_pending_discharge(
             );
             assert_eq!(placed.is_ok(), accepted, "apply value {text:?}: {placed:?}");
             if placed.is_ok() {
-                let value = crate::resolver::resolve_ref_value(
+                let value = crate::resolver::resolve_required_ref_value(
                     &resource.attributes["target"],
                     &resolved,
                     session,

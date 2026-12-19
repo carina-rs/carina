@@ -327,8 +327,10 @@ fn timing_matrix(name: &str) {
                     for (name, value) in &sink.attributes {
                         resolved.set_attr(
                             name,
-                            carina_core::resolver::resolve_ref_value(value, &bindings, session)
-                                .unwrap(),
+                            carina_core::resolver::resolve_required_ref_value(
+                                value, &bindings, session,
+                            )
+                            .unwrap(),
                         );
                     }
                     let saved: SavedResource = resolved.clone().into();

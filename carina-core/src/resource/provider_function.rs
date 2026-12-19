@@ -541,7 +541,7 @@ mod tests {
         let context = crate::parser::ProviderContext::new(crate::EnvironmentSnapshot::empty());
         let original: AuthoredValue =
             Value::Deferred(DeferredValue::ProviderFunction(call.clone()));
-        let value = crate::resolver::project_ref_value_status(
+        let value = crate::resolver::project_deferred_ref_value_status(
             &original,
             &crate::binding_index::ResolvedBindings::default(),
             &context,
@@ -572,7 +572,7 @@ mod tests {
         let value: AuthoredValue = Value::Deferred(DeferredValue::ProviderFunction(recipe("mock")));
         let resolved =
             crate::validation::deferred_types::with_session_for_test(&loaded, |session| {
-                crate::resolver::resolve_ref_value(
+                crate::resolver::resolve_required_ref_value(
                     &value,
                     &crate::binding_index::ResolvedBindings::default(),
                     session,

@@ -3286,7 +3286,7 @@ impl<B: BindingAddress> AbsenceWitness<B> {
         path: &AccessPath<B>,
         bindings: &ResolvedBindings<P, B>,
     ) -> Option<Self> {
-        (bindings.attribute_absence_is_definitive(path.binding(), path.attribute())
+        (bindings.attribute_fallback_absence_is_definitive(path.binding(), path.attribute())
             && bindings
                 .get(path.binding())
                 .is_some_and(|attrs| !attrs.contains_key(path.attribute())))
@@ -3311,6 +3311,40 @@ impl<B: BindingAddress> AbsenceWitness<B> {
         }
     }
 }
+/// Required reads need plan or post-execution authority in addition to the
+/// snapshot miss that permits a coalesce fallback.
+#[derive(Debug)]
+pub(crate) struct RequiredAbsenceWitness<B: BindingAddress> {
+    fallback: AbsenceWitness<B>,
+}
+
+pub(crate) enum BindingMissEvidence<B: BindingAddress> {
+    Required(RequiredAbsenceWitness<B>),
+    FallbackOnly(AbsenceWitness<B>),
+}
+
+impl<B: BindingAddress> BindingMissEvidence<B> {
+    pub(crate) fn binding_miss<P: PlaceholderKind>(
+        path: &AccessPath<B>,
+        bindings: &ResolvedBindings<P, B>,
+    ) -> Option<Self> {
+        let fallback = AbsenceWitness::binding_miss(path, bindings)?;
+        Some(
+            if bindings.attribute_absence_is_definitive(path.binding(), path.attribute()) {
+                Self::Required(RequiredAbsenceWitness { fallback })
+            } else {
+                Self::FallbackOnly(fallback)
+            },
+        )
+    }
+}
+
+impl<B: BindingAddress> RequiredAbsenceWitness<B> {
+    pub(crate) fn into_fallback(self) -> AbsenceWitness<B> {
+        self.fallback
+    }
+}
+
 /// Reconstruct an already-proven present value.
 ///
 /// ```compile_fail,E0308
@@ -3711,7 +3745,8 @@ mod classification_contract {
                     &value,
                     &bindings,
                     &crate::parser::ProviderContext::new(crate::EnvironmentSnapshot::empty()),
-                );
+                )
+                .and_then(crate::resolver::ResolvedExpression::required);
                 match (status, expected_absence) {
                     (
                         Err(crate::resolver::ResolutionError::MissingManagedAttribute {

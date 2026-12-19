@@ -25,7 +25,7 @@ use crate::provider::{
     UpdateRequest,
 };
 use crate::replacement::ScheduledBasicEffect;
-use crate::resolver::resolve_ref_value;
+use crate::resolver::resolve_required_ref_value;
 #[cfg(test)]
 use crate::resource::Resource;
 use crate::resource::SameContent;
@@ -217,8 +217,9 @@ pub(super) async fn resolve_resource<S: Clone>(
         CheckInput::Authored(source) => {
             let mut resolved = source.clone();
             for (key, expr) in &source.attributes {
-                let resolved_value = resolve_ref_value(expr, bindings, context.type_checks())
-                    .map_err(EffectFailureKind::execution)?;
+                let resolved_value =
+                    resolve_required_ref_value(expr, bindings, context.type_checks())
+                        .map_err(EffectFailureKind::execution)?;
                 assert_resolved_write_attribute(&resolved_value, key, bindings)
                     .map_err(|error| EffectFailureKind::Execution { error })?;
                 resolved.attributes.insert(key.clone(), resolved_value);
@@ -244,8 +245,9 @@ pub(super) async fn resolve_resource<S: Clone>(
                 let expr = source_expr
                     .filter(|_| resolves_at_apply)
                     .unwrap_or(target_expr);
-                let resolved_value = resolve_ref_value(expr, bindings, context.type_checks())
-                    .map_err(EffectFailureKind::execution)?;
+                let resolved_value =
+                    resolve_required_ref_value(expr, bindings, context.type_checks())
+                        .map_err(EffectFailureKind::execution)?;
                 assert_resolved_write_attribute(&resolved_value, key, bindings)
                     .map_err(|error| EffectFailureKind::Execution { error })?;
                 if resolves_at_apply {
@@ -259,7 +261,7 @@ pub(super) async fn resolve_resource<S: Clone>(
                     continue;
                 }
                 let resolved_value =
-                    resolve_ref_value(source_expr, bindings, context.type_checks())
+                    resolve_required_ref_value(source_expr, bindings, context.type_checks())
                         .map_err(EffectFailureKind::execution)?;
                 assert_resolved_write_attribute(&resolved_value, key, bindings)
                     .map_err(|error| EffectFailureKind::Execution { error })?;
@@ -304,8 +306,9 @@ pub(super) fn resolve_data_source<S: Clone>(
         CheckInput::Authored(source) => {
             let mut resolved = source.clone();
             for (key, expr) in &source.attributes {
-                let resolved_value = resolve_ref_value(expr, bindings, context.type_checks())
-                    .map_err(ReportedError::new)?;
+                let resolved_value =
+                    resolve_required_ref_value(expr, bindings, context.type_checks())
+                        .map_err(ReportedError::new)?;
                 assert_known_attribute(&resolved_value, key, bindings)?;
                 resolved.attributes.insert(key.clone(), resolved_value);
             }
@@ -330,8 +333,9 @@ pub(super) fn resolve_data_source<S: Clone>(
                 let expr = source_expr
                     .filter(|_| resolves_at_apply)
                     .unwrap_or(target_expr);
-                let resolved_value = resolve_ref_value(expr, bindings, context.type_checks())
-                    .map_err(ReportedError::new)?;
+                let resolved_value =
+                    resolve_required_ref_value(expr, bindings, context.type_checks())
+                        .map_err(ReportedError::new)?;
                 assert_known_attribute(&resolved_value, key, bindings)?;
                 if resolves_at_apply {
                     validation_attributes.insert(key.clone(), resolved_value.clone());
@@ -344,7 +348,7 @@ pub(super) fn resolve_data_source<S: Clone>(
                     continue;
                 }
                 let resolved_value =
-                    resolve_ref_value(source_expr, bindings, context.type_checks())
+                    resolve_required_ref_value(source_expr, bindings, context.type_checks())
                         .map_err(ReportedError::new)?;
                 assert_known_attribute(&resolved_value, key, bindings)?;
                 if authored_requires_resolution(
@@ -1731,7 +1735,11 @@ mod process_basic_result_tests {
         crate::assert_differ_eq!(
             crate::validation::deferred_types::with_session_for_test(
                 &crate::parser::LoadedProviderContext::empty_for_test(),
-                |session| crate::resolver::resolve_ref_value_status(&expression, bindings, session)
+                |session| crate::resolver::resolve_required_ref_value_status(
+                    &expression,
+                    bindings,
+                    session
+                )
             ),
             Ok(crate::resolver::ValueResolution::Present(fallback)),
             "an absent attribute not listed as missing is definitively absent",
@@ -2188,7 +2196,7 @@ mod assert_known_attribute_tests {
 
         let error = crate::validation::deferred_types::with_session_for_test(
             &crate::parser::LoadedProviderContext::empty_for_test(),
-            |session| resolve_ref_value(&value, &bindings, session),
+            |session| resolve_required_ref_value(&value, &bindings, session),
         )
         .map_err(ReportedError::new)
         .and_then(|resolved| assert_known_attribute(&resolved, "name", &bindings))

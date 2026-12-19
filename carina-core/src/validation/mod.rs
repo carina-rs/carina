@@ -10958,15 +10958,32 @@ impl ExportsCheckedPreApply<crate::parser::ExpandedInferredExportParam> {
 /// never the pre-apply display snapshot.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CheckedExportValues<P> {
-    params: Vec<P>,
+    params: Vec<CheckedExportValue<P>>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum CheckedExportValue<P> {
+    Resolved(P),
+    UnwrittenManaged {
+        parameter: P,
+        error: crate::resolver::ResolutionError,
+    },
+}
+
+impl<P> CheckedExportValue<P> {
+    fn into_parameter(self) -> P {
+        match self {
+            Self::Resolved(parameter) | Self::UnwrittenManaged { parameter, .. } => parameter,
+        }
+    }
 }
 
 impl<P> CheckedExportValues<P> {
-    pub fn as_slice(&self) -> &[P] {
+    pub fn as_slice(&self) -> &[CheckedExportValue<P>] {
         &self.params
     }
 
-    pub fn iter(&self) -> std::slice::Iter<'_, P> {
+    pub fn iter(&self) -> std::slice::Iter<'_, CheckedExportValue<P>> {
         self.params.iter()
     }
 
@@ -10976,10 +10993,15 @@ impl<P> CheckedExportValues<P> {
 }
 
 type ExportValueFindings = Vec<crate::parser::Located<ParameterValueFinding>>;
-type ExportValueResult<E> = Result<Vec<E>, ExportValueFindings>;
+type ExportValueResult<E> = Result<Vec<CheckedExportValue<E>>, ExportValueFindings>;
 type SourceCheck<T, R> = (T, Vec<R>);
+enum MissingExportDisposition {
+    PlanError,
+    Unwritten,
+}
 trait ExportSource {
     type Rejection;
+    fn missing_read_disposition(&self) -> MissingExportDisposition;
     fn source<'a>(
         &self,
         expression: &'a crate::parser::retained::JudgedExpr,
@@ -10988,6 +11010,9 @@ trait ExportSource {
 struct ValidationExport;
 impl ExportSource for ValidationExport {
     type Rejection = crate::parser::retained::ConversionRejection;
+    fn missing_read_disposition(&self) -> MissingExportDisposition {
+        MissingExportDisposition::PlanError
+    }
     fn source<'a>(
         &self,
         expression: &'a crate::parser::retained::JudgedExpr,
@@ -10998,6 +11023,9 @@ impl ExportSource for ValidationExport {
 struct MetadataSource;
 impl ExportSource for MetadataSource {
     type Rejection = crate::parser::retained::NoTypeProjection;
+    fn missing_read_disposition(&self) -> MissingExportDisposition {
+        MissingExportDisposition::PlanError
+    }
     fn source<'a>(
         &self,
         expression: &'a crate::parser::retained::JudgedExpr,
@@ -11011,6 +11039,12 @@ impl ExportSource for MetadataSource {
 struct OperationalExport(crate::parser::retained::ProjectedPhase);
 impl ExportSource for OperationalExport {
     type Rejection = std::convert::Infallible;
+    fn missing_read_disposition(&self) -> MissingExportDisposition {
+        match self.0.runtime_phase() {
+            crate::resource::knowledge::Phase::Plan => MissingExportDisposition::PlanError,
+            crate::resource::knowledge::Phase::Apply => MissingExportDisposition::Unwritten,
+        }
+    }
     fn source<'a>(
         &self,
         expression: &'a crate::parser::retained::JudgedExpr,
@@ -11029,7 +11063,7 @@ fn resolve_and_validate_export_values<E, P: PlaceholderKind, B: BindingAddress>(
     bindings: &crate::binding_index::ResolvedBindings<P, B>,
     config: &dyn crate::validation::deferred_types::ProviderTypeCheckContext,
     phase: crate::parser::retained::ProjectedPhase,
-) -> Result<Vec<E>, String>
+) -> Result<Vec<CheckedExportValue<E>>, String>
 where
     E: crate::parser::ExportParamLike<P, B> + Clone,
 {
@@ -11067,6 +11101,7 @@ where
 
     for param in export_params {
         let mut resolved_param = param.clone();
+        let mut missing_read = None;
         let located =
             |finding| crate::parser::Located::new(param.type_check_location().clone(), finding);
         if let Some(value) = param.value() {
@@ -11082,13 +11117,29 @@ where
                 errors.push(located(ParameterValueFinding::SecretExport {
                     name: param.name().to_string(),
                 }));
-                checked.push(resolved_param);
+                checked.push(CheckedExportValue::Resolved(resolved_param));
                 continue;
             }
-            match crate::resolver::resolve_ref_value_with_config(value, bindings, config)
-                .and_then(|value| crate::resource::PublicValue::admit(value).map_err(Into::into))
-            {
-                Ok(resolved) => {
+            let resolution = crate::resolver::resolve_ref_value(value, bindings, config)
+                .and_then(|resolution| match resolution {
+                    crate::resolver::ResolvedExpression::Value(value) => Ok((value, None)),
+                    crate::resolver::ResolvedExpression::ManagedAbsence { pending, absence } => {
+                        match source.missing_read_disposition() {
+                            MissingExportDisposition::PlanError => Err(absence.into_error()),
+                            MissingExportDisposition::Unwritten => {
+                                Ok((pending, Some(absence.into_error())))
+                            }
+                        }
+                    }
+                })
+                .and_then(|(value, missing)| {
+                    crate::resource::PublicValue::admit(value)
+                        .map(|value| (value, missing))
+                        .map_err(Into::into)
+                });
+            match resolution {
+                Ok((resolved, missing)) => {
+                    missing_read = missing;
                     resolved_param.replace_value(resolved);
                     if let (Some(type_expr), Some(value)) =
                         (resolved_param.type_expr_opt(), resolved_param.value())
@@ -11102,7 +11153,7 @@ where
                                     error.clone(),
                                     None,
                                 )));
-                                checked.push(resolved_param);
+                                checked.push(CheckedExportValue::Resolved(resolved_param));
                                 continue;
                             }
                         };
@@ -11110,7 +11161,7 @@ where
                             Ok(expression) => expression,
                             Err(rejection) => {
                                 rejections.push(rejection);
-                                checked.push(resolved_param);
+                                checked.push(CheckedExportValue::Resolved(resolved_param));
                                 continue;
                             }
                         };
@@ -11142,7 +11193,13 @@ where
                 ))),
             }
         }
-        checked.push(resolved_param);
+        checked.push(match missing_read {
+            Some(error) => CheckedExportValue::UnwrittenManaged {
+                parameter: resolved_param,
+                error,
+            },
+            None => CheckedExportValue::Resolved(resolved_param),
+        });
     }
 
     if errors.is_empty() {
@@ -11168,7 +11225,10 @@ where
         resolve_and_validate_export_values(export_params, bindings, config, phase)?;
     Ok(ExportsCheckedPreApply {
         original_params: export_params.to_vec(),
-        display_params,
+        display_params: display_params
+            .into_iter()
+            .map(CheckedExportValue::into_parameter)
+            .collect(),
         upstream_bindings: bindings.upstream_snapshot(),
     })
 }
@@ -11195,7 +11255,10 @@ where
     SinkFindings::new(
         result.map(|display_params| ExportsCheckedPreApply {
             original_params: export_params.to_vec(),
-            display_params,
+            display_params: display_params
+                .into_iter()
+                .map(CheckedExportValue::into_parameter)
+                .collect(),
             upstream_bindings: bindings.upstream_snapshot(),
         }),
         conversions,

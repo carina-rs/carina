@@ -406,7 +406,7 @@ async fn check_apply_errors(attr: AttributeType, authored: Value) {
                 session,
             );
             let resolved =
-                crate::resolver::resolve_ref_value(&authored, &bindings, session).unwrap();
+                crate::resolver::resolve_required_ref_value(&authored, &bindings, session).unwrap();
             for normalized in [false, true] {
                 let managed = Resource::with_provider("test", "Sink", "sink", None)
                     .with_attribute("value", resolved.clone());

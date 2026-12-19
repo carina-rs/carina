@@ -285,15 +285,17 @@ fn check(
         let result = (|| {
             Ok(match &stage {
                 Stage::Plan(bindings) => {
-                    // Retain structural references in saved plans. Only the admission
-                    // view resolves them; dispatch later admits the known payload.
-                    let resolved = crate::resolver::resolve_ref_value(value, bindings, session)
-                        .map_err(|error| TypeError::Reference {
-                            error: Box::new(crate::resource::SecretDiagnosticError::Public(
-                                super::AdmissionReferenceError::Resolution(Box::new(error)),
-                            )),
-                            attribute: None,
-                        })?;
+                    // Normalization projects an already resolved input. Preserve
+                    // its pending expressions while checking the projected value;
+                    // dispatch later admits the known payload.
+                    let resolved =
+                        crate::resolver::resolve_deferred_ref_value(value, bindings, session)
+                            .map_err(|error| TypeError::Reference {
+                                error: Box::new(crate::resource::SecretDiagnosticError::Public(
+                                    super::AdmissionReferenceError::Resolution(Box::new(error)),
+                                )),
+                                attribute: None,
+                            })?;
                     let proof = resolved
                         .knowledge(&KnowledgeContext::plan(bindings))
                         .and_then(PlanResolved::try_from)

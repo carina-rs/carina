@@ -14,7 +14,9 @@ use std::collections::HashMap;
 use indexmap::IndexMap;
 
 use crate::binding_index::ResolvedBindings;
-use crate::resolver::{ValueResolution, resolve_ref_value_status};
+use crate::resolver::{
+    ValueResolution, resolve_required_ref_value_status as resolve_ref_value_status,
+};
 use crate::resource::{
     AbsoluteBindingAddress, ExpandedConcreteValue as ConcreteValue,
     ExpandedDeferredValue as DeferredValue, ExpandedLiveComposition as LiveComposition,
@@ -31,7 +33,7 @@ fn s(s: &str) -> Value {
 }
 
 #[test]
-fn managed_views_distinguish_observed_absence_from_unplanned_absence() {
+fn managed_views_split_required_absence_from_fallback_absence() {
     use crate::binding_index::{
         BindingCompleteness, LivePreApplyInputs, LivePreDataSourceReadInputs, SavedPreApplyInputs,
         WaitAliasSpec,
@@ -74,7 +76,7 @@ fn managed_views_distinguish_observed_absence_from_unplanned_absence() {
             (false, ResolvedBindings::pre_apply_live(inputs())),
             (true, ResolvedBindings::post_observation_live(inputs())),
             (
-                true,
+                false,
                 ResolvedBindings::pre_data_source_read_live(LivePreDataSourceReadInputs {
                     managed: &managed,
                     compositions: &[],
@@ -85,7 +87,7 @@ fn managed_views_distinguish_observed_absence_from_unplanned_absence() {
                 }),
             ),
             (
-                true,
+                false,
                 ResolvedBindings::pre_apply_from_managed(
                     managed.iter(),
                     &[],
@@ -96,7 +98,7 @@ fn managed_views_distinguish_observed_absence_from_unplanned_absence() {
                 ),
             ),
             (
-                true,
+                false,
                 ResolvedBindings::pre_data_source_read_from_managed(
                     managed.iter(),
                     &[],
@@ -148,6 +150,13 @@ fn managed_views_distinguish_observed_absence_from_unplanned_absence() {
                                     ..
                                 })
                             ));
+                        } else {
+                            assert!(matches!(
+                                resolve_ref_value_status(&missing, &bindings, session),
+                                Ok(ValueResolution::Unknown(_))
+                            ));
+                        }
+                        if present {
                             crate::assert_differ_eq!(
                                 crate::resolver::resolve_value_for_plan(
                                     &fallback, &bindings, session
@@ -155,12 +164,10 @@ fn managed_views_distinguish_observed_absence_from_unplanned_absence() {
                                 Ok(s("fallback")),
                             );
                         } else {
-                            for value in [&missing, &fallback] {
-                                assert!(matches!(
-                                    resolve_ref_value_status(value, &bindings, session),
-                                    Ok(ValueResolution::Unknown(_))
-                                ));
-                            }
+                            assert!(matches!(
+                                resolve_ref_value_status(&fallback, &bindings, session),
+                                Ok(ValueResolution::Unknown(_))
+                            ));
                         }
                         assert_eq!(
                             bindings.attribute_value_is_definitive(name, "observed"),
@@ -183,6 +190,58 @@ fn managed_views_distinguish_observed_absence_from_unplanned_absence() {
             },
         );
     }
+}
+
+#[test]
+fn managed_absence_remains_typed_until_the_authored_consumer_requires_it() {
+    use crate::binding_index::{BindingCompleteness, BindingValueSource};
+    use crate::resolver::{ResolvedExpression, resolve_required_ref_value};
+
+    let child = Value::root_resource_ref("child", "comment", vec![]);
+    let mut bindings = ResolvedBindings::default();
+    bindings.set_with_completeness(
+        "child",
+        HashMap::new(),
+        BindingValueSource::Managed,
+        BindingCompleteness::Complete,
+    );
+    let mut compositions = [make_virtual("inst", &[("out", child.clone())])];
+    bindings
+        .layer_live_compositions_post_apply(&compositions)
+        .unwrap();
+    crate::validation::deferred_types::with_session_for_test(
+        &crate::parser::LoadedProviderContext::empty_for_test(),
+        |session| {
+            let read = crate::resolver::resolve_ref_value(&child, &bindings, session).unwrap();
+            let ResolvedExpression::ManagedAbsence { pending, absence } = read else {
+                panic!("an observed managed miss must retain its typed outcome");
+            };
+            crate::assert_differ_eq!(pending, child.clone());
+            assert!(matches!(
+                absence.into_error(),
+                crate::resolver::ResolutionError::MissingManagedAttribute { .. }
+            ));
+            assert!(matches!(
+                resolve_required_ref_value(&child, &bindings, session),
+                Err(crate::resolver::ResolutionError::MissingManagedAttribute { .. })
+            ));
+            let forwarded = Value::root_resource_ref("inst", "out", vec![]);
+            crate::assert_differ_eq!(
+                resolve_required_ref_value(&forwarded, &bindings, session),
+                Ok(child.clone()),
+            );
+            crate::resolver::resolve_live_composition_refs_post_apply(
+                &mut compositions,
+                &bindings,
+                session,
+            )
+            .unwrap();
+            crate::assert_differ_eq!(
+                compositions[0].signature.attributes["out"].value(),
+                Some(child.clone())
+            );
+        },
+    );
 }
 
 #[test]

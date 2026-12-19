@@ -638,7 +638,7 @@ fn for_value_keys_observed_secret_knowledge_plan_apply() {
     for bindings in [planned, applied] {
         let reference = Value::root_resource_ref("item", "payload", vec![]);
         let error = crate::validation::deferred_types::with_session_for_test(&context, |session| {
-            crate::resolver::resolve_ref_value_status(&reference, &bindings, session)
+            crate::resolver::resolve_required_ref_value_status(&reference, &bindings, session)
         })
         .unwrap_err();
         assert!(matches!(

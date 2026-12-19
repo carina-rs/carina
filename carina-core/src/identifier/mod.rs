@@ -3972,7 +3972,7 @@ fn resolve_deferred_create_only_value(
             BindingCompleteness::Complete,
         );
     }
-    match crate::resolver::project_ref_value_status(value, &bindings, provider_context) {
+    match crate::resolver::project_deferred_ref_value_status(value, &bindings, provider_context) {
         Ok(crate::resolver::ValueResolution::Present(resolved)) => Ok(Some(resolved)),
         Ok(
             crate::resolver::ValueResolution::Absent(_)

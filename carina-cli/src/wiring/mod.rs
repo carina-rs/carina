@@ -5269,10 +5269,8 @@ fn validate_resolved_value_constraints(
         let attributes = resource
             .attributes
             .iter()
-            .filter_map(
-                |(name, value)| match carina_core::resolver::resolve_ref_value_with_config(
-                    value, bindings, session,
-                ) {
+            .filter_map(|(name, value)| {
+                match carina_core::resolver::resolve_required_ref_value(value, bindings, session) {
                     Ok(value) => Some((name.clone(), value)),
                     Err(error) => {
                         plan_errors.push(PlanError::new(
@@ -5284,8 +5282,8 @@ fn validate_resolved_value_constraints(
                         ));
                         None
                     }
-                },
-            )
+                }
+            })
             .collect();
         let classified =
             project_plan_attributes(&resource.id, &attributes, bindings, &mut plan_errors);

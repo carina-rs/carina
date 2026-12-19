@@ -122,6 +122,42 @@ impl Scenario {
         );
         fs::write(path, serde_json::to_vec_pretty(&provider).unwrap()).unwrap();
     }
+
+    fn write_mixed_exports(&self) {
+        fs::write(
+            self.project.join("exports.crn"),
+            "exports { a: String = src.name x: String = src.comment }\n",
+        )
+        .unwrap();
+    }
+
+    fn drift_source_tags(&self) {
+        let state = self.state();
+        let source = state["resources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|resource| resource["binding"] == "src")
+            .expect("source row");
+        let identifier = source["current"]["identifier"].as_str().unwrap();
+        let path = self.project.join("mock-state.json");
+        let mut provider: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        provider["states"][identifier]["tags"] = serde_json::json!({ "drift": "observed" });
+        fs::write(path, serde_json::to_vec_pretty(&provider).unwrap()).unwrap();
+    }
+
+    fn write_module(&self, extra: &str, output_attribute: &str) {
+        let module = self.project.join("mod");
+        fs::create_dir_all(&module).unwrap();
+        fs::write(
+            module.join("main.crn"),
+            format!(
+                "let child = mock.test.resource {{ name = \"child\" {extra} }}\n\
+                 attributes {{ out: String = child.{output_attribute} }}\n"
+            ),
+        )
+        .unwrap();
+    }
 }
 
 fn output_text(output: &Output) -> String {
@@ -173,6 +209,161 @@ fn assert_absent_attribute_reference_error(output: &Output, removed: bool, refer
         "misleading wait hint:\n{text}"
     );
     assert!(!text.contains("plain0"), "source value leaked:\n{text}");
+}
+
+fn assert_missing_export_is_skipped(output: &Output) {
+    let text = output_text(output);
+    assert_eq!(output.status.code(), Some(1), "{text}");
+    for expected in [
+        "export x not written:",
+        "src.comment",
+        "provider did not return it",
+        "Set `comment` on `src`",
+        "remove the reference",
+        "1 export not written",
+    ] {
+        assert!(text.contains(expected), "missing {expected:?}:\n{text}");
+    }
+    assert!(!text.contains("wait"), "misleading wait hint:\n{text}");
+}
+
+#[test]
+fn absent_binding_export_failure_keeps_other_exports_after_apply() {
+    let scenario = Scenario::new();
+    scenario.write_source(false);
+    scenario.write_mixed_exports();
+    scenario.init();
+
+    let apply = scenario.apply();
+    assert_eq!(
+        scenario.state()["exports"],
+        serde_json::json!({ "a": "src" }),
+        "{}",
+        output_text(&apply),
+    );
+    assert_missing_export_is_skipped(&apply);
+}
+
+#[test]
+fn absent_binding_export_failure_keeps_drift_and_other_exports_after_refresh() {
+    let scenario = Scenario::new();
+    scenario.apply_source(false);
+    scenario.write_mixed_exports();
+    scenario.drift_source_tags();
+
+    let refresh = scenario.run(&["state", "refresh", "."]);
+    let state = scenario.state();
+    let source = state["resources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|resource| resource["binding"] == "src")
+        .unwrap();
+    assert_eq!(
+        source["current"]["attributes"]["tags"],
+        serde_json::json!({ "drift": "observed" }),
+        "drift was not saved:\n{}",
+        output_text(&refresh),
+    );
+    assert_eq!(state["exports"], serde_json::json!({ "a": "src" }));
+    assert_missing_export_is_skipped(&refresh);
+}
+
+#[test]
+fn absent_binding_replacement_query_input_stays_pending_during_plan() {
+    let scenario = Scenario::new();
+    fs::write(
+        scenario.project.join("main.crn"),
+        "let src = mock.test.resource { name = \"src\" replacement_key = \"before\" }\n",
+    )
+    .unwrap();
+    scenario.init();
+    assert_success("initial source apply", &scenario.apply());
+    fs::write(
+        scenario.project.join("main.crn"),
+        "let src = mock.test.resource { name = \"src-after\" replacement_key = \"after\" }\n\
+         let q = read mock.iam.Roles { name_regex = src.comment }\n\
+         mock.test.resource { name = \"dst\" comment = q.names[0] }\n",
+    )
+    .unwrap();
+
+    let plan = scenario.run(&["plan", "."]);
+    assert_success("replacement query plan", &plan);
+    let text = output_text(&plan);
+    assert!(text.contains("must be replaced"), "{text}");
+    assert!(text.contains("name_regex: src.comment"), "{text}");
+}
+
+#[test]
+fn absent_binding_module_output_survives_initial_and_changing_apply() {
+    let scenario = Scenario::new();
+    scenario.write_module("", "comment");
+    fs::write(
+        scenario.project.join("main.crn"),
+        "let m = use { source = \"./mod\" }\nlet inst = m {}\n",
+    )
+    .unwrap();
+    scenario.init();
+    assert_success("initial module apply", &scenario.apply());
+    scenario.write_module("tags = { revision = \"after\" }", "comment");
+    assert_success("changing module apply", &scenario.apply());
+    assert!(
+        scenario.state()["resources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|resource| resource["current"]["attributes"]["tags"]["revision"] == "after")
+    );
+}
+
+fn assert_module_output_consumer_stays_deferred(fallback: bool) {
+    let scenario = Scenario::new();
+    scenario.write_module("", "name");
+    let root = "let m = use { source = \"./mod\" }\nlet inst = m {}\n";
+    fs::write(scenario.project.join("main.crn"), root).unwrap();
+    scenario.init();
+    assert_success("initial module with present output", &scenario.apply());
+    scenario.write_module("", "comment");
+    let reference = if fallback {
+        "inst.out ?? \"fb\""
+    } else {
+        "inst.out"
+    };
+    fs::write(
+        scenario.project.join("main.crn"),
+        format!("{root}mock.test.resource {{ name = \"dst2\" comment = {reference} }}\n"),
+    )
+    .unwrap();
+
+    let plan = scenario.run(&["plan", "."]);
+    assert_success("deferred module output plan", &plan);
+    let text = output_text(&plan);
+    let expected = if fallback {
+        "comment: inst.out ?? 'fb'"
+    } else {
+        "comment: inst.child.comment"
+    };
+    assert!(text.contains(expected), "{text}");
+    let apply = scenario.apply();
+    let text = output_text(&apply);
+    assert_eq!(apply.status.code(), Some(1), "{text}");
+    if fallback {
+        assert!(text.contains("unresolved coalesce expression"), "{text}");
+    } else {
+        assert!(text.contains("inst.child.comment"), "{text}");
+        assert!(text.contains("has not been published yet"), "{text}");
+    }
+    assert!(!text.contains("refers to an attribute"), "{text}");
+}
+
+#[test]
+fn absent_binding_module_output_coalesce_consumer_stays_deferred() {
+    assert_module_output_consumer_stays_deferred(true);
+}
+
+#[test]
+fn absent_binding_module_output_plain_consumer_stays_deferred() {
+    assert_module_output_consumer_stays_deferred(false);
 }
 
 #[test]
