@@ -9844,13 +9844,15 @@ pub fn add_state_block_effects<D>(
     for block in state_blocks {
         match block {
             StateBlock::Import { to, to_span: _, id } => {
-                // carina#3329: resolve any `${binding.attr}` segments in `id`
-                // against the same binding view as resource attributes.
-                // Managed-resource inputs may still wait for apply.
+                // Import identifiers retain pending reads until import dispatch.
                 let Some(import) = try_state_block_import(
                     resolve_import_target(to, desired_resources),
                     state_file.as_ref(),
-                    || carina_core::resolver::resolve_value_for_plan(id, bindings, session),
+                    || {
+                        carina_core::resolver::resolve_deferred_value_for_plan(
+                            id, bindings, session,
+                        )
+                    },
                 )?
                 else {
                     continue;

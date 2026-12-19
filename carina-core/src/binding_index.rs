@@ -2226,11 +2226,9 @@ impl BindingCompleteness {
     }
 
     fn fallback_absence_known(&self, attribute: &str) -> bool {
-        match self {
-            Self::Complete | Self::Unplanned | Self::Replaced => true,
-            Self::Incomplete => false,
-            Self::PartialReadBack(partial) => !partial.attribute_is_missing(attribute),
-        }
+        // Pre-stability observations may select a fallback. Every other view
+        // shares the required-read policy, including the replacement choice.
+        matches!(self, Self::Unplanned) || self.attribute_absence_known(attribute)
     }
 
     fn all_attributes_known(&self) -> bool {

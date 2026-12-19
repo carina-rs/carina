@@ -226,12 +226,29 @@ impl ResolutionError {
             let label = resource
                 .binding
                 .as_ref()
-                .map(|binding| binding.as_str())
+                .map(ToString::to_string)
                 .or_else(|| match resource.get_attr("name") {
-                    Some(Value::Concrete(ConcreteValue::String(name))) => name.diagnostic_literal(),
+                    Some(Value::Concrete(ConcreteValue::String(name))) => {
+                        name.diagnostic_literal().map(|name| {
+                            resource
+                                .module_source
+                                .as_ref()
+                                .and_then(crate::resource::ModuleSource::module_call)
+                                .map_or_else(
+                                    || name.to_owned(),
+                                    |source| {
+                                        source
+                                            .identity_scope()
+                                            .resolve(crate::resource::RelativeBindingName::new(
+                                                name,
+                                            ))
+                                            .to_string()
+                                    },
+                                )
+                        })
+                    }
                     _ => None,
                 })
-                .map(str::to_owned)
                 .unwrap_or_else(|| resource.id.to_string());
             return self.with_context(format!("resource `{label}`, attribute `{attribute}`: "));
         }
@@ -880,9 +897,9 @@ fn resolve_composition_attributes<A: RuntimeCompositionAttribute>(
         .collect()
 }
 
-/// Resolve a plan value, retaining failed live expressions for display while
-/// preserving typed upstream and public-boundary errors.
-pub fn resolve_value_for_plan(
+/// Resolve display/import metadata while deferring managed absence and failed
+/// live expressions. Typed upstream and public-boundary errors still propagate.
+pub fn resolve_deferred_value_for_plan(
     value: &Value,
     bindings: &ResolvedBindings,
     config: &dyn crate::validation::deferred_types::ProviderTypeCheckContext,
@@ -1300,7 +1317,7 @@ impl<B: BindingAddress> BindingAttributeAbsence<B> {
     ) -> Result<Option<AbsenceWitness<B>>, ResolutionError> {
         match self {
             Self::Managed {
-                witness: _,
+                witness,
                 producer,
                 reason,
             } => {
@@ -1316,7 +1333,7 @@ impl<B: BindingAddress> BindingAttributeAbsence<B> {
                             .reference_locations()
                             .map(|locations| locations.occurrence().clone()),
                     });
-                Ok(None)
+                Ok(Some(witness.into_fallback()))
             }
             Self::Upstream(_) => Err(authored_read_error(
                 ResolutionError::MissingUpstreamExport {
@@ -2777,7 +2794,7 @@ mod tests {
                     Err(expected.clone()),
                 );
                 crate::assert_differ_eq!(
-                    resolve_value_for_plan(&reference, &bindings, session),
+                    resolve_deferred_value_for_plan(&reference, &bindings, session),
                     Err(expected.clone()),
                     "import IDs must propagate the error instead of stamping a placeholder",
                 );
@@ -2864,7 +2881,7 @@ mod tests {
                     Err(expected.clone()),
                 );
                 crate::assert_differ_eq!(
-                    resolve_value_for_plan(&reference, &local, session),
+                    resolve_deferred_value_for_plan(&reference, &local, session),
                     Ok(reference.clone()),
                 );
                 crate::assert_differ_eq!(
@@ -2893,7 +2910,7 @@ mod tests {
                         Ok(reference.clone()),
                     );
                     crate::assert_differ_eq!(
-                        resolve_value_for_plan(&reference, &bindings, session),
+                        resolve_deferred_value_for_plan(&reference, &bindings, session),
                         Ok(reference.clone()),
                     );
                 }

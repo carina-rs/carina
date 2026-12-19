@@ -739,11 +739,12 @@ pub(super) fn materialize_deferred_create<
         .reference_candidates()
         .into_iter()
         .collect::<Vec<_>>();
-    let iterable = match crate::resolver::resolve_required_ref_value_status(
+    let iterable = match crate::resolver::resolve_ref_value_status(
         &template.iterable,
         bindings,
         identity_inputs.type_checks,
     )
+    .map(crate::resolver::ResolvedExpression::deferred)
     .map_err(|message| DeferredCreateFailure::ValueAccess {
         error: DeferredForExpansionError::resolution(template.line(), expression.clone(), message),
     })? {
@@ -1948,7 +1949,7 @@ mod tests {
     }
 
     #[test]
-    fn deferred_for_missing_managed_attribute_keeps_typed_error() {
+    fn deferred_for_absent_expression_has_no_attribute_hint() {
         let mut template = coalesced_template();
         template.header = "for (_, account) in up.accounts.items".into();
         template.iterable = Value::root_resource_ref("up", "accounts", vec!["items".into()]);
@@ -1962,28 +1963,14 @@ mod tests {
 
         let error = materialize_for_test(&template, &bindings)
             .expect_err("the complete producer omits the iterable");
-        let DeferredCreateFailure::ValueAccess {
-            error: DeferredForExpansionError::Evaluation { error: source, .. },
-        } = &error
-        else {
-            panic!("a missing managed attribute must retain its typed resolution error: {error:?}");
-        };
+        assert!(matches!(
+            &error,
+            DeferredCreateFailure::IterableAbsent { .. }
+        ));
         assert_eq!(
-            source.as_ref(),
-            &crate::resolver::ResolutionError::MissingManagedAttribute {
-                binding: "up".into(),
-                attribute: "accounts".into(),
-                producer: "up".into(),
-                reason: crate::binding_index::ManagedAttributeAbsenceReason::NotReturned,
-            },
+            error.to_string(),
+            "line 1: cannot create the resources of `children`: `up.accounts.items` has no value.",
         );
-        let message = crate::executor::render_error_chain(&error);
-        assert!(message.contains("provider did not return it"), "{message}");
-        assert!(
-            message.contains("Set `accounts` on `up`, or remove the reference"),
-            "{message}"
-        );
-        assert!(!message.contains("wait"), "{message}");
     }
 
     #[test]

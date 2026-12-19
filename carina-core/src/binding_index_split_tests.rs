@@ -158,7 +158,7 @@ fn managed_views_split_required_absence_from_fallback_absence() {
                         }
                         if present {
                             crate::assert_differ_eq!(
-                                crate::resolver::resolve_value_for_plan(
+                                crate::resolver::resolve_deferred_value_for_plan(
                                     &fallback, &bindings, session
                                 ),
                                 Ok(s("fallback")),
@@ -176,7 +176,9 @@ fn managed_views_split_required_absence_from_fallback_absence() {
                         let value = Value::root_resource_ref(name, "observed", vec![]);
                         if present {
                             crate::assert_differ_eq!(
-                                crate::resolver::resolve_value_for_plan(&value, &bindings, session),
+                                crate::resolver::resolve_deferred_value_for_plan(
+                                    &value, &bindings, session
+                                ),
                                 Ok(s("value")),
                             );
                         } else {
@@ -224,6 +226,13 @@ fn managed_absence_remains_typed_until_the_authored_consumer_requires_it() {
             assert!(matches!(
                 resolve_required_ref_value(&child, &bindings, session),
                 Err(crate::resolver::ResolutionError::MissingManagedAttribute { .. })
+            ));
+            assert!(matches!(
+                crate::resolver::resolve_ref_value_status(&child, &bindings, session),
+                Ok(ResolvedExpression::ManagedAbsence {
+                    pending: ValueResolution::Absent(_),
+                    ..
+                })
             ));
             let forwarded = Value::root_resource_ref("inst", "out", vec![]);
             crate::assert_differ_eq!(
@@ -364,6 +373,10 @@ fn final_plan_refines_unplanned_absence_and_keeps_new_and_replaced_values_pendin
         );
         for name in ["a", "ready"] {
             assert_eq!(bindings.completeness(name), Some(&expected));
+            assert_eq!(
+                bindings.attribute_fallback_absence_is_definitive(name, "comment"),
+                present && !create
+            );
             assert_eq!(
                 bindings.attribute_absence_is_definitive(name, "comment"),
                 present && !create

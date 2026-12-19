@@ -270,6 +270,136 @@ fn absent_binding_export_failure_keeps_drift_and_other_exports_after_refresh() {
 }
 
 #[test]
+fn absent_binding_replacement_coalesce_stays_pending_during_plan() {
+    let scenario = Scenario::new();
+    fs::write(
+        scenario.project.join("main.crn"),
+        "let src = mock.test.resource { name = \"src\" replacement_key = \"before\" }\n",
+    )
+    .unwrap();
+    scenario.init();
+    assert_success("initial source apply", &scenario.apply());
+    fs::write(
+        scenario.project.join("main.crn"),
+        "let src = mock.test.resource { name = \"src-after\" replacement_key = \"after\" }\n\
+         mock.test.resource { name = \"dst2\" comment = src.comment ?? \"fb\" }\n",
+    )
+    .unwrap();
+
+    let plan = scenario.run(&["plan", "."]);
+    assert_success("replacement coalesce plan", &plan);
+    let text = output_text(&plan);
+    assert!(text.contains("must be replaced"), "{text}");
+    assert!(text.contains("comment: src.comment ?? 'fb'"), "{text}");
+}
+
+#[test]
+fn absent_binding_loop_iterable_keeps_existing_apply_diagnostic() {
+    let scenario = Scenario::new();
+    scenario.apply_source(false);
+    fs::write(
+        scenario.project.join("main.crn"),
+        "let src = mock.test.resource { name = \"src\" }\n\
+         for k, v in src.tags { mock.test.resource { name = \"x-${k}\" comment = v } }\n",
+    )
+    .unwrap();
+
+    let plan = scenario.run(&["plan", "."]);
+    assert_success("missing loop iterable plan", &plan);
+    assert!(output_text(&plan).contains("records after src resolves"));
+    let apply = scenario.apply();
+    let text = output_text(&apply);
+    assert_eq!(apply.status.code(), Some(1), "{text}");
+    let diagnostic = text
+        .lines()
+        .find_map(|line| {
+            line.find("cannot create the resources of this loop:")
+                .map(|start| line[start..].trim())
+        })
+        .unwrap_or_else(|| panic!("missing loop-iterable diagnostic:\n{text}"));
+    assert_eq!(
+        diagnostic,
+        "cannot create the resources of this loop: `src` has no value for `tags`. If it can be missing, write `(src.tags ?? {})` to create no resources in that case."
+    );
+    assert!(!text.contains("refers to an attribute"), "{text}");
+}
+
+#[test]
+fn absent_binding_loop_body_attribute_still_fails_at_plan() {
+    let scenario = Scenario::new();
+    scenario.apply_source(false);
+    fs::write(
+        scenario.project.join("main.crn"),
+        "let src = mock.test.resource { name = \"src\" }\n\
+         let rows = mock.test.resource { name = \"rows\" tags = { a = \"value\" } }\n\
+         for k, v in rows.tags { mock.test.resource { name = \"x-${k}\" comment = src.comment } }\n",
+    )
+    .unwrap();
+
+    let plan = scenario.run(&["plan", "."]);
+    let text = output_text(&plan);
+    assert_eq!(plan.status.code(), Some(1), "{text}");
+    assert!(text.contains("src.comment"), "{text}");
+    assert!(text.contains("provider did not return it"), "{text}");
+    assert!(!text.contains("wait"), "{text}");
+}
+
+#[test]
+fn absent_binding_module_consumer_and_producer_labels_are_qualified() {
+    let scenario = Scenario::new();
+    scenario.write_module("", "name");
+    fs::write(
+        scenario.project.join("main.crn"),
+        "let m = use { source = \"./mod\" }\nlet inst = m {}\n",
+    )
+    .unwrap();
+    scenario.init();
+    assert_success("initial module apply", &scenario.apply());
+    fs::write(
+        scenario.project.join("mod/main.crn"),
+        "let child = mock.test.resource { name = \"child\" }\n\
+         mock.test.resource { name = \"d\" comment = child.comment }\n\
+         attributes { out: String = child.name }\n",
+    )
+    .unwrap();
+
+    let plan = scenario.run(&["plan", "."]);
+    let text = output_text(&plan);
+    assert_eq!(plan.status.code(), Some(1), "{text}");
+    assert!(
+        text.contains("resource `inst.d`, attribute `comment`"),
+        "{text}"
+    );
+    assert!(text.contains("Set `comment` on `inst.child`"), "{text}");
+}
+
+#[test]
+fn absent_binding_module_argument_in_resource_attribute_still_fails_at_plan() {
+    let scenario = Scenario::new();
+    scenario.apply_source(false);
+    fs::create_dir(scenario.project.join("mod")).unwrap();
+    fs::write(
+        scenario.project.join("mod/main.crn"),
+        "arguments { c: String }\nmock.test.resource { name = \"inner\" comment = c }\n",
+    )
+    .unwrap();
+    fs::write(
+        scenario.project.join("main.crn"),
+        "let src = mock.test.resource { name = \"src\" }\n\
+         let m = use { source = \"./mod\" }\n\
+         let inst = m { c = src.comment }\n",
+    )
+    .unwrap();
+
+    let plan = scenario.run(&["plan", "."]);
+    let text = output_text(&plan);
+    assert_eq!(plan.status.code(), Some(1), "{text}");
+    assert!(text.contains("src.comment"), "{text}");
+    assert!(text.contains("provider did not return it"), "{text}");
+    assert!(!text.contains("wait"), "{text}");
+}
+
+#[test]
 fn absent_binding_replacement_query_input_stays_pending_during_plan() {
     let scenario = Scenario::new();
     fs::write(
