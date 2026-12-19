@@ -5120,17 +5120,24 @@ fn wait_emitted_when_only_reader_is_a_data_source_read() {
         .expect("a wait read only by a data source must have no unresolved required dependency");
 }
 
-#[test]
-fn wait_omitted_when_only_reader_completed_during_plan() {
+fn completed_read_wait_plan(
+    until_status: &str,
+    current_domain: &str,
+) -> (
+    crate::input_rules::FinalizedPlan,
+    crate::effect::deps::ApplyGraphInputs,
+) {
     use crate::data_source_value::{DataSourceValue, DataSourceValues};
 
     let schemas = string_wait_schemas("mock");
     let context = crate::parser::ProviderContext::new(crate::EnvironmentSnapshot::empty());
     let parsed = crate::parser::parse(
-        r#"let cert = mock.acm.Certificate { status = "ready"  domain_name = "example.test" }
-let cert_issued = wait cert { until = cert.status == "notyet" }
-let lookup = read mock.iam.Roles { name_regex = cert_issued.domain_name }
-"#,
+        &format!(
+            r#"let cert = mock.acm.Certificate {{ status = "ready"  domain_name = "example.test" }}
+let cert_issued = wait cert {{ until = cert.status == "{until_status}" }}
+let lookup = read mock.iam.Roles {{ name_regex = cert_issued.domain_name }}
+"#
+        ),
         &context,
     )
     .unwrap()
@@ -5168,13 +5175,12 @@ let lookup = read mock.iam.Roles { name_regex = cert_issued.domain_name }
         managed.iter().map(|resource| &resource.id),
     );
     let cert = &parsed.resources[0];
-    let state = existing_state(
-        cert.id.clone(),
-        cert.attributes
-            .iter()
-            .map(|(key, value)| (key.clone(), value.clone()))
-            .collect(),
+    let mut attributes = cert.attributes.clone();
+    attributes.insert(
+        "domain_name".into(),
+        Value::Concrete(ConcreteValue::String(current_domain.into())),
     );
+    let state = existing_state(cert.id.clone(), attributes.into_iter().collect());
     let current = crate::resource::into_plan_input_current_map_from_states(
         HashMap::from([(cert.id.clone(), state)]),
         &schemas,
@@ -5202,7 +5208,12 @@ let lookup = read mock.iam.Roles { name_regex = cert_issued.domain_name }
     )
     .unwrap()
     .finish(std::iter::empty(), |_| {});
+    (plan, values.apply_graph_inputs())
+}
 
+#[test]
+fn wait_omitted_when_only_reader_completed_during_plan() {
+    let (plan, apply_inputs) = completed_read_wait_plan("ready", "example.test");
     assert!(!plan.has_errors(), "{plan:?}");
     assert!(
         plan.effects()
@@ -5214,8 +5225,31 @@ let lookup = read mock.iam.Roles { name_regex = cert_issued.domain_name }
         "a read completed during plan must not retain its Wait effect",
     );
     assert!(plan.satisfied_waits().is_empty());
-    plan.dependency_analysis(std::iter::empty(), &values.apply_graph_inputs())
+    plan.dependency_analysis(std::iter::empty(), &apply_inputs)
         .expect("an ordering-only completed read must not require an omitted wait");
+}
+
+#[test]
+fn completed_wait_read_with_pending_wait_is_a_plan_error() {
+    for (until_status, current_domain) in [
+        ("notyet", "example.test"),
+        ("ready", "old.example.test"),
+        ("notyet", "old.example.test"),
+    ] {
+        let (plan, _) = completed_read_wait_plan(until_status, current_domain);
+        assert!(
+            plan.has_errors(),
+            "a completed read before a wait with work must fail planning; until={until_status}, current_domain={current_domain}: {plan:?}",
+        );
+        assert_eq!(plan.errors().len(), 1, "{plan:?}");
+        assert_eq!(plan.errors()[0].resource_id.identity_str(), Some("lookup"));
+        assert_eq!(
+            plan.errors()[0]
+                .display_with_project_dir(std::path::Path::new("."))
+                .to_string(),
+            "mock.iam.Roles.lookup: data source was read during planning before wait `cert_issued` on target `mock.acm.Certificate.cert` could hold; this combination is not supported yet",
+        );
+    }
 }
 
 #[test]

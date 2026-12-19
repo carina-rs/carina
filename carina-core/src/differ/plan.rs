@@ -30,7 +30,7 @@ use crate::schema::{
 };
 use crate::wait::ResolvedWaitBinding;
 use crate::wait::augment::satisfier_augmentation;
-use crate::wait::predicate::resolve_wait_predicate;
+use crate::wait::predicate::{WaitPredicate, resolve_wait_predicate};
 
 use super::{
     ExistingComparisonInputs, PlanInputSavedAttributes, PlanPriorStates, PlannedListKeyRelease,
@@ -1777,6 +1777,47 @@ impl PendingWaitPlan<'_> {
                         .iter()
                         .any(|edge| edge.target() == wb.id.as_resolved())
             });
+            let completed_readers: Vec<_> = plan
+                .effects()
+                .iter()
+                .filter_map(|effect| match effect {
+                    Effect::Read { resource }
+                        if !apply_inputs.read_runs_at_apply(&resource.id)
+                            && resource.value_dependencies().contains(wb.id.as_resolved()) =>
+                    {
+                        Some(resource.id.clone())
+                    }
+                    _ => None,
+                })
+                .collect();
+            if !gates_a_pending_change && completed_readers.is_empty() {
+                continue;
+            }
+            // Completed observations do not gate a wait, but cannot stand in
+            // for a read that needed to observe the world after it held. Use
+            // the same work decision for rejection and wait elision below.
+            let work = wait_has_work(&plan, &current_states, target_id, &until);
+            if !matches!(&work, Ok(false)) {
+                for reader in completed_readers {
+                    plan.add_error(PlanError::new(
+                        reader,
+                        PlanErrorKind::DataSourceReadBeforeWait {
+                            wait_binding: wait_binding.to_string(),
+                            target: diagnostic_id.clone(),
+                        },
+                    ));
+                }
+            }
+            let wait_has_work = match work {
+                Ok(work) => work,
+                Err(error) => {
+                    plan.add_error(PlanError::new(
+                        diagnostic_id,
+                        PlanErrorKind::UnavailableSecret(error),
+                    ));
+                    continue;
+                }
+            };
             if !gates_a_pending_change {
                 continue;
             }
@@ -1788,55 +1829,6 @@ impl PendingWaitPlan<'_> {
                 .or(schema_timeout)
                 .unwrap_or(WAIT_DEFAULT_TIMEOUT);
             let interval = schema_interval.unwrap_or(WAIT_DEFAULT_INTERVAL);
-            // A gated wait is still elided when it has no work to do.
-            // carina#3101 covers "no consumer is changing ⇒ the wait gates
-            // nothing ⇒ elide". carina#3358 extends that: even when a
-            // consumer *is* changing (so `gates_a_pending_change` is true),
-            // an unchanged target whose cached state already satisfies the
-            // `until` predicate gives the wait nothing to do — on `apply` it
-            // would poll-and-return immediately. Dragging such a wait into
-            // the plan is pure noise (a `> <binding> (until …)` node with no
-            // pending work), so suppress it. The wait *does* have work when:
-            //   1. the target has no state entry (typically created this
-            //      run) — its post-apply attributes are unknown, must poll;
-            //   2. the target has a mutating effect in this plan — cached
-            //      attributes are stale, must re-poll; or
-            //   3. the target is unchanged but its cached state does not yet
-            //      satisfy the predicate (missing state ⇒ treat as work).
-            let cached_state = current_states
-                .get(target_id.as_inner())
-                .and_then(|current| match current.current() {
-                    Current::Absent(_absent) => None,
-                    Current::Present(present) => Some(present.state()),
-                    Current::CreateInFlight(_pending) => None,
-                    Current::CreateOutcomeUnknown(_unknown) => None,
-                    Current::MissingIdentifier(unidentified) => Some(unidentified.state()),
-                });
-            let cached_inputs = match cached_state
-                .map(|state| crate::wait::evaluation_inputs(&until, &state.attributes))
-                .transpose()
-            {
-                Ok(inputs) => inputs,
-                Err(error) => {
-                    plan.add_error(PlanError::new(
-                        diagnostic_id,
-                        PlanErrorKind::UnavailableSecret(error),
-                    ));
-                    continue;
-                }
-            };
-            let wait_has_work = cached_inputs
-                .as_ref()
-                .map(|inputs| {
-                    let target_is_mutating = plan
-                        .effects()
-                        .iter()
-                        .any(|e| e.resource_id() == target_id.as_inner() && e.is_mutating());
-                    let target_needs_wait = !until.evaluate(inputs);
-
-                    target_is_mutating || target_needs_wait
-                })
-                .unwrap_or(true);
             if !wait_has_work {
                 let authority = super::SatisfiedWaitAuthority(());
                 plan.record_satisfied_wait(
@@ -1869,6 +1861,40 @@ impl PendingWaitPlan<'_> {
         prepare_plan_replacements(&mut plan, registry);
         Ok((plan, apply_inputs))
     }
+}
+
+/// The shared work predicate for completed-read rejection and wait lowering
+/// (#3358 / #4706). Missing state, a pending target mutation, or an unsatisfied
+/// cached predicate requires work. Secret evaluation failures remain typed.
+fn wait_has_work(
+    plan: &Plan,
+    current_states: &HashMap<ResourceId, PlanInputCurrent>,
+    target_id: &ResolvedResourceId,
+    until: &WaitPredicate,
+) -> Result<bool, crate::resource::UnavailableSecretError> {
+    let cached_state = current_states
+        .get(target_id.as_inner())
+        .and_then(|current| match current.current() {
+            Current::Absent(_absent) => None,
+            Current::Present(present) => Some(present.state()),
+            Current::CreateInFlight(_pending) => None,
+            Current::CreateOutcomeUnknown(_unknown) => None,
+            Current::MissingIdentifier(unidentified) => Some(unidentified.state()),
+        });
+    let cached_inputs = cached_state
+        .map(|state| crate::wait::evaluation_inputs(until, &state.attributes))
+        .transpose()?;
+    Ok(cached_inputs
+        .as_ref()
+        .map(|inputs| {
+            let target_is_mutating = plan
+                .effects()
+                .iter()
+                .any(|e| e.resource_id() == target_id.as_inner() && e.is_mutating());
+            let target_needs_wait = !until.evaluate(inputs);
+            target_is_mutating || target_needs_wait
+        })
+        .unwrap_or(true))
 }
 
 fn known_binding_names(
