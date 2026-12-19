@@ -310,3 +310,173 @@ fn wait_deferred_body_reader_saved_plan_apply() {
 fn wait_deferred_iterable_reader_saved_plan_apply() {
     saved_plan_apply(Reader::DeferredIterable);
 }
+
+#[derive(Clone, Copy)]
+enum PlanReadCase {
+    NoChange,
+    UpdateSatisfied,
+    UpdateUnsatisfied,
+}
+
+fn write_plan_read_configuration(scenario: &Scenario, status: Option<&str>, tag: Option<&str>) {
+    let tags = tag
+        .map(|tag| format!("  tags = {{ a = \"{tag}\" }}\n"))
+        .unwrap_or_default();
+    let wait = status
+        .map(|status| {
+            format!(
+                "let cert_issued = wait cert {{ until = cert.comment == \"{status}\"  timeout = 1s }}\n"
+            )
+        })
+        .unwrap_or_default();
+    fs::write(
+        scenario.project.join("main.crn"),
+        format!(
+            "let cert = mock.test.resource {{\n  name = \"c\"\n  comment = \"ready\"\n{tags}}}\n{wait}"
+        ),
+    )
+    .unwrap();
+    let binding = if status.is_some() {
+        "cert_issued"
+    } else {
+        "cert"
+    };
+    fs::write(
+        scenario.project.join("lookup.crn"),
+        format!("let lookup = read mock.iam.Roles {{ name_regex = {binding}.identifier }}\n"),
+    )
+    .unwrap();
+}
+
+fn assert_completed_read_does_not_emit_wait(output: &Output) {
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        (stdout.contains("Data sources read during plan:")
+            && stdout.contains("<= mock.iam.Roles lookup"))
+            || stdout.contains("No changes. Infrastructure is up-to-date."),
+        "lookup must have completed during planning; stdout:\n{stdout}",
+    );
+    assert!(
+        !stdout.contains("> cert_issued"),
+        "a read completed during plan must not retain the cert_issued wait; stdout:\n{stdout}",
+    );
+}
+
+fn plan_time_read_apply(case: PlanReadCase, saved: bool) {
+    let scenario = Scenario::fresh(Reader::DataSource);
+    match case {
+        PlanReadCase::NoChange => write_plan_read_configuration(&scenario, None, None),
+        PlanReadCase::UpdateSatisfied | PlanReadCase::UpdateUnsatisfied => {
+            write_plan_read_configuration(&scenario, Some("ready"), Some("1"));
+        }
+    }
+    scenario.carina(&["apply", "--auto-approve", "."]);
+    match case {
+        PlanReadCase::NoChange => {
+            write_plan_read_configuration(&scenario, Some("notyet"), None);
+        }
+        PlanReadCase::UpdateSatisfied => {
+            write_plan_read_configuration(&scenario, Some("ready"), Some("2"));
+        }
+        PlanReadCase::UpdateUnsatisfied => {
+            write_plan_read_configuration(&scenario, Some("notyet"), Some("3"));
+        }
+    }
+
+    let plan = scenario.carina(&["plan", "."]);
+    assert_completed_read_does_not_emit_wait(&plan);
+    let stdout = String::from_utf8_lossy(&plan.stdout);
+    if matches!(case, PlanReadCase::NoChange) {
+        assert!(
+            stdout.contains("No changes. Infrastructure is up-to-date."),
+            "{stdout}"
+        );
+    } else {
+        assert!(stdout.contains("~ mock.test.resource cert"), "{stdout}");
+    }
+    let json = scenario.carina(&["plan", "--json", "."]);
+    let json: Value = serde_json::from_slice(&json.stdout).unwrap();
+    let effects = json["plan"]["effects"].as_array().unwrap();
+    assert!(effects.iter().any(|effect| effect.get("Read").is_some()));
+    assert!(
+        effects.iter().all(|effect| effect.get("Wait").is_none()),
+        "{json:#}"
+    );
+
+    fs::write(scenario.project.join("operations.log"), "").unwrap();
+    let apply = if saved {
+        let plan = scenario.carina(&["plan", "--out", "completed-read.plan", "."]);
+        assert_completed_read_does_not_emit_wait(&plan);
+        scenario.carina(&["apply", "--auto-approve", "completed-read.plan"])
+    } else {
+        scenario.carina(&["apply", "--auto-approve", "."])
+    };
+    let stdout = String::from_utf8_lossy(&apply.stdout);
+    assert!(!stdout.contains("Wait cert_issued"), "{stdout}");
+    if matches!(case, PlanReadCase::NoChange) {
+        assert!(stdout.contains("No changes"), "{stdout}");
+    } else {
+        assert!(
+            stdout.contains("✓ Update mock.test.resource cert"),
+            "{stdout}"
+        );
+    }
+    let operations = fs::read_to_string(scenario.project.join("operations.log")).unwrap();
+    assert_eq!(
+        operations
+            .lines()
+            .filter(|line| *line == "read test.resource.cert")
+            .count(),
+        if saved { 2 } else { 1 },
+        "only planning refresh and saved-plan drift checking may read cert; no wait poll is needed:\n{operations}",
+    );
+    assert_eq!(
+        operations
+            .lines()
+            .filter(|line| *line == "read iam.Roles.lookup")
+            .count(),
+        1,
+        "lookup must run once during planning:\n{operations}",
+    );
+    let mutations: Vec<_> = operations
+        .lines()
+        .filter(|line| !line.starts_with("read "))
+        .collect();
+    let expected = if matches!(case, PlanReadCase::NoChange) {
+        Vec::new()
+    } else {
+        vec!["update test.resource.cert"]
+    };
+    assert_eq!(mutations, expected, "{operations}");
+    scenario.assert_no_changes();
+}
+
+#[test]
+fn wait_plan_time_read_no_change_live_apply() {
+    plan_time_read_apply(PlanReadCase::NoChange, false);
+}
+
+#[test]
+fn wait_plan_time_read_no_change_saved_plan_apply() {
+    plan_time_read_apply(PlanReadCase::NoChange, true);
+}
+
+#[test]
+fn wait_plan_time_read_update_satisfied_live_apply() {
+    plan_time_read_apply(PlanReadCase::UpdateSatisfied, false);
+}
+
+#[test]
+fn wait_plan_time_read_update_satisfied_saved_plan_apply() {
+    plan_time_read_apply(PlanReadCase::UpdateSatisfied, true);
+}
+
+#[test]
+fn wait_plan_time_read_update_unsatisfied_live_apply() {
+    plan_time_read_apply(PlanReadCase::UpdateUnsatisfied, false);
+}
+
+#[test]
+fn wait_plan_time_read_update_unsatisfied_saved_plan_apply() {
+    plan_time_read_apply(PlanReadCase::UpdateUnsatisfied, true);
+}
