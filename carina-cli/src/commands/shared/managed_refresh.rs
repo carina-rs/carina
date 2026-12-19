@@ -172,16 +172,19 @@ impl PartialOrd for RetirementId {
 pub(crate) struct MissingStateRetirements(BTreeMap<RetirementId, ConfirmedNotFound>);
 
 /// Describe protection before retirement removes the persisted current row.
+/// Match delete guards: configuration overrides state, then schema defaults apply.
 fn retired_row_was_protected(
     state: &StateFile,
     id: &ResourceId,
     configured_directives: Option<&Directives>,
     schemas: &SchemaRegistry,
 ) -> bool {
-    state
+    let persisted_directives: Option<Directives> = state
         .find_resource_for_id(id)
-        .is_some_and(|row| row.directives.explicitly_prevents_destroy())
-        || configured_directives.is_some_and(|directives| {
+        .map(|row| (&row.directives).into());
+    configured_directives
+        .or(persisted_directives.as_ref())
+        .is_some_and(|directives| {
             schemas
                 .resolve_directives(id, SchemaKind::Resource, directives)
                 .prevent_destroy_source()
@@ -483,7 +486,7 @@ mod tests {
     }
 
     #[test]
-    fn retired_row_protection_combines_persisted_and_resolved_directives() {
+    fn retired_row_protection_resolves_configured_or_persisted_directives() {
         let mut schemas = SchemaRegistry::new();
         schemas
             .insert_provider_witness("mock", &carina_provider_mock::builtin_schema_witness())
@@ -491,8 +494,9 @@ mod tests {
         let id =
             ResourceId::with_provider_identity("mock", "test.default_prevent_destroy", "r", None);
         for (persisted, configured, expected) in [
-            (None, None, false),
+            (None, None, true),
             (Some(true), None, true),
+            (Some(false), None, false),
             (None, Some(Directives::default()), true),
             (Some(false), Some(Directives::default()), true),
             (
@@ -503,6 +507,11 @@ mod tests {
             (
                 Some(true),
                 Some(Directives::default().with_prevent_destroy(false)),
+                false,
+            ),
+            (
+                Some(false),
+                Some(Directives::default().with_prevent_destroy(true)),
                 true,
             ),
         ] {

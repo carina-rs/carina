@@ -11,6 +11,8 @@ use tempfile::TempDir;
 mod mock_state;
 
 const REMOVED: &str = "Removed mock.test.resource r from state: resource no longer exists";
+const DEFAULT_PROTECTED_REMOVED: &str =
+    "Removed mock.test.default_prevent_destroy r from state: resource no longer exists";
 
 struct Scenario {
     project: TempDir,
@@ -273,6 +275,46 @@ fn apply_retires_absent_orphan_with_persisted_prevent_destroy_note() {
         s.assert_retired();
         s.assert_no_delete();
     }
+}
+
+#[test]
+fn destroy_retires_absent_orphan_with_default_prevent_destroy_note() {
+    let s = Scenario::new("default_protected");
+    s.remove_object("r");
+    s.configure("orphan");
+    assert_eq!(
+        s.state()["resources"][0]["directives"]["prevent_destroy"],
+        serde_json::json!({ "kind": "unspecified" }),
+    );
+    let output = s.success(&["destroy", "--auto-approve", "."]);
+    assert!(
+        output.contains(&format!(
+            "{DEFAULT_PROTECTED_REMOVED} (prevent_destroy row; nothing was deleted)\n"
+        )),
+        "destroy must identify the schema-default protection: {output}"
+    );
+    s.assert_retired();
+    s.assert_no_delete();
+}
+
+#[test]
+fn live_apply_retires_absent_orphan_with_default_prevent_destroy_note() {
+    let s = Scenario::new("default_protected");
+    s.remove_object("r");
+    s.configure("orphan");
+    assert_eq!(
+        s.state()["resources"][0]["directives"]["prevent_destroy"],
+        serde_json::json!({ "kind": "unspecified" }),
+    );
+    let output = s.success(&["apply", "--auto-approve", "."]);
+    assert!(
+        output.contains(&format!(
+            "{DEFAULT_PROTECTED_REMOVED} (prevent_destroy row; nothing was deleted)\n"
+        )),
+        "live apply must identify the schema-default protection: {output}"
+    );
+    s.assert_retired();
+    s.assert_no_delete();
 }
 
 #[test]
