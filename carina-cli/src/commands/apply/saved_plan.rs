@@ -155,17 +155,6 @@ pub(super) enum InspectedPlanFile {
 pub(super) struct VerifiedPlanFile {
     plan_file: DecodedPlanFile,
     schema_references: PlanSchemaReferences,
-    current_removed_blocks: Option<Vec<carina_core::parser::StateBlock>>,
-}
-
-impl VerifiedPlanFile {
-    pub(super) fn with_current_removed_blocks(
-        mut self,
-        blocks: Option<Vec<carina_core::parser::StateBlock>>,
-    ) -> Self {
-        self.current_removed_blocks = blocks;
-        self
-    }
 }
 
 impl InspectedPlanFile {
@@ -180,7 +169,6 @@ impl InspectedPlanFile {
             Self::Verified(VerifiedPlanFile {
                 plan_file,
                 schema_references,
-                current_removed_blocks: None,
             })
         }
     }
@@ -312,7 +300,6 @@ impl ProviderBoundPlanFile {
                     VerifiedPlanFile {
                         plan_file,
                         schema_references,
-                        current_removed_blocks,
                     },
                 providers,
             } => plan_file
@@ -321,7 +308,6 @@ impl ProviderBoundPlanFile {
                     plan: ReloadedVerifiedPlanFile {
                         plan_file,
                         schema_references,
-                        current_removed_blocks,
                     },
                     providers,
                 })
@@ -393,7 +379,6 @@ pub(super) enum ReloadedProviderBoundPlanFile {
 pub(super) struct ReloadedVerifiedPlanFile {
     plan_file: UnresolvedReloadedPlanFile,
     schema_references: PlanSchemaReferences,
-    current_removed_blocks: Option<Vec<carina_core::parser::StateBlock>>,
 }
 
 /// Proof that one saved plan's artifact identities and schemas were checked
@@ -430,7 +415,6 @@ impl ReloadedVerifiedPlanFile {
         let Self {
             plan_file,
             schema_references,
-            current_removed_blocks,
         } = self;
         let (plan, config) = providers.verify_saved_plan_artifacts(move |ctx| {
             check_loaded_providers(&plan_file, &schema_references, ctx, apply_target)?;
@@ -446,11 +430,7 @@ impl ReloadedVerifiedPlanFile {
                 ctx,
             ))
         })?;
-        Ok(ValidatedDesiredPlan::without_current_config(
-            plan,
-            config,
-            current_removed_blocks,
-        ))
+        Ok(ValidatedDesiredPlan::without_current_config(plan, config))
     }
 }
 
@@ -935,33 +915,16 @@ pub(super) enum DesiredPlanFile {
 }
 
 enum SavedPlanExecutionConfig {
-    WithoutCurrentConfig {
-        config: Box<ValidatedConfig<()>>,
-        current_removed_blocks: Option<Vec<carina_core::parser::StateBlock>>,
-    },
+    WithoutCurrentConfig(Box<ValidatedConfig<()>>),
     WithCurrentConfig(Box<ValidatedConfig<ExpandedCanonicalResources<InferredExportParam>>>),
 }
 
 impl SavedPlanExecutionConfig {
     fn context(&self) -> &WiringContext {
         match self {
-            Self::WithoutCurrentConfig { config, .. } => config.context(),
+            Self::WithoutCurrentConfig(config) => config.context(),
             Self::WithCurrentConfig(config) => config.context(),
         }
-    }
-
-    fn removed_claims(
-        &self,
-        state: Option<&StateFile>,
-    ) -> Option<carina_state::ResolvedRemovedClaims> {
-        let blocks = match self {
-            Self::WithoutCurrentConfig {
-                current_removed_blocks,
-                ..
-            } => current_removed_blocks.as_deref()?,
-            Self::WithCurrentConfig(config) => &config.resources().parsed().state_blocks,
-        };
-        Some(carina_state::ResolvedRemovedClaims::resolve(blocks, state))
     }
 }
 
@@ -973,17 +936,10 @@ pub(super) struct ValidatedDesiredPlan {
 }
 
 impl ValidatedDesiredPlan {
-    fn without_current_config(
-        plan: RehydratedPlanFile,
-        config: ValidatedConfig<()>,
-        current_removed_blocks: Option<Vec<carina_core::parser::StateBlock>>,
-    ) -> Self {
+    fn without_current_config(plan: RehydratedPlanFile, config: ValidatedConfig<()>) -> Self {
         Self {
             plan: DesiredPlanFile::Verified(plan),
-            config: SavedPlanExecutionConfig::WithoutCurrentConfig {
-                config: Box::new(config),
-                current_removed_blocks,
-            },
+            config: SavedPlanExecutionConfig::WithoutCurrentConfig(Box::new(config)),
         }
     }
 
@@ -1081,9 +1037,21 @@ pub(super) struct InitializedDesiredPlan {
     provider: ProviderRouter,
 }
 
+/// Authority for a Remove recorded without an absent current-state snapshot.
+/// Only the saved-plan removal decode below can mint this routed witness.
+pub(crate) struct RecordedSavedPlanRemoval {
+    id: ResolvedResourceId,
+}
+
+impl RecordedSavedPlanRemoval {
+    pub(crate) fn id(&self) -> &ResolvedResourceId {
+        &self.id
+    }
+}
+
 impl InitializedDesiredPlan {
-    /// A saved absent snapshot records removal intent, never read authority.
-    /// Rebuild each target exclusively from the state loaded under the lock.
+    /// Decode recorded removals once. A non-absent snapshot executes as
+    /// recorded; an absent snapshot needs a fresh read of the locked row.
     pub(super) async fn confirm_state_removals(
         &self,
         state_file: Option<&StateFile>,
@@ -1093,7 +1061,7 @@ impl InitializedDesiredPlan {
             read_managed_observation,
         };
         let mut missing = MissingStateRetirements::default();
-        let mut explicit_effects = Vec::new();
+        let mut recorded = Vec::new();
         let mut already_removed = Vec::new();
         let rows = carina_state::PreparedRows::from_state(
             state_file,
@@ -1112,9 +1080,7 @@ impl InitializedDesiredPlan {
                 saved_id == id.as_inner() && matches!(current.as_ref(), Current::Absent(_))
             });
             if !automatic {
-                // Retain main's standalone replay only when current source
-                // could not be loaded. Loaded declarations supply authority.
-                explicit_effects.push(effect.clone());
+                recorded.push(RecordedSavedPlanRemoval { id: id.clone() });
                 continue;
             }
             if self
@@ -1154,15 +1120,12 @@ impl InitializedDesiredPlan {
             )))?;
             missing.record(Some(evidence));
         }
-        let explicit = self
-            .plan
-            .config
-            .removed_claims(state_file)
-            .unwrap_or_else(|| {
-                carina_state::ResolvedRemovedClaims::from_effects(&explicit_effects)
-            });
-        let removals =
-            ApplyStateRemovals::new(explicit, missing).with_already_removed(already_removed);
+        let removals = ApplyStateRemovals::new(
+            carina_state::ResolvedRemovedClaims::resolve(&[], None),
+            missing,
+        )
+        .with_recorded_saved_plan_removals(recorded)
+        .with_already_removed(already_removed);
         removals.validate(self.observation_plan().effects())?;
         Ok(removals)
     }
@@ -1823,7 +1786,6 @@ mod tests {
         let InspectedPlanFile::Verified(VerifiedPlanFile {
             plan_file,
             schema_references,
-            current_removed_blocks,
         }) = InspectedPlanFile::inspect(plan.decode_for_test())
         else {
             panic!("artifact fixture unexpectedly contains secret placeholders")
@@ -1833,7 +1795,6 @@ mod tests {
                 .reload_in_flight_from_locked_state(None)
                 .expect("reload saved plan"),
             schema_references,
-            current_removed_blocks,
         }
     }
 

@@ -203,7 +203,8 @@ pub(crate) fn execute_state_only_effects<S>(
                     println!("{}: already removed from state", id.human());
                     continue;
                 }
-                super::managed_refresh::RemovalAuthority::Explicit => {}
+                super::managed_refresh::RemovalAuthority::Explicit
+                | super::managed_refresh::RemovalAuthority::RecordedInSavedPlan(_) => {}
             }
         }
         if let Some(line) = format_state_only_effect_line(color_mode, effect) {

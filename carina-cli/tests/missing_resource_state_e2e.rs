@@ -229,6 +229,33 @@ fn destroy_retires_absent_prevent_destroy_row_without_force() {
 }
 
 #[test]
+fn apply_retires_absent_orphan_with_persisted_prevent_destroy_note() {
+    for saved in [false, true] {
+        let s = Scenario::new("protected");
+        s.remove_object("r");
+        s.configure("orphan");
+        assert_eq!(
+            s.state()["resources"][0]["directives"]["prevent_destroy"],
+            serde_json::json!({ "kind": "explicit", "value": true }),
+        );
+        let output = if saved {
+            s.success(&["plan", "--out", "missing.plan.json", "."]);
+            s.success(&["apply", "--auto-approve", "missing.plan.json"])
+        } else {
+            s.success(&["apply", "--auto-approve", "."])
+        };
+        assert!(
+            output.contains(&format!(
+                "{REMOVED} (prevent_destroy row; nothing was deleted)\n"
+            )),
+            "apply must identify the persisted protection: {output}"
+        );
+        s.assert_retired();
+        s.assert_no_delete();
+    }
+}
+
+#[test]
 fn destroy_retires_absent_and_deletes_present() {
     let s = Scenario::new("mixed");
     s.remove_object("r");
@@ -509,50 +536,76 @@ fn saved_plan_deposed_only_row_reports_already_removed() {
 
 #[test]
 fn saved_plan_reappeared_resource_is_drift() {
-    let s = Scenario::new("single");
-    let (identifier, object) = s.remove_object("r");
-    s.configure("orphan");
-    s.success(&["plan", "--out", "missing.plan.json", "."]);
-    let file = s.project.path().join("mock-state.json");
-    let mut store: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
-    store["states"][identifier] = object;
-    fs::write(file, serde_json::to_vec_pretty(&store).unwrap()).unwrap();
-    let before = s.state_bytes();
-    let output = s.run(&["apply", "--auto-approve", "missing.plan.json"], &[]);
-    assert!(
-        !output.status.success(),
-        "saved apply must reject reappeared resource: {}",
-        text(&output)
-    );
-    assert!(
-        text(&output).to_lowercase().contains("drift") || text(&output).contains("replan"),
-        "{}",
-        text(&output)
-    );
-    assert_eq!(s.state_bytes(), before);
-    s.assert_no_delete();
+    for current_removed in [false, true] {
+        let s = Scenario::new("single");
+        let (identifier, object) = s.remove_object("r");
+        s.configure("orphan");
+        s.success(&["plan", "--out", "missing.plan.json", "."]);
+        let plan: Value =
+            serde_json::from_slice(&fs::read(s.project.path().join("missing.plan.json")).unwrap())
+                .unwrap();
+        assert_eq!(plan["current_states"][0]["current"]["status"], "absent");
+        if current_removed {
+            fs::write(
+                s.project.path().join("main.crn"),
+                "removed { from = mock.test.resource 'r' }\n",
+            )
+            .unwrap();
+        }
+        let file = s.project.path().join("mock-state.json");
+        let mut store: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        store["states"][identifier] = object;
+        fs::write(file, serde_json::to_vec_pretty(&store).unwrap()).unwrap();
+        let before = s.state_bytes();
+        let output = s.run(&["apply", "--auto-approve", "missing.plan.json"], &[]);
+        assert!(
+            !output.status.success(),
+            "saved apply must reject reappeared resource: {}",
+            text(&output)
+        );
+        assert!(
+            text(&output).contains("Infrastructure drift detected for mock.test.resource r: the resource exists again; create a new plan before applying"),
+            "{}",
+            text(&output)
+        );
+        assert_eq!(s.state_bytes(), before);
+        s.assert_no_delete();
+    }
 }
 
 #[test]
 fn saved_plan_read_failure_preserves_row() {
-    let s = Scenario::new("single");
-    s.saved_orphan();
-    let before = s.state_bytes();
-    let output = s.run(
-        &["apply", "--auto-approve", "missing.plan.json"],
-        &[("CARINA_MOCK_READ_FAIL_FOR", "*")],
-    );
-    assert!(
-        !output.status.success(),
-        "saved apply must fail on read error: {}",
-        text(&output)
-    );
-    assert_eq!(s.state_bytes(), before);
-    s.assert_no_delete();
+    for current_removed in [false, true] {
+        let s = Scenario::new("single");
+        s.saved_orphan();
+        let plan: Value =
+            serde_json::from_slice(&fs::read(s.project.path().join("missing.plan.json")).unwrap())
+                .unwrap();
+        assert_eq!(plan["current_states"][0]["current"]["status"], "absent");
+        if current_removed {
+            fs::write(
+                s.project.path().join("main.crn"),
+                "removed { from = mock.test.resource 'r' }\n",
+            )
+            .unwrap();
+        }
+        let before = s.state_bytes();
+        let output = s.run(
+            &["apply", "--auto-approve", "missing.plan.json"],
+            &[("CARINA_MOCK_READ_FAIL_FOR", "*")],
+        );
+        assert!(
+            !output.status.success(),
+            "saved apply must fail on read error: {}",
+            text(&output)
+        );
+        assert_eq!(s.state_bytes(), before);
+        s.assert_no_delete();
+    }
 }
 
 #[test]
-fn saved_plan_remove_without_absent_snapshot_requires_current_removed_claim() {
+fn saved_plan_remove_without_snapshot_executes_as_recorded() {
     let s = Scenario::new("single");
     s.saved_orphan();
     let file = s.project.path().join("missing.plan.json");
@@ -562,24 +615,18 @@ fn saved_plan_remove_without_absent_snapshot_requires_current_removed_claim() {
     assert_eq!(plan["current_states"].as_array().unwrap().len(), 1);
     plan["current_states"] = serde_json::json!([]);
     fs::write(file, serde_json::to_vec_pretty(&plan).unwrap()).unwrap();
-    let before = s.state_bytes();
     let output = s.run(
         &["apply", "--auto-approve", "missing.plan.json"],
         &[("CARINA_MOCK_READ_FAIL_FOR", "*")],
     );
     let rendered = text(&output);
-    assert!(!output.status.success(), "{rendered}");
-    assert!(
-        rendered.contains("without an explicit `removed` claim or live not-found evidence"),
-        "{rendered}"
-    );
-    assert!(!rendered.contains("Applying changes..."), "{rendered}");
-    assert_eq!(s.state_bytes(), before);
+    assert!(output.status.success(), "{rendered}");
+    s.assert_retired();
     s.assert_no_delete();
 }
 
 #[test]
-fn saved_plan_explicit_remove_requires_current_removed_declaration() {
+fn saved_plan_explicit_remove_executes_after_source_becomes_unloadable() {
     let s = Scenario::new("single");
     s.configure("orphan");
     fs::write(
@@ -588,20 +635,19 @@ fn saved_plan_explicit_remove_requires_current_removed_declaration() {
     )
     .unwrap();
     s.success(&["plan", "--out", "removed.plan.json", "."]);
-    s.configure("orphan");
-    let before = s.state_bytes();
+    let file = s.project.path().join("removed.plan.json");
+    let plan: Value = serde_json::from_slice(&fs::read(file).unwrap()).unwrap();
+    assert_eq!(plan["plan"]["effects"].as_array().unwrap().len(), 1);
+    assert!(plan["plan"]["effects"][0].get("Remove").is_some());
+    assert!(plan["current_states"].as_array().unwrap().is_empty());
+    fs::write(s.project.path().join("main.crn"), "let invalid =\n").unwrap();
     let output = s.run(
         &["apply", "--auto-approve", "removed.plan.json"],
         &[("CARINA_MOCK_READ_FAIL_FOR", "*")],
     );
     let rendered = text(&output);
-    assert!(!output.status.success(), "{rendered}");
-    assert!(
-        rendered.contains("without an explicit `removed` claim or live not-found evidence"),
-        "{rendered}"
-    );
-    assert!(!rendered.contains("Applying changes..."), "{rendered}");
-    assert_eq!(s.state_bytes(), before);
+    assert!(output.status.success(), "{rendered}");
+    s.assert_retired();
     s.assert_no_delete();
 }
 
@@ -853,6 +899,42 @@ fn explicit_removed_saved_plan_is_providerless() {
     }
     s.assert_retired();
     s.assert_no_delete();
+}
+
+#[test]
+fn explicit_removed_saved_plan_executes_as_recorded_after_source_edit() {
+    for (initial, orphan) in [("single", "orphan"), ("alias", "alias_orphan")] {
+        for refresh in ["--refresh=true", "--refresh=false"] {
+            let s = Scenario::new(initial);
+            s.configure(orphan);
+            fs::write(
+                s.project.path().join("main.crn"),
+                "removed { from = mock.test.resource 'r' }\n",
+            )
+            .unwrap();
+            let before = s.state_bytes();
+            for args in [
+                vec!["plan", refresh, "--out", "removed.plan.json", "."],
+                vec!["apply", "--auto-approve", "removed.plan.json"],
+            ] {
+                let output = s.run(&args, &[("CARINA_MOCK_READ_FAIL_FOR", "*")]);
+                assert!(output.status.success(), "{args:?}: {}", text(&output));
+                if args[0] == "plan" {
+                    let plan: Value = serde_json::from_slice(
+                        &fs::read(s.project.path().join("removed.plan.json")).unwrap(),
+                    )
+                    .unwrap();
+                    assert_eq!(plan["plan"]["effects"].as_array().unwrap().len(), 1);
+                    assert!(plan["plan"]["effects"][0].get("Remove").is_some());
+                    assert!(plan["current_states"].as_array().unwrap().is_empty());
+                    assert_eq!(s.state_bytes(), before);
+                    s.configure(orphan);
+                }
+            }
+            s.assert_retired();
+            s.assert_no_delete();
+        }
+    }
 }
 
 #[test]

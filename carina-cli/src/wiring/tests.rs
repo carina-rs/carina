@@ -5097,7 +5097,7 @@ async fn outcome_unknown_refresh_preserves_managed_and_orphan_rows_without_provi
     .next()
     .unwrap()
     .1;
-    let refreshed_orphan = refresh_loaded_orphan_with_retry(
+    let refreshed_orphan = observe_loaded_orphan_with_retry(
         &crate::provider_text_fixtures::boundary(Box::new(std::sync::Arc::clone(&provider))),
         orphan,
         None,
@@ -5105,8 +5105,9 @@ async fn outcome_unknown_refresh_preserves_managed_and_orphan_rows_without_provi
     )
     .await
     .expect("an outcome-unknown orphan must be carried without a read");
+    assert!(refreshed_orphan.not_found.is_none());
     assert!(matches!(
-        refreshed_orphan.current(),
+        refreshed_orphan.value.current(),
         Current::CreateOutcomeUnknown(refreshed_unknown) if refreshed_unknown == &unknown
     ));
     assert_eq!(provider.read_calls(), 0);

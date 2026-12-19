@@ -13,6 +13,7 @@ use carina_core::resource::{Current, ResolvedResourceId, ResourceId, SnapshotSta
 use carina_state::{RefreshTarget, ResolvedRemovedClaims, StateFile};
 
 use super::incremental_state_saver::MidRunStateWriter;
+use crate::commands::apply::saved_plan::RecordedSavedPlanRemoval;
 use crate::error::AppError;
 
 /// A live not-found observation bound to one persisted current instance.
@@ -263,12 +264,14 @@ impl MissingStateRetirements {
 /// checkpoint/final rebuilds. A bare Remove effect never supplies authority.
 pub(crate) struct ApplyStateRemovals {
     explicit: ResolvedRemovedClaims,
+    recorded: HashMap<ResolvedResourceId, RecordedSavedPlanRemoval>,
     missing: MissingStateRetirements,
     already_removed: HashSet<ResolvedResourceId>,
 }
 
 pub(crate) enum RemovalAuthority<'a> {
     Explicit,
+    RecordedInSavedPlan(&'a RecordedSavedPlanRemoval),
     ConfirmedMissing(&'a ConfirmedNotFound),
     AlreadyRemoved,
 }
@@ -277,9 +280,23 @@ impl ApplyStateRemovals {
     pub(crate) fn new(explicit: ResolvedRemovedClaims, missing: MissingStateRetirements) -> Self {
         Self {
             explicit,
+            recorded: HashMap::new(),
             missing,
             already_removed: HashSet::new(),
         }
+    }
+
+    /// Accept only routed witnesses minted by the saved-plan removal decode.
+    pub(crate) fn with_recorded_saved_plan_removals(
+        mut self,
+        removals: impl IntoIterator<Item = RecordedSavedPlanRemoval>,
+    ) -> Self {
+        self.recorded.extend(
+            removals
+                .into_iter()
+                .map(|removal| (removal.id().clone(), removal)),
+        );
+        self
     }
 
     /// Saved automatic removals whose locked row has no current instance.
@@ -298,6 +315,9 @@ impl ApplyStateRemovals {
     ) -> Result<RemovalAuthority<'_>, AppError> {
         if self.explicit.ids().any(|claimed| claimed == id) {
             return Ok(RemovalAuthority::Explicit);
+        }
+        if let Some(recorded) = self.recorded.get(id) {
+            return Ok(RemovalAuthority::RecordedInSavedPlan(recorded));
         }
         if self.already_removed.contains(id) {
             return Ok(RemovalAuthority::AlreadyRemoved);
@@ -340,7 +360,9 @@ impl ApplyStateRemovals {
                             id.human(),
                         )));
                     }
-                    RemovalAuthority::Explicit | RemovalAuthority::AlreadyRemoved => {}
+                    RemovalAuthority::Explicit
+                    | RemovalAuthority::RecordedInSavedPlan(_)
+                    | RemovalAuthority::AlreadyRemoved => {}
                 }
             }
         }
@@ -364,7 +386,19 @@ impl ApplyStateRemovals {
                 "Cannot retire a missing resource without persisted state".to_owned(),
             )
         })?;
-        self.missing.persist(state, writer, |_| false).await
+        let protected: HashSet<_> = self
+            .missing
+            .ids()
+            .filter(|id| {
+                state
+                    .find_resource_for_id(id.as_inner())
+                    .is_some_and(|row| row.directives.explicitly_prevents_destroy())
+            })
+            .map(ResolvedResourceId::into_inner)
+            .collect();
+        self.missing
+            .persist(state, writer, |id| protected.contains(id))
+            .await
     }
 }
 

@@ -62,7 +62,7 @@ use crate::commands::shared::lock_heartbeat::{
     HeartbeatOutcome, StateLock, StateLockMode, StateLockRef, with_lock_heartbeat,
 };
 use crate::commands::shared::managed_refresh::{
-    ManagedRefreshRead, MissingStateRetirements, format_missing_removal_reasons,
+    ApplyStateRemovals, ManagedRefreshRead, MissingStateRetirements, format_missing_removal_reasons,
 };
 use crate::commands::shared::plan_errors::render_plan_errors;
 use crate::commands::shared::progress::{
@@ -911,6 +911,11 @@ validated_config.provider_plan())
         destroy_plan.add(delete_effects[*idx].clone());
     }
     destroy_plan.record_unresolved_delete_ordering_analysis(delete_scheduler.analysis());
+    ApplyStateRemovals::new(
+        state_blocks.targets.removed_from.clone(),
+        missing_retirements.clone(),
+    )
+    .validate(destroy_plan.effects())?;
     let destroy_plan = destroy_plan.admit(ctx.schemas())?;
     let historical_display =
         collect_historical_display_attributes(&destroy_plan, &managed_current, &state_file)?;

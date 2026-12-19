@@ -10063,6 +10063,8 @@ pub(crate) async fn observe_loaded_resource_with_retry(
     }
 }
 
+/// Refresh an orphan minted from the refreshable partition.
+/// Missing identifiers remain typed planner errors without a provider read.
 pub(crate) async fn observe_loaded_orphan_with_retry(
     provider: &dyn HostProvider,
     loaded: RefreshableOrphan,
@@ -10094,19 +10096,6 @@ pub async fn refresh_loaded_resource_with_retry(
     schemas: &SchemaRegistry,
 ) -> Result<Current, HostError> {
     observe_loaded_resource_with_retry(provider, loaded, state_file, schemas)
-        .await
-        .map(|read| read.value)
-}
-
-/// Refresh an orphan minted from the refreshable partition.
-/// Missing identifiers remain typed planner errors without a provider read.
-pub async fn refresh_loaded_orphan_with_retry(
-    provider: &dyn HostProvider,
-    loaded: RefreshableOrphan,
-    state_file: Option<&StateFile>,
-    schemas: &SchemaRegistry,
-) -> Result<Orphan, HostError> {
-    observe_loaded_orphan_with_retry(provider, loaded, state_file, schemas)
         .await
         .map(|read| read.value)
 }
