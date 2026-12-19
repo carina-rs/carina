@@ -4,6 +4,7 @@ mod diagnostics;
 pub use diagnostics::SchemaDecodeError;
 pub use diagnostics::{MetadataDiagnostic, MetadataLoadDiagnostic};
 use guest::{guest_stderr, guest_store};
+use requested_transport::{RequestedTransport, TlsRequested};
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
@@ -1060,6 +1061,7 @@ impl Drop for EpochTicker {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DestinationDenied {
     HostNotAllowed,
+    PlainHttpRefused,
     MetadataWithheld(IpAddr),
     LoopbackAddressDenied(IpAddr),
     UnspecifiedAddressDenied(IpAddr),
@@ -1072,6 +1074,9 @@ impl fmt::Display for DestinationDenied {
         match self {
             DestinationDenied::HostNotAllowed => {
                 f.write_str("host is not in the provider's consented egress declaration")
+            }
+            DestinationDenied::PlainHttpRefused => {
+                f.write_str("provider connections require TLS (https); plain HTTP is refused")
             }
             DestinationDenied::MetadataWithheld(address) => {
                 write!(
@@ -1158,36 +1163,70 @@ struct AllowedHost {
     host: String,
 }
 
-/// The only destination type accepted by the TCP connection handler.
+/// A destination whose host and every resolved address passed production policy.
 ///
-/// Production instances are created only by [`vet_resolved_destination`],
-/// which checks every resolved address before constructing this value. The
-/// cfg-gated [`HttpTestRoute`] mechanism has the only test-only constructor.
+/// Only [`vet_resolved_destination`] constructs this value. It must become a
+/// TLS [`VettedTransport`] before the connection handler can use it; plain HTTP
+/// test routes carry a separate loopback-only witness.
 struct VettedDestination {
     host: String,
     first: SocketAddr,
     rest: Vec<SocketAddr>,
 }
 
-impl VettedDestination {
-    /// Construct the integration-test-only loopback destination selected by
-    /// [`HttpTestRoute`]. Production builds have no route variant and compile
-    /// no bypass constructor.
+mod requested_transport {
     #[cfg(any(test, feature = "test-utils"))]
-    fn from_http_test_route(allowed_host: AllowedHost, destination: HttpTestDestination) -> Self {
-        Self {
-            host: allowed_host.host,
-            first: destination.address(),
-            rest: Vec::new(),
+    use super::{HttpTestDestination, ResolvedAddresses};
+
+    /// Proof that the synchronous transport check accepted a TLS request.
+    /// The private field prevents construction outside this module.
+    pub(super) struct TlsRequested {
+        _private: (),
+    }
+
+    pub(super) enum RequestedTransport {
+        Tls(TlsRequested),
+        #[cfg(any(test, feature = "test-utils"))]
+        PlainHttpTestRoute(HttpTestDestination),
+    }
+
+    impl RequestedTransport {
+        pub(super) fn check(
+            use_tls: bool,
+            #[cfg(any(test, feature = "test-utils"))] test_resolution: Option<&ResolvedAddresses>,
+        ) -> Option<Self> {
+            if use_tls {
+                return Some(Self::Tls(TlsRequested { _private: () }));
+            }
+            #[cfg(any(test, feature = "test-utils"))]
+            if let Some(ResolvedAddresses::HttpTestRoute(destination)) = test_resolution {
+                return Some(Self::PlainHttpTestRoute(*destination));
+            }
+            None
         }
     }
 }
 
+/// A transport authorized for the connection handler. Production builds can
+/// construct only TLS; the test-only plaintext variant requires a loopback
+/// `HttpTestDestination` rather than a production-vetted destination.
+enum VettedTransport {
+    Tls {
+        destination: VettedDestination,
+        _requested: TlsRequested,
+    },
+    #[cfg(any(test, feature = "test-utils"))]
+    PlainHttpTestRoute(HttpTestDestination),
+}
+
 /// A factory-scoped HTTP route used only by host/guest integration tests.
 ///
-/// Production construction never sets this value. Keeping it on the factory,
-/// instead of a process-global override, prevents parallel tests from changing
-/// one another's outbound policy.
+/// Its configured variant and constructors exist only with `test` or
+/// `test-utils`. Only loopback destinations authorize plaintext; other route
+/// destinations can supply deterministic TLS resolution answers, which still
+/// undergo production address vetting.
+/// Keeping routes on the factory prevents parallel tests from changing one
+/// another's outbound policy.
 #[derive(Clone, Debug)]
 enum HttpTestRoute {
     #[cfg(any(test, feature = "test-utils"))]
@@ -1232,15 +1271,12 @@ impl HttpTestRoute {
             Self::Configured {
                 host: route_host,
                 destination,
-            } if !use_tls
-                && route_host.eq_ignore_ascii_case(host)
-                && destination.port() == port =>
-            {
-                Some(match HttpTestDestination::loopback(*destination) {
-                    Some(destination) => ResolvedAddresses::HttpTestRoute(destination),
-                    None => ResolvedAddresses::Standard(vec![*destination]),
-                })
-            }
+            } if route_host.eq_ignore_ascii_case(host) && destination.port() == port => Some(
+                match (use_tls, HttpTestDestination::loopback(*destination)) {
+                    (false, Some(destination)) => ResolvedAddresses::HttpTestRoute(destination),
+                    _ => ResolvedAddresses::Standard(vec![*destination]),
+                },
+            ),
             Self::Configured {
                 host: _,
                 destination: _,
@@ -1249,9 +1285,9 @@ impl HttpTestRoute {
     }
 }
 
+#[cfg(any(test, feature = "test-utils"))]
 enum ResolvedAddresses {
     Standard(Vec<SocketAddr>),
-    #[cfg(any(test, feature = "test-utils"))]
     HttpTestRoute(HttpTestDestination),
 }
 
@@ -1504,10 +1540,6 @@ impl wasmtime_wasi_http::p2::WasiHttpHooks for AllowListHttpHooks {
                 return Err(ErrorCode::HttpRequestUriInvalid.into());
             }
         };
-        let port = request
-            .uri()
-            .port_u16()
-            .unwrap_or(if config.use_tls { 443 } else { 80 });
         let allowed_host = check_host(&self.network, host).map_err(|reason| {
             wasmtime_wasi_http::p2::HttpError::trap(EgressDenied::new(
                 Arc::clone(&self.label),
@@ -1515,11 +1547,27 @@ impl wasmtime_wasi_http::p2::WasiHttpHooks for AllowListHttpHooks {
                 reason,
             ))
         })?;
+        let port = request
+            .uri()
+            .port_u16()
+            .unwrap_or(if config.use_tls { 443 } else { 80 });
         #[cfg(any(test, feature = "test-utils"))]
         let test_resolution = self
             .test_route
             .as_ref()
             .and_then(|route| route.resolution_for(host, port, config.use_tls));
+        let requested_transport = RequestedTransport::check(
+            config.use_tls,
+            #[cfg(any(test, feature = "test-utils"))]
+            test_resolution.as_ref(),
+        )
+        .ok_or_else(|| {
+            wasmtime_wasi_http::p2::HttpError::trap(EgressDenied::new(
+                Arc::clone(&self.label),
+                host.to_string(),
+                DestinationDenied::PlainHttpRefused,
+            ))
+        })?;
         let label = Arc::clone(&self.label);
         let resolver = Arc::clone(&self.resolver);
         let stderr = self.stderr.clone();
@@ -1538,50 +1586,58 @@ impl wasmtime_wasi_http::p2::WasiHttpHooks for AllowListHttpHooks {
         let handle = wasmtime_wasi::runtime::spawn(async move {
             let handler_start = std::time::Instant::now();
             let trace = trace_state.is_some();
-            let resolved = async {
-                #[cfg(any(test, feature = "test-utils"))]
-                if let Some(resolution) = test_resolution {
-                    return Ok::<_, ErrorCode>(resolution);
-                }
+            let transport = match requested_transport {
+                RequestedTransport::Tls(tls_requested) => {
+                    let resolved = async {
+                        #[cfg(any(test, feature = "test-utils"))]
+                        if let Some(ResolvedAddresses::Standard(addresses)) = test_resolution {
+                            return Ok::<_, ErrorCode>(addresses);
+                        }
 
-                let host = &allowed_host.host;
-                let addresses = tokio::time::timeout(
-                    config.connect_timeout.min(HTTP_API_REQUEST_TIMEOUT),
-                    resolver.resolve(host.clone(), port),
-                )
-                .await
-                .map_err(|_| {
-                    log::warn!("{}", http_resolution_warning(host, None));
-                    ErrorCode::ConnectionTimeout
-                })?
-                .map_err(|error| {
-                    log::warn!("{}", http_resolution_warning(host, Some(&error)));
-                    dns_error_code()
-                })?;
-                Ok::<_, ErrorCode>(ResolvedAddresses::Standard(addresses))
-            }
-            .await;
-            let vetted = match resolved {
-                Err(error) => Ok(Err(error)),
-                Ok(ResolvedAddresses::Standard(resolved)) => match resolved.split_first() {
-                    None => Ok(Err(dns_error_code())),
-                    Some((first, rest)) => {
-                        vet_resolved_destination(allowed_host, *first, rest).map(Ok)
+                        let host = &allowed_host.host;
+                        tokio::time::timeout(
+                            config.connect_timeout.min(HTTP_API_REQUEST_TIMEOUT),
+                            resolver.resolve(host.clone(), port),
+                        )
+                        .await
+                        .map_err(|_| {
+                            log::warn!("{}", http_resolution_warning(host, None));
+                            ErrorCode::ConnectionTimeout
+                        })?
+                        .map_err(|error| {
+                            log::warn!("{}", http_resolution_warning(host, Some(&error)));
+                            dns_error_code()
+                        })
                     }
-                },
+                    .await;
+                    match resolved {
+                        Err(error) => Ok(Err(error)),
+                        Ok(resolved) => match resolved.split_first() {
+                            None => Ok(Err(dns_error_code())),
+                            Some((first, rest)) => {
+                                vet_resolved_destination(allowed_host, *first, rest)
+                                    .map(|destination| VettedTransport::Tls {
+                                        destination,
+                                        _requested: tls_requested,
+                                    })
+                                    .map(Ok)
+                            }
+                        },
+                    }
+                }
                 #[cfg(any(test, feature = "test-utils"))]
-                Ok(ResolvedAddresses::HttpTestRoute(destination)) => Ok(Ok(
-                    VettedDestination::from_http_test_route(allowed_host, destination),
-                )),
+                RequestedTransport::PlainHttpTestRoute(destination) => {
+                    Ok(Ok(VettedTransport::PlainHttpTestRoute(destination)))
+                }
             };
-            let result = match vetted {
+            let result = match transport {
                 Err((reason, destination)) => Err(wasmtime::Error::new(EgressDenied::new(
                     label,
                     destination,
                     reason,
                 ))),
                 Ok(Err(error)) => Ok(Err(error)),
-                Ok(Ok(vetted)) => {
+                Ok(Ok(transport)) => {
                     if let Some(pending) = pending_egress.take() {
                         pending.dispatched();
                     }
@@ -1592,15 +1648,13 @@ impl wasmtime_wasi_http::p2::WasiHttpHooks for AllowListHttpHooks {
                     config.between_bytes_timeout =
                         config.between_bytes_timeout.min(HTTP_API_REQUEST_TIMEOUT);
 
-                    Ok(
-                        send_request_handler(
-                            request,
-                            config,
-                            vetted,
-                            trace.then(|| stderr.clone()),
-                        )
-                        .await,
+                    Ok(send_request_handler(
+                        request,
+                        config,
+                        transport,
+                        trace.then(|| stderr.clone()),
                     )
+                    .await)
                 }
             };
             if let Some((method, uri, spawn_start)) = trace_state {
@@ -1657,12 +1711,13 @@ fn http_trace_phases_line(method: &str, uri: TraceUri<'_>, phases_ms: [u128; 4])
 }
 
 /// Local copy of `wasmtime_wasi_http::p2::default_send_request_handler` that
-/// connects only to addresses produced by [`vet_resolved_destination`] or by
-/// the cfg-gated [`HttpTestRoute`] integration-test mechanism.
+/// accepts only an authorized [`VettedTransport`]. Production connections
+/// always use TLS to a vetted destination. The cfg-gated plaintext handshake
+/// accepts only the loopback witness from the [`HttpTestRoute`] mechanism.
 ///
 /// Both traced and untraced requests use this handler, preventing the
 /// connection path from performing a second DNS lookup after policy checks.
-/// When `trace` is true it also records `Instant::elapsed()` between phases.
+/// When `trace` is present it also records `Instant::elapsed()` between phases.
 ///
 /// Phases (cumulative ms from entry):
 /// - `tcp_connect_ms` — TCP three-way handshake (`TcpStream::connect`)
@@ -1673,7 +1728,7 @@ fn http_trace_phases_line(method: &str, uri: TraceUri<'_>, phases_ms: [u128; 4])
 async fn send_request_handler(
     mut request: hyper::Request<wasmtime_wasi_http::p2::body::HyperOutgoingBody>,
     config: wasmtime_wasi_http::p2::types::OutgoingRequestConfig,
-    destination: VettedDestination,
+    transport: VettedTransport,
     trace: Option<guest_stderr::HostOutput>,
 ) -> Result<
     wasmtime_wasi_http::p2::types::IncomingResponse,
@@ -1686,7 +1741,8 @@ async fn send_request_handler(
     use wasmtime_wasi_http::p2::bindings::http::types::ErrorCode;
 
     let wasmtime_wasi_http::p2::types::OutgoingRequestConfig {
-        use_tls,
+        // Transport authorization already selected the only permitted handshake.
+        use_tls: _use_tls,
         connect_timeout,
         first_byte_timeout,
         between_bytes_timeout,
@@ -1703,13 +1759,17 @@ async fn send_request_handler(
         )
     });
 
-    let VettedDestination { host, first, rest } = destination;
+    let (first, rest): (_, &[SocketAddr]) = match &transport {
+        VettedTransport::Tls { destination, .. } => (destination.first, &destination.rest),
+        #[cfg(any(test, feature = "test-utils"))]
+        VettedTransport::PlainHttpTestRoute(destination) => (destination.address(), &[]),
+    };
     let tcp_stream = timeout(connect_timeout, async move {
         let mut last_error = match TcpStream::connect(first).await {
             Ok(stream) => return Ok(stream),
             Err(error) => error,
         };
-        for address in rest {
+        for &address in rest {
             match TcpStream::connect(address).await {
                 Ok(stream) => return Ok(stream),
                 Err(error) => last_error = error,
@@ -1722,68 +1782,75 @@ async fn send_request_handler(
     .map_err(|_| ErrorCode::ConnectionRefused)?;
     let tcp_connect_ms = ms(phase_start);
 
-    let (mut sender, worker, tls_handshake_ms, http_handshake_ms) = if use_tls {
-        use rustls::pki_types::ServerName;
+    let (mut sender, worker, tls_handshake_ms, http_handshake_ms) = match transport {
+        VettedTransport::Tls {
+            destination: VettedDestination { host, .. },
+            ..
+        } => {
+            use rustls::pki_types::ServerName;
 
-        let root_cert_store = rustls::RootCertStore {
-            roots: webpki_roots::TLS_SERVER_ROOTS.into(),
-        };
-        let tls_config = rustls::ClientConfig::builder()
-            .with_root_certificates(root_cert_store)
-            .with_no_client_auth();
-        let connector = tokio_rustls::TlsConnector::from(std::sync::Arc::new(tls_config));
-        let domain = ServerName::try_from(host).map_err(|_| {
-            ErrorCode::DnsError(
-                wasmtime_wasi_http::p2::bindings::http::types::DnsErrorPayload {
-                    rcode: Some("invalid dns name".to_string()),
-                    info_code: Some(0),
-                },
+            let root_cert_store = rustls::RootCertStore {
+                roots: webpki_roots::TLS_SERVER_ROOTS.into(),
+            };
+            let tls_config = rustls::ClientConfig::builder()
+                .with_root_certificates(root_cert_store)
+                .with_no_client_auth();
+            let connector = tokio_rustls::TlsConnector::from(std::sync::Arc::new(tls_config));
+            let domain = ServerName::try_from(host).map_err(|_| {
+                ErrorCode::DnsError(
+                    wasmtime_wasi_http::p2::bindings::http::types::DnsErrorPayload {
+                        rcode: Some("invalid dns name".to_string()),
+                        info_code: Some(0),
+                    },
+                )
+            })?;
+            let stream = connector.connect(domain, tcp_stream).await.map_err(|_| {
+                // The SDK classifies TlsProtocolError as NotSent because the
+                // carina host emits it only here, during the TLS handshake.
+                ErrorCode::TlsProtocolError
+            })?;
+            let tls_handshake_ms = ms(phase_start);
+
+            let stream = TokioIo::new(stream);
+            let (sender, conn) = timeout(
+                connect_timeout,
+                hyper::client::conn::http1::handshake(stream),
             )
-        })?;
-        let stream = connector.connect(domain, tcp_stream).await.map_err(|_| {
-            // The SDK classifies TlsProtocolError as NotSent because the
-            // carina host emits it only here, during the TLS handshake.
-            ErrorCode::TlsProtocolError
-        })?;
-        let tls_handshake_ms = ms(phase_start);
+            .await
+            .map_err(|_| ErrorCode::ConnectionTimeout)?
+            .map_err(|_| {
+                // Hyper has not received a request yet, so this is pre-send even
+                // though wasi:http has no dedicated HTTP-handshake error code.
+                ErrorCode::ConnectionRefused
+            })?;
+            let http_handshake_ms = ms(phase_start);
 
-        let stream = TokioIo::new(stream);
-        let (sender, conn) = timeout(
-            connect_timeout,
-            hyper::client::conn::http1::handshake(stream),
-        )
-        .await
-        .map_err(|_| ErrorCode::ConnectionTimeout)?
-        .map_err(|_| {
-            // Hyper has not received a request yet, so this is pre-send even
-            // though wasi:http has no dedicated HTTP-handshake error code.
-            ErrorCode::ConnectionRefused
-        })?;
-        let http_handshake_ms = ms(phase_start);
+            let worker = wasmtime_wasi::runtime::spawn(async move {
+                let _ = conn.await;
+            });
+            (sender, worker, tls_handshake_ms, http_handshake_ms)
+        }
+        #[cfg(any(test, feature = "test-utils"))]
+        VettedTransport::PlainHttpTestRoute(_) => {
+            let stream = TokioIo::new(tcp_stream);
+            let (sender, conn) = timeout(
+                connect_timeout,
+                hyper::client::conn::http1::handshake(stream),
+            )
+            .await
+            .map_err(|_| ErrorCode::ConnectionTimeout)?
+            .map_err(|_| {
+                // Hyper has not received a request yet, so this is pre-send even
+                // though wasi:http has no dedicated HTTP-handshake error code.
+                ErrorCode::ConnectionRefused
+            })?;
+            let http_handshake_ms = ms(phase_start);
 
-        let worker = wasmtime_wasi::runtime::spawn(async move {
-            let _ = conn.await;
-        });
-        (sender, worker, tls_handshake_ms, http_handshake_ms)
-    } else {
-        let stream = TokioIo::new(tcp_stream);
-        let (sender, conn) = timeout(
-            connect_timeout,
-            hyper::client::conn::http1::handshake(stream),
-        )
-        .await
-        .map_err(|_| ErrorCode::ConnectionTimeout)?
-        .map_err(|_| {
-            // Hyper has not received a request yet, so this is pre-send even
-            // though wasi:http has no dedicated HTTP-handshake error code.
-            ErrorCode::ConnectionRefused
-        })?;
-        let http_handshake_ms = ms(phase_start);
-
-        let worker = wasmtime_wasi::runtime::spawn(async move {
-            let _ = conn.await;
-        });
-        (sender, worker, tcp_connect_ms, http_handshake_ms)
+            let worker = wasmtime_wasi::runtime::spawn(async move {
+                let _ = conn.await;
+            });
+            (sender, worker, tcp_connect_ms, http_handshake_ms)
+        }
     };
 
     // Strip scheme and authority from the request URI: HTTP/1.1 wants only
