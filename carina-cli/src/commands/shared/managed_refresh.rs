@@ -9,7 +9,10 @@ use carina_core::differ::Orphans;
 use carina_core::effect::Effect;
 use carina_core::planning_state::{StateOnlyEffect, StatePlanEdits};
 use carina_core::provider::{HostError, HostProvider, ReadOutcome, ReadRequest};
-use carina_core::resource::{Current, ResolvedResourceId, ResourceId, SnapshotState};
+use carina_core::resource::{
+    Current, Directives, ResolvedResource, ResolvedResourceId, ResourceId, SnapshotState,
+};
+use carina_core::schema::{SchemaKind, SchemaRegistry};
 use carina_state::{RefreshTarget, ResolvedRemovedClaims, StateFile};
 
 use super::incremental_state_saver::MidRunStateWriter;
@@ -168,6 +171,24 @@ impl PartialOrd for RetirementId {
 #[derive(Clone, Default)]
 pub(crate) struct MissingStateRetirements(BTreeMap<RetirementId, ConfirmedNotFound>);
 
+/// Describe protection before retirement removes the persisted current row.
+fn retired_row_was_protected(
+    state: &StateFile,
+    id: &ResourceId,
+    configured_directives: Option<&Directives>,
+    schemas: &SchemaRegistry,
+) -> bool {
+    state
+        .find_resource_for_id(id)
+        .is_some_and(|row| row.directives.explicitly_prevents_destroy())
+        || configured_directives.is_some_and(|directives| {
+            schemas
+                .resolve_directives(id, SchemaKind::Resource, directives)
+                .prevent_destroy_source()
+                .is_some()
+        })
+}
+
 impl MissingStateRetirements {
     pub(crate) fn record(&mut self, evidence: Option<ConfirmedNotFound>) {
         if let Some(evidence) = evidence {
@@ -228,27 +249,32 @@ impl MissingStateRetirements {
 
     /// Use the command's existing locked writer before provider mutations, so
     /// an immediate failure cannot leave an already completed removal unsaved.
-    pub(crate) async fn persist(
+    pub(crate) async fn persist<'a>(
         &self,
         state: &mut StateFile,
         writer: &MidRunStateWriter,
-        protected: impl Fn(&ResourceId) -> bool,
+        schemas: &SchemaRegistry,
+        configured_directives: impl Fn(&ResourceId) -> Option<&'a Directives>,
     ) -> Result<(), AppError> {
         let mut next = state.clone();
         let mut retired = Vec::new();
         for evidence in self.0.values() {
             if retire_confirmed_missing(&mut next, evidence)? {
-                retired.push(evidence.target.id());
+                let id = evidence.target.id();
+                retired.push((
+                    id,
+                    retired_row_was_protected(state, id, configured_directives(id), schemas),
+                ));
             }
         }
         if !retired.is_empty() {
             writer.write_state(&mut next).await?;
             *state = next;
-            for id in retired {
+            for (id, protected) in retired {
                 println!(
                     "Removed {} from state: resource no longer exists{}",
                     id.human(),
-                    if protected(id) {
+                    if protected {
                         " (prevent_destroy row; nothing was deleted)"
                     } else {
                         ""
@@ -261,7 +287,9 @@ impl MissingStateRetirements {
 }
 
 /// Required apply input shared by execution, pre-mutation persistence and all
-/// checkpoint/final rebuilds. A bare Remove effect never supplies authority.
+/// checkpoint/final rebuilds. Authority comes only from resolved `removed`
+/// claims, `RecordedSavedPlanRemoval` minted by the saved-plan removal decode,
+/// or `ConfirmedNotFound` evidence. Nothing else supplies authority.
 pub(crate) struct ApplyStateRemovals {
     explicit: ResolvedRemovedClaims,
     recorded: HashMap<ResolvedResourceId, RecordedSavedPlanRemoval>,
@@ -369,10 +397,12 @@ impl ApplyStateRemovals {
         Ok(())
     }
 
-    pub(crate) async fn persist(
+    pub(crate) async fn persist<S>(
         &self,
         state: Option<&mut StateFile>,
         writer: &MidRunStateWriter,
+        resources: &[ResolvedResource<S>],
+        schemas: &SchemaRegistry,
         cancel: &carina_core::shutdown::ShutdownToken,
     ) -> Result<(), AppError> {
         if self.missing.is_empty() {
@@ -386,18 +416,13 @@ impl ApplyStateRemovals {
                 "Cannot retire a missing resource without persisted state".to_owned(),
             )
         })?;
-        let protected: HashSet<_> = self
-            .missing
-            .ids()
-            .filter(|id| {
-                state
-                    .find_resource_for_id(id.as_inner())
-                    .is_some_and(|row| row.directives.explicitly_prevents_destroy())
-            })
-            .map(ResolvedResourceId::into_inner)
-            .collect();
         self.missing
-            .persist(state, writer, |id| protected.contains(id))
+            .persist(state, writer, schemas, |id| {
+                resources
+                    .iter()
+                    .find(|resource| &resource.id == id)
+                    .map(|resource| &resource.directives)
+            })
             .await
     }
 }
@@ -455,6 +480,46 @@ mod tests {
         crate::provider_text_fixtures::boundary(Box::new(
             ConfiguredBuiltinMock::new(behavior, MockScope::memory()).create_provider(),
         ))
+    }
+
+    #[test]
+    fn retired_row_protection_combines_persisted_and_resolved_directives() {
+        let mut schemas = SchemaRegistry::new();
+        schemas
+            .insert_provider_witness("mock", &carina_provider_mock::builtin_schema_witness())
+            .unwrap();
+        let id =
+            ResourceId::with_provider_identity("mock", "test.default_prevent_destroy", "r", None);
+        for (persisted, configured, expected) in [
+            (None, None, false),
+            (Some(true), None, true),
+            (None, Some(Directives::default()), true),
+            (Some(false), Some(Directives::default()), true),
+            (
+                None,
+                Some(Directives::default().with_prevent_destroy(false)),
+                false,
+            ),
+            (
+                Some(true),
+                Some(Directives::default().with_prevent_destroy(false)),
+                true,
+            ),
+        ] {
+            let mut row =
+                ResourceState::try_applied("test.default_prevent_destroy", "r", "mock", "r-id")
+                    .unwrap();
+            if let Some(prevent_destroy) = persisted {
+                row.directives.set_prevent_destroy(prevent_destroy);
+            }
+            let mut state = StateFile::new();
+            state.upsert_resource(row).unwrap();
+            assert_eq!(
+                retired_row_was_protected(&state, &id, configured.as_ref(), &schemas),
+                expected,
+                "persisted: {persisted:?}, configured: {configured:?}"
+            );
+        }
     }
 
     #[tokio::test]

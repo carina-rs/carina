@@ -130,6 +130,21 @@ provider mock {}
         .expect("write retired-provider state");
     }
 
+    fn remove_mock_provider_resource(&self, identity: &str) {
+        let mut provider_state = read_json(&self.mock_state);
+        let key = mock_state::identifier(&self.project, identity);
+        let removed = provider_state["states"]
+            .as_object_mut()
+            .expect("mock states object")
+            .remove(&key);
+        assert!(removed.is_some(), "mock provider state has no {key}");
+        fs::write(
+            &self.mock_state,
+            serde_json::to_vec_pretty(&provider_state).expect("encode mock state"),
+        )
+        .expect("write mock state after out-of-band removal");
+    }
+
     fn saved_plan_json(&self) -> Value {
         read_json(&self.project.join("plan.json"))
     }
@@ -386,4 +401,61 @@ let t = mock.example.thing {}
     );
 
     assert_success("apply no-op saved plan", &scenario.apply_plan());
+}
+
+#[test]
+fn removal_saved_plan_accepts_unchanged_current_state_only_schema() {
+    let scenario = Scenario::new(
+        r#"let a = mock.test.resource { name = "a" }
+let t = mock.example.thing {}
+"#,
+    );
+    assert_success(
+        "initial apply",
+        &scenario.carina(&["apply", "--auto-approve", "--lock=false", "."]),
+    );
+    scenario.write_resources("let a = mock.test.resource { name = \"a\" }\n");
+    scenario.remove_mock_provider_resource("t");
+
+    assert_success("plan --out with missing orphan", &scenario.plan());
+    let saved = scenario.saved_plan_json();
+    assert_eq!(
+        saved["plan"]["effects"].as_array().map(Vec::len),
+        Some(1),
+        "missing orphan plan must contain exactly one effect: {saved:#}"
+    );
+    let removal_id = &saved["plan"]["effects"][0]["Remove"]["id"];
+    assert_eq!(removal_id["provider"], "mock");
+    assert_eq!(removal_id["resource_type"], "example.thing");
+    assert_eq!(removal_id["identity"], "t");
+    for field in ["sorted_resources", "unresolved_resources"] {
+        assert!(
+            saved[field]
+                .as_array()
+                .expect("saved desired resources")
+                .iter()
+                .all(|resource| resource["id"]["resource_type"] != "example.thing"),
+            "example.thing must be a current-state-only schema: {saved:#}"
+        );
+    }
+    let current_only: Vec<_> = saved["current_states"]
+        .as_array()
+        .expect("saved current states")
+        .iter()
+        .filter(|entry| entry["id"]["resource_type"] == "example.thing")
+        .collect();
+    assert_eq!(current_only.len(), 1);
+    assert_eq!(&current_only[0]["id"], removal_id);
+    assert_eq!(current_only[0]["current"]["status"], "absent");
+    let schema = saved_schema_entry(&saved, "example.thing");
+    assert_eq!(schema["kind"], "resource");
+    assert!(
+        schema["fingerprint"]["present"]
+            .as_str()
+            .is_some_and(|fingerprint| !fingerprint.is_empty()),
+        "current-state-only type must retain its present fingerprint: {saved:#}"
+    );
+
+    assert_success("apply saved missing orphan plan", &scenario.apply_plan());
+    assert_eq!(scenario.state_resource_types(), vec!["test.resource"]);
 }

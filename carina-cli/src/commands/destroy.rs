@@ -522,6 +522,10 @@ validated_config.provider_plan())
     let expansion_prelude = detected_resources.into_destroy_prelude(&moved_pairs);
     let prepared_rows = expansion_prelude.prepared_rows().clone();
     let mut all_resources = expansion_prelude.sorted_resources().to_vec();
+    let configured_directives: HashMap<_, _> = all_resources
+        .iter()
+        .map(|resource| (resource.id.clone(), resource.directives.clone()))
+        .collect();
 
     if !refresh {
         eprintln!(
@@ -1056,9 +1060,8 @@ validated_config.provider_plan())
         missing_retirements.persist(
             state_file.as_mut().expect("retirement came from persisted state"),
             &mid_run_writer,
-            |id| all_resources.iter().find(|resource| &resource.id == id).is_some_and(|resource| {
-                ctx.schemas().resolve_directives(id, SchemaKind::Resource, &resource.directives).prevent_destroy_source().is_some()
-            }),
+            ctx.schemas(),
+            |id| configured_directives.get(id),
         ).await?;
     }
 

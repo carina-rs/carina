@@ -229,6 +229,26 @@ fn destroy_retires_absent_prevent_destroy_row_without_force() {
 }
 
 #[test]
+fn destroy_retires_absent_orphan_with_persisted_prevent_destroy_note() {
+    let s = Scenario::new("protected");
+    s.remove_object("r");
+    s.configure("orphan");
+    assert_eq!(
+        s.state()["resources"][0]["directives"]["prevent_destroy"],
+        serde_json::json!({ "kind": "explicit", "value": true }),
+    );
+    let output = s.success(&["destroy", "--auto-approve", "."]);
+    assert!(
+        output.contains(&format!(
+            "{REMOVED} (prevent_destroy row; nothing was deleted)\n"
+        )),
+        "destroy must identify the persisted protection: {output}"
+    );
+    s.assert_retired();
+    s.assert_no_delete();
+}
+
+#[test]
 fn apply_retires_absent_orphan_with_persisted_prevent_destroy_note() {
     for saved in [false, true] {
         let s = Scenario::new("protected");

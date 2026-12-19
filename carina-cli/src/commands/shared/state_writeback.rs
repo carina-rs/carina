@@ -455,7 +455,9 @@ impl<S: Clone> ApplyStateSaveInputs<S> {
         writer: &super::incremental_state_saver::MidRunStateWriter,
         cancel: &carina_core::shutdown::ShutdownToken,
     ) -> Result<usize, AppError> {
-        self.removals.persist(state, writer, cancel).await?;
+        self.removals
+            .persist(state, writer, &self.sorted_resources, &self.schemas, cancel)
+            .await?;
         super::effect_execution::execute_state_only_effects(
             color_mode,
             self.plan.effects(),
