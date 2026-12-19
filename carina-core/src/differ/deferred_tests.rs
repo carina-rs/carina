@@ -10,6 +10,118 @@ fn fixture_applied_identifier(value: impl Into<String>) -> crate::provider::Appl
     crate::provider::AppliedIdentifier::new(value).unwrap()
 }
 
+#[test]
+fn wait_emitted_when_only_reader_is_a_deferred_create() {
+    use crate::schema::{PatternAttributeSchema, PatternAttributeType, PatternResourceSchema};
+
+    let mut schemas = SchemaRegistry::new();
+    schemas.insert(
+        "mock",
+        PatternResourceSchema::new("test.resource")
+            .attribute(
+                PatternAttributeSchema::optional("comment", PatternAttributeType::string()).build(),
+            )
+            .validate()
+            .unwrap(),
+    );
+    schemas.insert(
+        "mock",
+        PatternResourceSchema::new("test.deferred_source")
+            .attribute(
+                PatternAttributeSchema::provider_populated(
+                    "generated_strings",
+                    PatternAttributeType::list(PatternAttributeType::string()),
+                )
+                .build(),
+            )
+            .validate()
+            .unwrap(),
+    );
+    let context = crate::parser::ProviderContext::new(crate::EnvironmentSnapshot::empty());
+    let parsed = parse(
+        r#"let producer = mock.test.deferred_source { name = "p" }
+let r = mock.test.resource { name = "a"  comment = "ready" }
+let ready = wait r { until = r.comment == "ready" }
+let rs = for x in producer.generated_strings {
+  mock.test.resource { name = x  comment = ready.identifier }
+}
+"#,
+        &context,
+    )
+    .unwrap()
+    .into_expanded(&schemas, &context)
+    .unwrap();
+    let graph = crate::resolved_graph::resolve_expanded_graph(parsed.clone().into()).unwrap();
+    let managed = parsed
+        .resources
+        .iter()
+        .cloned()
+        .map(|resource| graph.resolve_resource(resource, &schemas))
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    let waits = parsed
+        .wait_bindings
+        .iter()
+        .map(|wait| graph.resolve_wait_binding(wait))
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    let targets = DeferredCreateTargets::partition_for_expansion(
+        parsed.into_deferred_for_expressions(),
+        &crate::binding_index::IterableBindings::from_upstream_only(Default::default()),
+        &context,
+    )
+    .1
+    .resolve_graph(&graph)
+    .unwrap();
+    let (schemas, provider) = crate::provider::comparison_fixture_for_test(
+        &schemas,
+        managed.iter().map(|resource| &resource.id),
+    );
+    let desired = plan_input_desired_resources(&managed, &schemas);
+    let desired_ids: Vec<_> = managed
+        .iter()
+        .map(|resource| resource.resolved_id())
+        .collect();
+    let sources = CascadeSource::collect_for_test(&managed);
+    let plan = create_plan_with_cascades(
+        &desired,
+        CascadeDependents::new(
+            &sources,
+            targets,
+            &crate::data_source_value::DataSourceValues::empty(),
+        ),
+        &[],
+        &provider,
+        PlanPriorStates::new(&HashMap::new(), &super::super::Orphans::new()),
+        &HashMap::new(),
+        &schemas,
+        &super::super::empty_lifted_saved_attrs(),
+        &HashMap::new(),
+        &waits,
+        &HashSet::new(),
+        &crate::references::prepare_empty_for_tests(),
+    )
+    .unwrap()
+    .finish(desired_ids.iter(), |_| {});
+
+    assert!(!plan.has_errors(), "{plan:?}");
+    assert!(
+        plan.effects()
+            .iter()
+            .any(|effect| matches!(effect, Effect::DeferredCreate(_)))
+    );
+    assert!(
+        plan.effects().iter().any(|effect| matches!(
+            effect,
+            Effect::Wait { id, .. } if id.identity_str() == "ready"
+        )),
+        "a DeferredCreate must retain its required Wait effect",
+    );
+    plan.dependency_analysis(std::iter::empty()).expect(
+        "a wait read only by a deferred create must have no unresolved required dependency",
+    );
+}
+
 fn deferred_replace_test_template() -> crate::parser::DeferredForExpression {
     let template_resource =
         Resource::with_provider("aws", "route53.Record", "validation_records", None)

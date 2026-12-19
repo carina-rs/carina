@@ -5062,6 +5062,65 @@ fn wait_binding_lowers_to_wait_effect() {
 }
 
 #[test]
+fn wait_emitted_when_only_reader_is_a_data_source_read() {
+    use crate::parser::{UntilPredicateAst, WaitBinding};
+    use crate::resource::ExpandedDataSource;
+
+    let cert = Resource::new("acm.Certificate", "cert").with_root_binding("cert");
+    let mut lookup = ExpandedDataSource::new("iam.Roles", "lookup").with_attribute(
+        "name_regex",
+        Value::root_resource_ref("cert_issued", "identifier", Vec::new()),
+    );
+    lookup.binding = Some(absolute_binding("lookup"));
+    lookup
+        .dependencies
+        .value_bindings
+        .insert(absolute_binding("cert_issued"));
+    let wait = WaitBinding {
+        binding: absolute_binding("cert_issued"),
+        target: absolute_binding("cert"),
+        until_raw: "cert.status == 'ready'".into(),
+        until_predicate: UntilPredicateAst {
+            root: absolute_binding("cert"),
+            attribute_segments: vec!["status".into()],
+            rhs: serde_json::from_value(serde_json::json!({"String": "'ready'"})).unwrap(),
+        },
+        timeout_secs: None,
+        depends_on: Default::default(),
+        line: 1,
+        declaration: Default::default(),
+    };
+    let plan = create_plan(
+        &[cert],
+        &[lookup],
+        &crate::provider::ProviderBoundary::fixture(&HintProvider { hints: Vec::new() }),
+        &HashMap::new(),
+        &HashMap::new(),
+        &string_wait_schemas(""),
+        &empty_lifted_saved_attrs(),
+        &HashMap::new(),
+        &Orphans::new(),
+        &[wait],
+    );
+
+    assert!(!plan.has_errors(), "{plan:?}");
+    assert!(
+        plan.effects()
+            .iter()
+            .any(|effect| matches!(effect, Effect::Read { .. }))
+    );
+    assert!(
+        plan.effects().iter().any(|effect| matches!(
+            effect,
+            Effect::Wait { id, .. } if id.identity_str() == "cert_issued"
+        )),
+        "a data-source Read must retain its required Wait effect",
+    );
+    plan.dependency_analysis(std::iter::empty())
+        .expect("a wait read only by a data source must have no unresolved required dependency");
+}
+
+#[test]
 fn unresolved_wait_enum_identifier_is_a_plan_error() {
     use crate::parser::{UntilPredicateAst, WaitBinding};
 
