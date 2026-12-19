@@ -324,6 +324,159 @@ fn delete_blocked_by<'a>(plan: &'a Plan, id: &ResourceId) -> &'a ResolvedDepende
     }
 }
 
+fn replaced_reader_plan(
+    source_attribute: &str,
+    new_comment: &str,
+    new_reader: bool,
+    named_reader: bool,
+) -> (Plan, ResourceId) {
+    let mut schemas = base_schemas(false);
+    schemas.insert(
+        "",
+        PatternResourceSchema::new("ec2.Vpc")
+            .attribute(
+                PatternAttributeSchema::optional("name", PatternAttributeType::string())
+                    .create_only()
+                    .build(),
+            )
+            .attribute(
+                PatternAttributeSchema::optional("cidr_block", PatternAttributeType::string())
+                    .create_only()
+                    .build(),
+            )
+            .attribute(
+                PatternAttributeSchema::optional("comment", PatternAttributeType::string()).build(),
+            )
+            .attribute(
+                PatternAttributeSchema::provider_populated(
+                    "vpc_id",
+                    PatternAttributeType::string(),
+                )
+                .build(),
+            )
+            .with_unique_name_attribute("name")
+            .validate()
+            .unwrap(),
+    );
+    let (mut managed_vpc, mut authored_vpc) = vpc_resources(true);
+    managed_vpc
+        .attributes
+        .insert("comment".into(), string(new_comment));
+    authored_vpc
+        .attributes
+        .insert("comment".into(), string(new_comment));
+    let (mut managed_reader, mut authored_reader) = subnet_resources(false, false);
+    if !named_reader {
+        managed_reader.binding = None;
+        authored_reader.binding = None;
+    }
+    let reader_id = managed_reader.id.clone();
+    let old_value = if source_attribute == "vpc_id" {
+        "vpc-old"
+    } else {
+        "pa-"
+    };
+    managed_reader
+        .attributes
+        .insert("vpc_id".into(), string(old_value));
+    authored_reader
+        .attributes
+        .insert("vpc_id".into(), ref_value("vpc", source_attribute));
+    let mut states = standard_states();
+    states
+        .get_mut(&managed_vpc.id)
+        .unwrap()
+        .attributes
+        .insert("comment".into(), string("pa-").to_snapshot());
+    states
+        .get_mut(&reader_id)
+        .unwrap()
+        .attributes
+        .insert("vpc_id".into(), string(old_value).to_snapshot());
+    if new_reader {
+        states.remove(&reader_id);
+    }
+    (
+        plan_for(
+            vec![managed_vpc, managed_reader],
+            vec![authored_vpc, authored_reader],
+            states,
+            &schemas,
+        ),
+        reader_id,
+    )
+}
+
+#[test]
+fn replaced_reader_known_unchanged_named_has_no_update() {
+    let (plan, id) = replaced_reader_plan("comment", "pa-", false, true);
+    assert!(update_for(&plan, &id).is_none(), "{:#?}", plan.effects());
+}
+
+#[test]
+fn replaced_reader_known_unchanged_anonymous_has_no_update() {
+    let (plan, id) = replaced_reader_plan("comment", "pa-", false, false);
+    assert!(update_for(&plan, &id).is_none(), "{:#?}", plan.effects());
+}
+
+#[test]
+fn replaced_reader_provider_decided_update_retains_reference() {
+    let (plan, id) = replaced_reader_plan("vpc_id", "pa-", false, true);
+    let Effect::Update {
+        to,
+        changed_attributes,
+        ..
+    } = update_for(&plan, &id).unwrap()
+    else {
+        unreachable!()
+    };
+    assert_eq!(changed_attributes, &["vpc_id"]);
+    crate::assert_differ_eq!(to.attributes["vpc_id"], ref_value("vpc", "vpc_id"));
+}
+
+#[test]
+fn replaced_reader_changed_written_update_uses_new_value() {
+    let (plan, id) = replaced_reader_plan("comment", "pb-", false, true);
+    let Effect::Update {
+        to,
+        changed_attributes,
+        ..
+    } = update_for(&plan, &id).unwrap()
+    else {
+        unreachable!()
+    };
+    assert_eq!(changed_attributes, &["vpc_id"]);
+    crate::assert_differ_eq!(to.attributes["vpc_id"], string("pb-"));
+}
+
+#[test]
+fn replaced_reader_new_provider_decided_create_retains_reference() {
+    let (plan, id) = replaced_reader_plan("vpc_id", "pa-", true, true);
+    let to = plan
+        .effects()
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::Create(to) if to.id == id => Some(to),
+            _ => None,
+        })
+        .unwrap();
+    crate::assert_differ_eq!(to.attributes["vpc_id"], ref_value("vpc", "vpc_id"));
+}
+
+#[test]
+fn replaced_reader_new_written_create_uses_known_value() {
+    let (plan, id) = replaced_reader_plan("comment", "pb-", true, true);
+    let to = plan
+        .effects()
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::Create(to) if to.id == id => Some(to),
+            _ => None,
+        })
+        .unwrap();
+    crate::assert_differ_eq!(to.attributes["vpc_id"], string("pb-"));
+}
+
 #[test]
 fn cascade_dependent_updates_adds_update_for_dependent() {
     let schemas = base_schemas(false);
