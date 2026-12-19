@@ -1759,7 +1759,7 @@ pub(crate) async fn run_state_refresh_locked(
     // Expansion can make a pre-expansion orphan desired. Keep orphan metadata
     // typed until this non-planning command needs one unified writeback view.
     let desired_ids: HashSet<ResourceId> = sorted_resources.iter().map(|r| r.id.clone()).collect();
-    let orphan_ids: Vec<ResolvedResourceId> = orphans
+    let mut orphan_ids: Vec<ResolvedResourceId> = orphans
         .keys()
         .filter(|id| !desired_ids.contains(*id))
         .cloned()
@@ -1856,6 +1856,29 @@ pub(crate) async fn run_state_refresh_locked(
     drop(refresh_phase);
 
     let mut refresh_counts = StateRefreshCounts::default();
+
+    // A deposed-only row has no current read target. Keep its historical
+    // absence display/count without granting authority to retire anything.
+    for row in state
+        .resources()
+        .iter()
+        .filter(|row| !row.has_current_instance())
+    {
+        let id = ResolvedResourceId::with_provider_identity(
+            row.provider.clone(),
+            row.resource_type.clone(),
+            row.identity.clone(),
+            row.directives.provider_instance.clone(),
+        );
+        if prepared_rows.refreshable.current(id.as_inner()).is_none() {
+            continue;
+        }
+        if !desired_ids.contains(id.as_inner()) && !orphan_ids.contains(&id) {
+            orphan_ids.push(id.clone());
+        }
+        let current = state.build_state_for_resource(id.as_inner());
+        managed_current.entry(id.into_inner()).or_insert(current);
+    }
 
     for resource in &resolved_resources {
         if missing_provider_identifier_ids.contains(&resource.id) {
@@ -2173,27 +2196,6 @@ async fn refresh_existing_resources_until_cancelled(
     }
 
     Ok((managed_current, refreshed))
-}
-
-#[cfg(test)]
-async fn refresh_orphans_until_cancelled(
-    runtime: &crate::runtime::CommandRuntime,
-    provider: &dyn HostProvider,
-    loaded: carina_state::RefreshableOrphans,
-    state_file: Option<&StateFile>,
-    schemas: &carina_core::schema::SchemaRegistry,
-    cancel: &ShutdownToken,
-) -> Result<(LoadedOrphans, HashSet<ResourceId>), AppError> {
-    refresh_orphans_observing_until_cancelled(
-        runtime,
-        provider,
-        loaded,
-        state_file,
-        schemas,
-        cancel,
-        &mut MissingStateRetirements::default(),
-    )
-    .await
 }
 
 async fn refresh_orphans_observing_until_cancelled(
@@ -2626,7 +2628,10 @@ fn diff_display_update_resource_with_provider(
         }
     };
 
-    if !exists && missing_retirements.get(id.as_inner()).is_none() {
+    if !exists
+        && existing_rs.has_current_instance()
+        && missing_retirements.get(id.as_inner()).is_none()
+    {
         counts.unchanged += 1;
         return Ok(());
     }
@@ -2797,13 +2802,8 @@ fn diff_display_update_resource_with_provider(
     // Update state with refreshed data
     if let Some(resource_state) = refreshed_resource_state {
         state.upsert_resource(resource_state)?;
-    } else {
-        retire_confirmed_missing(
-            state,
-            missing_retirements
-                .get(id.as_inner())
-                .expect("absent refresh has live evidence"),
-        )?;
+    } else if let Some(evidence) = missing_retirements.get(id.as_inner()) {
+        retire_confirmed_missing(state, evidence)?;
     }
 
     Ok(())
@@ -4636,7 +4636,8 @@ mod tests {
             Box::new(std::sync::Arc::clone(&provider)),
             &schemas,
         );
-        let (orphans, already_refreshed) = refresh_orphans_until_cancelled(
+        let mut missing_retirements = MissingStateRetirements::default();
+        let (orphans, already_refreshed) = refresh_orphans_observing_until_cancelled(
             &crate::test_support::TestCommandRuntime::new(),
             &provider_boundary,
             carina_state::PreparedRows::from_state(
@@ -4648,6 +4649,7 @@ mod tests {
             Some(&state_file),
             &schemas,
             &ShutdownToken::running(),
+            &mut missing_retirements,
         )
         .await
         .expect("production orphan refresh should succeed");

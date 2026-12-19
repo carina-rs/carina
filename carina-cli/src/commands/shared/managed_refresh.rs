@@ -1,6 +1,7 @@
 //! Live managed-read evidence and current-instance retirement.
 
-use std::collections::{HashMap, HashSet};
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write;
 use std::time::Duration;
 
@@ -9,7 +10,7 @@ use carina_core::effect::Effect;
 use carina_core::planning_state::{StateOnlyEffect, StatePlanEdits};
 use carina_core::provider::{HostError, HostProvider, ReadOutcome, ReadRequest};
 use carina_core::resource::{Current, ResolvedResourceId, ResourceId, SnapshotState};
-use carina_state::{RefreshTarget, StateFile};
+use carina_state::{RefreshTarget, ResolvedRemovedClaims, StateFile};
 
 use super::incremental_state_saver::MidRunStateWriter;
 use crate::error::AppError;
@@ -136,29 +137,48 @@ pub(crate) fn retire_confirmed_missing(
     Ok(true)
 }
 
+/// Ordering uses the full routed resource identity, without display strings.
+#[derive(Clone, PartialEq, Eq)]
+struct RetirementId(ResolvedResourceId);
+
+impl Ord for RetirementId {
+    fn cmp(&self, other: &Self) -> Ordering {
+        (
+            &self.0.provider,
+            &self.0.resource_type,
+            self.0.identity(),
+            &self.0.provider_instance,
+        )
+            .cmp(&(
+                &other.0.provider,
+                &other.0.resource_type,
+                other.0.identity(),
+                &other.0.provider_instance,
+            ))
+    }
+}
+
+impl PartialOrd for RetirementId {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
 #[derive(Clone, Default)]
-pub(crate) struct MissingStateRetirements(Vec<ConfirmedNotFound>);
+pub(crate) struct MissingStateRetirements(BTreeMap<RetirementId, ConfirmedNotFound>);
 
 impl MissingStateRetirements {
     pub(crate) fn record(&mut self, evidence: Option<ConfirmedNotFound>) {
         if let Some(evidence) = evidence {
-            self.0.retain(|old| old.target.id() != evidence.target.id());
-            self.0.push(evidence);
-            self.0.sort_by(|left, right| {
-                (
-                    left.target.id().to_string(),
-                    &left.target.id().provider_instance,
-                )
-                    .cmp(&(
-                        right.target.id().to_string(),
-                        &right.target.id().provider_instance,
-                    ))
-            });
+            let id = ResolvedResourceId::try_new(evidence.target.id().clone())
+                .expect("persisted read target has a resolved identity");
+            self.0.insert(RetirementId(id), evidence);
         }
     }
 
     pub(crate) fn get(&self, id: &ResourceId) -> Option<&ConfirmedNotFound> {
-        self.0.iter().find(|evidence| evidence.target.id() == id)
+        let id = ResolvedResourceId::try_new(id.clone())?;
+        self.0.get(&RetirementId(id))
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -166,10 +186,7 @@ impl MissingStateRetirements {
     }
 
     pub(crate) fn ids(&self) -> impl Iterator<Item = ResolvedResourceId> + '_ {
-        self.0.iter().map(|evidence| {
-            ResolvedResourceId::try_new(evidence.target.id().clone())
-                .expect("persisted read target has a resolved identity")
-        })
+        self.0.keys().map(|id| id.0.clone())
     }
 
     /// Final orphan ownership selects live evidence after moves and expansion;
@@ -197,22 +214,15 @@ impl MissingStateRetirements {
         Self(
             self.0
                 .iter()
-                .filter(|evidence| {
+                .filter(|(_, evidence)| {
                     let target = evidence.target.id();
                     effects.iter().any(
                         |effect| matches!(effect, Effect::Remove { id } if id.as_inner() == target),
                     )
                 })
-                .cloned()
+                .map(|(id, evidence)| (id.clone(), evidence.clone()))
                 .collect(),
         )
-    }
-
-    pub(crate) fn apply_to(&self, state: &mut StateFile) -> Result<(), AppError> {
-        for evidence in &self.0 {
-            retire_confirmed_missing(state, evidence)?;
-        }
-        Ok(())
     }
 
     /// Use the command's existing locked writer before provider mutations, so
@@ -221,10 +231,11 @@ impl MissingStateRetirements {
         &self,
         state: &mut StateFile,
         writer: &MidRunStateWriter,
+        protected: impl Fn(&ResourceId) -> bool,
     ) -> Result<(), AppError> {
         let mut next = state.clone();
         let mut retired = Vec::new();
-        for evidence in &self.0 {
+        for evidence in self.0.values() {
             if retire_confirmed_missing(&mut next, evidence)? {
                 retired.push(evidence.target.id());
             }
@@ -234,12 +245,94 @@ impl MissingStateRetirements {
             *state = next;
             for id in retired {
                 println!(
-                    "Removed {} from state: resource no longer exists",
-                    id.human()
+                    "Removed {} from state: resource no longer exists{}",
+                    id.human(),
+                    if protected(id) {
+                        " (prevent_destroy row; nothing was deleted)"
+                    } else {
+                        ""
+                    },
                 );
             }
         }
         Ok(())
+    }
+}
+
+/// Required apply input shared by execution, pre-mutation persistence and all
+/// checkpoint/final rebuilds. A bare Remove effect never supplies authority.
+pub(crate) struct ApplyStateRemovals {
+    explicit: ResolvedRemovedClaims,
+    missing: MissingStateRetirements,
+}
+
+pub(crate) enum RemovalAuthority<'a> {
+    Explicit,
+    ConfirmedMissing(&'a ConfirmedNotFound),
+}
+
+impl ApplyStateRemovals {
+    pub(crate) fn new(explicit: ResolvedRemovedClaims, missing: MissingStateRetirements) -> Self {
+        Self { explicit, missing }
+    }
+
+    pub(crate) fn authority(
+        &self,
+        id: &ResolvedResourceId,
+    ) -> Result<RemovalAuthority<'_>, AppError> {
+        if self.explicit.ids().any(|claimed| claimed == id) {
+            return Ok(RemovalAuthority::Explicit);
+        }
+        self.missing.get(id.as_inner()).map(RemovalAuthority::ConfirmedMissing).ok_or_else(|| {
+            AppError::Validation(format!(
+                "Cannot remove {} from state without an explicit `removed` claim or live not-found evidence; create a new plan before applying",
+                id.human(),
+            ))
+        })
+    }
+
+    pub(crate) fn validate<S>(&self, effects: &[Effect<S>]) -> Result<(), AppError> {
+        for effect in effects {
+            if let Effect::Remove { id } = effect {
+                self.authority(id)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn apply_to<S>(
+        &self,
+        state: &mut StateFile,
+        effects: &[Effect<S>],
+    ) -> Result<(), AppError> {
+        for effect in effects {
+            if let Effect::Remove { id } = effect
+                && let RemovalAuthority::ConfirmedMissing(evidence) = self.authority(id)?
+            {
+                retire_confirmed_missing(state, evidence)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn persist(
+        &self,
+        state: Option<&mut StateFile>,
+        writer: &MidRunStateWriter,
+        cancel: &carina_core::shutdown::ShutdownToken,
+    ) -> Result<(), AppError> {
+        if self.missing.is_empty() {
+            return Ok(());
+        }
+        if cancel.phase() != carina_core::shutdown::ShutdownPhase::Running {
+            return Err(AppError::Interrupted);
+        }
+        let state = state.ok_or_else(|| {
+            AppError::Validation(
+                "Cannot retire a missing resource without persisted state".to_owned(),
+            )
+        })?;
+        self.missing.persist(state, writer, |_| false).await
     }
 }
 
@@ -263,7 +356,7 @@ pub(crate) fn format_missing_removal_reasons<S>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use carina_provider_mock::{ConfiguredBuiltinMock, MockBehavior, MockScope, ResourceSelector};
+    use carina_provider_mock::{ConfiguredBuiltinMock, MockBehavior, MockScope};
     use carina_state::{PreparedRows, ResolvedRemovedClaims, ResourceState};
 
     fn state() -> StateFile {
@@ -277,7 +370,13 @@ mod tests {
     }
 
     fn target(state: &StateFile) -> RefreshTarget {
-        let id = ResourceId::with_provider_identity("mock", "test.resource", "r", None);
+        let row = &state.resources()[0];
+        let id = ResourceId::with_provider_identity(
+            &row.provider,
+            &row.resource_type,
+            row.identity.clone(),
+            row.directives.provider_instance.clone(),
+        );
         PreparedRows::from_state(Some(state), &ResolvedRemovedClaims::resolve(&[], None))
             .refreshable
             .current(&id)
@@ -304,44 +403,93 @@ mod tests {
         assert!(read.not_found.is_none());
     }
 
+    #[test]
+    fn automatic_remove_without_live_evidence_is_rejected_before_execution() {
+        let mut state = state();
+        let before = serde_json::to_value(&state).unwrap();
+        let mut plan: carina_core::plan::Plan = carina_core::plan::Plan::new();
+        plan.add(Effect::Remove {
+            id: ResolvedResourceId::with_provider_identity("mock", "test.resource", "r", None),
+        });
+        let no_evidence = || {
+            ApplyStateRemovals::new(
+                ResolvedRemovedClaims::resolve(&[], None),
+                MissingStateRetirements::default(),
+            )
+        };
+        let error = crate::commands::shared::state_writeback::ApplyStateSaveInputs::new(
+            vec![],
+            plan.clone(),
+            carina_core::schema::SchemaRegistry::new(),
+            None,
+            no_evidence(),
+            &carina_core::provider::ProviderRouter::new(),
+        )
+        .err()
+        .expect("a bare Remove must fail apply setup");
+        assert!(
+            error
+                .to_string()
+                .contains("without an explicit `removed` claim or live not-found evidence")
+        );
+        assert!(
+            super::super::effect_execution::execute_state_only_effects(
+                crate::output_style::ColorMode::Plain,
+                plan.effects(),
+                &no_evidence(),
+            )
+            .is_err()
+        );
+        assert!(no_evidence().apply_to(&mut state, plan.effects()).is_err());
+        assert_eq!(serde_json::to_value(&state).unwrap(), before);
+    }
+
     #[tokio::test]
-    async fn missing_read_error_preserves_persisted_partial_markers() {
-        use carina_core::resource::{PartialReadMarker, PendingReRead};
-        for pending in [
-            PendingReRead::not_found(),
-            PendingReRead::read_failed("denied"),
+    async fn missing_retirements_are_ordered_by_routed_id_and_replace_evidence() {
+        let provider = provider(MockBehavior::default());
+        let mut missing = MissingStateRetirements::default();
+        for (identity, route, identifier) in [
+            ("r", Some("west"), "old-id"),
+            ("a", None, "a-id"),
+            ("r", None, "r-id"),
+            ("r", Some("east"), "east-id"),
+            ("r", Some("west"), "new-id"),
         ] {
-            let mut state = state();
-            let marker = PartialReadMarker::new(pending, ["computed".to_owned()].into()).unwrap();
-            let mut encoded = serde_json::to_value(&state).unwrap();
-            encoded["resources"][0]["current"]["partial_read"] =
-                serde_json::to_value(marker).unwrap();
-            state = carina_state::load_state_bytes(&serde_json::to_vec(&encoded).unwrap()).unwrap();
-            let before = serde_json::to_value(&state).unwrap();
-            let provider = provider(MockBehavior {
-                read_fail_for: Some(ResourceSelector::Any),
-                ..Default::default()
-            });
-            assert!(
+            let mut state = StateFile::new();
+            let mut row =
+                ResourceState::try_applied("test.resource", identity, "mock", identifier).unwrap();
+            row.directives.provider_instance = route.map(str::to_owned);
+            state.upsert_resource(row).unwrap();
+            missing.record(
                 read_managed_observation(
                     &provider,
                     &target(&state),
                     Some(&state),
-                    ManagedReadPolicy::Retry
+                    ManagedReadPolicy::Retry,
                 )
                 .await
-                .is_err()
+                .unwrap()
+                .not_found,
             );
-            let missing = MissingStateRetirements::default();
-            let mut plan: carina_core::plan::Plan = carina_core::plan::Plan::new();
-            let id = ResolvedResourceId::with_provider_identity("mock", "test.resource", "r", None);
-            // Persisted not-found/read-failed markers cannot supply a Remove.
-            assert!(missing.get(id.as_inner()).is_none());
-            plan.add(Effect::Remove { id });
-            assert!(missing.for_effects(plan.effects()).is_empty());
-            missing.apply_to(&mut state).unwrap();
-            assert_eq!(serde_json::to_value(&state).unwrap(), before);
         }
+        assert_eq!(
+            missing
+                .ids()
+                .map(|id| (id.identity_str().to_owned(), id.provider_instance.clone()))
+                .collect::<Vec<_>>(),
+            vec![
+                ("a".into(), None),
+                ("r".into(), None),
+                ("r".into(), Some("east".into())),
+                ("r".into(), Some("west".into()))
+            ],
+        );
+        let west =
+            ResourceId::with_provider_identity("mock", "test.resource", "r", Some("west".into()));
+        assert_eq!(
+            missing.get(&west).unwrap().target.identifier().as_str(),
+            "new-id"
+        );
     }
 
     #[tokio::test]
@@ -449,8 +597,8 @@ mod tests {
             plan,
             carina_core::schema::SchemaRegistry::new(),
             None,
-        )
-        .with_missing_retirements(missing);
+            ApplyStateRemovals::new(ResolvedRemovedClaims::resolve(&[], None), missing),
+        );
         let result = carina_core::executor::ExecutionResult::empty();
         let checkpoint = inputs.build_state(state.clone(), &result).unwrap();
         let final_state = inputs.build_state(state, &result).unwrap();

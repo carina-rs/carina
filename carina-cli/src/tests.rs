@@ -258,6 +258,10 @@ fn final_state_save_inputs(sorted_resources: &[ResolvedResource]) -> Arc<ApplySt
         Plan::new(),
         SchemaRegistry::new(),
         None,
+        crate::commands::shared::managed_refresh::ApplyStateRemovals::new(
+            carina_state::ResolvedRemovedClaims::resolve(&[], None),
+            crate::commands::shared::managed_refresh::MissingStateRetirements::default(),
+        ),
     ))
 }
 

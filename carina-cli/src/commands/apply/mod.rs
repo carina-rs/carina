@@ -54,9 +54,7 @@ use crate::commands::plan::{
     PlanFileDecodeError, ReloadedPlanFile, ResolvedProviderInputs, SavedDataSourceValue,
     load_and_resolve_provider_configs,
 };
-use crate::commands::shared::effect_execution::{
-    execute_import_effects, execute_state_only_effects,
-};
+use crate::commands::shared::effect_execution::execute_import_effects;
 use crate::commands::shared::finalize::{
     FinalizationContext, LockCommandOutcome, StatePersistence, finalize_after_execute,
     finish_lock_command,
@@ -69,7 +67,7 @@ use crate::commands::shared::lock_heartbeat::{
     UnlockedStateLock, with_lock_heartbeat,
 };
 use crate::commands::shared::managed_refresh::{
-    ManagedRefreshRead, MissingStateRetirements, format_missing_removal_reasons,
+    ApplyStateRemovals, ManagedRefreshRead, MissingStateRetirements, format_missing_removal_reasons,
 };
 use crate::commands::shared::observer::CliObserver;
 use crate::commands::shared::progress::{
@@ -2440,7 +2438,10 @@ async fn run_apply_locked_owned(
             // `ProviderNormalizer`; the same object is passed in both positions
             // so apply re-normalizes with exactly the plan-time normalizer
             // (carina#3060). They must stay the same object.
-            let missing_retirements = missing_retirements.for_effects(execution_plan.effects());
+            let removals = ApplyStateRemovals::new(
+                resolved_state_block_targets.removed_from.clone(),
+                missing_retirements.for_effects(execution_plan.effects()),
+            );
             let observer = observer_factory(color_mode, execution_plan, project_display);
             let provider = Arc::new(provider);
             let state_save_inputs = Arc::new(
@@ -2449,26 +2450,21 @@ async fn run_apply_locked_owned(
                     execution_plan.plan().clone().into_unadmitted(),
                     ctx.schemas().clone(),
                     None,
+                    removals,
                     provider.as_ref(),
                 )?
                 .with_reference_evidence(Some(plan.references().clone()))
                 .with_final_desired(final_desired)
-                .with_name_override_cleanup(name_override_cleanup)
-                .with_missing_retirements(missing_retirements.clone()),
+                .with_name_override_cleanup(name_override_cleanup),
             );
-            if !missing_retirements.is_empty() {
-                if cancel.phase() != carina_core::shutdown::ShutdownPhase::Running {
-                    return Err(AppError::Interrupted);
-                }
-                missing_retirements
-                    .persist(
-                        state_file
-                            .as_mut()
-                            .expect("live retirement came from persisted state"),
-                        &mid_run_writer,
-                    )
-                    .await?;
-            }
+            let state_only_success_count = state_save_inputs
+                .execute_state_only_effects(
+                    color_mode,
+                    state_file.as_mut(),
+                    &mid_run_writer,
+                    &cancel,
+                )
+                .await?;
             let saver = start_apply_state_saver(
                 state_file.into_file(),
                 mid_run_writer,
@@ -2478,11 +2474,6 @@ async fn run_apply_locked_owned(
             let checkpoint_sink = ExecutionCheckpointSink::new(move |snapshot| {
                 publisher.send_replace(Some(snapshot));
             });
-            // Remove, Move, and keyed-list release need no provider call.
-            // Report them now; every checkpoint's state writeback materializes
-            // them from the plan.
-            let state_only_success_count =
-                execute_state_only_effects(color_mode, execution_plan, &missing_retirements);
             let outcome = execute_effects_with_observer(
                 plan.checked(),
                 &pre_resolve_compositions,
@@ -3678,7 +3669,7 @@ async fn run_apply_from_plan_locked_owned(
 
             let validated_plan = validated_plan.verify_provider_instances(provider, apply_target)?;
             let wiring = validated_plan.context();
-            let missing_retirements = validated_plan.confirm_missing_retirements(state_file.as_ref()).await?;
+            let removals = validated_plan.confirm_state_removals(state_file.as_ref()).await?;
 
             // Drift detection: re-read actual infrastructure state and compare against planned states
             println!(
@@ -4013,28 +4004,21 @@ async fn run_apply_from_plan_locked_owned(
                 plan.plan().clone().into_unadmitted(),
                 wiring.schemas().clone(),
                 Some(rehydrated_plan_file.planned_secret_hashes().clone()),
+                removals,
                 provider.as_ref(),
-            )?.with_name_override_cleanup(name_override_cleanup)
-                .with_missing_retirements(missing_retirements.clone()));
-            if !missing_retirements.is_empty() {
-                if cancel.phase() != carina_core::shutdown::ShutdownPhase::Running {
-                    return Err(AppError::Interrupted);
-                }
-                missing_retirements.persist(
-                    state_file.as_mut().expect("saved retirement came from persisted state"),
-                    &mid_run_writer,
-                ).await?;
-            }
+            )?.with_name_override_cleanup(name_override_cleanup));
+            let state_only_success_count = state_save_inputs.execute_state_only_effects(
+                color_mode,
+                state_file.as_mut(),
+                &mid_run_writer,
+                &cancel,
+            ).await?;
             let saver =
                 start_apply_state_saver(state_file, mid_run_writer, Arc::clone(&state_save_inputs));
             let publisher = saver.publisher();
             let checkpoint_sink = ExecutionCheckpointSink::new(move |snapshot| {
                 publisher.send_replace(Some(snapshot));
             });
-            // Remove, Move, and keyed-list release need no provider call.
-            // Report them now; every checkpoint's state writeback materializes
-            // them from the plan.
-            let state_only_success_count = execute_state_only_effects(color_mode, plan, &missing_retirements);
             let outcome = execute_rehydrated_saved_plan(
                 &checked_plan_file,
                 plan_compositions,

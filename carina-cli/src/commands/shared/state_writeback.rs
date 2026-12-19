@@ -19,9 +19,8 @@ use carina_core::plan::{Plan, ReplaceDisplayInfo, ReplacementPreviousAttributesF
 #[cfg(test)]
 use carina_core::provider::SentRecord;
 use carina_core::provider::{
-    AppliedIdentifier, ComparisonResolutionError, HostIdentifiedCreate, InFlightCreate,
-    InFlightPersistence, PersistedAttributes, ProviderRouter, ResolvedComparisonTable,
-    UnknownCreateOutcome,
+    AppliedIdentifier, HostIdentifiedCreate, InFlightCreate, InFlightPersistence,
+    PersistedAttributes, ProviderRouter, ResolvedComparisonTable, UnknownCreateOutcome,
 };
 use carina_core::resource::{
     AbsoluteBindingAddress, Current, ModuleSource, PersistedDirectiveFieldChange,
@@ -42,6 +41,7 @@ use serde::{Deserialize, Serialize};
 use crate::commands::plan::{LoadedUpstreamBindings, MovedOrigins};
 use crate::commands::shared::incremental_state_saver::FinalStateBase;
 use crate::commands::shared::lock_heartbeat::StateLockRef;
+use crate::commands::shared::managed_refresh::{ApplyStateRemovals, RemovalAuthority};
 use crate::error::AppError;
 
 #[cfg(test)]
@@ -389,7 +389,7 @@ pub(crate) struct ApplyStateSaveInputs<S = ModuleSource> {
     references: Option<carina_core::references::ResolvedReferences>,
     final_desired: Option<crate::wiring::ReleaseWitness>,
     name_override_cleanup: carina_core::name_override::NameOverrideCleanup,
-    missing_retirements: super::managed_refresh::MissingStateRetirements,
+    removals: ApplyStateRemovals,
 }
 
 impl<S: Clone> ApplyStateSaveInputs<S> {
@@ -398,8 +398,10 @@ impl<S: Clone> ApplyStateSaveInputs<S> {
         plan: Plan<S>,
         schemas: SchemaRegistry,
         planned_secret_hashes: Option<HashMap<ResourceId, PersistedAttributes>>,
+        removals: ApplyStateRemovals,
         provider: &ProviderRouter,
-    ) -> Result<Self, ComparisonResolutionError> {
+    ) -> Result<Self, AppError> {
+        removals.validate(plan.effects())?;
         let comparison_ids = writeback_comparison_ids(&sorted_resources, &plan);
         let comparisons = provider.resolve_comparisons(&schemas, comparison_ids)?;
         Ok(Self {
@@ -411,7 +413,7 @@ impl<S: Clone> ApplyStateSaveInputs<S> {
             references: None,
             final_desired: None,
             name_override_cleanup: Default::default(),
-            missing_retirements: Default::default(),
+            removals,
         })
     }
 
@@ -436,17 +438,6 @@ impl<S: Clone> ApplyStateSaveInputs<S> {
         self
     }
 
-    pub(crate) fn with_missing_retirements(
-        mut self,
-        missing: super::managed_refresh::MissingStateRetirements,
-    ) -> Self {
-        // Automatic removals use live evidence exclusively. Keep them out of
-        // the ordinary explicit-Remove cleanup path in every state rebuild.
-        self.plan.retain(|effect| !matches!(effect, Effect::Remove { id } if missing.get(id.as_inner()).is_some()));
-        self.missing_retirements = missing;
-        self
-    }
-
     pub(crate) fn sorted_resources(&self) -> &[ResolvedResource<S>] {
         &self.sorted_resources
     }
@@ -455,12 +446,30 @@ impl<S: Clone> ApplyStateSaveInputs<S> {
         &self.schemas
     }
 
+    /// The same required removal authority drives persistence, reporting and
+    /// subsequent state rebuilds; callers cannot supply separate collections.
+    pub(crate) async fn execute_state_only_effects(
+        &self,
+        color_mode: crate::output_style::ColorMode,
+        state: Option<&mut StateFile>,
+        writer: &super::incremental_state_saver::MidRunStateWriter,
+        cancel: &carina_core::shutdown::ShutdownToken,
+    ) -> Result<usize, AppError> {
+        self.removals.persist(state, writer, cancel).await?;
+        super::effect_execution::execute_state_only_effects(
+            color_mode,
+            self.plan.effects(),
+            &self.removals,
+        )
+    }
+
     #[cfg(test)]
     pub(crate) fn new_for_test(
         sorted_resources: Vec<ResolvedResource<S>>,
         plan: Plan<S>,
         schemas: SchemaRegistry,
         planned_secret_hashes: Option<HashMap<ResourceId, PersistedAttributes>>,
+        removals: ApplyStateRemovals,
     ) -> Self {
         let comparison_ids = writeback_comparison_ids(&sorted_resources, &plan);
         let (schemas, provider) =
@@ -470,6 +479,7 @@ impl<S: Clone> ApplyStateSaveInputs<S> {
             plan,
             schemas,
             planned_secret_hashes,
+            removals,
             &provider,
         )
         .expect("test state-save inputs must resolve every comparison")
@@ -481,7 +491,6 @@ impl<S: Clone> ApplyStateSaveInputs<S> {
         result: &ExecutionResult<S>,
     ) -> Result<StateFile, AppError> {
         state.apply_name_override_cleanup(&self.name_override_cleanup);
-        self.missing_retirements.apply_to(&mut state)?;
         let mut state = build_state_after_apply_with_comparisons(
             ApplyStateSave {
                 state_file: state,
@@ -499,6 +508,7 @@ impl<S: Clone> ApplyStateSaveInputs<S> {
             self.references.as_ref(),
             &result.replacement_writeback,
             self.final_desired.as_ref(),
+            &self.removals,
         )?;
         state.apply_name_override_cleanup(&self.name_override_cleanup);
         Ok(state)
@@ -1606,13 +1616,15 @@ struct DecomposeInput<'a, 's, S = ModuleSource> {
 #[cfg(test)]
 fn decompose<'a, S>(input: DecomposeInput<'a, '_, S>) -> Result<WritebackPlan<'a, S>, AppError> {
     let moved_origins = MovedOrigins::from_plan(input.plan);
-    decompose_with_moved_origins(input, &moved_origins, &[])
+    let removals = explicit_removals_for_test(input.plan);
+    decompose_with_moved_origins(input, &moved_origins, &[], &removals)
 }
 
 fn decompose_with_moved_origins<'a, S>(
     input: DecomposeInput<'a, '_, S>,
     moved_origins: &MovedOrigins,
     runtime_replacements: &'a [carina_core::replacement::ReplacementWriteback],
+    removals: &ApplyStateRemovals,
 ) -> Result<WritebackPlan<'a, S>, AppError> {
     let state_file = input.state_file;
     let sorted_resources = input.sorted_resources;
@@ -1803,6 +1815,12 @@ fn decompose_with_moved_origins<'a, S>(
 
         if let Effect::Move { from, .. } = effect {
             wb.add_moved_from_row(from.clone())?;
+        } else if let Effect::Remove { id } = effect {
+            match removals.authority(id)? {
+                RemovalAuthority::Explicit => wb.add_cleanup(id.clone())?,
+                // The shared retirement function already handled this row.
+                RemovalAuthority::ConfirmedMissing(_) => {}
+            }
         } else {
             for id in effect.writeback_cleanup_ids(successfully_deleted) {
                 wb.add_cleanup(id)?;
@@ -1813,6 +1831,14 @@ fn decompose_with_moved_origins<'a, S>(
     plan_displaced_identifier_deposes(&mut wb, &input, moved_origins)?;
 
     Ok(wb)
+}
+
+#[cfg(test)]
+fn explicit_removals_for_test<S>(plan: &Plan<S>) -> ApplyStateRemovals {
+    ApplyStateRemovals::new(
+        carina_state::ResolvedRemovedClaims::from_effects(plan.effects()),
+        super::managed_refresh::MissingStateRetirements::default(),
+    )
 }
 
 #[cfg(test)]
@@ -1864,6 +1890,7 @@ pub(crate) fn build_state_after_apply<S: Clone>(
         None,
         &[],
         None,
+        &explicit_removals_for_test(plan),
     )
 }
 
@@ -1874,6 +1901,7 @@ fn build_state_after_apply_with_comparisons<S: Clone>(
     references: Option<&carina_core::references::ResolvedReferences>,
     runtime_replacements: &[carina_core::replacement::ReplacementWriteback],
     final_desired: Option<&crate::wiring::ReleaseWitness>,
+    removals: &ApplyStateRemovals,
 ) -> Result<StateFile, AppError> {
     let ApplyStateSave {
         state_file,
@@ -1887,6 +1915,7 @@ fn build_state_after_apply_with_comparisons<S: Clone>(
         schemas,
     } = save;
     let mut state = state_file;
+    removals.apply_to(&mut state, plan.effects())?;
     let moved_origins = MovedOrigins::from_plan(plan);
 
     let writeback = decompose_with_moved_origins(
@@ -1903,6 +1932,7 @@ fn build_state_after_apply_with_comparisons<S: Clone>(
         },
         &moved_origins,
         runtime_replacements,
+        removals,
     )?;
     for (id, planned) in &writeback.upserts {
         let resource = planned.resource;
@@ -2676,11 +2706,14 @@ mod apply_state_save_tests {
             )),
         );
 
+        let plan = Plan::new();
+        let removals = explicit_removals_for_test(&plan);
         let result = ApplyStateSaveInputs::new(
             vec![resource],
-            Plan::new(),
+            plan,
             SchemaRegistry::new(),
             None,
+            removals,
             &provider,
         );
         let Err(error) = result else {
@@ -2688,9 +2721,9 @@ mod apply_state_save_tests {
         };
         assert!(matches!(
             error,
-            carina_core::provider::ComparisonResolutionError::MissingResourceSchema {
+            AppError::ComparisonResolution(carina_core::provider::ComparisonResolutionError::MissingResourceSchema {
                 id: actual
-            } if actual == id
+            }) if actual == id
         ));
     }
 
@@ -2811,8 +2844,10 @@ mod apply_state_save_tests {
             )
             .await
             .unwrap();
+        let plan = Plan::new();
+        let removals = explicit_removals_for_test(&plan);
         let inputs =
-            ApplyStateSaveInputs::new(vec![resource], Plan::new(), schemas, None, &provider)
+            ApplyStateSaveInputs::new(vec![resource], plan, schemas, None, removals, &provider)
                 .unwrap()
                 .with_reference_evidence(Some(references));
         let mut result = ExecutionResult::empty();
@@ -2863,8 +2898,14 @@ mod apply_state_save_tests {
             None,
         );
 
-        let inputs =
-            ApplyStateSaveInputs::new_for_test(Vec::new(), plan, SchemaRegistry::new(), None);
+        let removals = explicit_removals_for_test(&plan);
+        let inputs = ApplyStateSaveInputs::new_for_test(
+            Vec::new(),
+            plan,
+            SchemaRegistry::new(),
+            None,
+            removals,
+        );
         let comparison = inputs
             .comparisons
             .comparison_for(&runtime_id)
@@ -5434,11 +5475,14 @@ mod apply_state_save_tests {
         )
         .unwrap();
         let resources = vec![resolved(resource)];
+        let plan = Plan::new();
+        let removals = explicit_removals_for_test(&plan);
         let inputs = ApplyStateSaveInputs::new_for_test(
             resources.clone(),
-            Plan::new(),
+            plan,
             SchemaRegistry::new(),
             None,
+            removals,
         )
         .with_name_override_cleanup(cleanup);
         let mut result = ExecutionResult::empty();
@@ -8260,6 +8304,8 @@ mod apply_state_save_tests {
                 .validate()
                 .unwrap(),
         );
+        let plan = Plan::new();
+        let removals = explicit_removals_for_test(&plan);
         let inputs = ApplyStateSaveInputs::new_for_test(
             vec![resolved(Resource::with_provider(
                 "mock",
@@ -8267,9 +8313,10 @@ mod apply_state_save_tests {
                 "template",
                 None,
             ))],
-            Plan::new(),
+            plan,
             schemas.clone(),
             None,
+            removals,
         );
         let mut result = ExecutionResult::empty();
         result.runtime_synthesized_resources.push(resource);

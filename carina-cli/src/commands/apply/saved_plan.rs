@@ -1040,14 +1040,16 @@ pub(super) struct InitializedDesiredPlan {
 impl InitializedDesiredPlan {
     /// A saved absent snapshot records removal intent, never read authority.
     /// Rebuild each target exclusively from the state loaded under the lock.
-    pub(super) async fn confirm_missing_retirements(
+    pub(super) async fn confirm_state_removals(
         &self,
         state_file: Option<&StateFile>,
-    ) -> Result<crate::commands::shared::managed_refresh::MissingStateRetirements, AppError> {
+    ) -> Result<crate::commands::shared::managed_refresh::ApplyStateRemovals, AppError> {
         use crate::commands::shared::managed_refresh::{
-            ManagedReadPolicy, MissingStateRetirements, read_managed_observation,
+            ApplyStateRemovals, ManagedReadPolicy, MissingStateRetirements,
+            read_managed_observation,
         };
         let mut missing = MissingStateRetirements::default();
+        let mut explicit_effects = Vec::new();
         let rows = carina_state::PreparedRows::from_state(
             state_file,
             &carina_state::ResolvedRemovedClaims::resolve(&[], None),
@@ -1065,6 +1067,9 @@ impl InitializedDesiredPlan {
                 saved_id == id.as_inner() && matches!(current.as_ref(), Current::Absent(_))
             });
             if !automatic {
+                // Explicit removed blocks have no absent refresh snapshot;
+                // their recorded Remove remains providerless, as on main.
+                explicit_effects.push(effect.clone());
                 continue;
             }
             if self
@@ -1105,7 +1110,10 @@ impl InitializedDesiredPlan {
             )))?;
             missing.record(Some(evidence));
         }
-        Ok(missing)
+        Ok(ApplyStateRemovals::new(
+            carina_state::ResolvedRemovedClaims::from_effects(&explicit_effects),
+            missing,
+        ))
     }
 
     pub(super) fn observation_plan(&self) -> &carina_core::plan::Plan<SavedModuleSource> {

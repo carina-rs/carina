@@ -306,6 +306,7 @@ struct DestroyExecuted {
     state_base: FinalStateBase,
     destroyed_instances: Vec<DestroyedInstance>,
     success_count: usize,
+    removed_count: usize,
     failures: FailureSink,
     skip_count: usize,
     unknown_count: usize,
@@ -925,8 +926,6 @@ validated_config.provider_plan())
         )?
     );
 
-    print!("{}", format_missing_removal_reasons(destroy_plan.effects(), &managed_current));
-
     // Show prevent_destroy resources
     if !prevent_destroy_resources.is_empty() {
         println!();
@@ -968,16 +967,21 @@ validated_config.provider_plan())
         delete_effects.len(),
         prevent_destroy_resources.len(),
     );
-    if counts.guarded > 0 {
-        println!(
-            "Plan: {} to destroy, {} protected.",
-            counts.to_destroy.to_string().red(color_mode),
-            counts.guarded.to_string().yellow(color_mode)
-        );
-    } else {
-        println!("Plan: {} to destroy.", counts.to_destroy.to_string().red(color_mode));
+    let removed_count = prepared_rows.removed.ids().count() + missing_retirements.ids().count();
+    let mut summary = format!("Plan: {} to destroy", counts.to_destroy.to_string().red(color_mode));
+    if removed_count > 0 {
+        summary.push_str(&format!(", {} to remove from state", removed_count.to_string().yellow(color_mode)));
     }
+    if counts.guarded > 0 {
+        summary.push_str(&format!(", {} protected", counts.guarded.to_string().yellow(color_mode)));
+    }
+    println!("{summary}.");
     println!();
+    let missing_removal_reasons = format_missing_removal_reasons(destroy_plan.effects(), &managed_current);
+    if !missing_removal_reasons.is_empty() {
+        print!("{missing_removal_reasons}");
+        println!();
+    }
 
     // If there are prevent_destroy resources, refuse to proceed
     if !prevent_destroy_resources.is_empty() {
@@ -1047,6 +1051,9 @@ validated_config.provider_plan())
         missing_retirements.persist(
             state_file.as_mut().expect("retirement came from persisted state"),
             &mid_run_writer,
+            |id| all_resources.iter().find(|resource| &resource.id == id).is_some_and(|resource| {
+                ctx.schemas().resolve_directives(id, SchemaKind::Resource, &resource.directives).prevent_destroy_source().is_some()
+            }),
         ).await?;
     }
 
@@ -1479,6 +1486,7 @@ validated_config.provider_plan())
         state_base,
         destroyed_instances,
         success_count,
+        removed_count,
         failures,
         skip_count,
         unknown_count,
@@ -1507,6 +1515,7 @@ validated_config.provider_plan())
                     state_base,
                     destroyed_instances,
                     success_count,
+                    removed_count,
                     failures,
                     skip_count,
                     unknown_count,
@@ -1570,11 +1579,19 @@ validated_config.provider_plan())
 
                 println!();
                 if failure_count == 0 && skip_count == 0 && unknown_count == 0 {
+                    let removed_summary = if removed_count > 0 {
+                        format!(", {removed_count} removed from state")
+                    } else {
+                        String::new()
+                    };
                     println!(
                         "{}",
-                        format!("Destroy complete! {} resources destroyed.", success_count)
-                            .green(color_mode)
-                            .bold(color_mode)
+                        format!(
+                            "Destroy complete! {} resources destroyed{removed_summary}.",
+                            success_count
+                        )
+                        .green(color_mode)
+                        .bold(color_mode)
                     );
                     Ok(())
                 } else {

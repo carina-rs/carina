@@ -187,13 +187,17 @@ fn format_state_only_effect_line<S>(
 /// state; this function only emits their user-facing output.
 pub(crate) fn execute_state_only_effects<S>(
     color_mode: crate::output_style::ColorMode,
-    plan: &carina_core::plan::AdmittedPlan<S>,
-    missing: &super::managed_refresh::MissingStateRetirements,
-) -> usize {
+    effects: &[Effect<S>],
+    removals: &super::managed_refresh::ApplyStateRemovals,
+) -> Result<usize, crate::error::AppError> {
+    removals.validate(effects)?;
     let mut completed = 0;
-    for effect in plan.effects().iter() {
+    for effect in effects {
         if let Effect::Remove { id } = effect
-            && missing.get(id.as_inner()).is_some()
+            && matches!(
+                removals.authority(id)?,
+                super::managed_refresh::RemovalAuthority::ConfirmedMissing(_)
+            )
         {
             completed += 1;
             continue;
@@ -203,7 +207,7 @@ pub(crate) fn execute_state_only_effects<S>(
             completed += 1;
         }
     }
-    completed
+    Ok(completed)
 }
 
 #[cfg(test)]
