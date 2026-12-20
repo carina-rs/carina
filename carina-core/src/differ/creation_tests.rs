@@ -54,7 +54,8 @@ fn checked(
 ) -> Result<InputCheckedPlan, crate::input_rules::InputAdmissionFailure> {
     PendingCascadePlan {
         registry: schemas(),
-        plan,
+        plan: PendingWaitPlan::for_test(plan),
+        provider: ProviderRouter::new(),
         deferred: ResolvedDeferredCreateTargets::default(),
     }
     .finish(std::iter::empty(), |_| {})
@@ -391,7 +392,8 @@ fn creation_admission_required_absence_stays_pending() {
     plan.add(Effect::Create(resource(None)));
     let plan = PendingCascadePlan {
         registry: schemas.clone(),
-        plan,
+        plan: PendingWaitPlan::for_test(plan),
+        provider: ProviderRouter::new(),
         deferred: ResolvedDeferredCreateTargets::default(),
     }
     .finish(std::iter::empty(), |_| {})
@@ -476,7 +478,8 @@ fn creation_admission_collects_all_diagnostics_in_stable_resource_path_code_orde
         }
         PendingCascadePlan {
             registry: schemas.clone(),
-            plan,
+            plan: PendingWaitPlan::for_test(plan),
+            provider: ProviderRouter::new(),
             deferred: Default::default(),
         }
         .finish(std::iter::empty(), |_| {})
@@ -527,7 +530,8 @@ fn creation_admission_nested_absence_unknown_and_secret_values_remain_distinct()
         ));
         PendingCascadePlan {
             registry: schemas.clone(),
-            plan,
+            plan: PendingWaitPlan::for_test(plan),
+            provider: ProviderRouter::new(),
             deferred: Default::default(),
         }
         .finish(std::iter::empty(), |_| {})
@@ -781,7 +785,8 @@ fn input_scope_classification_table_covers_every_effect_variant() {
                 .unwrap_or_default();
             let finalized = PendingCascadePlan {
                 registry: schemas.clone(),
-                plan,
+                plan: PendingWaitPlan::for_test(plan),
+                provider: ProviderRouter::new(),
                 deferred: Default::default(),
             }
             .finish(std::iter::empty(), |_| {});
@@ -798,7 +803,8 @@ fn input_scope_classification_table_covers_every_effect_variant() {
         for cbd in [false, true] {
             let finalized = PendingCascadePlan {
                 registry: schemas.clone(),
-                plan: replacement(cbd, resource.clone()),
+                plan: PendingWaitPlan::for_test(replacement(cbd, resource.clone())),
+                provider: ProviderRouter::new(),
                 deferred: Default::default(),
             }
             .finish(std::iter::empty(), |_| {});
@@ -904,7 +910,8 @@ fn creation_admission_does_not_duplicate_existing_replacement_error() {
     plan.add_delete(delete(&create));
     plan.add(Effect::Create(create));
     let finalized = PendingCascadePlan {
-        plan,
+        plan: PendingWaitPlan::for_test(plan),
+        provider: ProviderRouter::new(),
         deferred: Default::default(),
         registry: registry.clone(),
     }

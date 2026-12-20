@@ -203,7 +203,9 @@ fn unbound_gate_read_barrier_promotes_parent_before_execution() {
     let (plan, parent) = read_gate_plan(false, EffectGeneration::Current);
     let admitted = plan.admit(&schemas(true)).unwrap();
     let (expanded, _, _) = admitted.admitted_effects().expand_deferred_replacements();
-    let graph = expanded.dependency_analysis(std::iter::empty()).unwrap();
+    let graph = expanded
+        .dependency_analysis_for_test(std::iter::empty())
+        .unwrap();
     assert!(
         graph.deps_of(1).unwrap().contains(&0),
         "the parent must be create-first before any execution barrier is installed"
@@ -244,7 +246,9 @@ fn gate_read_barriers_survive_known_child_projection_and_saved_plan_loading() {
                 .admit(&schemas(true))
                 .unwrap();
             let scheduled = admitted.admitted_effects();
-            let graph = scheduled.dependency_analysis(std::iter::empty()).unwrap();
+            let graph = scheduled
+                .dependency_analysis_for_test(std::iter::empty())
+                .unwrap();
             assert!(
                 graph.deps_of(1).unwrap().contains(&0),
                 "the parent must be promoted even when the child's Create was projected before admission"
@@ -391,7 +395,7 @@ fn admission_uses_the_scheduler_relaxation_before_promoting() {
         .expect("a disjoint Update edge must not demand a Conflicting create-first replacement");
     let graph = admitted
         .admitted_effects()
-        .dependency_analysis(std::iter::empty())
+        .dependency_analysis_for_test(std::iter::empty())
         .unwrap();
     assert!(graph.deps_of(1).unwrap().contains(&0));
     assert!(!graph.deps_of(2).unwrap().contains(&3));
@@ -473,7 +477,9 @@ fn identified_continuation_diagram_matches_scheduled_cleanup() {
             HashMap::new()
         };
         let scheduled = admitted.schedule(&current);
-        let graph = scheduled.dependency_analysis(std::iter::empty()).unwrap();
+        let graph = scheduled
+            .dependency_analysis_for_test(std::iter::empty())
+            .unwrap();
         let primary = |effect_index| PlanSchedulerEndpoint {
             effect_index,
             phase: PlanSchedulerPhase::Primary,
@@ -485,7 +491,11 @@ fn identified_continuation_diagram_matches_scheduled_cleanup() {
         };
         assert!(graph.deps_of(after).unwrap().contains(&before));
         assert!(!graph.deps_of(before).unwrap().contains(&after));
-        let diagram = build_plan_scheduler_dependency_edges(&scheduled, &HashMap::new());
+        let diagram = build_plan_scheduler_dependency_edges(
+            &scheduled,
+            &HashMap::new(),
+            &crate::effect::deps::ApplyGraphInputs::before_reads(),
+        );
         assert_eq!(
             diagram,
             BTreeSet::from([(primary(before), primary(after))]),

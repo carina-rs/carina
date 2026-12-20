@@ -154,6 +154,7 @@ struct ActionCounts {
 #[derive(Clone)]
 pub struct ClassifiedPlan<S = ModuleSource, V: PlanValueKind = NoPlaceholder> {
     execution: Arc<AdmittedPlan<S, V>>,
+    apply_inputs: crate::effect::deps::ApplyGraphInputs,
     plan: Plan<S, V>,
     actions: PlanActions<S, V>,
     reads: Vec<PlanRead<S, V>>,
@@ -209,33 +210,30 @@ impl<S: Clone, V: PlanValueKind> ClassifiedPlan<S, V> {
                             "duplicate data-source read effect",
                         ));
                     }
-                    let value = outcomes.remove(&source.id).ok_or_else(|| {
+                    outcomes.remove(&source.id).ok_or_else(|| {
                         HostError::invalid_input("read effect has no data-source outcome")
                     })?;
-                    match value {
-                        ExecutableDataSourceValue::Read(_state) => {
-                            let observation = historical
-                                .read(&source.id)
-                                .ok_or_else(|| {
-                                    HostError::invalid_input(
-                                        "completed read has no protected observation",
-                                    )
-                                })?
-                                .clone();
-                            reads.push(PlanRead {
-                                index,
-                                source,
-                                observation,
-                            });
-                        }
-                        ExecutableDataSourceValue::DeferredToApply(_inputs) => {
-                            actions.insert(
-                                index,
-                                PlanAction::DeferredRead {
-                                    resource: DeferredRead::new(source),
-                                },
-                            );
-                        }
+                    if values.apply_graph_inputs().read_runs_at_apply(&source.id) {
+                        actions.insert(
+                            index,
+                            PlanAction::DeferredRead {
+                                resource: DeferredRead::new(source),
+                            },
+                        );
+                    } else {
+                        let observation = historical
+                            .read(&source.id)
+                            .ok_or_else(|| {
+                                HostError::invalid_input(
+                                    "completed read has no protected observation",
+                                )
+                            })?
+                            .clone();
+                        reads.push(PlanRead {
+                            index,
+                            source,
+                            observation,
+                        });
                     }
                 }
             }
@@ -247,6 +245,7 @@ impl<S: Clone, V: PlanValueKind> ClassifiedPlan<S, V> {
         }
         Ok(Self {
             execution: Arc::new(plan.clone()),
+            apply_inputs: values.apply_graph_inputs().clone(),
             plan: protected,
             actions: PlanActions(actions),
             reads,
@@ -344,6 +343,7 @@ impl<S: Clone, V: PlanValueKind> ClassifiedPlan<S, V> {
             .collect();
         Self {
             execution,
+            apply_inputs: crate::effect::deps::ApplyGraphInputs::before_reads(),
             plan: plan.clone(),
             actions: PlanActions(actions),
             reads: Vec::new(),
@@ -534,9 +534,11 @@ impl ClassifiedSchedule<'_> {
         crate::executor::PlanSchedulerEndpoint,
     )> {
         let mut successors = BTreeMap::<_, Vec<_>>::new();
-        for (from, to) in
-            crate::executor::build_plan_scheduler_dependency_edges(&self.scheduled, unresolved)
-        {
+        for (from, to) in crate::executor::build_plan_scheduler_dependency_edges(
+            &self.scheduled,
+            unresolved,
+            &self.plan.apply_inputs,
+        ) {
             successors.entry(from).or_default().push(to);
         }
         let mut edges = std::collections::BTreeSet::new();

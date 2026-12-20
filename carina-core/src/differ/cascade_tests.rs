@@ -1234,7 +1234,7 @@ fn binding_spelling_collision_does_not_link_apply_dag_to_anonymous_replace() {
         .collect();
     let analysis = fixture
         .plan
-        .dependency_analysis(unresolved.keys())
+        .dependency_analysis_for_test(unresolved.keys())
         .expect("fixture dependency graph is valid");
 
     assert!(
@@ -1374,7 +1374,7 @@ fn deferred_for_dependent_promotes_replaced_producer_to_cbd_and_avoids_cycle() {
         crate::executor::UnresolvedResource::from_pre_resolve(unresolved_vpc),
     )]);
     let deps = plan
-        .dependency_analysis(unresolved_resources.keys())
+        .dependency_analysis_for_test(unresolved_resources.keys())
         .expect("all scheduler dependencies must resolve")
         .into_deps_of();
     let mut remaining = deps;
@@ -1619,7 +1619,7 @@ fn assert_deferred_create_cbd_is_acyclic(plan: &Plan, producer: &ResourceId) {
             .any(|effect| matches!(effect, Effect::DeferredReplace(_)))
     );
     let deps = plan
-        .dependency_analysis(std::iter::empty::<&ResolvedResourceId>())
+        .dependency_analysis_for_test(std::iter::empty::<&ResolvedResourceId>())
         .unwrap()
         .into_deps_of();
     let mut completed = std::collections::BTreeSet::new();

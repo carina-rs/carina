@@ -89,8 +89,8 @@ impl<S> UnresolvedResource<S> {
 /// Selects which scheduling contract [`build_effect_dependency_analysis`]
 /// applies.
 ///
-/// `Apply` follows the apply scheduler's rules (resource refs become edges
-/// and meta effects contribute `DependsOn` edges). `Destroy` ignores
+/// `Apply` requires the read phase: completed reads retain ordering edges to
+/// present targets without requiring absent targets. `Destroy` ignores
 /// resource-ref edges and instead lets each effect's [`Effect::destroy_edges`] drive the
 /// graph. The typed `aliases` slot carries `wait`-binding bridges that
 /// would otherwise be dropped from the destroy plan. `kept_targets` names
@@ -99,11 +99,113 @@ impl<S> UnresolvedResource<S> {
 /// no-op effects.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ScheduleInputs<'a> {
-    Apply,
+    Apply(&'a ApplyGraphInputs),
     Destroy {
         aliases: &'a [DestroyWaitAlias],
         kept_targets: &'a KeptDestroyTargets,
     },
+}
+
+/// Apply scheduling cannot be constructed without the read phase it describes.
+/// Completed observations retain ordering without requiring missing producers
+/// or providing a reason to emit a wait.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApplyGraphInputs {
+    read_timing: crate::data_source_value::DataSourceReadTiming,
+}
+
+impl ApplyGraphInputs {
+    /// The low-level differ has not performed any pre-reads. Every query is
+    /// still pending, even when its input values are already known.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn before_reads() -> Self {
+        Self::from_read_timing(crate::data_source_value::DataSourceReadTiming::BeforeReads)
+    }
+
+    pub(crate) fn from_read_timing(
+        read_timing: crate::data_source_value::DataSourceReadTiming,
+    ) -> Self {
+        Self { read_timing }
+    }
+
+    pub(crate) fn read_runs_at_apply(&self, id: &crate::resource::ResourceId) -> bool {
+        self.read_timing.runs_at_apply(id)
+    }
+
+    pub(crate) fn apply_edges<S, P: PlanValueKind>(
+        &self,
+        effect: &Effect<S, P>,
+    ) -> DependencyEdges {
+        if let Effect::Read { resource } = effect
+            && !self.read_runs_at_apply(&resource.id)
+        {
+            DependencyEdges::ordering_only(effect.apply_edges())
+        } else {
+            DependencyEdges::required(effect.apply_edges())
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum DependencyRequirement {
+    Required,
+    OrderingOnly,
+}
+
+pub(crate) struct DependencyEdges {
+    edges: Vec<ScheduleEdge>,
+    requirement: DependencyRequirement,
+}
+
+impl DependencyEdges {
+    fn required(edges: Vec<ScheduleEdge>) -> Self {
+        Self {
+            edges,
+            requirement: DependencyRequirement::Required,
+        }
+    }
+
+    fn ordering_only(edges: Vec<ScheduleEdge>) -> Self {
+        Self {
+            edges,
+            requirement: DependencyRequirement::OrderingOnly,
+        }
+    }
+
+    pub(crate) fn wait_gating_edges(&self) -> &[ScheduleEdge] {
+        match self.requirement {
+            DependencyRequirement::Required => &self.edges,
+            DependencyRequirement::OrderingOnly => &[],
+        }
+    }
+}
+
+/// Structural cycle detection has no read phase and grants no apply schedule.
+/// Its projection keeps every present ordering edge and never requires an
+/// absent producer. Only the Apply variant can construct an apply analysis.
+#[derive(Clone, Copy)]
+enum GraphInputs<'a> {
+    Apply(&'a ApplyGraphInputs),
+    Ordering,
+    Destroy {
+        aliases: &'a [DestroyWaitAlias],
+        kept_targets: &'a KeptDestroyTargets,
+    },
+}
+
+impl<'a> From<ScheduleInputs<'a>> for GraphInputs<'a> {
+    fn from(inputs: ScheduleInputs<'a>) -> Self {
+        match inputs {
+            ScheduleInputs::Apply(inputs) => Self::Apply(inputs),
+            ScheduleInputs::Destroy {
+                aliases,
+                kept_targets,
+            } => Self::Destroy {
+                aliases,
+                kept_targets,
+            },
+        }
+    }
 }
 
 /// Resolved dependency targets that exist in the expanded graph but are not
@@ -510,10 +612,13 @@ impl DependencyAnalyzer {
         analysis: &mut DependencyAnalysis,
         effect_index: usize,
         id: ResolvedResourceId,
+        requirement: DependencyRequirement,
     ) {
-        analysis
-            .unresolved_required
-            .push(UnresolvedRequiredDependency { effect_index, id });
+        if let DependencyRequirement::Required = requirement {
+            analysis
+                .unresolved_required
+                .push(UnresolvedRequiredDependency { effect_index, id });
+        }
     }
 
     fn record_unresolved_delete_ordering<S, P: PlanValueKind>(
@@ -537,10 +642,11 @@ impl DependencyAnalyzer {
     fn collect_from_schedule_edges<S, P: PlanValueKind, E: AsRef<Effect<S, P>>>(
         &self,
         effects: &[E],
-        edges: Vec<ScheduleEdge>,
+        edges: DependencyEdges,
         analysis: &mut DependencyAnalysis,
         self_idx: usize,
     ) {
+        let DependencyEdges { edges, requirement } = edges;
         for edge in edges {
             match edge {
                 ScheduleEdge::DependsOn(id) => {
@@ -566,7 +672,7 @@ impl DependencyAnalyzer {
                             }
                             DependencyTargetOutcome::Kept => {}
                             DependencyTargetOutcome::Missing => {
-                                self.record_missing(analysis, self_idx, id);
+                                self.record_missing(analysis, self_idx, id, requirement);
                             }
                         }
                     }
@@ -577,7 +683,7 @@ impl DependencyAnalyzer {
                     }
                     DependencyTargetOutcome::Kept => {}
                     DependencyTargetOutcome::Missing => {
-                        self.record_missing(analysis, self_idx, id);
+                        self.record_missing(analysis, self_idx, id, requirement);
                     }
                 },
                 ScheduleEdge::BlockedBy(id) => {
@@ -602,7 +708,7 @@ impl DependencyAnalyzer {
                                     id,
                                 );
                             } else {
-                                self.record_missing(analysis, self_idx, id);
+                                self.record_missing(analysis, self_idx, id, requirement);
                             }
                         }
                     } else {
@@ -612,7 +718,7 @@ impl DependencyAnalyzer {
                             }
                             DependencyTargetOutcome::Kept => {}
                             DependencyTargetOutcome::Missing => {
-                                self.record_missing(analysis, self_idx, id);
+                                self.record_missing(analysis, self_idx, id, requirement);
                             }
                         }
                     }
@@ -662,7 +768,7 @@ where
     build_effect_dependency_analysis_impl(
         effects,
         unresolved_resource_ids,
-        inputs,
+        inputs.into(),
         HashMap::new(),
         HashSet::new(),
         &[],
@@ -672,13 +778,37 @@ where
 pub(crate) fn build_effect_graph_dependency_analysis<'a, S: Clone, P: PlanValueKind>(
     admitted: &crate::replacement::EffectGraph<'_, S, P>,
     unresolved_resource_ids: impl IntoIterator<Item = &'a ResolvedResourceId>,
+    apply_inputs: &ApplyGraphInputs,
+) -> Result<DependencyAnalysis, DependencyAnalysisFailure> {
+    build_effect_graph_analysis(
+        admitted,
+        unresolved_resource_ids,
+        GraphInputs::Apply(apply_inputs),
+    )
+}
+
+pub(crate) fn build_effect_graph_ordering_dependencies<S: Clone, P: PlanValueKind>(
+    admitted: &crate::replacement::EffectGraph<'_, S, P>,
+) -> HashMap<usize, BTreeSet<usize>> {
+    let analysis =
+        match build_effect_graph_analysis(admitted, std::iter::empty(), GraphInputs::Ordering) {
+            Ok(analysis) => analysis,
+            Err(failure) => failure.into_parts().0,
+        };
+    analysis.into_deps_of()
+}
+
+fn build_effect_graph_analysis<'a, S: Clone, P: PlanValueKind>(
+    admitted: &crate::replacement::EffectGraph<'_, S, P>,
+    unresolved_resource_ids: impl IntoIterator<Item = &'a ResolvedResourceId>,
+    inputs: GraphInputs<'_>,
 ) -> Result<DependencyAnalysis, DependencyAnalysisFailure> {
     let mut edges = HashMap::new();
     let pairs = admitted.order_edges(&mut edges);
     let mut result = build_effect_dependency_analysis_impl(
         admitted.effects(),
         unresolved_resource_ids,
-        ScheduleInputs::Apply,
+        inputs,
         edges,
         pairs,
         admitted.satisfied_waits(),
@@ -694,7 +824,7 @@ pub(crate) fn build_effect_graph_dependency_analysis<'a, S: Clone, P: PlanValueK
 fn build_effect_dependency_analysis_impl<'a, S, P: PlanValueKind, E>(
     effects: &[E],
     unresolved_resource_ids: impl IntoIterator<Item = &'a ResolvedResourceId>,
-    inputs: ScheduleInputs<'_>,
+    inputs: GraphInputs<'_>,
     replacement_edges: HashMap<usize, BTreeSet<usize>>,
     admitted_pairs: HashSet<(usize, usize)>,
     satisfied_waits: &[crate::plan::SatisfiedWait],
@@ -708,8 +838,8 @@ where
         .collect::<HashSet<_>>();
     let mut instance_to_idx: HashMap<EffectInstanceKey, IdentityTargets> = HashMap::new();
     let aliases = match inputs {
-        ScheduleInputs::Apply => &[][..],
-        ScheduleInputs::Destroy {
+        GraphInputs::Apply(_) | GraphInputs::Ordering => &[][..],
+        GraphInputs::Destroy {
             aliases,
             kept_targets,
         } => {
@@ -779,7 +909,7 @@ where
         satisfied_waits,
     );
     let mut analysis = DependencyAnalysis::new(effects.len() + aliases.len());
-    if let ScheduleInputs::Apply = inputs {
+    if matches!(inputs, GraphInputs::Apply(_) | GraphInputs::Ordering) {
         #[allow(clippy::iter_over_hash_type)]
         // keyed rebuild: replacement edges union independent prerequisite sets
         for (dependent, dependencies) in replacement_edges {
@@ -819,32 +949,27 @@ where
 
     for (idx, effect) in effects.iter().enumerate() {
         let effect = effect.as_ref();
-        match inputs {
-            ScheduleInputs::Apply => {
-                // A replacement's own cleanup barrier is selected by its
-                // admitted order, including the resend/poll distinction.
-                let edges = effect.apply_edges().into_iter().filter(|edge| {
-                    !matches!(edge, crate::effect::ScheduleEdge::RequiredDependsOn(target)
-                        if admitted_pairs.iter().any(|(create, delete)|
-                            *delete == idx && effects[*create].as_ref().resource_id() == target.as_inner()))
-                }).collect();
-                analyzer.collect_from_schedule_edges(effects, edges, &mut analysis, idx);
-            }
-            ScheduleInputs::Destroy { .. } => {
-                analyzer.collect_from_schedule_edges(
-                    effects,
-                    effect.destroy_edges(),
-                    &mut analysis,
-                    idx,
-                );
-            }
+        let mut edges = match inputs {
+            GraphInputs::Apply(apply_inputs) => apply_inputs.apply_edges(effect),
+            GraphInputs::Ordering => DependencyEdges::ordering_only(effect.apply_edges()),
+            GraphInputs::Destroy { .. } => DependencyEdges::required(effect.destroy_edges()),
+        };
+        if matches!(inputs, GraphInputs::Apply(_) | GraphInputs::Ordering) {
+            // A replacement's own cleanup barrier is selected by its
+            // admitted order, including the resend/poll distinction.
+            edges.edges.retain(|edge| {
+                !matches!(edge, crate::effect::ScheduleEdge::RequiredDependsOn(target)
+                    if admitted_pairs.iter().any(|(create, delete)|
+                        *delete == idx && effects[*create].as_ref().resource_id() == target.as_inner()))
+            });
         }
+        analyzer.collect_from_schedule_edges(effects, edges, &mut analysis, idx);
     }
-    if let ScheduleInputs::Destroy { .. } = inputs {
+    if let GraphInputs::Destroy { .. } = inputs {
         for (alias_idx, alias) in aliases.iter().enumerate() {
             analyzer.collect_from_schedule_edges(
                 effects,
-                alias.destroy_edges(),
+                DependencyEdges::required(alias.destroy_edges()),
                 &mut analysis,
                 alias_offset + alias_idx,
             );
@@ -1110,7 +1235,7 @@ mod tests {
             let failure = build_effect_dependency_analysis(
                 &effects,
                 std::iter::empty(),
-                ScheduleInputs::Apply,
+                ScheduleInputs::Apply(&crate::effect::deps::ApplyGraphInputs::before_reads()),
             )
             .expect_err("an absent wait without satisfaction evidence must remain missing");
 
@@ -1152,7 +1277,9 @@ mod tests {
                 });
             }
 
-            let failure = plan.dependency_analysis(std::iter::empty()).unwrap_err();
+            let failure = plan
+                .dependency_analysis_for_test(std::iter::empty())
+                .unwrap_err();
             assert_eq!(failure.unresolved().len(), 1, "update={update}");
             assert_eq!(failure.unresolved()[0].effect_index(), 1);
             assert_eq!(failure.unresolved()[0].id(), unproven.as_resolved());
@@ -1161,7 +1288,7 @@ mod tests {
             let raw = build_effect_dependency_analysis(
                 plan.effects(),
                 std::iter::empty(),
-                ScheduleInputs::Apply,
+                ScheduleInputs::Apply(&crate::effect::deps::ApplyGraphInputs::before_reads()),
             )
             .unwrap_err();
             assert_eq!(raw.unresolved().len(), 2);
@@ -1186,7 +1313,7 @@ mod tests {
                 .admitted_effects()
                 .expand_deferred_replacements();
             let failure = saved_effects
-                .dependency_analysis(std::iter::empty())
+                .dependency_analysis_for_test(std::iter::empty())
                 .unwrap_err();
             assert_eq!(failure.unresolved().len(), 1, "saved update={update}");
             assert_eq!(failure.unresolved()[0].effect_index(), 1);
@@ -1198,7 +1325,7 @@ mod tests {
                 .schedule(&HashMap::new())
                 .expand_deferred_replacements();
             let failure = scheduled
-                .dependency_analysis(std::iter::empty())
+                .dependency_analysis_for_test(std::iter::empty())
                 .unwrap_err();
             assert_eq!(failure.unresolved().len(), 1, "update={update}");
             assert_eq!(failure.unresolved()[0].id(), unproven.as_resolved());
@@ -1213,7 +1340,7 @@ mod tests {
         let deps = build_effect_dependency_analysis(
             &[delete_target, dependent_delete],
             std::iter::empty(),
-            ScheduleInputs::Apply,
+            ScheduleInputs::Apply(&crate::effect::deps::ApplyGraphInputs::before_reads()),
         )
         .expect("dependency analysis must resolve")
         .into_deps_of();
@@ -1229,7 +1356,7 @@ mod tests {
         let deps = build_effect_dependency_analysis(
             &[create_target, dependent_delete],
             std::iter::empty(),
-            ScheduleInputs::Apply,
+            ScheduleInputs::Apply(&crate::effect::deps::ApplyGraphInputs::before_reads()),
         )
         .expect("dependency analysis must resolve")
         .into_deps_of();
@@ -1244,7 +1371,7 @@ mod tests {
         let deps = build_effect_dependency_analysis(
             &[update_target, dependent_delete],
             std::iter::empty(),
-            ScheduleInputs::Apply,
+            ScheduleInputs::Apply(&crate::effect::deps::ApplyGraphInputs::before_reads()),
         )
         .expect("dependency analysis must resolve")
         .into_deps_of();
@@ -1259,9 +1386,12 @@ mod tests {
     fn apply_orphan_delete_with_missing_persisted_dependency_is_a_typed_warning() {
         let delete = delete_effect("orphan", &["vanished"], &[]);
 
-        let analysis =
-            build_effect_dependency_analysis(&[delete], std::iter::empty(), ScheduleInputs::Apply)
-                .expect("a vanished persisted destroy dependency must not abort apply");
+        let analysis = build_effect_dependency_analysis(
+            &[delete],
+            std::iter::empty(),
+            ScheduleInputs::Apply(&crate::effect::deps::ApplyGraphInputs::before_reads()),
+        )
+        .expect("a vanished persisted destroy dependency must not abort apply");
 
         assert!(analysis.deps_of(0).expect("delete analysis").is_empty());
         let [warning] = analysis.unresolved_delete_ordering() else {
@@ -1278,9 +1408,12 @@ mod tests {
     #[test]
     fn dependency_analysis_api_does_not_require_compositions() {
         let effects = [create_effect("standalone")];
-        let analysis =
-            build_effect_dependency_analysis(&effects, std::iter::empty(), ScheduleInputs::Apply)
-                .expect("composition-independent dependency analysis must resolve");
+        let analysis = build_effect_dependency_analysis(
+            &effects,
+            std::iter::empty(),
+            ScheduleInputs::Apply(&crate::effect::deps::ApplyGraphInputs::before_reads()),
+        )
+        .expect("composition-independent dependency analysis must resolve");
 
         assert_eq!(analysis.deps_of(0), Some(&BTreeSet::new()));
     }
@@ -1296,8 +1429,12 @@ mod tests {
             UnresolvedResource::from_pre_resolve(Resource::from_id(resource.id.clone())),
         )]);
 
-        build_effect_dependency_analysis(&[effect], origins.keys(), ScheduleInputs::Apply)
-            .expect("resolved origin keys must be accepted without a runtime conversion");
+        build_effect_dependency_analysis(
+            &[effect],
+            origins.keys(),
+            ScheduleInputs::Apply(&crate::effect::deps::ApplyGraphInputs::before_reads()),
+        )
+        .expect("resolved origin keys must be accepted without a runtime conversion");
     }
 
     #[test]
@@ -1308,7 +1445,7 @@ mod tests {
         let deps = build_effect_dependency_analysis(
             &[parent_delete, child_delete],
             std::iter::empty(),
-            ScheduleInputs::Apply,
+            ScheduleInputs::Apply(&crate::effect::deps::ApplyGraphInputs::before_reads()),
         )
         .expect("dependency analysis must resolve")
         .into_deps_of();
@@ -1327,7 +1464,7 @@ mod tests {
         let deps = build_effect_dependency_analysis(
             &[consumer, delete],
             std::iter::empty(),
-            ScheduleInputs::Apply,
+            ScheduleInputs::Apply(&crate::effect::deps::ApplyGraphInputs::before_reads()),
         )
         .expect("dependency analysis must resolve")
         .into_deps_of();
@@ -1343,9 +1480,12 @@ mod tests {
     fn delete_apply_edge_for_blocked_by_updates_rejects_missing_target() {
         let delete = delete_effect("old_web_acl", &[], &["missing_consumer"]);
 
-        let failure =
-            build_effect_dependency_analysis(&[delete], std::iter::empty(), ScheduleInputs::Apply)
-                .expect_err("a required delete gate must not be silently dropped");
+        let failure = build_effect_dependency_analysis(
+            &[delete],
+            std::iter::empty(),
+            ScheduleInputs::Apply(&crate::effect::deps::ApplyGraphInputs::before_reads()),
+        )
+        .expect_err("a required delete gate must not be silently dropped");
 
         assert_eq!(failure.unresolved().len(), 1);
         assert_eq!(failure.unresolved()[0].effect_index(), 0);
@@ -1389,7 +1529,7 @@ mod tests {
         let deps = build_effect_dependency_analysis(
             &[create, consumer, delete],
             std::iter::empty(),
-            ScheduleInputs::Apply,
+            ScheduleInputs::Apply(&crate::effect::deps::ApplyGraphInputs::before_reads()),
         )
         .expect("dependency analysis must resolve")
         .into_deps_of();
@@ -1430,7 +1570,7 @@ mod tests {
 
         analyzer.collect_from_schedule_edges(
             &effects,
-            vec![ScheduleEdge::BlockedByIfDelete(test_id("foo"))],
+            DependencyEdges::required(vec![ScheduleEdge::BlockedByIfDelete(test_id("foo"))]),
             &mut analysis,
             1,
         );
@@ -1708,9 +1848,12 @@ mod tests {
         let create = create_effect("thing");
         let effects = [delete, create];
         // Recovery generations need the same admission as current instances.
-        let error =
-            build_effect_dependency_analysis(&effects, std::iter::empty(), ScheduleInputs::Apply)
-                .expect_err("raw replacement endpoints must not choose their own order");
+        let error = build_effect_dependency_analysis(
+            &effects,
+            std::iter::empty(),
+            ScheduleInputs::Apply(&crate::effect::deps::ApplyGraphInputs::before_reads()),
+        )
+        .expect_err("raw replacement endpoints must not choose their own order");
         assert_eq!(error.unresolved().len(), 2);
         let admitted = crate::replacement::AdmittedReplacementEffects::resolve(
             &effects,
@@ -1719,7 +1862,7 @@ mod tests {
         )
         .unwrap();
         let deps = admitted
-            .dependency_analysis(std::iter::empty())
+            .dependency_analysis_for_test(std::iter::empty())
             .expect("admitted dependency analysis must resolve")
             .into_deps_of();
         assert!(deps[&1].contains(&0), "default replacement is delete-first");
@@ -1768,10 +1911,13 @@ mod tests {
             })
             .collect();
 
-        let deps =
-            build_effect_dependency_analysis(&effects, unresolved.keys(), ScheduleInputs::Apply)
-                .expect("dependency analysis must resolve")
-                .into_deps_of();
+        let deps = build_effect_dependency_analysis(
+            &effects,
+            unresolved.keys(),
+            ScheduleInputs::Apply(&crate::effect::deps::ApplyGraphInputs::before_reads()),
+        )
+        .expect("dependency analysis must resolve")
+        .into_deps_of();
 
         assert!(
             deps[&2].contains(&1),
@@ -1799,9 +1945,12 @@ mod tests {
                 _ => None,
             })
             .collect();
-        let mut analysis =
-            build_effect_dependency_analysis(&effects, unresolved.keys(), ScheduleInputs::Apply)
-                .expect("dependency analysis must resolve");
+        let mut analysis = build_effect_dependency_analysis(
+            &effects,
+            unresolved.keys(),
+            ScheduleInputs::Apply(&crate::effect::deps::ApplyGraphInputs::before_reads()),
+        )
+        .expect("dependency analysis must resolve");
         relax_update_update_edges(&effects, &mut analysis);
 
         assert!(!analysis.into_deps_of()[&1].contains(&0));
@@ -1893,7 +2042,7 @@ mod tests {
 
         analyzer.collect_from_schedule_edges(
             &effects,
-            vec![ScheduleEdge::BlockedByIfDelete(test_id("foo"))],
+            DependencyEdges::required(vec![ScheduleEdge::BlockedByIfDelete(test_id("foo"))]),
             &mut analysis,
             1,
         );
@@ -1927,7 +2076,7 @@ mod tests {
         let deps = build_effect_dependency_analysis(
             &[delete, consumer],
             std::iter::empty(),
-            ScheduleInputs::Apply,
+            ScheduleInputs::Apply(&crate::effect::deps::ApplyGraphInputs::before_reads()),
         )
         .expect("dependency analysis must resolve")
         .into_deps_of();

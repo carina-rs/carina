@@ -61,6 +61,7 @@ fn plan_error_summary(errors: &[PlanError]) -> String {
             | PlanErrorKind::WaitTargetMissing { .. }
             | PlanErrorKind::WaitTargetIsDataSource { .. }
             | PlanErrorKind::WaitPredicateInvalid { .. }
+            | PlanErrorKind::DataSourceReadBeforeWait { .. }
             | PlanErrorKind::ResolvedValueConstraint { .. }
             | PlanErrorKind::IgnoredWriteOnlyValueUnavailable { .. }
             | PlanErrorKind::CreateInFlightOrphan

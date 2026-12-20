@@ -89,7 +89,7 @@ fn is_deferred_read<S: Clone>(
     effect: &Effect<S>,
     data_source_values: &crate::data_source_value::ExecutableDataSourceValues<S>,
 ) -> bool {
-    matches!(effect, Effect::Read { resource } if data_source_values.deferred_inputs(&resource.id).is_some())
+    matches!(effect, Effect::Read { resource } if data_source_values.apply_graph_inputs().read_runs_at_apply(&resource.id))
 }
 
 fn format_unresolved_read_inputs(unresolved: &[super::UnresolvedDataSourceInput]) -> String {
@@ -111,7 +111,9 @@ pub(super) fn build_dependency_levels(
     let deps_of = crate::effect::deps::build_effect_dependency_analysis(
         effects,
         unresolved_resources.keys(),
-        crate::effect::deps::ScheduleInputs::Apply,
+        crate::effect::deps::ScheduleInputs::Apply(
+            &crate::effect::deps::ApplyGraphInputs::before_reads(),
+        ),
     )
     .expect("dependency analysis must resolve")
     .into_deps_of();
@@ -468,7 +470,11 @@ pub(super) async fn execute_effects_sequential<
     let SchedulerDeps {
         mut deps_of,
         unresolved: scheduler_dependency_errors,
-    } = scheduler::build_scheduler_deps(&admitted, resource_origins.keys());
+    } = scheduler::build_scheduler_deps(
+        &admitted,
+        resource_origins.keys(),
+        input.data_source_values.apply_graph_inputs(),
+    );
 
     let mut preparation_nodes = PreparationNodes::install(&mut effects, &input_checks);
     preparation_nodes.dependencies(&effects, &mut deps_of);
@@ -905,8 +911,12 @@ pub(super) async fn execute_effects_sequential<
                         admitted = admitted.with_materialized(combined);
                         materialization_requirements =
                             crate::replacement::create_first_requirements(&effects);
-                        let rebuilt =
-                            preparation_nodes.rebuild(&effects, &admitted, resource_origins.keys());
+                        let rebuilt = preparation_nodes.rebuild(
+                            &effects,
+                            &admitted,
+                            resource_origins.keys(),
+                            input.data_source_values.apply_graph_inputs(),
+                        );
                         deps_of = rebuilt.deps_of;
                         for dependency in rebuilt.unresolved {
                             let failed_idx = dependency.effect_index();
@@ -1713,7 +1723,7 @@ mod tests {
         )
         .unwrap();
         let deps_of = admitted
-            .dependency_analysis(std::iter::empty())
+            .dependency_analysis_for_test(std::iter::empty())
             .unwrap()
             .into_deps_of();
         assert_eq!(deps_of[&0], BTreeSet::from([1]));
@@ -1756,7 +1766,7 @@ mod tests {
         )
         .unwrap();
         let deps_of = admitted
-            .dependency_analysis(std::iter::empty())
+            .dependency_analysis_for_test(std::iter::empty())
             .unwrap()
             .into_deps_of();
 
@@ -2026,9 +2036,12 @@ mod tests {
                 _ => None,
             })
             .collect();
-        let mut analysis =
-            build_dependency_analysis(&effects, unresolved.keys(), ScheduleInputs::Apply)
-                .expect("dependency analysis must resolve");
+        let mut analysis = build_dependency_analysis(
+            &effects,
+            unresolved.keys(),
+            ScheduleInputs::Apply(&crate::effect::deps::ApplyGraphInputs::before_reads()),
+        )
+        .expect("dependency analysis must resolve");
         relax_update_update_edges(&effects, &mut analysis);
         analysis.into_deps_of().remove(&1).unwrap()
     }
@@ -2238,7 +2251,7 @@ mod tests {
                 let deps = build_dependency_analysis(
                     plan.effects(),
                     unresolved.keys(),
-                    ScheduleInputs::Apply,
+                    ScheduleInputs::Apply(&crate::effect::deps::ApplyGraphInputs::before_reads()),
                 )
                 .expect("dependency analysis must resolve")
                 .into_deps_of();
@@ -2437,9 +2450,12 @@ mod tests {
             ),
         ]);
 
-        let analysis =
-            build_dependency_analysis(&effects, unresolved.keys(), ScheduleInputs::Apply)
-                .expect("dependency analysis must resolve");
+        let analysis = build_dependency_analysis(
+            &effects,
+            unresolved.keys(),
+            ScheduleInputs::Apply(&crate::effect::deps::ApplyGraphInputs::before_reads()),
+        )
+        .expect("dependency analysis must resolve");
         assert!(
             analysis
                 .reads_for_edge(1, 0)
@@ -2551,9 +2567,12 @@ mod tests {
                 _ => unreachable!(),
             }),
         )]);
-        let mut analysis =
-            build_dependency_analysis(&effects, unresolved.keys(), ScheduleInputs::Apply)
-                .expect("dependency analysis must resolve");
+        let mut analysis = build_dependency_analysis(
+            &effects,
+            unresolved.keys(),
+            ScheduleInputs::Apply(&crate::effect::deps::ApplyGraphInputs::before_reads()),
+        )
+        .expect("dependency analysis must resolve");
         relax_update_update_edges(&effects, &mut analysis);
         let deps_of = analysis.into_deps_of();
 
@@ -2566,9 +2585,12 @@ mod tests {
     #[test]
     fn relax_update_update_edges_handles_empty_plan() {
         let effects: Vec<Effect> = Vec::new();
-        let mut analysis =
-            build_dependency_analysis(&effects, std::iter::empty(), ScheduleInputs::Apply)
-                .expect("dependency analysis must resolve");
+        let mut analysis = build_dependency_analysis(
+            &effects,
+            std::iter::empty(),
+            ScheduleInputs::Apply(&crate::effect::deps::ApplyGraphInputs::before_reads()),
+        )
+        .expect("dependency analysis must resolve");
         relax_update_update_edges(&effects, &mut analysis);
         assert!(analysis.into_deps_of().is_empty());
     }
@@ -2577,9 +2599,12 @@ mod tests {
     fn relax_update_update_edges_handles_single_update_without_parent() {
         let effect = update_effect("only", &[], &["tags"]);
         let effects = vec![effect];
-        let mut analysis =
-            build_dependency_analysis(&effects, std::iter::empty(), ScheduleInputs::Apply)
-                .expect("dependency analysis must resolve");
+        let mut analysis = build_dependency_analysis(
+            &effects,
+            std::iter::empty(),
+            ScheduleInputs::Apply(&crate::effect::deps::ApplyGraphInputs::before_reads()),
+        )
+        .expect("dependency analysis must resolve");
         relax_update_update_edges(&effects, &mut analysis);
         assert!(analysis.into_deps_of()[&0].is_empty());
     }
@@ -2591,9 +2616,12 @@ mod tests {
             update_effect("parent", &[], &["tags"]),
             Effect::Create(resolved(child)),
         ];
-        let mut analysis =
-            build_dependency_analysis(&effects, std::iter::empty(), ScheduleInputs::Apply)
-                .expect("dependency analysis must resolve");
+        let mut analysis = build_dependency_analysis(
+            &effects,
+            std::iter::empty(),
+            ScheduleInputs::Apply(&crate::effect::deps::ApplyGraphInputs::before_reads()),
+        )
+        .expect("dependency analysis must resolve");
         relax_update_update_edges(&effects, &mut analysis);
         assert!(analysis.into_deps_of()[&0].is_empty());
     }
@@ -2681,9 +2709,13 @@ mod tests {
             UnresolvedResource::from_pre_resolve(role_policy),
         );
 
-        let deps_of = build_dependency_analysis(&effects, unresolved.keys(), ScheduleInputs::Apply)
-            .expect("dependency analysis must resolve")
-            .into_deps_of();
+        let deps_of = build_dependency_analysis(
+            &effects,
+            unresolved.keys(),
+            ScheduleInputs::Apply(&crate::effect::deps::ApplyGraphInputs::before_reads()),
+        )
+        .expect("dependency analysis must resolve")
+        .into_deps_of();
 
         assert!(
             deps_of[&1].contains(&0),
