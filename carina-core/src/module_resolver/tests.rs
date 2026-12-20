@@ -11806,7 +11806,7 @@ let reader = mock.test.Consumer { name = consumer.observed_name }
     plan.add(target_effect.clone());
     plan.add(wait_effect.clone());
     let analysis = plan
-        .dependency_analysis(std::iter::empty())
+        .dependency_analysis_for_test(std::iter::empty())
         .expect("the complete P3 plan has a valid dependency graph");
     assert!(
         analysis
@@ -11820,7 +11820,7 @@ let reader = mock.test.Consumer { name = consumer.observed_name }
     incomplete.add(target_effect);
     incomplete.add(wait_effect);
     let failure = incomplete
-        .dependency_analysis(std::iter::empty())
+        .dependency_analysis_for_test(std::iter::empty())
         .expect_err("a missing producer effect must not silently drop the wait edge");
     assert_eq!(failure.unresolved().len(), 1);
     assert_eq!(failure.unresolved()[0].id(), &expected);

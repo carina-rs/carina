@@ -942,7 +942,7 @@ mod tests {
                     let writeback = inputs
                         .build_state(changed.clone(), &result)
                         .unwrap_or_else(|error| panic!("{save} must keep writing: {error}"));
-                    let saved = writeback.state;
+                    let saved = writeback.state();
                     assert_eq!(
                         serde_json::to_value(
                             saved.find_resource("mock", "test.resource", "r").unwrap()
@@ -966,7 +966,7 @@ mod tests {
                         id: target.id().clone(),
                         reason: RetirementSkipReason::CurrentInstanceChanged,
                     }];
-                    assert_eq!(writeback.skipped_retirements, expected, "{save}");
+                    assert_eq!(writeback.skipped_retirements(), expected, "{save}");
                     let missing = MissingStateRetirements::from_recovery(
                         [
                             &result.recovery_reads[target.id()],
@@ -984,15 +984,15 @@ mod tests {
             let checkpoint = inputs.build_state(original.clone(), &result).unwrap();
             let final_state = inputs.build_state(original, &result).unwrap();
             let repeated = inputs
-                .build_state(checkpoint.state.clone(), &result)
+                .build_state(checkpoint.state().clone(), &result)
                 .unwrap();
             for writeback in [checkpoint, final_state, repeated] {
-                assert!(!writeback.state.resources()[0].has_current_instance());
+                assert!(!writeback.state().resources()[0].has_current_instance());
                 assert_eq!(
-                    writeback.state.resources()[0].deposed[0].identifier,
+                    writeback.state().resources()[0].deposed[0].identifier,
                     "old-id"
                 );
-                assert!(writeback.skipped_retirements.is_empty());
+                assert!(writeback.skipped_retirements().is_empty());
             }
         }
     }
@@ -1256,12 +1256,15 @@ mod tests {
             ApplyStateRemovals::new(ResolvedRemovedClaims::resolve(&[], None), missing),
         );
         let result = carina_core::executor::ExecutionResult::empty();
-        let checkpoint = inputs.build_state(state.clone(), &result).unwrap().state;
-        let final_state = inputs.build_state(state, &result).unwrap().state;
+        let checkpoint = inputs
+            .build_state(state.clone(), &result)
+            .unwrap()
+            .into_state();
+        let final_state = inputs.build_state(state, &result).unwrap().into_state();
         let repeated = inputs
             .build_state(checkpoint.clone(), &result)
             .unwrap()
-            .state;
+            .into_state();
         for state in [checkpoint, final_state, repeated] {
             assert_eq!(state.resources().len(), 1);
             let row = &state.resources()[0];

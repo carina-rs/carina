@@ -2448,7 +2448,7 @@ fn every_annotation_sink_admits_identity_before_member_containment() {
                     crate::resource::PublicValue::admit(text("A".repeat(length))).unwrap(),
                 )],
             );
-            let result = crate::resolver::resolve_ref_value(&value, &resolved, session);
+            let result = crate::resolver::resolve_required_ref_value(&value, &resolved, session);
             assert_eq!(result.is_ok(), valid, "{result:?}");
             if let Err(error) = result {
                 assert_eq!(
@@ -2458,8 +2458,12 @@ fn every_annotation_sink_admits_identity_before_member_containment() {
                 );
             }
         }
-        let error = crate::resolver::resolve_ref_value(&call("result", vec![]), &resolved, session)
-            .unwrap_err();
+        let error = crate::resolver::resolve_required_ref_value(
+            &call("result", vec![]),
+            &resolved,
+            session,
+        )
+        .unwrap_err();
         assert_eq!(
             error.to_string().matches("outside allowed range").count(),
             1,

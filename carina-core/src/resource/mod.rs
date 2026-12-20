@@ -11578,7 +11578,7 @@ impl Current {
 
     fn into_plan_input(
         mut self,
-        schema: Option<&crate::schema::CompiledResourceSchema>,
+        schema: Option<&crate::schema::ValidatedResourceSchema>,
     ) -> PlanInputCurrent {
         match &mut self {
             Self::Absent(state) => state.0.materialize_partial_read_unknowns(),
@@ -11595,7 +11595,7 @@ impl Current {
         };
         let comparison_attributes = match (attributes, schema) {
             (Some(attributes), Some(schema)) => {
-                CanonicalComparisonAttributes::canonicalize(attributes, schema)
+                CanonicalComparisonAttributes::canonicalize(attributes, schema.as_schema())
             }
             (Some(attributes), None) => CanonicalComparisonAttributes::from_unschematized(
                 UnschematizedComparisonAttributes::new(attributes),
@@ -11605,6 +11605,7 @@ impl Current {
         PlanInputCurrent {
             current: self,
             comparison_attributes,
+            attribute_modes: crate::binding_index::ManagedAttributeModes::from_schema(schema),
         }
     }
 }
@@ -11633,6 +11634,7 @@ pub fn fixture_present_current(
 pub struct PlanInputCurrent {
     current: Current,
     comparison_attributes: CanonicalComparisonAttributes,
+    attribute_modes: crate::binding_index::ManagedAttributeModes,
 }
 
 impl PlanInputCurrent {
@@ -11642,6 +11644,10 @@ impl PlanInputCurrent {
 
     pub fn current(&self) -> &Current {
         &self.current
+    }
+
+    pub(crate) fn attribute_modes(&self) -> &crate::binding_index::ManagedAttributeModes {
+        &self.attribute_modes
     }
 
     pub(crate) fn comparison_attributes(&self) -> &CanonicalComparisonAttributes {
@@ -11866,7 +11872,7 @@ pub fn into_plan_input_current_map<S, D>(
                     &id.resource_type,
                     crate::schema::SchemaKind::Resource,
                 )
-                .map(|schema| schema.schema().as_schema());
+                .map(|schema| schema.schema());
             (id, current.into_plan_input(schema))
         })
         .collect()
@@ -11902,7 +11908,7 @@ pub fn plan_input_current_map_from_refs<'a, S: 'a, D: 'a>(
                     &id.resource_type,
                     crate::schema::SchemaKind::Resource,
                 )
-                .map(|schema| schema.schema().as_schema());
+                .map(|schema| schema.schema());
             (id, current.into_plan_input(schema))
         })
         .collect()

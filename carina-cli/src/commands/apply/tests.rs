@@ -7755,16 +7755,17 @@ fn resolve_exports_resolves_cross_file_resource_refs() {
     let sorted_resources = [registry_prod];
 
     let post_apply_states =
-        crate::commands::shared::state_writeback::PostApplyStates::without_mutations(
-            NoProviderWrites::for_test(),
+        crate::commands::shared::state_writeback::PostApplyStates::from_execution(
             &sorted_resources
                 .iter()
                 .cloned()
                 .map(Resource::into_value_snapshot)
                 .collect::<Vec<_>>(),
-            &std::collections::HashMap::new(),
             &DataSourceValues::empty(),
-            &state,
+            &crate::commands::shared::state_writeback::post_writeback_fixture(
+                (state).clone(),
+                &ExecutionResult::<carina_core::resource::ModuleSource>::empty(),
+            ),
         );
     let exports = resolve_and_materialize_exports_for_test(ResolveExportValuesPostApplyInput {
         export_params: &checked_exports(&export_params),
@@ -7876,16 +7877,17 @@ fn resolve_exports_resolves_module_call_attribute_via_composition() {
     )];
 
     let post_apply_states =
-        crate::commands::shared::state_writeback::PostApplyStates::without_mutations(
-            NoProviderWrites::for_test(),
+        crate::commands::shared::state_writeback::PostApplyStates::from_execution(
             &sorted_resources
                 .iter()
                 .cloned()
                 .map(Resource::into_value_snapshot)
                 .collect::<Vec<_>>(),
-            &std::collections::HashMap::new(),
             &DataSourceValues::empty(),
-            &state,
+            &crate::commands::shared::state_writeback::post_writeback_fixture(
+                (state).clone(),
+                &ExecutionResult::<carina_core::resource::ModuleSource>::empty(),
+            ),
         );
     let exports = resolve_and_materialize_exports_for_test(ResolveExportValuesPostApplyInput {
         export_params: &checked_exports(&export_params),
@@ -8014,16 +8016,17 @@ fn resolve_exports_resolves_chained_module_call_attribute_via_two_compositions()
 
     let pre_resolve_compositions = vec![inner_virtual, outer_virtual];
     let post_apply_states =
-        crate::commands::shared::state_writeback::PostApplyStates::without_mutations(
-            NoProviderWrites::for_test(),
+        crate::commands::shared::state_writeback::PostApplyStates::from_execution(
             &sorted_resources
                 .iter()
                 .cloned()
                 .map(Resource::into_value_snapshot)
                 .collect::<Vec<_>>(),
-            &std::collections::HashMap::new(),
             &DataSourceValues::empty(),
-            &state,
+            &crate::commands::shared::state_writeback::post_writeback_fixture(
+                (state).clone(),
+                &ExecutionResult::<carina_core::resource::ModuleSource>::empty(),
+            ),
         );
     let exports = resolve_and_materialize_exports_for_test(ResolveExportValuesPostApplyInput {
         export_params: &checked_exports(&export_params),
@@ -8228,16 +8231,17 @@ fn resolve_exports_picks_post_apply_role_arn_after_replace_3169() {
     )];
 
     let post_apply_states =
-        crate::commands::shared::state_writeback::PostApplyStates::without_mutations(
-            NoProviderWrites::for_test(),
+        crate::commands::shared::state_writeback::PostApplyStates::from_execution(
             &sorted_resources
                 .iter()
                 .cloned()
                 .map(Resource::into_value_snapshot)
                 .collect::<Vec<_>>(),
-            &std::collections::HashMap::new(),
             &DataSourceValues::empty(),
-            &post_apply_state_file,
+            &crate::commands::shared::state_writeback::post_writeback_fixture(
+                (post_apply_state_file).clone(),
+                &ExecutionResult::<carina_core::resource::ModuleSource>::empty(),
+            ),
         );
     let exports = resolve_and_materialize_exports_for_test(ResolveExportValuesPostApplyInput {
         export_params: &checked_exports(&export_params),
@@ -8359,6 +8363,7 @@ fn resolve_exports_resolves_data_source_attribute_after_apply_3266() {
             &HashMap::new(),
             &data_source_values,
             &post_apply_state_file,
+            &carina_core::schema::SchemaRegistry::new(),
         );
     let exports = resolve_and_materialize_exports_for_test(ResolveExportValuesPostApplyInput {
         export_params: &checked_exports(&export_params),

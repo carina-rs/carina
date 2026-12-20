@@ -205,6 +205,12 @@ pub enum PlanErrorKind {
         wait_binding: String,
         reason: crate::provider_text::DiagnosticText,
     },
+    /// A plan-time observation cannot satisfy a read through a pending wait.
+    DataSourceReadBeforeWait {
+        wait_binding: String,
+        target: ResourceId,
+        target_binding: crate::resource::AbsoluteBindingAddress,
+    },
     /// A schema value constraint failed after one or more authored
     /// references became known.
     ResolvedValueConstraint {
@@ -522,6 +528,14 @@ impl PlanErrorKind {
                 wait_binding,
                 reason,
             } => write!(f, "wait `{wait_binding}`: {reason}"),
+            Self::DataSourceReadBeforeWait {
+                wait_binding,
+                target,
+                target_binding,
+            } => write!(
+                f,
+                "data source was read during planning before wait `{wait_binding}` on target `{target}` could hold; this combination is not supported yet. If the read does not need to wait, reference `{target_binding}` directly instead of `{wait_binding}`."
+            ),
             Self::Knowledge { attribute, error } => write!(f, "{attribute}: {error}"),
             Self::ValueResolution { attribute, error } => write!(f, "{attribute}: {error}"),
             Self::ResolvedValueConstraint {
@@ -609,6 +623,7 @@ impl PlanError {
             | PlanErrorKind::WaitTargetMissing { .. }
             | PlanErrorKind::WaitTargetIsDataSource { .. }
             | PlanErrorKind::WaitPredicateInvalid { .. }
+            | PlanErrorKind::DataSourceReadBeforeWait { .. }
             | PlanErrorKind::UnavailableSecret(_)
             | PlanErrorKind::IgnoredWriteOnlyValueUnavailable { .. }
             | PlanErrorKind::ResolvedValueConstraint { .. }) => {
@@ -1890,7 +1905,7 @@ impl<S, V: PlanValueKind> Plan<S, V> {
 
     /// Suppress current-instance deletes managed by state-only operations.
     ///
-    /// State-block adjustments run in [`crate::differ::PendingCascadePlan::finish`]
+    /// State-block adjustments run in [`crate::differ::PendingCascadePlan::try_finish`]
     /// before deferred targets absorb surviving deletes. Suppression therefore
     /// sees prior children as standalone deletes and preserves deposed cleanup.
     pub fn suppress_current_deletes(&mut self, ids: &HashSet<ResourceId>) {
@@ -2114,11 +2129,27 @@ impl<S: Clone> Plan<S> {
     pub fn dependency_analysis<'a>(
         &self,
         unresolved: impl IntoIterator<Item = &'a ResolvedResourceId>,
+        apply_inputs: &crate::effect::deps::ApplyGraphInputs,
     ) -> Result<
         crate::effect::deps::DependencyAnalysis,
         crate::effect::deps::DependencyAnalysisFailure,
     > {
-        self.scheduling_effects().dependency_analysis(unresolved)
+        self.scheduling_effects()
+            .dependency_analysis(unresolved, apply_inputs)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn dependency_analysis_for_test<'a>(
+        &self,
+        unresolved: impl IntoIterator<Item = &'a ResolvedResourceId>,
+    ) -> Result<
+        crate::effect::deps::DependencyAnalysis,
+        crate::effect::deps::DependencyAnalysisFailure,
+    > {
+        self.dependency_analysis(
+            unresolved,
+            &crate::effect::deps::ApplyGraphInputs::before_reads(),
+        )
     }
 }
 

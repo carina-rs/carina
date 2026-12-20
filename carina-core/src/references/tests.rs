@@ -571,7 +571,7 @@ async fn round5_cascade_unordered_list_with_resource_ref_records_its_own_pairs()
         },
     )
     .unwrap();
-    let cascade_sources = crate::differ::CascadeSource::collect_for_test(&unresolved);
+    let cascade_sources = crate::differ::CascadeSource::from_resolved_provenance(&unresolved);
     let dependents = CascadeDependents::new(
         &cascade_sources,
         DeferredCreateTargets::partition_for_expansion(
@@ -2316,7 +2316,7 @@ async fn apply_concrete_plan_reference_reresolves_without_widening_equivalent_pa
         bindings.set(
             "dependency",
             HashMap::from([("key".into(), string("alias/live"))]),
-            BindingValueSource::Local,
+            BindingValueSource::Managed,
         );
         let outcome = crate::executor::execute_live_plan(
             &fixture.router,

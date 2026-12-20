@@ -179,7 +179,7 @@ fn plan_from_resolved_fixture(
     create_plan_with_cascades(
         &desired,
         CascadeDependents::new(
-            &crate::differ::CascadeSource::collect_for_test(&unresolved),
+            &crate::differ::CascadeSource::from_resolved_provenance(&unresolved),
             ResolvedDeferredCreateTargets::default(),
             &crate::data_source_value::DataSourceValues::empty(),
         ),
@@ -322,6 +322,159 @@ fn delete_blocked_by<'a>(plan: &'a Plan, id: &ResourceId) -> &'a ResolvedDepende
         } => blocked_by_updates,
         other => panic!("expected replacement delete for {id}, got {other:?}"),
     }
+}
+
+fn replaced_reader_plan(
+    source_attribute: &str,
+    new_comment: &str,
+    new_reader: bool,
+    named_reader: bool,
+) -> (Plan, ResourceId) {
+    let mut schemas = base_schemas(false);
+    schemas.insert(
+        "",
+        PatternResourceSchema::new("ec2.Vpc")
+            .attribute(
+                PatternAttributeSchema::optional("name", PatternAttributeType::string())
+                    .create_only()
+                    .build(),
+            )
+            .attribute(
+                PatternAttributeSchema::optional("cidr_block", PatternAttributeType::string())
+                    .create_only()
+                    .build(),
+            )
+            .attribute(
+                PatternAttributeSchema::optional("comment", PatternAttributeType::string()).build(),
+            )
+            .attribute(
+                PatternAttributeSchema::provider_populated(
+                    "vpc_id",
+                    PatternAttributeType::string(),
+                )
+                .build(),
+            )
+            .with_unique_name_attribute("name")
+            .validate()
+            .unwrap(),
+    );
+    let (mut managed_vpc, mut authored_vpc) = vpc_resources(true);
+    managed_vpc
+        .attributes
+        .insert("comment".into(), string(new_comment));
+    authored_vpc
+        .attributes
+        .insert("comment".into(), string(new_comment));
+    let (mut managed_reader, mut authored_reader) = subnet_resources(false, false);
+    if !named_reader {
+        managed_reader.binding = None;
+        authored_reader.binding = None;
+    }
+    let reader_id = managed_reader.id.clone();
+    let old_value = if source_attribute == "vpc_id" {
+        "vpc-old"
+    } else {
+        "pa-"
+    };
+    managed_reader
+        .attributes
+        .insert("vpc_id".into(), string(old_value));
+    authored_reader
+        .attributes
+        .insert("vpc_id".into(), ref_value("vpc", source_attribute));
+    let mut states = standard_states();
+    states
+        .get_mut(&managed_vpc.id)
+        .unwrap()
+        .attributes
+        .insert("comment".into(), string("pa-").to_snapshot());
+    states
+        .get_mut(&reader_id)
+        .unwrap()
+        .attributes
+        .insert("vpc_id".into(), string(old_value).to_snapshot());
+    if new_reader {
+        states.remove(&reader_id);
+    }
+    (
+        plan_for(
+            vec![managed_vpc, managed_reader],
+            vec![authored_vpc, authored_reader],
+            states,
+            &schemas,
+        ),
+        reader_id,
+    )
+}
+
+#[test]
+fn replaced_reader_known_unchanged_named_has_no_update() {
+    let (plan, id) = replaced_reader_plan("comment", "pa-", false, true);
+    assert!(update_for(&plan, &id).is_none(), "{:#?}", plan.effects());
+}
+
+#[test]
+fn replaced_reader_known_unchanged_anonymous_has_no_update() {
+    let (plan, id) = replaced_reader_plan("comment", "pa-", false, false);
+    assert!(update_for(&plan, &id).is_none(), "{:#?}", plan.effects());
+}
+
+#[test]
+fn replaced_reader_provider_decided_update_retains_reference() {
+    let (plan, id) = replaced_reader_plan("vpc_id", "pa-", false, true);
+    let Effect::Update {
+        to,
+        changed_attributes,
+        ..
+    } = update_for(&plan, &id).unwrap()
+    else {
+        unreachable!()
+    };
+    assert_eq!(changed_attributes, &["vpc_id"]);
+    crate::assert_differ_eq!(to.attributes["vpc_id"], ref_value("vpc", "vpc_id"));
+}
+
+#[test]
+fn replaced_reader_changed_written_update_uses_new_value() {
+    let (plan, id) = replaced_reader_plan("comment", "pb-", false, true);
+    let Effect::Update {
+        to,
+        changed_attributes,
+        ..
+    } = update_for(&plan, &id).unwrap()
+    else {
+        unreachable!()
+    };
+    assert_eq!(changed_attributes, &["vpc_id"]);
+    crate::assert_differ_eq!(to.attributes["vpc_id"], string("pb-"));
+}
+
+#[test]
+fn replaced_reader_new_provider_decided_create_retains_reference() {
+    let (plan, id) = replaced_reader_plan("vpc_id", "pa-", true, true);
+    let to = plan
+        .effects()
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::Create(to) if to.id == id => Some(to),
+            _ => None,
+        })
+        .unwrap();
+    crate::assert_differ_eq!(to.attributes["vpc_id"], ref_value("vpc", "vpc_id"));
+}
+
+#[test]
+fn replaced_reader_new_written_create_uses_known_value() {
+    let (plan, id) = replaced_reader_plan("comment", "pb-", true, true);
+    let to = plan
+        .effects()
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::Create(to) if to.id == id => Some(to),
+            _ => None,
+        })
+        .unwrap();
+    crate::assert_differ_eq!(to.attributes["vpc_id"], string("pb-"));
 }
 
 #[test]
@@ -1081,7 +1234,7 @@ fn binding_spelling_collision_does_not_link_apply_dag_to_anonymous_replace() {
         .collect();
     let analysis = fixture
         .plan
-        .dependency_analysis(unresolved.keys())
+        .dependency_analysis_for_test(unresolved.keys())
         .expect("fixture dependency graph is valid");
 
     assert!(
@@ -1164,7 +1317,7 @@ fn deferred_for_dependent_promotes_replaced_producer_to_cbd_and_avoids_cycle() {
     let plan = create_plan_with_cascades(
         &desired,
         CascadeDependents::new(
-            &crate::differ::CascadeSource::collect_for_test(&unresolved),
+            &crate::differ::CascadeSource::from_resolved_provenance(&unresolved),
             resolve_cascade_targets(
                 DeferredCreateTargets::partition_for_expansion(
                     crate::parser::ResolvedDeferredForExpressions::from_expressions_for_test([
@@ -1221,7 +1374,7 @@ fn deferred_for_dependent_promotes_replaced_producer_to_cbd_and_avoids_cycle() {
         crate::executor::UnresolvedResource::from_pre_resolve(unresolved_vpc),
     )]);
     let deps = plan
-        .dependency_analysis(unresolved_resources.keys())
+        .dependency_analysis_for_test(unresolved_resources.keys())
         .expect("all scheduler dependencies must resolve")
         .into_deps_of();
     let mut remaining = deps;
@@ -1308,7 +1461,7 @@ fn deferred_for_loop_locals_do_not_promote_colliding_top_level_producer() {
         let plan = create_plan_with_cascades(
             &desired,
             CascadeDependents::new(
-                &crate::differ::CascadeSource::collect_for_test(&unresolved),
+                &crate::differ::CascadeSource::from_resolved_provenance(&unresolved),
                 resolve_cascade_targets(
                     DeferredCreateTargets::partition_for_expansion(
                         crate::parser::ResolvedDeferredForExpressions::from_expressions_for_test([
@@ -1389,7 +1542,7 @@ fn deferred_create_cbd_plan(
     let plan = create_plan_with_cascades(
         &desired,
         CascadeDependents::new(
-            &crate::differ::CascadeSource::collect_for_test(&unresolved),
+            &crate::differ::CascadeSource::from_resolved_provenance(&unresolved),
             resolve_cascade_targets(
                 DeferredCreateTargets::partition_for_expansion(
                     crate::parser::ResolvedDeferredForExpressions::from_expressions_for_test([
@@ -1466,7 +1619,7 @@ fn assert_deferred_create_cbd_is_acyclic(plan: &Plan, producer: &ResourceId) {
             .any(|effect| matches!(effect, Effect::DeferredReplace(_)))
     );
     let deps = plan
-        .dependency_analysis(std::iter::empty::<&ResolvedResourceId>())
+        .dependency_analysis_for_test(std::iter::empty::<&ResolvedResourceId>())
         .unwrap()
         .into_deps_of();
     let mut completed = std::collections::BTreeSet::new();
@@ -1836,7 +1989,7 @@ fn issue_4283_known_conflicting_child_cbd_rejected_before_parent_applies() {
     let plan = create_plan_with_cascades(
         &desired,
         CascadeDependents::new(
-            &crate::differ::CascadeSource::collect_for_test(&unresolved),
+            &crate::differ::CascadeSource::from_resolved_provenance(&unresolved),
             resolve_cascade_targets(
                 DeferredCreateTargets::partition_for_expansion(
                     crate::parser::ResolvedDeferredForExpressions::from_expressions_for_test([

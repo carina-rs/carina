@@ -75,7 +75,7 @@ use crate::commands::shared::progress::{
 };
 use crate::commands::shared::state_writeback::{
     ApplyStateSaveInputs, ExportResolutionInputs, FinalizeApplyInput, NoProviderWrites,
-    PostApplyStates, ResolveExportValuesPostApplyInput, SkippedExports,
+    PostApplyStates, PostWritebackState, ResolveExportValuesPostApplyInput, SkippedExports,
     apply_persisted_directive_changes, materialize_exports, persisted_directive_changes,
     resolve_export_values_post_apply,
 };
@@ -270,10 +270,9 @@ fn start_apply_state_saver<S: Clone + Send + Sync + 'static>(
         state_file.unwrap_or_default(),
         writer,
         move |state, result: &ExecutionResult<S>| {
-            // The final save reports skipped recovery retirements once.
             state_save_inputs
                 .build_state(state, result)
-                .map(|writeback| writeback.state)
+                .map(PostWritebackState::into_state)
         },
     )
 }
@@ -992,10 +991,15 @@ pub(crate) async fn finalize_apply<S: Clone>(
     println!();
     println!("{}", "Saving state...".cyan(color_mode));
 
-    let writeback = input
+    let post_writeback = input
         .state_save_inputs
         .build_state(input.state_base.into_state(), input.result)?;
-    let mut state = writeback.state;
+    // Retain warnings until after persistence, when the witness has been consumed.
+    let skipped_retirements = post_writeback
+        .skipped_retirements()
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>();
 
     // `Some` with empty export params is meaningful: the user removed the `exports {}` block,
     // so stale entries the previous apply persisted must be cleared
@@ -1003,13 +1007,12 @@ pub(crate) async fn finalize_apply<S: Clone>(
     // no source-side view of which exports the user intends — see the
     // `FinalizeApplyInput::export_resolution_inputs` doc-comment.
     let export_resolution = if let Some(export_inputs) = input.export_resolution_inputs {
-        PostApplyStates::from_execution(
-            input.result,
+        let post_apply_states = PostApplyStates::from_execution(
             export_inputs.resources,
             export_inputs.data_source_values,
-            &state,
-        )
-        .and_then(|post_apply_states| {
+            &post_writeback,
+        );
+        Some(
             resolve_export_values_post_apply(ResolveExportValuesPostApplyInput {
                 export_params: export_inputs.export_params,
                 pre_resolve_compositions: input.pre_resolve_compositions,
@@ -1019,11 +1022,17 @@ pub(crate) async fn finalize_apply<S: Clone>(
                 wait_aliases: input.wait_aliases,
                 provider_context: export_inputs.provider_context,
             })
-        })
-        .and_then(|values| materialize_exports(&values))
-        .map(|resolution| resolution.write_into(color_mode, &mut state))
+            .and_then(|values| materialize_exports(&values)),
+        )
     } else {
-        Ok(SkippedExports::default())
+        None
+    };
+    let mut state = post_writeback.into_state();
+    let export_resolution = match export_resolution {
+        Some(resolution) => {
+            resolution.map(|resolution| resolution.write_into(color_mode, &mut state))
+        }
+        None => Ok(SkippedExports::default()),
     };
 
     // A provider mutation has already happened. Export materialization is a
@@ -1039,7 +1048,7 @@ pub(crate) async fn finalize_apply<S: Clone>(
                 .await?;
         }
     }
-    for skipped in writeback.skipped_retirements {
+    for skipped in skipped_retirements {
         log::warn!("{skipped}");
     }
     println!(
@@ -1191,6 +1200,7 @@ pub(crate) async fn persist_exports_only(
         managed_current,
         data_source_values,
         &state,
+        schemas,
     );
     let values = resolve_export_values_post_apply(ResolveExportValuesPostApplyInput {
         export_params,
@@ -2904,6 +2914,7 @@ fn import_identifiers_from_current_config<S, V: PlanValueKind>(
     session: &dyn carina_core::validation::deferred_types::ProviderTypeCheckContext,
 ) -> Result<HashMap<ResourceId, Value>, carina_core::resolver::ResolutionError> {
     let mut identifiers = HashMap::new();
+    // Rehydrate import metadata with the same deferred projection as live planning.
     let bindings = pre_data_source_read_bindings(parsed);
     for (id, _) in plan.import_identifiers() {
         if let Some(value) = parsed.state_blocks.iter().find_map(|block| match block {
@@ -2912,7 +2923,7 @@ fn import_identifiers_from_current_config<S, V: PlanValueKind>(
                 to_span: _,
                 id: value,
             } if crate::wiring::resolve_import_target(to, &parsed.resources) == *id => Some(
-                carina_core::resolver::resolve_value_for_plan(value, &bindings, session),
+                carina_core::resolver::resolve_deferred_value_for_plan(value, &bindings, session),
             ),
             _ => None,
         }) {

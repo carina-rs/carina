@@ -41,8 +41,9 @@ fn cascade_source_carries_prefix_values_and_uncarried_dependency_provenance() {
     ])
     .unwrap();
 
-    let CascadeSource(source) =
-        CascadeSource::new(&canonical, authored, &graph, &SchemaRegistry::new()).unwrap();
+    let CascadeSource {
+        resource: source, ..
+    } = CascadeSource::new(&canonical, authored, &graph, &SchemaRegistry::new()).unwrap();
 
     assert_eq!(source.id, canonical.id);
     assert_eq!(source.prefixes, canonical.prefixes);

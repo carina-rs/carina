@@ -517,29 +517,31 @@ pub(super) async fn prepare_post_expansion_plan<M: PostExpansionMode, E>(
             .await?;
         let final_desired = prepare_post_expansion_inputs(final_inputs.inputs(), &prepared);
         let mut state_block_result = Ok(());
-        let plan = prepared.value.finish(resolved_desired_ids.iter(), |plan| {
-            if let Some(missing) = missing_retirements {
-                missing.add_orphan_effects(plan, &addressed.orphans, &configured_missing_ids);
-            }
-            add_deposed_delete_effects(plan, state_file, &addressed.moved_pairs);
-            plan.block_deletes_on_prior_consumer_updates(&directives_map);
-            resolved_views.apply_plan_stability(&plan_input_current, plan, context.schemas());
+        let plan = prepared
+            .value
+            .try_finish(resolved_desired_ids.iter(), |plan| {
+                if let Some(missing) = missing_retirements {
+                    missing.add_orphan_effects(plan, &addressed.orphans, &configured_missing_ids);
+                }
+                add_deposed_delete_effects(plan, state_file, &addressed.moved_pairs);
+                plan.block_deletes_on_prior_consumer_updates(&directives_map);
+                resolved_views.apply_plan_stability(&plan_input_current, plan, context.schemas());
 
-            // State blocks run after differ/deposed identifier errors so `removed`
-            // remains the explicit recovery that can suppress those diagnostics.
-            state_block_result = add_state_block_effects(
-                plan,
-                &parsed.state_blocks,
-                state_file,
-                &addressed.moved_pairs,
-                resolved_views.resources(),
-                StateBlockEvaluationContext {
-                    removed: &resolved_state_block_targets.removed_from,
-                    bindings: resolved_views.bindings(),
-                    session,
-                },
-            );
-        });
+                // State blocks run after differ/deposed identifier errors so `removed`
+                // remains the explicit recovery that can suppress those diagnostics.
+                state_block_result = add_state_block_effects(
+                    plan,
+                    &parsed.state_blocks,
+                    state_file,
+                    &addressed.moved_pairs,
+                    resolved_views.resources(),
+                    StateBlockEvaluationContext {
+                        removed: &resolved_state_block_targets.removed_from,
+                        bindings: resolved_views.bindings(),
+                        session,
+                    },
+                );
+            })?;
         state_block_result?;
 
         let moved_origins = addressed

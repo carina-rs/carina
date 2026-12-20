@@ -1,0 +1,3 @@
+let z = mock.test.resource {
+  name_prefix = cert.comment
+}

@@ -3,6 +3,8 @@
 use crate::resource::{PersistedDirectives, ResolvedDependencies};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
+use crate::effect::deps::ApplyGraphInputs;
+
 use crate::effect::{
     ChangedCreateOnly, DeferredCreatePayload, DeferredReplaceDelete, DeferredReplacePayload,
     Effect, EffectGeneration, NonEmptyDeletes, OutcomeUnknownImportReplacement,
@@ -17,10 +19,12 @@ use crate::plan::{
 use crate::provider::{LiftedSavedAttrs, ProviderRouter};
 use crate::replacement::{Dependent, Dependents, ReplacementRequest, resolve_replacement};
 use crate::resolved_graph::{ExpandedBindingIndex, ExpandedGraphResolutionError};
+#[cfg(any(test, feature = "test-utils"))]
+use crate::resource::plan_input_desired_resources;
 use crate::resource::{
     AbsoluteBindingAddress, ConcreteValue, Current, Directives, PlanInputCurrent, PlanInputDesired,
     PlanInputDesiredResources, ResolvedDataSource, ResolvedResource, ResolvedResourceId, Resource,
-    ResourceId, SnapshotState as State, Value, plan_input_desired_resources,
+    ResourceId, SnapshotState as State, Value,
 };
 use crate::schema::{
     AttrTypeKind, CompiledAttributeType as AttributeType, CompiledResourceSchema as ResourceSchema,
@@ -28,7 +32,9 @@ use crate::schema::{
 };
 use crate::wait::ResolvedWaitBinding;
 use crate::wait::augment::satisfier_augmentation;
-use crate::wait::predicate::resolve_wait_predicate;
+use crate::wait::predicate::{WaitPredicate, resolve_wait_predicate};
+
+use super::replacement_reads::{PlannedReader, ReplacementReadView};
 
 use super::{
     ExistingComparisonInputs, PlanInputSavedAttributes, PlanPriorStates, PlannedListKeyRelease,
@@ -49,13 +55,17 @@ mod creation_tests;
 #[path = "cascade_source_tests.rs"]
 mod cascade_source_tests;
 
+#[cfg(test)]
+#[path = "wait_tests.rs"]
+mod wait_tests;
+
 /// The apply-time target set retained for one planning call.
 ///
 /// Partition finalized loops with [`Self::partition_for_expansion`], which may
 /// produce an empty set. Within one planning call, CBD promotion inspects the
 /// same owned set that deferred-effect emission consumes exactly once. The
 /// private, non-cloneable owner carries that set from [`CascadeDependents`] to
-/// [`PendingCascadePlan::finish`].
+/// [`PendingCascadePlan::try_finish`].
 ///
 /// ```compile_fail,E0423
 /// use carina_core::differ::DeferredCreateTargets;
@@ -181,7 +191,10 @@ impl DeferredCreateTargets {
 /// attribute reads come from the uncarried authored snapshot, including any
 /// consumed prefix-companion references.
 #[derive(Debug)]
-pub struct CascadeSource(ResolvedResource);
+pub struct CascadeSource {
+    pub(super) resource: ResolvedResource,
+    pub(super) authored_prefixes: BTreeMap<String, Value>,
+}
 
 impl CascadeSource {
     /// Pair a canonical resource with its uncarried authored snapshot and resolve
@@ -207,17 +220,39 @@ impl CascadeSource {
             "paired resolved resource resources must keep provider instance order stable"
         );
         authored.id.clone_from(&canonical.id);
+        let authored_prefixes = canonical
+            .prefixes
+            .keys()
+            .filter_map(|base| {
+                let attribute = format!("{base}_prefix");
+                authored
+                    .get_attr(&attribute)
+                    .cloned()
+                    .map(|value| (attribute, value))
+            })
+            .collect();
         let carried =
             crate::identifier::resource_with_canonical_prefixes(canonical, authored.clone());
         graph
             .resolve_resource_with_dependency_source(carried, authored, schemas)
-            .map(Self)
+            .map(|resource| Self {
+                resource,
+                authored_prefixes,
+            })
     }
 
-    /// Fixture adapter for resources with already-resolved cascade provenance.
-    #[cfg(any(test, feature = "test-utils"))]
-    pub fn collect_for_test(resources: &[ResolvedResource]) -> Vec<Self> {
-        resources.iter().cloned().map(Self).collect()
+    /// Adapt resources whose cascade provenance is already resolved, with no
+    /// uncarried authored snapshot, so no authored prefix companions are recorded.
+    /// This is the input `create_plan` has because it does not run the cascade.
+    pub fn from_resolved_provenance(resources: &[ResolvedResource]) -> Vec<Self> {
+        resources
+            .iter()
+            .cloned()
+            .map(|resource| Self {
+                resource,
+                authored_prefixes: BTreeMap::new(),
+            })
+            .collect()
     }
 }
 
@@ -250,7 +285,7 @@ impl CascadeSource {
 pub struct CascadeDependents<'a> {
     managed: &'a [CascadeSource],
     deferred: ResolvedDeferredCreateTargets,
-    apply_time_reads: HashSet<ResourceId>,
+    apply_time_reads: ApplyGraphInputs,
 }
 
 impl<'a> CascadeDependents<'a> {
@@ -264,12 +299,12 @@ impl<'a> CascadeDependents<'a> {
         Self {
             managed,
             deferred,
-            apply_time_reads: values.deferred_reads().map(|(id, _)| id.clone()).collect(),
+            apply_time_reads: values.apply_graph_inputs(),
         }
     }
 
     pub(crate) fn managed(&self) -> impl Iterator<Item = &'a ResolvedResource> {
-        self.managed.iter().map(|source| &source.0)
+        self.managed.iter().map(|source| &source.resource)
     }
 
     // Replaying a provisional computation must not consume the caller's
@@ -285,9 +320,10 @@ impl<'a> CascadeDependents<'a> {
 
 /// Cascaded diff awaiting the remaining, caller-owned planning effects.
 ///
-/// The retained targets stay with this builder until [`Self::finish`] adds their
-/// effects last, after deposed cleanup and state-block adjustments. Its fields
-/// are private; finalization consumes the builder and returns the completed plan.
+/// The retained targets stay with this builder until [`Self::try_finish`] adds
+/// their effects after deposed cleanup and state-block adjustments. The owned
+/// pending-wait plan then decides wait emission from the completed effects.
+/// Its fields are private; finalization consumes the builder.
 ///
 /// ```compile_fail,E0616
 /// use carina_core::differ::PendingCascadePlan;
@@ -301,49 +337,64 @@ impl<'a> CascadeDependents<'a> {
 /// ```compile_fail,E0061
 /// use carina_core::differ::PendingCascadePlan;
 /// fn omit_desired_ids(builder: PendingCascadePlan) {
-///     let _ = builder.finish();
+///     let _ = builder.try_finish();
 /// }
 /// ```
 ///
 /// ```compile_fail,E0382
 /// use carina_core::differ::PendingCascadePlan;
 /// fn finish_twice(builder: PendingCascadePlan) {
-///     let first = builder.finish(std::iter::empty(), |_| {});
-///     let second = builder.finish(std::iter::empty(), |_| {});
+///     let first = builder.try_finish(std::iter::empty(), |_| {});
+///     let second = builder.try_finish(std::iter::empty(), |_| {});
 /// }
 /// ```
 #[must_use = "finish planning to emit the retained deferred targets"]
 pub struct PendingCascadePlan {
-    plan: Plan,
+    plan: PendingWaitPlan,
     deferred: ResolvedDeferredCreateTargets,
     registry: SchemaRegistry,
+    provider: ProviderRouter,
 }
 
 impl PendingCascadePlan {
     /// Complete the remaining planning steps, then emit the very same deferred
     /// targets already consulted during CBD promotion. The callback receives a
     /// restricted view for state-derived ancillary edits, in their historical order.
-    pub fn finish<'a>(
+    pub fn try_finish<'a>(
         self,
         desired_ids: impl IntoIterator<Item = &'a ResolvedResourceId>,
         complete: impl FnOnce(&mut crate::planning_state::PlanFinalization<'_>),
-    ) -> crate::input_rules::FinalizedPlan {
+    ) -> super::PlanComparisonResult<crate::input_rules::FinalizedPlan> {
         let Self {
-            mut plan,
+            plan,
             deferred,
             registry,
+            provider,
         } = self;
-        complete(&mut crate::planning_state::PlanFinalization { plan: &mut plan });
-        add_deferred_create_effects(&mut plan, deferred);
-        plan.own_deferred_child_ops();
-        prepare_plan_replacements(&mut plan, &registry);
-        let analysis = plan.dependency_analysis(desired_ids);
+        let (mut plan, apply_inputs) = plan.finish(&registry, &provider, |plan| {
+            complete(&mut crate::planning_state::PlanFinalization { plan });
+            add_deferred_create_effects(plan, deferred);
+            plan.own_deferred_child_ops();
+        })?;
+        let analysis = plan.dependency_analysis(desired_ids, &apply_inputs);
         let analysis = match analysis {
             Ok(analysis) => analysis,
             Err(failure) => failure.into_parts().0,
         };
         plan.record_unresolved_delete_ordering_analysis(&analysis);
-        crate::input_rules::FinalizedPlan::new(plan)
+        Ok(crate::input_rules::FinalizedPlan::new(plan))
+    }
+
+    /// Unit fixtures use the same fallible finalization and treat provider
+    /// failures as fixture setup failures.
+    #[cfg(test)]
+    pub(crate) fn finish<'a>(
+        self,
+        desired_ids: impl IntoIterator<Item = &'a ResolvedResourceId>,
+        complete: impl FnOnce(&mut crate::planning_state::PlanFinalization<'_>),
+    ) -> crate::input_rules::FinalizedPlan {
+        self.try_finish(desired_ids, complete)
+            .expect("fixture wait finalization must succeed")
     }
 }
 
@@ -941,6 +992,10 @@ pub(super) fn filter_non_removable_removals<S, D>(
 ///         saved, &HashMap::new(), &[]);
 /// }
 /// ```
+/// This low-level entry does not pre-read data sources: every supplied query
+/// remains apply-time work. Callers with pre-read outcomes use
+/// [`create_plan_with_cascades`] and retain those outcomes in [`CascadeDependents`].
+#[cfg(any(test, feature = "test-utils"))]
 pub fn create_plan(
     managed: &[ResolvedResource],
     data_sources: &[ResolvedDataSource],
@@ -1012,6 +1067,7 @@ pub fn create_plan_for_test(
     )
 }
 
+#[cfg(any(test, feature = "test-utils"))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn create_plan_with_provider(
     managed: &[ResolvedResource],
@@ -1040,18 +1096,17 @@ pub(crate) fn create_plan_with_provider(
         &HashSet::new(),
         references,
     )?;
-    let mut plan = build.lower_replacements_and_waits(
+    let plan = build.lower_replacements(
         managed,
+        &CascadeSource::from_resolved_provenance(managed),
         data_sources,
-        provider,
-        &managed_current,
-        registry,
+        ApplyGraphInputs::before_reads(),
+        managed_current,
         wait_bindings,
         directives_map,
-    )?;
-    block_deletes_on_prior_consumer_updates(&mut plan, directives_map);
-    prepare_plan_replacements(&mut plan, registry);
-    Ok(plan)
+    );
+    plan.finish(registry, provider, |_| {})
+        .map(|(plan, _)| plan)
 }
 
 /// Cascade replacements and retain their deferred targets in the returned
@@ -1092,6 +1147,7 @@ pub fn create_plan_with_cascades(
     cascade_dependent_updates(
         &mut build.plan,
         &mut build.pending_replaces,
+        managed.authored(),
         &dependents,
         &managed_current,
         registry,
@@ -1099,20 +1155,20 @@ pub fn create_plan_with_cascades(
         outcome_unknown_import_replacements,
         references,
     )?;
-    let mut plan = build.lower_replacements_and_waits(
+    let plan = build.lower_replacements(
         managed.authored(),
+        dependents.managed,
         data_sources,
-        provider,
-        &managed_current,
-        registry,
+        dependents.apply_time_reads,
+        managed_current,
         wait_bindings,
         directives_map,
-    )?;
-    block_deletes_on_prior_consumer_updates(&mut plan, directives_map);
+    );
     Ok(PendingCascadePlan {
         plan,
         deferred: dependents.deferred,
         registry: registry.clone(),
+        provider: provider.clone(),
     })
 }
 
@@ -1618,16 +1674,22 @@ fn pending_replace_from_parts(
 
 impl PlanBuild {
     #[allow(clippy::too_many_arguments)]
-    fn lower_replacements_and_waits(
+    fn lower_replacements(
         self,
         authored_managed: &[ResolvedResource],
+        sources: &[CascadeSource],
         data_sources: &[ResolvedDataSource],
-        provider: &dyn crate::provider::HostProvider,
-        current_states: &HashMap<ResourceId, PlanInputCurrent>,
-        registry: &SchemaRegistry,
+        apply_inputs: ApplyGraphInputs,
+        current_states: HashMap<ResourceId, PlanInputCurrent>,
         wait_bindings: &[ResolvedWaitBinding],
         prior_directives: &HashMap<ResourceId, PersistedDirectives>,
-    ) -> super::PlanComparisonResult<Plan> {
+    ) -> PendingWaitPlan {
+        let readers = ReplacementReadView::new(
+            authored_managed,
+            sources,
+            &self.pending_replaces,
+            &current_states,
+        );
         let Self {
             mut plan,
             pending_replaces,
@@ -1638,7 +1700,60 @@ impl PlanBuild {
             pending.replacement.project_prior_explicit(prior_directives);
             plan.add_replacement(pending);
         }
-        let known_bindings = known_binding_names(authored_managed, data_sources);
+        readers.apply_to_effects(&mut plan);
+        block_deletes_on_prior_consumer_updates(&mut plan, prior_directives);
+        PendingWaitPlan {
+            plan,
+            wait_bindings: wait_bindings.to_vec(),
+            apply_inputs,
+            current_states,
+            known_bindings: known_binding_names(authored_managed, data_sources),
+        }
+    }
+}
+
+/// Replacement effects with their owned, not-yet-lowered wait declarations.
+///
+/// There is no raw-plan accessor or conversion. Completing all remaining
+/// effects and lowering waits is one consuming transition, shared by the direct
+/// and cascading planning routes.
+struct PendingWaitPlan {
+    plan: Plan,
+    wait_bindings: Vec<ResolvedWaitBinding>,
+    apply_inputs: ApplyGraphInputs,
+    current_states: HashMap<ResourceId, PlanInputCurrent>,
+    known_bindings: HashMap<AbsoluteBindingAddress, ResolvedResourceId>,
+}
+
+#[cfg(test)]
+impl PendingWaitPlan {
+    /// Hand-built admission fixtures have no authored wait declarations.
+    fn for_test(plan: Plan) -> Self {
+        Self {
+            plan,
+            wait_bindings: Vec::new(),
+            apply_inputs: ApplyGraphInputs::before_reads(),
+            current_states: HashMap::new(),
+            known_bindings: HashMap::new(),
+        }
+    }
+}
+
+impl PendingWaitPlan {
+    fn finish(
+        self,
+        registry: &SchemaRegistry,
+        provider: &dyn crate::provider::HostProvider,
+        complete: impl FnOnce(&mut Plan),
+    ) -> super::PlanComparisonResult<(Plan, ApplyGraphInputs)> {
+        let Self {
+            mut plan,
+            wait_bindings,
+            apply_inputs,
+            current_states,
+            known_bindings,
+        } = self;
+        complete(&mut plan);
         // Lower each `wait` declaration into an `Effect::Wait`.
         //
         // Target and explicit dependencies crossed the fallible address
@@ -1682,35 +1797,57 @@ impl PlanBuild {
                 .next()
                 .expect("Equals wait predicate must expose its attribute")
                 .clone();
-            // A `wait`'s only purpose is to gate downstream resources that
-            // reference `<wait-binding>.<attr>` until the `until` predicate
-            // holds (design value semantics: consumers that don't need the
-            // wait reference the target directly and skip it). So emit the
-            // `Effect::Wait` only when at least one resource that depends
-            // on this wait binding has a pending infrastructure change in
-            // this plan. If every consumer is unchanged (or there is no
-            // consumer at all), the wait gates nothing — emitting it would
-            // render a lone `> <binding> (until …)` header on a no-change
-            // plan and poll the target on `apply` for no reason
-            // (carina#3101). A genuinely pending consumer change still
-            // produces the wait + its dependency edge (carina#3085 /
-            // carina#3061 behavior preserved).
-            let gates_a_pending_change =
-                authored_managed.iter().any(|resource| {
-                    resource
-                        .all_dependencies()
-                        .any(|dependency| dependency == wb.id.as_resolved())
-                        && plan.effects().iter().any(|effect| {
-                            effect.resource_id() == &resource.id && effect.is_mutating()
-                        })
-                }) || data_sources.iter().any(|resource| {
-                    resource
-                        .all_dependencies()
-                        .any(|dependency| dependency == wb.id.as_resolved())
-                        && plan.effects().iter().any(|effect| {
-                            effect.resource_id() == &resource.id && effect.is_mutating()
-                        })
-                });
+            // carina#3101: an unused wait gates nothing. Inspect the scheduler's
+            // edges only after every ordinary and deferred effect exists.
+            let gates_a_pending_change = plan.effects().iter().any(|effect| {
+                effect.scheduler_id() != *wb.id.as_resolved()
+                    && apply_inputs
+                        .apply_edges(effect)
+                        .wait_gating_edges()
+                        .iter()
+                        .any(|edge| edge.target() == wb.id.as_resolved())
+            });
+            let completed_readers: Vec<_> = plan
+                .effects()
+                .iter()
+                .filter_map(|effect| match effect {
+                    Effect::Read { resource }
+                        if !apply_inputs.read_runs_at_apply(&resource.id)
+                            && resource.value_dependencies().contains(wb.id.as_resolved()) =>
+                    {
+                        Some(resource.id.clone())
+                    }
+                    _ => None,
+                })
+                .collect();
+            if !gates_a_pending_change && completed_readers.is_empty() {
+                continue;
+            }
+            // Completed observations do not gate a wait, but cannot stand in
+            // for a read that needed to observe the world after it held. Use
+            // the same work decision for rejection and wait elision below.
+            let wait_has_work = match wait_has_work(&plan, &current_states, target_id, &until) {
+                Ok(work) => work,
+                Err(error) => {
+                    plan.add_error(PlanError::new(
+                        diagnostic_id,
+                        PlanErrorKind::UnavailableSecret(error),
+                    ));
+                    continue;
+                }
+            };
+            if wait_has_work {
+                for reader in completed_readers {
+                    plan.add_error(PlanError::new(
+                        reader,
+                        PlanErrorKind::DataSourceReadBeforeWait {
+                            wait_binding: wait_binding.to_string(),
+                            target: diagnostic_id.clone(),
+                            target_binding: wb.until_predicate.root.clone(),
+                        },
+                    ));
+                }
+            }
             if !gates_a_pending_change {
                 continue;
             }
@@ -1722,55 +1859,6 @@ impl PlanBuild {
                 .or(schema_timeout)
                 .unwrap_or(WAIT_DEFAULT_TIMEOUT);
             let interval = schema_interval.unwrap_or(WAIT_DEFAULT_INTERVAL);
-            // A gated wait is still elided when it has no work to do.
-            // carina#3101 covers "no consumer is changing ⇒ the wait gates
-            // nothing ⇒ elide". carina#3358 extends that: even when a
-            // consumer *is* changing (so `gates_a_pending_change` is true),
-            // an unchanged target whose cached state already satisfies the
-            // `until` predicate gives the wait nothing to do — on `apply` it
-            // would poll-and-return immediately. Dragging such a wait into
-            // the plan is pure noise (a `> <binding> (until …)` node with no
-            // pending work), so suppress it. The wait *does* have work when:
-            //   1. the target has no state entry (typically created this
-            //      run) — its post-apply attributes are unknown, must poll;
-            //   2. the target has a mutating effect in this plan — cached
-            //      attributes are stale, must re-poll; or
-            //   3. the target is unchanged but its cached state does not yet
-            //      satisfy the predicate (missing state ⇒ treat as work).
-            let cached_state = current_states
-                .get(target_id.as_inner())
-                .and_then(|current| match current.current() {
-                    Current::Absent(_absent) => None,
-                    Current::Present(present) => Some(present.state()),
-                    Current::CreateInFlight(_pending) => None,
-                    Current::CreateOutcomeUnknown(_unknown) => None,
-                    Current::MissingIdentifier(unidentified) => Some(unidentified.state()),
-                });
-            let cached_inputs = match cached_state
-                .map(|state| crate::wait::evaluation_inputs(&until, &state.attributes))
-                .transpose()
-            {
-                Ok(inputs) => inputs,
-                Err(error) => {
-                    plan.add_error(PlanError::new(
-                        diagnostic_id,
-                        PlanErrorKind::UnavailableSecret(error),
-                    ));
-                    continue;
-                }
-            };
-            let wait_has_work = cached_inputs
-                .as_ref()
-                .map(|inputs| {
-                    let target_is_mutating = plan
-                        .effects()
-                        .iter()
-                        .any(|e| e.resource_id() == target_id.as_inner() && e.is_mutating());
-                    let target_needs_wait = !until.evaluate(inputs);
-
-                    target_is_mutating || target_needs_wait
-                })
-                .unwrap_or(true);
             if !wait_has_work {
                 let authority = super::SatisfiedWaitAuthority(());
                 plan.record_satisfied_wait(
@@ -1800,7 +1888,58 @@ impl PlanBuild {
                 explicit_dependencies,
             });
         }
-        Ok(plan)
+        prepare_plan_replacements(&mut plan, registry);
+        Ok((plan, apply_inputs))
+    }
+}
+
+/// The shared work predicate for completed-read rejection and wait lowering
+/// (#3358 / #4706). Missing state, a pending remote mutation, or an unsatisfied
+/// cached predicate requires work. Secret evaluation failures remain typed.
+fn wait_has_work(
+    plan: &Plan,
+    current_states: &HashMap<ResourceId, PlanInputCurrent>,
+    target_id: &ResolvedResourceId,
+    until: &WaitPredicate,
+) -> Result<bool, crate::resource::UnavailableSecretError> {
+    let cached_state = current_states
+        .get(target_id.as_inner())
+        .and_then(|current| match current.current() {
+            Current::Absent(_absent) => None,
+            Current::Present(present) => Some(present.state()),
+            Current::CreateInFlight(_pending) => None,
+            Current::CreateOutcomeUnknown(_unknown) => None,
+            Current::MissingIdentifier(unidentified) => Some(unidentified.state()),
+        });
+    let cached_inputs = cached_state
+        .map(|state| crate::wait::evaluation_inputs(until, &state.attributes))
+        .transpose()?;
+    Ok(cached_inputs
+        .as_ref()
+        .map(|inputs| {
+            let target_attributes_may_change = plan.effects().iter().any(|effect| {
+                effect.resource_id() == target_id.as_inner() && can_change_remote_attributes(effect)
+            });
+            let target_needs_wait = !until.evaluate(inputs);
+            target_attributes_may_change || target_needs_wait
+        })
+        .unwrap_or(true))
+}
+
+fn can_change_remote_attributes(effect: &Effect) -> bool {
+    match effect {
+        Effect::Read { .. } => false,            // Observes a data source.
+        Effect::Create(_) => true,               // Creates the remote object.
+        Effect::ResumeCreate { .. } => true,     // Continues an unfinished provider create.
+        Effect::Update { .. } => true,           // Writes remote attributes.
+        Effect::Delete { .. } => true,           // Removes the remote object.
+        Effect::Import { .. } => false,          // Reads and adopts an existing object into state.
+        Effect::Remove { .. } => false,          // Forgets local state without deleting the object.
+        Effect::Move { .. } => false,            // Changes only the local address.
+        Effect::ReleaseListKeys { .. } => false, // Changes only local ownership metadata.
+        Effect::Wait { .. } => false,            // Polls without writing remote attributes.
+        Effect::DeferredCreate(_) => true,       // Expands into provider creates.
+        Effect::DeferredReplace(_) => true,      // Expands into provider deletes and creates.
     }
 }
 
@@ -1829,6 +1968,7 @@ fn known_binding_names(
 fn cascade_dependent_updates(
     plan: &mut Plan,
     pending_replaces: &mut HashMap<ResolvedResourceId, ReplacementGroup>,
+    managed: &[ResolvedResource],
     dependents: &CascadeDependents<'_>,
     current_states: &HashMap<ResourceId, PlanInputCurrent>,
     registry: &SchemaRegistry,
@@ -1845,6 +1985,7 @@ fn cascade_dependent_updates(
         let promoted = promote_pending_replaces_for_dependents(
             plan,
             pending_replaces,
+            managed,
             // Deferred children have no concrete desired identities here.
             // Their prior rows are orphan deletes grouped into DeferredReplace
             // by this planner, which replaces them at materialization, including
@@ -1882,7 +2023,9 @@ fn promote_referenced_replaces_to_cbd(
         .effects()
         .iter()
         .filter_map(|effect| match effect {
-            Effect::Read { resource } if dependents.apply_time_reads.contains(&resource.id) => {
+            Effect::Read { resource }
+                if dependents.apply_time_reads.read_runs_at_apply(&resource.id) =>
+            {
                 Some((
                     ResolvedResourceId::new(resource.id.clone()),
                     resource
@@ -1980,6 +2123,7 @@ fn mark_pending_create_before_destroy(
 fn promote_pending_replaces_for_dependents(
     plan: &mut Plan,
     pending_replaces: &mut HashMap<ResolvedResourceId, ReplacementGroup>,
+    managed: &[ResolvedResource],
     unresolved_managed: &[CascadeSource],
     current_states: &HashMap<ResourceId, PlanInputCurrent>,
     registry: &SchemaRegistry,
@@ -1988,8 +2132,16 @@ fn promote_pending_replaces_for_dependents(
     references: &crate::references::ResolvedReferences,
 ) -> super::PlanComparisonResult<bool> {
     let mut promoted = false;
+    let mut readers = ReplacementReadView::new(
+        managed,
+        unresolved_managed,
+        pending_replaces,
+        current_states,
+    );
 
-    for CascadeSource(resource) in unresolved_managed {
+    for source in unresolved_managed {
+        let reader = readers.reader(source);
+        let resource = reader.resource();
         let consumer_identity = resource.resolved_id();
         for dependency in resource.value_dependencies().iter() {
             if !pending_replaces.contains_key(dependency) {
@@ -2000,15 +2152,6 @@ fn promote_pending_replaces_for_dependents(
                 continue;
             }
 
-            let ref_attrs = cascade_ref_attrs(resource, dependency);
-            if ref_attrs.is_empty() {
-                continue;
-            }
-
-            let ref_attr_names: Vec<String> = ref_attrs
-                .iter()
-                .map(|ref_attr| ref_attr.attribute.clone())
-                .collect();
             let Some(current) = current_states.get(&resource.id) else {
                 continue;
             };
@@ -2021,7 +2164,7 @@ fn promote_pending_replaces_for_dependents(
             let desired = PlanInputDesired::with_resource_schema(resource, Some(schema));
             let masked =
                 desired.masked_comparison(current.comparison_attributes(), None, Some(schema));
-            let create_only_refs = crate::differ::PlanningComparison::with_references(
+            let (ref_attrs, create_only_refs) = crate::differ::PlanningComparison::with_references(
                 references,
                 &resource.id,
                 |context| {
@@ -2031,15 +2174,51 @@ fn promote_pending_replaces_for_dependents(
                         Some(schema),
                         context,
                     );
-                    find_changed_create_only(
-                        &ref_attr_names,
+                    let ref_attrs = cascade_ref_attrs(resource, dependency)
+                        .into_iter()
+                        .filter(|reference| {
+                            if reader.prefix_is_unchanged(&reference.attribute) {
+                                return false;
+                            }
+                            match (
+                                views.current().get(&reference.attribute),
+                                views.desired().get(&reference.attribute),
+                            ) {
+                                (Some(current), Some(desired)) => !planned_values_equal(
+                                    current,
+                                    desired,
+                                    schema
+                                        .attributes()
+                                        .get(&reference.attribute)
+                                        .map(|attribute| attribute.attr_type()),
+                                    schema.defs(),
+                                    &context.at_path(&reference.attribute),
+                                ),
+                                _ => true,
+                            }
+                        })
+                        .collect::<Vec<_>>();
+                    let names = ref_attrs
+                        .iter()
+                        .map(|reference| reference.attribute.clone())
+                        .collect::<Vec<_>>();
+                    let create_only = find_changed_create_only(
+                        &names,
                         desired.authored(),
                         &views,
                         schema,
                         context,
-                    )
+                    );
+                    (ref_attrs, create_only)
                 },
             )?;
+            if ref_attrs.is_empty() {
+                continue;
+            }
+            let ref_attr_names = ref_attrs
+                .iter()
+                .map(|reference| reference.attribute.clone())
+                .collect::<Vec<_>>();
 
             if let Some(changed_create_only) = ChangedCreateOnly::new(create_only_refs) {
                 let ref_hints: Vec<(String, String)> = ref_attrs
@@ -2077,6 +2256,12 @@ fn promote_pending_replaces_for_dependents(
                     ) {
                         pending_replaces.insert(consumer_identity.clone(), pending);
                         promoted = true;
+                        readers = ReplacementReadView::new(
+                            managed,
+                            unresolved_managed,
+                            pending_replaces,
+                            current_states,
+                        );
                     } else {
                         continue;
                     }
@@ -2088,7 +2273,7 @@ fn promote_pending_replaces_for_dependents(
             } else if !pending_replaces.contains_key(&consumer_identity)
                 && ensure_consumer_update(
                     plan,
-                    resource,
+                    &reader,
                     &ref_attr_names,
                     current_states,
                     outcome_unknown_import_replacements,
@@ -2191,11 +2376,12 @@ fn take_update_from_plan(
 
 fn ensure_consumer_update(
     plan: &mut Plan,
-    resource: &ResolvedResource,
+    reader: &PlannedReader,
     changed_attributes: &[String],
     current_states: &HashMap<ResourceId, PlanInputCurrent>,
     outcome_unknown_import_replacements: &HashSet<OutcomeUnknownImportReplacement>,
 ) -> bool {
+    let resource = reader.resource();
     if let Some(effect) = plan
         .effects_mut()
         .iter_mut()
@@ -2293,9 +2479,14 @@ mod typed_current_identifier_tests {
         let current = current_with_authoritative_identifier(&resource);
         let mut plan = Plan::new();
 
+        let managed = [resolved.clone()];
+        let sources = CascadeSource::from_resolved_provenance(&managed);
+        let replacements = HashMap::new();
+        let readers = ReplacementReadView::new(&managed, &sources, &replacements, &current);
+        let reader = readers.reader(&sources[0]);
         assert!(ensure_consumer_update(
             &mut plan,
-            &resolved,
+            &reader,
             &["input".to_string()],
             &current,
             &HashSet::new(),
@@ -2427,8 +2618,9 @@ mod review_fix_tests {
         cascade_dependent_updates(
             &mut build.plan,
             &mut build.pending_replaces,
+            &managed,
             &CascadeDependents::new(
-                &crate::differ::CascadeSource::collect_for_test(&unresolved),
+                &crate::differ::CascadeSource::from_resolved_provenance(&unresolved),
                 ResolvedDeferredCreateTargets::default(),
                 &crate::data_source_value::DataSourceValues::empty(),
             ),

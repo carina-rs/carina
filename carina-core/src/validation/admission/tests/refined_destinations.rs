@@ -186,7 +186,7 @@ pub fn check(
                     "name".into(),
                     Value::Concrete(ConcreteValue::String("A".repeat(length).into())),
                 )]),
-                BindingValueSource::Local,
+                BindingValueSource::Managed,
             );
             pending
                 .discharge(&resolved, session)

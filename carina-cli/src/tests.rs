@@ -708,7 +708,10 @@ async fn refresh_pending_states_updates_saved_state_from_provider_read() {
         ),
     )
     .with_recovery_state(Some(&existing_state));
-    let saved = inputs.build_state(existing_state, &refresh).unwrap().state;
+    let saved = inputs
+        .build_state(existing_state, &refresh)
+        .unwrap()
+        .into_state();
 
     let saved_resource = saved.find_resource("aws", "s3.Bucket", "bucket").unwrap();
     carina_core::assert_differ_eq!(
@@ -781,7 +784,10 @@ async fn refresh_pending_states_removes_not_found_resource_from_saved_state() {
         ),
     )
     .with_recovery_state(Some(&existing_state));
-    let saved = inputs.build_state(existing_state, &refresh).unwrap().state;
+    let saved = inputs
+        .build_state(existing_state, &refresh)
+        .unwrap()
+        .into_state();
 
     assert!(saved.find_resource("aws", "s3.Bucket", "bucket").is_none());
 }
@@ -841,7 +847,10 @@ async fn refresh_pending_states_does_not_overwrite_with_stale_snapshot_when_refr
         ),
     )
     .with_recovery_state(Some(&existing_state));
-    let saved = inputs.build_state(existing_state, &refresh).unwrap().state;
+    let saved = inputs
+        .build_state(existing_state, &refresh)
+        .unwrap()
+        .into_state();
 
     let saved_resource = saved.find_resource("aws", "s3.Bucket", "bucket").unwrap();
     carina_core::assert_differ_eq!(
@@ -3764,12 +3773,13 @@ fn write_only_canonical_enum_state_roundtrip_converges_without_diff() {
         None,
     )
     .unwrap();
-    let reloaded = PostApplyStates::without_mutations(
-        NoProviderWrites::for_test(),
+    let reloaded = PostApplyStates::from_execution(
         &[],
-        &HashMap::new(),
         &DataSourceValues::empty(),
-        &saved,
+        &crate::commands::shared::state_writeback::post_writeback_fixture(
+            (saved).clone(),
+            &carina_core::executor::ExecutionResult::<carina_core::resource::ModuleSource>::empty(),
+        ),
     );
 
     let resources = [resource];

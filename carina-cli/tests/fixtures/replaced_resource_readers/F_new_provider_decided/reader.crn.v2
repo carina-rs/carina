@@ -1,0 +1,4 @@
+let dist = mock.test.resource {
+  name = "d"
+  replacement_key = cert.identifier
+}

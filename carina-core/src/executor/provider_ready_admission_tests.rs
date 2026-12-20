@@ -391,7 +391,7 @@ async fn check_apply_errors(attr: AttributeType, authored: Value) {
     bindings.set(
         "producer",
         HashMap::from([("output".into(), text(PLAINTEXT))]),
-        crate::binding_index::BindingValueSource::Local,
+        crate::binding_index::BindingValueSource::Managed,
     );
     let module_gate = ModuleConstraintGate::from_live_compositions(&[]);
     crate::validation::deferred_types::with_session_for_test_async(
@@ -406,7 +406,7 @@ async fn check_apply_errors(attr: AttributeType, authored: Value) {
                 session,
             );
             let resolved =
-                crate::resolver::resolve_ref_value(&authored, &bindings, session).unwrap();
+                crate::resolver::resolve_required_ref_value(&authored, &bindings, session).unwrap();
             for normalized in [false, true] {
                 let managed = Resource::with_provider("test", "Sink", "sink", None)
                     .with_attribute("value", resolved.clone());

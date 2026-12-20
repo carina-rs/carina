@@ -398,7 +398,7 @@ async fn deferred_child_import_reports_resolved_redacted_identifier_before_read(
                 bindings.set_with_completeness(
                     "producer",
                     HashMap::from([("identifier".into(), value)]),
-                    BindingValueSource::Local,
+                    BindingValueSource::Managed,
                     BindingCompleteness::Complete,
                 );
                 let mut display = None;

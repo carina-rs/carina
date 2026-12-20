@@ -497,7 +497,7 @@ fn single_reference_integer_interpolation_checks_resolved_string_constraints() {
             },
         );
         let resolved = deferred_types::with_session_for_test(&config, |session| {
-            crate::resolver::resolve_ref_value_with_config(&authored, &bindings, session)
+            crate::resolver::resolve_required_ref_value(&authored, &bindings, session)
         })
         .unwrap();
         crate::assert_differ_eq!(
@@ -8493,6 +8493,72 @@ fn persisted_export_encoder_rejects_every_secret_value_shape_uniformly() {
 }
 
 #[test]
+fn post_execution_exports_classify_managed_absence_per_export() {
+    use crate::binding_index::{BindingCompleteness, BindingValueSource, ResolvedBindings};
+
+    let exports =
+        [("a", "name"), ("x", "comment")].map(|(name, attribute)| RuntimeInferredExportParam {
+            source: Default::default(),
+            name: name.into(),
+            static_type: crate::static_type::ExportStaticType::Declared(local_type(
+                TypeExpr::String,
+            )),
+            value: Some(
+                crate::resource::PublicValue::admit(RuntimeValue::root_resource_ref(
+                    "src",
+                    attribute,
+                    vec![],
+                ))
+                .unwrap(),
+            ),
+        });
+    let mut applied = ResolvedBindings::default();
+    applied.set_with_completeness(
+        "src",
+        [(
+            "name".into(),
+            RuntimeValue::Concrete(RuntimeConcreteValue::String("src".into())),
+        )],
+        BindingValueSource::Managed,
+        BindingCompleteness::Complete,
+    );
+    let provider_context =
+        loaded_context_for_test(ProviderContext::new(crate::EnvironmentSnapshot::empty()));
+    crate::validation::deferred_types::with_session_for_test(&provider_context, |session| {
+        let plan_phase = crate::parser::retained::ProjectedPhase::plan_context(
+            &crate::resource::knowledge::KnowledgeContext::plan(&applied),
+        );
+        assert!(
+            check_export_values_pre_apply(&exports, &applied, session, plan_phase)
+                .unwrap_err()
+                .contains("src.comment")
+        );
+        let apply_phase = crate::parser::retained::ProjectedPhase::apply_context(
+            &crate::resource::knowledge::KnowledgeContext::apply(&applied),
+        );
+        let checked =
+            check_export_values_pre_apply(&exports, &applied, session, apply_phase).unwrap();
+        let resolved =
+            resolve_export_values_post_apply(&checked, applied.clone(), session, apply_phase)
+                .unwrap();
+        match resolved.as_slice() {
+            [
+                CheckedExportValue::Resolved(ready),
+                CheckedExportValue::UnwrittenManaged { parameter, error },
+            ] => {
+                assert_eq!(ready.name, "a");
+                assert_eq!(parameter.name, "x");
+                assert!(matches!(
+                    error,
+                    crate::resolver::ResolutionError::MissingManagedAttribute { .. }
+                ));
+            }
+            other => panic!("unexpected per-export outcomes: {other:?}"),
+        }
+    });
+}
+
+#[test]
 fn pre_apply_export_check_retains_expression_for_post_apply_resolution() {
     use crate::binding_index::{LivePreApplyInputs, ResolvedBindings};
 
@@ -8566,11 +8632,11 @@ fn pre_apply_export_check_retains_expression_for_post_apply_resolution() {
             )
         })
         .expect("post-apply export resolution");
+    let CheckedExportValue::Resolved(post_apply) = &post_apply.as_slice()[0] else {
+        panic!("the observed identifier must be exportable");
+    };
     crate::assert_differ_eq!(
-        post_apply.as_slice()[0]
-            .value
-            .as_ref()
-            .map(|value| value.as_value()),
+        post_apply.value.as_ref().map(|value| value.as_value()),
         Some(RuntimeValue::Concrete(RuntimeConcreteValue::String(
             "beta-id".into(),
         )))
@@ -8587,7 +8653,7 @@ fn post_apply_export_resolution_retains_checked_upstreams_and_refreshes_locals()
     pre_bindings.set_with_completeness(
         "r",
         [("identifier".into(), string("old-local"))],
-        BindingValueSource::Local,
+        BindingValueSource::Managed,
         BindingCompleteness::Complete,
     );
     pre_bindings.set(
@@ -8665,7 +8731,7 @@ fn post_apply_export_resolution_retains_checked_upstreams_and_refreshes_locals()
         post_bindings.set_with_completeness(
             "r",
             [("identifier".into(), string("new-local"))],
-            BindingValueSource::Local,
+            BindingValueSource::Managed,
             BindingCompleteness::Complete,
         );
         let resolved = crate::validation::deferred_types::with_session_for_test(
@@ -8679,7 +8745,10 @@ fn post_apply_export_resolution_retains_checked_upstreams_and_refreshes_locals()
         )
         .expect("post-apply export resolution");
         assert_eq!(resolved.as_slice().len(), exports.len());
-        for (param, expected) in resolved.iter().zip(["new-local", "k-1", "k-1-new-local"]) {
+        for (outcome, expected) in resolved.iter().zip(["new-local", "k-1", "k-1-new-local"]) {
+            let CheckedExportValue::Resolved(param) = outcome else {
+                panic!("all observed export inputs are present");
+            };
             crate::assert_differ_eq!(
                 param.value.as_ref().map(|value| value.as_value()),
                 Some(&string(expected))
@@ -12245,7 +12314,7 @@ fn issue_4282_deferred_builtin_results_use_existing_resolved_value_checks() {
                 },
             );
             let resolved = deferred_types::with_session_for_test(&config, |session| {
-                crate::resolver::resolve_ref_value_with_config(&authored, &bindings, session)
+                crate::resolver::resolve_required_ref_value(&authored, &bindings, session)
             })
             .unwrap();
             let checked = typecheck::check_type_expr_value(

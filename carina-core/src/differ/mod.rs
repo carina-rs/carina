@@ -5,6 +5,7 @@
 
 mod comparison;
 mod plan;
+mod replacement_reads;
 
 #[cfg(any(test, feature = "test-utils"))]
 #[doc(hidden)]
@@ -30,11 +31,13 @@ use crate::schema::{
 };
 
 #[cfg(any(test, feature = "test-utils"))]
+pub use plan::create_plan;
+#[cfg(any(test, feature = "test-utils"))]
 #[doc(hidden)]
 pub use plan::create_plan_for_test;
 pub use plan::{
     CascadeDependents, CascadeSource, DeferredCreateTargets, PendingCascadePlan,
-    ResolvedDeferredCreateTargets, block_deletes_on_prior_consumer_updates, create_plan,
+    ResolvedDeferredCreateTargets, block_deletes_on_prior_consumer_updates,
     create_plan_with_cascades,
 };
 
@@ -647,7 +650,7 @@ fn extend_disjoint_states<T>(
 ///
 /// Planning-ready managed current states and typed orphans remain separately
 /// owned before the differ, but callers must pass both views to
-/// [`create_plan`]. The differ materializes same-id orphans as current state
+/// [`create_plan_with_cascades`]. The differ materializes same-id orphans as current state
 /// for managed resources and emits orphan deletes only for ids that remain
 /// unmanaged.
 #[derive(Clone, Copy)]
