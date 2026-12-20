@@ -3589,8 +3589,11 @@ fn expand_module_data_source(
                 .collect::<Result<IndexMap<_, _>, ArgumentSubstitutionError>>()
         })
         .transpose()?;
-    if let Some(values) = &dependency_values {
-        authored_slots.preserve_read_inputs_before_folding(values);
+    match &dependency_values {
+        Some(values) => authored_slots.preserve_read_inputs_before_folding(values),
+        // A module-local capture can still contain unsubstituted arguments.
+        // All module read paths share this boundary, including forwarded ifs.
+        None => authored_slots.discard_read_inputs_before_folding(),
     }
     Ok(crate::resource::DataSource {
         id,
@@ -5293,6 +5296,62 @@ mod tests {
             );
         });
     }
+    #[test]
+    fn module_scope_data_source_without_dependency_values_discards_unsubstituted_capture() {
+        dependency_scope_fixture(|resolver| {
+            let mut parsed = crate::parser::parse_and_resolve(
+                "arguments { module_argument: String }\nlet roles = read mock.iam.Roles { name_regex = module_argument }",
+            )
+            .unwrap();
+            let mut source = parsed.data_sources.remove(0);
+            source
+                .authored_slots
+                .preserve_read_inputs_before_folding(&source.attributes);
+            for forwarded in [false, true] {
+                let expanded = if forwarded {
+                    let body = DeferredIfBody::DataSource(Box::new(source.clone()));
+                    let DeferredIfBody::DataSource(expanded) =
+                        expand_forwarded_if_body(&body, resolver.call_path.root(), resolver)
+                            .unwrap()
+                    else {
+                        panic!("expected a forwarded data source");
+                    };
+                    *expanded
+                } else {
+                    expand_module_data_source(&source, None, resolver).unwrap()
+                };
+                assert!(
+                    matches!(
+                        expanded.authored_slots.read_inputs_before_folding(),
+                        crate::parser::retained::ReadInputs::NotCaptured
+                    ),
+                    "module arguments must not survive in a captured input (forwarded: {forwarded})"
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn module_scope_data_source_substitutes_captured_dependency_values() {
+        dependency_scope_fixture(|resolver| {
+            let mut parsed = crate::parser::parse_and_resolve(
+                "arguments { module_argument: String }\nlet roles = read mock.iam.Roles { name_regex = module_argument }",
+            )
+            .unwrap();
+            let source = parsed.data_sources.remove(0);
+            let expanded =
+                expand_module_data_source(&source, Some(&source.attributes), resolver).unwrap();
+            crate::assert_differ_eq!(
+                expanded
+                    .authored_slots
+                    .read_input_before_folding("name_regex")
+                    .unwrap(),
+                &Value::resource_ref("module_argument", "id", vec![])
+                    .resolve_root(&crate::resource::RootScope::new())
+            );
+        });
+    }
+
     #[test]
     fn module_scope_data_source_qualifies_identity_binding_and_dependencies() {
         dependency_scope_fixture(|resolver| {

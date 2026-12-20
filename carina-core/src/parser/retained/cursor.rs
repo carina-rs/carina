@@ -1636,6 +1636,14 @@ impl<B: BindingAddress> ExpressionReport<B> {
     }
 }
 
+/// A read's live input expressions before managed values are folded into them.
+/// Missing captures cannot establish equality with the plan-time input.
+#[derive(Clone)]
+pub enum ReadInputs<B: BindingAddress = RelativeBindingName> {
+    Captured(indexmap::IndexMap<String, Value<ParserPlaceholder, B>>),
+    NotCaptured,
+}
+
 /// Parser-owned attribute inputs, transported with their resource. Empty only
 /// for genuinely non-authored producers; a missing live slot is an error.
 #[derive(Clone)]
@@ -1647,7 +1655,7 @@ pub struct AuthoredSlots<B: BindingAddress = RelativeBindingName> {
     input_origin: Option<SlotDeclarationId>,
     // A read's input expressions before managed attributes are folded into
     // desired literals. This is live-only metadata, like the slots themselves.
-    read_inputs: Option<indexmap::IndexMap<String, Value<ParserPlaceholder, B>>>,
+    read_inputs: ReadInputs<B>,
 }
 // Admission metadata is not part of a resource's value semantics.
 impl<B: BindingAddress> PartialEq for AuthoredSlots<B> {
@@ -1669,22 +1677,22 @@ impl<B: BindingAddress> Default for AuthoredSlots<B> {
             synthetic: Default::default(),
             declaration: None,
             input_origin: None,
-            read_inputs: None,
+            read_inputs: ReadInputs::NotCaptured,
         }
     }
 }
 impl<B: BindingAddress> AuthoredSlots<B> {
     /// The reference-preserving input to a read, for finished-plan comparison
     /// against current managed state. Never part of a saved plan or state row.
-    pub fn read_inputs_before_folding(
-        &self,
-    ) -> Option<&indexmap::IndexMap<String, Value<ParserPlaceholder, B>>> {
-        self.read_inputs.as_ref()
+    pub fn read_inputs_before_folding(&self) -> &ReadInputs<B> {
+        &self.read_inputs
     }
 
     /// Look up an input by its canonical attribute name after schema binding.
     pub fn read_input_before_folding(&self, name: &str) -> Option<&Value<ParserPlaceholder, B>> {
-        let inputs = self.read_inputs.as_ref()?;
+        let ReadInputs::Captured(inputs) = &self.read_inputs else {
+            return None;
+        };
         inputs.get(name).or_else(|| {
             self.aliases
                 .get(name)
@@ -1696,7 +1704,11 @@ impl<B: BindingAddress> AuthoredSlots<B> {
         &mut self,
         inputs: &indexmap::IndexMap<String, Value<ParserPlaceholder, B>>,
     ) {
-        self.read_inputs = Some(inputs.clone());
+        self.read_inputs = ReadInputs::Captured(inputs.clone());
+    }
+
+    pub(crate) fn discard_read_inputs_before_folding(&mut self) {
+        self.read_inputs = ReadInputs::NotCaptured;
     }
 
     #[cfg(test)]
@@ -1865,12 +1877,15 @@ impl<B: BindingAddress> AuthoredSlots<B> {
             synthetic: self.synthetic,
             declaration: self.declaration,
             input_origin: self.input_origin,
-            read_inputs: self.read_inputs.map(|inputs| {
-                inputs
-                    .into_iter()
-                    .map(|(name, value)| (name, value.map_bindings(map)))
-                    .collect()
-            }),
+            read_inputs: match self.read_inputs {
+                ReadInputs::Captured(inputs) => ReadInputs::Captured(
+                    inputs
+                        .into_iter()
+                        .map(|(name, value)| (name, value.map_bindings(map)))
+                        .collect(),
+                ),
+                ReadInputs::NotCaptured => ReadInputs::NotCaptured,
+            },
             slots: self
                 .slots
                 .into_iter()

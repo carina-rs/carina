@@ -439,7 +439,26 @@ fn update_case(
     if deferred {
         ordered(&operations, &["update test.resource.r", "read iam.Roles.q"]);
     } else if !saved {
-        ordered(&operations, &["read iam.Roles.q", "update test.resource.r"]);
+        assert_eq!(
+            operations
+                .lines()
+                .filter(|line| *line == "read iam.Roles.q")
+                .count(),
+            1,
+            "a plan-time read must run exactly once:\n{operations}"
+        );
+        let read = operations
+            .lines()
+            .position(|line| line == "read iam.Roles.q")
+            .unwrap();
+        let update = operations
+            .lines()
+            .position(|line| line == "update test.resource.r")
+            .unwrap();
+        assert!(
+            read < update,
+            "a plan-time read must precede the update:\n{operations}"
+        );
     }
     if chain {
         ordered(&operations, &["read iam.Roles.q", "read iam.Roles.q2"]);
@@ -643,6 +662,42 @@ fn module_argument_configuration(comment: &str, input: &str) -> String {
     format!(
         "let r = mock.test.resource {{ name = 'a' comment = '{comment}' }}\nlet module = use {{ source = './mod' }}\nlet m = module {{ value = {input} }}\n"
     )
+}
+
+#[test]
+fn scope_module_forwarded_if_read_defers_live_and_saved() {
+    for saved in [false, true] {
+        let scenario = module_query_scenario(
+            "arguments { flag: Bool value: String }\nlet inner = use { source = '../inner' }\nlet forwarded = inner { flag = flag value = value }\n",
+        );
+        fs::create_dir(scenario.0.path().join("inner")).unwrap();
+        scenario.write(
+            "inner/main.crn",
+            "arguments { flag: Bool value: String }\nlet q = if flag { read mock.iam.Roles { name_regex = value } }\n",
+        );
+        let mut seed: Value =
+            serde_json::from_slice(&fs::read(scenario.0.path().join("mock.json")).unwrap())
+                .unwrap();
+        seed["data_sources"]["iam.Roles.m.forwarded.q"] = json!({"names_from_name_regex": true});
+        scenario.write("mock.json", &seed.to_string());
+        let configuration = |comment: &str| {
+            format!(
+                "let r = mock.test.resource {{ name = 'a' comment = '{comment}' }}\nlet module = use {{ source = './mod' }}\nlet m = module {{ flag = true value = r.comment }}\n"
+            )
+        };
+        scenario.write("main.crn", &configuration("1"));
+        scenario.run(&["apply", "--auto-approve", "."]);
+        scenario.write("main.crn", &configuration("2"));
+        scenario.timing("m.forwarded.q", true);
+        scenario.run(&["plan", "--out", "change.plan", "."]);
+        scenario.clear();
+        scenario.apply(saved);
+        ordered(
+            &scenario.operations(),
+            &["update test.resource.r", "read iam.Roles.m.forwarded.q"],
+        );
+        scenario.clean();
+    }
 }
 
 #[test]

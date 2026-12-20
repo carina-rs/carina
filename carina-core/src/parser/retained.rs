@@ -69,7 +69,7 @@ mod function_promises;
 pub use cursor::{
     AuthoredCursor, AuthoredSlots, AuthoredUse, CompletenessReport, EdgeRole, ExpansionInstanceId,
     JudgedNodeRef, JudgedSlot, NoAuthoredEvidence, NodeId, ProjectedPhase, ProjectionGeneration,
-    SlotDeclarationId, UnreachedSlot, UseId,
+    ReadInputs, SlotDeclarationId, UnreachedSlot, UseId,
 };
 pub(crate) use cursor::{
     AuthoredForm, AuthoredNavigation, CursorKind, ProjectionAuthority, SourceReference,

@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 
 use carina_core::effect::Effect;
 use carina_core::executor::unresolved_data_source_inputs;
+use carina_core::parser::retained::ReadInputs;
 use carina_core::plan::Plan;
 use carina_core::resource::{ResolvedDataSource, ResolvedResourceId, ResourceId};
 use carina_core::schema::SchemaKind;
@@ -70,7 +71,7 @@ impl ReplacedByPlan {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum DeferReason {
     ReplacedInput,
     InputThroughWaitWithWork,
@@ -203,32 +204,38 @@ fn updated_read_inputs(
             continue;
         }
         let mut current = configured_source_for_read(&sources, &resource.id)?.clone();
-        // Retain schema-supplied inputs, and replace only authored expressions.
-        // Canonical attribute names can differ from authored block aliases.
-        let retained = current.attributes.keys().filter_map(|name| {
-            current
-                .authored_slots
-                .read_input_before_folding(name)
-                .map(|value| (name.clone(), value.clone()))
-        });
-        let retained: IndexMap<_, _> =
-            carina_core::resource::into_expanded_value_map(retained, Some(&current.id))
-                .map_err(AppError::LeftoverPlaceholder)?;
-        current.attributes.extend(retained);
-        carina_core::resolver::resolve_data_source_refs(
-            std::slice::from_mut(&mut current),
-            bindings,
-            session,
-        )?;
-        carina_core::value::canonicalize_data_sources_with_schemas(
-            std::slice::from_mut(&mut current),
-            schemas,
-        )?;
-        let planned = held_errors
-            .iter()
-            .find(|(input, _)| input.id == resource.id)
-            .map_or(&resource.attributes, |(input, _)| &input.attributes);
-        if inputs_differ(planned, &current.attributes) {
+        let input_changed = match current.authored_slots.read_inputs_before_folding() {
+            ReadInputs::NotCaptured => true,
+            ReadInputs::Captured(_) => {
+                // Retain schema-supplied inputs, and replace only authored expressions.
+                // Canonical attribute names can differ from authored block aliases.
+                let retained = current.attributes.keys().filter_map(|name| {
+                    current
+                        .authored_slots
+                        .read_input_before_folding(name)
+                        .map(|value| (name.clone(), value.clone()))
+                });
+                let retained: IndexMap<_, _> =
+                    carina_core::resource::into_expanded_value_map(retained, Some(&current.id))
+                        .map_err(AppError::LeftoverPlaceholder)?;
+                current.attributes.extend(retained);
+                carina_core::resolver::resolve_data_source_refs(
+                    std::slice::from_mut(&mut current),
+                    bindings,
+                    session,
+                )?;
+                carina_core::value::canonicalize_data_sources_with_schemas(
+                    std::slice::from_mut(&mut current),
+                    schemas,
+                )?;
+                let planned = held_errors
+                    .iter()
+                    .find(|(input, _)| input.id == resource.id)
+                    .map_or(&resource.attributes, |(input, _)| &input.attributes);
+                inputs_differ(planned, &current.attributes)
+            }
+        };
+        if input_changed {
             changed.insert(resource.id.clone());
         }
     }
@@ -581,10 +588,14 @@ where
                             resource
                                 .value_dependencies()
                                 .iter()
-                                .find_map(|id| reasons.get(id.as_inner()).copied())
+                                .filter_map(|id| reasons.get(id.as_inner()).copied())
+                                .min()
                         });
                     let Some(reason) = reason else { continue };
-                    reasons.entry(resource.id.clone()).or_insert(reason);
+                    reasons.entry(resource.id.clone()).or_insert_with(|| {
+                        log::debug!("Deferring read {} to apply: {:?}", resource.id, reason);
+                        reason
+                    });
                     let source = configured_source_for_read(&source_by_id, &resource.id)?;
                     pinned
                         .entry(source.id.clone())
@@ -747,6 +758,71 @@ mod tests {
         assert!(
             !unresolved_data_source_inputs(&query).is_empty(),
             "missing state must remain unknown despite the configured other value"
+        );
+    }
+
+    #[test]
+    fn not_captured_read_with_updated_input_defers() {
+        let r = managed("r").with_attribute("comment", text("2"));
+        let authored = source(reference("r", "comment"));
+        let query = source(text("2"));
+        assert!(matches!(
+            query.authored_slots.read_inputs_before_folding(),
+            ReadInputs::NotCaptured
+        ));
+        let graph = carina_core::resolved_graph::ExpandedBindingIndex::for_test_resources(
+            std::slice::from_ref(&r),
+        )
+        .unwrap();
+        let resolved_query = graph
+            .resolve_data_source_with_dependency_source(query.clone(), authored)
+            .unwrap();
+        let plan = plan([
+            update(&r, &["comment"]),
+            Effect::Read {
+                resource: resolved_query.clone(),
+            },
+        ]);
+        let schemas = SchemaRegistry::new();
+        let deferrals = DeferralsByPlan::from_plan(&plan, &[], &HashMap::new(), &schemas);
+        let values = DataSourceValues::from_data_sources(std::slice::from_ref(&query), |query| {
+            DataSourceValue::read(
+                State::existing(query.id.clone(), HashMap::<String, Value>::new()).to_snapshot(),
+            )
+        });
+        let current = crate::managed_current_from_states(HashMap::from([(
+            r.id.clone(),
+            State::existing(r.id.clone(), [("comment".into(), text("1"))])
+                .with_identifier("old-id"),
+        )]));
+        let bindings = data_source_current_bindings_from_refs(
+            &[&r],
+            &[],
+            Phase2DataSourceBindings::Outcomes(&values),
+            ManagedCurrentView::base(&current),
+            &LoadedUpstreamBindings::for_test(Default::default()),
+            &schemas,
+            &[],
+        );
+        let changed = carina_core::validation::deferred_types::with_session_for_test(
+            &carina_core::parser::LoadedProviderContext::empty_for_test(),
+            |session| {
+                updated_read_inputs(
+                    &plan,
+                    &deferrals,
+                    &values,
+                    &[],
+                    &bindings,
+                    &schemas,
+                    session,
+                )
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            deferrals.reason(&resolved_query, changed.contains(&query.id)),
+            Some(DeferReason::InputChangedByUpdate),
+            "missing authored input must never make folded plan-time values compare equal"
         );
     }
 
