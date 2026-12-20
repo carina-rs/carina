@@ -30,6 +30,8 @@ use crate::wait::ResolvedWaitBinding;
 use crate::wait::augment::satisfier_augmentation;
 use crate::wait::predicate::resolve_wait_predicate;
 
+use super::replacement_reads::{PlannedReader, ReplacementReadView};
+
 use super::{
     ExistingComparisonInputs, PlanInputSavedAttributes, PlanPriorStates, PlannedListKeyRelease,
     PlanningComparison, PresentDiff,
@@ -181,7 +183,10 @@ impl DeferredCreateTargets {
 /// attribute reads come from the uncarried authored snapshot, including any
 /// consumed prefix-companion references.
 #[derive(Debug)]
-pub struct CascadeSource(ResolvedResource);
+pub struct CascadeSource {
+    pub(super) resource: ResolvedResource,
+    pub(super) authored_prefixes: BTreeMap<String, Value>,
+}
 
 impl CascadeSource {
     /// Pair a canonical resource with its uncarried authored snapshot and resolve
@@ -207,17 +212,39 @@ impl CascadeSource {
             "paired resolved resource resources must keep provider instance order stable"
         );
         authored.id.clone_from(&canonical.id);
+        let authored_prefixes = canonical
+            .prefixes
+            .keys()
+            .filter_map(|base| {
+                let attribute = format!("{base}_prefix");
+                authored
+                    .get_attr(&attribute)
+                    .cloned()
+                    .map(|value| (attribute, value))
+            })
+            .collect();
         let carried =
             crate::identifier::resource_with_canonical_prefixes(canonical, authored.clone());
         graph
             .resolve_resource_with_dependency_source(carried, authored, schemas)
-            .map(Self)
+            .map(|resource| Self {
+                resource,
+                authored_prefixes,
+            })
     }
 
-    /// Fixture adapter for resources with already-resolved cascade provenance.
-    #[cfg(any(test, feature = "test-utils"))]
-    pub fn collect_for_test(resources: &[ResolvedResource]) -> Vec<Self> {
-        resources.iter().cloned().map(Self).collect()
+    /// Adapt resources whose cascade provenance is already resolved, with no
+    /// uncarried authored snapshot, so no authored prefix companions are recorded.
+    /// This is the input `create_plan` has because it does not run the cascade.
+    pub fn from_resolved_provenance(resources: &[ResolvedResource]) -> Vec<Self> {
+        resources
+            .iter()
+            .cloned()
+            .map(|resource| Self {
+                resource,
+                authored_prefixes: BTreeMap::new(),
+            })
+            .collect()
     }
 }
 
@@ -269,7 +296,7 @@ impl<'a> CascadeDependents<'a> {
     }
 
     pub(crate) fn managed(&self) -> impl Iterator<Item = &'a ResolvedResource> {
-        self.managed.iter().map(|source| &source.0)
+        self.managed.iter().map(|source| &source.resource)
     }
 
     // Replaying a provisional computation must not consume the caller's
@@ -1042,6 +1069,7 @@ pub(crate) fn create_plan_with_provider(
     )?;
     let mut plan = build.lower_replacements_and_waits(
         managed,
+        &CascadeSource::from_resolved_provenance(managed),
         data_sources,
         provider,
         &managed_current,
@@ -1092,6 +1120,7 @@ pub fn create_plan_with_cascades(
     cascade_dependent_updates(
         &mut build.plan,
         &mut build.pending_replaces,
+        managed.authored(),
         &dependents,
         &managed_current,
         registry,
@@ -1101,6 +1130,7 @@ pub fn create_plan_with_cascades(
     )?;
     let mut plan = build.lower_replacements_and_waits(
         managed.authored(),
+        dependents.managed,
         data_sources,
         provider,
         &managed_current,
@@ -1621,6 +1651,7 @@ impl PlanBuild {
     fn lower_replacements_and_waits(
         self,
         authored_managed: &[ResolvedResource],
+        sources: &[CascadeSource],
         data_sources: &[ResolvedDataSource],
         provider: &dyn crate::provider::HostProvider,
         current_states: &HashMap<ResourceId, PlanInputCurrent>,
@@ -1628,6 +1659,12 @@ impl PlanBuild {
         wait_bindings: &[ResolvedWaitBinding],
         prior_directives: &HashMap<ResourceId, PersistedDirectives>,
     ) -> super::PlanComparisonResult<Plan> {
+        let readers = ReplacementReadView::new(
+            authored_managed,
+            sources,
+            &self.pending_replaces,
+            current_states,
+        );
         let Self {
             mut plan,
             pending_replaces,
@@ -1638,6 +1675,7 @@ impl PlanBuild {
             pending.replacement.project_prior_explicit(prior_directives);
             plan.add_replacement(pending);
         }
+        readers.apply_to_effects(&mut plan);
         let known_bindings = known_binding_names(authored_managed, data_sources);
         // Lower each `wait` declaration into an `Effect::Wait`.
         //
@@ -1829,6 +1867,7 @@ fn known_binding_names(
 fn cascade_dependent_updates(
     plan: &mut Plan,
     pending_replaces: &mut HashMap<ResolvedResourceId, ReplacementGroup>,
+    managed: &[ResolvedResource],
     dependents: &CascadeDependents<'_>,
     current_states: &HashMap<ResourceId, PlanInputCurrent>,
     registry: &SchemaRegistry,
@@ -1845,6 +1884,7 @@ fn cascade_dependent_updates(
         let promoted = promote_pending_replaces_for_dependents(
             plan,
             pending_replaces,
+            managed,
             // Deferred children have no concrete desired identities here.
             // Their prior rows are orphan deletes grouped into DeferredReplace
             // by this planner, which replaces them at materialization, including
@@ -1980,6 +2020,7 @@ fn mark_pending_create_before_destroy(
 fn promote_pending_replaces_for_dependents(
     plan: &mut Plan,
     pending_replaces: &mut HashMap<ResolvedResourceId, ReplacementGroup>,
+    managed: &[ResolvedResource],
     unresolved_managed: &[CascadeSource],
     current_states: &HashMap<ResourceId, PlanInputCurrent>,
     registry: &SchemaRegistry,
@@ -1988,8 +2029,16 @@ fn promote_pending_replaces_for_dependents(
     references: &crate::references::ResolvedReferences,
 ) -> super::PlanComparisonResult<bool> {
     let mut promoted = false;
+    let mut readers = ReplacementReadView::new(
+        managed,
+        unresolved_managed,
+        pending_replaces,
+        current_states,
+    );
 
-    for CascadeSource(resource) in unresolved_managed {
+    for source in unresolved_managed {
+        let reader = readers.reader(source);
+        let resource = reader.resource();
         let consumer_identity = resource.resolved_id();
         for dependency in resource.value_dependencies().iter() {
             if !pending_replaces.contains_key(dependency) {
@@ -2000,15 +2049,6 @@ fn promote_pending_replaces_for_dependents(
                 continue;
             }
 
-            let ref_attrs = cascade_ref_attrs(resource, dependency);
-            if ref_attrs.is_empty() {
-                continue;
-            }
-
-            let ref_attr_names: Vec<String> = ref_attrs
-                .iter()
-                .map(|ref_attr| ref_attr.attribute.clone())
-                .collect();
             let Some(current) = current_states.get(&resource.id) else {
                 continue;
             };
@@ -2021,7 +2061,7 @@ fn promote_pending_replaces_for_dependents(
             let desired = PlanInputDesired::with_resource_schema(resource, Some(schema));
             let masked =
                 desired.masked_comparison(current.comparison_attributes(), None, Some(schema));
-            let create_only_refs = crate::differ::PlanningComparison::with_references(
+            let (ref_attrs, create_only_refs) = crate::differ::PlanningComparison::with_references(
                 references,
                 &resource.id,
                 |context| {
@@ -2031,15 +2071,51 @@ fn promote_pending_replaces_for_dependents(
                         Some(schema),
                         context,
                     );
-                    find_changed_create_only(
-                        &ref_attr_names,
+                    let ref_attrs = cascade_ref_attrs(resource, dependency)
+                        .into_iter()
+                        .filter(|reference| {
+                            if reader.prefix_is_unchanged(&reference.attribute) {
+                                return false;
+                            }
+                            match (
+                                views.current().get(&reference.attribute),
+                                views.desired().get(&reference.attribute),
+                            ) {
+                                (Some(current), Some(desired)) => !planned_values_equal(
+                                    current,
+                                    desired,
+                                    schema
+                                        .attributes()
+                                        .get(&reference.attribute)
+                                        .map(|attribute| attribute.attr_type()),
+                                    schema.defs(),
+                                    &context.at_path(&reference.attribute),
+                                ),
+                                _ => true,
+                            }
+                        })
+                        .collect::<Vec<_>>();
+                    let names = ref_attrs
+                        .iter()
+                        .map(|reference| reference.attribute.clone())
+                        .collect::<Vec<_>>();
+                    let create_only = find_changed_create_only(
+                        &names,
                         desired.authored(),
                         &views,
                         schema,
                         context,
-                    )
+                    );
+                    (ref_attrs, create_only)
                 },
             )?;
+            if ref_attrs.is_empty() {
+                continue;
+            }
+            let ref_attr_names = ref_attrs
+                .iter()
+                .map(|reference| reference.attribute.clone())
+                .collect::<Vec<_>>();
 
             if let Some(changed_create_only) = ChangedCreateOnly::new(create_only_refs) {
                 let ref_hints: Vec<(String, String)> = ref_attrs
@@ -2077,6 +2153,12 @@ fn promote_pending_replaces_for_dependents(
                     ) {
                         pending_replaces.insert(consumer_identity.clone(), pending);
                         promoted = true;
+                        readers = ReplacementReadView::new(
+                            managed,
+                            unresolved_managed,
+                            pending_replaces,
+                            current_states,
+                        );
                     } else {
                         continue;
                     }
@@ -2088,7 +2170,7 @@ fn promote_pending_replaces_for_dependents(
             } else if !pending_replaces.contains_key(&consumer_identity)
                 && ensure_consumer_update(
                     plan,
-                    resource,
+                    &reader,
                     &ref_attr_names,
                     current_states,
                     outcome_unknown_import_replacements,
@@ -2191,11 +2273,12 @@ fn take_update_from_plan(
 
 fn ensure_consumer_update(
     plan: &mut Plan,
-    resource: &ResolvedResource,
+    reader: &PlannedReader,
     changed_attributes: &[String],
     current_states: &HashMap<ResourceId, PlanInputCurrent>,
     outcome_unknown_import_replacements: &HashSet<OutcomeUnknownImportReplacement>,
 ) -> bool {
+    let resource = reader.resource();
     if let Some(effect) = plan
         .effects_mut()
         .iter_mut()
@@ -2293,9 +2376,14 @@ mod typed_current_identifier_tests {
         let current = current_with_authoritative_identifier(&resource);
         let mut plan = Plan::new();
 
+        let managed = [resolved.clone()];
+        let sources = CascadeSource::from_resolved_provenance(&managed);
+        let replacements = HashMap::new();
+        let readers = ReplacementReadView::new(&managed, &sources, &replacements, &current);
+        let reader = readers.reader(&sources[0]);
         assert!(ensure_consumer_update(
             &mut plan,
-            &resolved,
+            &reader,
             &["input".to_string()],
             &current,
             &HashSet::new(),
@@ -2427,8 +2515,9 @@ mod review_fix_tests {
         cascade_dependent_updates(
             &mut build.plan,
             &mut build.pending_replaces,
+            &managed,
             &CascadeDependents::new(
-                &crate::differ::CascadeSource::collect_for_test(&unresolved),
+                &crate::differ::CascadeSource::from_resolved_provenance(&unresolved),
                 ResolvedDeferredCreateTargets::default(),
                 &crate::data_source_value::DataSourceValues::empty(),
             ),

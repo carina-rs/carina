@@ -1,0 +1,5 @@
+let cert = mock.test.resource {
+  name_prefix = "certa-"
+  comment = env("REPLACED_READER_COMMENT")
+  replacement_key = "k2"
+}

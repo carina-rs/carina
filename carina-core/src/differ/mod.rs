@@ -5,6 +5,7 @@
 
 mod comparison;
 mod plan;
+mod replacement_reads;
 
 #[cfg(any(test, feature = "test-utils"))]
 #[doc(hidden)]

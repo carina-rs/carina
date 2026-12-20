@@ -1,0 +1,9 @@
+let lookup = read mock.iam.Roles {
+  name_regex = "stable"
+}
+
+let cert = mock.test.resource {
+  name_prefix = "certa-"
+  comment = lookup.names[0]
+  replacement_key = "k1"
+}
