@@ -315,14 +315,6 @@ fn wait_deferred_iterable_reader_saved_plan_apply() {
     saved_plan_apply(Reader::DeferredIterable);
 }
 
-#[derive(Clone, Copy)]
-enum PlanReadCase {
-    NoChange,
-    UpdateSatisfied,
-    UpdateUnsatisfied,
-    Cycle,
-}
-
 fn write_plan_read_configuration(scenario: &Scenario, status: Option<&str>, tag: Option<&str>) {
     let tags = tag
         .map(|tag| format!("  tags = {{ a = \"{tag}\" }}\n"))
@@ -364,94 +356,6 @@ fn assert_completed_read_does_not_emit_wait(output: &Output) {
     assert!(
         !stdout.contains("> cert_issued"),
         "a read completed during plan must not retain the cert_issued wait; stdout:\n{stdout}",
-    );
-}
-
-const PLAN_READ_ERROR: &str = "mock.iam.Roles.lookup: data source was read during planning before wait `cert_issued` on target `mock.test.resource.cert` could hold; this combination is not supported yet. If the read does not need to wait, reference `cert` directly instead of `cert_issued`.";
-
-fn assert_plan_read_error(output: &Output) {
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        !output.status.success(),
-        "planning must reject a completed read taken before its wait could hold; stdout:\n{stdout}\nstderr:\n{stderr}",
-    );
-    assert!(stderr.contains(PLAN_READ_ERROR), "{stderr}");
-}
-
-fn plan_time_read_apply(case: PlanReadCase, saved: bool) {
-    let scenario = Scenario::fresh(Reader::DataSource);
-    match case {
-        PlanReadCase::NoChange => write_plan_read_configuration(&scenario, None, None),
-        PlanReadCase::UpdateSatisfied | PlanReadCase::UpdateUnsatisfied => {
-            write_plan_read_configuration(&scenario, Some("ready"), Some("1"));
-        }
-        PlanReadCase::Cycle => {
-            write_plan_read_configuration(&scenario, None, None);
-            fs::write(scenario.project.join("lookup.crn"), "").unwrap();
-        }
-    }
-    scenario.carina(&["apply", "--auto-approve", "."]);
-    match case {
-        PlanReadCase::NoChange => {
-            write_plan_read_configuration(&scenario, Some("notyet"), None);
-        }
-        PlanReadCase::UpdateSatisfied => {
-            write_plan_read_configuration(&scenario, Some("ready"), Some("2"));
-        }
-        PlanReadCase::UpdateUnsatisfied => {
-            write_plan_read_configuration(&scenario, Some("notyet"), Some("3"));
-        }
-        PlanReadCase::Cycle => {
-            fs::write(
-                scenario.project.join("main.crn"),
-                r#"let cert = mock.test.resource { name = "c"  comment = lookup.names[0] }
-let cert_issued = wait cert { until = cert.comment == "c-id" }
-"#,
-            )
-            .unwrap();
-            fs::write(
-                scenario.project.join("lookup.crn"),
-                "let lookup = read mock.iam.Roles { name_regex = cert_issued.identifier }\n",
-            )
-            .unwrap();
-        }
-    }
-    scenario.carina(&["validate", "."]);
-
-    fs::write(scenario.project.join("operations.log"), "").unwrap();
-    assert_plan_read_error(&scenario.carina_output(&["plan", "."]));
-    if saved {
-        assert_plan_read_error(&scenario.carina_output(&["plan", "--out", "rejected.plan", "."]));
-        assert!(
-            !scenario.project.join("rejected.plan").exists(),
-            "an erroneous plan must not be saved",
-        );
-        let apply = scenario.carina_output(&["apply", "--auto-approve", "rejected.plan"]);
-        assert!(!apply.status.success(), "an unsaved plan cannot be applied");
-    } else {
-        assert_plan_read_error(&scenario.carina_output(&["apply", "--auto-approve", "."]));
-    }
-    let operations = fs::read_to_string(scenario.project.join("operations.log")).unwrap();
-    assert!(
-        operations.lines().all(|line| line.starts_with("read ")),
-        "a planning error must prevent all mutations:\n{operations}",
-    );
-    assert_eq!(
-        operations
-            .lines()
-            .filter(|line| *line == "read test.resource.cert")
-            .count(),
-        2,
-        "only planning refreshes may read cert; there must be no wait poll:\n{operations}",
-    );
-    assert_eq!(
-        operations
-            .lines()
-            .filter(|line| *line == "read iam.Roles.lookup")
-            .count(),
-        2,
-        "each planning attempt must have completed the lookup read:\n{operations}",
     );
 }
 
@@ -538,46 +442,6 @@ fn supported_plan_time_read_apply(plain_resource: bool, saved: bool) {
     };
     assert_eq!(mutations, expected, "{operations}");
     scenario.assert_no_changes();
-}
-
-#[test]
-fn wait_plan_time_read_no_change_live_apply() {
-    plan_time_read_apply(PlanReadCase::NoChange, false);
-}
-
-#[test]
-fn wait_plan_time_read_no_change_saved_plan_apply() {
-    plan_time_read_apply(PlanReadCase::NoChange, true);
-}
-
-#[test]
-fn wait_plan_time_read_update_satisfied_live_apply() {
-    plan_time_read_apply(PlanReadCase::UpdateSatisfied, false);
-}
-
-#[test]
-fn wait_plan_time_read_update_satisfied_saved_plan_apply() {
-    plan_time_read_apply(PlanReadCase::UpdateSatisfied, true);
-}
-
-#[test]
-fn wait_plan_time_read_update_unsatisfied_live_apply() {
-    plan_time_read_apply(PlanReadCase::UpdateUnsatisfied, false);
-}
-
-#[test]
-fn wait_plan_time_read_update_unsatisfied_saved_plan_apply() {
-    plan_time_read_apply(PlanReadCase::UpdateUnsatisfied, true);
-}
-
-#[test]
-fn wait_plan_time_read_cycle_live_apply() {
-    plan_time_read_apply(PlanReadCase::Cycle, false);
-}
-
-#[test]
-fn wait_plan_time_read_cycle_saved_plan_apply() {
-    plan_time_read_apply(PlanReadCase::Cycle, true);
 }
 
 #[test]

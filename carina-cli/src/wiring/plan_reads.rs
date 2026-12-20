@@ -1,4 +1,4 @@
-//! Match data-source dependencies against actual replacements in a finished plan.
+//! Defer reads monotonically from the effects in a finished plan.
 
 use std::collections::{HashMap, HashSet};
 
@@ -6,6 +6,7 @@ use carina_core::effect::Effect;
 use carina_core::executor::unresolved_data_source_inputs;
 use carina_core::plan::Plan;
 use carina_core::resource::{ResolvedDataSource, ResolvedResourceId, ResourceId};
+use carina_core::schema::SchemaKind;
 
 use super::*;
 
@@ -67,6 +68,168 @@ impl ReplacedByPlan {
             .iter()
             .any(|id| self.0.contains(id))
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DeferReason {
+    ReplacedInput,
+    InputThroughWaitWithWork,
+    InputChangedByUpdate,
+}
+
+struct DeferralsByPlan {
+    replaced: ReplacedByPlan,
+    updated: HashSet<ResolvedResourceId>,
+    waits_with_work: HashSet<ResolvedResourceId>,
+}
+
+impl DeferralsByPlan {
+    fn from_plan(
+        plan: &Plan,
+        waits: &[carina_core::wait::ResolvedWaitBinding],
+        current: &HashMap<ResourceId, carina_core::resource::PlanInputCurrent>,
+        schemas: &SchemaRegistry,
+    ) -> Result<Self, AppError> {
+        let mut waits_with_work = HashSet::new();
+        // A declaration can have work even when its only reader completed in
+        // phase 2, so the provisional plan contains no Wait effect yet.
+        for wait in waits {
+            if !plan.effects().iter().any(|effect| {
+                matches!(effect, Effect::Read { resource } if resource.value_dependencies().contains(wait.id.as_resolved()))
+            }) {
+                continue;
+            }
+            let target = wait.target_id.id();
+            let schema = schemas.get(
+                target.provider(),
+                target.resource_type(),
+                SchemaKind::Resource,
+            );
+            let Ok(until) = carina_core::wait::predicate::resolve_wait_predicate(
+                &wait.until_predicate.root,
+                &wait.until_predicate.attribute_segments,
+                wait.until_predicate.rhs.clone(),
+                schema.as_deref(),
+            ) else {
+                // The differ owns the located WaitPredicateInvalid error.
+                continue;
+            };
+            if carina_core::differ::wait_has_work(plan, current, target, &until)
+                .map_err(carina_core::resolver::ResolutionError::from)?
+            {
+                waits_with_work.insert(wait.id.as_resolved().clone());
+            }
+        }
+        Ok(Self {
+            replaced: ReplacedByPlan::from_plan(plan),
+            updated: plan
+                .effects()
+                .iter()
+                .filter_map(|effect| match effect {
+                    Effect::Update { to, .. } => Some(to.resolved_id()),
+                    _ => None,
+                })
+                .collect(),
+            waits_with_work,
+        })
+    }
+
+    fn input_is_updated<S>(&self, source: &ResolvedDataSource<S>) -> bool {
+        source
+            .value_dependencies()
+            .iter()
+            .any(|id| self.updated.contains(id))
+    }
+
+    fn reason<S>(
+        &self,
+        source: &ResolvedDataSource<S>,
+        input_changed: bool,
+    ) -> Option<DeferReason> {
+        if self.replaced.inputs_depend_on_replaced_resource(source) {
+            Some(DeferReason::ReplacedInput)
+        } else if source
+            .value_dependencies()
+            .iter()
+            .any(|id| self.waits_with_work.contains(id))
+        {
+            Some(DeferReason::InputThroughWaitWithWork)
+        } else if input_changed && self.input_is_updated(source) {
+            Some(DeferReason::InputChangedByUpdate)
+        } else {
+            None
+        }
+    }
+}
+
+fn inputs_differ(
+    planned: &IndexMap<String, carina_core::resource::Value>,
+    current: &IndexMap<String, carina_core::resource::Value>,
+) -> bool {
+    use carina_core::resource::{DifferEq, knowledge::KnowledgeContext};
+    // Unknowns are different even when their syntax is identical. Comparing
+    // canonical values also handles built-ins whose arguments changed while
+    // their result did not (e.g. length("1") == length("2")).
+    planned.values().chain(current.values()).any(|value| {
+        !value
+            .knowledge(&KnowledgeContext::validation())
+            .is_ok_and(|proof| proof.into_classification().into_known().is_ok())
+    }) || !planned.differ_eq(current)
+}
+
+fn updated_read_inputs(
+    plan: &Plan,
+    deferrals: &DeferralsByPlan,
+    values: &DataSourceValues,
+    held_errors: &[(DataSource, AppError)],
+    bindings: &ResolvedBindings,
+    schemas: &SchemaRegistry,
+    session: &ValidationProviderCatalog<'_>,
+) -> Result<HashSet<ResourceId>, AppError> {
+    let sources = values
+        .data_sources()
+        .iter()
+        .map(|source| (&source.id, source))
+        .collect();
+    let mut changed = HashSet::new();
+    for effect in plan.effects() {
+        let Effect::Read { resource } = effect else {
+            continue;
+        };
+        if !deferrals.input_is_updated(resource) || deferrals.reason(resource, false).is_some() {
+            continue;
+        }
+        let mut current = configured_source_for_read(&sources, &resource.id)?.clone();
+        // Retain schema-supplied inputs, and replace only authored expressions.
+        // Canonical attribute names can differ from authored block aliases.
+        let retained = current.attributes.keys().filter_map(|name| {
+            current
+                .authored_slots
+                .read_input_before_folding(name)
+                .map(|value| (name.clone(), value.clone()))
+        });
+        let retained: IndexMap<_, _> =
+            carina_core::resource::into_expanded_value_map(retained, Some(&current.id))
+                .map_err(AppError::LeftoverPlaceholder)?;
+        current.attributes.extend(retained);
+        carina_core::resolver::resolve_data_source_refs(
+            std::slice::from_mut(&mut current),
+            bindings,
+            session,
+        )?;
+        carina_core::value::canonicalize_data_sources_with_schemas(
+            std::slice::from_mut(&mut current),
+            schemas,
+        )?;
+        let planned = held_errors
+            .iter()
+            .find(|(input, _)| input.id == resource.id)
+            .map_or(&resource.attributes, |(input, _)| &input.attributes);
+        if inputs_differ(planned, &current.attributes) {
+            changed.insert(resource.id.clone());
+        }
+    }
+    Ok(changed)
 }
 
 /// The final-plan entry accepts only this input. Its fields are private here:
@@ -241,6 +404,9 @@ where
         .into_keys()
         .collect::<HashSet<_>>();
     let refresh_phase = reads.refresh_phase;
+    let provider_context = reads.provider_context;
+    let schemas = reads.schemas;
+    let remote_bindings = reads.remote_bindings;
     let retry_notices = std::sync::Mutex::new(Vec::new());
     let phase2 = read_addressed_data_sources_phase2(
         &reconciled.0,
@@ -259,12 +425,13 @@ where
     let mut values = phase2.values;
     let held_errors = phase2.held_errors;
     let mut pinned = HashMap::new();
+    let mut reasons: HashMap<ResourceId, DeferReason> = HashMap::new();
     // Pin the provisional classifier's terminal deferrals too. This is the
-    // only phase-2 run: neither these nor replacement deferrals are retried.
+    // only phase-2 run: no finished-plan deferral retries provider I/O.
     pinned.extend(
         values
             .deferred_reads()
-            .filter(|(id, _)| !held_errors.iter().any(|(held_id, _)| held_id == *id))
+            .filter(|(id, _)| !held_errors.iter().any(|(input, _)| &input.id == *id))
             .map(|(id, inputs)| (id.clone(), inputs.to_vec())),
     );
     let mut child_cache: HashMap<ResourceId, Current> = HashMap::new();
@@ -341,7 +508,60 @@ where
                 (diagnostics.plan.as_ref(), &diagnostics.artifacts)
             }
         };
-        let replaced = ReplacedByPlan::from_plan(plan);
+        let input_current = if artifacts.resolved_wait_bindings.is_empty() {
+            HashMap::new()
+        } else {
+            carina_core::resource::plan_input_current_map_from_refs(
+                artifacts.managed_current.iter(),
+                schemas,
+                artifacts.expanded_resources.parsed().resources.iter(),
+            )
+        };
+        let deferrals = DeferralsByPlan::from_plan(
+            plan,
+            &artifacts.resolved_wait_bindings,
+            &input_current,
+            schemas,
+        )?;
+        let changed = if deferrals.updated.is_empty() || values.data_sources().is_empty() {
+            HashSet::new()
+        } else {
+            let current_input_bindings = data_source_current_bindings_from_refs(
+                &artifacts
+                    .expanded_resources
+                    .parsed()
+                    .resources
+                    .iter()
+                    .collect::<Vec<_>>(),
+                &artifacts.compositions,
+                Phase2DataSourceBindings::Outcomes(&values),
+                ManagedCurrentView::with_orphans(
+                    &artifacts.managed_current,
+                    &reconciled.0.state.orphans,
+                ),
+                remote_bindings,
+                schemas,
+                &artifacts.wait_aliases,
+            );
+            settle_type_checks_with_warning_policy(
+                carina_core::validation::deferred_types::TypeCheckSession::run(
+                    provider_context,
+                    |session| {
+                        updated_read_inputs(
+                            plan,
+                            &deferrals,
+                            &values,
+                            &held_errors,
+                            &current_input_bindings,
+                            schemas,
+                            session,
+                        )
+                    },
+                ),
+                AppError::Validation,
+                DeferredForWarningPolicy::Suppress,
+            )?
+        };
         let before = pinned.len();
         let source_by_id = values
             .data_sources()
@@ -351,13 +571,17 @@ where
         loop {
             let previous = pinned.len();
             for effect in plan.effects() {
-                if let Effect::Read { resource } = effect
-                    && (replaced.inputs_depend_on_replaced_resource(resource)
-                        || resource
-                            .value_dependencies()
-                            .iter()
-                            .any(|id| pinned.contains_key(id.as_inner())))
-                {
+                if let Effect::Read { resource } = effect {
+                    let reason = deferrals
+                        .reason(resource, changed.contains(&resource.id))
+                        .or_else(|| {
+                            resource
+                                .value_dependencies()
+                                .iter()
+                                .find_map(|id| reasons.get(id.as_inner()).copied())
+                        });
+                    let Some(reason) = reason else { continue };
+                    reasons.entry(resource.id.clone()).or_insert(reason);
                     let source = configured_source_for_read(&source_by_id, &resource.id)?;
                     pinned
                         .entry(source.id.clone())
@@ -374,7 +598,7 @@ where
             warnings.publish(M::warning_policy(), refresh_phase);
             if let Some((_, error)) = held_errors
                 .into_iter()
-                .find(|(id, _)| !pinned.contains_key(id))
+                .find(|(input, _)| !pinned.contains_key(&input.id))
             {
                 return Err(error);
             }
@@ -433,6 +657,10 @@ mod tests {
         Value::resource_ref(binding, attribute, Vec::new()).resolve_root_for_test()
     }
 
+    fn text(value: &str) -> Value {
+        Value::Concrete(ConcreteValue::String(value.into()))
+    }
+
     fn resolved(resource: &Resource) -> ResolvedResource {
         ResolvedResource::new(resource.clone().into_resolved_dependency_phase_for_test())
     }
@@ -478,6 +706,175 @@ mod tests {
         .unwrap();
         let source = graph.resolve_data_source(source.clone()).unwrap();
         replaced.inputs_depend_on_replaced_resource(&source)
+    }
+
+    #[test]
+    fn current_input_bindings_use_state_without_a_desired_value_fallback() {
+        let r = managed("r")
+            .with_attribute("comment", text("2"))
+            .with_attribute("other", text("desired-only"));
+        let mut query =
+            source(reference("r", "comment")).with_attribute("other", reference("r", "other"));
+        let current = crate::managed_current_from_states(HashMap::from([(
+            r.id.clone(),
+            State::existing(r.id.clone(), [("comment".into(), text("1"))])
+                .with_identifier("old-id"),
+        )]));
+        let bindings = data_source_current_bindings_from_refs(
+            &[&r],
+            &[],
+            Phase2DataSourceBindings::Unread(std::slice::from_ref(&query)),
+            ManagedCurrentView::base(&current),
+            &LoadedUpstreamBindings::for_test(Default::default()),
+            &SchemaRegistry::new(),
+            &[],
+        );
+        carina_core::validation::deferred_types::with_session_for_test(
+            &carina_core::parser::LoadedProviderContext::empty_for_test(),
+            |session| {
+                carina_core::resolver::resolve_data_source_refs(
+                    std::slice::from_mut(&mut query),
+                    &bindings,
+                    session,
+                )
+            },
+        )
+        .unwrap();
+        carina_core::assert_differ_eq!(query.attributes["name_regex"], text("1"));
+        assert!(
+            !unresolved_data_source_inputs(&query).is_empty(),
+            "missing state must remain unknown despite the configured other value"
+        );
+    }
+
+    #[test]
+    fn defer_reasons_classify_replacements_and_compare_updated_input_values() {
+        let r = managed("r");
+        let graph = carina_core::resolved_graph::ExpandedBindingIndex::for_test_resources(
+            std::slice::from_ref(&r),
+        )
+        .unwrap();
+        let query = graph
+            .resolve_data_source(source(reference("r", "comment")))
+            .unwrap();
+        let replacement = DeferralsByPlan::from_plan(
+            &plan([Effect::Create(resolved(&r)), old(&r).to_delete_effect()]),
+            &[],
+            &HashMap::new(),
+            &SchemaRegistry::new(),
+        )
+        .unwrap();
+        assert_eq!(
+            replacement.reason(&query, false),
+            Some(DeferReason::ReplacedInput)
+        );
+        // Even a tags-only Update is relevant when the evaluated input differs;
+        // changed attribute names must never decide whether a read is deferred.
+        for attributes in [&["comment"][..], &["tags"][..], &[][..]] {
+            let updated = DeferralsByPlan::from_plan(
+                &plan([update(&r, attributes)]),
+                &[],
+                &HashMap::new(),
+                &SchemaRegistry::new(),
+            )
+            .unwrap();
+            assert_eq!(
+                updated.reason(&query, true),
+                Some(DeferReason::InputChangedByUpdate)
+            );
+            assert_eq!(updated.reason(&query, false), None);
+        }
+        let unchanged =
+            DeferralsByPlan::from_plan(&Plan::new(), &[], &HashMap::new(), &SchemaRegistry::new())
+                .unwrap();
+        assert_eq!(unchanged.reason(&query, true), None);
+    }
+
+    #[test]
+    fn defer_reason_uses_wait_declaration_without_a_wait_effect() {
+        use carina_core::resource::absolute_binding_address_for_test as binding;
+        let r = managed("r");
+        let query = source(reference("ready", "identifier"));
+        let aliases = [WaitAliasSpec {
+            binding: binding("ready"),
+            target: binding("r"),
+        }];
+        let queries = resolve_provisional_data_source_reads(
+            &[&r],
+            &Default::default(),
+            &[],
+            &[query],
+            &Default::default(),
+            &aliases,
+            &Default::default(),
+        )
+        .unwrap();
+        let waits = [carina_core::wait::ResolvedWaitBinding {
+            id: carina_core::resolved_graph::wait_scheduler_id(&binding("ready")),
+            target_id: carina_core::wait::ManagedWaitTarget::for_test(&resolved(&r)),
+            until_raw: "r.comment == true".into(),
+            until_predicate: carina_core::parser::UntilPredicateAst {
+                root: binding("r"),
+                attribute_segments: vec!["comment".into()],
+                rhs: Value::Concrete(ConcreteValue::Bool(true))
+                    .try_into()
+                    .unwrap(),
+            },
+            timeout_secs: None,
+            explicit_dependencies: Default::default(),
+            line: 1,
+        }];
+        let current = crate::plan_input_current_from_states(
+            HashMap::from([(
+                r.id.clone(),
+                State::existing(
+                    r.id.clone(),
+                    [("comment".into(), Value::Concrete(ConcreteValue::Bool(true)))],
+                ),
+            )]),
+            &SchemaRegistry::new(),
+            std::slice::from_ref(&r),
+        );
+        let work = DeferralsByPlan::from_plan(
+            &plan([
+                Effect::Read {
+                    resource: queries[0].clone(),
+                },
+                update(&r, &["tags"]),
+            ]),
+            &waits,
+            &current,
+            &SchemaRegistry::new(),
+        )
+        .unwrap();
+        assert_eq!(
+            work.reason(&queries[0], false),
+            Some(DeferReason::InputThroughWaitWithWork)
+        );
+        let read_plan = plan([Effect::Read {
+            resource: queries[0].clone(),
+        }]);
+        let satisfied =
+            DeferralsByPlan::from_plan(&read_plan, &waits, &current, &SchemaRegistry::new())
+                .unwrap();
+        assert_eq!(satisfied.reason(&queries[0], false), None);
+        let missing =
+            DeferralsByPlan::from_plan(&read_plan, &waits, &HashMap::new(), &SchemaRegistry::new())
+                .unwrap();
+        assert_eq!(
+            missing.reason(&queries[0], false),
+            Some(DeferReason::InputThroughWaitWithWork)
+        );
+    }
+
+    #[test]
+    fn unknown_input_on_either_side_is_different_even_with_identical_syntax() {
+        let known = IndexMap::from([("name_regex".into(), text("1"))]);
+        let unknown = IndexMap::from([("name_regex".into(), reference("r", "comment"))]);
+        assert!(inputs_differ(&known, &unknown));
+        assert!(inputs_differ(&unknown, &known));
+        assert!(inputs_differ(&unknown, &unknown));
+        assert!(!inputs_differ(&known, &known));
     }
 
     #[test]

@@ -3574,8 +3574,24 @@ fn expand_module_data_source(
         resolver,
     )?;
     let directives = resolve_module_directives(directives, resolver)?;
-    let (attributes, authored_slots) =
+    let (attributes, mut authored_slots) =
         expand_module_attributes(attributes, authored_slots, resolver)?;
+    // Reuse the expressions already expanded for dependency collection. This
+    // substitutes parameters in retained read inputs without evaluating the
+    // module expressions an additional time or adding a provenance layer.
+    let dependency_values = dependency_values
+        .map(|values| {
+            values
+                .iter()
+                .map(|(name, value)| {
+                    Ok((name.clone(), resolve_plain_module_value(value, resolver)?))
+                })
+                .collect::<Result<IndexMap<_, _>, ArgumentSubstitutionError>>()
+        })
+        .transpose()?;
+    if let Some(values) = &dependency_values {
+        authored_slots.preserve_read_inputs_before_folding(values);
+    }
     Ok(crate::resource::DataSource {
         id,
         attributes,
@@ -3585,8 +3601,14 @@ fn expand_module_data_source(
             .map(|binding| resolver.resolve_declared_binding(binding))
             .transpose()?,
         dependencies: crate::resource::UnexpandedDependencyFields {
-            value_bindings: match dependency_values {
-                Some(values) => resolve_dependency_values(values.values(), resolver)?,
+            value_bindings: match &dependency_values {
+                Some(values) => {
+                    let mut bindings = HashSet::new();
+                    for value in values.values() {
+                        crate::deps::collect_dependencies(value, &mut bindings);
+                    }
+                    bindings.into_iter().collect()
+                }
                 None => resolve_dependency_bindings(&dependencies.value_bindings, resolver)?,
             },
             depends_on: resolved_depends_on,

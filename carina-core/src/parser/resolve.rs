@@ -1621,6 +1621,16 @@ fn resolve_resource_refs_output<P: ResolveKind, E: ExportParamLike>(
         }
     }
 
+    // Preserve actual expressions, including already-inlined top-level lets,
+    // before the first resolution pass can replace managed refs with literals.
+    for source in &mut parsed.data_sources {
+        if source.authored_slots.read_inputs_before_folding().is_none() {
+            source
+                .authored_slots
+                .preserve_read_inputs_before_folding(&source.attributes);
+        }
+    }
+
     // Save dependency bindings before resolution may change ResourceRef binding names.
     // This preserves direct dependencies that would be lost by recursive resolution
     // (e.g., tgw_attach.transit_gateway_id resolves to tgw.id, losing the tgw_attach dep).

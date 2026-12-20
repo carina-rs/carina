@@ -22,7 +22,7 @@ impl Case {
             "replace_user_attribute" | "update_other_attribute_control" => {
                 ("r.replacement_key", "k1", "comment")
             }
-            "update_input_attribute_stays_plan_time" => ("r.comment", "1", "comment"),
+            "update_input_attribute_defers_to_apply" => ("r.comment", "1", "comment"),
             "replace_with_new_upstream_read_uses_create_before_destroy" => {
                 (r#""${r.comment}-${n.identifier}""#, "1", "replacement_key")
             }
@@ -54,7 +54,7 @@ impl Case {
         self.replacement() && self.has_consumer()
     }
     fn control(self) -> bool {
-        self.name.ends_with("control") || self.name == "update_input_attribute_stays_plan_time"
+        self.name.ends_with("control")
     }
     fn chained(self) -> bool {
         self.name.ends_with("chained")
@@ -67,8 +67,11 @@ impl Case {
     }
 
     fn expected_read_input(self, identity: &str) -> Value {
+        if self.name == "update_input_attribute_defers_to_apply" {
+            return json!({"String": "2"});
+        }
         if self.control() {
-            return json!({"String": if self.name == "update_input_attribute_stays_plan_time" { "2" } else { self.old_input }});
+            return json!({"String": self.old_input});
         }
         if identity == "q2" {
             return json!({"ResourceRef": {"path": {
@@ -474,7 +477,7 @@ fn check_plan(checks: &mut Checks, scenario: &Scenario, label: &str, output: &Ou
         "name_regex: 'k2'".to_owned()
     } else if case.has_new_upstream() {
         r#"name_regex: "1-${n.identifier}""#.to_owned()
-    } else if case.name == "update_input_attribute_stays_plan_time" {
+    } else if case.name == "update_input_attribute_defers_to_apply" {
         "name_regex: '2'".to_owned()
     } else if case.control() {
         format!("name_regex: '{}'", case.old_input)
@@ -644,9 +647,7 @@ fn check_apply(checks: &mut Checks, scenario: &Scenario, label: &str) {
             ),
         );
     }
-    let expected_name = if case.name == "update_input_attribute_stays_plan_time" {
-        "c-new"
-    } else if case.control() {
+    let expected_name = if case.control() {
         "c-old"
     } else if case.chained() {
         "c-new-chain"
@@ -1486,7 +1487,7 @@ fn update_other_attribute_control() {
 
 #[test]
 fn unaffected_read_error_still_reported() {
-    let scenario = Scenario::applied_fixture("update_input_attribute_stays_plan_time");
+    let scenario = Scenario::applied_fixture("update_input_attribute_defers_to_apply");
     scenario.require_existing_match();
     fs::write(
         scenario.project.join("data.crn"),
@@ -1520,9 +1521,8 @@ mock.test.resource {
 }
 
 #[test]
-fn update_input_attribute_stays_plan_time() {
-    // In-place updates are carina#4662.
-    changed_input_case("update_input_attribute_stays_plan_time");
+fn update_input_attribute_defers_to_apply() {
+    changed_input_case("update_input_attribute_defers_to_apply");
 }
 
 #[test]

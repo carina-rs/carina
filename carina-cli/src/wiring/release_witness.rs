@@ -209,6 +209,7 @@ async fn with_final_inputs<'a, M: PostExpansionPreparationMode, E, O>(
                             moved_origins,
                             prev_explicit: addressed.prev_explicit,
                             wait_aliases,
+                            resolved_wait_bindings: Vec::new(),
                         };
                         return finish(
                             FinalPreparation::Diagnostics(Box::new(PostExpansionDiagnostics::new(
@@ -574,6 +575,7 @@ pub(super) async fn prepare_post_expansion_plan<M: PostExpansionMode, E>(
             moved_origins,
             prev_explicit,
             wait_aliases,
+            resolved_wait_bindings,
         };
         let plan = match outcome {
             PlanOutcome::Planned(plan) => plan,
