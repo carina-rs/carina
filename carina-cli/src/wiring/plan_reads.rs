@@ -89,7 +89,7 @@ impl DeferralsByPlan {
         waits: &[carina_core::wait::ResolvedWaitBinding],
         current: &HashMap<ResourceId, carina_core::resource::PlanInputCurrent>,
         schemas: &SchemaRegistry,
-    ) -> Result<Self, AppError> {
+    ) -> Self {
         let mut waits_with_work = HashSet::new();
         // A declaration can have work even when its only reader completed in
         // phase 2, so the provisional plan contains no Wait effect yet.
@@ -114,13 +114,16 @@ impl DeferralsByPlan {
                 // The differ owns the located WaitPredicateInvalid error.
                 continue;
             };
-            if carina_core::differ::wait_has_work(plan, current, target, &until)
-                .map_err(carina_core::resolver::ResolutionError::from)?
-            {
+            let Ok(has_work) = carina_core::differ::wait_has_work(plan, current, target, &until)
+            else {
+                // The differ owns the located UnavailableSecret error.
+                continue;
+            };
+            if has_work {
                 waits_with_work.insert(wait.id.as_resolved().clone());
             }
         }
-        Ok(Self {
+        Self {
             replaced: ReplacedByPlan::from_plan(plan),
             updated: plan
                 .effects()
@@ -131,7 +134,7 @@ impl DeferralsByPlan {
                 })
                 .collect(),
             waits_with_work,
-        })
+        }
     }
 
     fn input_is_updated<S>(&self, source: &ResolvedDataSource<S>) -> bool {
@@ -522,7 +525,7 @@ where
             &artifacts.resolved_wait_bindings,
             &input_current,
             schemas,
-        )?;
+        );
         let changed = if deferrals.updated.is_empty() || values.data_sources().is_empty() {
             HashSet::new()
         } else {
@@ -762,8 +765,7 @@ mod tests {
             &[],
             &HashMap::new(),
             &SchemaRegistry::new(),
-        )
-        .unwrap();
+        );
         assert_eq!(
             replacement.reason(&query, false),
             Some(DeferReason::ReplacedInput)
@@ -776,8 +778,7 @@ mod tests {
                 &[],
                 &HashMap::new(),
                 &SchemaRegistry::new(),
-            )
-            .unwrap();
+            );
             assert_eq!(
                 updated.reason(&query, true),
                 Some(DeferReason::InputChangedByUpdate)
@@ -785,8 +786,7 @@ mod tests {
             assert_eq!(updated.reason(&query, false), None);
         }
         let unchanged =
-            DeferralsByPlan::from_plan(&Plan::new(), &[], &HashMap::new(), &SchemaRegistry::new())
-                .unwrap();
+            DeferralsByPlan::from_plan(&Plan::new(), &[], &HashMap::new(), &SchemaRegistry::new());
         assert_eq!(unchanged.reason(&query, true), None);
     }
 
@@ -845,8 +845,7 @@ mod tests {
             &waits,
             &current,
             &SchemaRegistry::new(),
-        )
-        .unwrap();
+        );
         assert_eq!(
             work.reason(&queries[0], false),
             Some(DeferReason::InputThroughWaitWithWork)
@@ -855,12 +854,10 @@ mod tests {
             resource: queries[0].clone(),
         }]);
         let satisfied =
-            DeferralsByPlan::from_plan(&read_plan, &waits, &current, &SchemaRegistry::new())
-                .unwrap();
+            DeferralsByPlan::from_plan(&read_plan, &waits, &current, &SchemaRegistry::new());
         assert_eq!(satisfied.reason(&queries[0], false), None);
         let missing =
-            DeferralsByPlan::from_plan(&read_plan, &waits, &HashMap::new(), &SchemaRegistry::new())
-                .unwrap();
+            DeferralsByPlan::from_plan(&read_plan, &waits, &HashMap::new(), &SchemaRegistry::new());
         assert_eq!(
             missing.reason(&queries[0], false),
             Some(DeferReason::InputThroughWaitWithWork)

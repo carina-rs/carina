@@ -218,6 +218,6 @@ fn directives_thunk_directive_reference_keeps_base_diagnostics() {
 }
 
 #[test]
-fn directives_thunk_self_reference_keeps_base_diagnostics() {
+fn directives_thunk_self_reference_reports_base_diagnostics_and_cycle() {
     assert_directive_thunk_diagnostics("thunk-self-reference");
 }
