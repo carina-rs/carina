@@ -1313,8 +1313,11 @@ impl<K: AssignmentKind, P: PlaceholderKind, B: BindingAddress> PendingAdmission<
     ) -> Result<PlacedValue<K, P, B>, AdmissionErrors> {
         // Ordinary resolution changes the projection, so it cannot retain a
         // previous placement receipt. The sole apply proof re-enters admission.
-        let value =
-            crate::resolver::resolve_ref_value(&self.inner.candidate.value, resolved, context)?;
+        let value = crate::resolver::resolve_required_ref_value(
+            &self.inner.candidate.value,
+            resolved,
+            context,
+        )?;
         let mut candidate = self.inner.candidate;
         match self.inner.assignment {
             AssignmentVerdict::Proven(_) => {}

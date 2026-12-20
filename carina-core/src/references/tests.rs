@@ -2316,7 +2316,7 @@ async fn apply_concrete_plan_reference_reresolves_without_widening_equivalent_pa
         bindings.set(
             "dependency",
             HashMap::from([("key".into(), string("alias/live"))]),
-            BindingValueSource::Local,
+            BindingValueSource::Managed,
         );
         let outcome = crate::executor::execute_live_plan(
             &fixture.router,

@@ -10220,7 +10220,7 @@ mod tests {
             let deferred_result = crate::validation::deferred_types::with_session_for_test(
                 &crate::parser::LoadedProviderContext::empty_for_test(),
                 |session| {
-                    crate::resolver::resolve_ref_value(
+                    crate::resolver::resolve_required_ref_value(
                         &resources[0].attributes["value"],
                         &bindings,
                         session,
@@ -10231,7 +10231,7 @@ mod tests {
             let static_result = crate::validation::deferred_types::with_session_for_test(
                 &crate::parser::LoadedProviderContext::empty_for_test(),
                 |session| {
-                    crate::resolver::resolve_ref_value(
+                    crate::resolver::resolve_required_ref_value(
                         &static_value,
                         &ResolvedBindings::default(),
                         session,

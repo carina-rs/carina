@@ -42,6 +42,10 @@ impl Scenario {
     }
 
     fn command(&self, args: &[&str]) -> Output {
+        self.command_with_environment(args, &[])
+    }
+
+    fn command_with_environment(&self, args: &[&str], environment: &[(&str, &str)]) -> Output {
         let mut command = Command::new(env!("CARGO_BIN_EXE_carina"));
         for (name, _) in std::env::vars_os() {
             if name.to_string_lossy().starts_with("CARINA_MOCK_") {
@@ -57,6 +61,7 @@ impl Scenario {
                 self.project.join("mock-provider-state.json"),
             )
             .env("CARINA_MOCK_OP_LOG", self.project.join("operations.log"))
+            .envs(environment.iter().copied())
             .args(args)
             .output()
             .unwrap()
@@ -268,12 +273,20 @@ fn completed_reads_deferred_only_plan_preserves_base_detailed_exitcode() {
         "mock.test.resource { name = \"c-${q.names[0]}\" }",
         "",
     );
-    scenario.apply();
-    let mut seed = scenario.seed();
-    for attributes in seed["states"].as_object_mut().unwrap().values_mut() {
-        attributes.as_object_mut().unwrap().remove("identifier");
-    }
-    scenario.write_seed(&seed);
+    let data_path = scenario.project.join("data.crn");
+    let data = fs::read_to_string(&data_path).unwrap();
+    fs::write(&data_path, "").unwrap();
+    // A partial read-back proves this output is pending rather than absent.
+    // Add the query after the partial create so setup has no failed consumer.
+    let partial = scenario.command_with_environment(
+        &["apply", "--auto-approve", "--lock=false", "."],
+        &[
+            ("CARINA_MOCK_PARTIAL_CREATE_FOR", "*"),
+            ("CARINA_MOCK_PARTIAL_CREATE_MISSING", "identifier"),
+        ],
+    );
+    assert_eq!(partial.status.code(), Some(2), "{partial:?}");
+    fs::write(data_path, data).unwrap();
     let json = scenario.json();
     let effects = json["plan"]["effects"].as_array().unwrap();
     assert_eq!(effects.len(), 1, "{json}");

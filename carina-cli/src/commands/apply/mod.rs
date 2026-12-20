@@ -2869,6 +2869,7 @@ fn import_identifiers_from_current_config<S, V: PlanValueKind>(
     session: &dyn carina_core::validation::deferred_types::ProviderTypeCheckContext,
 ) -> Result<HashMap<ResourceId, Value>, carina_core::resolver::ResolutionError> {
     let mut identifiers = HashMap::new();
+    // Rehydrate import metadata with the same deferred projection as live planning.
     let bindings = pre_data_source_read_bindings(parsed);
     for (id, _) in plan.import_identifiers() {
         if let Some(value) = parsed.state_blocks.iter().find_map(|block| match block {
@@ -2877,7 +2878,7 @@ fn import_identifiers_from_current_config<S, V: PlanValueKind>(
                 to_span: _,
                 id: value,
             } if crate::wiring::resolve_import_target(to, &parsed.resources) == *id => Some(
-                carina_core::resolver::resolve_value_for_plan(value, &bindings, session),
+                carina_core::resolver::resolve_deferred_value_for_plan(value, &bindings, session),
             ),
             _ => None,
         }) {

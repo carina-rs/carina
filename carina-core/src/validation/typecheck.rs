@@ -383,7 +383,7 @@ impl<'a> TypecheckProviderContext<'a> {
 
         let projected;
         let value = if matches!(value, Value::Deferred(_)) {
-            projected = match crate::resolver::project_ref_value_status(
+            projected = match crate::resolver::project_deferred_ref_value_status(
                 value,
                 &crate::binding_index::ResolvedBindings::default(),
                 config,

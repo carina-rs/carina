@@ -866,7 +866,17 @@ pub(crate) fn materialize_exports(
 
     let mut resolved_exports = HashMap::new();
     let mut skipped = Vec::new();
-    for param in export_params.iter() {
+    for outcome in export_params.iter() {
+        let param = match outcome {
+            carina_core::validation::CheckedExportValue::Resolved(parameter) => parameter,
+            carina_core::validation::CheckedExportValue::UnwrittenManaged { parameter, error } => {
+                skipped.push(SkippedExport {
+                    name: parameter.name.clone(),
+                    reason: error.to_string(),
+                });
+                continue;
+            }
+        };
         if let Some(ref value) = param.value {
             match PersistedExportValue::encode(value) {
                 Ok(json) => {
@@ -8678,8 +8688,13 @@ mod export_writeback_tests {
         })
         .expect("post-apply export resolution should succeed");
 
+        let carina_core::validation::CheckedExportValue::Resolved(parameter) =
+            &values.as_slice()[0]
+        else {
+            panic!("partial read-back remains a pending export value");
+        };
         assert!(matches!(
-            values.as_slice()[0].value.as_ref().map(|value| value.as_value()),
+            parameter.value.as_ref().map(|value| value.as_value()),
             Some(Value::Deferred(DeferredValue::Unknown(
                 ApplyTimeUnknown::PendingReRead(pending)
             ))) if pending == &PendingReRead::incomplete(

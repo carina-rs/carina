@@ -290,7 +290,7 @@ fn secret_origin_4275_resolver_access_errors_drop_inner_payloads() {
         crate::resource::SecretPayload::from_observation(access),
     ));
     let error = deferred_types::with_session_for_test(&config(), |session| {
-        crate::resolver::resolve_ref_value(
+        crate::resolver::resolve_required_ref_value(
             &secret,
             &crate::binding_index::ResolvedBindings::default(),
             session,

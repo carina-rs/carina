@@ -3070,7 +3070,7 @@ fn bind_constraint_expression(
         }
         if let Some(bindings) = resolved_bindings
             && let Ok(resolved) =
-                crate::resolver::resolve_ref_value(&value, bindings, arguments.config)
+                crate::resolver::resolve_deferred_ref_value(&value, bindings, arguments.config)
         {
             value = resolved;
         }

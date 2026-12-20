@@ -49,7 +49,7 @@ pub(super) enum SingleEffectResult<'a, S> {
     Wait {
         started: StartedEffect<'a, S>,
         binding: String,
-        target_binding: String,
+        target_binding: crate::resource::AbsoluteBindingAddress,
         outcome: WaitOutcome,
         duration: Duration,
     },
