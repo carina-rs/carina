@@ -995,22 +995,20 @@ pub(crate) async fn finalize_apply<S: Clone>(
     // no source-side view of which exports the user intends — see the
     // `FinalizeApplyInput::export_resolution_inputs` doc-comment.
     let export_resolution = if let Some(export_inputs) = input.export_resolution_inputs {
-        PostApplyStates::from_execution(
+        let post_apply_states = PostApplyStates::from_execution(
             input.result,
             export_inputs.resources,
             export_inputs.data_source_values,
             &state,
-        )
-        .and_then(|post_apply_states| {
-            resolve_export_values_post_apply(ResolveExportValuesPostApplyInput {
-                export_params: export_inputs.export_params,
-                pre_resolve_compositions: input.pre_resolve_compositions,
-                post_apply_states: &post_apply_states,
-                remote_bindings: export_inputs.remote_bindings,
-                schemas: input.state_save_inputs.schemas(),
-                wait_aliases: input.wait_aliases,
-                provider_context: export_inputs.provider_context,
-            })
+        );
+        resolve_export_values_post_apply(ResolveExportValuesPostApplyInput {
+            export_params: export_inputs.export_params,
+            pre_resolve_compositions: input.pre_resolve_compositions,
+            post_apply_states: &post_apply_states,
+            remote_bindings: export_inputs.remote_bindings,
+            schemas: input.state_save_inputs.schemas(),
+            wait_aliases: input.wait_aliases,
+            provider_context: export_inputs.provider_context,
         })
         .and_then(|values| materialize_exports(&values))
         .map(|resolution| resolution.write_into(color_mode, &mut state))

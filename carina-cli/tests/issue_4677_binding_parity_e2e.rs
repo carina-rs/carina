@@ -1,5 +1,5 @@
-//! Preserve main's desired-value bindings outside prefix-generated leaves.
-//! Fixtures are also used by the main-binary measurements in fix4-report.txt.
+//! Post-observation bindings use provider observations and accepted state.
+//! Unaccepted configured values cannot supply exports (carina#4703).
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -87,7 +87,12 @@ impl Scenario {
     fn assert_exports(&self, expected: Value) {
         let state = self.state();
         eprintln!("MEASURE state={state:#}");
-        assert_eq!(state["exports"], expected, "{state:#}");
+        let empty = json!({});
+        assert_eq!(
+            state.get("exports").unwrap_or(&empty),
+            &expected,
+            "{state:#}"
+        );
     }
 
     fn seed_nested(&self, literal_export: bool) {
@@ -128,8 +133,21 @@ fn success(output: &Output) {
     );
 }
 
+fn unwritten(output: &Output, exports: &[&str]) {
+    let text = render(output);
+    assert_eq!(output.status.code(), Some(1), "{text}");
+    assert!(text.contains("State saved"), "{text}");
+    assert!(!text.contains("Apply complete!"), "{text}");
+    for export in exports {
+        assert!(
+            text.contains(&format!("! export {export} not written")),
+            "{text}",
+        );
+    }
+}
+
 #[test]
-fn nested_write_only_export_first_apply_matches_main() {
+fn nested_write_only_export_first_apply_exports_accepted_state_value() {
     let scenario = Scenario::new("nested");
     let output = scenario.apply();
     success(&output);
@@ -138,7 +156,7 @@ fn nested_write_only_export_first_apply_matches_main() {
 }
 
 #[test]
-fn nested_write_only_export_no_op_apply_matches_main() {
+fn nested_write_only_export_no_op_apply_preserves_prior_export_without_writeback() {
     let scenario = Scenario::new("nested");
     scenario.seed_nested(true);
     let output = scenario.apply();
@@ -149,7 +167,7 @@ fn nested_write_only_export_no_op_apply_matches_main() {
 }
 
 #[test]
-fn nested_write_only_export_state_refresh_matches_main() {
+fn nested_write_only_export_state_refresh_exports_accepted_state_value() {
     let scenario = Scenario::new("nested");
     scenario.seed_nested(true);
     let output = scenario.run(&["state", "refresh", "."], None);
@@ -159,7 +177,7 @@ fn nested_write_only_export_state_refresh_matches_main() {
 }
 
 #[test]
-fn nested_write_only_export_exports_only_apply_matches_main() {
+fn nested_write_only_export_exports_only_apply_exports_accepted_state_value() {
     let scenario = Scenario::new("nested");
     scenario.seed_nested(false);
     let output = scenario.apply();
@@ -170,29 +188,56 @@ fn nested_write_only_export_exports_only_apply_matches_main() {
 }
 
 #[test]
-fn create_failure_exports_desired_values_like_main() {
+fn nested_write_only_export_failed_update_keeps_accepted_state_value() {
+    let scenario = Scenario::new("nested");
+    scenario.seed_nested(true);
+    let before = scenario.state()["resources"][0]["current"]["nested_write_only"].clone();
+    assert!(!before.as_object().unwrap().is_empty());
+    scenario.write(&scenario.source.replace("cs-1", "cs-2"));
+
+    let output = scenario.run(
+        &["apply", "--auto-approve", "."],
+        Some("CARINA_MOCK_UPDATE_FAIL_FOR"),
+    );
+
+    let text = render(&output);
+    assert_eq!(output.status.code(), Some(1), "{text}");
+    assert!(
+        text.contains("CARINA_MOCK_UPDATE_FAIL_FOR requested update failure"),
+        "{text}",
+    );
+    assert!(text.contains("State saved"), "{text}");
+    assert!(!text.contains("export cs not written"), "{text}");
+    scenario.assert_exports(json!({"cs": "cs-1"}));
+    assert_eq!(
+        scenario.state()["resources"][0]["current"]["nested_write_only"],
+        before,
+    );
+}
+
+#[test]
+fn create_failure_leaves_unobserved_exports_unwritten() {
     let scenario = Scenario::new("create_failure");
     let output = scenario.run(
         &["apply", "--auto-approve", "."],
         Some("CARINA_MOCK_CREATE_FAIL_FOR"),
     );
     let text = render(&output);
-    assert_eq!(output.status.code(), Some(1), "{text}");
+    unwritten(&output, &["rname", "rcomment"]);
     assert!(
         text.contains("CARINA_MOCK_CREATE_FAIL_FOR requested create failure"),
         "{text}"
     );
     assert!(
-        text.contains("Apply failed. 0 succeeded, 1 failed."),
+        text.contains("Apply failed. 0 succeeded, 1 failed, 2 exports not written"),
         "{text}"
     );
-    assert!(!text.contains("not written"), "{text}");
-    scenario.assert_exports(json!({"rname": "failed-create", "rcomment": "desired-create"}));
+    scenario.assert_exports(json!({}));
     assert_eq!(scenario.state()["resources"], json!([]));
 }
 
 #[test]
-fn update_failure_exports_desired_values_like_main() {
+fn update_failure_exports_provider_read_back_values() {
     let scenario = Scenario::new("update_failure");
     scenario.write(&scenario.source.replace("desired-update", "old-update"));
     success(&scenario.apply());
@@ -212,7 +257,7 @@ fn update_failure_exports_desired_values_like_main() {
         "{text}"
     );
     assert!(!text.contains("not written"), "{text}");
-    scenario.assert_exports(json!({"rcomment": "desired-update"}));
+    scenario.assert_exports(json!({"rcomment": "old-update"}));
     assert_eq!(
         scenario.state()["resources"][0]["current"]["attributes"]["comment"],
         "old-update"
@@ -220,7 +265,7 @@ fn update_failure_exports_desired_values_like_main() {
 }
 
 #[test]
-fn state_refresh_before_create_exports_desired_values_like_main() {
+fn state_refresh_before_create_leaves_exports_unwritten() {
     let scenario = Scenario::new("refresh_absent");
     // Refresh returns early for an empty state. An unrelated existing resource
     // reaches export resolution while r itself has never been created.
@@ -229,8 +274,8 @@ fn state_refresh_before_create_exports_desired_values_like_main() {
     scenario.write(&scenario.source);
     fs::write(scenario.project.join("operations.log"), "").unwrap();
     let output = scenario.run(&["state", "refresh", "."], None);
-    success(&output);
-    scenario.assert_exports(json!({"rname": "not-created", "rcomment": "desired-before-create"}));
+    unwritten(&output, &["rname", "rcomment"]);
+    scenario.assert_exports(json!({}));
     let state = scenario.state();
     assert_eq!(state["resources"].as_array().unwrap().len(), 1, "{state:#}");
     assert_eq!(state["resources"][0]["binding"], "seed", "{state:#}");

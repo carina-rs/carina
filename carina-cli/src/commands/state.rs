@@ -1946,6 +1946,10 @@ pub(crate) async fn run_state_refresh_locked(
             &sorted_resources,
             &parsed.compositions,
             &plan_input_current,
+            &refreshed_state
+                .state
+                .build_saved_attrs()
+                .lift(ctx.schemas()),
             &data_source_values,
             provider_inputs.remote_bindings(),
             &wait_aliases,

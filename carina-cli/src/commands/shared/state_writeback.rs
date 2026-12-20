@@ -188,16 +188,15 @@ impl NoProviderWrites {
     }
 }
 
-/// Desired resources and observations ready for export resolution after an
+/// Managed identities and observations ready for export resolution after an
 /// apply or state refresh.
 ///
-/// [`Self::from_execution`] replaces pre-apply desired attributes with the
-/// resolved, secret-preserving desired attributes that the executor records
-/// into its bindings via `record_applied` (carina#4704).
-/// [`Self::without_mutations`] requires [`NoProviderWrites`] to retain the
-/// resolved desired view for refresh and export-only persistence.
-/// Export resolution accepts this bundle instead
-/// of a separate, potentially stale resource slice.
+/// Resources supply binding identities and schema correspondence only.
+/// Managed attribute values enter the post-observation view exclusively
+/// through `ObservedManagedBindings`, built from the merged current states
+/// and the accepted nested write-only records in the current state rows.
+/// Export resolution accepts this bundle instead of a separate, potentially
+/// stale resource slice.
 ///
 /// Pinning the merge rule in a type closes a class of bug that
 /// recurred between #3266 and #3271. Two facts about the inputs:
@@ -226,12 +225,12 @@ pub(crate) struct PostApplyStates {
         Resource<ModuleSource, carina_core::resource::NoPlaceholder, AbsoluteBindingAddress, ()>,
     >,
     managed_current: HashMap<ResourceId, Current>,
+    accepted: carina_core::provider::RawSavedAttrs,
     data_source_values: DataSourceValues,
 }
 
 impl PostApplyStates {
-    /// Use the desired attributes the executor records into its bindings via
-    /// `record_applied`, preserving the pre-apply desired view for other resources.
+    /// Combine execution observations with the resource rows being saved.
     pub(crate) fn from_execution<S>(
         result: &ExecutionResult<S>,
         resources: &[Resource<
@@ -242,51 +241,16 @@ impl PostApplyStates {
         >],
         data_source_values: &DataSourceValues,
         state: &StateFile,
-    ) -> Result<Self, AppError> {
-        let mut post = Self::from_observations(
+    ) -> Self {
+        Self::from_observations(
             resources,
             &result.managed_current,
             data_source_values,
             state,
-        );
-        for resource in &mut post.managed_resources {
-            let accepted_desired = match result.applied_states.get(&resource.id) {
-                Some(Applied::Complete { state: _, request }) => {
-                    Some(request.resolved_desired_attributes())
-                }
-                Some(Applied::Observed(identified)) => {
-                    Some(identified.resolved_desired_attributes())
-                }
-                // These creates did not finish with accepted desired attributes.
-                Some(Applied::CreateInFlight(_))
-                | Some(Applied::CreateOutcomeUnknown(_))
-                | Some(Applied::CreateEnded) => None,
-                // Imported/Moved only cover deferred-child takeovers; those runtime-synthesized
-                // children never appear here. DataSource/WaitSnapshot are not provider writes of
-                // managed desired attributes, so keep the desired-first view.
-                Some(Applied::Imported(_))
-                | Some(Applied::Moved { state: _, from: _ })
-                | Some(Applied::DataSource(_))
-                | Some(Applied::WaitSnapshot(_)) => None,
-                None => None,
-            };
-            if let Some(accepted_desired) = accepted_desired {
-                resource.attributes = accepted_desired
-                    .values()
-                    .iter()
-                    .map(|(key, value)| {
-                        value
-                            .to_value_at(format!("{}.{}", resource.id, key))
-                            .map(|value| (key.clone(), value))
-                            .map_err(carina_core::value::SerializationError::UnavailableSecret)
-                    })
-                    .collect::<Result<_, _>>()?;
-            }
-        }
-        Ok(post)
+        )
     }
 
-    /// Retain resolved desired attributes when no mutation ran in this process.
+    /// Combine refreshed observations when no mutation ran in this process.
     ///
     /// State-derived managed entries win on key collision (see the
     /// type-level doc-comment for why).
@@ -331,6 +295,7 @@ impl PostApplyStates {
         Self {
             managed_resources: resources.to_vec(),
             managed_current,
+            accepted: state.build_saved_attrs(),
             data_source_values: data_source_values.clone(),
         }
     }
@@ -741,9 +706,9 @@ pub(crate) struct SkippedExport {
 /// 2. Split the resources into a managed view (Managed +
 ///    DataSource collapsed onto `Resource` by field projection)
 ///    and a composition view ([`LiveComposition::try_from`]).
-/// 3. Build the usual desired-first view from the desired attributes the
-///    executor records into its bindings via `record_applied`, using observations
-///    only for prefix-generated attributes, via [`ResolvedBindings::post_observation_live`].
+/// 3. Build an observation-only managed view through
+///    [`ResolvedBindings::post_observation_live`]. An unobserved resource has
+///    no binding; configured attributes cannot stand in for a failed write.
 /// 4. Re-resolve each composition's `ResourceRef`s against that view via
 ///    [`resolve_live_composition_refs_post_apply`] (#3175), so a composition that
 ///    references a Replaced managed gets the *post*-replace value.
@@ -816,6 +781,7 @@ pub(crate) fn resolve_export_values_post_apply(
                     &input.post_apply_states.managed_resources,
                     &[],
                     &plan_input_current,
+                    &input.post_apply_states.accepted.clone().lift(input.schemas),
                     input.post_apply_states.data_source_values(),
                     input.remote_bindings,
                     input.wait_aliases,
@@ -8400,11 +8366,11 @@ mod export_writeback_tests {
     }
 
     #[test]
-    fn completed_writes_export_accepted_desired_values() {
+    fn completed_writes_export_provider_read_back_values() {
         let before = dependent_resource("alpha-id");
         let accepted = dependent_resource("beta-id");
-        // Desired values must also win over provider normalization, so the
-        // fix cannot merely prefer post-apply state over desired attributes.
+        // Read-back normalization is authoritative even when the accepted
+        // desired attributes differ from the provider's observation.
         let observed = State::<NoPlaceholder>::existing(
             before.id.clone(),
             HashMap::from([(
@@ -8459,14 +8425,13 @@ mod export_writeback_tests {
                 &[before.clone().into_value_snapshot()],
                 &DataSourceValues::empty(),
                 &state,
-            )
-            .unwrap();
-            assert_dependent_export(&post, "beta-id");
+            );
+            assert_dependent_export(&post, "BETA-ID");
         }
     }
 
     #[test]
-    fn resources_without_completed_writes_keep_desired_first_exports() {
+    fn resources_without_completed_writes_export_observed_values() {
         let before = dependent_resource("alpha-id");
         let observed_desired = dependent_resource("beta-id");
         let observed = State::<NoPlaceholder>::existing(
@@ -8517,9 +8482,8 @@ mod export_writeback_tests {
                 &resources,
                 &DataSourceValues::empty(),
                 &state,
-            )
-            .unwrap();
-            assert_dependent_export(&post, "alpha-id");
+            );
+            assert_dependent_export(&post, "beta-id");
         }
         let post = PostApplyStates::without_mutations(
             NoProviderWrites::for_test(),
@@ -8528,11 +8492,11 @@ mod export_writeback_tests {
             &DataSourceValues::empty(),
             &state,
         );
-        assert_dependent_export(&post, "alpha-id");
+        assert_dependent_export(&post, "beta-id");
     }
 
     #[test]
-    fn completed_write_preserves_nested_secret_shape() {
+    fn completed_write_does_not_publish_unobserved_desired_secrets() {
         let before = dependent_resource("alpha-id");
         let accepted = before.clone().with_attribute(
             "credentials",
@@ -8564,20 +8528,15 @@ mod export_writeback_tests {
             &[before.into_value_snapshot()],
             &DataSourceValues::empty(),
             &StateFile::new(),
-        )
-        .unwrap();
-        let Value::Concrete(ConcreteValue::List(items)) =
-            &post.managed_resources[0].attributes["credentials"]
-        else {
-            panic!("accepted credentials must retain their list shape");
-        };
-        let Value::Concrete(ConcreteValue::Map(fields)) = &items[0] else {
-            panic!("accepted credentials must retain their map shape");
-        };
-        assert!(matches!(
-            &fields["token"],
-            Value::Deferred(DeferredValue::Secret(_))
-        ));
+        );
+        let params = [export_param(
+            "credentials",
+            Value::<NoPlaceholder, RelativeBindingName>::resource_ref("d", "credentials", vec![]),
+        )];
+        let (exports, skipped) = resolve_export_parts_with_states(&params, &post);
+        assert!(exports.is_empty());
+        assert_eq!(skipped.len(), 1);
+        assert_eq!(skipped[0].name, "credentials");
     }
 
     #[test]

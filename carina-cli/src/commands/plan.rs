@@ -6212,11 +6212,10 @@ pub(crate) fn check_exports_pre_apply<D>(
         carina_core::validation::deferred_types::TypeCheckSession::run(
             input.provider_context,
             |session| {
-                // carina#3248: build the unified pre-apply bindings view so an
-                // export referencing `<module_instance>.<attr>` chains through the
-                // composition to the managed sibling literal (carina#3246).
+                // Export projection has its own type: observed ignored values
+                // must not enter resource inputs or module constraint checks.
                 let bindings =
-                    carina_core::binding_index::ResolvedBindings::pre_apply_live_from_state(
+                    carina_core::binding_index::ExportProjectionBindings::from_live_state(
                         carina_core::binding_index::LivePreApplyStateInputs {
                             managed: input.resources,
                             compositions: input.compositions,
@@ -6230,16 +6229,10 @@ pub(crate) fn check_exports_pre_apply<D>(
                         input
                             .state_file
                             .map(|file| file as &dyn carina_core::value::BindingState),
-                    );
+                    )
+                    .map_err(|error| error.to_string())?;
 
-                carina_core::validation::check_export_values_pre_apply(
-                    input.export_params,
-                    &bindings,
-                    session,
-                    carina_core::parser::retained::ProjectedPhase::plan_context(
-                        &carina_core::resource::knowledge::KnowledgeContext::plan(&bindings),
-                    ),
-                )
+                bindings.check_exports(input.export_params, session)
             },
         ),
         |message| message,

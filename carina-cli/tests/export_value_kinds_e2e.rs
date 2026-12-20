@@ -115,10 +115,9 @@ fn apply_and_check(project: &Path, case: &str, expected_file: &str) {
     exports.unwrap_or_else(|error| panic!("{case}: {error}\nsubsequent plan:\n{plan_text}"));
     assert!(plan.status.success(), "{case}: plan failed:\n{plan_text}");
     if case == "ignore_changes_update" && expected_file == "expected_exports.step2.json" {
-        // Pin v0.20.0 behaviour: exports carry the authored value of an ignored attribute.
         assert!(
             !plan_text.contains("Exports:"),
-            "{case}: replan must not change exports:\n{plan_text}",
+            "{case}: ignored attributes must not produce an export diff:\n{plan_text}",
         );
         assert!(
             plan_text.contains("0 to add, 0 to change, 0 to destroy"),
@@ -163,6 +162,22 @@ fn check_case(case: &str) {
         let operations_path = project.path().join("mock-operations.log");
         let before = fs::read_to_string(&operations_path).expect("initial mock operations");
         fs::copy(second_step, project.path().join("main.crn")).expect("install step two");
+        if case == "ignore_changes_update" {
+            let plan = run(project.path(), &["plan", "."]);
+            let text = output_text(&plan);
+            assert!(
+                plan.status.success(),
+                "{case}: step two plan failed:\n{text}"
+            );
+            assert!(
+                !text.contains("Exports:"),
+                "{case}: ignored attributes must not produce an export diff before apply:\n{text}",
+            );
+            assert!(
+                text.contains("0 to add, 1 to change, 0 to destroy"),
+                "{case}: the non-ignored tag update must still be planned:\n{text}",
+            );
+        }
         apply_and_check(project.path(), case, "expected_exports.step2.json");
         let after = fs::read_to_string(operations_path).expect("updated mock operations");
         let mutations: Vec<_> = after[before.len()..]

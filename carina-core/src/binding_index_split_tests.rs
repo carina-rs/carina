@@ -13,7 +13,7 @@ use std::collections::HashMap;
 
 use indexmap::IndexMap;
 
-use crate::binding_index::ResolvedBindings;
+use crate::binding_index::{LivePostObservationInputs, ObservedManagedBindings, ResolvedBindings};
 use crate::resolver::{
     ValueResolution, resolve_required_ref_value_status as resolve_ref_value_status,
 };
@@ -74,7 +74,21 @@ fn managed_views_split_required_absence_from_fallback_absence() {
         };
         let views = [
             (false, ResolvedBindings::pre_apply_live(inputs())),
-            (true, ResolvedBindings::post_observation_live(inputs())),
+            (
+                true,
+                ResolvedBindings::post_observation_live(LivePostObservationInputs {
+                    managed: ObservedManagedBindings::from_current(
+                        [(&managed[0].id, managed[0].binding.as_ref().unwrap())],
+                        current,
+                        &crate::provider::RawSavedAttrs::default()
+                            .lift(&crate::schema::SchemaRegistry::new()),
+                    ),
+                    compositions: &[],
+                    data_source_values: &data,
+                    remote_bindings: &remote,
+                    wait_aliases: &aliases,
+                }),
+            ),
             (
                 false,
                 ResolvedBindings::pre_data_source_read_live(LivePreDataSourceReadInputs {
@@ -124,15 +138,17 @@ fn managed_views_split_required_absence_from_fallback_absence() {
             &crate::parser::LoadedProviderContext::empty_for_test(),
             |session| {
                 for (observed, bindings) in views {
-                    let expected = if !present {
-                        BindingCompleteness::Incomplete
+                    let expected = if observed && !present {
+                        None
+                    } else if !present {
+                        Some(BindingCompleteness::Incomplete)
                     } else if observed {
-                        BindingCompleteness::Complete
+                        Some(BindingCompleteness::Complete)
                     } else {
-                        BindingCompleteness::Unplanned
+                        Some(BindingCompleteness::Unplanned)
                     };
                     for name in ["a", "ready"] {
-                        assert_eq!(bindings.completeness(name), Some(&expected));
+                        assert_eq!(bindings.completeness(name), expected.as_ref());
                         assert_eq!(
                             bindings.attribute_absence_is_definitive(name, "comment"),
                             observed && present
@@ -328,7 +344,7 @@ fn known_plan_stability_refines_prior_and_new_resource_absence() {
 #[test]
 fn managed_attribute_modes_follow_observations_and_wait_aliases() {
     use crate::binding_index::{
-        BindingCompleteness, BindingValueSource, LivePreApplyInputs, ManagedAttributeInputMode,
+        BindingCompleteness, BindingValueSource, ManagedAttributeInputMode,
         SecretPreservingAttributes, WaitAliasSpec,
     };
     use crate::schema::{
@@ -360,10 +376,13 @@ fn managed_attribute_modes_follow_observations_and_wait_aliases() {
         &schemas,
         &managed,
     );
-    let observed = ResolvedBindings::post_observation_live(LivePreApplyInputs {
-        managed: &managed,
+    let observed = ResolvedBindings::post_observation_live(LivePostObservationInputs {
+        managed: ObservedManagedBindings::from_current(
+            [(&managed[0].id, managed[0].binding.as_ref().unwrap())],
+            &current,
+            &crate::provider::RawSavedAttrs::default().lift(&crate::schema::SchemaRegistry::new()),
+        ),
         compositions: &[],
-        managed_current: &current,
         data_source_values: &crate::data_source_value::DataSourceValues::empty(),
         remote_bindings: &Default::default(),
         wait_aliases: &[WaitAliasSpec {
