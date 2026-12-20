@@ -1807,25 +1807,16 @@ impl PendingWaitPlan {
                         .iter()
                         .any(|edge| edge.target() == wb.id.as_resolved())
             });
-            let completed_readers: Vec<_> = plan
-                .effects()
-                .iter()
-                .filter_map(|effect| match effect {
-                    Effect::Read { resource }
-                        if !apply_inputs.read_runs_at_apply(&resource.id)
-                            && resource.value_dependencies().contains(wb.id.as_resolved()) =>
-                    {
-                        Some(resource.id.clone())
-                    }
-                    _ => None,
-                })
-                .collect();
-            if !gates_a_pending_change && completed_readers.is_empty() {
+            let has_completed_reader = plan.effects().iter().any(|effect| {
+                matches!(effect, Effect::Read { resource }
+                    if !apply_inputs.read_runs_at_apply(&resource.id)
+                        && resource.value_dependencies().contains(wb.id.as_resolved()))
+            });
+            if !gates_a_pending_change && !has_completed_reader {
                 continue;
             }
-            // Completed observations do not gate a wait, but cannot stand in
-            // for a read that needed to observe the world after it held. Use
-            // the same work decision for rejection and wait elision below.
+            // The finished-plan read loop reclassifies completed readers and
+            // replans before apply. This pass lowers only scheduled readers.
             let wait_has_work = match wait_has_work(&plan, &current_states, target_id, &until) {
                 Ok(work) => work,
                 Err(error) => {
@@ -1836,18 +1827,6 @@ impl PendingWaitPlan {
                     continue;
                 }
             };
-            if wait_has_work {
-                for reader in completed_readers {
-                    plan.add_error(PlanError::new(
-                        reader,
-                        PlanErrorKind::DataSourceReadBeforeWait {
-                            wait_binding: wait_binding.to_string(),
-                            target: diagnostic_id.clone(),
-                            target_binding: wb.until_predicate.root.clone(),
-                        },
-                    ));
-                }
-            }
             if !gates_a_pending_change {
                 continue;
             }
@@ -1893,10 +1872,10 @@ impl PendingWaitPlan {
     }
 }
 
-/// The shared work predicate for completed-read rejection and wait lowering
+/// The shared work predicate for finished-plan read deferral and wait lowering
 /// (#3358 / #4706). Missing state, a pending remote mutation, or an unsatisfied
 /// cached predicate requires work. Secret evaluation failures remain typed.
-fn wait_has_work(
+pub fn wait_has_work(
     plan: &Plan,
     current_states: &HashMap<ResourceId, PlanInputCurrent>,
     target_id: &ResolvedResourceId,

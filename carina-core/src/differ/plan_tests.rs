@@ -5230,7 +5230,7 @@ fn wait_omitted_when_only_reader_completed_during_plan() {
 }
 
 #[test]
-fn completed_wait_read_with_pending_wait_is_a_plan_error() {
+fn completed_wait_read_with_pending_wait_is_provisional() {
     for (until_status, current_domain) in [
         ("notyet", "example.test"),
         ("ready", "old.example.test"),
@@ -5238,17 +5238,10 @@ fn completed_wait_read_with_pending_wait_is_a_plan_error() {
     ] {
         let (plan, _) = completed_read_wait_plan(until_status, current_domain);
         assert!(
-            plan.has_errors(),
-            "a completed read before a wait with work must fail planning; until={until_status}, current_domain={current_domain}: {plan:?}",
+            !plan.has_errors(),
+            "the finished-plan read loop must defer this provisional read: {plan:?}"
         );
-        assert_eq!(plan.errors().len(), 1, "{plan:?}");
-        assert_eq!(plan.errors()[0].resource_id.identity_str(), Some("lookup"));
-        assert_eq!(
-            plan.errors()[0]
-                .display_with_project_dir(std::path::Path::new("."))
-                .to_string(),
-            "mock.iam.Roles.lookup: data source was read during planning before wait `cert_issued` on target `mock.acm.Certificate.cert` could hold; this combination is not supported yet. If the read does not need to wait, reference `cert` directly instead of `cert_issued`.",
-        );
+        assert!(!plan.effects().iter().any(Effect::is_wait));
     }
 }
 

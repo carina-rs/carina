@@ -38,7 +38,7 @@ pub use plan::create_plan_for_test;
 pub use plan::{
     CascadeDependents, CascadeSource, DeferredCreateTargets, PendingCascadePlan,
     ResolvedDeferredCreateTargets, block_deletes_on_prior_consumer_updates,
-    create_plan_with_cascades,
+    create_plan_with_cascades, wait_has_work,
 };
 
 // Only the differ can construct the capability to mint and record satisfied waits.

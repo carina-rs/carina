@@ -10489,22 +10489,32 @@ async fn replacement_read_plan_with_provider_omissions(
         },
         carina_provider_mock::MockScope::file(mock_state).unwrap(),
     );
-    let parsed = parse(
-        source,
+    // The CLI loader captures read inputs during root reference resolution,
+    // before managed attributes are folded into their desired values.
+    std::fs::write(directory.path().join("main.crn"), source).unwrap();
+    let loaded = carina_core::config_loader::load_configuration_with_config(
+        &carina_core::paths::ResolvedPath::new(directory.path()).unwrap(),
         &carina_core::parser::ProviderContext::new(carina_core::EnvironmentSnapshot::empty()),
+        &SchemaRegistry::new(),
     )
     .unwrap();
+    let parsed = loaded.parsed.into_parsed();
     let configs = resolved_provider_configs(&parsed);
     let wiring = ValidatedWiring::from_factories_for_test_with_provider_phase(
         &runtime,
         vec![],
         configs.as_provider_configs(),
     );
-    let canonical = canonical_pair(
-        &parsed,
-        parsed.resources.clone(), // allow: direct — plan-time reconciliation
+    let canonical = resolve_config_block_names_for_test(
+        resolve_file_for_test(parsed),
+        loaded.unresolved_parsed,
         wiring.context().schemas(),
-    );
+    )
+    .expect("test block-name resolution must succeed");
+    let canonical =
+        ParserCanonicalResourcePair::from_block_pair(canonical, wiring.context().schemas())
+            .into_expanded_for_test()
+            .expect("test values must contain no leftover parser placeholders");
     let validated = ValidatedConfig::from_wiring_for_test(wiring, canonical);
     let planned = create_plan_from_parsed_with_upstream_with_ctx(
         validated,
@@ -10528,6 +10538,122 @@ async fn replacement_read_plan_with_provider_omissions(
 
 fn replacement_read_old_r() -> serde_json::Value {
     serde_json::json!({"name": "a", "replacement_key": "k1", "comment": "1", "identifier": "a-id"})
+}
+
+#[tokio::test]
+async fn data_source_update_loop_defers_changed_input_and_inherits_downstream() {
+    let observed = replacement_read_plan(
+        r#"
+provider mock {}
+let r = mock.test.resource { name = "a" replacement_key = "k1" comment = "2" }
+let rc = r.comment
+let q = read mock.iam.Roles { name_regex = rc }
+let q3 = read mock.iam.Roles { name_regex = q.names[0] }
+"#,
+        &[("r", replacement_read_old_r())],
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        observed.passes, 2,
+        "an update changing a read input must replan"
+    );
+    assert_eq!(
+        observed.context.data_source_values.deferred_reads().count(),
+        2
+    );
+    assert_eq!(observed.context.data_source_values.read_states().count(), 0);
+    for source in ["q", "q3"] {
+        assert_eq!(
+            observed
+                .operations
+                .lines()
+                .filter(|line| *line == format!("read iam.Roles.{source}"))
+                .count(),
+            1,
+            "pinned downstream reads must never run again: {}",
+            observed.operations
+        );
+    }
+}
+
+#[tokio::test]
+async fn data_source_update_loop_compares_builtin_results_instead_of_attribute_names() {
+    let observed = replacement_read_plan(
+        r#"
+provider mock {}
+let r = mock.test.resource { name = "a" replacement_key = "k1" comment = "2" }
+let q = read mock.iam.Roles { name_regex = "len-${length(r.comment)}" }
+"#,
+        &[("r", replacement_read_old_r())],
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(observed.passes, 1);
+    assert_eq!(observed.context.data_source_values.read_states().count(), 1);
+    assert_eq!(
+        observed.context.data_source_values.deferred_reads().count(),
+        0
+    );
+}
+
+#[tokio::test]
+async fn data_source_update_loop_compares_the_input_used_by_the_plan_time_read() {
+    let observed = replacement_read_plan(
+        r#"
+provider mock {}
+let r = mock.test.resource {
+  name = "a" replacement_key = "k1" comment = "2" tags = { t = "2" }
+  directives { ignore_changes = [comment] }
+}
+let q = read mock.iam.Roles { name_regex = r.comment }
+"#,
+        &[(
+            "r",
+            serde_json::json!({
+                "name": "a", "replacement_key": "k1", "comment": "1",
+                "tags": {"t": "1"}, "identifier": "a-id"
+            }),
+        )],
+        false,
+    )
+    .await
+    .expect("the actual plan-time input differs from current state even after ignore_changes");
+    assert_eq!(observed.passes, 2);
+    assert_eq!(
+        observed.context.data_source_values.deferred_reads().count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn data_source_update_loop_discards_a_premature_read_error() {
+    let observed = replacement_read_plan(
+        r#"
+provider mock {}
+let r = mock.test.resource { name = "a" replacement_key = "k1" comment = "2" }
+let q = read mock.iam.Roles { name_regex = r.comment }
+"#,
+        &[("r", replacement_read_old_r())],
+        true,
+    )
+    .await
+    .expect("a read that only succeeds after the update must defer its provisional error");
+    assert_eq!(observed.passes, 2);
+    assert_eq!(
+        observed.context.data_source_values.deferred_reads().count(),
+        1
+    );
+    assert_eq!(
+        observed
+            .operations
+            .lines()
+            .filter(|line| *line == "read iam.Roles.q")
+            .count(),
+        1
+    );
 }
 
 #[tokio::test]
@@ -10778,24 +10904,24 @@ let q = read mock.iam.Roles { name_regex = r.replacement_key }
 }
 
 #[tokio::test]
-async fn data_source_replacement_loop_reports_held_update_error_with_original_type() {
+async fn data_source_read_loop_reports_held_unchanged_input_error_with_original_type() {
     let error = replacement_read_plan(
         r#"
 provider mock {}
 let r = mock.test.resource { name = "a" replacement_key = "k1" comment = "2" }
-let q = read mock.iam.Roles { name_regex = r.comment }
+let q = read mock.iam.Roles { name_regex = "missing-${length(r.comment)}" }
 "#,
         &[("r", replacement_read_old_r())],
         true,
     )
     .await
     .err()
-    .expect("update read error must fail the plan");
+    .expect("an unchanged input must preserve the provisional read error");
     let immediate = replacement_read_plan(
         r#"
 provider mock {}
 let r = mock.test.resource { name = "a" replacement_key = "k1" comment = "2" }
-let q = read mock.iam.Roles { name_regex = "2" }
+let q = read mock.iam.Roles { name_regex = "missing-1" }
 "#,
         &[("r", replacement_read_old_r())],
         true,

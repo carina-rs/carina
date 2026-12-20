@@ -7832,6 +7832,9 @@ pub(crate) struct PostExpansionArtifacts<R> {
     pub moved_origins: HashMap<ResourceId, ResourceId>,
     pub prev_explicit: HashMap<ResourceId, carina_core::explicit::ExplicitFieldsView>,
     pub wait_aliases: Vec<WaitAliasSpec>,
+    /// Resolved declarations survive even when a provisional completed read
+    /// elides every Wait effect. Used only by the finished-plan deferral loop.
+    pub resolved_wait_bindings: Vec<carina_core::wait::ResolvedWaitBinding>,
 }
 
 impl<R> PostExpansionArtifacts<R> {
@@ -7846,6 +7849,7 @@ impl<R> PostExpansionArtifacts<R> {
             moved_origins,
             prev_explicit,
             wait_aliases,
+            resolved_wait_bindings,
         } = self;
         PostExpansionArtifacts {
             expanded_resources: map(expanded_resources),
@@ -7857,6 +7861,7 @@ impl<R> PostExpansionArtifacts<R> {
             moved_origins,
             prev_explicit,
             wait_aliases,
+            resolved_wait_bindings,
         }
     }
 }
@@ -9300,6 +9305,7 @@ async fn create_plan_from_parsed_with_upstream_with_ctx_inner<E: Clone>(
         moved_origins,
         prev_explicit,
         wait_aliases: _,
+        resolved_wait_bindings: _,
     } = artifacts;
     let expansion_trace = expanded_resources.parsed().expansion_trace.clone();
     let result = ExpandedPlanContext::new(
@@ -10461,14 +10467,15 @@ impl<'a> ManagedCurrentView<'a> {
 pub(crate) struct ReadDataSourcesPhase2 {
     pub values: DataSourceValues,
     pub module_constraint_error: Option<carina_core::executor::ModuleConstraintGateError>,
-    // Tentative unavailable outcomes are internal to planning, never serialized.
-    held_errors: Vec<(ResourceId, AppError)>,
+    // Retain the actual canonical input of tentative failed reads for the
+    // finished-plan comparison. This is internal to planning, never serialized.
+    held_errors: Vec<(DataSource, AppError)>,
 }
 
 struct Phase2DataSourceRead {
     id: ResourceId,
     value: DataSourceValue,
-    held_error: Option<AppError>,
+    held_error: Option<(DataSource, AppError)>,
 }
 
 /// Post-expansion inputs for resuming the shared phase-2 fixpoint. Existing
@@ -10706,7 +10713,9 @@ async fn read_data_sources_phase2_to_fixpoint(
                         .iter()
                         .filter_map(|(data_source, value)| {
                             (matches!(value, DataSourceValue::DeferredToApply(_))
-                                && !held_errors.iter().any(|(id, _)| id == &data_source.id))
+                                && !held_errors
+                                    .iter()
+                                    .any(|(input, _)| input.id == data_source.id))
                             .then_some(data_source.id.clone())
                         })
                         .collect::<HashSet<_>>();
@@ -10869,11 +10878,11 @@ async fn read_data_sources_phase2_pass(
                                     .find(|source| source.id == resource.id)
                                     .expect("phase-2 resolution retains configured id");
                                 return Ok(Some(Phase2DataSourceRead {
-                                    id: resource.id,
+                                    id: resource.id.clone(),
                                     value: DataSourceValue::deferred_to_apply(
                                         unresolved_data_source_inputs(source),
                                     ),
-                                    held_error: Some(error),
+                                    held_error: Some((resource, error)),
                                 }));
                             }
                             Err(error) => return Err(error),
@@ -10908,7 +10917,7 @@ async fn read_data_sources_phase2_pass(
         }) = result?
         {
             if let Some(error) = held_error {
-                held_errors.push((id.clone(), error));
+                held_errors.push(error);
             }
             values_by_id.insert(id, value);
         }
@@ -11031,6 +11040,38 @@ fn resolve_data_source_refs_for_refresh_from_refs(
     }
 
     Ok(resolutions)
+}
+
+/// Counterfactual read-input evaluation binds managed references to current
+/// snapshots only. No desired value may fill a missing state attribute. Use
+/// the settled candidate's resources/current map so refreshed expansion
+/// children participate in the same comparison as top-level managed rows.
+fn data_source_current_bindings_from_refs(
+    managed: &[&Resource],
+    compositions: &[carina_core::resource::LiveComposition],
+    data_source_bindings: Phase2DataSourceBindings<'_>,
+    managed_current: ManagedCurrentView<'_>,
+    remote_bindings: &LoadedUpstreamBindings,
+    schemas: &carina_core::schema::SchemaRegistry,
+    wait_aliases: &[WaitAliasSpec],
+) -> ResolvedBindings {
+    let state_only = managed
+        .iter()
+        .map(|resource| {
+            let mut resource = (**resource).clone();
+            resource.attributes.clear();
+            resource
+        })
+        .collect::<Vec<_>>();
+    data_source_refresh_bindings_from_refs(
+        &state_only.iter().collect::<Vec<_>>(),
+        compositions,
+        data_source_bindings,
+        managed_current,
+        remote_bindings,
+        schemas,
+        wait_aliases,
+    )
 }
 
 fn data_source_refresh_bindings_from_refs(
@@ -11184,7 +11225,8 @@ pub(crate) fn classify_apply_time_data_source_read_inputs<S: Clone>(
 /// handled by the ascending read/plan loop, using the differ's finished plan.
 /// Predicting replacements here duplicated provider/default/removal semantics
 /// and caused false deferrals (carina#3666). State refresh has no plan and uses
-/// only this existence rule; in-place updates keep plan-time reads.
+/// only this existence rule. Planning reclassifies wait/update inputs from
+/// the finished plan in the same ascending loop as replacements.
 fn managed_resource_is_missing_from_state(
     resource: &Resource,
     managed_current: ManagedCurrentView<'_>,
