@@ -17,6 +17,61 @@ fn test_github_source(value: &str) -> carina_core::provider_source::GithubSource
 use super::*;
 
 #[test]
+fn historical_binding_view_preserves_managed_and_legacy_data_source_kinds() {
+    use carina_core::schema::SchemaKind;
+    use carina_state::ResourceState;
+
+    let ctx = WiringContext::new_for_test(
+        &crate::test_support::TestCommandRuntime::new(),
+        Vec::new(),
+        &[],
+    );
+    let mut state = StateFile::new();
+    let mut data_sources = Vec::new();
+    for (binding, applied, attributes, declared_read, expected_kind) in [
+        ("legacy", false, true, true, SchemaKind::DataSource),
+        ("empty_legacy", false, false, true, SchemaKind::DataSource),
+        ("managed", true, true, true, SchemaKind::Resource),
+        ("unmatched", false, true, false, SchemaKind::Resource),
+    ] {
+        let mut row = if applied {
+            ResourceState::try_applied("test.Lookup", test_identity(binding), "mock", "managed-id")
+                .unwrap()
+        } else {
+            ResourceState::new("test.Lookup", test_identity(binding), "mock")
+        };
+        row.binding = Some(absolute_binding(binding));
+        if attributes {
+            row.set_persisted_attribute("value", serde_json::json!("historical"));
+        }
+        state.upsert_resource(row).unwrap();
+        if declared_read {
+            let mut query = DataSource::with_provider("mock", "test.Lookup", binding, None);
+            query.binding = Some(absolute_binding(binding));
+            data_sources.push(query);
+        }
+        let view = AnonymousReconciliationStateView::new(
+            &ctx,
+            &state,
+            &[],
+            AnonymousIdentityDeclarations {
+                managed: &[],
+                data_sources: &data_sources,
+            },
+        );
+        let entries = view.entries_by_binding(&StateBlockClaims::empty(), binding);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].kind, expected_kind, "{binding}");
+        assert_eq!(entries[0].attribute_values.is_empty(), !attributes);
+    }
+    assert_eq!(
+        state.resources().len(),
+        4,
+        "classification must not alter stored rows"
+    );
+}
+
+#[test]
 fn prefix_pair_resolution_cannot_drop_a_deferred_finding() {
     let mut schemas = SchemaRegistry::new();
     schemas.insert(
@@ -865,7 +920,10 @@ fn detect_anonymous_to_named_moves_to_fixed_point(
     super::detect_anonymous_to_named_moves_to_fixed_point(
         ctx,
         &comparison_provider,
-        resources,
+        AnonymousIdentityDeclarations {
+            managed: resources,
+            data_sources: &[],
+        },
         providers,
         state_file,
         initial_moved_pairs,
@@ -7281,7 +7339,15 @@ fn test_plan_fails_on_removed_from_colliding_with_desired() {
         from: StateBlockAddress::new("awscc", "ec2.SubnetRouteTableAssociation", desired_name),
     }];
     let resolution = resolve_state_blocks(&blocks, &state_file, &desired, ctx.schemas());
-    let state_view = AnonymousReconciliationStateView::new(&ctx, &state, &[], &desired);
+    let state_view = AnonymousReconciliationStateView::new(
+        &ctx,
+        &state,
+        &[],
+        AnonymousIdentityDeclarations {
+            managed: &desired,
+            data_sources: &[],
+        },
+    );
     let moves = reconcile_anonymous_identifiers_with_ctx(
         &ctx,
         &desired,
@@ -7925,8 +7991,15 @@ fn legacy_loop_detector_resolves_ref_only_ambiguity_through_state_view() {
         )
         .expect("legacy route state row is unique");
     let claims = StateBlockClaims::empty();
-    let state_view =
-        AnonymousReconciliationStateView::new(&ctx, &state_file, &[], &parsed.resources);
+    let state_view = AnonymousReconciliationStateView::new(
+        &ctx,
+        &state_file,
+        &[],
+        AnonymousIdentityDeclarations {
+            managed: &parsed.resources,
+            data_sources: &parsed.data_sources,
+        },
+    );
 
     let moves =
         detect_legacy_loop_moves_with_ctx(&ctx, &parsed.resources, &state_view, &claims, &[]);
@@ -8435,8 +8508,15 @@ fn projected_moved_binding_resolves_for_anonymous_to_named_detection() {
         .iter()
         .map(|resource| resource.id.clone())
         .collect();
-    let state_view =
-        AnonymousReconciliationStateView::new(&ctx, &state_file, &[(source, target)], &resources);
+    let state_view = AnonymousReconciliationStateView::new(
+        &ctx,
+        &state_file,
+        &[(source, target)],
+        AnonymousIdentityDeclarations {
+            managed: &resources,
+            data_sources: &[],
+        },
+    );
     assert_eq!(
         state_view
             .entries_by_binding(&claims, projected_binding)
@@ -8509,7 +8589,10 @@ fn projected_removed_origin_is_hidden_from_type_candidates_and_binding_resolutio
         &ctx,
         &state_file,
         &[(origin, projected)],
-        &[declared_target],
+        AnonymousIdentityDeclarations {
+            managed: &[declared_target],
+            data_sources: &[],
+        },
     );
     assert_eq!(
         state_view
@@ -8560,7 +8643,15 @@ fn claimed_dependency_binding_is_hidden_from_anonymous_reconciliation() {
             .collect(),
         HashSet::new(),
     );
-    let state_view = AnonymousReconciliationStateView::new(&ctx, &state_file, &[], &[]);
+    let state_view = AnonymousReconciliationStateView::new(
+        &ctx,
+        &state_file,
+        &[],
+        AnonymousIdentityDeclarations {
+            managed: &[],
+            data_sources: &[],
+        },
+    );
 
     let moves = reconcile_anonymous_identifiers_with_ctx(
         &ctx,
@@ -8603,7 +8694,10 @@ fn resource_move_invariants_anonymous_match_uses_state_row_routing() {
         &ctx,
         &state_file,
         &[],
-        std::slice::from_ref(&desired),
+        AnonymousIdentityDeclarations {
+            managed: std::slice::from_ref(&desired),
+            data_sources: &[],
+        },
     );
     let moves = reconcile_anonymous_identifiers_with_ctx(
         &ctx,
@@ -8659,7 +8753,15 @@ fn resource_move_invariants_named_match_uses_state_row_routing() {
         .iter()
         .map(|resource| resource.id.clone())
         .collect();
-    let state_view = AnonymousReconciliationStateView::new(&ctx, &state_file, &[], &resources);
+    let state_view = AnonymousReconciliationStateView::new(
+        &ctx,
+        &state_file,
+        &[],
+        AnonymousIdentityDeclarations {
+            managed: &resources,
+            data_sources: &[],
+        },
+    );
     let detection = detect_anonymous_to_named_moves_with_ctx(
         &ctx,
         &resources,
@@ -8712,8 +8814,15 @@ fn resource_move_invariants_projected_attribute_less_row_is_not_a_candidate() {
         ))
         .expect("test state setup must be valid");
 
-    let state_view =
-        AnonymousReconciliationStateView::new(&ctx, &state_file, &[(source, target.clone())], &[]);
+    let state_view = AnonymousReconciliationStateView::new(
+        &ctx,
+        &state_file,
+        &[(source, target.clone())],
+        AnonymousIdentityDeclarations {
+            managed: &[],
+            data_sources: &[],
+        },
+    );
     assert!(
         state_view
             .entries_by_type(&StateBlockClaims::empty(), "awscc", "s3.Bucket")
@@ -8795,7 +8904,10 @@ fn resource_move_invariants_unprojected_in_flight_target_blocks_orphan_match() {
         &ctx,
         &state_file,
         &[],
-        std::slice::from_ref(&desired),
+        AnonymousIdentityDeclarations {
+            managed: std::slice::from_ref(&desired),
+            data_sources: &[],
+        },
     );
     let moves = reconcile_anonymous_identifiers_with_ctx(
         &ctx,
@@ -8976,7 +9088,15 @@ fn assert_claimed_association_stays_orphaned_after_reconcile() {
         "effective removed block must claim its state entry"
     );
 
-    let state_view = AnonymousReconciliationStateView::new(&ctx, &state_file, &[], &resources);
+    let state_view = AnonymousReconciliationStateView::new(
+        &ctx,
+        &state_file,
+        &[],
+        AnonymousIdentityDeclarations {
+            managed: &resources,
+            data_sources: &[],
+        },
+    );
     let moves =
         reconcile_anonymous_identifiers_with_ctx(&ctx, &resources, &[], &state_view, &claims);
 
@@ -9139,7 +9259,15 @@ fn reconcile_anonymous_identifiers_with_ctx_resolves_deferred_create_only_from_s
         ),
     ];
 
-    let state_view = AnonymousReconciliationStateView::new(&ctx, &state_file, &[], &resources);
+    let state_view = AnonymousReconciliationStateView::new(
+        &ctx,
+        &state_file,
+        &[],
+        AnonymousIdentityDeclarations {
+            managed: &resources,
+            data_sources: &[],
+        },
+    );
     let moves = reconcile_anonymous_identifiers_with_ctx(
         &ctx,
         &resources,
@@ -9237,7 +9365,15 @@ fn reconcile_anonymous_identifiers_reserves_same_type_data_source_binding() {
     data_source.binding = Some(absolute_binding("logs"));
     let data_sources = vec![data_source];
 
-    let state_view = AnonymousReconciliationStateView::new(&ctx, &state_file, &[], &managed);
+    let state_view = AnonymousReconciliationStateView::new(
+        &ctx,
+        &state_file,
+        &[],
+        AnonymousIdentityDeclarations {
+            managed: &managed,
+            data_sources: &data_sources,
+        },
+    );
     let moves = reconcile_anonymous_identifiers_with_ctx(
         &ctx,
         &managed,
@@ -9298,7 +9434,15 @@ fn test_stale_moved_block_releases_claims() {
         !claims.claims_to(&resources[0].id),
         "ineffective moved block must not pin its to address"
     );
-    let state_view = AnonymousReconciliationStateView::new(&ctx, &state_file, &[], &resources);
+    let state_view = AnonymousReconciliationStateView::new(
+        &ctx,
+        &state_file,
+        &[],
+        AnonymousIdentityDeclarations {
+            managed: &resources,
+            data_sources: &[],
+        },
+    );
     let moves =
         reconcile_anonymous_identifiers_with_ctx(&ctx, &resources, &[], &state_view, &claims);
 
@@ -9375,7 +9519,15 @@ fn moved_blocks_are_honored_before_heuristic_reconciliation_for_five_renames() {
         &resources,
         ctx.schemas(),
     );
-    let state_view = AnonymousReconciliationStateView::new(&ctx, &state_file, &[], &resources);
+    let state_view = AnonymousReconciliationStateView::new(
+        &ctx,
+        &state_file,
+        &[],
+        AnonymousIdentityDeclarations {
+            managed: &resources,
+            data_sources: &[],
+        },
+    );
     let moves =
         reconcile_anonymous_identifiers_with_ctx(&ctx, &resources, &[], &state_view, &claims);
     assert!(moves.is_empty());
@@ -11997,8 +12149,15 @@ fn late_anonymous_reconciliation_sees_early_move_target_and_leaves_other_orphan(
         moved_pairs: resolved_move_pairs_for_test([]),
     };
     let claims = StateBlockClaims::empty();
-    let state_view =
-        AnonymousReconciliationStateView::new(&ctx, &state_file, &[], resources.resources());
+    let state_view = AnonymousReconciliationStateView::new(
+        &ctx,
+        &state_file,
+        &[],
+        AnonymousIdentityDeclarations {
+            managed: resources.resources(),
+            data_sources: &[],
+        },
+    );
     let early_moves = reconcile_anonymous_identifiers_with_ctx(
         &ctx,
         resources.resources(),
@@ -12120,8 +12279,15 @@ fn late_anonymous_reconciliation_composes_from_projected_source_to_new_hash() {
         moved_pairs: resolved_move_pairs_for_test([]),
     };
     let claims = StateBlockClaims::empty();
-    let state_view =
-        AnonymousReconciliationStateView::new(&ctx, &state_file, &[], resources.resources());
+    let state_view = AnonymousReconciliationStateView::new(
+        &ctx,
+        &state_file,
+        &[],
+        AnonymousIdentityDeclarations {
+            managed: resources.resources(),
+            data_sources: &[],
+        },
+    );
     let early_moves = reconcile_anonymous_identifiers_with_ctx(
         &ctx,
         resources.resources(),
@@ -12383,7 +12549,15 @@ fn detected_anonymous_to_named_moves_canonicalize_provider_config_identity_enums
         saved_attrs: crate::empty_lifted_saved_attrs(),
         moved_pairs: resolved_move_pairs_for_test([]),
     };
-    let state_view = AnonymousReconciliationStateView::new(&ctx, &state_file, &[], &resources);
+    let state_view = AnonymousReconciliationStateView::new(
+        &ctx,
+        &state_file,
+        &[],
+        AnonymousIdentityDeclarations {
+            managed: &resources,
+            data_sources: &[],
+        },
+    );
     let detection = detect_anonymous_to_named_moves_with_ctx(
         &ctx,
         &resources,

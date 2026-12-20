@@ -225,7 +225,11 @@ fn resolve_historical_field(field: &str) -> Result<Value, carina_core::resolver:
     carina_core::validation::deferred_types::with_session_for_test(
         &carina_core::parser::LoadedProviderContext::empty_for_test(),
         |session| {
-            carina_core::resolver::resolve_ref_value(&expression, &historical_bindings(), session)
+            carina_core::resolver::resolve_required_ref_value(
+                &expression,
+                &historical_bindings(),
+                session,
+            )
         },
     )
 }
@@ -259,7 +263,7 @@ fn snapshot_binding_hash_does_not_become_plan_unknown() {
     let result = carina_core::validation::deferred_types::with_session_for_test(
         &carina_core::parser::LoadedProviderContext::empty_for_test(),
         |session| {
-            carina_core::resolver::resolve_value_for_plan(
+            carina_core::resolver::resolve_deferred_value_for_plan(
                 &expression,
                 &historical_bindings(),
                 session,

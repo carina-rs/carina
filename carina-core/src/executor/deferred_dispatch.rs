@@ -213,20 +213,23 @@ pub(super) async fn execute_deferred_takeover<S: Clone>(
             resource,
             identifier,
         } => {
-            let identifier =
-                match crate::resolver::resolve_ref_value_status(identifier, bindings, type_checks)
-                    .map_err(|error| {
-                    EffectFailureKind::execution_with_context(
-                        "Import identifier resolution failed",
-                        error,
-                    )
-                })? {
-                    crate::resolver::ValueResolution::Present(value)
-                    | crate::resolver::ValueResolution::Unknown(value) => value,
-                    // Let the shared import boundary diagnose an unresolved
-                    // identifier, including an absent reference.
-                    crate::resolver::ValueResolution::Absent(_) => identifier.clone(),
-                };
+            let identifier = match crate::resolver::resolve_required_ref_value_status(
+                identifier,
+                bindings,
+                type_checks,
+            )
+            .map_err(|error| {
+                EffectFailureKind::execution_with_context(
+                    "Import identifier resolution failed",
+                    error,
+                )
+            })? {
+                crate::resolver::ValueResolution::Present(value)
+                | crate::resolver::ValueResolution::Unknown(value) => value,
+                // Let the shared import boundary diagnose an unresolved
+                // identifier, including an absent reference.
+                crate::resolver::ValueResolution::Absent(_) => identifier.clone(),
+            };
             match execute_import(
                 &resource.resolved_id(),
                 &identifier,
@@ -719,7 +722,12 @@ pub(super) fn materialize_deferred_create<
             .filter(|binding| {
                 matches!(
                     bindings.completeness(binding.as_str()),
-                    Some(BindingCompleteness::Incomplete | BindingCompleteness::PartialReadBack(_))
+                    Some(
+                        BindingCompleteness::Incomplete
+                            | BindingCompleteness::Unplanned
+                            | BindingCompleteness::Replaced
+                            | BindingCompleteness::PartialReadBack(_)
+                    )
                 )
             })
             .map(|binding| binding.to_string())
@@ -736,6 +744,7 @@ pub(super) fn materialize_deferred_create<
         bindings,
         identity_inputs.type_checks,
     )
+    .map(crate::resolver::ResolvedExpression::deferred)
     .map_err(|message| DeferredCreateFailure::ValueAccess {
         error: DeferredForExpansionError::resolution(template.line(), expression.clone(), message),
     })? {
@@ -1264,7 +1273,7 @@ mod tests {
                     ConcreteValue::String("invalid".into()),
                 )])),
             )]),
-            BindingValueSource::Local,
+            BindingValueSource::Upstream,
             BindingCompleteness::Complete,
         );
         let error =
@@ -1297,7 +1306,7 @@ mod tests {
                     Value::Concrete(ConcreteValue::String("b".into())),
                 ])),
             )]),
-            BindingValueSource::Local,
+            BindingValueSource::Managed,
             BindingCompleteness::Complete,
         );
 
@@ -1332,7 +1341,7 @@ mod tests {
                             ConcreteValue::String("a".into()),
                         )])),
                     )]),
-                    BindingValueSource::Local,
+                    BindingValueSource::Managed,
                     BindingCompleteness::Complete,
                 );
 
@@ -1409,7 +1418,7 @@ mod tests {
                             ConcreteValue::String("stable".into()),
                         )])),
                     )]),
-                    BindingValueSource::Local,
+                    BindingValueSource::Upstream,
                     BindingCompleteness::Complete,
                 );
                 let schema = PatternResourceSchema::new("test.Child").attribute(
@@ -1491,7 +1500,7 @@ mod tests {
                 bindings.set_with_completeness(
                     "upstream",
                     HashMap::from([("values".to_string(), iterable.clone())]),
-                    BindingValueSource::Local,
+                    BindingValueSource::Upstream,
                     BindingCompleteness::Complete,
                 );
                 let mode_type = PatternAttributeType::enum_(
@@ -1629,7 +1638,7 @@ mod tests {
                             Value::Concrete(ConcreteValue::String("same".into())),
                         ])),
                     )]),
-                    BindingValueSource::Local,
+                    BindingValueSource::Upstream,
                     BindingCompleteness::Complete,
                 );
                 let schema = PatternResourceSchema::new("test.Child").attribute(
@@ -1677,7 +1686,7 @@ mod tests {
         bindings.set_with_completeness(
             "parent",
             HashMap::new(),
-            BindingValueSource::Local,
+            BindingValueSource::Managed,
             BindingCompleteness::Incomplete,
         );
         bindings.set_with_completeness(
@@ -1729,7 +1738,7 @@ mod tests {
         bindings.set_with_completeness(
             "parent",
             HashMap::new(),
-            BindingValueSource::Local,
+            BindingValueSource::Managed,
             BindingCompleteness::Incomplete,
         );
         let classified = template
@@ -1773,7 +1782,7 @@ mod tests {
         bindings.set_with_completeness(
             "up",
             HashMap::new(),
-            BindingValueSource::Local,
+            BindingValueSource::Managed,
             BindingCompleteness::Complete,
         );
 
@@ -1788,7 +1797,7 @@ mod tests {
         bindings.set_with_completeness(
             "up",
             HashMap::new(),
-            BindingValueSource::Local,
+            BindingValueSource::Managed,
             BindingCompleteness::Incomplete,
         );
 
@@ -1810,7 +1819,7 @@ mod tests {
                 "accounts".into(),
                 Value::Concrete(ConcreteValue::List(Vec::new())),
             )]),
-            BindingValueSource::Local,
+            BindingValueSource::Managed,
             BindingCompleteness::Complete,
         );
 
@@ -1857,7 +1866,7 @@ mod tests {
                 bindings.set_with_completeness(
                     "up",
                     HashMap::from([("accounts".into(), Value::Concrete(scalar.clone()))]),
-                    BindingValueSource::Local,
+                    BindingValueSource::Managed,
                     BindingCompleteness::Complete,
                 );
 
@@ -1948,7 +1957,7 @@ mod tests {
         bindings.set_with_completeness(
             "up",
             HashMap::new(),
-            BindingValueSource::Local,
+            BindingValueSource::Managed,
             BindingCompleteness::Complete,
         );
 
@@ -1962,6 +1971,35 @@ mod tests {
             error.to_string(),
             "line 1: cannot create the resources of `children`: `up.accounts.items` has no value.",
         );
+    }
+
+    #[test]
+    fn deferred_for_absent_nonmanaged_expression_keeps_existing_message() {
+        for source in [
+            BindingValueSource::DataSource,
+            BindingValueSource::Composition,
+        ] {
+            let mut template = coalesced_template();
+            template.header = "for (_, account) in up.accounts.items".into();
+            template.iterable = Value::root_resource_ref("up", "accounts", vec!["items".into()]);
+            let mut bindings = ResolvedBindings::default();
+            bindings.set_with_completeness(
+                "up",
+                HashMap::new(),
+                source,
+                BindingCompleteness::Complete,
+            );
+            let error = materialize_for_test(&template, &bindings)
+                .expect_err("the complete non-managed producer omits the iterable");
+            assert!(matches!(
+                &error,
+                DeferredCreateFailure::IterableAbsent { .. }
+            ));
+            assert_eq!(
+                error.to_string(),
+                "line 1: cannot create the resources of `children`: `up.accounts.items` has no value."
+            );
+        }
     }
 
     #[test]
@@ -2002,7 +2040,7 @@ mod tests {
         bindings.set_with_completeness(
             "up",
             HashMap::new(),
-            BindingValueSource::Local,
+            BindingValueSource::Managed,
             BindingCompleteness::Incomplete,
         );
 

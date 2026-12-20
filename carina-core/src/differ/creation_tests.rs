@@ -954,7 +954,7 @@ fn issue_4418_authored_create_first_promotion_keeps_required_by_absent() {
     );
     let mut pending = HashMap::from([(id.clone(), group)]);
     let mut plan = Plan::new();
-    let cascade_sources = CascadeSource::collect_for_test(std::slice::from_ref(&child));
+    let cascade_sources = CascadeSource::from_resolved_provenance(std::slice::from_ref(&child));
     let dependents = CascadeDependents::new(
         &cascade_sources,
         ResolvedDeferredCreateTargets::default(),
@@ -1054,7 +1054,7 @@ fn read_dependent_cbd_promotion(reads_at_apply: &[bool], deferred_consumer: bool
     } else {
         std::slice::from_ref(&consumer)
     };
-    let cascade_sources = CascadeSource::collect_for_test(managed);
+    let cascade_sources = CascadeSource::from_resolved_provenance(managed);
     let dependents = CascadeDependents::new(&cascade_sources, targets, &values);
     // Recording comparison passes must retain the same read phases.
     let dependents = dependents.for_recording_run();

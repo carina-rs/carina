@@ -671,7 +671,7 @@ fn import_replacement_suppresses_only_the_matching_provider_instance() {
     let plan = create_plan_with_cascades(
         &desired,
         CascadeDependents::new(
-            &crate::differ::CascadeSource::collect_for_test(&managed),
+            &crate::differ::CascadeSource::from_resolved_provenance(&managed),
             crate::test_support::resolved_targets(
                 DeferredCreateTargets::partition_for_expansion(
                     crate::parser::ExpandedFile::<()>::default().into_deferred_for_expressions(),
@@ -5187,7 +5187,7 @@ let lookup = read mock.iam.Roles {{ name_regex = cert_issued.domain_name }}
         &[],
     );
     let desired = crate::resource::plan_input_desired_resources(&managed, &schemas);
-    let cascade_sources = CascadeSource::collect_for_test(&managed);
+    let cascade_sources = CascadeSource::from_resolved_provenance(&managed);
     let plan = create_plan_with_cascades(
         &desired,
         CascadeDependents::new(

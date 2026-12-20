@@ -82,7 +82,7 @@ let rs = for x in producer.generated_strings {
         .iter()
         .map(|resource| resource.resolved_id())
         .collect();
-    let sources = CascadeSource::collect_for_test(&managed);
+    let sources = CascadeSource::from_resolved_provenance(&managed);
     let plan = create_plan_with_cascades(
         &desired,
         CascadeDependents::new(

@@ -1503,6 +1503,57 @@ async fn providers_do_not_inherit_amazonaws_egress() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn wasm_guest_plain_http_to_public_destination_is_denied() {
+    let path = http_wasm_path().expect("the mock HTTP WASM fixture must be built");
+    let (factory, _cache) = load_http_factory(&path).await;
+    // A non-loopback test route supplies a deterministic DNS answer while
+    // retaining production address vetting and transport policy.
+    let factory =
+        factory.with_http_test_route("phase-test.invalid", "192.0.2.1:80".parse().unwrap());
+    let provider = factory
+        .initialize_fixture(None, &ready_config(&factory, &indexmap::IndexMap::new()))
+        .await
+        .expect("provider should initialize");
+    let id = ResourceId::with_provider_identity(
+        "mock_http",
+        "test.send_phase",
+        "wasi-http-tls-required",
+        None,
+    );
+    let resource = http_send_phase_resource(
+        "wasi-http-tls-required",
+        "http://phase-test.invalid/secret-path?token=PROBE",
+        "POST",
+        "PROBE",
+    );
+
+    let failure = provider
+        .provider()
+        .create_for_test(&id, create_request_for_test(resource).await)
+        .await
+        .expect_err("plain HTTP outside the loopback test route must trap the guest");
+    let CreateFailureKind::NoResource(error) = failure.into_kind() else {
+        panic!("plain HTTP refusal must happen before dispatched egress")
+    };
+    let rendered = error.to_string();
+    assert!(
+        rendered.contains("provider 'mock_http'")
+            && rendered.contains("request to phase-test.invalid was denied")
+            && rendered.contains("provider connections require TLS (https)")
+            && rendered.contains("plain HTTP is refused")
+            && rendered.contains("WASM guest call stopped by the host egress policy")
+            && rendered.contains("create call:"),
+        "unexpected plain HTTP denial: {rendered}"
+    );
+    for secret in ["secret-path", "PROBE", "token", "http://"] {
+        assert!(
+            !rendered.contains(secret),
+            "request contents leaked: {rendered}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn host_egress_denial_traps_instead_of_reaching_guest_send_phase_classification() {
     let path = skip_if_no_http_wasm!();
     let (factory, _cache) = load_http_factory(&path).await;
@@ -1637,7 +1688,7 @@ async fn post_resolution_metadata_denial_traps_and_poisons_the_provider_instance
     );
     let resource = http_send_phase_resource(
         "wasi-http-resolved-metadata-denied",
-        "http://resolved-metadata.invalid/latest/api/token",
+        "https://resolved-metadata.invalid:80/latest/api/token",
         "PUT",
         "",
     );

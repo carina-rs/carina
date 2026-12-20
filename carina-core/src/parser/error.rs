@@ -1011,6 +1011,7 @@ impl ParseError {
             error @ (ResolutionError::SecretInPublicPosition(_)
             | ResolutionError::CollectionPayload(_)
             | ResolutionError::MissingUpstreamExport { .. }
+            | ResolutionError::MissingManagedAttribute { .. }
             | ResolutionError::Knowledge(_)
             | ResolutionError::AdmissionConstraints(_)
             | ResolutionError::DeferredForExpansion(_)

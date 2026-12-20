@@ -1517,10 +1517,42 @@ fn longer_reference_chain_is_a_complete_identity_value() {
 }
 
 #[test]
+fn historical_identity_absence_remains_unresolved_for_each_binding_kind() {
+    for kind in [
+        crate::schema::SchemaKind::Resource,
+        crate::schema::SchemaKind::DataSource,
+    ] {
+        let reference = Value::root_resource_ref("source", "missing", vec![]);
+        let lookup = |_: &str| {
+            vec![AnonymousIdBindingStateInfo {
+                kind,
+                name: "source".into(),
+                attribute_values: BTreeMap::new(),
+            }]
+        };
+        let context = crate::parser::ProviderContext::new(crate::EnvironmentSnapshot::empty());
+        crate::assert_differ_eq!(
+            resolve_deferred_create_only_value(&reference, &lookup, &context).unwrap(),
+            None,
+        );
+        let fallback = concrete_string("fallback");
+        let expression = Value::Deferred(DeferredValue::Coalesce {
+            value: Box::new(reference),
+            default: Box::new(fallback.clone()),
+        });
+        crate::assert_differ_eq!(
+            resolve_deferred_create_only_value(&expression, &lookup, &context).unwrap(),
+            Some(fallback),
+        );
+    }
+}
+
+#[test]
 fn longer_reference_chain_resolves_from_state_for_legacy_identity_migration() {
     let reference =
         Value::root_resource_ref("source", "details", vec!["generated_name".to_string()]);
     let source = AnonymousIdBindingStateInfo {
+        kind: crate::schema::SchemaKind::Resource,
         name: "source".to_string(),
         attribute_values: {
             let attributes: HashMap<String, Value> = HashMap::from([(
@@ -1571,6 +1603,7 @@ fn historical_identity_binding_selects_siblings_and_rejects_hashes_with_typed_pa
     let find_state = |binding: &str| {
         (binding == "source")
             .then(|| AnonymousIdBindingStateInfo {
+                kind: crate::schema::SchemaKind::Resource,
                 name: "source".to_string(),
                 attribute_values: attributes.clone(),
             })
@@ -4332,7 +4365,11 @@ fn reconcile_declared_identity_migration_evaluates_interpolation_over_state_back
         None,
         [("name", concrete_string("example-x"))],
     )];
-    let binding_entries = [binding_state_entry("zone", "zone", &[("name", "example")])];
+    let binding_entries = [managed_binding_state_entry(
+        "zone",
+        "zone",
+        &[("name", "example")],
+    )];
 
     let moves = reconcile_anonymous_identifiers(
         &desired,
@@ -4779,7 +4816,7 @@ fn subnet_route_table_association_resource(
     resource
 }
 
-fn binding_state_entry(
+fn managed_binding_state_entry(
     binding: &str,
     name: &str,
     attrs: &[(&str, &str)],
@@ -4787,6 +4824,7 @@ fn binding_state_entry(
     (
         binding.to_string(),
         AnonymousIdBindingStateInfo {
+            kind: crate::schema::SchemaKind::Resource,
             name: name.to_string(),
             attribute_values: {
                 let attributes: HashMap<String, Value> = attrs
@@ -4902,6 +4940,7 @@ fn empty_struct_create_only_values_are_absent_inline_deferred_and_in_state() {
     let find_state = |binding: &str| {
         (binding == "source")
             .then(|| AnonymousIdBindingStateInfo {
+                kind: crate::schema::SchemaKind::Resource,
                 name: "source".to_string(),
                 attribute_values: {
                     let attributes: HashMap<String, Value> =
@@ -5138,16 +5177,16 @@ fn test_reconcile_resolves_deferred_create_only_via_state_bindings() {
         association_state_entry(&schemas, state_names[2], "rtb-public", "subnet-public"),
     ];
     let binding_entries = [
-        binding_state_entry("private_rtb", "private_rtb", &[("id", "rtb-private")]),
-        binding_state_entry(
+        managed_binding_state_entry("private_rtb", "private_rtb", &[("id", "rtb-private")]),
+        managed_binding_state_entry(
             "private_subnet",
             "private_subnet",
             &[("id", "subnet-private")],
         ),
-        binding_state_entry("db_rtb", "db_rtb", &[("id", "rtb-db")]),
-        binding_state_entry("db_subnet", "db_subnet", &[("id", "subnet-db")]),
-        binding_state_entry("public_rtb", "public_rtb", &[("id", "rtb-public")]),
-        binding_state_entry("public_subnet", "public_subnet", &[("id", "subnet-public")]),
+        managed_binding_state_entry("db_rtb", "db_rtb", &[("id", "rtb-db")]),
+        managed_binding_state_entry("db_subnet", "db_subnet", &[("id", "subnet-db")]),
+        managed_binding_state_entry("public_rtb", "public_rtb", &[("id", "rtb-public")]),
+        managed_binding_state_entry("public_subnet", "public_subnet", &[("id", "subnet-public")]),
     ];
 
     let moves = reconcile_anonymous_identifiers(
@@ -5259,7 +5298,7 @@ fn test_reconcile_skips_state_entry_claimed_by_moved_from() {
         "awscc_ec2_route_11111111",
         "rtb-private",
     )];
-    let binding_entries = [binding_state_entry(
+    let binding_entries = [managed_binding_state_entry(
         "private_rtb",
         "private_rtb",
         &[("id", "rtb-private")],
@@ -5334,7 +5373,7 @@ fn test_reconcile_skips_desired_name_claimed_by_moved_to() {
         "awscc_ec2_route_11111111",
         "rtb-private",
     )];
-    let binding_entries = [binding_state_entry(
+    let binding_entries = [managed_binding_state_entry(
         "private_rtb",
         "private_rtb",
         &[("id", "rtb-private")],
@@ -5417,8 +5456,8 @@ fn test_reconcile_deferred_create_only_ambiguous_refuses() {
         ),
     ];
     let binding_entries = [
-        binding_state_entry("private_rtb", "private_rtb", &[("id", "rtb-private")]),
-        binding_state_entry(
+        managed_binding_state_entry("private_rtb", "private_rtb", &[("id", "rtb-private")]),
+        managed_binding_state_entry(
             "private_subnet",
             "private_subnet",
             &[("id", "subnet-private")],
@@ -5470,8 +5509,8 @@ fn test_reconcile_deferred_binding_ambiguous_yields_no_value() {
         "rtb-private",
     )];
     let binding_entries = [
-        binding_state_entry("private_rtb", "private_rtb_a", &[("id", "rtb-private")]),
-        binding_state_entry("private_rtb", "private_rtb_b", &[("id", "rtb-private")]),
+        managed_binding_state_entry("private_rtb", "private_rtb_a", &[("id", "rtb-private")]),
+        managed_binding_state_entry("private_rtb", "private_rtb_b", &[("id", "rtb-private")]),
     ];
 
     let renames = reconcile_anonymous_identifiers(
@@ -5508,7 +5547,7 @@ fn test_reconcile_module_argument_passed_root_binding_resolves() {
     let state_name = "inst.awscc_ec2_route_11111111";
     let resources = vec![route_with_deferred_route_table(desired_name, "private_rtb")];
     let state_entries = vec![route_state_entry(&schemas, state_name, "rtb-private")];
-    let binding_entries = [binding_state_entry(
+    let binding_entries = [managed_binding_state_entry(
         "private_rtb",
         "private_rtb",
         &[("id", "rtb-private")],
@@ -5551,7 +5590,7 @@ fn test_reconcile_module_intra_module_binding_resolves() {
     let state_name = "inst.awscc_ec2_route_11111111";
     let resources = vec![route_with_deferred_route_table(desired_name, "inst.x")];
     let state_entries = vec![route_state_entry(&schemas, state_name, "rtb-private")];
-    let binding_entries = [binding_state_entry(
+    let binding_entries = [managed_binding_state_entry(
         "inst.x",
         "inst.x",
         &[("id", "rtb-private")],
@@ -5594,7 +5633,7 @@ fn test_reconcile_bare_binding_does_not_resolve_module_prefixed_state_entry() {
     let state_name = "inst.awscc_ec2_route_11111111";
     let resources = vec![route_with_deferred_route_table(desired_name, "private_rtb")];
     let state_entries = vec![route_state_entry(&schemas, state_name, "rtb-private")];
-    let binding_entries = [binding_state_entry(
+    let binding_entries = [managed_binding_state_entry(
         "private_rtb",
         "inst.private_rtb",
         &[("id", "rtb-private")],
@@ -7443,8 +7482,8 @@ fn test_detect_rename_resolves_deferred_create_only_attrs_from_state_bindings() 
         "subnet-private",
     )];
     let binding_entries = [
-        binding_state_entry("private_rtb", "private_rtb", &[("id", "rtb-private")]),
-        binding_state_entry(
+        managed_binding_state_entry("private_rtb", "private_rtb", &[("id", "rtb-private")]),
+        managed_binding_state_entry(
             "private_subnet",
             "private_subnet",
             &[("id", "subnet-private")],
@@ -7680,8 +7719,8 @@ fn test_detect_rename_skips_ambiguous_resolved_create_only_matches() {
         ),
     ];
     let binding_entries = [
-        binding_state_entry("private_rtb", "private_rtb", &[("id", "rtb-private")]),
-        binding_state_entry(
+        managed_binding_state_entry("private_rtb", "private_rtb", &[("id", "rtb-private")]),
+        managed_binding_state_entry(
             "private_subnet",
             "private_subnet",
             &[("id", "subnet-private")],
@@ -7761,8 +7800,8 @@ fn test_detect_rename_falls_back_to_simhash_when_state_lacks_create_only_attr() 
         [("route_table_id", concrete_string("rtb-private"))],
     )];
     let binding_entries = [
-        binding_state_entry("private_rtb", "private_rtb", &[("id", "rtb-private")]),
-        binding_state_entry(
+        managed_binding_state_entry("private_rtb", "private_rtb", &[("id", "rtb-private")]),
+        managed_binding_state_entry(
             "private_subnet",
             "private_subnet",
             &[("id", "subnet-private")],
@@ -8123,7 +8162,7 @@ fn test_reconcile_skips_state_entry_claimed_by_removed_from() {
     )];
     let state_name = "awscc_ec2_route_11111111";
     let state_entries = vec![route_state_entry(&schemas, state_name, "rtb-private")];
-    let binding_entries = [binding_state_entry(
+    let binding_entries = [managed_binding_state_entry(
         "private_rtb",
         "private_rtb",
         &[("id", "rtb-private")],
@@ -10042,6 +10081,7 @@ fn historical_identity_inspection_preserves_hashes_and_propagates_selection_erro
         schema.schema(),
         &|_| {
             vec![AnonymousIdBindingStateInfo {
+                kind: crate::schema::SchemaKind::Resource,
                 name: "history".into(),
                 attribute_values: std::collections::BTreeMap::from([(
                     "settings".into(),
@@ -10064,7 +10104,7 @@ fn deferred_identity_propagates_an_unavailable_historical_secret() {
     bindings.set_historical_with_completeness(
         "history",
         std::collections::BTreeMap::from([("token".into(), redacted_identity_value())]),
-        BindingValueSource::Local,
+        BindingValueSource::Managed,
         BindingCompleteness::Complete,
     );
     let selected = Value::root_resource_ref("history", "token", vec![]);
@@ -10093,6 +10133,7 @@ fn deferred_identity_propagates_an_unavailable_historical_secret() {
         &value,
         &|_| {
             vec![AnonymousIdBindingStateInfo {
+                kind: crate::schema::SchemaKind::Resource,
                 name: "history".into(),
                 attribute_values: std::collections::BTreeMap::from([(
                     "token".into(),
@@ -10133,6 +10174,7 @@ fn identity_projection_evaluates_env_from_the_caller_snapshot() {
     let find_state = |binding: &str| {
         assert_eq!(binding, "source");
         vec![AnonymousIdBindingStateInfo {
+            kind: crate::schema::SchemaKind::Resource,
             name: binding.to_string(),
             attribute_values: std::collections::BTreeMap::from([(
                 "variable".to_string(),

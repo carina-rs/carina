@@ -36,7 +36,7 @@ The HTTP form embeds a versioned `carina:egress` custom section in the component
 - `*.example.com` matches one label, such as `api.example.com`, but not `v1.api.example.com`.
 - `**.example.com` matches one or more labels at any depth below `example.com`. It does not match `example.com` itself.
 
-Wildcards are allowed only as the complete leftmost label and cannot sit directly above a public suffix. IP literals, localhost, metadata and link-local names, non-ASCII labels, empty labels, and labels longer than 63 bytes are rejected. DNS resolution is checked separately: loopback, unspecified, link-local, cloud metadata, private IPv4 and IPv6, and CGNAT addresses are denied for every provider, with no exception and no setting. A request whose host resolves to a private address fails with an error that names the resolved address and the private ranges; this happens, for example, when a VPC interface endpoint with private DNS answers for a service's host name.
+Wildcards are allowed only as the complete leftmost label and cannot sit directly above a public suffix. IP literals, localhost, metadata and link-local names, non-ASCII labels, empty labels, and labels longer than 63 bytes are rejected. DNS resolution is checked separately: loopback, unspecified, link-local, cloud metadata, private IPv4 and IPv6, and CGNAT addresses are denied for every provider, with no exception and no setting. A request whose host resolves to a private address fails with an error that names the resolved address and the private ranges; this happens, for example, when a VPC interface endpoint with private DNS answers for a service's host name. Requests must use `https://`: the host refuses a plain `http://` request before resolving or connecting, with an error that names the host.
 
 A provider that needs credentials, such as an AWS provider, uses the same HTTP world. It declares the credentials as Secret attributes of its configuration and, optionally, default environment variable names; see [Declared secret defaults](#declared-secret-defaults). The host never resolves cloud credentials for a provider. See [AWS Credentials](/guides/aws-credentials/) for how the official AWS providers use this.
 
@@ -138,6 +138,8 @@ For a remote provider, the host hashes the bytes being loaded and looks for that
 A local `file://` build needs explicit egress and credential consent at `carina init`, given at the prompt or with `--accept-egress` / `--accept-credentials` (`CARINA_ACCEPT_EGRESS` / `CARINA_ACCEPT_CREDENTIALS`). Declare ordinary settings as Public attributes of the `provider` block. Declare service credentials as Secret attributes, supplied by direct `env("NAME")` or consented defaults. The host masks config secrets before callbacks; they never enter the guest environment. `secret()` remain validation errors in provider configuration. For sensitive resource inputs, users write `secret(env('NAME'))` directly at the resource attribute or a literal map/struct field along its literal path; see the [security function reference](/reference/dsl/built-in-functions/#secret).
 
 Cloud metadata addresses are withheld from every provider. Only Carina's own S3 state backend uses the AWS default credential chain, which may include ECS or EC2 metadata; those endpoints and credentials are never exposed to providers.
+
+See [Provider Sandbox](/guides/provider-sandbox/) for what these limits protect against and what they do not.
 
 ## Protocol version
 
