@@ -217,31 +217,33 @@ fn compare_current_read_inputs(
     bindings: &ResolvedBindings,
     schemas: &SchemaRegistry,
     provider_context: &carina_core::parser::LoadedProviderContext,
-) -> InputComparison {
+) -> Result<InputComparison, AppError> {
     if matches!(
         source.authored_slots.read_inputs_before_folding(),
         ReadInputs::NotCaptured
     ) {
-        return InputComparison::Changed;
+        return Ok(InputComparison::Changed);
     }
-    InputComparison::settle(
+    let mut current = source.clone();
+    // Retain schema-supplied inputs, and replace only authored expressions.
+    // Canonical attribute names can differ from authored block aliases.
+    let retained = current.attributes.keys().filter_map(|name| {
+        current
+            .authored_slots
+            .read_input_before_folding(name)
+            .map(|value| (name.clone(), value.clone()))
+    });
+    // Leftover placeholders violate an invariant; propagate them before the
+    // evaluation session whose failures only indicate a possible input change.
+    let retained: IndexMap<_, _> =
+        carina_core::resource::into_expanded_value_map(retained, Some(&current.id))
+            .map_err(AppError::LeftoverPlaceholder)?;
+    current.attributes.extend(retained);
+    Ok(InputComparison::settle(
         &source.id,
         carina_core::validation::deferred_types::TypeCheckSession::run(
             provider_context,
             |session| {
-                let mut current = source.clone();
-                // Retain schema-supplied inputs, and replace only authored expressions.
-                // Canonical attribute names can differ from authored block aliases.
-                let retained = current.attributes.keys().filter_map(|name| {
-                    current
-                        .authored_slots
-                        .read_input_before_folding(name)
-                        .map(|value| (name.clone(), value.clone()))
-                });
-                let retained: IndexMap<_, _> =
-                    carina_core::resource::into_expanded_value_map(retained, Some(&current.id))
-                        .map_err(AppError::LeftoverPlaceholder)?;
-                current.attributes.extend(retained);
                 carina_core::resolver::resolve_data_source_refs(
                     std::slice::from_mut(&mut current),
                     bindings,
@@ -258,7 +260,7 @@ fn compare_current_read_inputs(
                 })
             },
         ),
-    )
+    ))
 }
 
 fn updated_read_inputs(
@@ -288,7 +290,7 @@ fn updated_read_inputs(
             .iter()
             .find(|(input, _)| input.id == resource.id)
             .map_or(&resource.attributes, |(input, _)| &input.attributes);
-        if compare_current_read_inputs(current, planned, bindings, schemas, provider_context)
+        if compare_current_read_inputs(current, planned, bindings, schemas, provider_context)?
             == InputComparison::Changed
         {
             changed.insert(resource.id.clone());
