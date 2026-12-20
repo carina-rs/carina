@@ -3510,10 +3510,49 @@ fn prepared_prefixed_create_for_unknown_outcome() -> (crate::replacement::Create
 }
 
 #[tokio::test]
+async fn create_in_flight_persists_prepared_issued_names_without_caller_prefixes() {
+    let provider = MockProvider::new();
+    provider.push_classified_create(ClassifiedCreateFixture::InFlight);
+    let (permit, sent_name) = prepared_prefixed_create_for_unknown_outcome();
+    let captured = permit
+        .prepared_write()
+        .create_writeback()
+        .issued_names()
+        .clone();
+    let boundary = crate::provider::ProviderBoundary::fixture(&provider);
+    let (create, cancellation) = dispatch_create(&boundary, permit);
+
+    let failure = create.await.expect_err("fixture returns a pending create");
+    let crate::provider::HostCreateFailureKind::InFlight { pending, .. } = failure.into_kind()
+    else {
+        panic!("dispatch must retain the pending create");
+    };
+    let crate::provider::InFlightPersistence::Fresh(fresh) = pending.persistence() else {
+        panic!("dispatched create must retain fresh prepared writeback");
+    };
+    assert_eq!(fresh.writeback().issued_names(), &captured);
+    let persisted = fresh.persist(Default::default(), Default::default());
+    assert_eq!(persisted.issued_names(), &captured);
+    let crate::provider::IssuedNames::Recorded(names) = persisted.issued_names() else {
+        panic!("prepared names must survive persistence");
+    };
+    assert_eq!(
+        names.attributes().plain_string_values(),
+        BTreeMap::from([("name".into(), sent_name)])
+    );
+    assert!(cancellation.drain().is_empty());
+}
+
+#[tokio::test]
 async fn create_dispatch_outcome_unknown_records_prepared_issued_names() {
     let provider = MockProvider::new();
     provider.push_classified_create(ClassifiedCreateFixture::OutcomeUnknown);
     let (permit, sent_name) = prepared_prefixed_create_for_unknown_outcome();
+    let captured = permit
+        .prepared_write()
+        .create_writeback()
+        .issued_names()
+        .clone();
     let id = permit.target().clone();
     let boundary = crate::provider::ProviderBoundary::fixture(&provider);
     let (create, cancellation) = dispatch_create(&boundary, permit);
@@ -3527,6 +3566,7 @@ async fn create_dispatch_outcome_unknown_records_prepared_issued_names() {
         panic!("dispatch must preserve the outcome-unknown classification");
     };
     assert_eq!(unknown.id(), &id);
+    assert_eq!(unknown.issued_names(), &captured);
     let crate::provider::IssuedNames::Recorded(names) = unknown.issued_names() else {
         panic!("a prepared request must record its sent names");
     };
@@ -3555,6 +3595,11 @@ async fn cancelled_create_outcome_unknown_records_prepared_issued_names() {
     let provider = DelayedCountingProvider::new(std::time::Duration::from_secs(60))
         .with_guest_egress("unknown");
     let (permit, sent_name) = prepared_prefixed_create_for_unknown_outcome();
+    let captured = permit
+        .prepared_write()
+        .create_writeback()
+        .issued_names()
+        .clone();
     let id = permit.target().clone();
     let boundary = crate::provider::ProviderBoundary::fixture(&provider);
     let (create, cancellation) = dispatch_create(&boundary, permit);
@@ -3568,6 +3613,7 @@ async fn cancelled_create_outcome_unknown_records_prepared_issued_names() {
         panic!("a cancelled call after egress must report one unknown create outcome");
     };
     assert_eq!(unknown.id(), &id);
+    assert_eq!(unknown.issued_names(), &captured);
     let crate::provider::IssuedNames::Recorded(names) = unknown.issued_names() else {
         panic!("a cancelled prepared request must record its sent names");
     };

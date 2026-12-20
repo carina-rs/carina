@@ -173,22 +173,9 @@ mod create_dispatch {
         (
             async move {
                 let write = permit.prepared_write();
-                let issued_names = crate::provider::IssuedNames::from_prepared_request_values(
-                    &write.create_writeback(),
-                    &write.request().resource().prefixes,
-                    &crate::provider::Sent::AllRequestAttributes,
-                )
-                .map_err(|_error| {
-                    HostCreateFailure::not_created_at_dispatch(
-                        crate::provider::HostError::internal(
-                            "could not encode the prepared create's issued names",
-                        )
-                        .for_resource(permit.target().clone()),
-                    )
-                })?;
                 let attempt = crate::provider::CreateAttempt::from_prepared_request(
                     permit.target().clone(),
-                    issued_names,
+                    write.create_writeback().issued_names().clone(),
                     reporter,
                 );
                 dispatch_create_with_attempt(provider, permit, attempt).await

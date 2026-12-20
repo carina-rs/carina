@@ -9027,24 +9027,36 @@ fn in_flight_create_records_only_prepared_sent_prefix_names() {
         // request actually sent.
         resource.set_attr("name", string("a-not-sent"));
         resource.set_attr("other_name", string("b-not-sent"));
-        let row = ResourceState::from_in_flight(
-            &resolved(&resource),
-            &pending,
-            None,
-            None,
-            None,
-            &exact_comparison_context(),
-        )
-        .unwrap();
-        let CurrentInstance::CreateInFlight { pending } = row.current() else {
-            panic!("row must retain its create continuation");
-        };
-        assert!(matches!(pending.issued_names(), IssuedNames::Recorded(_)));
-        let encoded = serde_json::to_value(&row).unwrap();
-        assert_eq!(encoded["current"]["envelope"]["issued_names"], expected);
-        assert!(!encoded.to_string().contains("secret sibling"));
-        let reloaded: ResourceState = serde_json::from_value(encoded.clone()).unwrap();
-        assert_eq!(serde_json::to_value(reloaded).unwrap(), encoded);
+        for prefixes in [
+            resource.prefixes.clone(),
+            BTreeMap::new(),
+            BTreeMap::from([
+                ("ordinary".into(), "forged-".into()),
+                ("sibling".into(), "forged-secret-".into()),
+            ]),
+        ] {
+            // Caller-supplied prefix membership cannot remove issued names or
+            // record a non-prefix attribute, even when it is a secret.
+            resource.prefixes = prefixes;
+            let row = ResourceState::from_in_flight(
+                &resolved(&resource),
+                &pending,
+                None,
+                None,
+                None,
+                &exact_comparison_context(),
+            )
+            .unwrap();
+            let CurrentInstance::CreateInFlight { pending } = row.current() else {
+                panic!("row must retain its create continuation");
+            };
+            assert!(matches!(pending.issued_names(), IssuedNames::Recorded(_)));
+            let encoded = serde_json::to_value(&row).unwrap();
+            assert_eq!(encoded["current"]["envelope"]["issued_names"], expected);
+            assert!(!encoded.to_string().contains("secret sibling"));
+            let reloaded: ResourceState = serde_json::from_value(encoded.clone()).unwrap();
+            assert_eq!(serde_json::to_value(reloaded).unwrap(), encoded);
+        }
     }
 }
 

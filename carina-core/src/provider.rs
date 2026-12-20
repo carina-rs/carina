@@ -3227,11 +3227,19 @@ impl FreshPendingCreate {
         self.writeback.attributes()
     }
 
-    /// Persist this continuation with names derived from its prepared request
-    /// and sent attributes, restricted to the resource's prefix attributes.
-    /// Callers cannot substitute an issued-name record.
+    /// Persist this continuation with the issued names captured by its prepared
+    /// request and restricted to its validated sent attributes before writeback.
+    /// Callers cannot supply names or prefix membership.
     ///
-    /// ```compile_fail,E0308
+    /// ```
+    /// use carina_core::provider::{FreshPendingCreate, InFlightCreate, PersistedAttributes};
+    ///
+    /// fn persist_captured_names(fresh: &FreshPendingCreate) -> InFlightCreate {
+    ///     fresh.persist(PersistedAttributes::default(), PersistedAttributes::default())
+    /// }
+    /// ```
+    ///
+    /// ```compile_fail,E0061
     /// use carina_core::provider::{FreshPendingCreate, IssuedNames, PersistedAttributes};
     ///
     /// fn bypass(fresh: &FreshPendingCreate) {
@@ -3242,26 +3250,36 @@ impl FreshPendingCreate {
     ///     );
     /// }
     /// ```
+    ///
+    /// ```compile_fail,E0061
+    /// use std::collections::BTreeMap;
+    /// use carina_core::provider::{FreshPendingCreate, PersistedAttributes};
+    ///
+    /// fn bypass(fresh: &FreshPendingCreate, prefixes: &BTreeMap<String, String>) {
+    ///     let _ = fresh.persist(
+    ///         PersistedAttributes::default(),
+    ///         PersistedAttributes::default(),
+    ///         prefixes,
+    ///     );
+    /// }
+    /// ```
     pub fn persist(
         &self,
         write_only: PersistedAttributes,
         secrets: PersistedAttributes,
-        prefixes: &BTreeMap<String, String>,
-    ) -> Result<InFlightCreate, PersistedAttributesError> {
-        let issued_names =
-            IssuedNames::from_prepared_request_values(&self.writeback, prefixes, &self.sent)?;
-        Ok(InFlightCreate {
+    ) -> InFlightCreate {
+        InFlightCreate {
             id: self.id.clone(),
             pending: PendingRecord::Persisted(PendingEnvelope::new(
                 self.token.clone(),
                 self.identifier().cloned(),
                 write_only,
                 secrets,
-                issued_names,
+                self.writeback.issued_names().clone(),
             )),
             started_at: self.started_at.clone(),
             dependency_bindings: Default::default(),
-        })
+        }
     }
 }
 
@@ -3506,22 +3524,28 @@ impl<'de> Deserialize<'de> for RecordedNames {
 }
 
 impl IssuedNames {
-    /// Record prefix-generated values from the prepared request, restricted
-    /// to the attributes sent by this create. An empty set is still recorded.
+    /// Capture prefix values present in the normalized request once, so pending
+    /// persistence and dispatch failures share the same encoded names.
     pub(crate) fn from_prepared_request_values(
-        writeback: &PreparedCreateWriteback,
-        prefixes: &BTreeMap<String, String>,
-        sent: &Sent,
+        request: &CreateRequest,
+        attributes: &SecretPreservingAttributes,
     ) -> Result<Self, PersistedAttributesError> {
-        let sent = sent.names(writeback.sent_attributes().as_set());
-        let values = writeback
-            .attributes()
+        let resource = request.resource();
+        let values = attributes
             .values()
             .iter()
-            .filter(|(key, _)| prefixes.contains_key(*key) && sent.contains(*key))
+            .filter(|(key, _)| {
+                resource.prefixes.contains_key(*key) && resource.attributes.contains_key(*key)
+            })
             .map(|(key, value)| (key.clone(), value.clone()));
         PersistedAttributes::from_typed_persisted_wire_values(values)
             .map(|names| Self::Recorded(RecordedNames(names)))
+    }
+
+    pub(crate) fn retain_sent(&mut self, sent: &Sent) {
+        if let (Self::Recorded(names), Sent::Only(sent)) = (self, sent) {
+            names.0.retain_keys(|key| sent.contains(key));
+        }
     }
 
     pub(crate) fn is_not_recorded(&self) -> bool {
@@ -4149,6 +4173,10 @@ impl InFlightCreate<ProviderCreateRecord> {
     }
 
     pub(crate) fn into_writeback(self, attributes: PreparedCreateWriteback) -> InFlightCreate {
+        let attributes = match &self.pending {
+            PendingRecord::Fresh(fresh) => attributes.with_sent(fresh.sent()),
+            PendingRecord::Persisted(_) => attributes,
+        };
         self.map_writeback(|ProviderCreateRecord| attributes)
     }
 }
@@ -5638,7 +5666,7 @@ impl PollCreateRequest {
                 identifier,
             },
             request: write.request().clone(),
-            writeback: write.create_writeback(),
+            writeback: write.create_writeback().clone(),
         })
     }
 
@@ -5932,7 +5960,7 @@ impl ResumeCreateRequest {
         Ok(Self {
             pending: pending.into_provider_record(),
             request,
-            writeback: permit.prepared_write().create_writeback(),
+            writeback: permit.prepared_write().create_writeback().clone(),
             authorization: ResumeAuthorization::Resend(permit),
         })
     }
@@ -12407,7 +12435,7 @@ mod tests {
         );
         let outcome = outcome
             .into_host_for_test()
-            .into_writeback(permit.prepared_write().create_writeback());
+            .into_writeback(permit.prepared_write().create_writeback().clone());
         let ResumeOutcomeKind::PartialSuccess(partial) = outcome.into_kind() else {
             panic!("resumed partial read-back must remain distinct from a resent create")
         };

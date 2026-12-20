@@ -3145,7 +3145,7 @@ impl ResourceState {
                         .is_some_and(carina_core::value::contains_secret)
                 });
                 (
-                    fresh.persist(write_only, secrets, &resource.prefixes)?,
+                    fresh.persist(write_only, secrets),
                     Some(fresh.sent_desired_attributes()),
                 )
             }

@@ -13,8 +13,8 @@ use crate::{
     effect::{DeletedInstanceKey, Effect, EffectGeneration},
     input_rules::{PendingInputObligation, executor_write_site},
     provider::{
-        AppliedIdentifier, CreateRequest, HostProvider, ProviderReadyResource, SentAttributes,
-        UpdateRequest,
+        AppliedIdentifier, CreateRequest, HostProvider, IssuedNames, ProviderReadyResource,
+        SentAttributes, UpdateRequest,
     },
     resource::{Directives, ResourceId, SnapshotState},
     schema::SchemaRegistry,
@@ -69,16 +69,22 @@ impl Eq for EffectSlot {}
 pub struct PreparedWrite<R> {
     request: Arc<R>,
     resource_id: ResourceId,
-    writeback: SecretPreservingAttributes,
+    writeback: PreparedWriteback,
     receipt: Arc<PreparationReceipt>,
 }
 
-/// Host writeback values and request membership from one prepared create.
+enum PreparedWriteback {
+    Create(PreparedCreateWriteback),
+    Update(SecretPreservingAttributes),
+}
+
+/// Host writeback values, request membership, and issued names from one prepared create.
 /// Only [`PreparedWrite`] can construct this pairing.
 #[derive(Debug, Clone)]
 pub struct PreparedCreateWriteback {
     attributes: SecretPreservingAttributes,
     sent_attributes: SentAttributes,
+    issued_names: IssuedNames,
 }
 
 impl crate::resource::DifferEq for PreparedCreateWriteback {
@@ -86,13 +92,16 @@ impl crate::resource::DifferEq for PreparedCreateWriteback {
         let Self {
             attributes: left_attributes,
             sent_attributes: left_sent_attributes,
+            issued_names: left_issued_names,
         } = self;
         let Self {
             attributes: right_attributes,
             sent_attributes: right_sent_attributes,
+            issued_names: right_issued_names,
         } = other;
         crate::resource::DifferEq::differ_eq(left_attributes, right_attributes)
             && left_sent_attributes == right_sent_attributes
+            && left_issued_names == right_issued_names
     }
 }
 
@@ -104,6 +113,15 @@ impl PreparedCreateWriteback {
     /// Attributes carried by the normalized create request.
     pub fn sent_attributes(&self) -> &SentAttributes {
         &self.sent_attributes
+    }
+
+    pub(crate) fn issued_names(&self) -> &IssuedNames {
+        &self.issued_names
+    }
+
+    pub(crate) fn with_sent(mut self, sent: &crate::provider::Sent) -> Self {
+        self.issued_names.retain_sent(sent);
+        self
     }
 }
 
@@ -332,6 +350,15 @@ impl WriteCheck {
             self.discharge(input, schemas)?;
         }
         let resource_id = request.resource().id.clone();
+        let issued_names = IssuedNames::from_prepared_request_values(&request, &writeback)
+            .map_err(|_error| {
+                EffectFailureKind::message("could not encode the prepared create's issued names")
+            })?;
+        let writeback = PreparedWriteback::Create(PreparedCreateWriteback {
+            attributes: writeback,
+            sent_attributes: request.sent_attributes(),
+            issued_names,
+        });
         let request = Arc::new(request);
         let retained_request = Arc::clone(&request);
         Ok(PreparedWrite {
@@ -394,7 +421,7 @@ impl WriteCheck {
         PreparedWrite {
             request: Arc::new(request),
             resource_id,
-            writeback,
+            writeback: PreparedWriteback::Update(writeback),
             receipt: Arc::new(PreparationReceipt {
                 slot: self.slot,
                 _children: Vec::new(),
@@ -441,7 +468,10 @@ impl<R> PreparedWrite<R> {
         &self.request
     }
     pub(crate) fn writeback(&self) -> &SecretPreservingAttributes {
-        &self.writeback
+        match &self.writeback {
+            PreparedWriteback::Create(writeback) => writeback.attributes(),
+            PreparedWriteback::Update(attributes) => attributes,
+        }
     }
     pub(super) fn resource_id(&self) -> &ResourceId {
         &self.resource_id
@@ -459,17 +489,16 @@ impl<R> PreparedWrite<R> {
 }
 
 impl PreparedWrite<CreateRequest> {
-    pub(crate) fn create_writeback(&self) -> PreparedCreateWriteback {
-        PreparedCreateWriteback {
-            attributes: self.writeback.clone(),
-            sent_attributes: self.request.sent_attributes(),
-        }
+    pub(crate) fn create_writeback(&self) -> &PreparedCreateWriteback {
+        let PreparedWriteback::Create(writeback) = &self.writeback else {
+            unreachable!("create preparation retains create writeback")
+        };
+        writeback
     }
 
     pub(super) fn into_parts(self) -> (CreateRequest, PreparedCreateWriteback) {
-        let writeback = PreparedCreateWriteback {
-            sent_attributes: self.request.sent_attributes(),
-            attributes: self.writeback,
+        let PreparedWriteback::Create(writeback) = self.writeback else {
+            unreachable!("create preparation retains create writeback")
         };
         (Arc::unwrap_or_clone(self.request), writeback)
     }
