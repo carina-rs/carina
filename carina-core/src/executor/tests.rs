@@ -4048,7 +4048,7 @@ async fn invalid_secret_create_value_is_masked_and_never_reaches_provider() {
                 )),
             )),
         )]),
-        BindingValueSource::Local,
+        BindingValueSource::Managed,
     );
     let mut plan = Plan::new();
     plan.add(create_effect(resource));
@@ -4223,7 +4223,7 @@ async fn runtime_integer_arithmetic_failures_abort_before_dependent_provider_cal
                 "value".to_string(),
                 Value::Concrete(ConcreteValue::Int(published_rhs)),
             )]),
-            BindingValueSource::Local,
+            BindingValueSource::Managed,
         );
         let observer = MockObserver::new();
         let input = ExecutionInput {
@@ -5569,7 +5569,7 @@ async fn nested_forwarded_module_constraint_blocks_provider_dispatch() {
             "value".to_string(),
             Value::Concrete(ConcreteValue::String("bad".into())),
         )]),
-        BindingValueSource::Local,
+        BindingValueSource::Managed,
     );
     let mut plan = Plan::new();
     plan.add(create_effect(resource));
@@ -5842,7 +5842,7 @@ async fn module_constraint_rechecks_after_binding_changes_in_same_apply() {
             "value".to_string(),
             Value::Concrete(ConcreteValue::String("good".into())),
         )]),
-        BindingValueSource::Local,
+        BindingValueSource::Managed,
     );
     provider.push_create(Ok(ok_state(&first_id)));
     provider.push_create(Ok(State::existing(
@@ -6038,7 +6038,7 @@ async fn terminal_module_constraint_sweep_rejects_unconsumed_violation() {
             "value".to_string(),
             Value::Concrete(ConcreteValue::String("bad".into())),
         )]),
-        BindingValueSource::Local,
+        BindingValueSource::Managed,
     );
     let plan = Plan::new();
     let observer = MockObserver::new();
@@ -6339,7 +6339,7 @@ fn module_constraint_resolution_keeps_unavailable_secret_typed() {
     bindings.set_historical_with_completeness(
         "history",
         std::collections::BTreeMap::from([("secret".into(), hash)]),
-        BindingValueSource::Local,
+        BindingValueSource::Managed,
         BindingCompleteness::Complete,
     );
     crate::validation::deferred_types::with_session_for_test(
@@ -7216,7 +7216,7 @@ async fn apply_gate_revalidates_plan_normalized_literal() {
             "value".to_string(),
             Value::Concrete(ConcreteValue::String("known-at-apply".into())),
         )]),
-        BindingValueSource::Local,
+        BindingValueSource::Managed,
     );
     let input = ExecutionInput {
         provider_context: crate::parser::ProviderContext::clone(
@@ -8094,7 +8094,7 @@ async fn test_apply_effective_changed_includes_resource_ref_changed_during_resol
             "description".to_string(),
             Value::Concrete(ConcreteValue::String("new".into())),
         )]),
-        BindingValueSource::Local,
+        BindingValueSource::Managed,
     );
     let input = ExecutionInput {
         provider_context: crate::parser::ProviderContext::clone(
@@ -11088,8 +11088,8 @@ async fn test_wait_state_writeback_skips_synthetic_wait_id() {
 }
 
 /// carina#3032 — when a chained `[idx].field` access cannot be
-/// resolved at apply time (because the upstream resource has not
-/// published the referenced attribute yet — e.g. ACM
+/// resolved at apply time (because the upstream resource did not
+/// return the referenced attribute — e.g. ACM
 /// `domain_validation_options` is populated asynchronously after
 /// RequestCertificate), the executor must fail with an actionable
 /// error that names the unresolved reference, **not** silently pass
@@ -11104,12 +11104,11 @@ async fn test_wait_state_writeback_skips_synthetic_wait_id() {
 /// and the WASM serializer's `core_to_wit_value` rejects it with
 /// the unhelpful contract message.
 ///
-/// Post-fix: the executor's `resolve_resource` rejects any value
-/// still containing a `ResourceRef` / `BindingRef` after resolution,
-/// with an error that points at the unresolved attribute path and
-/// suggests using `wait` to synchronize on the upstream attribute.
+/// carina#4601: a completed source missing the top-level attribute fails
+/// resolution before provider dispatch. The diagnostic names that source and
+/// suggests removing the reference or using a default, without a wait hint.
 #[tokio::test]
-async fn test_chained_index_then_field_unresolved_at_apply_fails_with_clear_error() {
+async fn test_chained_index_then_field_missing_after_create_reports_absence_without_wait_hint() {
     use crate::resource::{AccessPath, ConcreteValue, PathSegment, Subscript};
 
     let provider = MockProvider::new();
@@ -11214,9 +11213,8 @@ async fn test_chained_index_then_field_unresolved_at_apply_fails_with_clear_erro
         captured.iter().map(|r| r.id.clone()).collect::<Vec<_>>(),
     );
 
-    // The error message must name the unresolved reference path so
-    // the user can fix it (typically by adding a `wait` block on the
-    // upstream attribute).
+    // The source completed without returning this output, so the diagnostic
+    // must describe absence rather than suggest another wait block.
     let failed_event = observer
         .events()
         .iter()
@@ -11230,14 +11228,14 @@ async fn test_chained_index_then_field_unresolved_at_apply_fails_with_clear_erro
             )
         });
     assert!(
-        failed_event.contains("cert.domain_validation_options"),
-        "error must name the unresolved attribute path so the user \
-         knows what to wait on; got: {failed_event}",
+        failed_event.contains(
+            "`cert.domain_validation_options` refers to an attribute that `cert` does not have: the provider did not return it. Remove the reference, or use `cert.domain_validation_options ?? <default>`."
+        ),
+        "error must identify the completed source's missing output: {failed_event}",
     );
     assert!(
-        failed_event.contains("wait"),
-        "error must suggest `wait` as the synchronization mechanism; \
-         got: {failed_event}",
+        !failed_event.contains("wait"),
+        "a completed source's missing attribute must not suggest waiting: {failed_event}",
     );
 }
 
@@ -11290,7 +11288,7 @@ async fn test_apply_rejects_wrong_shape_access_without_wait_guidance() {
             "identifier".to_string(),
             Value::Concrete(ConcreteValue::String("q-123".into())),
         )]),
-        crate::binding_index::BindingValueSource::Local,
+        crate::binding_index::BindingValueSource::DataSource,
     );
 
     let input = ExecutionInput {
@@ -11341,7 +11339,7 @@ async fn test_apply_rejects_wrong_shape_access_without_wait_guidance() {
 
 /// Regression for carina#3046.
 ///
-/// Companion to `test_chained_index_then_field_unresolved_at_apply_fails_with_clear_error`
+/// Companion to `test_chained_index_then_field_missing_after_create_reports_absence_without_wait_hint`
 /// above: when the upstream's post-create state *does* publish the
 /// chained-access attribute (the AWS ACM case where the provider's
 /// `read_acm_certificate` returns `domain_validation_options` populated),
@@ -14934,7 +14932,7 @@ async fn plan_normalized_secret_reference_keeps_apply_constraint_checks() {
                 )),
             )),
         )]),
-        BindingValueSource::Local,
+        BindingValueSource::Managed,
     );
     let mut plan = Plan::new();
     plan.add(create_effect(resource));

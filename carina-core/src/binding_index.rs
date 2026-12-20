@@ -1998,9 +1998,9 @@ impl<B: BindingAddress> From<&crate::parser::WaitBinding<B>> for WaitAliasSpec<B
     }
 }
 
-/// Where the values for a binding came from. `Local` means a `let` binding
-/// in the current configuration; `Upstream` means an `upstream_state` data
-/// source bringing values in from another state file.
+/// Where the values for a binding came from. `Managed` is a managed resource;
+/// data sources and compositions retain their distinct reference semantics.
+/// `Upstream` brings values in from another state file.
 ///
 /// Not `Copy`: `WaitAlias` carries an owned absolute binding address (the
 /// wait→target edge is a typed value, carina#3085). `source()` returns
@@ -2008,7 +2008,9 @@ impl<B: BindingAddress> From<&crate::parser::WaitBinding<B>> for WaitAliasSpec<B
 /// (`Copy`-independent), so dropping `Copy` is contained.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BindingValueSource<B: BindingAddress = AbsoluteBindingAddress> {
-    Local,
+    Managed,
+    DataSource,
+    Composition,
     Upstream,
     /// The binding is a `wait` binding whose `<name>.<attr>` is a
     /// passthrough to `target`'s attributes (carina#3085). The
@@ -2017,13 +2019,147 @@ pub enum BindingValueSource<B: BindingAddress = AbsoluteBindingAddress> {
     /// `notes/specs/2026-05-09-wait-construct-design.md` value
     /// semantics — "snapshot of the target captured by the read() that
     /// satisfied until"). Retained as a distinct source (not flattened
-    /// to `Local`) so "did this value come *through* a wait?" stays
+    /// to `Managed`) so "did this value come *through* a wait?" stays
     /// observable — the dependency edge is handled separately by
     /// `Effect::Wait` lowering and is not affected by this value-layer
     /// alias.
     WaitAlias {
         target: B,
+        source: Box<BindingValueSource<B>>,
     },
+}
+
+/// Why a managed resource cannot supply a missing attribute.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ManagedAttributeAbsenceReason {
+    RemovedByPlan,
+    NotReturned,
+}
+
+/// Effective producer-schema permission retained for a missing managed read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ManagedAttributeInputMode {
+    UserSettable,
+    ProviderPopulated,
+    Unknown,
+}
+
+/// Schema-derived modes travel with observations, including attributes absent
+/// from the returned snapshot. Unknown schemas never prove a field settable.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ManagedAttributeModes(
+    std::sync::Arc<BTreeMap<String, ManagedAttributeInputMode>>,
+);
+
+impl ManagedAttributeModes {
+    pub(crate) fn from_schema(schema: Option<&crate::schema::ValidatedResourceSchema>) -> Self {
+        Self(std::sync::Arc::new(
+            schema
+                .into_iter()
+                .flat_map(|schema| schema.effective_attributes())
+                .map(|attribute| {
+                    let mode = match attribute.effective_input_mode() {
+                        crate::schema::InputMode::Optional | crate::schema::InputMode::Required => {
+                            ManagedAttributeInputMode::UserSettable
+                        }
+                        crate::schema::InputMode::ProviderPopulated => {
+                            ManagedAttributeInputMode::ProviderPopulated
+                        }
+                    };
+                    (attribute.name().to_owned(), mode)
+                })
+                .collect(),
+        ))
+    }
+
+    fn get(&self, attribute: &str) -> ManagedAttributeInputMode {
+        self.0
+            .get(attribute)
+            .copied()
+            .unwrap_or(ManagedAttributeInputMode::Unknown)
+    }
+}
+
+/// A binding miss retains both its proof and its required-read semantics.
+/// Only managed resources (including their wait aliases) mint `Managed`.
+#[derive(Debug)]
+pub(crate) enum BindingAttributeAbsence<B: BindingAddress> {
+    Managed {
+        witness: crate::resource::knowledge::RequiredAbsenceWitness<B>,
+        producer: String,
+        reason: ManagedAttributeAbsenceReason,
+        mode: ManagedAttributeInputMode,
+    },
+    Upstream(crate::resource::knowledge::AbsenceWitness<B>),
+    OtherLocal(crate::resource::knowledge::AbsenceWitness<B>),
+    PendingRequired(crate::resource::knowledge::AbsenceWitness<B>),
+}
+
+impl<B: BindingAddress> BindingAttributeAbsence<B> {
+    pub(crate) fn into_witness(self) -> crate::resource::knowledge::AbsenceWitness<B> {
+        match self {
+            Self::Managed { witness, .. } => witness.into_fallback(),
+            Self::Upstream(witness)
+            | Self::OtherLocal(witness)
+            | Self::PendingRequired(witness) => witness,
+        }
+    }
+}
+
+impl<B: BindingAddress> BindingValueSource<B> {
+    pub(crate) fn expression_position(&self) -> BindingExpressionPosition {
+        match self {
+            Self::Composition => BindingExpressionPosition::ModuleOutput,
+            Self::Managed | Self::DataSource | Self::Upstream => {
+                BindingExpressionPosition::Enclosing
+            }
+            Self::WaitAlias { source, .. } => source.expression_position(),
+        }
+    }
+    fn managed_alias_depth(&self) -> Option<usize> {
+        match self {
+            Self::Managed => Some(0),
+            Self::WaitAlias { source, .. } => source.managed_alias_depth().map(|depth| depth + 1),
+            Self::DataSource | Self::Composition | Self::Upstream => None,
+        }
+    }
+
+    fn attribute_absence(
+        &self,
+        binding: &str,
+        witness: crate::resource::knowledge::RequiredAbsenceWitness<B>,
+        reason: ManagedAttributeAbsenceReason,
+        mode: ManagedAttributeInputMode,
+    ) -> BindingAttributeAbsence<B> {
+        match self {
+            Self::Managed => BindingAttributeAbsence::Managed {
+                witness,
+                producer: binding.to_owned(),
+                reason,
+                mode,
+            },
+            Self::Upstream => BindingAttributeAbsence::Upstream(witness.into_fallback()),
+            Self::DataSource | Self::Composition => {
+                BindingAttributeAbsence::OtherLocal(witness.into_fallback())
+            }
+            Self::WaitAlias { target, source } => {
+                match source.attribute_absence(target.as_str(), witness, reason, mode) {
+                    managed @ BindingAttributeAbsence::Managed { .. } => managed,
+                    // Non-managed aliases keep their historical deferred reads.
+                    BindingAttributeAbsence::Upstream(witness)
+                    | BindingAttributeAbsence::OtherLocal(witness)
+                    | BindingAttributeAbsence::PendingRequired(witness) => {
+                        BindingAttributeAbsence::OtherLocal(witness)
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub(crate) enum BindingExpressionPosition {
+    Enclosing,
+    ModuleOutput,
 }
 
 /// One entry in [`ResolvedBindings`]: the merged attribute map and the
@@ -2100,6 +2236,13 @@ pub enum BindingCompleteness {
     /// The snapshot was successfully loaded/read/applied. A missing key is
     /// definitive absence and may select a coalesce default.
     Complete,
+    /// Refreshed values are readable, but the plan's stability is not known.
+    /// Required missing reads await plan refinement; observed absence may
+    /// already select a coalesce fallback.
+    Unplanned,
+    /// A prior complete snapshot belongs to a resource this plan recreates.
+    /// Prior provider values are unavailable to the replacement's consumers.
+    Replaced,
     /// The snapshot is provisional or unavailable. A missing key is unknown
     /// and must not select a coalesce default.
     Incomplete,
@@ -2110,9 +2253,27 @@ pub enum BindingCompleteness {
 impl BindingCompleteness {
     fn attribute_known(&self, attribute: &str) -> bool {
         match self {
-            Self::Complete => true,
-            Self::Incomplete => false,
+            Self::Complete | Self::Unplanned => true,
+            Self::Incomplete | Self::Replaced => false,
             Self::PartialReadBack(partial) => !partial.attribute_is_missing(attribute),
+        }
+    }
+
+    fn attribute_absence_known(&self, attribute: &str) -> bool {
+        match self {
+            Self::Complete | Self::Unplanned => true,
+            Self::Incomplete => false,
+            // The replacement policy lives here: its provider may return a
+            // previously absent attribute. New resources stay Incomplete.
+            Self::Replaced => false,
+            Self::PartialReadBack(partial) => !partial.attribute_is_missing(attribute),
+        }
+    }
+
+    fn permits_required_absence(&self) -> bool {
+        match self {
+            Self::Unplanned => false,
+            Self::Complete | Self::Incomplete | Self::Replaced | Self::PartialReadBack(_) => true,
         }
     }
 
@@ -2148,6 +2309,46 @@ pub enum ManagedBindingStability {
     Unavailable,
 }
 
+impl ManagedBindingStability {
+    fn binding_completeness(&self) -> BindingCompleteness {
+        match self {
+            Self::NoPlannedEffect | Self::Updating { .. } => BindingCompleteness::Complete,
+            Self::Unavailable => BindingCompleteness::Replaced,
+        }
+    }
+}
+
+/// Observations, known plan effects, and a pending stability pass grant
+/// different evidence about missing managed attributes.
+#[derive(Clone, Copy)]
+enum ManagedBindingKnowledge<'a> {
+    /// Post-execution provider snapshot, without pending plan effects.
+    Observed,
+    /// Plan stability has not yet been installed in this binding view.
+    Unplanned,
+    Planned(&'a HashMap<ResourceId, ManagedBindingStability>),
+}
+
+impl ManagedBindingKnowledge<'_> {
+    fn get(&self, id: &ResourceId) -> Option<&ManagedBindingStability> {
+        match self {
+            Self::Observed | Self::Unplanned => None,
+            Self::Planned(stability) => stability.get(id),
+        }
+    }
+
+    fn completeness(&self, id: &ResourceId) -> BindingCompleteness {
+        match self {
+            Self::Observed => BindingCompleteness::Complete,
+            Self::Unplanned => BindingCompleteness::Unplanned,
+            Self::Planned(stability) => stability.get(id).map_or(
+                BindingCompleteness::Complete,
+                ManagedBindingStability::binding_completeness,
+            ),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ResolvedBinding<
     P: PlaceholderKind = crate::resource::NoPlaceholder,
@@ -2173,9 +2374,17 @@ pub struct ResolvedBinding<
     /// which validate required pre-apply references must retain the taint so
     /// an unresolved reference cannot make a secret export appear public.
     removed_sensitive_attributes: HashSet<String>,
+    attribute_modes: ManagedAttributeModes,
 }
 
 impl<P: PlaceholderKind, B: BindingAddress> ResolvedBinding<P, B> {
+    fn attribute_absence_is_definitive(&self, attribute: &str) -> bool {
+        !self.refreshable_attributes.contains(attribute)
+            && (self.changed_attributes.contains(attribute)
+                || self.definitive_attributes.contains(attribute)
+                || self.completeness.attribute_absence_known(attribute))
+    }
+
     /// Changed authored values describe the desired view, not a provider
     /// snapshot: nested provider-filled fields can still be unpublished.
     fn attribute_snapshot_is_known(&self, attribute: &str) -> bool {
@@ -2187,8 +2396,8 @@ impl<P: PlaceholderKind, B: BindingAddress> ResolvedBinding<P, B> {
     ) -> bool {
         !key.is_in(&self.changed_attributes)
             && match &self.completeness {
-                BindingCompleteness::Complete => true,
-                BindingCompleteness::Incomplete => false,
+                BindingCompleteness::Complete | BindingCompleteness::Unplanned => true,
+                BindingCompleteness::Incomplete | BindingCompleteness::Replaced => false,
                 BindingCompleteness::PartialReadBack(partial) => {
                     !partial.attribute_key_is_missing(key)
                 }
@@ -2310,6 +2519,7 @@ impl ResolvedBindings {
                 changed_attributes,
                 refreshable_attributes,
                 removed_sensitive_attributes,
+                attribute_modes,
             } = binding;
             let attributes = attributes
                 .iter()
@@ -2333,6 +2543,7 @@ impl ResolvedBindings {
                     changed_attributes: changed_attributes.clone(),
                     refreshable_attributes: refreshable_attributes.clone(),
                     removed_sensitive_attributes: removed_sensitive_attributes.clone(),
+                    attribute_modes: attribute_modes.clone(),
                 },
             );
         }
@@ -2361,11 +2572,13 @@ impl ResolvedBindings {
                     changed_attributes: HashSet::new(),
                     refreshable_attributes: HashSet::new(),
                     removed_sensitive_attributes: HashSet::new(),
+                    attribute_modes: ManagedAttributeModes::default(),
                 },
             )]),
         };
         for value in authored {
-            if let Err(error) = crate::resolver::resolve_ref_value(value, &provisional, context)
+            if let Err(error) =
+                crate::resolver::resolve_required_ref_value(value, &provisional, context)
                 && error.is_public_boundary_error()
             {
                 return Err(error);
@@ -2400,6 +2613,43 @@ impl<P: PlaceholderKind, B: BindingAddress> ResolvedBindings<P, B> {
         self.by_name.get(name).map(|binding| &binding.attributes)
     }
 
+    /// Look up the root attribute before selecting or evaluating its value.
+    /// Bare reads and coalescing share the existing absence proof boundary.
+    pub(crate) fn lookup_attribute(
+        &self,
+        path: &AccessPath<B>,
+    ) -> crate::resolver::ValueResolution<
+        &crate::resource::SnapshotValue<P, B>,
+        BindingAttributeAbsence<B>,
+        (),
+    > {
+        use crate::resolver::ValueResolution;
+        let Some(binding) = self.by_name.get(path.binding()) else {
+            return ValueResolution::Unknown(());
+        };
+        if let Some(value) = binding.attributes.get(path.attribute()) {
+            return ValueResolution::Present(value);
+        }
+        match crate::resource::knowledge::BindingMissEvidence::binding_miss(path, self) {
+            Some(crate::resource::knowledge::BindingMissEvidence::Required(witness)) => {
+                ValueResolution::Absent(binding.source.attribute_absence(
+                    path.binding(),
+                    witness,
+                    if binding.changed_attributes.contains(path.attribute()) {
+                        ManagedAttributeAbsenceReason::RemovedByPlan
+                    } else {
+                        ManagedAttributeAbsenceReason::NotReturned
+                    },
+                    binding.attribute_modes.get(path.attribute()),
+                ))
+            }
+            Some(crate::resource::knowledge::BindingMissEvidence::FallbackOnly(witness)) => {
+                ValueResolution::Absent(BindingAttributeAbsence::PendingRequired(witness))
+            }
+            None => ValueResolution::Unknown(()),
+        }
+    }
+
     pub fn source(&self, name: &str) -> Option<&BindingValueSource<B>> {
         self.by_name.get(name).map(|binding| &binding.source)
     }
@@ -2416,14 +2666,22 @@ impl<P: PlaceholderKind, B: BindingAddress> ResolvedBindings<P, B> {
         })
     }
 
-    /// Whether a missing attribute is definitive absence.
+    /// Whether a missing attribute can fail a required authored read.
     pub fn attribute_absence_is_definitive(&self, name: &str, attribute: &str) -> bool {
         self.by_name.get(name).is_some_and(|binding| {
-            (binding.changed_attributes.contains(attribute)
-                && !binding.definitive_attributes.contains(attribute))
-                || (self.attribute_value_is_definitive(name, attribute)
-                    && !binding.refreshable_attributes.contains(attribute))
+            binding.completeness.permits_required_absence()
+                && binding.attribute_absence_is_definitive(attribute)
         })
+    }
+
+    pub(crate) fn attribute_snapshot_absence_is_definitive(
+        &self,
+        name: &str,
+        attribute: &str,
+    ) -> bool {
+        self.by_name
+            .get(name)
+            .is_some_and(|binding| binding.attribute_absence_is_definitive(attribute))
     }
 
     pub fn removed_attribute_was_sensitive(&self, name: &str, attribute: &str) -> bool {
@@ -2449,12 +2707,14 @@ impl<P: PlaceholderKind, B: BindingAddress> ResolvedBindings<P, B> {
                     attributes: target.attributes,
                     source: BindingValueSource::WaitAlias {
                         target: spec.target.clone(),
+                        source: Box::new(target.source),
                     },
                     completeness: target.completeness,
                     definitive_attributes: target.definitive_attributes,
                     changed_attributes: target.changed_attributes,
                     refreshable_attributes: target.refreshable_attributes,
                     removed_sensitive_attributes: target.removed_sensitive_attributes,
+                    attribute_modes: target.attribute_modes,
                 },
             );
         }
@@ -2584,12 +2844,13 @@ impl ResolvedBindings<ParserPlaceholder> {
                 map_binding(binding).to_string(),
                 ResolvedBinding {
                     attributes,
-                    source: BindingValueSource::Local,
+                    source: BindingValueSource::Managed,
                     completeness: BindingCompleteness::Incomplete,
                     definitive_attributes,
                     changed_attributes: HashSet::new(),
                     refreshable_attributes: HashSet::new(),
                     removed_sensitive_attributes: HashSet::new(),
+                    attribute_modes: ManagedAttributeModes::default(),
                 },
             );
         }
@@ -2608,12 +2869,13 @@ impl ResolvedBindings<ParserPlaceholder> {
                 map_binding(binding).to_string(),
                 ResolvedBinding {
                     attributes,
-                    source: BindingValueSource::Local,
+                    source: BindingValueSource::DataSource,
                     completeness: BindingCompleteness::Incomplete,
                     definitive_attributes,
                     changed_attributes: HashSet::new(),
                     refreshable_attributes: HashSet::new(),
                     removed_sensitive_attributes: HashSet::new(),
+                    attribute_modes: ManagedAttributeModes::default(),
                 },
             );
         }
@@ -2637,12 +2899,13 @@ impl ResolvedBindings<ParserPlaceholder> {
                 map_binding(binding).to_string(),
                 ResolvedBinding {
                     attributes,
-                    source: BindingValueSource::Local,
+                    source: BindingValueSource::Composition,
                     completeness: BindingCompleteness::Incomplete,
                     definitive_attributes,
                     changed_attributes: HashSet::new(),
                     refreshable_attributes: HashSet::new(),
                     removed_sensitive_attributes: HashSet::new(),
+                    attribute_modes: ManagedAttributeModes::default(),
                 },
             );
         }
@@ -2714,14 +2977,14 @@ impl ResolvedBindings<ParserPlaceholder, RelativeBindingName> {
 }
 
 impl ResolvedBindings {
-    /// Build the explicitly incomplete value view used to resolve query
-    /// inputs before provider reads run.
+    /// Query inputs use observed values and fallback absence while required
+    /// managed misses await plan stability. Unread query outputs stay incomplete.
     pub fn pre_data_source_read_live(inputs: LivePreDataSourceReadInputs<'_>) -> Self {
         let mut bindings = Self::build_managed_core(
             inputs.managed,
             inputs.managed_current,
             inputs.remote_bindings,
-            &HashMap::new(),
+            ManagedBindingKnowledge::Unplanned,
         );
         bindings.layer_unread_data_source_bindings(inputs.data_sources);
         bindings.layer_live_compositions(inputs.compositions);
@@ -2742,7 +3005,7 @@ impl ResolvedBindings {
             managed,
             managed_current,
             remote_bindings,
-            &HashMap::new(),
+            ManagedBindingKnowledge::Unplanned,
         );
         bindings.layer_unread_data_source_bindings(data_sources);
         bindings.layer_live_compositions(compositions);
@@ -2750,9 +3013,8 @@ impl ResolvedBindings {
         bindings
     }
 
-    /// Borrowing pre-apply variant for a managed view assembled from multiple
-    /// owners. Unlike the unread-query constructor, this requires the total
-    /// typed data-source outcomes and therefore exposes completed read values.
+    /// Borrowing query-input view with observed managed snapshots and completed
+    /// typed data-source outcomes, for subsequent reads in the same refresh.
     pub fn pre_apply_from_managed<'a>(
         managed: impl IntoIterator<Item = &'a Resource>,
         compositions: &[LiveComposition],
@@ -2765,7 +3027,7 @@ impl ResolvedBindings {
             managed,
             managed_current,
             remote_bindings,
-            &HashMap::new(),
+            ManagedBindingKnowledge::Unplanned,
         );
         bindings.layer_data_source_bindings(data_source_values);
         bindings.layer_live_compositions(compositions);
@@ -2799,7 +3061,16 @@ impl ResolvedBindings {
     /// declaration validation, so the order is observable only in test
     /// code that constructs colliding inputs by hand.
     pub fn pre_apply_live<D>(inputs: LivePreApplyInputs<'_, D>) -> Self {
-        Self::pre_apply_live_with_stability(inputs, &HashMap::new())
+        let mut bindings = Self::build_managed_core(
+            inputs.managed,
+            inputs.managed_current,
+            inputs.remote_bindings,
+            ManagedBindingKnowledge::Unplanned,
+        );
+        bindings.layer_data_source_bindings(inputs.data_source_values);
+        bindings.layer_live_compositions(inputs.compositions);
+        bindings.layer_wait_aliases(inputs.wait_aliases);
+        bindings
     }
 
     /// Build the usual desired-first bindings after apply or refresh, except
@@ -2810,7 +3081,7 @@ impl ResolvedBindings {
             inputs.managed,
             inputs.managed_current,
             inputs.remote_bindings,
-            &HashMap::new(),
+            ManagedBindingKnowledge::Observed,
         );
         for resource in inputs.managed {
             let Some(binding_name) = resource.binding.as_ref() else {
@@ -2831,7 +3102,7 @@ impl ResolvedBindings {
             let Some(binding) = bindings.by_name.get_mut(binding_name.as_str()) else {
                 continue;
             };
-            if binding.source != BindingValueSource::Local {
+            if binding.source != BindingValueSource::Managed {
                 continue;
             }
             for key in resource.prefixes.keys() {
@@ -2883,12 +3154,14 @@ impl ResolvedBindings {
         bindings
     }
 
+    /// Build the provisional saved-plan view before `apply_plan_stability`
+    /// installs the saved effects. Post-execution exports use Observed instead.
     pub fn pre_apply_saved(inputs: SavedPreApplyInputs<'_>) -> Self {
         let mut bindings = Self::build_managed_core(
             inputs.managed,
             inputs.managed_current,
             inputs.remote_bindings,
-            &HashMap::new(),
+            ManagedBindingKnowledge::Unplanned,
         );
         bindings.layer_data_source_bindings(inputs.data_source_values);
         bindings.layer_saved_compositions(inputs.compositions);
@@ -2910,7 +3183,7 @@ impl ResolvedBindings {
             inputs.managed,
             inputs.managed_current,
             inputs.remote_bindings,
-            managed_stability,
+            ManagedBindingKnowledge::Planned(managed_stability),
         );
         bindings.layer_data_source_bindings(inputs.data_source_values);
         bindings.layer_live_compositions(inputs.compositions);
@@ -2932,13 +3205,13 @@ impl ResolvedBindings {
         >],
         managed_current: &HashMap<ResourceId, PlanInputCurrent>,
         remote_bindings: &crate::upstream_exports::AdmittedRemoteBindings,
-        managed_stability: &HashMap<ResourceId, ManagedBindingStability>,
+        managed_knowledge: ManagedBindingKnowledge<'_>,
     ) -> Self {
         Self::build_managed_core_from_iter(
             managed.iter(),
             managed_current,
             remote_bindings,
-            managed_stability,
+            managed_knowledge,
         )
     }
 
@@ -2953,7 +3226,7 @@ impl ResolvedBindings {
         >,
         managed_current: &HashMap<ResourceId, PlanInputCurrent>,
         remote_bindings: &crate::upstream_exports::AdmittedRemoteBindings,
-        managed_stability: &HashMap<ResourceId, ManagedBindingStability>,
+        managed_knowledge: ManagedBindingKnowledge<'_>,
     ) -> Self {
         let mut by_name: HashMap<String, ResolvedBinding> = HashMap::new();
 
@@ -2967,7 +3240,7 @@ impl ResolvedBindings {
                 .map(|(key, value)| (key, value.to_snapshot()))
                 .collect::<BTreeMap<_, _>>();
             let definitive_attributes: HashSet<String> = merged.keys().cloned().collect();
-            let (changed_attributes, refreshable_attributes) = match managed_stability
+            let (changed_attributes, refreshable_attributes) = match managed_knowledge
                 .get(&resource.id)
             {
                 Some(ManagedBindingStability::Updating {
@@ -2981,11 +3254,15 @@ impl ResolvedBindings {
             };
             let mut completeness = BindingCompleteness::Incomplete;
             let mut removed_sensitive_attributes = HashSet::new();
+            let attribute_modes = managed_current
+                .get(&resource.id)
+                .map(|current| current.attribute_modes().clone())
+                .unwrap_or_default();
             if let Some(current) = managed_current.get(&resource.id) {
                 match current.current() {
                     crate::resource::Current::Absent(_absent) => {}
                     crate::resource::Current::Present(present) => {
-                        completeness = BindingCompleteness::Complete;
+                        completeness = managed_knowledge.completeness(&resource.id);
                         for (k, v) in &present.state().attributes {
                             if changed_attributes.contains(k) && !definitive_attributes.contains(k)
                             {
@@ -2997,13 +3274,6 @@ impl ResolvedBindings {
                                 continue;
                             }
                             merged.entry(k.clone()).or_insert_with(|| v.clone());
-                        }
-                        match managed_stability.get(&resource.id) {
-                            None | Some(ManagedBindingStability::NoPlannedEffect) => {}
-                            Some(ManagedBindingStability::Updating { .. }) => {}
-                            Some(ManagedBindingStability::Unavailable) => {
-                                completeness = BindingCompleteness::Incomplete;
-                            }
                         }
                     }
                     crate::resource::Current::CreateInFlight(_pending) => {}
@@ -3019,12 +3289,13 @@ impl ResolvedBindings {
                 binding_name.to_string(),
                 ResolvedBinding {
                     attributes: merged,
-                    source: BindingValueSource::Local,
+                    source: BindingValueSource::Managed,
                     completeness,
                     definitive_attributes,
                     changed_attributes,
                     refreshable_attributes,
                     removed_sensitive_attributes,
+                    attribute_modes,
                 },
             );
         }
@@ -3043,6 +3314,7 @@ impl ResolvedBindings {
                     changed_attributes: HashSet::new(),
                     refreshable_attributes: HashSet::new(),
                     removed_sensitive_attributes: HashSet::new(),
+                    attribute_modes: ManagedAttributeModes::default(),
                 },
             );
         }
@@ -3056,30 +3328,24 @@ impl ResolvedBindings {
     /// without duplicating the alias logic.
     fn layer_wait_aliases(&mut self, wait_aliases: &[WaitAliasSpec]) {
         for spec in wait_aliases {
-            let Some(target_entry) = self.by_name.get(spec.target.as_str()) else {
-                continue;
-            };
-            let snapshot = target_entry.attributes.clone();
-            let completeness = target_entry.completeness.clone();
-            let definitive_attributes = target_entry.definitive_attributes.clone();
-            let changed_attributes = target_entry.changed_attributes.clone();
-            let refreshable_attributes = target_entry.refreshable_attributes.clone();
-            let removed_sensitive_attributes = target_entry.removed_sensitive_attributes.clone();
-            self.by_name.insert(
-                spec.binding.as_str().to_string(),
-                ResolvedBinding {
-                    attributes: snapshot,
-                    source: BindingValueSource::WaitAlias {
-                        target: spec.target.clone(),
-                    },
-                    completeness,
-                    definitive_attributes,
-                    changed_attributes,
-                    refreshable_attributes,
-                    removed_sensitive_attributes,
-                },
-            );
+            self.layer_wait_alias(spec.binding.as_str(), &spec.target);
         }
+    }
+
+    fn layer_wait_alias(&mut self, binding: &str, target: &AbsoluteBindingAddress) {
+        let Some(target_entry) = self.by_name.get(target.as_str()).cloned() else {
+            return;
+        };
+        self.by_name.insert(
+            binding.to_owned(),
+            ResolvedBinding {
+                source: BindingValueSource::WaitAlias {
+                    target: target.clone(),
+                    source: Box::new(target_entry.source),
+                },
+                ..target_entry
+            },
+        );
     }
 
     /// Typed post-apply layering (#3176): add composition
@@ -3165,12 +3431,13 @@ impl ResolvedBindings {
                         .iter()
                         .map(|(key, value)| (key.clone(), value.to_snapshot()))
                         .collect(),
-                    source: BindingValueSource::Local,
+                    source: BindingValueSource::Composition,
                     completeness: BindingCompleteness::Complete,
                     definitive_attributes,
                     changed_attributes: HashSet::new(),
                     refreshable_attributes: HashSet::new(),
                     removed_sensitive_attributes: HashSet::new(),
+                    attribute_modes: ManagedAttributeModes::default(),
                 },
             );
         }
@@ -3258,12 +3525,13 @@ impl ResolvedBindings {
                 binding_name.to_string(),
                 ResolvedBinding {
                     attributes: merged,
-                    source: BindingValueSource::Local,
+                    source: BindingValueSource::DataSource,
                     completeness,
                     definitive_attributes,
                     changed_attributes: HashSet::new(),
                     refreshable_attributes: HashSet::new(),
                     removed_sensitive_attributes: HashSet::new(),
+                    attribute_modes: ManagedAttributeModes::default(),
                 },
             );
         }
@@ -3284,12 +3552,13 @@ impl ResolvedBindings {
                 binding_name.to_string(),
                 ResolvedBinding {
                     attributes,
-                    source: BindingValueSource::Local,
+                    source: BindingValueSource::DataSource,
                     completeness: BindingCompleteness::Incomplete,
                     definitive_attributes,
                     changed_attributes: HashSet::new(),
                     refreshable_attributes: HashSet::new(),
                     removed_sensitive_attributes: HashSet::new(),
+                    attribute_modes: ManagedAttributeModes::default(),
                 },
             );
         }
@@ -3361,8 +3630,15 @@ impl ResolvedBindings {
                         }
                     }
                 }
-                Some(ManagedBindingStability::Unavailable) => {
-                    binding.completeness = BindingCompleteness::Incomplete;
+                Some(stability @ ManagedBindingStability::Unavailable) => {
+                    binding.completeness =
+                        if managed_current.get(&resource.id).is_some_and(|current| {
+                            matches!(current.current(), crate::resource::Current::Present(_))
+                        }) {
+                            stability.binding_completeness()
+                        } else {
+                            BindingCompleteness::Incomplete
+                        };
                     binding.changed_attributes.clear();
                     binding.refreshable_attributes.clear();
                     binding.removed_sensitive_attributes.clear();
@@ -3392,6 +3668,26 @@ impl ResolvedBindings {
                     binding.definitive_attributes.insert(key.clone());
                 }
             }
+        }
+
+        // Alias snapshots must receive the same final plan evidence as their
+        // managed targets. Process inner aliases before aliases of aliases.
+        let mut aliases = self
+            .by_name
+            .iter()
+            .filter_map(|(name, binding)| {
+                let BindingValueSource::WaitAlias { target, .. } = &binding.source else {
+                    return None;
+                };
+                binding
+                    .source
+                    .managed_alias_depth()
+                    .map(|depth| (depth, name.clone(), target.clone()))
+            })
+            .collect::<Vec<_>>();
+        aliases.sort_by_key(|(depth, _, _)| *depth);
+        for (_, binding, target) in aliases {
+            self.layer_wait_alias(&binding, &target);
         }
     }
 
@@ -3437,6 +3733,50 @@ impl ResolvedBindings {
         resource_attrs: &SecretPreservingAttributes,
         state: &State<P>,
         completeness: BindingCompleteness,
+        source: BindingValueSource,
+        schemas: &crate::schema::SchemaRegistry,
+    ) {
+        let modes = ManagedAttributeModes::from_schema(
+            schemas
+                .get(
+                    &state.id.provider,
+                    &state.id.resource_type,
+                    crate::schema::SchemaKind::Resource,
+                )
+                .map(|schema| schema.schema()),
+        );
+        self.record_observation(binding, resource_attrs, state, completeness, source, modes);
+    }
+
+    pub(crate) fn record_data_source_read<S, D, P: crate::resource::StateValueLeaf>(
+        &mut self,
+        data_source: &crate::resource::DataSource<
+            S,
+            crate::resource::NoPlaceholder,
+            AbsoluteBindingAddress,
+            D,
+        >,
+        attributes: &SecretPreservingAttributes,
+        state: &State<P>,
+    ) {
+        self.record_observation(
+            data_source.binding.as_ref().map(|binding| binding.as_str()),
+            attributes,
+            state,
+            BindingCompleteness::Complete,
+            BindingValueSource::DataSource,
+            ManagedAttributeModes::default(),
+        );
+    }
+
+    fn record_observation<P: crate::resource::StateValueLeaf>(
+        &mut self,
+        binding: Option<&str>,
+        resource_attrs: &SecretPreservingAttributes,
+        state: &State<P>,
+        completeness: BindingCompleteness,
+        source: BindingValueSource,
+        attribute_modes: ManagedAttributeModes,
     ) {
         let Some(name) = binding else {
             return;
@@ -3454,12 +3794,13 @@ impl ResolvedBindings {
             name.to_string(),
             ResolvedBinding {
                 attributes: merged,
-                source: BindingValueSource::Local,
+                source,
                 completeness,
                 definitive_attributes: HashSet::new(),
                 changed_attributes: HashSet::new(),
                 refreshable_attributes: HashSet::new(),
                 removed_sensitive_attributes: HashSet::new(),
+                attribute_modes,
             },
         );
     }
@@ -3468,17 +3809,22 @@ impl ResolvedBindings {
     /// as the secret-shape authority. The caller resolves the wait alias to
     /// its target before dispatch, then this lookup happens again at completion
     /// so a just-created or just-updated target supplies the current shape.
+    /// Return the wait-to-target provenance even when this is the first
+    /// observation of the wait binding. A wait is never a configurable producer.
     pub(crate) fn secret_preserving_wait_snapshot<P: crate::resource::StateValueLeaf>(
         &self,
-        target_binding: &str,
+        target_binding: &AbsoluteBindingAddress,
         state: &State<P>,
-    ) -> Result<SecretPreservingAttributes, String> {
-        let target = self.by_name.get(target_binding).ok_or_else(|| {
+    ) -> Result<(SecretPreservingAttributes, BindingValueSource), String> {
+        let target = self.by_name.get(target_binding.as_str()).ok_or_else(|| {
             format!("wait target binding `{target_binding}` is unavailable after completion")
         })?;
-        Ok(SecretPreservingAttributes::from_provider_values(
-            &target.attributes,
-            &state.attributes,
+        Ok((
+            SecretPreservingAttributes::from_provider_values(&target.attributes, &state.attributes),
+            BindingValueSource::WaitAlias {
+                target: target_binding.clone(),
+                source: Box::new(target.source.clone()),
+            },
         ))
     }
 
@@ -3502,9 +3848,10 @@ impl ResolvedBindings {
     ) {
         let completeness = match source {
             BindingValueSource::Upstream => BindingCompleteness::Complete,
-            BindingValueSource::Local | BindingValueSource::WaitAlias { .. } => {
-                BindingCompleteness::Incomplete
-            }
+            BindingValueSource::Managed
+            | BindingValueSource::DataSource
+            | BindingValueSource::Composition
+            | BindingValueSource::WaitAlias { .. } => BindingCompleteness::Incomplete,
         };
         self.set_with_completeness(name, attrs, source, completeness);
     }
@@ -3572,6 +3919,7 @@ impl ResolvedBindings {
                 changed_attributes: HashSet::new(),
                 refreshable_attributes: HashSet::new(),
                 removed_sensitive_attributes: HashSet::new(),
+                attribute_modes: ManagedAttributeModes::default(),
             },
         );
     }
@@ -3722,6 +4070,7 @@ impl<'a> IterableBindings<'a> {
                                 changed_attributes: HashSet::new(),
                                 refreshable_attributes: HashSet::new(),
                                 removed_sensitive_attributes: HashSet::new(),
+                                attribute_modes: ManagedAttributeModes::default(),
                             },
                         )
                     })
@@ -3760,7 +4109,7 @@ impl<'a> IterableBindings<'a> {
         value: &Value,
         context: &crate::parser::ProviderContext,
     ) -> Result<crate::resolver::ValueResolution, crate::resolver::ResolutionError> {
-        crate::resolver::project_ref_value_status(value, self.bindings.as_ref(), context)
+        crate::resolver::project_deferred_ref_value_status(value, self.bindings.as_ref(), context)
     }
 
     /// Missing selections may be treated as final only when every binding
@@ -5462,6 +5811,84 @@ mod resolved_bindings_tests {
     }
 
     #[test]
+    fn wait_snapshot_carries_alias_and_target_provenance() {
+        for source in [
+            BindingValueSource::Managed,
+            BindingValueSource::DataSource,
+            BindingValueSource::Composition,
+            BindingValueSource::Upstream,
+        ] {
+            for alias_present in [false, true] {
+                let mut bindings = ResolvedBindings::default();
+                bindings.set_with_completeness(
+                    "target",
+                    HashMap::new(),
+                    source.clone(),
+                    BindingCompleteness::Complete,
+                );
+                if alias_present {
+                    bindings.layer_wait_aliases(&[WaitAliasSpec {
+                        binding: absolute_binding("ready"),
+                        target: absolute_binding("target"),
+                    }]);
+                }
+                let expected = BindingValueSource::WaitAlias {
+                    target: absolute_binding("target"),
+                    source: Box::new(source.clone()),
+                };
+                let state = State::existing(
+                    ResourceId::with_identity("test.resource", "target"),
+                    HashMap::<String, Value>::new(),
+                );
+                let (attributes, observed_source) = bindings
+                    .secret_preserving_wait_snapshot(&absolute_binding("target"), &state)
+                    .unwrap();
+                assert_eq!(observed_source, expected);
+                bindings.record_applied(
+                    Some("ready"),
+                    &attributes,
+                    &state,
+                    BindingCompleteness::Complete,
+                    observed_source,
+                    &crate::schema::SchemaRegistry::new(),
+                );
+                assert_eq!(bindings.source("ready"), Some(&expected));
+            }
+        }
+    }
+
+    #[test]
+    fn record_applied_keeps_explicit_data_source_origin_without_prior_binding() {
+        let mut bindings = ResolvedBindings::default();
+        let state = State::existing(
+            ResourceId::with_identity("test.Lookup", "query"),
+            HashMap::<String, Value>::new(),
+        );
+        bindings.record_applied(
+            Some("query"),
+            &secret_preserving(&HashMap::new()),
+            &state,
+            BindingCompleteness::Complete,
+            BindingValueSource::DataSource,
+            &crate::schema::SchemaRegistry::new(),
+        );
+        assert_eq!(
+            bindings.source("query"),
+            Some(&BindingValueSource::DataSource)
+        );
+        let reference = Value::root_resource_ref("query", "result", vec![]);
+        crate::validation::deferred_types::with_session_for_test(
+            &crate::parser::LoadedProviderContext::empty_for_test(),
+            |session| {
+                crate::assert_differ_eq!(
+                    crate::resolver::resolve_required_ref_value(&reference, &bindings, session),
+                    Ok(reference.clone()),
+                );
+            },
+        );
+    }
+
+    #[test]
     fn after_apply_bindings_mask_local_authored_secret_leaves() {
         use crate::schema::{
             PatternAttributeSchema, PatternAttributeType, PatternResourceSchema, PatternStructField,
@@ -5575,7 +6002,7 @@ let item = mock.Widget { name = "local" comment = secret(value) }
                     "values".into(),
                     Value::Concrete(ConcreteValue::StringList(vec!["a".into(), "b".into()])),
                 )]),
-                BindingValueSource::Local,
+                BindingValueSource::Managed,
             );
             file.expand_deferred_for_expressions(&bindings.project_iterable_bindings(), session)
                 .unwrap();
@@ -5604,6 +6031,8 @@ let item = mock.Widget { name = "local" comment = secret(value) }
                     &witness,
                     &state,
                     BindingCompleteness::Complete,
+                    crate::binding_index::BindingValueSource::Managed,
+                    &crate::schema::SchemaRegistry::new(),
                 );
                 let attributes = bindings
                     .get(resource.binding.as_ref().unwrap().as_str())
@@ -5702,7 +6131,7 @@ let item = mock.Widget { name = "local" comment = secret(value) }
             attrs.get("cidr_block"),
             Some(&(Value::Concrete(ConcreteValue::String("10.0.0.0/16".into()))).to_snapshot())
         );
-        assert_eq!(resolved.source("vpc"), Some(&BindingValueSource::Local));
+        assert_eq!(resolved.source("vpc"), Some(&BindingValueSource::Managed));
     }
 
     #[test]
@@ -6035,7 +6464,102 @@ let item = mock.Widget { name = "local" comment = secret(value) }
     }
 
     #[test]
-    fn post_observation_changes_only_recorded_prefix_leaves() {
+    fn post_observation_preserves_data_source_and_composition_values() {
+        use crate::resource::{
+            LiveCompositionAttribute, LiveCompositionSignature, ResolvedResourceId,
+        };
+        let string = |text: &str| Value::Concrete(ConcreteValue::String(text.into()));
+        let mut resource = make_resource("r", Some("r"), vec![("name", string("a-authored"))]);
+        resource.prefixes.insert("name".into(), "a-".into());
+        let current = crate::resource::into_plan_input_current_map_from_states(
+            HashMap::from([(
+                resource.id.clone(),
+                State::existing(
+                    resource.id.clone(),
+                    HashMap::from([("name".into(), string("a-observed"))]),
+                )
+                .with_identifier("managed-id"),
+            )]),
+            &SchemaRegistry::new(),
+            &[],
+        );
+        let mut query = DataSource::with_provider("mock", "test.Lookup", "query", None);
+        query.binding = Some(absolute_binding("query"));
+        query
+            .attributes
+            .insert("name".into(), string("query-authored"));
+        let query_state = State::existing(
+            query.id.clone(),
+            HashMap::from([("name".into(), string("query-observed"))]),
+        );
+        let data_sources = test_data_source_values(
+            &[query],
+            &HashMap::from([(query_state.id.clone(), query_state)]),
+        );
+        let compositions = [LiveComposition {
+            id: ResolvedResourceId::new(ResourceId::with_identity("_virtual.module", "component")),
+            signature: LiveCompositionSignature {
+                arguments: indexmap::IndexMap::new(),
+                attributes: indexmap::indexmap! {
+                    "name".into() => LiveCompositionAttribute::from_value(
+                        crate::resource::PublicValue::admit(string("composition-name")).unwrap(), None,
+                    ),
+                },
+                pending_constraints: Vec::new(),
+            },
+            binding: Some(absolute_binding("component")),
+            dependency_bindings: Default::default(),
+            module_name: "component".into(),
+            instance: "component".into(),
+            call_path: Default::default(),
+            quoted_string_attrs: Default::default(),
+            declaration: Default::default(),
+        }];
+        let remote = crate::upstream_exports::remote_bindings_for_test(HashMap::from([(
+            "upstream".into(),
+            HashMap::from([("name".into(), string("upstream-name"))]),
+        )]));
+        let aliases = ["query", "component", "upstream"].map(|target| WaitAliasSpec {
+            binding: absolute_binding(&format!("{target}_ready")),
+            target: absolute_binding(target),
+        });
+        let managed = [resource];
+        let inputs = || LivePreApplyInputs {
+            managed: &managed,
+            compositions: &compositions,
+            managed_current: &current,
+            data_source_values: &data_sources,
+            remote_bindings: &remote,
+            wait_aliases: &aliases,
+        };
+        let before = ResolvedBindings::pre_apply_live(inputs());
+        let after = ResolvedBindings::post_observation_live(inputs());
+        for binding in [
+            "query",
+            "component",
+            "upstream",
+            "query_ready",
+            "component_ready",
+            "upstream_ready",
+        ] {
+            assert_same_binding_attributes(
+                after.get(binding).unwrap(),
+                before.get(binding).unwrap(),
+            );
+            assert_eq!(after.source(binding), before.source(binding));
+        }
+        crate::assert_differ_eq!(
+            after.get("r").unwrap()["name"],
+            string("a-observed").to_snapshot()
+        );
+        crate::assert_differ_eq!(
+            before.get("r").unwrap()["name"],
+            string("a-authored").to_snapshot()
+        );
+    }
+
+    #[test]
+    fn post_observation_preserves_merge_and_restores_observed_completeness() {
         let string = |text: &str| Value::Concrete(ConcreteValue::String(text.into()));
         let pending = Value::Deferred(DeferredValue::Unknown(ApplyTimeUnknown::PendingPrefixName(
             crate::resource::PendingPrefixName::new("a-".into()),
@@ -6122,7 +6646,14 @@ let item = mock.Widget { name = "local" comment = secret(value) }
                     }
                     for binding in ["r", "ready"] {
                         assert_same_binding_attributes(actual.get(binding).unwrap(), &expected);
-                        assert_eq!(actual.completeness(binding), main.completeness(binding));
+                        let expected = if current.get(&managed[0].id).is_some_and(|current| {
+                            matches!(current.current(), crate::resource::Current::Present(_))
+                        }) {
+                            BindingCompleteness::Complete
+                        } else {
+                            BindingCompleteness::Incomplete
+                        };
+                        assert_eq!(actual.completeness(binding), Some(&expected));
                     }
                 }
             }
@@ -6202,7 +6733,7 @@ let item = mock.Widget { name = "local" comment = secret(value) }
             );
             assert_eq!(
                 bindings.completeness("r"),
-                Some(&BindingCompleteness::Incomplete)
+                Some(&BindingCompleteness::Replaced)
             );
         }
     }
@@ -6256,6 +6787,8 @@ let item = mock.Widget { name = "local" comment = secret(value) }
             &secret_preserving(&resource_attrs),
             &state,
             BindingCompleteness::Complete,
+            crate::binding_index::BindingValueSource::Managed,
+            &crate::schema::SchemaRegistry::new(),
         );
 
         let attrs = resolved.get("vpc").expect("vpc binding present");
@@ -6272,7 +6805,7 @@ let item = mock.Widget { name = "local" comment = secret(value) }
             attrs.get("cidr_block"),
             Some(&(Value::Concrete(ConcreteValue::String("10.0.0.0/16".into()))).to_snapshot()),
         );
-        assert_eq!(resolved.source("vpc"), Some(&BindingValueSource::Local));
+        assert_eq!(resolved.source("vpc"), Some(&BindingValueSource::Managed));
     }
 
     #[test]
@@ -6302,6 +6835,8 @@ let item = mock.Widget { name = "local" comment = secret(value) }
             &secret_preserving(&resource_attrs),
             &state,
             BindingCompleteness::Complete,
+            crate::binding_index::BindingValueSource::Managed,
+            &crate::schema::SchemaRegistry::new(),
         );
 
         crate::assert_differ_eq!(
@@ -6346,6 +6881,8 @@ let item = mock.Widget { name = "local" comment = secret(value) }
             &secret_preserving(&authored),
             &state,
             BindingCompleteness::Complete,
+            crate::binding_index::BindingValueSource::Managed,
+            &crate::schema::SchemaRegistry::new(),
         );
         let reference = crate::resource::apply_postfix_access(
             Value::root_resource_ref("item", "l", Vec::new()),
@@ -6359,7 +6896,11 @@ let item = mock.Widget { name = "local" comment = secret(value) }
         let resolve = |bindings: &ResolvedBindings| {
             crate::validation::deferred_types::with_session_for_test(
                 &crate::parser::LoadedProviderContext::empty_for_test(),
-                |session| crate::resolver::resolve_ref_value_status(&reference, bindings, session),
+                |session| {
+                    crate::resolver::resolve_required_ref_value_status(
+                        &reference, bindings, session,
+                    )
+                },
             )
             .unwrap()
         };
@@ -6368,14 +6909,16 @@ let item = mock.Widget { name = "local" comment = secret(value) }
             crate::resolver::ValueResolution::Present(string("b")),
             "item.l[1] must keep its original public secrecy"
         );
-        let waiting = bindings
-            .secret_preserving_wait_snapshot("item", &state)
+        let (waiting, source) = bindings
+            .secret_preserving_wait_snapshot(&absolute_binding("item"), &state)
             .unwrap();
         bindings.record_applied(
             Some("item"),
             &waiting,
             &state,
             BindingCompleteness::Complete,
+            source,
+            &crate::schema::SchemaRegistry::new(),
         );
         crate::assert_differ_eq!(
             resolve(&bindings),
@@ -6400,7 +6943,7 @@ let item = mock.Widget { name = "local" comment = secret(value) }
                     string("b"),
                 ])),
             )]),
-            BindingValueSource::Local,
+            BindingValueSource::Managed,
             BindingCompleteness::Complete,
         );
         let state = State::existing(
@@ -6414,9 +6957,16 @@ let item = mock.Widget { name = "local" comment = secret(value) }
                 ])),
             )]),
         );
-        let snapshot = bindings
-            .secret_preserving_wait_snapshot("item", &state)
+        let (snapshot, source) = bindings
+            .secret_preserving_wait_snapshot(&absolute_binding("item"), &state)
             .unwrap();
+        assert_eq!(
+            source,
+            BindingValueSource::WaitAlias {
+                target: absolute_binding("item"),
+                source: Box::new(BindingValueSource::Managed),
+            }
+        );
         let crate::resource::Value::Concrete(crate::resource::ConcreteValue::List(values)) =
             &snapshot.values()["l"]
         else {
@@ -6446,6 +6996,8 @@ let item = mock.Widget { name = "local" comment = secret(value) }
             &secret_preserving(&attrs),
             &state,
             BindingCompleteness::Complete,
+            crate::binding_index::BindingValueSource::Managed,
+            &crate::schema::SchemaRegistry::new(),
         );
         assert!(resolved.get("anon").is_none());
     }
@@ -6500,6 +7052,8 @@ let item = mock.Widget { name = "local" comment = secret(value) }
             &secret_preserving(&HashMap::new()),
             &extra_state,
             BindingCompleteness::Complete,
+            crate::binding_index::BindingValueSource::Managed,
+            &crate::schema::SchemaRegistry::new(),
         );
 
         assert!(child.get("subnet").is_some());
@@ -6538,10 +7092,10 @@ let item = mock.Widget { name = "local" comment = secret(value) }
         )]
         .into_iter()
         .collect();
-        resolved.set("registry", replacement, BindingValueSource::Local);
+        resolved.set("registry", replacement, BindingValueSource::Managed);
         assert_eq!(
             resolved.source("registry"),
-            Some(&BindingValueSource::Local),
+            Some(&BindingValueSource::Managed),
             "set must replace the source as well as the attributes",
         );
         crate::assert_differ_eq!(
@@ -6596,9 +7150,10 @@ let item = mock.Widget { name = "local" comment = secret(value) }
         assert_eq!(
             resolved.source("cert_issued"),
             Some(&BindingValueSource::WaitAlias {
-                target: absolute_binding("cert")
+                target: absolute_binding("cert"),
+                source: Box::new(BindingValueSource::Managed),
             }),
-            "source must record the wait→target edge, not flatten to Local"
+            "source must record the wait→target edge, not flatten to Managed"
         );
     }
 
@@ -6673,7 +7228,7 @@ let item = mock.Widget { name = "local" comment = secret(value) }
             "certificate_arn".to_string(),
             Value::Concrete(ConcreteValue::String("arn:new".into())),
         );
-        resolved.set("cert", new_attrs, BindingValueSource::Local);
+        resolved.set("cert", new_attrs, BindingValueSource::Managed);
         crate::assert_differ_eq!(
             resolved
                 .get("cert_issued")
@@ -6818,7 +7373,7 @@ let item = mock.Widget { name = "local" comment = secret(value) }
         }
         assert_eq!(
             resolved.source("admin_access_roles"),
-            Some(&BindingValueSource::Local)
+            Some(&BindingValueSource::DataSource)
         );
     }
 
@@ -6851,7 +7406,7 @@ let item = mock.Widget { name = "local" comment = secret(value) }
         crate::assert_differ_eq!(
             crate::validation::deferred_types::with_session_for_test(
                 &crate::parser::LoadedProviderContext::empty_for_test(),
-                |session| crate::resolver::resolve_ref_value_status(
+                |session| crate::resolver::resolve_required_ref_value_status(
                     &expression,
                     &resolved,
                     session

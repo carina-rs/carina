@@ -362,7 +362,7 @@ pub fn evaluate_expanded_value_for_validation(
     value
         .permits_static_evaluation()
         .then(|| {
-            crate::resolver::resolve_ref_value(
+            crate::resolver::resolve_deferred_ref_value(
                 &value.to_value(),
                 &crate::binding_index::ResolvedBindings::default(),
                 session,

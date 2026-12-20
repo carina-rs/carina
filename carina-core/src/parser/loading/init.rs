@@ -811,7 +811,7 @@ impl BackendEvaluationSlice<'_> {
                 } else {
                     value.as_value()
                 };
-                let resolved = crate::resolver::resolve_ref_value_with_config(
+                let resolved = crate::resolver::resolve_deferred_ref_value(
                     input,
                     &ResolvedBindings::<ParserPlaceholder, RelativeBindingName>::default(),
                     session,

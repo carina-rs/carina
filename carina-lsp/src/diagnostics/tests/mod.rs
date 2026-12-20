@@ -950,7 +950,7 @@ fn attribute_classification_error_retains_siblings_and_each_attribute_name() {
         bindings.set(
             name,
             std::collections::HashMap::from([("value".into(), value.clone())]),
-            carina_core::binding_index::BindingValueSource::Local,
+            carina_core::binding_index::BindingValueSource::Managed,
         );
     }
     let mut errors = Vec::new();

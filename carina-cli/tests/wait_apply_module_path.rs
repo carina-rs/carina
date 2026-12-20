@@ -768,13 +768,10 @@ async fn apply_chain_distribution_waits_for_module_wait_binding() {
     );
 }
 
-/// Root-cause hypothesis (carina#3061): the real ACM provider's `read`
-/// satisfies the wait predicate (`status == ISSUED`) but does NOT
-/// publish `certificate_arn` in the polled state. The wait then
-/// succeeds, `record_applied` registers `r.cert_issued` with a
-/// `certificate_arn`-less attribute map, and the Distribution's
-/// `r.cert_issued.certificate_arn` cannot resolve — producing the
-/// EXACT real-infra error. This reproduces that offline.
+/// When the wait predicate succeeds but its captured state omits
+/// `certificate_arn`, the Distribution must fail with the missing-attribute
+/// diagnostic. The wait observation retains its alias provenance so the
+/// message identifies `r.cert` as the configurable producer.
 #[tokio::test]
 async fn apply_chain_repros_when_wait_state_lacks_published_attr() {
     let (failure_count, _skip, failures) = run_apply_chain(false).await;
@@ -786,10 +783,16 @@ async fn apply_chain_repros_when_wait_state_lacks_published_attr() {
     assert!(
         failures
             .iter()
-            .any(|f| f.contains("certificate_arn") && f.contains("has not been published")),
-        "must reproduce the exact real-infra error \
-         (`...certificate_arn which has not been published...`); \
-         got: {failures:?}"
+            .any(|failure| failure.contains(
+                "`r.cert_issued.certificate_arn` refers to an attribute that `r.cert` does not have: it is not set in the configuration and the provider did not return it. Set `certificate_arn` on `r.cert`, or remove the reference."
+            )),
+        "the wait must identify its resource as the producer: {failures:?}"
+    );
+    assert!(
+        failures
+            .iter()
+            .all(|failure| !failure.contains("Set `certificate_arn` on `r.cert_issued`")),
+        "a wait block cannot accept resource attributes: {failures:?}"
     );
 }
 

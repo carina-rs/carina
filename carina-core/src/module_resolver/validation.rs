@@ -625,7 +625,7 @@ fn evaluate_pending_constraint_views<'a>(
         let mut resolved_arguments = HashMap::new();
         for (name, argument) in composition.arguments() {
             if raw_arguments.contains(name) {
-                match crate::resolver::resolve_ref_value(argument, bindings, session) {
+                match crate::resolver::resolve_deferred_ref_value(argument, bindings, session) {
                     Ok(value) => {
                         resolved_arguments.insert(name.clone(), value);
                     }
@@ -640,6 +640,9 @@ fn evaluate_pending_constraint_views<'a>(
                         | crate::resolver::ResolutionError::ProviderFunction(_)
                         | crate::resolver::ResolutionError::CollectionPayload(_)
                         | crate::resolver::ResolutionError::MissingUpstreamExport { .. }
+                        | crate::resolver::ResolutionError::MissingManagedAttribute {
+                            ..
+                        }
                         | crate::resolver::ResolutionError::InsideSecret { .. }
                         | crate::resolver::ResolutionError::Knowledge(_)
                         | crate::resolver::ResolutionError::AdmissionConstraints(_)
@@ -736,7 +739,7 @@ fn resolve_bound_constraint_values(
     session: &dyn crate::validation::deferred_types::ProviderTypeCheckContext,
 ) -> Result<ValidateExpr, crate::resource::UnavailableSecretError> {
     expression.try_map_bound_arguments(&mut |argument, _, value| {
-        match crate::resolver::resolve_ref_value(value, bindings, session) {
+        match crate::resolver::resolve_deferred_ref_value(value, bindings, session) {
             Ok(value) => Ok(value),
             Err(crate::resolver::ResolutionError::UnavailableSecret(error)) => Err(error),
             Err(
@@ -744,6 +747,7 @@ fn resolve_bound_constraint_values(
                 | crate::resolver::ResolutionError::ProviderFunction(_)
                 | crate::resolver::ResolutionError::CollectionPayload(_)
                 | crate::resolver::ResolutionError::MissingUpstreamExport { .. }
+                | crate::resolver::ResolutionError::MissingManagedAttribute { .. }
                 | crate::resolver::ResolutionError::InsideSecret { .. }
                 | crate::resolver::ResolutionError::Knowledge(_)
                 | crate::resolver::ResolutionError::AdmissionConstraints(_)

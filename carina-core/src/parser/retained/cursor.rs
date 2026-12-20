@@ -897,6 +897,13 @@ pub(crate) enum SyntheticSource {
 }
 
 impl ProjectedPhase {
+    pub(crate) fn runtime_phase(self) -> crate::resource::knowledge::Phase {
+        match self.0 {
+            ProjectedOrigin::Plan => crate::resource::knowledge::Phase::Plan,
+            ProjectedOrigin::Apply => crate::resource::knowledge::Phase::Apply,
+        }
+    }
+
     /// A projected export check retains its actual operational stage. A
     /// validation KnowledgeContext cannot be passed to either constructor.
     ///
