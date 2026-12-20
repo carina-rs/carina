@@ -298,7 +298,7 @@ impl PartialOrd for RetirementId {
 #[derive(Clone, Default)]
 pub(crate) struct MissingStateRetirements(BTreeMap<RetirementId, ConfirmedNotFound>);
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum RetirementSkipReason {
     CurrentInstanceChanged,
     DeposedEvidence,
@@ -318,7 +318,7 @@ impl RetirementSkipReason {
 
 /// Recovery diagnostics carry only the address and a host-defined reason.
 /// Checkpoints discard them; the final save reports them after persistence.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SkippedRetirement {
     pub id: ResourceId,
     pub reason: RetirementSkipReason,
@@ -993,6 +993,112 @@ mod tests {
                     "old-id"
                 );
                 assert!(writeback.skipped_retirements().is_empty());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn finalize_apply_returns_stale_recovery_warning_after_saving_changed_row() {
+        use std::sync::Arc;
+
+        use crate::commands::apply::finalize_apply;
+        use crate::commands::shared::finalize::StatePersistence;
+        use crate::commands::shared::incremental_state_saver::FinalStateBase;
+        use crate::commands::shared::lock_heartbeat::StateLock;
+        use crate::commands::shared::state_writeback::{ApplyStateSaveInputs, FinalizeApplyInput};
+
+        for behavior in [
+            MockBehavior::default(),
+            MockBehavior {
+                read_not_found_error_for: Some(carina_provider_mock::ResourceSelector::Any),
+                ..MockBehavior::default()
+            },
+        ] {
+            let original = state();
+            let target = target(&original);
+            let provider = provider(behavior);
+            let read = read_managed_resource(&provider, target.id(), target.identifier())
+                .await
+                .unwrap();
+            assert!(read.is_absent());
+            let mut result: carina_core::executor::ExecutionResult =
+                carina_core::executor::ExecutionResult::empty();
+            result.managed_current.insert(
+                target.id().clone(),
+                Current::from_snapshot(read.clone().into_state()),
+            );
+            result.recovery_reads.insert(target.id().clone(), read);
+            let inputs = Arc::new(
+                ApplyStateSaveInputs::new_for_test(
+                    Vec::new(),
+                    carina_core::plan::Plan::new(),
+                    SchemaRegistry::new(),
+                    None,
+                    ApplyStateRemovals::new(
+                        ResolvedRemovedClaims::resolve(&[], None),
+                        Default::default(),
+                    ),
+                )
+                .with_recovery_state(Some(&original)),
+            );
+            for change in ["identifier", "route", "attributes"] {
+                let mut changed = original.clone();
+                let mut row = changed.resources()[0].clone();
+                match change {
+                    "identifier" => {
+                        row = ResourceState::try_applied("test.resource", "r", "mock", "new-id")
+                            .unwrap();
+                    }
+                    "route" => row.directives.provider_instance = Some("other".into()),
+                    _ => row = row.with_attribute("name", serde_json::json!("changed")),
+                }
+                let expected_row = serde_json::to_value(&row).unwrap();
+                changed.upsert_resource(row).unwrap();
+
+                let directory = tempfile::tempdir().unwrap();
+                let state_path = directory.path().join("carina.state.json");
+                let backend = carina_state::local_backend_for_test(&state_path);
+                let lock = StateLock::disabled_for_test();
+                let (skipped_exports, warnings) = finalize_apply(
+                    crate::output_style::ColorMode::Plain,
+                    FinalizeApplyInput {
+                        result: &result,
+                        state_base: FinalStateBase::for_test(Some(changed)),
+                        state_save_inputs: Arc::clone(&inputs),
+                        export_resolution_inputs: None,
+                        backend: backend.as_ref(),
+                        lock: lock.as_ref(),
+                        wait_aliases: &[],
+                        pre_resolve_compositions: &[],
+                    },
+                    StatePersistence::Normal,
+                )
+                .await
+                .expect("stale recovery evidence must not prevent the final save");
+
+                assert!(skipped_exports.is_empty());
+                assert_eq!(
+                    warnings,
+                    vec![SkippedRetirement {
+                        id: target.id().clone(),
+                        reason: RetirementSkipReason::CurrentInstanceChanged,
+                    }]
+                );
+                assert_eq!(
+                    warnings[0].to_string(),
+                    "Kept mock.test.resource r in state: it was not found after the failed operation, but its state row changed since that read"
+                );
+                let saved = backend
+                    .read_state()
+                    .await
+                    .unwrap()
+                    .expect("final state must exist on disk");
+                assert_eq!(saved.resources().len(), 1);
+                assert_eq!(
+                    serde_json::to_value(&saved.resources()[0]).unwrap(),
+                    expected_row
+                );
+                assert_eq!(saved.serial, original.serial + 1);
             }
         }
     }

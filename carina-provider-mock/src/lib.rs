@@ -2535,7 +2535,7 @@ mod tests {
             "CARINA_MOCK_IDENTIFIER_SUFFIX".to_owned(),
             "v2".into(),
         )]);
-        let behavior = decode_controls(&environment).behavior;
+        let behavior = decode_controls(&environment).unwrap().behavior;
         assert_eq!(behavior.create_mode, CreateMode::Success);
         assert_eq!(behavior.identifier_suffix.as_deref(), Some("v2"));
         let replacement = ConfiguredBuiltinMock::new(behavior, scope).unbound_provider();
@@ -3415,6 +3415,7 @@ mod tests {
                     "CARINA_MOCK_CREATE_MODE".to_owned(),
                     mode.into(),
                 )]))
+                .unwrap()
                 .behavior,
                 provider.scope.clone(),
             )
@@ -3525,6 +3526,7 @@ mod tests {
                     "CARINA_MOCK_RESUME_MODE".to_owned(),
                     mode.into(),
                 )]))
+                .unwrap()
                 .behavior,
                 provider.scope.clone(),
             )
@@ -4278,7 +4280,7 @@ mod tests {
                 selector.into(),
             )]);
             let provider = ConfiguredBuiltinMock::new(
-                decode_controls(&controls).behavior,
+                decode_controls(&controls).unwrap().behavior,
                 MockScope::memory(),
             )
             .unbound_provider();
@@ -4597,7 +4599,7 @@ mod tests {
             "CARINA_MOCK_GENERATED_STRINGS".to_string(),
             "[\"a\",\"b\"]".into(),
         )]);
-        let controls = crate::behavior::decode_controls(&environment);
+        let controls = crate::behavior::decode_controls(&environment).unwrap();
         let provider =
             ConfiguredBuiltinMock::new(controls.behavior, MockScope::memory()).unbound_provider();
         let resource = Resource::with_provider("mock", "test.deferred_source", "source", None)

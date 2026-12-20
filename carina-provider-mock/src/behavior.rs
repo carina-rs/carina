@@ -174,15 +174,37 @@ impl MockBehavior {
     }
 }
 
+#[derive(Debug)]
 pub struct DecodedMockControls {
     pub state_file: Option<PathBuf>,
     pub behavior: MockBehavior,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MockControlError {
+    variable: &'static str,
+    accepted: &'static str,
+}
+
+impl std::fmt::Display for MockControlError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "Invalid {}: accepted values are {}",
+            self.variable, self.accepted,
+        )
+    }
+}
+
+impl std::error::Error for MockControlError {}
+
 /// Decode the historical controls from the invocation's environment snapshot.
-/// Missing/non-Unicode string controls retain the historical defaults. Paths
-/// preserve native OS strings. Environment capture belongs to the executable.
-pub fn decode_controls(environment: &carina_core::EnvironmentSnapshot) -> DecodedMockControls {
+/// Legacy controls retain their defaults for missing/non-Unicode strings;
+/// managed-read controls reject invalid supplied values. Paths preserve native
+/// OS strings. Environment capture belongs to the executable.
+pub fn decode_controls(
+    environment: &carina_core::EnvironmentSnapshot,
+) -> Result<DecodedMockControls, MockControlError> {
     let raw = |key: &str| environment.get(&format!("CARINA_MOCK_{key}"));
     let text = |key: &str| raw(key).and_then(|value| value.to_str()).map(str::to_owned);
     let path = |key: &str| raw(key).map(PathBuf::from);
@@ -206,7 +228,37 @@ pub fn decode_controls(environment: &carina_core::EnvironmentSnapshot) -> Decode
                 .unwrap_or_else(|| vec!["computed".to_owned()]),
         })
     };
-    DecodedMockControls {
+    let read_selector = |key: &'static str, variable| {
+        let Some(value) = raw(key) else {
+            return Ok(None);
+        };
+        let error = MockControlError {
+            variable,
+            accepted: "* or namespace.type.identity (optionally prefixed with provider.)",
+        };
+        let value = value.to_str().ok_or_else(|| error.clone())?;
+        if value != "*"
+            && (value.split('.').count() < 3
+                || value.split('.').any(str::is_empty)
+                || value.chars().any(|ch| ch.is_whitespace() || ch == '*'))
+        {
+            return Err(error);
+        }
+        Ok(Some(ResourceSelector::parse(value)))
+    };
+    let recovery_read_answer = match raw("RECOVERY_READ_ANSWER").map(|value| value.to_str()) {
+        None => None,
+        Some(Some("absent")) => Some(RecoveryReadAnswer::Absent),
+        Some(Some("not_found_error")) => Some(RecoveryReadAnswer::NotFoundError),
+        Some(Some("failure")) => Some(RecoveryReadAnswer::Failure),
+        Some(_) => {
+            return Err(MockControlError {
+                variable: "CARINA_MOCK_RECOVERY_READ_ANSWER",
+                accepted: "absent, not_found_error, failure",
+            });
+        }
+    };
+    Ok(DecodedMockControls {
         state_file: path("STATE_FILE"),
         behavior: MockBehavior {
             function_fail: text("FUNCTION_FAIL").as_deref() == Some("true"),
@@ -241,14 +293,12 @@ pub fn decode_controls(environment: &carina_core::EnvironmentSnapshot) -> Decode
                 Some(_) | None => SentAttributes::All,
             },
             create_fail_for: text("CREATE_FAIL_FOR"),
-            read_fail_for: text("READ_FAIL_FOR").map(ResourceSelector::parse),
-            read_not_found_error_for: text("READ_NOT_FOUND_ERROR_FOR").map(ResourceSelector::parse),
-            recovery_read_answer: match text("RECOVERY_READ_ANSWER").as_deref() {
-                Some("absent") => Some(RecoveryReadAnswer::Absent),
-                Some("not_found_error") => Some(RecoveryReadAnswer::NotFoundError),
-                Some("failure") => Some(RecoveryReadAnswer::Failure),
-                _ => None,
-            },
+            read_fail_for: read_selector("READ_FAIL_FOR", "CARINA_MOCK_READ_FAIL_FOR")?,
+            read_not_found_error_for: read_selector(
+                "READ_NOT_FOUND_ERROR_FOR",
+                "CARINA_MOCK_READ_NOT_FOUND_ERROR_FOR",
+            )?,
+            recovery_read_answer,
             update_fail_for: text("UPDATE_FAIL_FOR").map(ResourceSelector::parse),
             delete_fail_for: text("DELETE_FAIL_FOR").map(ResourceSelector::parse),
             delete_fail_identifier: text("DELETE_FAIL_IDENTIFIER"),
@@ -287,7 +337,7 @@ pub fn decode_controls(environment: &carina_core::EnvironmentSnapshot) -> Decode
                 update_trace: path("UPDATE_TRACE_PATH"),
             },
         },
-    }
+    })
 }
 
 fn split_list(value: &str) -> Vec<String> {
@@ -307,6 +357,7 @@ mod tests {
     fn read_fail_for_decodes_exact_and_wildcard_selectors() {
         assert_eq!(
             decode_controls(&carina_core::EnvironmentSnapshot::empty())
+                .unwrap()
                 .behavior
                 .read_fail_for,
             None
@@ -317,7 +368,7 @@ mod tests {
                 selector.into(),
             )]);
             assert_eq!(
-                decode_controls(&values).behavior.read_fail_for,
+                decode_controls(&values).unwrap().behavior.read_fail_for,
                 Some(ResourceSelector::parse(selector))
             );
         }
@@ -327,6 +378,7 @@ mod tests {
     fn read_not_found_error_for_decodes_exact_and_wildcard_selectors() {
         assert_eq!(
             decode_controls(&carina_core::EnvironmentSnapshot::empty())
+                .unwrap()
                 .behavior
                 .read_not_found_error_for,
             None
@@ -337,9 +389,99 @@ mod tests {
                 selector.into(),
             )]);
             assert_eq!(
-                decode_controls(&values).behavior.read_not_found_error_for,
+                decode_controls(&values)
+                    .unwrap()
+                    .behavior
+                    .read_not_found_error_for,
                 Some(ResourceSelector::parse(selector))
             );
+        }
+    }
+
+    #[test]
+    fn recovery_read_answer_decodes_all_answers() {
+        assert_eq!(
+            decode_controls(&carina_core::EnvironmentSnapshot::empty())
+                .unwrap()
+                .behavior
+                .recovery_read_answer,
+            None
+        );
+        for (value, expected) in [
+            ("absent", RecoveryReadAnswer::Absent),
+            ("not_found_error", RecoveryReadAnswer::NotFoundError),
+            ("failure", RecoveryReadAnswer::Failure),
+        ] {
+            let environment = carina_core::EnvironmentSnapshot::new([(
+                "CARINA_MOCK_RECOVERY_READ_ANSWER".to_owned(),
+                value.into(),
+            )]);
+            assert_eq!(
+                decode_controls(&environment)
+                    .unwrap()
+                    .behavior
+                    .recovery_read_answer,
+                Some(expected),
+            );
+        }
+    }
+
+    #[test]
+    fn recovery_read_answer_rejects_unknown_values() {
+        for value in ["", "absnet", "present", "ABSENT"] {
+            let environment = carina_core::EnvironmentSnapshot::new([(
+                "CARINA_MOCK_RECOVERY_READ_ANSWER".to_owned(),
+                value.into(),
+            )]);
+            assert_eq!(
+                decode_controls(&environment).unwrap_err().to_string(),
+                "Invalid CARINA_MOCK_RECOVERY_READ_ANSWER: accepted values are absent, not_found_error, failure",
+            );
+        }
+    }
+
+    #[test]
+    fn read_failure_selectors_reject_unknown_values() {
+        for variable in [
+            "CARINA_MOCK_READ_FAIL_FOR",
+            "CARINA_MOCK_READ_NOT_FOUND_ERROR_FOR",
+        ] {
+            for value in [
+                "",
+                "unknown",
+                "test.resource.",
+                "test..r",
+                "test.resource.*",
+            ] {
+                let environment =
+                    carina_core::EnvironmentSnapshot::new([(variable.to_owned(), value.into())]);
+                assert_eq!(
+                    decode_controls(&environment).unwrap_err().to_string(),
+                    format!(
+                        "Invalid {variable}: accepted values are * or namespace.type.identity (optionally prefixed with provider.)"
+                    ),
+                );
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn managed_read_controls_reject_non_unicode_values() {
+        use std::os::unix::ffi::OsStringExt;
+
+        for variable in [
+            "CARINA_MOCK_RECOVERY_READ_ANSWER",
+            "CARINA_MOCK_READ_FAIL_FOR",
+            "CARINA_MOCK_READ_NOT_FOUND_ERROR_FOR",
+        ] {
+            let environment = carina_core::EnvironmentSnapshot::new([(
+                variable.to_owned(),
+                std::ffi::OsString::from_vec(vec![0xff]),
+            )]);
+            let message = decode_controls(&environment).unwrap_err().to_string();
+            assert!(message.contains(variable), "{message}");
+            assert!(message.contains("accepted values"), "{message}");
         }
     }
 
@@ -354,7 +496,7 @@ mod tests {
                 ("CARINA_MOCK_CREATE_MODE".to_owned(), mode.into()),
                 ("CARINA_MOCK_IDENTIFIER_SUFFIX".to_owned(), "v2".into()),
             ]);
-            let behavior = decode_controls(&environment).behavior;
+            let behavior = decode_controls(&environment).unwrap().behavior;
             assert_eq!(behavior.create_mode, expected);
             assert_eq!(behavior.identifier_suffix.as_deref(), Some("v2"));
         }
@@ -380,6 +522,7 @@ mod tests {
             }
             assert_eq!(
                 decode_controls(&carina_core::EnvironmentSnapshot::new(values))
+                    .unwrap()
                     .behavior
                     .delete_retryability,
                 expected
@@ -442,7 +585,7 @@ mod tests {
         let DecodedMockControls {
             state_file,
             behavior,
-        } = decode_controls(&values);
+        } = decode_controls(&values).unwrap();
         assert_eq!(state_file, Some(PathBuf::from("state.json")));
         assert_eq!(
             behavior,

@@ -5609,7 +5609,7 @@ async fn finalize_apply_persists_successful_state_when_one_export_is_unresolved(
     )
     .await;
 
-    let skipped =
+    let (skipped, _) =
         op_result.expect("unresolved export from failed resource must not abort state writeback");
     assert_eq!(
         skipped.len(),

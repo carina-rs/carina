@@ -67,7 +67,7 @@ use crate::commands::shared::lock_heartbeat::{
     UnlockedStateLock, with_lock_heartbeat,
 };
 use crate::commands::shared::managed_refresh::{
-    ApplyStateRemovals, ManagedRefreshRead, format_missing_removal_reasons,
+    ApplyStateRemovals, ManagedRefreshRead, SkippedRetirement, format_missing_removal_reasons,
 };
 use crate::commands::shared::observer::CliObserver;
 use crate::commands::shared::progress::{
@@ -981,13 +981,14 @@ pub async fn refresh_pending_states(
 /// When locking is explicitly disabled, state is written without lock
 /// validation via `save_state_unlocked` and its required witness.
 ///
-/// Returns the [`SkippedExports`] summary after state is saved. Callers must fold
-/// unresolved exports into the command's exit status (carina#3710).
+/// Returns the [`SkippedExports`] summary and the retirement warnings logged
+/// after state is saved. Callers must fold unresolved exports into the command's
+/// exit status (carina#3710).
 pub(crate) async fn finalize_apply<S: Clone>(
     color_mode: crate::output_style::ColorMode,
     input: FinalizeApplyInput<'_, S>,
     persistence: StatePersistence<'_>,
-) -> Result<SkippedExports, AppError> {
+) -> Result<(SkippedExports, Vec<SkippedRetirement>), AppError> {
     println!();
     println!("{}", "Saving state...".cyan(color_mode));
 
@@ -995,11 +996,7 @@ pub(crate) async fn finalize_apply<S: Clone>(
         .state_save_inputs
         .build_state(input.state_base.into_state(), input.result)?;
     // Retain warnings until after persistence, when the witness has been consumed.
-    let skipped_retirements = post_writeback
-        .skipped_retirements()
-        .iter()
-        .map(ToString::to_string)
-        .collect::<Vec<_>>();
+    let skipped_retirements = post_writeback.skipped_retirements().to_vec();
 
     // `Some` with empty export params is meaningful: the user removed the `exports {}` block,
     // so stale entries the previous apply persisted must be cleared
@@ -1048,7 +1045,7 @@ pub(crate) async fn finalize_apply<S: Clone>(
                 .await?;
         }
     }
-    for skipped in skipped_retirements {
+    for skipped in &skipped_retirements {
         log::warn!("{skipped}");
     }
     println!(
@@ -1057,7 +1054,7 @@ pub(crate) async fn finalize_apply<S: Clone>(
         state.serial
     );
 
-    export_resolution
+    export_resolution.map(|skipped_exports| (skipped_exports, skipped_retirements))
 }
 
 /// Renew the lock and write state with lock validation.
@@ -2657,7 +2654,7 @@ async fn run_apply_locked_owned(
                 // provider-level default tags. Otherwise the next plan projects the
                 // tags out of `current` and surfaces a spurious `tags: (none) → ...`
                 // diff (refs awscc#206).
-                let skipped_exports = finalize_after_execute(
+                let (skipped_exports, _) = finalize_after_execute(
                     FinalizationContext::new(&backend, project_display),
                     |persistence| {
                         finalize_apply(
@@ -4138,7 +4135,7 @@ async fn run_apply_from_plan_locked_owned(
                     state_save_inputs,
                     wait_aliases,
                 } = *context;
-                let skipped_exports = finalize_after_execute(
+                let (skipped_exports, _) = finalize_after_execute(
                     FinalizationContext::new(&backend, project_dir),
                     |persistence| {
                         finalize_apply(
