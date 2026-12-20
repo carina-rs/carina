@@ -842,9 +842,15 @@ pub(super) fn check_attribute_removals<S, D>(
     to: &Resource<S, crate::resource::NoPlaceholder, crate::resource::AbsoluteBindingAddress, D>,
     changed_attributes: Vec<String>,
     views: &AuthoredAttributeViews<'_>,
-    schema: &ResourceSchema,
+    schema: Option<&ResourceSchema>,
     context: &PlanningComparison<'_>,
 ) -> Result<KeptAttributeChanges, crate::plan::AttributeRemovalError> {
+    let Some(schema) = schema else {
+        return Ok(KeptAttributeChanges {
+            changed_attributes,
+            changed_create_only: None,
+        });
+    };
     let removable = schema.removable_attributes();
     // Removable create-only omissions retain their replacement semantics.
     // Non-removable omissions require replacement for another change.
@@ -865,18 +871,17 @@ pub(super) fn check_attribute_removals<S, D>(
                     && views.was_previously_authored(attribute)
                     && !removable.contains(&attribute.as_str())
             })
-            .min();
-        if let Some(attribute) = rejected {
-            let restriction = if create_only.contains(&attribute.as_str()) {
-                crate::plan::AttributeRemovalRestriction::CreateOnly
-            } else {
-                crate::plan::AttributeRemovalRestriction::NonRemovable
-            };
-            return Err(crate::plan::AttributeRemovalError::new(
-                to.id.clone(),
-                attribute.clone(),
-                restriction,
-            ));
+            .map(|attribute| {
+                let restriction = if create_only.contains(&attribute.as_str()) {
+                    crate::plan::AttributeRemovalRestriction::CreateOnly
+                } else {
+                    crate::plan::AttributeRemovalRestriction::NonRemovable
+                };
+                crate::plan::RejectedAttributeRemoval::new(attribute.clone(), restriction)
+            })
+            .collect();
+        if let Some(error) = crate::plan::AttributeRemovalError::new(&to.id, rejected) {
+            return Err(error);
         }
     }
     Ok(KeptAttributeChanges {
@@ -1397,7 +1402,7 @@ fn create_plan_parts(
                         id,
                         from,
                         to,
-                        changed_attributes,
+                        changes,
                         ignored_readable_differences,
                     } => {
                         plan.record_ignored_readable_differences(
@@ -1405,38 +1410,7 @@ fn create_plan_parts(
                             ignored_readable_differences,
                         );
                         let to = *to;
-                        let changes = PlanningComparison::with_references(
-                            references,
-                            &resource.id,
-                            |context| {
-                                let authored_views =
-                                    super::comparison::project_authored_attribute_views(
-                                        &masked,
-                                        prev_explicit_for_resource,
-                                        Some(schema),
-                                        context,
-                                    );
-                                check_attribute_removals(
-                                    &to,
-                                    changed_attributes,
-                                    &authored_views,
-                                    schema,
-                                    context,
-                                )
-                            },
-                        )?;
-                        let (changed_attributes, changed_create_only) = match changes {
-                            Ok(changes) => changes.into_parts(),
-                            Err(error) => {
-                                plan.add_error(error.into());
-                                continue;
-                            }
-                        };
-
-                        if changed_attributes.is_empty() {
-                            add_key_releases(&mut plan, &resource.id, result.releases);
-                            continue;
-                        }
+                        let (changed_attributes, changed_create_only) = changes.into_parts();
 
                         if !resource.ignore_changes().is_empty()
                             && let Err(error) = crate::provider::plan_update_patch(
@@ -1491,6 +1465,16 @@ fn create_plan_parts(
                             });
                             add_key_releases(&mut plan, &resource.id, result.releases);
                         }
+                    }
+                    PresentDiff::RejectedAttributeRemoval {
+                        error,
+                        ignored_readable_differences,
+                    } => {
+                        plan.record_ignored_readable_differences(
+                            resource.id.clone(),
+                            ignored_readable_differences,
+                        );
+                        plan.add_error(error.into());
                     }
                     PresentDiff::NoChange {
                         ignored_readable_differences,

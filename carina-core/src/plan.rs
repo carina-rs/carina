@@ -20,6 +20,7 @@ use crate::effect::{
 };
 use crate::hint::ProjectCommand;
 use crate::module_resolver::ModuleConstraintDiagnostic;
+use crate::non_empty::NonEmptyVec;
 use crate::provider::{AppliedIdentifier, Timestamp};
 use crate::replacement::{CheckedReplacement, ReplacementInputs, ReplacementScheduling};
 use crate::resolved_graph::WaitSchedulerId;
@@ -66,29 +67,19 @@ pub enum AttributeRemovalRestriction {
     NonRemovable,
 }
 
-/// A previously authored top-level input cannot be omitted from an in-place update.
+/// One previously authored input whose omission is rejected.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AttributeRemovalError {
-    resource_id: Box<ResourceId>,
+pub struct RejectedAttributeRemoval {
     attribute: String,
     restriction: AttributeRemovalRestriction,
 }
 
-impl AttributeRemovalError {
-    pub(crate) fn new(
-        resource_id: ResourceId,
-        attribute: String,
-        restriction: AttributeRemovalRestriction,
-    ) -> Self {
+impl RejectedAttributeRemoval {
+    pub(crate) fn new(attribute: String, restriction: AttributeRemovalRestriction) -> Self {
         Self {
-            resource_id: Box::new(resource_id),
             attribute,
             restriction,
         }
-    }
-
-    pub fn resource_id(&self) -> &ResourceId {
-        &self.resource_id
     }
 
     pub fn attribute(&self) -> &str {
@@ -100,20 +91,89 @@ impl AttributeRemovalError {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    try_from = "Vec<RejectedAttributeRemoval>",
+    into = "Vec<RejectedAttributeRemoval>"
+)]
+struct RejectedAttributeRemovals(NonEmptyVec<RejectedAttributeRemoval>);
+
+impl RejectedAttributeRemovals {
+    fn new(mut removals: Vec<RejectedAttributeRemoval>) -> Option<Self> {
+        removals.sort_by(|left, right| left.attribute.cmp(&right.attribute));
+        NonEmptyVec::from_vec(removals).map(Self)
+    }
+}
+
+impl TryFrom<Vec<RejectedAttributeRemoval>> for RejectedAttributeRemovals {
+    type Error = &'static str;
+
+    fn try_from(removals: Vec<RejectedAttributeRemoval>) -> Result<Self, Self::Error> {
+        Self::new(removals)
+            .ok_or("Attribute removal errors require at least one rejected attribute")
+    }
+}
+
+impl From<RejectedAttributeRemovals> for Vec<RejectedAttributeRemoval> {
+    fn from(removals: RejectedAttributeRemovals) -> Self {
+        removals.0.into_vec()
+    }
+}
+
+/// All previously authored top-level inputs that cannot be omitted from an update.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttributeRemovalError {
+    resource_id: Box<ResourceId>,
+    removals: RejectedAttributeRemovals,
+}
+
+impl AttributeRemovalError {
+    pub(crate) fn new(
+        resource_id: &ResourceId,
+        removals: Vec<RejectedAttributeRemoval>,
+    ) -> Option<Self> {
+        RejectedAttributeRemovals::new(removals).map(|removals| Self {
+            resource_id: Box::new(resource_id.clone()),
+            removals,
+        })
+    }
+
+    pub fn resource_id(&self) -> &ResourceId {
+        &self.resource_id
+    }
+
+    pub fn removals(&self) -> &[RejectedAttributeRemoval] {
+        self.removals.0.as_slice()
+    }
+}
+
 impl std::fmt::Display for AttributeRemovalError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let mut text = crate::provider_text::DiagnosticTextBuilder::default();
-        text.push_inline_str(&format!(
-            "{}: cannot remove attribute '{}'",
-            self.resource_id, self.attribute,
-        ));
-        text.push_str(match self.restriction {
-            AttributeRemovalRestriction::CreateOnly => {
-                ": it is create-only; put the line back, or the resource must be replaced"
-            }
-            AttributeRemovalRestriction::NonRemovable => ": it is non-removable; put the line back",
+        text.push_inline_str(&format!("{}: cannot remove attribute", self.resource_id));
+        text.push_str(if self.removals().len() == 1 {
+            " "
+        } else {
+            "s: "
         });
-        write!(f, "{}", text.finish())
+        write!(f, "{}", text.finish())?;
+        for (index, removal) in self.removals().iter().enumerate() {
+            if index > 0 {
+                write!(f, "; ")?;
+            }
+            let mut text = crate::provider_text::DiagnosticTextBuilder::default();
+            text.push_inline_str(&format!("'{}'", removal.attribute));
+            text.push_str(match removal.restriction {
+                AttributeRemovalRestriction::CreateOnly => {
+                    ": it is create-only; put the line back, or the resource must be replaced"
+                }
+                AttributeRemovalRestriction::NonRemovable => {
+                    ": it is non-removable; put the line back"
+                }
+            });
+            write!(f, "{}", text.finish())?;
+        }
+        Ok(())
     }
 }
 

@@ -4330,9 +4330,12 @@ fn assert_rejected_attribute_removal(plan: &crate::plan::Plan, attribute: &str, 
             plan.errors()
         );
     };
-    assert_eq!(error.attribute(), attribute);
+    let [removal] = error.removals() else {
+        panic!("expected one rejected attribute: {error:?}");
+    };
+    assert_eq!(removal.attribute(), attribute);
     assert_eq!(
-        error.restriction(),
+        removal.restriction(),
         if create_only {
             crate::plan::AttributeRemovalRestriction::CreateOnly
         } else {
@@ -4470,6 +4473,110 @@ fn create_plan_rejects_authored_create_only_removal() {
 }
 
 #[test]
+fn create_plan_reports_all_rejected_attribute_removals_for_one_resource() {
+    for keys in [
+        ["name", "replacement_key", "non_removable_value"],
+        ["non_removable_value", "replacement_key", "name"],
+    ] {
+        let mut fixture = AttributeRemovalFixture::new("replacement_key", true, false, true);
+        let string = |value: &str| Value::Concrete(ConcreteValue::String(value.into()));
+        fixture.current = crate::resource::into_plan_input_current_map_from_states(
+            HashMap::from([(
+                fixture.desired.id.clone(),
+                existing_state(
+                    fixture.desired.id.clone(),
+                    HashMap::from([
+                        ("name".into(), string("r")),
+                        ("replacement_key".into(), string("a")),
+                        ("non_removable_value".into(), string("b")),
+                    ]),
+                ),
+            )]),
+            &fixture.schemas,
+            std::slice::from_ref(&fixture.desired),
+        );
+        fixture
+            .previous
+            .insert(fixture.desired.id.clone(), explicit_top_level(&keys));
+        let plan = fixture.plan();
+        assert_eq!(plan.errors().len(), 1, "{plan:?}");
+        assert!(plan.effects().is_empty(), "{plan:?}");
+        let PlanErrorKind::AttributeRemoval(error) = &plan.errors()[0].kind else {
+            panic!("expected one typed removal error: {plan:?}");
+        };
+        let removals: Vec<_> = error
+            .removals()
+            .iter()
+            .map(|removal| (removal.attribute(), removal.restriction()))
+            .collect();
+        assert_eq!(
+            removals,
+            vec![
+                (
+                    "non_removable_value",
+                    crate::plan::AttributeRemovalRestriction::NonRemovable,
+                ),
+                (
+                    "replacement_key",
+                    crate::plan::AttributeRemovalRestriction::CreateOnly,
+                ),
+            ],
+        );
+        let message = plan.errors()[0]
+            .display_with_project_dir(std::path::Path::new("."))
+            .to_string();
+        assert_eq!(
+            message,
+            concat!(
+                "mock.test.resource.r: cannot remove attributes: ",
+                "'non_removable_value': it is non-removable; put the line back; ",
+                "'replacement_key': it is create-only; put the line back, or the resource must be replaced",
+            ),
+        );
+        assert_eq!(
+            fixture.stability().unwrap().get(&fixture.desired.id),
+            Some(&ManagedBindingStability::Unavailable),
+        );
+    }
+}
+
+#[test]
+fn attribute_removal_error_json_requires_non_empty_sorted_rejections() {
+    let fixture = AttributeRemovalFixture::new("replacement_key", true, false, false);
+    assert!(crate::plan::AttributeRemovalError::new(&fixture.desired.id, Vec::new()).is_none());
+    let mut encoded = serde_json::json!({
+        "resource_id": fixture.desired.id,
+        "removals": [
+            { "attribute": "replacement_key", "restriction": "CreateOnly" },
+            { "attribute": "non_removable_value", "restriction": "NonRemovable" },
+        ],
+    });
+    let error: crate::plan::AttributeRemovalError =
+        serde_json::from_value(encoded.clone()).unwrap();
+    let canonical = serde_json::to_value(&error).unwrap();
+    assert_eq!(
+        canonical["removals"],
+        serde_json::json!([
+            { "attribute": "non_removable_value", "restriction": "NonRemovable" },
+            { "attribute": "replacement_key", "restriction": "CreateOnly" },
+        ]),
+    );
+    assert_eq!(
+        serde_json::from_value::<crate::plan::AttributeRemovalError>(canonical).unwrap(),
+        error,
+    );
+
+    encoded["removals"] = serde_json::json!([]);
+    let error = serde_json::from_value::<crate::plan::AttributeRemovalError>(encoded).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("at least one rejected attribute"),
+        "{error}",
+    );
+}
+
+#[test]
 fn create_plan_replaces_create_only_removal_declared_removable() {
     for replace in [false, true] {
         let mut fixture = AttributeRemovalFixture::new("replacement_key", true, replace, false);
@@ -4583,19 +4690,62 @@ fn create_plan_applies_removable_attribute_removal() {
 }
 
 #[test]
-fn managed_binding_stability_rejects_authored_non_removable_removal() {
+fn diff_carries_rejected_authored_non_removable_removal() {
     for attribute in ["replacement_key", "non_removable_value"] {
         let fixture = AttributeRemovalFixture::new(attribute, true, false, true);
-        let error = fixture
-            .stability()
-            .expect_err("removal must not be silently discarded");
-        let source = std::error::Error::source(&error).expect("keep the typed source");
-        let removal = source
-            .downcast_ref::<crate::plan::AttributeRemovalError>()
-            .expect("comparison must retain the removal error type");
-        assert_eq!(removal.resource_id(), &fixture.desired.id);
+        let Current::Present(current) = fixture.current[&fixture.desired.id].current() else {
+            panic!("fixture must have an applied resource");
+        };
+        let schema = fixture
+            .schemas
+            .get("mock", "test.resource", crate::schema::SchemaKind::Resource)
+            .expect("fixture schema");
+        let diff = diff_test(
+            &fixture.desired,
+            current.state(),
+            None,
+            fixture.previous.get(&fixture.desired.id),
+            Some(schema.schema().as_schema()),
+        );
+        let Diff::RejectedAttributeRemoval(error) = diff else {
+            panic!("low-level diff must retain the removal rejection: {diff:?}");
+        };
+        assert_eq!(error.resource_id(), &fixture.desired.id);
+        let [removal] = error.removals() else {
+            panic!("expected one rejected attribute: {error:?}");
+        };
         assert_eq!(removal.attribute(), attribute);
-        let message = source.to_string();
+        assert_eq!(
+            removal.restriction(),
+            if attribute == "replacement_key" {
+                crate::plan::AttributeRemovalRestriction::CreateOnly
+            } else {
+                crate::plan::AttributeRemovalRestriction::NonRemovable
+            },
+        );
+    }
+}
+
+#[test]
+fn managed_binding_stability_defers_authored_non_removable_removal_to_plan() {
+    for attribute in ["replacement_key", "non_removable_value"] {
+        let fixture = AttributeRemovalFixture::new(attribute, true, false, true);
+        assert_eq!(
+            fixture
+                .stability()
+                .expect("plan generation must collect removal errors")
+                .get(&fixture.desired.id),
+            Some(&ManagedBindingStability::Unavailable),
+        );
+        let plan = fixture.plan();
+        assert_rejected_attribute_removal(&plan, attribute, attribute == "replacement_key");
+        let PlanErrorKind::AttributeRemoval(removal) = &plan.errors()[0].kind else {
+            panic!("plan must retain the removal error type");
+        };
+        assert_eq!(removal.resource_id(), &fixture.desired.id);
+        assert_eq!(removal.removals().len(), 1);
+        assert_eq!(removal.removals()[0].attribute(), attribute);
+        let message = removal.to_string();
         assert!(message.contains("r"), "{message}");
         assert!(message.contains(attribute), "{message}");
     }

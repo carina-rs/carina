@@ -1890,9 +1890,10 @@ pub(crate) fn secret_grafted_comparison_view<'a>(
 /// end of this function: the same set of top-level keys is used to
 /// flag attributes the user *previously* wrote but no longer mentions.
 /// If `schema` is provided, type-aware comparison is used for each attribute.
-pub(super) struct AttributeChanges {
+pub(super) struct AttributeChanges<'a> {
     pub changed: Vec<String>,
     pub ignored_readable_differences: usize,
+    pub authored_views: AuthoredAttributeViews<'a>,
 }
 
 pub(super) struct AttributeValueViews<'a> {
@@ -2008,14 +2009,14 @@ impl<'a> AttributeValueViews<'a> {
     }
 }
 
-pub(super) fn find_changed_attributes_with_ignores(
-    values: AttributeValueViews<'_>,
+pub(super) fn find_changed_attributes_with_ignores<'a>(
+    values: AttributeValueViews<'a>,
     prev_explicit: Option<&ExplicitFieldsView>,
     schema: Option<&ResourceSchema>,
     ignore_changes: &ResolvedIgnoreChanges,
     context: &PlanningComparison<'_>,
     observations: &ObservationComparison<'_>,
-) -> AttributeChanges {
+) -> AttributeChanges<'a> {
     let AttributeValueViews {
         masked,
         desired,
@@ -2169,6 +2170,7 @@ pub(super) fn find_changed_attributes_with_ignores(
     AttributeChanges {
         changed,
         ignored_readable_differences: differing_ignored_paths.len(),
+        authored_views: projected,
     }
 }
 

@@ -44,6 +44,18 @@ impl Scenario {
         scenario
     }
 
+    fn applied_legacy_create_only() -> Self {
+        let scenario = Self::applied("create_only");
+        let mut state = read_json(&scenario.state);
+        let row = state["resources"][0].as_object_mut().unwrap();
+        assert!(row.remove("explicit").is_some());
+        let legacy: carina_state::ResourceState =
+            serde_json::from_value(state["resources"][0].clone()).unwrap();
+        assert!(legacy.stored_explicit_for_test().has_default_authoring());
+        fs::write(&scenario.state, serde_json::to_vec_pretty(&state).unwrap()).unwrap();
+        scenario
+    }
+
     fn carina(&self, args: &[&str]) -> Output {
         let binary = std::env::var_os("CARINA_REMOVAL_TEST_BIN")
             .unwrap_or_else(|| env!("CARGO_BIN_EXE_carina").into());
@@ -152,6 +164,95 @@ fn non_removable_removal_r1_plan_rejects_authored_create_only_removal() {
 }
 
 #[test]
+fn non_removable_removal_reports_both_resources_in_one_plan() {
+    let scenario = Scenario::applied("two_resources");
+    scenario.edit();
+    let state = fs::read(&scenario.state).unwrap();
+    let provider = fs::read(&scenario.provider_state).unwrap();
+    let single = scenario.carina(&["plan", "."]);
+    assert_removal_error(&single, "replacement_key", true);
+    assert_eq!(single.status.code(), Some(1), "{}", text(&single));
+
+    fs::copy(
+        scenario.project.join("second.crn.v2"),
+        scenario.project.join("second.crn"),
+    )
+    .unwrap();
+    let both = scenario.carina(&["plan", "."]);
+    assert_eq!(both.status.code(), single.status.code(), "{}", text(&both));
+    let message = text(&both);
+    let errors: Vec<_> = message
+        .lines()
+        .filter(|line| line.contains("cannot remove attribute"))
+        .collect();
+    assert_eq!(errors.len(), 2, "{message}");
+    for binding in ["r", "s"] {
+        let expected = format!(
+            "mock.test.resource.{binding}: cannot remove attribute 'replacement_key': it is create-only; put the line back, or the resource must be replaced"
+        );
+        assert!(
+            errors.iter().any(|line| line.contains(&expected)),
+            "{message}"
+        );
+    }
+    assert_eq!(fs::read(&scenario.state).unwrap(), state);
+    assert_eq!(fs::read(&scenario.provider_state).unwrap(), provider);
+    scenario.assert_no_mutations();
+}
+
+#[test]
+fn non_removable_removal_legacy_row_refreshed_before_line_removal_reports_error() {
+    let scenario = Scenario::applied_legacy_create_only();
+    let provider = fs::read(&scenario.provider_state).unwrap();
+
+    scenario.success(&["state", "refresh", "."]);
+    assert!(
+        scenario.stored_row()["explicit"]["children"]
+            .get("replacement_key")
+            .is_some(),
+        "{}",
+        scenario.stored_row()
+    );
+    let refreshed = fs::read(&scenario.state).unwrap();
+    scenario.edit();
+    let rejected = scenario.carina(&["plan", "."]);
+    assert_removal_error(&rejected, "replacement_key", true);
+    assert_eq!(rejected.status.code(), Some(1), "{}", text(&rejected));
+    assert_eq!(fs::read(&scenario.state).unwrap(), refreshed);
+    assert_eq!(fs::read(&scenario.provider_state).unwrap(), provider);
+    assert_eq!(scenario.provider_attributes()["replacement_key"], "a");
+    scenario.assert_no_mutations();
+}
+
+#[test]
+fn non_removable_removal_legacy_row_line_removed_before_refresh_stays_clean() {
+    let scenario = Scenario::applied_legacy_create_only();
+    scenario.edit();
+    let before = fs::read(&scenario.state).unwrap();
+    let provider = fs::read(&scenario.provider_state).unwrap();
+
+    let clean = scenario.success(&["plan", "."]);
+    assert!(text(&clean).contains("No changes"), "{}", text(&clean));
+    assert_eq!(fs::read(&scenario.state).unwrap(), before);
+    assert!(scenario.stored_row().get("explicit").is_none());
+
+    scenario.success(&["state", "refresh", "."]);
+    let row = scenario.stored_row();
+    assert!(row["explicit"]["children"].get("name").is_some(), "{row}");
+    assert!(
+        row["explicit"]["children"].get("replacement_key").is_none(),
+        "{row}"
+    );
+    let refreshed = fs::read(&scenario.state).unwrap();
+    let clean = scenario.success(&["plan", "."]);
+    assert!(text(&clean).contains("No changes"), "{}", text(&clean));
+    assert_eq!(fs::read(&scenario.state).unwrap(), refreshed);
+    assert_eq!(fs::read(&scenario.provider_state).unwrap(), provider);
+    assert_eq!(scenario.provider_attributes()["replacement_key"], "a");
+    scenario.assert_no_mutations();
+}
+
+#[test]
 fn non_removable_removal_r1b_comment_change_cannot_hide_create_only_removal() {
     let scenario = Scenario::applied("create_only_with_comment");
     scenario.edit();
@@ -168,6 +269,61 @@ fn non_removable_removal_r1b_comment_change_cannot_hide_create_only_removal() {
     assert_eq!(fs::read(&scenario.state).unwrap(), state);
     assert_eq!(fs::read(&scenario.provider_state).unwrap(), provider);
     assert_eq!(scenario.provider_attributes()["comment"], "old");
+    scenario.assert_no_mutations();
+}
+
+#[test]
+fn non_removable_removal_deferred_for_collects_same_plan_errors_as_ordinary_route() {
+    let scenario = Scenario::applied("deferred_for");
+    scenario.edit();
+    let state = fs::read(&scenario.state).unwrap();
+    let provider = fs::read(&scenario.provider_state).unwrap();
+
+    let ordinary = scenario.carina(&["plan", "."]);
+    fs::copy(
+        scenario.project.join("deferred.crn.pending"),
+        scenario.project.join("deferred.crn"),
+    )
+    .unwrap();
+    let deferred = scenario.carina(&["plan", "."]);
+    assert_removal_error(&ordinary, "replacement_key", true);
+    assert_eq!(ordinary.status.code(), Some(1), "{}", text(&ordinary));
+    assert_eq!(
+        deferred.status.code(),
+        ordinary.status.code(),
+        "{}",
+        text(&deferred)
+    );
+    assert!(
+        !text(&deferred).contains("Cannot plan attribute removal"),
+        "deferred-for route must collect plan errors:\n{}",
+        text(&deferred)
+    );
+    let error_lines = |output: &Output| {
+        let mut lines = text(output)
+            .lines()
+            .filter(|line| line.contains("put the line back") || line.contains("prevent_destroy"))
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        lines.sort();
+        lines
+    };
+    let ordinary_errors = error_lines(&ordinary);
+    assert_eq!(ordinary_errors.len(), 2, "{}", text(&ordinary));
+    assert!(
+        ordinary_errors.iter().any(|line| line.contains("guarded")),
+        "{}",
+        text(&ordinary)
+    );
+
+    assert_eq!(
+        error_lines(&deferred),
+        ordinary_errors,
+        "{}",
+        text(&deferred)
+    );
+    assert_eq!(fs::read(&scenario.state).unwrap(), state);
+    assert_eq!(fs::read(&scenario.provider_state).unwrap(), provider);
     scenario.assert_no_mutations();
 }
 
