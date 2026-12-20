@@ -1,21 +1,26 @@
 use super::{
-    AppError, ApplyStateSave, ApplyStateSaveInputs, ExecutionResult, StateFile,
-    build_state_after_apply_with_comparisons,
+    AppError, ApplyStateSave, ApplyStateSaveInputs, DeletedInstanceKey, ExecutionResult, HashSet,
+    ResourceId, StateFile, build_state_after_apply_with_comparisons,
 };
 
-/// State rebuilt from execution outcomes, ready for post-apply observation.
+/// State that completed writeback together with its execution's outcomes.
 ///
-/// The field is private to this module and only `build_state` constructs it.
-/// There is no mutable accessor or conversion from `StateFile`: a pre-apply
-/// state cannot be passed to execution export resolution. Consuming the witness
-/// releases the state for export materialization and persistence.
+/// Only `build_state` constructs this witness, capturing outcome identities
+/// from the same execution used by that writeback step. Private fields keep
+/// that pairing immutable until `into_state` releases the state for export
+/// materialization and persistence.
 pub(crate) struct PostWritebackState {
     state: StateFile,
+    execution_identities: HashSet<ResourceId>,
 }
 
 impl PostWritebackState {
     pub(crate) fn state(&self) -> &StateFile {
         &self.state
+    }
+
+    pub(super) fn execution_identities(&self) -> impl Iterator<Item = &ResourceId> {
+        self.execution_identities.iter()
     }
 
     pub(crate) fn into_state(self) -> StateFile {
@@ -49,6 +54,20 @@ impl<S: Clone> ApplyStateSaveInputs<S> {
             self.final_desired.as_ref(),
         )?;
         state.apply_name_override_cleanup(&self.name_override_cleanup);
-        Ok(PostWritebackState { state })
+        let execution_identities = result
+            .applied_states
+            .keys()
+            .chain(
+                result
+                    .successfully_deleted
+                    .iter()
+                    .map(DeletedInstanceKey::id),
+            )
+            .cloned()
+            .collect();
+        Ok(PostWritebackState {
+            state,
+            execution_identities,
+        })
     }
 }

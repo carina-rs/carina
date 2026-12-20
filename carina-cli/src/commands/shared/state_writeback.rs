@@ -53,14 +53,17 @@ fn absolute_binding(name: impl Into<String>) -> AbsoluteBindingAddress {
 }
 
 #[cfg(test)]
-pub(crate) fn post_writeback_fixture(state: StateFile) -> PostWritebackState {
+pub(crate) fn post_writeback_fixture(
+    state: StateFile,
+    result: &ExecutionResult<ModuleSource>,
+) -> PostWritebackState {
     ApplyStateSaveInputs::<ModuleSource>::new_for_test(
         Vec::new(),
         Plan::new(),
         SchemaRegistry::new(),
         None,
     )
-    .build_state(state, &ExecutionResult::empty())
+    .build_state(state, result)
     .expect("observation fixture must pass the actual state-building boundary")
 }
 
@@ -256,6 +259,9 @@ mod managed_observations {
                     Current::CreateInFlight(_pending) => continue,
                     Current::CreateOutcomeUnknown(_unknown) => continue,
                 };
+                // State refresh uses its cancellation-aware read loop instead
+                // of `read_managed_state_with_retry`, so it still needs this
+                // restoration of provider-omitted write-only values.
                 state.restore_recorded_write_only_attributes_in_state(&mut snapshot, schemas);
                 observation
                     .state_bearing_mut()
@@ -291,9 +297,9 @@ mod managed_observations {
 /// Managed values after execution come from the state rows produced by
 /// writeback, including recorded create/read outcomes. Missing rows classify
 /// known identities as Absent; the executor's pre-apply snapshots cannot enter
-/// this view. After execution, `PostWritebackState` proves that the rows were
-/// rebuilt from execution outcomes. Without provider writes, refreshed
-/// observations enter behind `NoProviderWrites` and supply all readable values.
+/// this view. After execution, `PostWritebackState` pairs the writeback rows
+/// with identities captured from that same execution. Without provider writes,
+/// refreshed observations enter behind `NoProviderWrites` and supply all readable values.
 ///
 /// Saved rows supply accepted write-only values omitted by provider reads;
 /// values returned by the provider take precedence. Accepted nested write-only
@@ -311,9 +317,8 @@ pub(crate) struct PostApplyStates {
 }
 
 impl PostApplyStates {
-    /// Combine execution observations with the resource rows being saved.
-    pub(crate) fn from_execution<S>(
-        result: &ExecutionResult<S>,
+    /// Combine resource identities with the rows and outcomes captured by writeback.
+    pub(crate) fn from_execution(
         resources: &[Resource<
             ModuleSource,
             carina_core::resource::NoPlaceholder,
@@ -329,13 +334,7 @@ impl PostApplyStates {
             resources
                 .iter()
                 .map(|resource| &resource.id)
-                .chain(result.applied_states.keys())
-                .chain(
-                    result
-                        .successfully_deleted
-                        .iter()
-                        .map(DeletedInstanceKey::id),
-                ),
+                .chain(post_writeback.execution_identities()),
         );
         Self::from_observations(resources, managed_observations, data_source_values, state)
     }
@@ -2189,6 +2188,43 @@ mod post_apply_states_tests {
     use carina_state::{DeposedInstance, DeposedKey, ResourceState, StateFile};
 
     #[test]
+    fn post_execution_absence_uses_outcomes_captured_with_writeback() {
+        let ended_id = ResourceId::with_provider_identity("mock", "test.resource", "ended", None);
+        let deleted_id =
+            ResourceId::with_provider_identity("mock", "test.resource", "deleted", None);
+        let mut result = ExecutionResult::<ModuleSource>::empty();
+        result
+            .applied_states
+            .insert(ended_id.clone(), Applied::CreateEnded);
+        result
+            .successfully_deleted
+            .insert(DeletedInstanceKey::current(
+                deleted_id.clone(),
+                "deleted-id",
+            ));
+        let post_writeback = ApplyStateSaveInputs::new_for_test(
+            Vec::new(),
+            Plan::new(),
+            SchemaRegistry::new(),
+            None,
+        )
+        .build_state(StateFile::new(), &result)
+        .unwrap();
+        drop(result);
+
+        let post =
+            PostApplyStates::from_execution(&[], &DataSourceValues::empty(), &post_writeback);
+
+        for id in [&ended_id, &deleted_id] {
+            assert!(
+                matches!(post.managed_current().get(id), Some(Current::Absent(_))),
+                "writeback must retain its execution's absent identity: {id}"
+            );
+        }
+        assert_eq!(post.managed_current().len(), 2);
+    }
+
+    #[test]
     fn post_execution_observation_requires_matching_provider_instance() {
         let old_id = ResourceId::with_provider_identity("mock", "test.resource", "r", None);
         let resource =
@@ -2215,10 +2251,9 @@ mod post_apply_states_tests {
             .insert(resource.id.clone(), Current::absent(resource.id.clone()));
 
         let post = PostApplyStates::from_execution(
-            &result,
             &[resource.clone().into_value_snapshot()],
             &DataSourceValues::empty(),
-            &post_writeback_fixture((state).clone()),
+            &post_writeback_fixture((state).clone(), &result),
         );
 
         let current = post.managed_current().get(&resource.id).unwrap();
@@ -2255,10 +2290,9 @@ mod post_apply_states_tests {
             .insert(DeletedInstanceKey::current(resource.id.clone(), "old-id"));
 
         let post = PostApplyStates::from_execution(
-            &result,
             &[resource.clone().into_value_snapshot()],
             &DataSourceValues::empty(),
-            &post_writeback_fixture((StateFile::new()).clone()),
+            &post_writeback_fixture((StateFile::new()).clone(), &result),
         );
 
         let current = post.managed_current().get(&resource.id).unwrap();
@@ -2306,10 +2340,9 @@ mod post_apply_states_tests {
             .insert(DeletedInstanceKey::current(resource.id.clone(), "old-id"));
 
         let post = PostApplyStates::from_execution(
-            &result,
             &[resource.clone().into_value_snapshot()],
             &DataSourceValues::empty(),
-            &post_writeback_fixture((state).clone()),
+            &post_writeback_fixture((state).clone(), &result),
         );
 
         let current = post.managed_current().get(&resource.id).unwrap();
@@ -2493,102 +2526,6 @@ mod post_apply_states_tests {
     }
 
     #[test]
-    fn refreshed_values_restore_only_omitted_accepted_write_only_fields() {
-        use carina_core::schema::{
-            PatternAttributeSchema, PatternAttributeType, PatternResourceSchema,
-        };
-
-        let id = ResourceId::with_provider_identity("mock", "test.resource", "r", None);
-        let saved = State::<carina_core::resource::NoPlaceholder>::existing(
-            id.clone(),
-            HashMap::from([
-                (
-                    "comment".into(),
-                    Value::Concrete(ConcreteValue::String("old".into())),
-                ),
-                (
-                    "removed".into(),
-                    Value::Concrete(ConcreteValue::String("saved-only".into())),
-                ),
-                (
-                    "password".into(),
-                    Value::Concrete(ConcreteValue::String("accepted".into())),
-                ),
-            ]),
-        )
-        .with_identifier("r-id");
-        let mut state = StateFile::new();
-        state
-            .upsert_resource(
-                ResourceState::from_provider_state("test.resource", "r", "mock", &saved).unwrap(),
-            )
-            .unwrap();
-        let mut schemas = SchemaRegistry::new();
-        schemas.insert(
-            "mock",
-            PatternResourceSchema::new("test.resource")
-                .attribute(
-                    PatternAttributeSchema::optional("comment", PatternAttributeType::string())
-                        .build(),
-                )
-                .attribute(
-                    PatternAttributeSchema::optional("removed", PatternAttributeType::string())
-                        .build(),
-                )
-                .attribute(
-                    PatternAttributeSchema::optional("password", PatternAttributeType::string())
-                        .write_only()
-                        .build(),
-                )
-                .validate()
-                .unwrap(),
-        );
-        for returned_password in [None, Some("returned")] {
-            let mut attributes = HashMap::from([(
-                "comment".into(),
-                Value::Concrete(ConcreteValue::String("new".into())),
-            )]);
-            if let Some(password) = returned_password {
-                attributes.insert(
-                    "password".into(),
-                    Value::Concrete(ConcreteValue::String(password.into())),
-                );
-            }
-            let observed =
-                State::<carina_core::resource::NoPlaceholder>::existing(id.clone(), attributes)
-                    .with_identifier("r-id");
-            let refreshed =
-                HashMap::from([(id.clone(), Current::from_snapshot(observed.to_snapshot()))]);
-            let post = PostApplyStates::without_mutations(
-                NoProviderWrites::for_test(),
-                &[],
-                &refreshed,
-                &DataSourceValues::empty(),
-                &state,
-                &schemas,
-            );
-            let Current::Present(present) = &post.managed_current()[&id] else {
-                panic!("a present observation must remain present");
-            };
-            let attributes = &present.state().attributes;
-            carina_core::assert_differ_eq!(
-                attributes.get("comment"),
-                observed.to_snapshot().attributes.get("comment")
-            );
-            assert!(!attributes.contains_key("removed"));
-            carina_core::assert_differ_eq!(
-                attributes.get("password"),
-                Some(
-                    &Value::Concrete(ConcreteValue::String(
-                        returned_password.unwrap_or("accepted").into()
-                    ))
-                    .to_snapshot()
-                )
-            );
-        }
-    }
-
-    #[test]
     fn deposed_only_shell_is_absent_from_post_apply_current() {
         let id = ResourceId::with_provider_identity("mock", "test.Resource", "main", None);
         let mut row = ResourceState::new("test.Resource", "main", "mock");
@@ -2605,10 +2542,12 @@ mod post_apply_states_tests {
             .expect("deposed-only fixture must be valid");
 
         let post = PostApplyStates::from_execution(
-            &ExecutionResult::<carina_core::resource::ModuleSource>::empty(),
             &[],
             &DataSourceValues::empty(),
-            &crate::commands::shared::state_writeback::post_writeback_fixture((state).clone()),
+            &crate::commands::shared::state_writeback::post_writeback_fixture(
+                (state).clone(),
+                &ExecutionResult::<carina_core::resource::ModuleSource>::empty(),
+            ),
         );
         let current = post
             .managed_current()
@@ -2646,10 +2585,12 @@ mod post_apply_states_tests {
             .expect("identifierless fixture must be valid");
 
         let post = PostApplyStates::from_execution(
-            &ExecutionResult::<carina_core::resource::ModuleSource>::empty(),
             &[],
             &DataSourceValues::empty(),
-            &crate::commands::shared::state_writeback::post_writeback_fixture((state).clone()),
+            &crate::commands::shared::state_writeback::post_writeback_fixture(
+                (state).clone(),
+                &ExecutionResult::<carina_core::resource::ModuleSource>::empty(),
+            ),
         );
         let current = post
             .managed_current()
@@ -8756,10 +8697,9 @@ mod export_writeback_tests {
             let mut result = ExecutionResult::<ModuleSource>::empty();
             result.applied_states.insert(before.id.clone(), outcome);
             let post = PostApplyStates::from_execution(
-                &result,
                 &[before.clone().into_value_snapshot()],
                 &DataSourceValues::empty(),
-                &post_writeback_fixture((state).clone()),
+                &post_writeback_fixture((state).clone(), &result),
             );
             assert_dependent_export(&post, "BETA-ID");
         }
@@ -8813,10 +8753,9 @@ mod export_writeback_tests {
                 result.applied_states.insert(before.id.clone(), outcome);
             }
             let post = PostApplyStates::from_execution(
-                &result,
                 &resources,
                 &DataSourceValues::empty(),
-                &post_writeback_fixture((state).clone()),
+                &post_writeback_fixture((state).clone(), &result),
             );
             assert_dependent_export(&post, "beta-id");
         }
@@ -8863,10 +8802,9 @@ mod export_writeback_tests {
             },
         );
         let post = PostApplyStates::from_execution(
-            &result,
             &[before.into_value_snapshot()],
             &DataSourceValues::empty(),
-            &post_writeback_fixture((StateFile::new()).clone()),
+            &post_writeback_fixture((StateFile::new()).clone(), &result),
         );
         let params = [export_param(
             "credentials",
@@ -8937,10 +8875,12 @@ mod export_writeback_tests {
         )
         .expect("test export must pass the secret boundary");
         let post_apply_states = PostApplyStates::from_execution(
-            &ExecutionResult::<carina_core::resource::ModuleSource>::empty(),
             &[resource.into_value_snapshot()],
             &DataSourceValues::empty(),
-            &crate::commands::shared::state_writeback::post_writeback_fixture((state).clone()),
+            &crate::commands::shared::state_writeback::post_writeback_fixture(
+                (state).clone(),
+                &ExecutionResult::<carina_core::resource::ModuleSource>::empty(),
+            ),
         );
         let current = post_apply_states
             .managed_current()

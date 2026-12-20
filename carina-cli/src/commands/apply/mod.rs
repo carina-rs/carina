@@ -1000,7 +1000,6 @@ pub(crate) async fn finalize_apply<S: Clone>(
     // `FinalizeApplyInput::export_resolution_inputs` doc-comment.
     let export_resolution = if let Some(export_inputs) = input.export_resolution_inputs {
         let post_apply_states = PostApplyStates::from_execution(
-            input.result,
             export_inputs.resources,
             export_inputs.data_source_values,
             &post_writeback,

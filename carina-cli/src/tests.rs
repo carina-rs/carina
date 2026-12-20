@@ -3768,10 +3768,12 @@ fn write_only_canonical_enum_state_roundtrip_converges_without_diff() {
     )
     .unwrap();
     let reloaded = PostApplyStates::from_execution(
-        &carina_core::executor::ExecutionResult::<carina_core::resource::ModuleSource>::empty(),
         &[],
         &DataSourceValues::empty(),
-        &crate::commands::shared::state_writeback::post_writeback_fixture((saved).clone()),
+        &crate::commands::shared::state_writeback::post_writeback_fixture(
+            (saved).clone(),
+            &carina_core::executor::ExecutionResult::<carina_core::resource::ModuleSource>::empty(),
+        ),
     );
 
     let resources = [resource];
