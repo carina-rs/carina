@@ -268,7 +268,11 @@ fn start_apply_state_saver<S: Clone + Send + Sync + 'static>(
     IncrementalStateSaver::start(
         state_file.unwrap_or_default(),
         writer,
-        move |state, result: &ExecutionResult<S>| state_save_inputs.build_state(state, result),
+        move |state, result: &ExecutionResult<S>| {
+            state_save_inputs
+                .build_state(state, result)
+                .map(|state| state.into_state())
+        },
     )
 }
 
@@ -985,7 +989,7 @@ pub(crate) async fn finalize_apply<S: Clone>(
     println!();
     println!("{}", "Saving state...".cyan(color_mode));
 
-    let mut state = input
+    let post_writeback = input
         .state_save_inputs
         .build_state(input.state_base.into_state(), input.result)?;
 
@@ -995,13 +999,12 @@ pub(crate) async fn finalize_apply<S: Clone>(
     // no source-side view of which exports the user intends — see the
     // `FinalizeApplyInput::export_resolution_inputs` doc-comment.
     let export_resolution = if let Some(export_inputs) = input.export_resolution_inputs {
-        PostApplyStates::from_execution(
-            input.result,
+        let post_apply_states = PostApplyStates::from_execution(
             export_inputs.resources,
             export_inputs.data_source_values,
-            &state,
-        )
-        .and_then(|post_apply_states| {
+            &post_writeback,
+        );
+        Some(
             resolve_export_values_post_apply(ResolveExportValuesPostApplyInput {
                 export_params: export_inputs.export_params,
                 pre_resolve_compositions: input.pre_resolve_compositions,
@@ -1011,11 +1014,17 @@ pub(crate) async fn finalize_apply<S: Clone>(
                 wait_aliases: input.wait_aliases,
                 provider_context: export_inputs.provider_context,
             })
-        })
-        .and_then(|values| materialize_exports(&values))
-        .map(|resolution| resolution.write_into(color_mode, &mut state))
+            .and_then(|values| materialize_exports(&values)),
+        )
     } else {
-        Ok(SkippedExports::default())
+        None
+    };
+    let mut state = post_writeback.into_state();
+    let export_resolution = match export_resolution {
+        Some(resolution) => {
+            resolution.map(|resolution| resolution.write_into(color_mode, &mut state))
+        }
+        None => Ok(SkippedExports::default()),
     };
 
     // A provider mutation has already happened. Export materialization is a
@@ -1180,6 +1189,7 @@ pub(crate) async fn persist_exports_only(
         managed_current,
         data_source_values,
         &state,
+        schemas,
     );
     let values = resolve_export_values_post_apply(ResolveExportValuesPostApplyInput {
         export_params,

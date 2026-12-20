@@ -1936,6 +1936,7 @@ pub(crate) async fn run_state_refresh_locked(
                 &managed_current,
                 &data_source_values,
                 refreshed_state.state,
+                ctx.schemas(),
             );
         let plan_input_current = carina_core::resource::into_plan_input_current_map(
             managed_current.clone(),
@@ -1946,6 +1947,10 @@ pub(crate) async fn run_state_refresh_locked(
             &sorted_resources,
             &parsed.compositions,
             &plan_input_current,
+            &refreshed_state
+                .state
+                .build_saved_attrs()
+                .lift(ctx.schemas()),
             &data_source_values,
             provider_inputs.remote_bindings(),
             &wait_aliases,
@@ -6850,6 +6855,134 @@ mod tests {
         assert_eq!(stored_again, stored_tags);
         assert_eq!(counts.updated, 1);
         assert_eq!(counts.unchanged, 1);
+    }
+
+    #[tokio::test]
+    async fn refreshed_values_restore_only_omitted_accepted_write_only_fields() {
+        use crate::commands::shared::state_writeback::PostApplyStates;
+        use carina_core::data_source_value::DataSourceValues;
+        use carina_core::schema::{
+            PatternAttributeSchema, PatternAttributeType, PatternResourceSchema,
+        };
+
+        let id = ResourceId::with_provider_identity("mock", "test.resource", "r", None);
+        let saved = State::<carina_core::resource::NoPlaceholder>::existing(
+            id.clone(),
+            HashMap::from([
+                (
+                    "comment".into(),
+                    Value::Concrete(ConcreteValue::String("old".into())),
+                ),
+                (
+                    "removed".into(),
+                    Value::Concrete(ConcreteValue::String("saved-only".into())),
+                ),
+                (
+                    "password".into(),
+                    Value::Concrete(ConcreteValue::String("accepted".into())),
+                ),
+            ]),
+        )
+        .with_identifier("r-id");
+        let mut state = StateFile::new();
+        state
+            .upsert_resource(
+                ResourceState::from_provider_state("test.resource", "r", "mock", &saved).unwrap(),
+            )
+            .unwrap();
+        let mut schemas = SchemaRegistry::new();
+        schemas.insert(
+            "mock",
+            PatternResourceSchema::new("test.resource")
+                .attribute(
+                    PatternAttributeSchema::optional("comment", PatternAttributeType::string())
+                        .build(),
+                )
+                .attribute(
+                    PatternAttributeSchema::optional("removed", PatternAttributeType::string())
+                        .build(),
+                )
+                .attribute(
+                    PatternAttributeSchema::optional("password", PatternAttributeType::string())
+                        .write_only()
+                        .build(),
+                )
+                .validate()
+                .unwrap(),
+        );
+        for returned_password in [None, Some("returned")] {
+            let mut attributes = HashMap::from([(
+                "comment".into(),
+                Value::Concrete(ConcreteValue::String("new".into())),
+            )]);
+            if let Some(password) = returned_password {
+                attributes.insert(
+                    "password".into(),
+                    Value::Concrete(ConcreteValue::String(password.into())),
+                );
+            }
+            let observed =
+                State::<carina_core::resource::NoPlaceholder>::existing(id.clone(), attributes)
+                    .with_identifier("r-id");
+            let provider = Arc::new(DeposedRefreshTestProvider::default().with_read_state(
+                &id,
+                "r-id",
+                observed.clone(),
+            ));
+            let boundary = crate::provider_text_fixtures::boundary_with_components(
+                Box::new(Arc::clone(&provider)),
+                Box::new(Arc::clone(&provider)),
+                &schemas,
+            );
+            let identifier = AppliedIdentifier::new("r-id").unwrap();
+            let target = crate::test_support::refresh_target(&id, &identifier);
+            let (state_refresh, _) = refresh_existing_resources_until_cancelled(
+                &crate::test_support::TestCommandRuntime::new(),
+                &boundary,
+                vec![target.clone()],
+                &ShutdownToken::running(),
+            )
+            .await
+            .expect("state refresh must read the provider");
+            let managed_read = crate::wiring::read_managed_state_with_retry(
+                &boundary,
+                &target,
+                Some(&state),
+                &schemas,
+            )
+            .await
+            .expect("exports-only apply must read the provider");
+            let exports_only_refresh =
+                HashMap::from([(id.clone(), Current::from_snapshot(managed_read))]);
+            for refreshed in [state_refresh, exports_only_refresh] {
+                let post = PostApplyStates::without_mutations(
+                    NoProviderWrites::for_test(),
+                    &[],
+                    &refreshed,
+                    &DataSourceValues::empty(),
+                    &state,
+                    &schemas,
+                );
+                let Current::Present(present) = &post.managed_current()[&id] else {
+                    panic!("a present observation must remain present");
+                };
+                let attributes = &present.state().attributes;
+                carina_core::assert_differ_eq!(
+                    attributes.get("comment"),
+                    observed.to_snapshot().attributes.get("comment")
+                );
+                assert!(!attributes.contains_key("removed"));
+                carina_core::assert_differ_eq!(
+                    attributes.get("password"),
+                    Some(
+                        &Value::Concrete(ConcreteValue::String(
+                            returned_password.unwrap_or("accepted").into()
+                        ))
+                        .to_snapshot()
+                    )
+                );
+            }
+        }
     }
 
     #[test]
