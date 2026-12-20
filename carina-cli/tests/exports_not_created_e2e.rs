@@ -228,6 +228,71 @@ fn failed_create_leaves_export_unwritten_and_saves_successful_sibling() {
     scenario.assert_unwritten(&output);
 }
 
+#[test]
+fn exports_only_apply_exports_refreshed_drift_instead_of_saved_attributes() {
+    let scenario = Scenario::new();
+    fs::write(
+        scenario.project.join("main.crn"),
+        "let u = mock.test.resource { name = \"u\" comment = \"configured\"\n\
+         directives { ignore_changes = [comment] } }\n",
+    )
+    .unwrap();
+    fs::write(
+        scenario.project.join("exports.crn"),
+        "exports { y: String = u.comment }\n",
+    )
+    .unwrap();
+    assert_success(&scenario.apply());
+    let identifier = resource(&scenario.state(), "u")["current"]["identifier"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let provider_path = scenario.project.join("mock-state.json");
+    let mut provider: Value = serde_json::from_slice(&fs::read(&provider_path).unwrap()).unwrap();
+    provider["states"][&identifier]["comment"] = Value::String("drift2".into());
+    fs::write(
+        &provider_path,
+        serde_json::to_vec_pretty(&provider).unwrap(),
+    )
+    .unwrap();
+    assert_success(&scenario.run(&["state", "refresh", "."]));
+    let saved = scenario.state();
+    assert_eq!(saved["exports"]["y"], "drift2", "{saved:#}");
+    assert_eq!(
+        resource(&saved, "u")["current"]["attributes"]["comment"],
+        "drift2"
+    );
+
+    provider["states"][&identifier]["comment"] = Value::String("drift3".into());
+    fs::write(
+        &provider_path,
+        serde_json::to_vec_pretty(&provider).unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        scenario.project.join("exports.crn"),
+        "exports { y: String = u.comment added: String = \"exports-only\" }\n",
+    )
+    .unwrap();
+    let plan = scenario.run(&["plan", "."]);
+    assert_success(&plan);
+    let text = output_text(&plan);
+    assert!(text.contains("~ y: String = 'drift2' → 'drift3'"), "{text}");
+    assert!(
+        text.contains("0 to add, 0 to change, 0 to destroy"),
+        "{text}"
+    );
+
+    let output = scenario.apply();
+    assert_success(&output);
+    let text = output_text(&output);
+    assert!(text.contains("Persisting 2 export change(s)"), "{text}");
+    let after = scenario.state();
+    assert_eq!(after["exports"]["y"], "drift3", "{after:#}\n{text}");
+    assert_eq!(after["exports"]["added"], "exports-only", "{after:#}");
+    assert_eq!(after["resources"], saved["resources"], "{after:#}");
+}
+
 fn failed_replacement_create(create_before_destroy: bool) {
     let scenario = Scenario::new();
     let name = if create_before_destroy {

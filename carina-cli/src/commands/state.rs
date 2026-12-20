@@ -1936,6 +1936,7 @@ pub(crate) async fn run_state_refresh_locked(
                 &managed_current,
                 &data_source_values,
                 refreshed_state.state,
+                ctx.schemas(),
             );
         let plan_input_current = carina_core::resource::into_plan_input_current_map(
             managed_current.clone(),
