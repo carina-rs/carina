@@ -774,7 +774,7 @@ type each bullet names; read that type's rustdoc for the details.
   The reader seals selected nonempty values; core receives explicit PreReadProviderSecrets
   batches and merges only omitted declared-secret slots. Missing Required defaults
   fail before provider construction; authored env never falls back. Candidate reorder
-  is consent drift. WIT 0.5.0 registers generic secrets only; state stays 22.
+  is consent drift. WIT 0.5.0 registers generic secrets only; state is 23.
   All providers obtain credentials through this declared route. Guests receive
   only HOME and RUST_LOG from the host environment.
 - **Schema field transport**: `StructField` and `AttributeSchema` cross the

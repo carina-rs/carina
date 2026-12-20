@@ -16,7 +16,7 @@ with `carina-backend.lock`. While a backend migration is pending, `list`,
 An explicit `--state-url` bypasses project backend resolution and reads exactly
 the supplied URL.
 
-Full-state commands accept state v22 and convert v21 on read; see
+Full-state commands write state v23 and accept v21 through v23, upgrading older readable versions on read; see
 [State format upgrades](/guides/state-management/#state-format-upgrades) for
 rewriting older state.
 

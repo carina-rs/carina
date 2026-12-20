@@ -15,7 +15,8 @@ use serde::de::IntoDeserializer;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-pub const CURRENT_STATE_VERSION: u32 = 22;
+/// State format for this release. Do not bump this constant again within the release.
+pub const CURRENT_STATE_VERSION: u32 = 23;
 const MIN_READABLE_STATE_VERSION: u32 = 21;
 pub const CURRENT_EXPORTS_VERSION: u32 = 1;
 
@@ -294,6 +295,8 @@ enum EncodedCurrentInstance {
     },
     CreateOutcomeUnknown {
         started_at: serde_json::Value,
+        #[serde(default = "crate::provider::issued_names_not_recorded")]
+        issued_names: crate::provider::IssuedNames,
     },
     MissingIdentifier {
         attributes: BTreeMap<String, serde_json::Value>,
@@ -419,6 +422,7 @@ impl<'de> Deserialize<'de> for DecodedResourceState {
             }
             EncodedCurrentInstance::CreateOutcomeUnknown {
                 started_at: _started_at,
+                issued_names: _issued_names,
             } => {
                 let unknown = serde_json::from_value::<StateRowUnknownCreateOutcome>(row)
                     .map_err(serde::de::Error::custom)?
@@ -621,6 +625,31 @@ fn convert_v21_row(
     Ok(())
 }
 
+/// Upgrade each row through every intervening state format before typed decoding.
+///
+/// Every v23 addition must decode a missing value to an explicit not-recorded
+/// variant, never to a value that claims something was recorded; the version is
+/// bumped once per release.
+fn upgrade_row(
+    from_version: u32,
+    row: &mut serde_json::Value,
+    index: usize,
+) -> Result<(), StateDocumentDecodeError> {
+    for version in from_version..CURRENT_STATE_VERSION {
+        match version {
+            21 => convert_v21_row(row, index)?,
+            22 => {
+                // v22 -> v23: missing create_in_flight envelope.issued_names
+                // and create_outcome_unknown issued_names both decode as
+                // IssuedNames::NotRecorded, so no JSON rewrite is needed.
+                // Add later v23 additions to this step without another bump.
+            }
+            _ => unreachable!("state header admitted an unsupported upgrade source"),
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn decode_state_document(
     bytes: &[u8],
 ) -> Result<DecodedStateDocument, StateDocumentDecodeError> {
@@ -645,9 +674,7 @@ pub(crate) fn decode_state_document(
         .into_iter()
         .enumerate()
         .map(|(index, mut value)| {
-            if version == 21 {
-                convert_v21_row(&mut value, index)?;
-            }
+            upgrade_row(version, &mut value, index)?;
             let identity = value
                 .get("identity")
                 .or_else(|| value.get("name"))
@@ -725,16 +752,114 @@ mod tests {
     use super::*;
 
     #[test]
-    fn v23_is_rejected_before_exports_and_row_decoding() {
+    fn v24_is_rejected_before_exports_and_row_decoding() {
         let error =
-            decode_state_document(br#"{"version":23,"resources":[{"invalid":true}]}"#).unwrap_err();
+            decode_state_document(br#"{"version":24,"resources":[{"invalid":true}]}"#).unwrap_err();
         assert!(matches!(
             error,
             StateDocumentDecodeError::StateVersionTooNew {
-                found: 23,
-                supported: 22
+                found: 24,
+                supported: 23
             }
         ));
+    }
+
+    #[test]
+    fn v23_additions_decode_v22_as_not_recorded() {
+        let fixture = include_bytes!("../tests/fixtures/state_document/v22_pending_prefix.json");
+        let document = decode_state_document(fixture).expect("v22 remains readable");
+        let current = serde_json::to_value(&document.resources[0].current).unwrap();
+        let CurrentInstance::CreateInFlight { pending } = &document.resources[0].current else {
+            panic!("fixture must contain a pending create");
+        };
+        let unknown_current = serde_json::to_value(&document.resources[1].current).unwrap();
+        let CurrentInstance::CreateOutcomeUnknown { unknown } = &document.resources[1].current
+        else {
+            panic!("fixture must contain an outcome-unknown create");
+        };
+
+        // List every v23 addition here. Missing data must never claim a record.
+        let v23_additions = [
+            (
+                "create_in_flight.envelope.issued_names",
+                matches!(
+                    pending.issued_names(),
+                    crate::provider::IssuedNames::NotRecorded
+                ),
+            ),
+            (
+                "create_outcome_unknown.issued_names",
+                matches!(
+                    unknown.issued_names(),
+                    crate::provider::IssuedNames::NotRecorded
+                ),
+            ),
+        ];
+        for (addition, not_recorded) in v23_additions {
+            assert!(
+                not_recorded,
+                "{addition} must remain not recorded: {current:#}"
+            );
+        }
+        assert!(current["envelope"].get("issued_names").is_none());
+        assert!(unknown_current.get("issued_names").is_none());
+
+        let mut reencoded: serde_json::Value = serde_json::from_slice(fixture).unwrap();
+        reencoded["version"] = serde_json::json!(CURRENT_STATE_VERSION);
+        reencoded["resources"][0]["current"] = current;
+        reencoded["resources"][1]["current"] = unknown_current;
+        assert_eq!(reencoded["version"], 23);
+        let reloaded = decode_state_document(&serde_json::to_vec(&reencoded).unwrap()).unwrap();
+        assert_eq!(
+            serde_json::to_value(&reloaded.resources[0].current).unwrap(),
+            reencoded["resources"][0]["current"]
+        );
+        assert_eq!(
+            serde_json::to_value(&reloaded.resources[1].current).unwrap(),
+            reencoded["resources"][1]["current"]
+        );
+    }
+
+    #[test]
+    fn v23_recorded_issued_names_round_trip() {
+        let mut fixture: serde_json::Value = serde_json::from_slice(include_bytes!(
+            "../tests/fixtures/state_document/v22_pending_prefix.json"
+        ))
+        .unwrap();
+        fixture["version"] = serde_json::json!(23);
+        let secret_name = "secret-prefix-issued12";
+        let hash = crate::resource::RedactedSecretHash::generate(secret_name.as_bytes());
+        for names in [
+            serde_json::json!({}),
+            serde_json::json!({"name": "a-issued12"}),
+            serde_json::json!({"name": {"$secret": hash.encoded_digest()}}),
+        ] {
+            fixture["resources"][0]["current"]["envelope"]["issued_names"] = names.clone();
+            fixture["resources"][1]["current"]["issued_names"] = names;
+            let document = decode_state_document(&serde_json::to_vec(&fixture).unwrap())
+                .expect("v23 issued names load");
+            let CurrentInstance::CreateInFlight { pending } = &document.resources[0].current else {
+                panic!("fixture must contain a pending create");
+            };
+            assert!(matches!(
+                pending.issued_names(),
+                crate::provider::IssuedNames::Recorded(_)
+            ));
+            let CurrentInstance::CreateOutcomeUnknown { unknown } = &document.resources[1].current
+            else {
+                panic!("fixture must contain an outcome-unknown create");
+            };
+            assert!(matches!(
+                unknown.issued_names(),
+                crate::provider::IssuedNames::Recorded(_)
+            ));
+            let current = serde_json::to_value(&document.resources[0].current).unwrap();
+            assert_eq!(current, fixture["resources"][0]["current"]);
+            assert!(!current.to_string().contains(secret_name));
+            let unknown_current = serde_json::to_value(&document.resources[1].current).unwrap();
+            assert_eq!(unknown_current, fixture["resources"][1]["current"]);
+            assert!(!unknown_current.to_string().contains(secret_name));
+        }
     }
 
     #[test]

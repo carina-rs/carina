@@ -2125,6 +2125,7 @@ impl DecodedPlanFile {
                         if planned_unknown_origins.get(&locked_id) != Some(unknown.started_at()) {
                             return Err(carina_core::plan::PlanError::create_outcome_unknown(
                                 locked_id,
+                                unknown.issued_names().clone(),
                             )
                             .into());
                         }
@@ -2213,6 +2214,7 @@ impl DecodedPlanFile {
                         ) => {
                             return Err(carina_core::plan::PlanError::create_outcome_unknown(
                                 unknown.id().clone(),
+                                unknown.issued_names().clone(),
                             )
                             .into());
                         }

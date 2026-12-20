@@ -984,8 +984,10 @@ mod tests {
     #[test]
     fn outcome_unknown_failure_uses_project_scoped_plan_recovery() {
         let effect = dummy_create_effect();
-        let recovery =
-            carina_core::plan::PlanError::create_outcome_unknown(effect.resource_id().clone());
+        let recovery = carina_core::plan::PlanError::create_outcome_unknown(
+            effect.resource_id().clone(),
+            carina_core::provider::IssuedNames::NotRecorded,
+        );
         let output = plain_failure_output_at(
             &effect,
             carina_core::executor::EffectFailureKind::message("guest call timed out"),

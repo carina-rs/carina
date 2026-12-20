@@ -2978,6 +2978,7 @@ fn test_reconcile_prefixed_names_reuses_state_name_when_prefix_matches() {
                 "bucket_name".to_string(),
                 PrefixStateValue::Known("my-app-existing1".to_string()),
             )]),
+            issued_names: crate::provider::IssuedNames::NotRecorded,
         })
     });
 
@@ -3013,6 +3014,7 @@ fn test_reconcile_prefixed_names_keeps_pending_when_prefix_changes() {
                 "bucket_name".to_string(),
                 PrefixStateValue::Known("old-prefix-existing1".to_string()),
             )]),
+            issued_names: crate::provider::IssuedNames::NotRecorded,
         })
     });
 
@@ -3020,6 +3022,51 @@ fn test_reconcile_prefixed_names_keeps_pending_when_prefix_changes() {
     assert!(matches!(resources[0].get_attr("bucket_name"),
         Some(Value::Deferred(DeferredValue::Unknown(ApplyTimeUnknown::PendingPrefixName(pending))))
             if pending.prefix() == "new-prefix-"));
+}
+
+#[test]
+fn test_reconcile_prefixed_names_issued_names() {
+    use crate::provider::{IssuedNames, PersistedAttributes};
+
+    let recorded = IssuedNames::Recorded(
+        PersistedAttributes::from_encoded([("name".to_string(), serde_json::json!("a-issued12"))])
+            .unwrap(),
+    );
+    for (issued_names, configured_prefix, expected) in [
+        (recorded.clone(), "a-", Some("a-issued12")),
+        (recorded, "b-", None),
+        (IssuedNames::NotRecorded, "a-", None),
+    ] {
+        let mut resource = Resource::with_provider("mock", "test.resource", "r", None);
+        resource
+            .prefixes
+            .insert("name".to_string(), configured_prefix.to_string());
+        resource.set_attr(
+            "name".to_string(),
+            Value::Deferred(DeferredValue::Unknown(ApplyTimeUnknown::PendingPrefixName(
+                crate::resource::PendingPrefixName::new(configured_prefix.into()),
+            ))),
+        );
+        let mut resources = vec![resource];
+        reconcile_prefixed_names(&mut resources, &|_, _, _| {
+            Some(PrefixStateInfo {
+                prefixes: BTreeMap::from([("name".to_string(), "a-".to_string())]),
+                attribute_values: BTreeMap::new(),
+                issued_names: issued_names.clone(),
+            })
+        });
+        if let Some(expected) = expected {
+            crate::assert_differ_eq!(
+                resources[0].get_attr("name"),
+                Some(&concrete_string(expected))
+            );
+        } else {
+            assert!(matches!(resources[0].get_attr("name"),
+                Some(Value::Deferred(DeferredValue::Unknown(ApplyTimeUnknown::PendingPrefixName(pending))))
+                if pending.prefix() == configured_prefix
+            ));
+        }
+    }
 }
 
 #[test]

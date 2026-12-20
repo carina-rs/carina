@@ -169,9 +169,30 @@ mod create_dispatch {
         impl std::future::Future<Output = Result<HostCreateOutcome, HostCreateFailure>> + 'a,
         crate::provider::CreateCallCancellationReceiver,
     ) {
-        let (attempt, cancellation) = crate::provider::CreateAttempt::new(permit.target().clone());
+        let (reporter, cancellation) = crate::provider::CreateCallCancellationReporter::channel();
         (
-            dispatch_create_with_attempt(provider, permit, attempt),
+            async move {
+                let write = permit.prepared_write();
+                let issued_names = crate::provider::IssuedNames::from_prepared_request_values(
+                    &write.create_writeback(),
+                    &write.request().resource().prefixes,
+                    &crate::provider::Sent::AllRequestAttributes,
+                )
+                .map_err(|_error| {
+                    HostCreateFailure::not_created_at_dispatch(
+                        crate::provider::HostError::internal(
+                            "could not encode the prepared create's issued names",
+                        )
+                        .for_resource(permit.target().clone()),
+                    )
+                })?;
+                let attempt = crate::provider::CreateAttempt::from_prepared_request(
+                    permit.target().clone(),
+                    issued_names,
+                    reporter,
+                );
+                dispatch_create_with_attempt(provider, permit, attempt).await
+            },
             cancellation,
         )
     }

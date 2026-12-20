@@ -31,7 +31,9 @@ use crate::differ::ObservationComparison;
 use crate::effect::ResolvedMove;
 use crate::name_override::NameOverride;
 use crate::parser::{SourceSpan, StateBlock, StateBlockAddress};
-use crate::provider::{ComparisonResolutionError, ProviderFactory, ResourceComparisonResolver};
+use crate::provider::{
+    ComparisonResolutionError, IssuedNames, ProviderFactory, ResourceComparisonResolver,
+};
 use crate::resource::{
     AnonymousIdentityModuleSource, ApplyTimeUnknown, BindingAddress, ConcreteValue, DataSource,
     DeferredValue, LegacyLoopAddress, LoopElementOrigin, PendingReRead, PlaceholderKind,
@@ -1904,6 +1906,8 @@ pub struct PrefixStateInfo {
     pub prefixes: std::collections::BTreeMap<String, String>,
     /// Attribute values available for prefix reconciliation.
     pub attribute_values: BTreeMap<String, PrefixStateValue>,
+    /// Prefix-generated names sent by an unfinished create, if recorded.
+    pub issued_names: IssuedNames,
 }
 
 /// Persisted prefix value, including the typed case where a completed create
@@ -1938,6 +1942,15 @@ pub fn reconcile_prefixed_names(
             None => continue,
         };
 
+        let issued_values = match &state_info.issued_names {
+            IssuedNames::NotRecorded => BTreeMap::new(),
+            IssuedNames::Recorded(names) => names
+                .plain_string_values()
+                .into_iter()
+                .map(|(attribute, name)| (attribute, PrefixStateValue::Known(name)))
+                .collect(),
+        };
+
         let updates: Vec<_> = resource
             .prefixes
             .iter()
@@ -1945,19 +1958,23 @@ pub fn reconcile_prefixed_names(
                 if let Some(state_prefix) = state_info.prefixes.get(attr_name)
                     && state_prefix == prefix
                 {
-                    state_info.attribute_values.get(attr_name).map(|value| {
-                        let value = match value {
-                            PrefixStateValue::Known(name) => {
-                                Value::Concrete(ConcreteValue::String(name.clone().into()))
-                            }
-                            PrefixStateValue::PendingReRead(pending) => {
-                                Value::Deferred(DeferredValue::Unknown(
-                                    ApplyTimeUnknown::PendingReRead(pending.clone()),
-                                ))
-                            }
-                        };
-                        (attr_name.clone(), value)
-                    })
+                    state_info
+                        .attribute_values
+                        .get(attr_name)
+                        .or_else(|| issued_values.get(attr_name))
+                        .map(|value| {
+                            let value = match value {
+                                PrefixStateValue::Known(name) => {
+                                    Value::Concrete(ConcreteValue::String(name.clone().into()))
+                                }
+                                PrefixStateValue::PendingReRead(pending) => {
+                                    Value::Deferred(DeferredValue::Unknown(
+                                        ApplyTimeUnknown::PendingReRead(pending.clone()),
+                                    ))
+                                }
+                            };
+                            (attr_name.clone(), value)
+                        })
                 } else {
                     None
                 }

@@ -739,8 +739,8 @@ fn create_outcome_unknown_row_round_trips_without_identifier_or_token() {
     );
     assert_eq!(row.deposed.len(), 1);
 
-    let encoded = serde_json::to_value(&state).expect("v22 state must serialize");
-    assert_eq!(encoded["version"], serde_json::json!(22));
+    let encoded = serde_json::to_value(&state).expect("current state must serialize");
+    assert_eq!(encoded["version"], serde_json::json!(23));
     assert_eq!(
         encoded["resources"][0]["current"],
         serde_json::json!({
@@ -754,6 +754,68 @@ fn create_outcome_unknown_row_round_trips_without_identifier_or_token() {
         serde_json::to_value(&state).unwrap(),
         serde_json::to_value(&reloaded).unwrap()
     );
+}
+
+#[test]
+fn create_outcome_unknown_row_retains_recorded_issued_names() {
+    let secret_name = PersistedValue::encode_desired_value(
+        &Value::Deferred(DeferredValue::Secret(
+            carina_core::resource::SecretPayload::from_observation(Value::Concrete(
+                ConcreteValue::String("secret-prefix-issued12".into()),
+            )),
+        )),
+        None,
+    )
+    .unwrap();
+    for issued_names in [
+        serde_json::json!({}),
+        serde_json::json!({"name": "a-804a0f92"}),
+        serde_json::json!({"name": secret_name}),
+    ] {
+        let document = serde_json::json!({
+            "version": StateFile::CURRENT_VERSION,
+            "exports_version": PublishedExports::CURRENT_VERSION,
+            "serial": 1,
+            "lineage": "issued-names-unknown-create",
+            "carina_version": "test",
+            "resources": [{
+                "resource_type": "test.resource",
+                "identity": "r",
+                "provider": "mock",
+                "current": {
+                    "kind": "create_outcome_unknown",
+                    "started_at": "2026-12-20T00:00:00Z",
+                    "issued_names": issued_names
+                },
+                "prefixes": {"name": "a-"}
+            }],
+            "exports": {}
+        });
+        let state = load_state(&document.to_string()).unwrap();
+        let resource = Resource::with_provider("mock", "test.resource", "r", None);
+        let Current::CreateOutcomeUnknown(unknown) = state.build_state_for_resource(&resource.id)
+        else {
+            panic!("loaded row must retain the unknown create outcome");
+        };
+        assert!(matches!(
+            unknown.issued_names(),
+            carina_core::provider::IssuedNames::Recorded(_)
+        ));
+        let resolved = resolved(&resource);
+        let row = ResourceState::from_unknown_create_outcome(
+            &resolved,
+            &unknown,
+            Some(&state.resources()[0]),
+            None,
+            &exact_comparison_context(),
+        );
+        let current = serde_json::to_value(row.current()).unwrap();
+        assert_eq!(current, document["resources"][0]["current"]);
+        let encoded = serde_json::to_value(&state).unwrap();
+        assert_eq!(encoded["resources"][0]["current"], current);
+        let reloaded = load_state(&encoded.to_string()).unwrap();
+        assert_eq!(serde_json::to_value(&reloaded).unwrap(), encoded);
+    }
 }
 
 #[test]
@@ -1348,7 +1410,7 @@ fn test_state_file_new() {
         serde_json::to_value(&state).unwrap()["version"],
         StateFile::CURRENT_VERSION
     );
-    assert_eq!(StateFile::CURRENT_VERSION, 22);
+    assert_eq!(StateFile::CURRENT_VERSION, 23);
     assert_eq!(state.serial, 0);
     assert!(!state.lineage.is_empty());
     assert!(state.resources.is_empty());
@@ -1382,7 +1444,7 @@ fn v21_nested_whole_values_convert_to_leaf_and_resource_rooted_pending_removals(
     document["resources"] = serde_json::json!([row]);
     let converted = load_state(&document.to_string()).expect("v21 converts on read");
     let encoded = serde_json::to_value(&converted).unwrap();
-    assert_eq!(encoded["version"], 22);
+    assert_eq!(encoded["version"], 23);
     assert_eq!(
         encoded["resources"][0]["explicit"],
         serde_json::json!({
@@ -1437,7 +1499,7 @@ fn v22_authored_fields_and_pending_removals_round_trip_independently() {
     ));
     state.upsert_resource(row.clone()).unwrap();
     let encoded = serde_json::to_value(&state).unwrap();
-    assert_eq!(encoded["version"], 22);
+    assert_eq!(encoded["version"], 23);
     assert_eq!(
         encoded["resources"][0]["pending_removals"],
         serde_json::json!([["rules", "description"]])
@@ -1472,7 +1534,7 @@ fn v22_authored_fields_and_pending_removals_round_trip_independently() {
 fn current_state_round_trip_keeps_user_and_provider_marker_strings_plain() {
     use carina_core::resource::{Resource, State as ProviderState};
 
-    assert_eq!(StateFile::CURRENT_VERSION, 22);
+    assert_eq!(StateFile::CURRENT_VERSION, 23);
     let marker = valid_legacy_marker_shaped_string("state-marker-collision");
     let plain = Value::Concrete(ConcreteValue::String(marker.clone().into()));
     let resource = Resource::with_provider("mock", "test.Resource", "main", None)
@@ -5880,8 +5942,8 @@ fn v22_state_round_trips_enum_and_dollar_keys_in_current_and_deposed_attributes(
     });
 
     let state = load_state(&json.to_string()).expect("v22 attribute trees load");
-    let serialized = serde_json::to_value(&state).expect("v22 state serializes");
-    assert_eq!(serialized["version"], 22);
+    let serialized = serde_json::to_value(&state).expect("v22 state serializes as v23");
+    assert_eq!(serialized["version"], 23);
     assert_eq!(
         serialized["resources"][0]["current"]["attributes"]["tree"],
         encoded_tree
@@ -5890,7 +5952,7 @@ fn v22_state_round_trips_enum_and_dollar_keys_in_current_and_deposed_attributes(
         serialized["resources"][0]["deposed"][0]["attributes"]["tree"],
         encoded_tree
     );
-    let reloaded = load_state(&serialized.to_string()).expect("serialized v22 state reloads");
+    let reloaded = load_state(&serialized.to_string()).expect("serialized v23 state reloads");
     for state in [&state, &reloaded] {
         let row = &state.resources()[0];
         for attributes in [
@@ -5902,7 +5964,7 @@ fn v22_state_round_trips_enum_and_dollar_keys_in_current_and_deposed_attributes(
         }
     }
     assert_eq!(
-        serde_json::to_value(&reloaded).expect("reloaded v22 state serializes"),
+        serde_json::to_value(&reloaded).expect("reloaded v23 state serializes"),
         serialized
     );
 }

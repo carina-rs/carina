@@ -20,7 +20,7 @@ use crate::effect::{
 };
 use crate::hint::ProjectCommand;
 use crate::module_resolver::ModuleConstraintDiagnostic;
-use crate::provider::{AppliedIdentifier, Timestamp};
+use crate::provider::{AppliedIdentifier, IssuedNames, Timestamp};
 use crate::replacement::{CheckedReplacement, ReplacementInputs, ReplacementScheduling};
 use crate::resolved_graph::WaitSchedulerId;
 #[cfg(test)]
@@ -49,7 +49,7 @@ const SCHEMA_DEFAULT_PREVENT_DESTROY_OPT_OUT: &str =
 ///     "ec2.Vpc",
 ///     "main",
 ///     None,
-/// ));
+/// ), carina_core::provider::IssuedNames::NotRecorded);
 /// let _ = error.to_string();
 /// ```
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -177,6 +177,11 @@ pub enum PlanErrorKind {
     /// an identifier nor a continuation that could classify its outcome.
     CreateOutcomeUnknown {
         resource: ResourceId,
+        #[serde(
+            default = "crate::provider::issued_names_not_recorded",
+            skip_serializing_if = "IssuedNames::is_not_recorded"
+        )]
+        issued_names: IssuedNames,
     },
     /// Desired provider routing no longer matches the route that issued the
     /// persisted create.
@@ -286,11 +291,12 @@ impl PlanError {
         )
     }
 
-    pub fn create_outcome_unknown(resource_id: ResourceId) -> Self {
+    pub fn create_outcome_unknown(resource_id: ResourceId, issued_names: IssuedNames) -> Self {
         Self::new(
             resource_id.clone(),
             PlanErrorKind::CreateOutcomeUnknown {
                 resource: resource_id,
+                issued_names,
             },
         )
     }
@@ -468,14 +474,25 @@ impl PlanErrorKind {
             Self::DestroyCreateInFlight => f.write_str(
                 "saved state contains a create still in progress; run apply first to resume it before destroying",
             ),
-            Self::CreateOutcomeUnknown { resource } => {
+            Self::CreateOutcomeUnknown { resource, issued_names } => {
                 let address = create_outcome_unknown_address(resource);
                 let absent =
                     create_outcome_unknown_absent_resolution().hint(resource, project_dir);
-                write!(
-                    f,
-                    "the create may have reached the cloud, but its outcome is unknown; if it exists: import {{ to = {address} id = \"…\" }}; if it doesn't: {absent}"
-                )
+                f.write_str("the create may have reached the cloud, but its outcome is unknown")?;
+                if let IssuedNames::Recorded(names) = issued_names {
+                    for key in names.keys() {
+                        let Some(value) = names.get(key) else { continue };
+                        let rendered = match &value {
+                            Value::Concrete(crate::resource::ConcreteValue::String(value)) => format!(
+                                "\"{}\"",
+                                crate::parser::display_double_quoted_literal_part(value.expose_plaintext()),
+                            ),
+                            _ => crate::value::render_value(&value).to_string(),
+                        };
+                        write!(f, "; sent {} = {rendered}", crate::value::RenderedKey::from_raw(key))?;
+                    }
+                }
+                write!(f, "; if it exists: import {{ to = {address} id = \"…\" }}; if it doesn't: {absent}")
             }
             Self::ResumeCreateRoutingMismatch { persisted } => {
                 let route = persisted.provider_instance.as_deref().unwrap_or("default");
@@ -2890,7 +2907,7 @@ mod tests {
             "main-vpc",
             Some("management".to_string()),
         );
-        let error = PlanError::create_outcome_unknown(resource);
+        let error = PlanError::create_outcome_unknown(resource, IssuedNames::NotRecorded);
         let rendered = error.display_with_project_dir(Path::new(".")).to_string();
 
         assert_eq!(
@@ -2911,6 +2928,50 @@ mod tests {
     }
 
     #[test]
+    fn create_outcome_unknown_hint_renders_issued_names_and_redacts_secret_hashes() {
+        use crate::provider::PersistedAttributes;
+
+        let resource = ResourceId::with_provider_identity("mock", "test.resource", "r", None);
+        let secret = "secret-prefix-issued12";
+        let hash = crate::resource::RedactedSecretHash::generate(secret.as_bytes());
+        for (issued_names, sent) in [
+            (IssuedNames::NotRecorded, ""),
+            (IssuedNames::Recorded(PersistedAttributes::default()), ""),
+            (
+                IssuedNames::Recorded(
+                    PersistedAttributes::from_encoded([(
+                        "name".to_string(),
+                        serde_json::json!("a-804a0f92"),
+                    )])
+                    .unwrap(),
+                ),
+                "; sent name = \"a-804a0f92\"",
+            ),
+            (
+                IssuedNames::Recorded(
+                    PersistedAttributes::from_encoded([(
+                        "name".to_string(),
+                        serde_json::json!({"$secret": hash.encoded_digest()}),
+                    )])
+                    .unwrap(),
+                ),
+                "; sent name = (secret)",
+            ),
+        ] {
+            let error = PlanError::create_outcome_unknown(resource.clone(), issued_names);
+            let rendered = error.display_with_project_dir(Path::new(".")).to_string();
+            assert_eq!(
+                rendered,
+                format!(
+                    "mock.test.resource.r: the create may have reached the cloud, but its outcome is unknown{sent}; if it exists: import {{ to = mock.test.resource \"r\" id = \"…\" }}; if it doesn't: carina state forget mock.test.resource r"
+                )
+            );
+            assert!(!rendered.contains(&hash.encoded_digest()));
+            assert!(!rendered.contains(secret));
+        }
+    }
+
+    #[test]
     fn create_outcome_unknown_forget_hint_keeps_the_project_dir() {
         let resource = ResourceId::with_provider_identity(
             "awscc",
@@ -2918,7 +2979,7 @@ mod tests {
             "main vpc",
             Some("management".to_string()),
         );
-        let error = PlanError::create_outcome_unknown(resource);
+        let error = PlanError::create_outcome_unknown(resource, IssuedNames::NotRecorded);
 
         assert!(
             error

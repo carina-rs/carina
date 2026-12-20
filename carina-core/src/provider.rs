@@ -3261,6 +3261,7 @@ impl<W> FreshPendingCreate<W> {
         &self,
         write_only: PersistedAttributes,
         secrets: PersistedAttributes,
+        issued_names: IssuedNames,
     ) -> InFlightCreate {
         InFlightCreate {
             id: self.id.clone(),
@@ -3269,6 +3270,7 @@ impl<W> FreshPendingCreate<W> {
                 self.identifier().cloned(),
                 write_only,
                 secrets,
+                issued_names,
             )),
             started_at: self.started_at.clone(),
             dependency_bindings: Default::default(),
@@ -3351,7 +3353,8 @@ impl PendingCreate {
     }
 
     /// Bind the state-file encoding of this continuation to the same route
-    /// that minted the pending witness.
+    /// that minted the pending witness, for legacy test fixtures only.
+    #[cfg(any(test, feature = "test-utils"))]
     pub fn persist(
         &self,
         write_only: PersistedAttributes,
@@ -3364,6 +3367,7 @@ impl PendingCreate {
                 self.identifier().cloned(),
                 write_only,
                 secrets,
+                IssuedNames::NotRecorded,
             )),
             started_at: self.started_at.clone(),
             dependency_bindings: Default::default(),
@@ -3436,6 +3440,52 @@ impl PollAttempt {
     }
 }
 
+/// Prefix-generated names sent by this create. A legacy missing record is
+/// distinct from a recorded empty set (no prefix-generated names were sent).
+/// Values use the same persisted encoding and secret protection as attributes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(untagged)]
+pub enum IssuedNames {
+    NotRecorded,
+    Recorded(PersistedAttributes),
+}
+
+impl IssuedNames {
+    /// Record prefix-generated values from the prepared request, restricted
+    /// to the attributes sent by this create. An empty set is still recorded.
+    pub fn from_prepared_request_values(
+        writeback: &PreparedCreateWriteback,
+        prefixes: &BTreeMap<String, String>,
+        sent: &Sent,
+    ) -> Result<Self, PersistedAttributesError> {
+        let sent = sent.names(writeback.sent_attributes().as_set());
+        let values = writeback
+            .attributes()
+            .values()
+            .iter()
+            .filter(|(key, _)| prefixes.contains_key(*key) && sent.contains(*key))
+            .map(|(key, value)| (key.clone(), value.clone()));
+        PersistedAttributes::from_typed_persisted_wire_values(values).map(Self::Recorded)
+    }
+
+    pub(crate) fn is_not_recorded(&self) -> bool {
+        matches!(self, Self::NotRecorded)
+    }
+}
+
+pub(crate) fn issued_names_not_recorded() -> IssuedNames {
+    IssuedNames::NotRecorded
+}
+
+impl<'de> Deserialize<'de> for IssuedNames {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let encoded = BTreeMap::<String, serde_json::Value>::deserialize(deserializer)?;
+        let names = PersistedAttributes::from_encoded(encoded)
+            .map_err(|error| serde::de::Error::custom(ProviderErrorSourceChain(&error)))?;
+        Ok(Self::Recorded(names))
+    }
+}
+
 /// Persisted continuation and sent-value encoding for an unfinished create.
 ///
 /// The provider's `poll_after_secs` hint is deliberately not persisted. The
@@ -3450,6 +3500,8 @@ pub struct PendingEnvelope {
     identifier: Option<AppliedIdentifier>,
     write_only: PersistedAttributes,
     secrets: PersistedAttributes,
+    #[serde(skip_serializing_if = "IssuedNames::is_not_recorded")]
+    issued_names: IssuedNames,
 }
 
 impl PendingEnvelope {
@@ -3458,12 +3510,14 @@ impl PendingEnvelope {
         identifier: Option<AppliedIdentifier>,
         write_only: PersistedAttributes,
         secrets: PersistedAttributes,
+        issued_names: IssuedNames,
     ) -> Self {
         Self {
             token,
             identifier,
             write_only,
             secrets,
+            issued_names,
         }
     }
 
@@ -3481,6 +3535,10 @@ impl PendingEnvelope {
 
     pub fn secrets(&self) -> &PersistedAttributes {
         &self.secrets
+    }
+
+    pub fn issued_names(&self) -> &IssuedNames {
+        &self.issued_names
     }
 
     fn with_pending_record(
@@ -3502,6 +3560,8 @@ struct EncodedPendingEnvelope {
     identifier: Option<AppliedIdentifier>,
     write_only: HashMap<String, serde_json::Value>,
     secrets: HashMap<String, serde_json::Value>,
+    #[serde(default = "issued_names_not_recorded")]
+    issued_names: IssuedNames,
 }
 
 #[derive(Deserialize)]
@@ -3513,6 +3573,8 @@ enum EncodedStateRowCurrent {
     },
     CreateOutcomeUnknown {
         started_at: Timestamp,
+        #[serde(default = "issued_names_not_recorded")]
+        issued_names: IssuedNames,
     },
     #[serde(other)]
     Other,
@@ -3961,7 +4023,11 @@ impl StateRowUnknownCreateOutcome {
 impl<'de> Deserialize<'de> for StateRowUnknownCreateOutcome {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let row = EncodedStateRowWithCurrent::deserialize(deserializer)?;
-        let EncodedStateRowCurrent::CreateOutcomeUnknown { started_at } = row.current else {
+        let EncodedStateRowCurrent::CreateOutcomeUnknown {
+            started_at,
+            issued_names,
+        } = row.current
+        else {
             return Err(serde::de::Error::custom(
                 "state row does not contain an outcome-unknown create",
             ));
@@ -3972,7 +4038,11 @@ impl<'de> Deserialize<'de> for StateRowUnknownCreateOutcome {
             row.identity,
             row.directives.provider_instance,
         );
-        Ok(Self(UnknownCreateOutcome::new(id, started_at)))
+        Ok(Self(UnknownCreateOutcome::new(
+            id,
+            started_at,
+            issued_names,
+        )))
     }
 }
 
@@ -4005,6 +4075,7 @@ impl<'de> Deserialize<'de> for StateRowInFlightCreate {
                 envelope.identifier,
                 write_only,
                 secrets,
+                envelope.issued_names,
             )),
             started_at,
             dependency_bindings: Default::default(),
@@ -4100,6 +4171,15 @@ impl<W> InFlightCreate<W> {
         match &self.pending {
             PendingRecord::Fresh(pending) => pending.token(),
             PendingRecord::Persisted(envelope) => envelope.token(),
+        }
+    }
+
+    /// Names recorded when this continuation was persisted. Fresh provider
+    /// records have not crossed that persistence boundary yet.
+    pub fn issued_names(&self) -> &IssuedNames {
+        match &self.pending {
+            PendingRecord::Fresh(_) => &IssuedNames::NotRecorded,
+            PendingRecord::Persisted(envelope) => envelope.issued_names(),
         }
     }
 
@@ -4378,12 +4458,13 @@ impl Drop for PendingCallEgress {
     }
 }
 
-/// Address and start time retained when a create may have reached the cloud
-/// but returned no identifier or continuation.
+/// Address, start time, and sent names retained when a create may have reached
+/// the cloud but returned no identifier or continuation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnknownCreateOutcome {
     id: ResourceId,
     started_at: Timestamp,
+    issued_names: IssuedNames,
     // Host-owned destroy metadata; the containing state row persists it.
     pub(crate) dependency_bindings: Box<crate::resource::PersistedDestroyDependencies>,
 }
@@ -4393,20 +4474,24 @@ impl Serialize for UnknownCreateOutcome {
         #[derive(Serialize)]
         struct Encoded<'a> {
             started_at: &'a Timestamp,
+            #[serde(skip_serializing_if = "IssuedNames::is_not_recorded")]
+            issued_names: &'a IssuedNames,
         }
 
         Encoded {
             started_at: &self.started_at,
+            issued_names: &self.issued_names,
         }
         .serialize(serializer)
     }
 }
 
 impl UnknownCreateOutcome {
-    fn new(id: ResourceId, started_at: Timestamp) -> Self {
+    fn new(id: ResourceId, started_at: Timestamp, issued_names: IssuedNames) -> Self {
         Self {
             id,
             started_at,
+            issued_names,
             dependency_bindings: Default::default(),
         }
     }
@@ -4419,14 +4504,25 @@ impl UnknownCreateOutcome {
         &self.started_at
     }
 
+    pub fn issued_names(&self) -> &IssuedNames {
+        &self.issued_names
+    }
+
     pub(crate) fn rebind_for_move(&mut self, id: ResourceId) {
         self.id = id;
     }
 }
 
 #[derive(Debug)]
-struct CreateCallCancellationReporter {
+pub(crate) struct CreateCallCancellationReporter {
     sender: mpsc::Sender<CancelledCreateReport>,
+}
+
+impl CreateCallCancellationReporter {
+    pub(crate) fn channel() -> (Self, CreateCallCancellationReceiver) {
+        let (sender, receiver) = mpsc::channel();
+        (Self { sender }, CreateCallCancellationReceiver { receiver })
+    }
 }
 
 /// The only two states a dropped started guest create can report.
@@ -4601,15 +4697,11 @@ impl GuestCallFailure {
 }
 
 fn report_cancelled_guest_create(attempt: CreateAttempt, may_have_dispatched: bool) {
-    let CreateAttempt {
-        id,
-        started_at,
-        cancellation,
-    } = attempt;
-    let report = if may_have_dispatched {
-        CancelledCreateReport::OutcomeUnknown(UnknownCreateOutcome::new(id, started_at))
+    let (report, cancellation) = if may_have_dispatched {
+        let (unknown, cancellation) = attempt.into_unknown_outcome();
+        (CancelledCreateReport::OutcomeUnknown(unknown), cancellation)
     } else {
-        CancelledCreateReport::NotCreated
+        (CancelledCreateReport::NotCreated, attempt.cancellation)
     };
     let _send_result = cancellation.sender.send(report);
 }
@@ -5194,19 +5286,34 @@ impl DeleteAttempt {
 pub struct CreateAttempt {
     id: ResourceId,
     started_at: Timestamp,
+    issued_names: IssuedNames,
     cancellation: CreateCallCancellationReporter,
 }
 
 impl CreateAttempt {
+    pub(crate) fn from_prepared_request(
+        id: ResourceId,
+        issued_names: IssuedNames,
+        cancellation: CreateCallCancellationReporter,
+    ) -> Self {
+        Self {
+            id,
+            started_at: Timestamp::now(),
+            issued_names,
+            cancellation,
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn new(id: ResourceId) -> (Self, CreateCallCancellationReceiver) {
-        let (sender, receiver) = mpsc::channel();
+        let (reporter, receiver) = CreateCallCancellationReporter::channel();
         (
-            Self {
+            Self::from_prepared_request(
                 id,
-                started_at: Timestamp::now(),
-                cancellation: CreateCallCancellationReporter { sender },
-            },
-            CreateCallCancellationReceiver { receiver },
+                IssuedNames::Recorded(PersistedAttributes::default()),
+                reporter,
+            ),
+            receiver,
         )
     }
 
@@ -5215,10 +5322,16 @@ impl CreateAttempt {
     }
 
     pub fn outcome_unknown(self, _sent: EgressSent, error: ProviderError) -> CreateFailure {
-        CreateFailure::from_kind(CreateFailureKind::OutcomeUnknown {
-            unknown: UnknownCreateOutcome::new(self.id, self.started_at),
-            error,
-        })
+        let (unknown, _cancellation) = self.into_unknown_outcome();
+        CreateFailure::from_kind(CreateFailureKind::OutcomeUnknown { unknown, error })
+    }
+
+    /// Both failed and cancelled calls retain the same prepared sent names.
+    fn into_unknown_outcome(self) -> (UnknownCreateOutcome, CreateCallCancellationReporter) {
+        (
+            UnknownCreateOutcome::new(self.id, self.started_at, self.issued_names),
+            self.cancellation,
+        )
     }
 
     pub fn start_guest_call(self) -> StartedGuestCreateCall {

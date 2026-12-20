@@ -3481,6 +3481,114 @@ async fn create_not_created_skips_dependents_and_writes_nothing() {
     assert!(!result.applied_states.contains_key(&dependent_id));
 }
 
+fn prepared_prefixed_create_for_unknown_outcome() -> (crate::replacement::CreatePermit, String) {
+    let mut resource = make_resource("unknown", &[]);
+    resource.prefixes.insert("name".into(), "a-".into());
+    resource.prefixes.insert("unsent_name".into(), "b-".into());
+    resource.set_attr(
+        "name",
+        Value::Deferred(DeferredValue::Unknown(ApplyTimeUnknown::PendingPrefixName(
+            crate::resource::PendingPrefixName::new("a-".into()),
+        ))),
+    );
+    resource.set_attr(
+        "sibling",
+        Value::Concrete(ConcreteValue::String("secret sibling".into())).into_secret(),
+    );
+    let permit = crate::test_utils::prepared_write::create_permit(&resource);
+    let Some(Value::Concrete(ConcreteValue::String(name))) = permit
+        .prepared_write()
+        .request()
+        .resource()
+        .get_attr("name")
+    else {
+        panic!("preparation must materialize the pending prefix name");
+    };
+    let name = name.expose_plaintext().to_string();
+    assert!(name.starts_with("a-") && name.len() == 10, "{name}");
+    (permit, name)
+}
+
+#[tokio::test]
+async fn create_dispatch_outcome_unknown_records_prepared_issued_names() {
+    let provider = MockProvider::new();
+    provider.push_classified_create(ClassifiedCreateFixture::OutcomeUnknown);
+    let (permit, sent_name) = prepared_prefixed_create_for_unknown_outcome();
+    let id = permit.target().clone();
+    let boundary = crate::provider::ProviderBoundary::fixture(&provider);
+    let (create, cancellation) = dispatch_create(&boundary, permit);
+
+    let failure = create
+        .await
+        .expect_err("fixture returns an unknown create outcome");
+    let crate::provider::HostCreateFailureKind::OutcomeUnknown { unknown, .. } =
+        failure.into_kind()
+    else {
+        panic!("dispatch must preserve the outcome-unknown classification");
+    };
+    assert_eq!(unknown.id(), &id);
+    let crate::provider::IssuedNames::Recorded(names) = unknown.issued_names() else {
+        panic!("a prepared request must record its sent names");
+    };
+    assert_eq!(
+        names.plain_string_values(),
+        BTreeMap::from([("name".into(), sent_name.clone())])
+    );
+    let current = serde_json::to_value(
+        crate::state_document::CurrentInstance::CreateOutcomeUnknown { unknown },
+    )
+    .unwrap();
+    assert_eq!(
+        current["issued_names"],
+        serde_json::json!({"name": sent_name})
+    );
+    assert!(current.get("envelope").is_none());
+    assert!(cancellation.drain().is_empty());
+    let requests = provider.create_resources.lock().unwrap();
+    assert!(
+        matches!(requests[0].get_attr("name"), Some(Value::Concrete(ConcreteValue::String(name))) if name.expose_plaintext() == sent_name)
+    );
+}
+
+#[tokio::test]
+async fn cancelled_create_outcome_unknown_records_prepared_issued_names() {
+    let provider = DelayedCountingProvider::new(std::time::Duration::from_secs(60))
+        .with_guest_egress("unknown");
+    let (permit, sent_name) = prepared_prefixed_create_for_unknown_outcome();
+    let id = permit.target().clone();
+    let boundary = crate::provider::ProviderBoundary::fixture(&provider);
+    let (create, cancellation) = dispatch_create(&boundary, permit);
+    let mut create = Box::pin(create);
+    assert!(futures::poll!(create.as_mut()).is_pending());
+    drop(create);
+
+    let reports = cancellation.drain();
+    let [crate::provider::CancelledCreateReport::OutcomeUnknown(unknown)] = reports.as_slice()
+    else {
+        panic!("a cancelled call after egress must report one unknown create outcome");
+    };
+    assert_eq!(unknown.id(), &id);
+    let crate::provider::IssuedNames::Recorded(names) = unknown.issued_names() else {
+        panic!("a cancelled prepared request must record its sent names");
+    };
+    assert_eq!(
+        names.plain_string_values(),
+        BTreeMap::from([("name".into(), sent_name.clone())])
+    );
+    let current = serde_json::to_value(
+        crate::state_document::CurrentInstance::CreateOutcomeUnknown {
+            unknown: unknown.clone(),
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        current["issued_names"],
+        serde_json::json!({"name": sent_name})
+    );
+    assert!(current.get("envelope").is_none());
+    assert_eq!(provider.started_names(), ["unknown"]);
+}
+
 #[tokio::test]
 async fn create_before_destroy_outcome_unknown_records_replacement_create_state() {
     let provider = MockProvider::new();

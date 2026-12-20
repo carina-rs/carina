@@ -77,8 +77,9 @@ pub(crate) use release_witness::{ReleaseWitness, write_resource_state};
 
 use carina_core::effect::{AddressedMoves, ResolvedExplicitMove, ResolvedMovePairs};
 use carina_core::paths::ResolvedPath;
-use carina_core::provider::{MetadataComparisonResolver, ResourceComparisonResolver};
+use carina_core::provider::{IssuedNames, MetadataComparisonResolver, ResourceComparisonResolver};
 use carina_core::resource::PersistedDirectives;
+use carina_core::state_document::CurrentInstance;
 use carina_core::validation::admission::configuration::provider::{
     construction as prepare_provider_construction, empty_construction,
 };
@@ -4193,17 +4194,25 @@ pub(crate) fn reconcile_canonical_prefixed_names<E>(
 
 /// Build the one prefix-reconciliation view used before and after refresh.
 ///
-/// `current == None` means no refresh has run yet, so both persisted values
-/// and its pending re-read marker are authoritative. Once a refreshed state
-/// is supplied, its concrete strings and marker take precedence; persisted
-/// concrete strings remain only as the read-omission/out-of-band-deletion
+/// `current == None` means no attribute-bearing refresh is available, so
+/// persisted values, issued names, and pending re-read markers are authoritative.
+/// Once a refreshed state is supplied, its concrete strings and marker take
+/// precedence; persisted concrete strings remain only as the read-omission/out-of-band-deletion
 /// fallback, and a persisted marker is deliberately ignored.
 fn prefix_state_info(
     persisted: &ResourceState,
     current: Option<&State>,
 ) -> Option<PrefixStateInfo> {
-    let persisted_attributes = persisted.persisted_attributes()?;
-    let persisted_values = persisted_attributes.plain_string_values();
+    let (persisted_values, issued_names) = match persisted.current() {
+        CurrentInstance::Applied { attributes, .. }
+        | CurrentInstance::MissingIdentifier { attributes, .. } => {
+            (attributes.plain_string_values(), IssuedNames::NotRecorded)
+        }
+        CurrentInstance::CreateInFlight { pending } => {
+            (BTreeMap::new(), pending.issued_names().clone())
+        }
+        CurrentInstance::None | CurrentInstance::CreateOutcomeUnknown { .. } => return None,
+    };
     let mut attribute_values = BTreeMap::new();
 
     if let Some(current) = current {
@@ -4250,6 +4259,7 @@ fn prefix_state_info(
     Some(PrefixStateInfo {
         prefixes: persisted.prefixes.clone(),
         attribute_values,
+        issued_names,
     })
 }
 
@@ -4307,13 +4317,13 @@ fn refreshed_prefix_state_info(
                     identity,
                 )?;
                 let current_state = match managed_current.get(&resource.id)? {
-                    Current::Absent(state) => state.state(),
-                    Current::Present(present) => present.state(),
-                    Current::CreateInFlight(_pending) => return None,
+                    Current::Absent(state) => Some(state.state()),
+                    Current::Present(present) => Some(present.state()),
+                    Current::CreateInFlight(_pending) => None,
                     Current::CreateOutcomeUnknown(_unknown) => return None,
-                    Current::MissingIdentifier(state) => state.state(),
+                    Current::MissingIdentifier(state) => Some(state.state()),
                 };
-                let state_info = prefix_state_info(persisted, Some(current_state))?;
+                let state_info = prefix_state_info(persisted, current_state)?;
                 Some((
                     prefix_state_key(&resource.id.provider, &resource.id.resource_type, identity),
                     state_info,
