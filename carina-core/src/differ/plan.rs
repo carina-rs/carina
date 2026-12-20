@@ -837,7 +837,7 @@ impl KeptAttributeChanges {
 }
 
 /// Keep the complete change inventory or reject a previously authored removal.
-/// An independently required replacement can omit these optional inputs.
+/// Non-removable inputs can be omitted when another change requires replacement.
 pub(super) fn check_attribute_removals<S, D>(
     to: &Resource<S, crate::resource::NoPlaceholder, crate::resource::AbsoluteBindingAddress, D>,
     changed_attributes: Vec<String>,
@@ -845,24 +845,25 @@ pub(super) fn check_attribute_removals<S, D>(
     schema: &ResourceSchema,
     context: &PlanningComparison<'_>,
 ) -> Result<KeptAttributeChanges, crate::plan::AttributeRemovalError> {
-    // Removing the create-only input must not itself authorize replacement.
-    // Preserve the existing nested create-only comparison for authored inputs.
+    let removable = schema.removable_attributes();
+    // Removable create-only omissions retain their replacement semantics.
+    // Non-removable omissions require replacement for another change.
     let changed_create_only = ChangedCreateOnly::new(
         find_changed_create_only_for_resource(&changed_attributes, to, views, schema, context)
             .into_iter()
-            .filter(|attribute| to.attributes.contains_key(attribute))
+            .filter(|attribute| {
+                to.attributes.contains_key(attribute) || removable.contains(&attribute.as_str())
+            })
             .collect(),
     );
     if changed_create_only.is_none() {
-        let removable = schema.removable_attributes();
         let create_only = schema.create_only_attributes();
         let rejected = changed_attributes
             .iter()
             .filter(|attribute| {
                 !to.attributes.contains_key(*attribute)
                     && views.was_previously_authored(attribute)
-                    && (create_only.contains(&attribute.as_str())
-                        || !removable.contains(&attribute.as_str()))
+                    && !removable.contains(&attribute.as_str())
             })
             .min();
         if let Some(attribute) = rejected {

@@ -4470,27 +4470,45 @@ fn create_plan_rejects_authored_create_only_removal() {
 }
 
 #[test]
-fn create_plan_rejects_create_only_removal_declared_removable() {
-    let mut fixture = AttributeRemovalFixture::new("replacement_key", true, false, false);
-    fixture.schemas.insert(
-        "mock",
-        PatternResourceSchema::new("test.resource")
-            .attribute(
-                PatternAttributeSchema::required("name", PatternAttributeType::string())
-                    .create_only()
-                    .build(),
-            )
-            .attribute(
-                PatternAttributeSchema::optional("replacement_key", PatternAttributeType::string())
+fn create_plan_replaces_create_only_removal_declared_removable() {
+    for replace in [false, true] {
+        let mut fixture = AttributeRemovalFixture::new("replacement_key", true, replace, false);
+        fixture.schemas.insert(
+            "mock",
+            PatternResourceSchema::new("test.resource")
+                .attribute(
+                    PatternAttributeSchema::required("name", PatternAttributeType::string())
+                        .create_only()
+                        .build(),
+                )
+                .attribute(
+                    PatternAttributeSchema::optional(
+                        "replacement_key",
+                        PatternAttributeType::string(),
+                    )
                     .create_only()
                     .removable()
                     .build(),
-            )
-            .validate()
-            .unwrap(),
-    );
-    assert_rejected_attribute_removal(&fixture.plan(), "replacement_key", true);
-    assert!(fixture.stability().is_err());
+                )
+                .validate()
+                .unwrap(),
+        );
+        let plan = fixture.plan();
+        assert!(!plan.has_errors(), "expected a replacement, got {plan:?}");
+        assert_eq!(plan.replace_display.len(), 1, "{plan:?}");
+        assert_eq!(plan.effects().len(), 2, "{plan:?}");
+        let forcing = &plan.replace_display[0].changed_create_only;
+        assert!(forcing.contains("replacement_key"), "{forcing:?}");
+        assert_eq!(forcing.contains("name"), replace, "{forcing:?}");
+        assert_eq!(forcing.len(), if replace { 2 } else { 1 }, "{forcing:?}");
+        assert_eq!(
+            fixture
+                .stability()
+                .expect("removable omission must plan")
+                .get(&fixture.desired.id),
+            Some(&ManagedBindingStability::Unavailable),
+        );
+    }
 }
 
 #[test]

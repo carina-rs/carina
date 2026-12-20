@@ -40,7 +40,6 @@
       "binding": "beta",
       "current": {
         "attributes": {
-          "external_name": "old",
           "legacy_token": "tok"
         },
         "identifier": "widget-beta-live",
@@ -57,9 +56,6 @@
       },
       "explicit": {
         "children": {
-          "external_name": {
-            "kind": "leaf"
-          },
           "legacy_token": {
             "kind": "leaf"
           }

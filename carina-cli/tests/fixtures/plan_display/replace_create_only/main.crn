@@ -4,10 +4,7 @@ let alpha = test.test.Widget {
   external_name = "new"
 }
 
-// Another change requires replacement, so legacy_token may be omitted.
-let beta = test.test.Widget {
-  external_name = "new"
-}
+let beta = test.test.Widget {}
 
 exports {
   alpha_name = alpha.external_name
