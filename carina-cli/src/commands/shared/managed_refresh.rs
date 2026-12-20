@@ -3,12 +3,12 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write;
-use std::time::Duration;
 
 use carina_core::differ::Orphans;
 use carina_core::effect::Effect;
+use carina_core::managed_read::read_managed_resource;
 use carina_core::planning_state::{StateOnlyEffect, StatePlanEdits};
-use carina_core::provider::{HostError, HostProvider, ReadOutcome, ReadRequest};
+use carina_core::provider::{HostError, HostProvider};
 use carina_core::resource::{
     Current, Directives, ResolvedResource, ResolvedResourceId, ResourceId, SnapshotState,
 };
@@ -53,62 +53,31 @@ impl<T> ManagedRefreshRead<T> {
     }
 }
 
-#[derive(Clone, Copy)]
-pub(crate) enum ManagedReadPolicy {
-    Direct,
-    Retry,
-}
-
-/// Preserve direct-read error handling and the retry path's canonical
-/// not-found normalization. Only this provider-read boundary mints evidence.
+/// Bind the shared live-read classification to a persisted current instance.
+/// Only this boundary mints retirement evidence; deposed reads use the core
+/// reader directly and cannot mint current-instance evidence.
 pub(crate) async fn read_managed_observation(
     provider: &dyn HostProvider,
     target: &RefreshTarget,
     state_file: Option<&StateFile>,
-    policy: ManagedReadPolicy,
 ) -> Result<ManagedRefreshRead, HostError> {
-    let max_retries = match policy {
-        ManagedReadPolicy::Direct => 0,
-        ManagedReadPolicy::Retry => 3,
+    let observation = read_managed_resource(provider, target.id(), target.identifier()).await?;
+    let not_found = if observation.is_absent() {
+        state_file
+            .and_then(|state| state.find_resource_for_id(target.id()))
+            .filter(|row| row.identifier() == Some(target.identifier()))
+            .map(|row| ConfirmedNotFound {
+                target: target.clone(),
+                current: serde_json::to_value(row.current())
+                    .expect("persisted current instance serializes"),
+            })
+    } else {
+        None
     };
-    for attempt in 0..=max_retries {
-        let outcome = match provider
-            .read(target.id(), target.identifier(), ReadRequest)
-            .await
-        {
-            Ok(outcome) => outcome,
-            Err(HostError::NotFound(_)) if matches!(policy, ManagedReadPolicy::Retry) => {
-                ReadOutcome::not_found(target.id().clone())
-            }
-            Err(error) if attempt < max_retries && error.is_transient() => {
-                let delay = Duration::from_secs(1 << attempt);
-                eprintln!(
-                    "  Transient error reading {}, retrying in {}s...",
-                    target.id(),
-                    delay.as_secs()
-                );
-                tokio::time::sleep(delay).await;
-                continue;
-            }
-            Err(error) => return Err(error),
-        };
-        let not_found = match &outcome {
-            ReadOutcome::NotFound { .. } => state_file
-                .and_then(|state| state.find_resource_for_id(target.id()))
-                .filter(|row| row.identifier() == Some(target.identifier()))
-                .map(|row| ConfirmedNotFound {
-                    target: target.clone(),
-                    current: serde_json::to_value(row.current())
-                        .expect("persisted current instance serializes"),
-                }),
-            ReadOutcome::Found { .. } => None,
-        };
-        return Ok(ManagedRefreshRead {
-            value: outcome.into_state(),
-            not_found,
-        });
-    }
-    unreachable!()
+    Ok(ManagedRefreshRead {
+        value: observation.into_state(),
+        not_found,
+    })
 }
 
 /// Retire exactly the current instance observed missing, preserving deposed
@@ -535,12 +504,63 @@ mod tests {
     async fn missing_read_without_persisted_row_cannot_mint_evidence() {
         let state = state();
         let provider = provider(MockBehavior::default());
-        let read =
-            read_managed_observation(&provider, &target(&state), None, ManagedReadPolicy::Retry)
-                .await
-                .unwrap();
+        let read = read_managed_observation(&provider, &target(&state), None)
+            .await
+            .unwrap();
         assert!(!read.value.exists);
         assert!(read.not_found.is_none());
+    }
+
+    #[tokio::test]
+    async fn both_not_found_answers_mint_evidence_only_for_matching_current_instances() {
+        for behavior in [
+            MockBehavior::default(),
+            MockBehavior {
+                read_not_found_error_for: Some(carina_provider_mock::ResourceSelector::Any),
+                ..MockBehavior::default()
+            },
+        ] {
+            let state = state();
+            let target = target(&state);
+            let provider = provider(behavior);
+            let read = read_managed_observation(&provider, &target, Some(&state))
+                .await
+                .unwrap();
+            assert!(!read.value.exists);
+            assert!(read.not_found.is_some());
+            for (identifier, route) in [("other-id", None), ("r-id", Some("other"))] {
+                let mut different = StateFile::new();
+                let mut row =
+                    ResourceState::try_applied("test.resource", "r", "mock", identifier).unwrap();
+                row.directives.provider_instance = route.map(str::to_owned);
+                different.upsert_resource(row).unwrap();
+                let read = read_managed_observation(&provider, &target, Some(&different))
+                    .await
+                    .unwrap();
+                assert!(!read.value.exists);
+                assert!(read.not_found.is_none());
+            }
+            for persisted in [None, Some(&StateFile::new())] {
+                let read = read_managed_observation(&provider, &target, persisted)
+                    .await
+                    .unwrap();
+                assert!(!read.value.exists);
+                assert!(read.not_found.is_none());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_read_returns_no_retirement_evidence() {
+        let state = state();
+        let before = serde_json::to_value(&state).unwrap();
+        let provider = provider(MockBehavior {
+            read_fail_for: Some(carina_provider_mock::ResourceSelector::Any),
+            ..MockBehavior::default()
+        });
+        let result = read_managed_observation(&provider, &target(&state), Some(&state)).await;
+        assert!(matches!(result, Err(HostError::ApiError(_))));
+        assert_eq!(serde_json::to_value(&state).unwrap(), before);
     }
 
     #[test]
@@ -629,15 +649,10 @@ mod tests {
             row.directives.provider_instance = route.map(str::to_owned);
             state.upsert_resource(row).unwrap();
             missing.record(
-                read_managed_observation(
-                    &provider,
-                    &target(&state),
-                    Some(&state),
-                    ManagedReadPolicy::Retry,
-                )
-                .await
-                .unwrap()
-                .not_found,
+                read_managed_observation(&provider, &target(&state), Some(&state))
+                    .await
+                    .unwrap()
+                    .not_found,
             );
         }
         assert_eq!(
@@ -664,16 +679,11 @@ mod tests {
     async fn missing_retirement_rejects_a_replacement_or_changed_route() {
         let state = state();
         let provider = provider(MockBehavior::default());
-        let evidence = read_managed_observation(
-            &provider,
-            &target(&state),
-            Some(&state),
-            ManagedReadPolicy::Retry,
-        )
-        .await
-        .unwrap()
-        .not_found
-        .unwrap();
+        let evidence = read_managed_observation(&provider, &target(&state), Some(&state))
+            .await
+            .unwrap()
+            .not_found
+            .unwrap();
         for (identifier, route) in [("replacement-id", None), ("r-id", Some("alias".to_owned()))] {
             let mut next = StateFile::new();
             let mut row =
@@ -746,15 +756,10 @@ mod tests {
         let provider = provider(MockBehavior::default());
         let mut missing = MissingStateRetirements::default();
         missing.record(
-            read_managed_observation(
-                &provider,
-                &target(&state),
-                Some(&state),
-                ManagedReadPolicy::Retry,
-            )
-            .await
-            .unwrap()
-            .not_found,
+            read_managed_observation(&provider, &target(&state), Some(&state))
+                .await
+                .unwrap()
+                .not_found,
         );
         let mut plan: carina_core::plan::Plan = carina_core::plan::Plan::new();
         plan.add(Effect::Remove {

@@ -10,7 +10,7 @@ use carina_core::parser::{
 };
 type ExecutableSavedPlan = carina_core::saved_replay::AdmittedSavedPlanReplay;
 use carina_core::provider::{
-    HostProvider, PersistedAttributes, ProviderInstanceKey, ProviderRouter, ReadRequest,
+    HostProvider, PersistedAttributes, ProviderInstanceKey, ProviderRouter,
 };
 use carina_core::resource::{
     Current, DataSource, NoPlaceholder, ResolvedResourceId, Resource, ResourceId, SavedComposition,
@@ -114,12 +114,9 @@ impl HistoricalStateVerifier<'_> {
                     "saved plan resource {id} has no valid provider identifier; create a new plan before applying"
                 ))
             })?;
-            let mut actual = self
-                .provider
-                .read(target.id(), target.identifier(), ReadRequest)
+            let mut actual = crate::wiring::read_with_retry(self.provider, &target)
                 .await
-                .map_err(AppError::Provider)?
-                .into_state();
+                .map_err(AppError::Provider)?;
             if !actual.exists {
                 return Err(super::saved_plan_secret_orphan_vanished_error(
                     id.to_string(),
@@ -1057,8 +1054,7 @@ impl InitializedDesiredPlan {
         state_file: Option<&StateFile>,
     ) -> Result<crate::commands::shared::managed_refresh::ApplyStateRemovals, AppError> {
         use crate::commands::shared::managed_refresh::{
-            ApplyStateRemovals, ManagedReadPolicy, MissingStateRetirements,
-            read_managed_observation,
+            ApplyStateRemovals, MissingStateRetirements, read_managed_observation,
         };
         let mut missing = MissingStateRetirements::default();
         let mut recorded = Vec::new();
@@ -1106,14 +1102,9 @@ impl InitializedDesiredPlan {
                     id.human(),
                 ))
             })?;
-            let observed = read_managed_observation(
-                self.provider(),
-                &target,
-                state_file,
-                ManagedReadPolicy::Retry,
-            )
-            .await
-            .map_err(AppError::Provider)?;
+            let observed = read_managed_observation(self.provider(), &target, state_file)
+                .await
+                .map_err(AppError::Provider)?;
             let evidence = observed.not_found.ok_or_else(|| AppError::Validation(format!(
                 "Infrastructure drift detected for {}: the resource exists again; create a new plan before applying",
                 id.human(),

@@ -136,6 +136,7 @@ pub struct MockBehavior {
     pub create_sent: SentAttributes,
     pub create_fail_for: Option<String>,
     pub read_fail_for: Option<ResourceSelector>,
+    pub read_not_found_error_for: Option<ResourceSelector>,
     pub update_fail_for: Option<ResourceSelector>,
     pub delete_fail_for: Option<ResourceSelector>,
     pub delete_fail_identifier: Option<String>,
@@ -232,6 +233,7 @@ pub fn decode_controls(environment: &carina_core::EnvironmentSnapshot) -> Decode
             },
             create_fail_for: text("CREATE_FAIL_FOR"),
             read_fail_for: text("READ_FAIL_FOR").map(ResourceSelector::parse),
+            read_not_found_error_for: text("READ_NOT_FOUND_ERROR_FOR").map(ResourceSelector::parse),
             update_fail_for: text("UPDATE_FAIL_FOR").map(ResourceSelector::parse),
             delete_fail_for: text("DELETE_FAIL_FOR").map(ResourceSelector::parse),
             delete_fail_identifier: text("DELETE_FAIL_IDENTIFIER"),
@@ -301,6 +303,26 @@ mod tests {
             )]);
             assert_eq!(
                 decode_controls(&values).behavior.read_fail_for,
+                Some(ResourceSelector::parse(selector))
+            );
+        }
+    }
+
+    #[test]
+    fn read_not_found_error_for_decodes_exact_and_wildcard_selectors() {
+        assert_eq!(
+            decode_controls(&carina_core::EnvironmentSnapshot::empty())
+                .behavior
+                .read_not_found_error_for,
+            None
+        );
+        for selector in ["*", "test.resource.r", "mock.test.resource.r"] {
+            let values = carina_core::EnvironmentSnapshot::new([(
+                "CARINA_MOCK_READ_NOT_FOUND_ERROR_FOR".to_owned(),
+                selector.into(),
+            )]);
+            assert_eq!(
+                decode_controls(&values).behavior.read_not_found_error_for,
                 Some(ResourceSelector::parse(selector))
             );
         }
@@ -426,6 +448,7 @@ mod tests {
                 ),
                 create_fail_for: Some("test.resource.a".to_owned()),
                 read_fail_for: None,
+                read_not_found_error_for: None,
                 update_fail_for: Some(ResourceSelector::Any),
                 delete_fail_for: Some(ResourceSelector::Address("mock.test.resource.a".to_owned())),
                 delete_fail_identifier: Some("old-id".to_owned()),

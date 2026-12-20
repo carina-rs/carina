@@ -18,11 +18,11 @@ use crate::executor::provider_ready::{
     CheckInput, DataSourceCheckInput, ProviderPreparationContext, ResolvedCheckInput,
     ResourceCheckInput, managed_update_schema, prepare_provider_ready_resource_after_resolution,
 };
+use crate::managed_read::read_managed_resource;
 use crate::provider::{
     AppliedIdentifier, CreateRequest, HostCompletedResume, HostCreateFailureKind,
     HostPartialReadDiagnostic, HostPartialResume, HostProvider, HostResumeFailureKind,
-    HostResumeOutcomeKind, ProviderReadyResource, ProviderRouter, ReadBackEnd, ReadRequest,
-    UpdateRequest,
+    HostResumeOutcomeKind, ProviderReadyResource, ProviderRouter, ReadBackEnd, UpdateRequest,
 };
 use crate::replacement::ScheduledBasicEffect;
 use crate::resolver::resolve_ref_value;
@@ -155,7 +155,7 @@ pub(super) async fn refresh_pending_states<S: Clone>(
     let mut refreshes: Vec<_> = pending_refreshes.iter().collect();
     refreshes.sort_by_key(|(left_id, _)| left_id.to_string());
     for (id, identifier) in refreshes {
-        match provider.read(id, identifier, ReadRequest).await {
+        match read_managed_resource(provider, id, identifier).await {
             Ok(outcome) => {
                 observer.on_event(&ExecutionEvent::RefreshSucceeded { id });
                 accumulator.mutate(|result| {

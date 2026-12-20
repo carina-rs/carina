@@ -2887,9 +2887,9 @@ impl ReadOutcome {
         Self::Found { state }
     }
 
-    /// Convert the typed provider observation to the generic state consumed by
-    /// refresh, planning, and persistence. This is the only read-result seam
-    /// that constructs generic managed state.
+    /// Project a typed provider outcome to generic state. Live existence checks
+    /// go through [crate::managed_read::read_managed_resource], which also
+    /// classifies not-found errors.
     pub fn into_state(self) -> crate::resource::SnapshotState {
         match self {
             Self::NotFound { id } => State::not_found(id),

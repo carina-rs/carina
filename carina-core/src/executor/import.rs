@@ -3,7 +3,8 @@ use crate::effect::{
     ImportIdentifierError, applied_import_identifier, require_import_value,
     resolve_import_identifier,
 };
-use crate::provider::{HostProvider, ReadRequest};
+use crate::managed_read::read_managed_resource;
+use crate::provider::HostProvider;
 use crate::resource::knowledge::KnowledgeContext;
 use crate::resource::{
     AbsoluteBindingAddress, DiagnosticScope, ResolvedResourceId, SnapshotState, Value,
@@ -73,7 +74,7 @@ pub async fn execute_import(
     };
     on_read(&identifier_display);
 
-    let read = provider.read(id, &applied_identifier, ReadRequest);
+    let read = read_managed_resource(provider, id, &applied_identifier);
     let state = match cleanup_wait.until_cleanup_priority(read).await {
         CleanupInterrupted::Completed(Ok(outcome)) => outcome.into_state(),
         CleanupInterrupted::Completed(Err(error)) => {

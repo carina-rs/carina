@@ -1036,3 +1036,336 @@ fn retained_deferred_loop_child_is_still_configured() {
     assert_eq!(s.state_bytes(), before);
     s.assert_no_delete();
 }
+
+#[derive(Clone, Copy)]
+enum ReadAnswer {
+    Absent,
+    NotFoundError,
+    Failure,
+}
+
+impl ReadAnswer {
+    fn controls(self) -> &'static [(&'static str, &'static str)] {
+        match self {
+            Self::Absent => &[],
+            Self::NotFoundError => &[("CARINA_MOCK_READ_NOT_FOUND_ERROR_FOR", "test.resource.r")],
+            Self::Failure => &[("CARINA_MOCK_READ_FAIL_FOR", "test.resource.r")],
+        }
+    }
+}
+
+fn clean_success(output: &Output) -> String {
+    assert!(output.status.success(), "{}", text(output));
+    assert!(output.stderr.is_empty(), "{}", text(output));
+    String::from_utf8(output.stdout.clone()).unwrap()
+}
+
+fn assert_read_failure_preserved(s: &Scenario, output: &Output, before: &[u8]) {
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{}", text(output));
+    assert!(stderr.contains("CARINA_MOCK_READ_FAIL_FOR"), "{stderr}");
+    assert!(!stdout.contains("resource no longer exists"), "{stdout}");
+    assert!(!stdout.contains("remove from state"), "{stdout}");
+    assert!(!stdout.contains(REMOVED), "{stdout}");
+    assert_eq!(s.state_bytes(), before);
+    assert_eq!(s.state()["resources"].as_array().unwrap().len(), 1);
+    s.assert_no_delete();
+}
+
+fn assert_refresh_current_answer(orphan: bool, answer: ReadAnswer) {
+    let s = Scenario::new("single");
+    // Keep the mock object for the NotFound-error cases: ignoring the control
+    // would return Found and fail these assertions, rather than passing via
+    // the mock's ordinary absent-result behavior.
+    if !matches!(answer, ReadAnswer::NotFoundError) {
+        s.remove_object("r");
+    }
+    if orphan {
+        s.configure("orphan");
+    }
+    let before = s.state_bytes();
+    let output = s.run(&["state", "refresh", "."], answer.controls());
+    if matches!(answer, ReadAnswer::Failure) {
+        assert_read_failure_preserved(&s, &output, &before);
+        return;
+    }
+    let stdout = clean_success(&output);
+    let suffix = if orphan { " (orphan)" } else { "" };
+    assert!(
+        stdout.contains(&format!(
+            "mock.test.resource \"r\"{suffix}:\n    - resource no longer exists\n"
+        )),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("State refreshed: 1 resource updated, 0 resources unchanged."),
+        "{stdout}"
+    );
+    assert!(!stdout.contains(REMOVED), "{stdout}");
+    s.assert_retired();
+    s.assert_no_delete();
+}
+
+#[test]
+fn state_refresh_configured_absent_drops_row() {
+    assert_refresh_current_answer(false, ReadAnswer::Absent);
+}
+
+#[test]
+fn state_refresh_configured_not_found_error_drops_row() {
+    assert_refresh_current_answer(false, ReadAnswer::NotFoundError);
+}
+
+#[test]
+fn state_refresh_configured_read_error_fails_and_keeps_row() {
+    assert_refresh_current_answer(false, ReadAnswer::Failure);
+}
+
+#[test]
+fn state_refresh_orphan_absent_drops_row() {
+    assert_refresh_current_answer(true, ReadAnswer::Absent);
+}
+
+#[test]
+fn state_refresh_orphan_not_found_error_drops_row() {
+    assert_refresh_current_answer(true, ReadAnswer::NotFoundError);
+}
+
+#[test]
+fn state_refresh_orphan_read_error_fails_and_keeps_row() {
+    assert_refresh_current_answer(true, ReadAnswer::Failure);
+}
+
+fn assert_refresh_deposed_answer(answer: ReadAnswer) {
+    for fixture in ["single", "orphan"] {
+        let s = Scenario::new("single");
+        let (identifier, _) = s.remove_object("r");
+        let deposed = s.depose_current();
+        s.configure(fixture);
+        let before = s.state();
+        let output = s.run(&["state", "refresh", "."], answer.controls());
+        assert!(output.status.success(), "{}", text(&output));
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if matches!(answer, ReadAnswer::Failure) {
+            assert!(stderr.contains("Warning: failed refreshing"), "{stderr}");
+            assert!(stderr.contains("CARINA_MOCK_READ_FAIL_FOR"), "{stderr}");
+            assert!(stdout.contains("0 deposed generations reconciled (0 removed, 0 updated, 0 unchanged), 1 failed."), "{stdout}");
+            assert!(!stdout.contains("resource no longer exists"), "{stdout}");
+            assert_eq!(s.state()["resources"], before["resources"]);
+            assert_eq!(s.state()["resources"][0]["deposed"], deposed);
+        } else {
+            assert!(stderr.is_empty(), "{stderr}");
+            assert!(stdout.contains(&format!(
+            "mock.test.resource \"r\" (deposed 00000000-0000-4000-8000-000000000001 {identifier}):\n    - resource no longer exists\n"
+        )), "{stdout}");
+            assert!(
+                stdout.contains(
+                    "1 deposed generation reconciled (1 removed, 0 updated, 0 unchanged)."
+                ),
+                "{stdout}"
+            );
+            // This fixture retains binding/authoring metadata, so removing its
+            // last generation preserves that row rather than pruning a shell.
+            let mut expected_rows = before["resources"].clone();
+            expected_rows[0].as_object_mut().unwrap().remove("deposed");
+            assert_eq!(s.state()["resources"], expected_rows);
+        }
+        assert!(!stdout.contains(REMOVED), "{stdout}");
+        assert!(s.state()["serial"].as_u64().unwrap() > before["serial"].as_u64().unwrap());
+        s.assert_no_delete();
+    }
+}
+
+#[test]
+fn state_refresh_deposed_absent_drops_generation() {
+    assert_refresh_deposed_answer(ReadAnswer::Absent);
+}
+
+#[test]
+fn state_refresh_deposed_not_found_error_drops_generation() {
+    assert_refresh_deposed_answer(ReadAnswer::NotFoundError);
+}
+
+#[test]
+fn state_refresh_deposed_read_error_warns_and_keeps_generation() {
+    assert_refresh_deposed_answer(ReadAnswer::Failure);
+}
+
+fn assert_destroy_answer(orphan: bool, answer: ReadAnswer) {
+    let s = Scenario::new("single");
+    s.remove_object("r");
+    if orphan {
+        s.configure("orphan");
+    }
+    let before = s.state_bytes();
+    let output = s.run(&["destroy", "--auto-approve", "."], answer.controls());
+    if matches!(answer, ReadAnswer::Failure) {
+        assert_read_failure_preserved(&s, &output, &before);
+        return;
+    }
+    let stdout = clean_success(&output);
+    assert!(stdout.contains(REMOVED), "{stdout}");
+    assert!(
+        stdout.contains("Plan: 0 to destroy, 1 to remove from state."),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("Destroy complete! 0 resources destroyed, 1 removed from state."),
+        "{stdout}"
+    );
+    s.assert_retired();
+    s.assert_no_delete();
+}
+
+#[test]
+fn destroy_configured_not_found_error_drops_row() {
+    assert_destroy_answer(false, ReadAnswer::NotFoundError);
+}
+
+#[test]
+fn destroy_configured_read_error_fails_and_keeps_row() {
+    assert_destroy_answer(false, ReadAnswer::Failure);
+}
+
+#[test]
+fn destroy_orphan_not_found_error_drops_row() {
+    assert_destroy_answer(true, ReadAnswer::NotFoundError);
+}
+
+#[test]
+fn destroy_orphan_read_error_fails_and_keeps_row() {
+    assert_destroy_answer(true, ReadAnswer::Failure);
+}
+
+fn assert_apply_orphan_answer(saved: bool, answer: ReadAnswer) {
+    let s = Scenario::new("single");
+    if saved {
+        // Only the locked apply re-read receives the injected answer. The
+        // saved plan was made from an ordinary absent result.
+        s.saved_orphan();
+    } else {
+        s.remove_object("r");
+        s.configure("orphan");
+    }
+    let before = s.state_bytes();
+    let target = if saved { "missing.plan.json" } else { "." };
+    let output = s.run(&["apply", "--auto-approve", target], answer.controls());
+    if matches!(answer, ReadAnswer::Failure) {
+        assert_read_failure_preserved(&s, &output, &before);
+        return;
+    }
+    let stdout = clean_success(&output);
+    assert!(stdout.contains("mock.test.resource"), "{stdout}");
+    assert!(stdout.contains("remove from state"), "{stdout}");
+    assert!(stdout.contains("1 to remove from state"), "{stdout}");
+    assert!(stdout.contains(REMOVED), "{stdout}");
+    assert!(stdout.contains("Apply complete!"), "{stdout}");
+    s.assert_retired();
+    s.assert_no_delete();
+}
+
+#[test]
+fn apply_orphan_not_found_error_plans_remove_and_drops_row() {
+    assert_apply_orphan_answer(false, ReadAnswer::NotFoundError);
+}
+
+#[test]
+fn apply_orphan_read_error_fails_and_keeps_row() {
+    assert_apply_orphan_answer(false, ReadAnswer::Failure);
+}
+
+#[test]
+fn saved_plan_orphan_locked_not_found_error_drops_row() {
+    assert_apply_orphan_answer(true, ReadAnswer::NotFoundError);
+}
+
+#[test]
+fn saved_plan_orphan_locked_read_error_fails_and_keeps_row() {
+    assert_apply_orphan_answer(true, ReadAnswer::Failure);
+}
+
+fn assert_plan_configured_create(answer: ReadAnswer) {
+    let s = Scenario::new("single");
+    s.remove_object("r");
+    let before = s.state_bytes();
+    let output = s.run(
+        &["plan", "--out", "create.plan.json", "."],
+        answer.controls(),
+    );
+    let stdout = clean_success(&output);
+    assert!(
+        stdout.contains("Plan: 1 to add, 0 to change, 0 to destroy."),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("remove from state"), "{stdout}");
+    let plan: Value =
+        serde_json::from_slice(&fs::read(s.project.path().join("create.plan.json")).unwrap())
+            .unwrap();
+    let effects = plan["plan"]["effects"].as_array().unwrap();
+    assert_eq!(effects.len(), 1);
+    assert!(effects[0].get("Create").is_some(), "{plan}");
+    assert_eq!(s.state_bytes(), before);
+    s.assert_no_delete();
+}
+
+#[test]
+fn apply_configured_not_found_error_plans_create_and_recreates_row() {
+    let s = Scenario::new("single");
+    let (old_identifier, _) = s.remove_object("r");
+    let output = s.run(
+        &["apply", "--auto-approve", "."],
+        ReadAnswer::NotFoundError.controls(),
+    );
+    let stdout = clean_success(&output);
+    assert!(
+        stdout.contains("Plan: 1 to add, 0 to change, 0 to destroy."),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("Apply complete! 1 changes applied."),
+        "{stdout}"
+    );
+    assert!(!stdout.contains(REMOVED), "{stdout}");
+    let state = s.state();
+    let rows = state["resources"].as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    let identifier = mock_state::identifier(s.project.path(), "r");
+    assert_ne!(identifier, old_identifier);
+    assert_eq!(rows[0]["current"]["identifier"], identifier);
+    let store: Value =
+        serde_json::from_slice(&fs::read(s.project.path().join("mock-state.json")).unwrap())
+            .unwrap();
+    assert!(store["states"].get(&identifier).is_some());
+    assert!(store["states"].get(&old_identifier).is_none());
+    s.assert_no_delete();
+}
+
+#[test]
+fn plan_configured_absent_plans_create_and_keeps_state() {
+    assert_plan_configured_create(ReadAnswer::Absent);
+}
+
+#[test]
+fn plan_configured_not_found_error_plans_create_and_keeps_state() {
+    assert_plan_configured_create(ReadAnswer::NotFoundError);
+}
+
+fn assert_configured_read_failure(args: &[&str]) {
+    let s = Scenario::new("single");
+    s.remove_object("r");
+    let before = s.state_bytes();
+    let output = s.run(args, ReadAnswer::Failure.controls());
+    assert_read_failure_preserved(&s, &output, &before);
+}
+
+#[test]
+fn plan_configured_read_error_fails_and_keeps_row() {
+    assert_configured_read_failure(&["plan", "."]);
+}
+
+#[test]
+fn apply_configured_read_error_fails_and_keeps_row() {
+    assert_configured_read_failure(&["apply", "--auto-approve", "."]);
+}

@@ -73,7 +73,7 @@ mod plan_reads;
 mod release_witness;
 pub use crate::commands::shared::managed_refresh::ConfirmedNotFound;
 use crate::commands::shared::managed_refresh::{
-    ManagedReadPolicy, ManagedRefreshRead, MissingStateRetirements, read_managed_observation,
+    ManagedRefreshRead, MissingStateRetirements, read_managed_observation,
 };
 pub use desired_addresses::ResolvedDesiredAddresses;
 use plan_reads::PostExpansionPlanInput;
@@ -10014,7 +10014,7 @@ pub async fn read_with_retry(
     provider: &dyn HostProvider,
     target: &RefreshTarget,
 ) -> Result<State, HostError> {
-    read_managed_observation(provider, target, None, ManagedReadPolicy::Retry)
+    read_managed_observation(provider, target, None)
         .await
         .map(|read| read.value)
 }
@@ -10038,8 +10038,7 @@ async fn observe_managed_state_with_retry(
     state_file: Option<&StateFile>,
     schemas: &SchemaRegistry,
 ) -> Result<ManagedRefreshRead, HostError> {
-    let mut read =
-        read_managed_observation(provider, target, state_file, ManagedReadPolicy::Retry).await?;
+    let mut read = read_managed_observation(provider, target, state_file).await?;
     if let Some(state_file) = state_file {
         state_file.restore_recorded_write_only_attributes_in_state(&mut read.value, schemas);
     }

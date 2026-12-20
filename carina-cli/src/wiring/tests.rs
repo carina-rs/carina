@@ -2528,6 +2528,8 @@ enum ReadBehavior {
     NotFound,
     ApiError,
     NotFoundThenSuccess,
+    TransientThenSuccess,
+    Transient,
 }
 
 fn resolved(resource: Resource) -> ResolvedResource {
@@ -4657,6 +4659,13 @@ impl Provider for ReadWithRetryProvider {
                 )),
                 ReadBehavior::NotFound => Err(ProviderError::not_found("missing")),
                 ReadBehavior::ApiError => Err(ProviderError::api_error("boom")),
+                ReadBehavior::TransientThenSuccess if attempt >= 3 => Ok(ReadOutcome::found(
+                    AppliedState::new(id, identifier.as_str(), HashMap::new()).unwrap(),
+                )),
+                ReadBehavior::Transient | ReadBehavior::TransientThenSuccess => {
+                    Err(ProviderError::api_error("temporarily unavailable")
+                        .with_retryability(carina_core::provider_text::Retryability::Transient))
+                }
                 ReadBehavior::NotFoundThenSuccess if attempt == 0 => {
                     Err(ProviderError::not_found("missing"))
                 }
@@ -4965,58 +4974,40 @@ async fn read_with_retry_translates_not_found_to_state_not_found() {
 }
 
 #[tokio::test]
-async fn confirmed_missing_canonical_not_found_preserves_direct_and_retry_policies() {
+async fn confirmed_missing_canonical_not_found_mints_evidence_without_a_policy() {
     use crate::commands::shared::managed_refresh::{
-        ManagedReadPolicy, read_managed_observation, retire_confirmed_missing,
+        read_managed_observation, retire_confirmed_missing,
     };
-    for retry in [false, true] {
-        let provider = std::sync::Arc::new(ReadWithRetryProvider::new(ReadBehavior::NotFound));
-        let boundary =
-            crate::provider_text_fixtures::boundary(Box::new(std::sync::Arc::clone(&provider)));
-        let id = ResourceId::with_provider_identity("test", "test.Resource", "gone", None);
-        let mut state = carina_state::StateFile::new();
-        state
-            .upsert_resource(
-                carina_state::ResourceState::try_applied(
-                    "test.Resource",
-                    "gone",
-                    "test",
-                    "gone-id",
-                )
+    let provider = std::sync::Arc::new(ReadWithRetryProvider::new(ReadBehavior::NotFound));
+    let boundary =
+        crate::provider_text_fixtures::boundary(Box::new(std::sync::Arc::clone(&provider)));
+    let id = ResourceId::with_provider_identity("test", "test.Resource", "gone", None);
+    let mut state = carina_state::StateFile::new();
+    state
+        .upsert_resource(
+            carina_state::ResourceState::try_applied("test.Resource", "gone", "test", "gone-id")
                 .unwrap(),
-            )
-            .unwrap();
-        let target = carina_state::PreparedRows::from_state(
-            Some(&state),
-            &carina_state::ResolvedRemovedClaims::resolve(&[], None),
         )
-        .refreshable
-        .current(&id)
-        .unwrap()
-        .read_target()
         .unwrap();
-        let policy = if retry {
-            ManagedReadPolicy::Retry
-        } else {
-            ManagedReadPolicy::Direct
-        };
-        let result = read_managed_observation(&boundary, &target, Some(&state), policy).await;
-        if retry {
-            let evidence = result
-                .unwrap()
-                .not_found
-                .expect("canonical retry normalization mints evidence");
-            assert!(retire_confirmed_missing(&mut state, &evidence).unwrap());
-            assert!(state.resources().is_empty());
-        } else {
-            assert!(matches!(
-                result,
-                Err(carina_core::provider::HostError::NotFound(_))
-            ));
-            assert_eq!(state.resources().len(), 1);
-        }
-        assert_eq!(provider.read_calls(), 1);
-    }
+    let target = carina_state::PreparedRows::from_state(
+        Some(&state),
+        &carina_state::ResolvedRemovedClaims::resolve(&[], None),
+    )
+    .refreshable
+    .current(&id)
+    .unwrap()
+    .read_target()
+    .unwrap();
+    let read = read_managed_observation(&boundary, &target, Some(&state))
+        .await
+        .unwrap();
+    assert!(!read.value.exists);
+    let evidence = read
+        .not_found
+        .expect("a live NotFound error mints evidence");
+    assert!(retire_confirmed_missing(&mut state, &evidence).unwrap());
+    assert!(state.resources().is_empty());
+    assert_eq!(provider.read_calls(), 1);
 }
 
 #[tokio::test]
@@ -5056,6 +5047,50 @@ async fn read_with_retry_does_not_retry_not_found() {
     assert_eq!(state.id, id);
     assert_eq!(state.identifier, None);
     assert_eq!(provider.read_calls(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn managed_observation_uses_three_transient_retries_for_every_target() {
+    for deposed in [false, true] {
+        for succeeds in [false, true] {
+            let behavior = if succeeds {
+                ReadBehavior::TransientThenSuccess
+            } else {
+                ReadBehavior::Transient
+            };
+            let provider = std::sync::Arc::new(ReadWithRetryProvider::new(behavior));
+            let boundary =
+                crate::provider_text_fixtures::boundary(Box::new(std::sync::Arc::clone(&provider)));
+            let id = ResourceId::with_provider_identity("test", "test.Resource", "r", None);
+            let identifier = crate::fixture_applied_identifier("r-id");
+            let target = crate::test_support::refresh_target(&id, &identifier);
+            let started = tokio::time::Instant::now();
+            let result = if deposed {
+                carina_core::managed_read::read_managed_resource(&boundary, &id, &identifier)
+                    .await
+                    .map(|read| read.into_state())
+            } else {
+                crate::commands::shared::managed_refresh::read_managed_observation(
+                    &boundary, &target, None,
+                )
+                .await
+                .map(|read| {
+                    assert!(read.not_found.is_none());
+                    read.value
+                })
+            };
+            assert_eq!(provider.read_calls(), 4);
+            assert_eq!(started.elapsed(), std::time::Duration::from_secs(7));
+            if succeeds {
+                assert!(result.unwrap().exists);
+            } else {
+                assert!(matches!(
+                    result,
+                    Err(carina_core::provider::HostError::ApiError(_))
+                ));
+            }
+        }
+    }
 }
 
 #[tokio::test]

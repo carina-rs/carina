@@ -54,8 +54,7 @@ use crate::commands::plan::load_and_resolve_refresh_provider_configs;
 use crate::commands::shared::finalize::{FinalizationContext, release_lock_after_execute};
 use crate::commands::shared::lock_heartbeat::{StateLock, StateLockMode, StateLockRef};
 use crate::commands::shared::managed_refresh::{
-    ManagedReadPolicy, ManagedRefreshRead, MissingStateRetirements, read_managed_observation,
-    retire_confirmed_missing,
+    ManagedRefreshRead, MissingStateRetirements, read_managed_observation, retire_confirmed_missing,
 };
 use crate::commands::shared::progress::{
     ProgressBackend, ProgressSink, RefreshPhase, emit_newline_on_interrupt,
@@ -2101,14 +2100,9 @@ async fn refresh_existing_resources_until_cancelled(
             };
             in_flight.push(async move {
                 let id = target.id().clone();
-                let fresh_state = read_managed_observation(
-                    provider,
-                    &target,
-                    state_file,
-                    ManagedReadPolicy::Direct,
-                )
-                .await
-                .map_err(AppError::Provider)?;
+                let fresh_state = read_managed_observation(provider, &target, state_file)
+                    .await
+                    .map_err(AppError::Provider)?;
                 Ok((id, fresh_state))
             });
         }
@@ -2354,10 +2348,10 @@ where
         };
 
         let read_result = match cleanup_wait
-            .until_cleanup_priority(provider.read(
+            .until_cleanup_priority(carina_core::managed_read::read_managed_resource(
+                provider,
                 read_target.id(),
                 read_target.identifier(),
-                carina_core::provider::ReadRequest,
             ))
             .await
         {

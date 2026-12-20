@@ -1952,6 +1952,16 @@ impl Provider for MockProvider {
                     "CARINA_MOCK_READ_FAIL_FOR requested read failure for {id}"
                 )));
             }
+            if self
+                .behavior
+                .read_not_found_error_for
+                .as_ref()
+                .is_some_and(|selector| selector.matches(&id))
+            {
+                return Err(ProviderError::not_found(format!(
+                    "CARINA_MOCK_READ_NOT_FOUND_ERROR_FOR requested not found for {id}"
+                )));
+            }
             let outcome = if let Some(attributes) = self
                 .read_attributes(&id, MockReadTarget::Managed(&identifier))
                 .await?
@@ -4221,6 +4231,56 @@ mod tests {
                 provider.read(&id, &identifier, ReadRequest).await,
                 Err(ProviderError::ApiError(_))
             ));
+            if selector != "*" {
+                let other =
+                    ResourceId::with_provider_identity("mock", "test.resource", "other", None);
+                assert!(matches!(
+                    provider
+                        .read(&other, &identifier, ReadRequest)
+                        .await
+                        .unwrap(),
+                    ReadOutcome::NotFound { .. }
+                ));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn read_not_found_error_for_returns_typed_provider_error_in_process() {
+        for selector in ["*", "test.resource.r", "mock.test.resource.r"] {
+            let provider = std::sync::Arc::new(
+                ConfiguredBuiltinMock::new(
+                    MockBehavior {
+                        read_not_found_error_for: Some(ResourceSelector::parse(selector)),
+                        ..MockBehavior::default()
+                    },
+                    MockScope::memory(),
+                )
+                .create_provider(),
+            );
+            let id = ResourceId::with_provider_identity("mock", "test.resource", "r", None);
+            let identifier = AppliedIdentifier::new("missing-id").unwrap();
+            let error = provider
+                .read(&id, &identifier, ReadRequest)
+                .await
+                .unwrap_err();
+            assert!(matches!(error, ProviderError::NotFound(_)));
+            let boundary = carina_core::test_utils::provider_text::boundary(Box::new(
+                std::sync::Arc::clone(&provider),
+            ));
+            let host_error = boundary
+                .read(&id, &identifier, ReadRequest)
+                .await
+                .unwrap_err();
+            assert!(matches!(
+                host_error,
+                carina_core::provider::HostError::NotFound(_)
+            ));
+            assert!(
+                host_error
+                    .to_string()
+                    .contains("CARINA_MOCK_READ_NOT_FOUND_ERROR_FOR")
+            );
             if selector != "*" {
                 let other =
                     ResourceId::with_provider_identity("mock", "test.resource", "other", None);
