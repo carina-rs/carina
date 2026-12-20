@@ -233,8 +233,10 @@ impl CascadeSource {
             })
     }
 
-    /// Adapt resources with already-resolved cascade provenance for direct planning.
-    pub fn collect_for_test(resources: &[ResolvedResource]) -> Vec<Self> {
+    /// Adapt resources whose cascade provenance is already resolved, with no
+    /// uncarried authored snapshot, so no authored prefix companions are recorded.
+    /// This is the input `create_plan` has because it does not run the cascade.
+    pub fn from_resolved_provenance(resources: &[ResolvedResource]) -> Vec<Self> {
         resources
             .iter()
             .cloned()
@@ -1067,7 +1069,7 @@ pub(crate) fn create_plan_with_provider(
     )?;
     let mut plan = build.lower_replacements_and_waits(
         managed,
-        &CascadeSource::collect_for_test(managed),
+        &CascadeSource::from_resolved_provenance(managed),
         data_sources,
         provider,
         &managed_current,
@@ -2375,7 +2377,7 @@ mod typed_current_identifier_tests {
         let mut plan = Plan::new();
 
         let managed = [resolved.clone()];
-        let sources = CascadeSource::collect_for_test(&managed);
+        let sources = CascadeSource::from_resolved_provenance(&managed);
         let replacements = HashMap::new();
         let readers = ReplacementReadView::new(&managed, &sources, &replacements, &current);
         let reader = readers.reader(&sources[0]);
@@ -2515,7 +2517,7 @@ mod review_fix_tests {
             &mut build.pending_replaces,
             &managed,
             &CascadeDependents::new(
-                &crate::differ::CascadeSource::collect_for_test(&unresolved),
+                &crate::differ::CascadeSource::from_resolved_provenance(&unresolved),
                 ResolvedDeferredCreateTargets::default(),
                 &crate::data_source_value::DataSourceValues::empty(),
             ),
