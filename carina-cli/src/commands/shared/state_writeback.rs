@@ -528,7 +528,7 @@ impl<S: Clone> ApplyStateSaveInputs<S> {
             self.final_desired.as_ref(),
             &self.removals,
         )?;
-        recovery_missing.retire_in(&mut state)?;
+        recovery_missing.retire_in(&mut state);
         state.apply_name_override_cleanup(&self.name_override_cleanup);
         Ok(state)
     }

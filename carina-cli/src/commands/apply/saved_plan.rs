@@ -25,6 +25,7 @@ use crate::commands::plan::{
     SavedPlanResource, UnresolvedReloadedPlanFile, UpstreamSource,
     prepare_plan_identity_and_provider_inputs, recorded_provider_artifacts,
 };
+use crate::commands::shared::managed_refresh::{ConfirmedNotFound, ManagedRefreshRead};
 use crate::error::{
     AppError, SavedPlanProviderArtifactDifference, SavedPlanProviderArtifactMismatchError,
     SavedPlanProviderInstanceMismatchError, SavedPlanSchemaMismatchError,
@@ -1046,6 +1047,23 @@ impl RecordedSavedPlanRemoval {
     }
 }
 
+fn confirmed_saved_plan_absence(
+    observed: ManagedRefreshRead,
+    id: &ResourceId,
+) -> Result<ConfirmedNotFound, AppError> {
+    observed.not_found.ok_or_else(|| {
+        let reason = if observed.value.exists {
+            "the resource exists again"
+        } else {
+            "the state row changed since the plan: identifier or provider route differs"
+        };
+        AppError::Validation(format!(
+            "Infrastructure drift detected for {}: {reason}; create a new plan before applying",
+            id.human(),
+        ))
+    })
+}
+
 impl InitializedDesiredPlan {
     /// Decode recorded removals once. A non-absent snapshot executes as
     /// recorded; an absent snapshot needs a fresh read of the locked row.
@@ -1076,10 +1094,7 @@ impl InitializedDesiredPlan {
                 let observed = read_managed_observation(self.provider(), &target, state_file)
                     .await
                     .map_err(AppError::Provider)?;
-                let evidence = observed.not_found.ok_or_else(|| AppError::Validation(format!(
-                    "Infrastructure drift detected for {}: the resource exists again; create a new plan before applying",
-                    resource.id.human(),
-                )))?;
+                let evidence = confirmed_saved_plan_absence(observed, &resource.id)?;
                 displaced_missing.record(Some(evidence));
             }
             let carina_core::effect::Effect::Remove { id } = effect else {
@@ -1122,10 +1137,7 @@ impl InitializedDesiredPlan {
             let observed = read_managed_observation(self.provider(), &target, state_file)
                 .await
                 .map_err(AppError::Provider)?;
-            let evidence = observed.not_found.ok_or_else(|| AppError::Validation(format!(
-                "Infrastructure drift detected for {}: the resource exists again; create a new plan before applying",
-                id.human(),
-            )))?;
+            let evidence = confirmed_saved_plan_absence(observed, id.as_inner())?;
             missing.record(Some(evidence));
         }
         let removals = ApplyStateRemovals::new(
@@ -1828,6 +1840,78 @@ mod tests {
             );
         }
         router
+    }
+
+    #[tokio::test]
+    async fn saved_plan_absent_read_with_changed_row_reports_identifier_or_route_drift() {
+        let id = ResourceId::with_provider_identity("mock", "test.resource", "r", None);
+        let target = crate::test_support::refresh_target(
+            &id,
+            &carina_core::provider::AppliedIdentifier::new("r-id").unwrap(),
+        );
+        for behavior in [
+            carina_provider_mock::MockBehavior::default(),
+            carina_provider_mock::MockBehavior {
+                read_not_found_error_for: Some(carina_provider_mock::ResourceSelector::Any),
+                ..Default::default()
+            },
+        ] {
+            let provider = crate::provider_text_fixtures::boundary(Box::new(
+                carina_provider_mock::ConfiguredBuiltinMock::new(
+                    behavior,
+                    carina_provider_mock::MockScope::memory(),
+                )
+                .create_provider(),
+            ));
+            for (identifier, route) in [("changed-id", None), ("r-id", Some("other"))] {
+                let mut state = StateFile::new();
+                let mut row =
+                    ResourceState::try_applied("test.resource", "r", "mock", identifier).unwrap();
+                row.directives.provider_instance = route.map(str::to_owned);
+                state.upsert_resource(row).unwrap();
+                let observed = crate::commands::shared::managed_refresh::read_managed_observation(
+                    &provider,
+                    &target,
+                    Some(&state),
+                )
+                .await
+                .unwrap();
+                assert!(!observed.value.exists);
+                assert!(observed.not_found.is_none());
+                let AppError::Validation(message) =
+                    super::confirmed_saved_plan_absence(observed, &id)
+                        .err()
+                        .unwrap()
+                else {
+                    panic!("changed state must require replanning")
+                };
+                assert_eq!(
+                    message,
+                    "Infrastructure drift detected for mock.test.resource r: the state row changed since the plan: identifier or provider route differs; create a new plan before applying",
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn saved_plan_present_read_reports_resource_exists_again() {
+        let id = ResourceId::with_provider_identity("mock", "test.resource", "r", None);
+        let observed = crate::commands::shared::managed_refresh::ManagedRefreshRead {
+            value: State::<NoPlaceholder>::existing(id.clone(), HashMap::new())
+                .with_identifier("r-id")
+                .to_snapshot(),
+            not_found: None,
+        };
+        let AppError::Validation(message) = super::confirmed_saved_plan_absence(observed, &id)
+            .err()
+            .unwrap()
+        else {
+            panic!("present resource must require replanning")
+        };
+        assert_eq!(
+            message,
+            "Infrastructure drift detected for mock.test.resource r: the resource exists again; create a new plan before applying",
+        );
     }
 
     #[test]

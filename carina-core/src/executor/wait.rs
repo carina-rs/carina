@@ -736,8 +736,8 @@ impl<'a, 'fut, R, S> NextReady<'a, 'fut, R, S> {
 /// * `timeout` – maximum elapsed time before returning [`WaitOutcome::Timeout`].
 /// * `interval` – sleep duration between provider reads.
 ///
-/// A missing target or failed read ends polling. Typed transient errors use
-/// the shared managed reader's retries before the read fails.
+/// A missing target or failed read ends polling. Each poll makes one classified
+/// read attempt; typed transient errors fail immediately without inner retries.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn execute_wait_effect<S>(
     cleanup_loop: &CleanupAwareLoop<'_>,

@@ -352,11 +352,17 @@ impl MissingStateRetirements {
         missing
     }
 
-    pub(crate) fn retire_in(&self, state: &mut StateFile) -> Result<(), AppError> {
+    /// Recovery follows provider mutations. Keep changed instances without
+    /// blocking checkpoint or final persistence of the execution result.
+    pub(crate) fn retire_in(&self, state: &mut StateFile) {
         for evidence in self.0.values() {
-            retire_confirmed_missing(state, evidence)?;
+            if let Err(error) = retire_confirmed_missing(state, evidence) {
+                log::warn!(
+                    "Skipping recovery retirement for {}: {error}",
+                    evidence.id.human(),
+                );
+            }
         }
-        Ok(())
     }
 
     fn confirms_current(&self, state: &StateFile, id: &ResourceId) -> Result<bool, AppError> {
@@ -785,6 +791,26 @@ mod tests {
 
     #[tokio::test]
     async fn recovery_absence_evidence_checks_unchanged_current_at_every_writeback() {
+        struct Warnings(std::sync::Mutex<Vec<String>>);
+
+        impl log::Log for Warnings {
+            fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+                metadata.level() == log::Level::Warn
+            }
+
+            fn log(&self, record: &log::Record<'_>) {
+                if self.enabled(record.metadata()) {
+                    self.0.lock().unwrap().push(record.args().to_string());
+                }
+            }
+
+            fn flush(&self) {}
+        }
+
+        static WARNINGS: Warnings = Warnings(std::sync::Mutex::new(Vec::new()));
+        log::set_logger(&WARNINGS).unwrap();
+        log::set_max_level(log::LevelFilter::Warn);
+
         for behavior in [
             MockBehavior::default(),
             MockBehavior {
@@ -803,8 +829,15 @@ mod tests {
                     Default::default(),
                 ));
             original.upsert_resource(row).unwrap();
+            let other_id = ResourceId::with_provider_identity("mock", "test.resource", "z", None);
+            original
+                .upsert_resource(
+                    ResourceState::try_applied("test.resource", "z", "mock", "z-id").unwrap(),
+                )
+                .unwrap();
+            let provider = provider(behavior);
             let target = target(&original);
-            let read = read_managed_resource(&provider(behavior), target.id(), target.identifier())
+            let read = read_managed_resource(&provider, target.id(), target.identifier())
                 .await
                 .unwrap();
             let mut result: carina_core::executor::ExecutionResult =
@@ -814,10 +847,44 @@ mod tests {
                 Current::from_snapshot(read.clone().into_state()),
             );
             result.recovery_reads.insert(target.id().clone(), read);
+            let other_read = read_managed_resource(
+                &provider,
+                &other_id,
+                &AppliedIdentifier::new("z-id").unwrap(),
+            )
+            .await
+            .unwrap();
+            result.recovery_reads.insert(other_id.clone(), other_read);
+            let written = carina_core::resource::Resource::with_provider(
+                "mock",
+                "test.resource",
+                "written",
+                None,
+            );
+            let written_state =
+                carina_core::resource::State::<carina_core::resource::NoPlaceholder>::existing(
+                    written.id.clone(),
+                    HashMap::new(),
+                )
+                .with_identifier("written-id");
+            result.applied_states.insert(
+                written.id.clone(),
+                carina_core::executor::Applied::Complete {
+                    state: written_state.to_snapshot(),
+                    request: carina_core::executor::AcceptedRequest::from_create_permit_for_test(
+                        &carina_core::test_utils::prepared_write::create_permit(&written),
+                    ),
+                },
+            );
+            let written = ResolvedResource::collect_resolved([written])
+                .unwrap()
+                .remove(0);
+            let mut plan = carina_core::plan::Plan::new();
+            plan.add(Effect::Create(written.clone()));
             let inputs =
                 crate::commands::shared::state_writeback::ApplyStateSaveInputs::new_for_test(
-                    vec![],
-                    carina_core::plan::Plan::new(),
+                    vec![written.clone()],
+                    plan,
                     SchemaRegistry::new(),
                     None,
                     ApplyStateRemovals::new(
@@ -838,13 +905,45 @@ mod tests {
                     row = row.with_attribute("name", serde_json::json!("changed"));
                 }
                 changed.upsert_resource(row).unwrap();
-                let error = inputs.build_state(changed, &result).unwrap_err();
-                assert!(
-                    error
-                        .to_string()
-                        .contains("persisted current instance changed")
-                );
+                let expected_row = serde_json::to_value(
+                    changed.find_resource("mock", "test.resource", "r").unwrap(),
+                )
+                .unwrap();
+                assert!(changed.find_resource_for_id(&written.id).is_none());
+                for save in ["checkpoint", "final save"] {
+                    WARNINGS.0.lock().unwrap().clear();
+                    let saved = inputs
+                        .build_state(changed.clone(), &result)
+                        .unwrap_or_else(|error| panic!("{save} must keep writing: {error}"));
+                    assert_eq!(
+                        serde_json::to_value(
+                            saved.find_resource("mock", "test.resource", "r").unwrap()
+                        )
+                        .unwrap(),
+                        expected_row,
+                        "{save} must preserve the changed row for {change}",
+                    );
+                    assert_eq!(
+                        saved
+                            .find_resource_for_id(&written.id)
+                            .unwrap()
+                            .identifier()
+                            .unwrap()
+                            .as_str(),
+                        "written-id",
+                        "{save} must persist completed provider writes",
+                    );
+                    assert!(saved.find_resource_for_id(&other_id).is_none());
+                    let warnings = WARNINGS.0.lock().unwrap();
+                    assert_eq!(warnings.len(), 1, "{save}: {warnings:?}");
+                    assert!(warnings[0].contains("mock.test.resource r"), "{warnings:?}");
+                    assert!(
+                        warnings[0].contains("persisted current instance changed"),
+                        "{warnings:?}",
+                    );
+                }
             }
+            WARNINGS.0.lock().unwrap().clear();
             let checkpoint = inputs.build_state(original.clone(), &result).unwrap();
             let final_state = inputs.build_state(original, &result).unwrap();
             let repeated = inputs.build_state(checkpoint.clone(), &result).unwrap();
@@ -852,6 +951,7 @@ mod tests {
                 assert!(!state.resources()[0].has_current_instance());
                 assert_eq!(state.resources()[0].deposed[0].identifier, "old-id");
             }
+            assert!(WARNINGS.0.lock().unwrap().is_empty());
         }
     }
 
