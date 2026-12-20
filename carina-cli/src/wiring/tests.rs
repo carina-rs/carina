@@ -10383,22 +10383,32 @@ async fn replacement_read_plan_with_provider_omissions(
         },
         carina_provider_mock::MockScope::file(mock_state).unwrap(),
     );
-    let parsed = parse(
-        source,
+    // The CLI loader captures read inputs during root reference resolution,
+    // before managed attributes are folded into their desired values.
+    std::fs::write(directory.path().join("main.crn"), source).unwrap();
+    let loaded = carina_core::config_loader::load_configuration_with_config(
+        &carina_core::paths::ResolvedPath::new(directory.path()).unwrap(),
         &carina_core::parser::ProviderContext::new(carina_core::EnvironmentSnapshot::empty()),
+        &SchemaRegistry::new(),
     )
     .unwrap();
+    let parsed = loaded.parsed.into_parsed();
     let configs = resolved_provider_configs(&parsed);
     let wiring = ValidatedWiring::from_factories_for_test_with_provider_phase(
         &runtime,
         vec![],
         configs.as_provider_configs(),
     );
-    let canonical = canonical_pair(
-        &parsed,
-        parsed.resources.clone(), // allow: direct — plan-time reconciliation
+    let canonical = resolve_config_block_names_for_test(
+        resolve_file_for_test(parsed),
+        loaded.unresolved_parsed,
         wiring.context().schemas(),
-    );
+    )
+    .expect("test block-name resolution must succeed");
+    let canonical =
+        ParserCanonicalResourcePair::from_block_pair(canonical, wiring.context().schemas())
+            .into_expanded_for_test()
+            .expect("test values must contain no leftover parser placeholders");
     let validated = ValidatedConfig::from_wiring_for_test(wiring, canonical);
     let planned = create_plan_from_parsed_with_upstream_with_ctx(
         validated,
