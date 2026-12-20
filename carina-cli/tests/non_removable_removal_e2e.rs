@@ -164,6 +164,45 @@ fn non_removable_removal_r1_plan_rejects_authored_create_only_removal() {
 }
 
 #[test]
+fn non_removable_removal_undeclared_stale_attribute_is_not_a_removal() {
+    let scenario = Scenario::applied("provider_default");
+    let mut state = read_json(&scenario.state);
+    state["resources"][0]["current"]["attributes"]["dropped_attr"] = json!("old");
+    state["resources"][0]["explicit"]["children"]["dropped_attr"] = json!({ "kind": "leaf" });
+    fs::write(&scenario.state, serde_json::to_vec_pretty(&state).unwrap()).unwrap();
+    let mut provider = read_json(&scenario.provider_state);
+    provider["states"]
+        .as_object_mut()
+        .unwrap()
+        .values_mut()
+        .next()
+        .unwrap()["dropped_attr"] = json!("old");
+    fs::write(
+        &scenario.provider_state,
+        serde_json::to_vec_pretty(&provider).unwrap(),
+    )
+    .unwrap();
+    let state_before = fs::read(&scenario.state).unwrap();
+    let provider_before = fs::read(&scenario.provider_state).unwrap();
+
+    let plan = scenario.success(&["plan", "."]);
+    assert_eq!(plan.status.code(), Some(0), "{}", text(&plan));
+    assert!(text(&plan).contains("No changes"), "{}", text(&plan));
+    assert_eq!(fs::read(&scenario.state).unwrap(), state_before);
+    assert_eq!(fs::read(&scenario.provider_state).unwrap(), provider_before);
+
+    let apply = scenario.success(&["apply", "--auto-approve", "."]);
+    assert!(
+        text(&apply).contains("No changes needed"),
+        "{}",
+        text(&apply)
+    );
+    assert_eq!(fs::read(&scenario.provider_state).unwrap(), provider_before);
+    assert_eq!(scenario.provider_attributes()["dropped_attr"], "old");
+    scenario.assert_no_mutations();
+}
+
+#[test]
 fn non_removable_removal_reports_both_resources_in_one_plan() {
     let scenario = Scenario::applied("two_resources");
     scenario.edit();

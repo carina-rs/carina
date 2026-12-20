@@ -2158,8 +2158,12 @@ pub(super) fn find_changed_attributes_with_ignores<'a>(
     // attribute removal is not detected for those rows. A later desired-backed
     // state write can seed the record from desired keys (never provider keys),
     // after which removals of those recorded keys are detectable.
+    // When a schema is available, keys it no longer declares are stale state,
+    // not removals. Without a schema, retain the existing removal inventory.
     for key in &projected.previously_authored_top_level_attributes {
-        if masked.desired().contains_key(key) {
+        if masked.desired().contains_key(key)
+            || schema.is_some_and(|schema| !schema.attributes.contains_key(key))
+        {
             continue;
         }
         if projected_current.contains_key(key) {
