@@ -63,6 +63,8 @@ pub enum PlanComparisonError {
     Provider(#[from] HostError),
     #[error(transparent)]
     Reference(#[from] Box<crate::references::ReferencePlanError>),
+    #[error("Cannot plan attribute removal")] // error-chain: caller-renders-sources
+    AttributeRemoval(#[from] crate::plan::AttributeRemovalError),
     #[error(transparent)]
     Secret(crate::value::SerializationError),
     #[error(transparent)]
@@ -123,8 +125,8 @@ impl PlanInputSavedAttributes {
 /// Project the differ's managed-resource decision into the attribute
 /// definitiveness required by reference/coalesce resolution.
 ///
-/// This deliberately reuses `diff_present` and the same non-removable-removal
-/// filter as plan generation. It does not compare authored values inside the
+/// This deliberately reuses `diff_present` and the same removal check as
+/// plan generation. It does not compare authored values inside the
 /// binding layer: callers first resolve the desired resources, then the differ
 /// says whether the refreshed snapshot has no effect, an in-place update, or
 /// an unavailable/replacement result.
@@ -287,13 +289,22 @@ pub(crate) fn managed_binding_stability_for_resources<'a, D: 'a + Clone>(
                 changed_attributes, ..
             } => changed_attributes,
         };
-        let changed_attributes = plan::filter_non_removable_removals(
-            &resource.id.provider,
-            &resource.id.resource_type,
-            resource,
-            changed_attributes,
-            registry,
-        );
+        let changes = PlanningComparison::with_references(references, &resource.id, |context| {
+            let authored_views = comparison::project_authored_attribute_views(
+                &masked,
+                prev_explicit.get(&resource.id),
+                Some(schema.as_schema()),
+                context,
+            );
+            plan::check_attribute_removals(
+                resource,
+                changed_attributes,
+                &authored_views,
+                schema.as_schema(),
+                context,
+            )
+        })??;
+        let (changed_attributes, changed_create_only) = changes.into_parts();
         if changed_attributes.is_empty() {
             result.insert(
                 resource.id.clone(),
@@ -301,22 +312,7 @@ pub(crate) fn managed_binding_stability_for_resources<'a, D: 'a + Clone>(
             );
             continue;
         }
-        if PlanningComparison::with_references(references, &resource.id, |context| {
-            let authored_views = comparison::project_authored_attribute_views(
-                &masked,
-                prev_explicit.get(&resource.id),
-                Some(schema.as_schema()),
-                context,
-            );
-            !plan::find_changed_create_only_for_resource(
-                &changed_attributes,
-                resource,
-                &authored_views,
-                schema.as_schema(),
-                context,
-            )
-            .is_empty()
-        })? {
+        if changed_create_only.is_some() {
             result.insert(resource.id.clone(), ManagedBindingStability::Unavailable);
             continue;
         }

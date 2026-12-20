@@ -263,6 +263,11 @@ pub fn builtin_schemas() -> Vec<ValidatedResourceSchema> {
                     .build(),
             )
             .attribute(
+                AttributeSchema::optional("non_removable_value", AttributeType::string())
+                    .non_removable()
+                    .build(),
+            )
+            .attribute(
                 AttributeSchema::optional(
                     "choice",
                     AttributeType::union(vec![

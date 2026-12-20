@@ -825,36 +825,63 @@ fn cascade_ref_attrs(resource: &ResolvedResource, dependency: &ResolvedResourceI
         .collect()
 }
 
-/// Filter out non-removable attribute removals from the changed list.
-/// A "removal" is an attribute that appears in `changed_attributes` but not in `to`.
-/// Only attributes marked as `removable` in the schema should be kept as removals.
-/// Non-removal changes (attribute present in `to`) are always kept.
-pub(super) fn filter_non_removable_removals<S, D>(
-    provider: &str,
-    resource_type: &str,
+pub(super) struct KeptAttributeChanges {
+    changed_attributes: Vec<String>,
+    changed_create_only: Option<ChangedCreateOnly>,
+}
+
+impl KeptAttributeChanges {
+    pub(super) fn into_parts(self) -> (Vec<String>, Option<ChangedCreateOnly>) {
+        (self.changed_attributes, self.changed_create_only)
+    }
+}
+
+/// Keep the complete change inventory or reject a previously authored removal.
+/// An independently required replacement can omit these optional inputs.
+pub(super) fn check_attribute_removals<S, D>(
     to: &Resource<S, crate::resource::NoPlaceholder, crate::resource::AbsoluteBindingAddress, D>,
     changed_attributes: Vec<String>,
-    registry: &SchemaRegistry,
-) -> Vec<String> {
-    let Some(schema) = registry.get(provider, resource_type, SchemaKind::Resource) else {
-        // No schema available — keep all changes (conservative)
-        return changed_attributes;
-    };
-    let schema = schema.as_schema();
-
-    let removable_attrs = schema.removable_attributes();
-
-    changed_attributes
-        .into_iter()
-        .filter(|attr| {
-            // Keep if the attribute is still in desired (it's a change, not a removal)
-            if to.attributes.contains_key(attr) {
-                return true;
-            }
-            // It's a removal — only keep if the attribute is removable
-            removable_attrs.contains(&attr.as_str())
-        })
-        .collect()
+    views: &AuthoredAttributeViews<'_>,
+    schema: &ResourceSchema,
+    context: &PlanningComparison<'_>,
+) -> Result<KeptAttributeChanges, crate::plan::AttributeRemovalError> {
+    // Removing the create-only input must not itself authorize replacement.
+    // Preserve the existing nested create-only comparison for authored inputs.
+    let changed_create_only = ChangedCreateOnly::new(
+        find_changed_create_only_for_resource(&changed_attributes, to, views, schema, context)
+            .into_iter()
+            .filter(|attribute| to.attributes.contains_key(attribute))
+            .collect(),
+    );
+    if changed_create_only.is_none() {
+        let removable = schema.removable_attributes();
+        let create_only = schema.create_only_attributes();
+        let rejected = changed_attributes
+            .iter()
+            .filter(|attribute| {
+                !to.attributes.contains_key(*attribute)
+                    && views.was_previously_authored(attribute)
+                    && (create_only.contains(&attribute.as_str())
+                        || !removable.contains(&attribute.as_str()))
+            })
+            .min();
+        if let Some(attribute) = rejected {
+            let restriction = if create_only.contains(&attribute.as_str()) {
+                crate::plan::AttributeRemovalRestriction::CreateOnly
+            } else {
+                crate::plan::AttributeRemovalRestriction::NonRemovable
+            };
+            return Err(crate::plan::AttributeRemovalError::new(
+                to.id.clone(),
+                attribute.clone(),
+                restriction,
+            ));
+        }
+    }
+    Ok(KeptAttributeChanges {
+        changed_attributes,
+        changed_create_only,
+    })
 }
 
 /// Compute Diff for multiple resources and generate a Plan
@@ -1377,16 +1404,33 @@ fn create_plan_parts(
                             ignored_readable_differences,
                         );
                         let to = *to;
-                        // Filter out non-removable attribute removals.
-                        // A "removal" is an attribute in changed_attributes that is not in `to`.
-                        // Only attributes marked as `removable` in the schema should trigger removal.
-                        let changed_attributes = filter_non_removable_removals(
-                            &resource.id.provider,
-                            &resource.id.resource_type,
-                            &to,
-                            changed_attributes,
-                            registry,
-                        );
+                        let changes = PlanningComparison::with_references(
+                            references,
+                            &resource.id,
+                            |context| {
+                                let authored_views =
+                                    super::comparison::project_authored_attribute_views(
+                                        &masked,
+                                        prev_explicit_for_resource,
+                                        Some(schema),
+                                        context,
+                                    );
+                                check_attribute_removals(
+                                    &to,
+                                    changed_attributes,
+                                    &authored_views,
+                                    schema,
+                                    context,
+                                )
+                            },
+                        )?;
+                        let (changed_attributes, changed_create_only) = match changes {
+                            Ok(changes) => changes.into_parts(),
+                            Err(error) => {
+                                plan.add_error(error.into());
+                                continue;
+                            }
+                        };
 
                         if changed_attributes.is_empty() {
                             add_key_releases(&mut plan, &resource.id, result.releases);
@@ -1407,30 +1451,7 @@ fn create_plan_parts(
                         }
 
                         let identifier = present.identifier().clone();
-                        let changed_create_only = PlanningComparison::with_references(
-                            references,
-                            &resource.id,
-                            |context| {
-                                let authored_views =
-                                    super::comparison::project_authored_attribute_views(
-                                        &masked,
-                                        prev_explicit_for_resource,
-                                        Some(schema),
-                                        context,
-                                    );
-                                find_changed_create_only(
-                                    &changed_attributes,
-                                    comparison_desired.authored(),
-                                    &authored_views,
-                                    schema,
-                                    context,
-                                )
-                            },
-                        )?;
-
-                        if let Some(changed_create_only) =
-                            ChangedCreateOnly::new(changed_create_only)
-                        {
+                        if let Some(changed_create_only) = changed_create_only {
                             let prevent_destroy_source = owner_schema
                                 .resolve_directives(&resource.directives)
                                 .prevent_destroy_source();

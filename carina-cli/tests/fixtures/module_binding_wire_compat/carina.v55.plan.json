@@ -1790,7 +1790,7 @@
             "kind": "resource",
             "resource_type": "test.resource",
             "fingerprint": {
-              "present": "45b2dab211e4294bb4b088c4b89580bd3d039b39e36761580f576f5b5d5ab2a7"
+              "present": "71f6a6d8fca48500b64086bf01eaa8a7db578cd96e3ae3f5bd312500b2d7d24c"
             }
           },
           {

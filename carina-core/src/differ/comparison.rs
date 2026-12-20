@@ -1930,6 +1930,12 @@ impl AuthoredAttributeViews<'_> {
     pub(super) fn desired(&self) -> &CanonicalComparisonAttributes {
         self.masked.desired()
     }
+
+    pub(super) fn was_previously_authored(&self, attribute: &str) -> bool {
+        self.previously_authored_top_level_attributes
+            .iter()
+            .any(|previous| previous == attribute)
+    }
 }
 
 /// Apply the persisted authoring tree to current and saved values.

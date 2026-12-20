@@ -906,6 +906,22 @@ impl ReferencePreparation {
                     ),
                 }))
             }
+            Err(crate::differ::PlanComparisonError::AttributeRemoval(error)) => {
+                let resource = error.resource_id().clone();
+                Err(Box::new(ReferencePlanError {
+                    instance: ProviderInstanceKey::from(&resource),
+                    resource,
+                    path: "<planning>".into(),
+                    raw: "<planning>".into(),
+                    source: ReferenceFailure::Call(
+                        HostError::invalid_input_caused_by(
+                            "Cannot plan attribute removal",
+                            crate::provider_text::HostDiagnostic::capture_host_or_provider(error),
+                        )
+                        .into(),
+                    ),
+                }))
+            }
             Err(crate::differ::PlanComparisonError::Resource(error)) => {
                 Err(Box::new(ReferencePlanError {
                     instance: ProviderInstanceKey::from(&desired[0].id),

@@ -4182,12 +4182,9 @@ fn create_plan_detects_attribute_removal() {
 
 #[test]
 fn create_plan_filters_non_removable_attribute_removal() {
-    // When schema is available, only removable attributes should trigger removal.
-    // "region" is not removable, "tags" is removable.
-    let resources = vec![Resource::new("s3.Bucket", "test").with_attribute(
-        "region",
-        Value::Concrete(ConcreteValue::String("ap-northeast-1".into())),
-    )];
+    // Removing a non-removable attribute rejects the update, even when a
+    // removable attribute is removed in the same edit.
+    let resources = vec![Resource::new("s3.Bucket", "test")];
 
     let mut current_states = HashMap::new();
     let mut attrs = HashMap::new();
@@ -4214,7 +4211,7 @@ fn create_plan_filters_non_removable_attribute_removal() {
     );
 
     // Schema: tags is auto-removable (optional, not create-only),
-    // region is explicitly non-removable (provider-inherited)
+    // region is explicitly non-removable
     let mut schemas = SchemaRegistry::new();
     schemas.insert(
         "",
@@ -4252,28 +4249,12 @@ fn create_plan_filters_non_removable_attribute_removal() {
         &[],
     );
 
-    assert_eq!(plan.effects().len(), 1);
-    match &plan.effects()[0] {
-        Effect::Update {
-            changed_attributes, ..
-        } => {
-            assert!(
-                changed_attributes.contains(&"tags".to_string()),
-                "Should detect removable 'tags' removal"
-            );
-            assert!(
-                !changed_attributes.contains(&"region".to_string()),
-                "Should NOT detect non-removable 'region' removal"
-            );
-        }
-        _ => panic!("Expected Update effect"),
-    }
+    assert_rejected_attribute_removal(&plan, "region", false);
 }
 
 #[test]
 fn create_plan_skips_update_when_only_non_removable_removal() {
-    // When the only "change" is a non-removable attribute removal,
-    // the plan should have no effects (no spurious Update).
+    // A removal on its own must be an error, not a successful empty plan.
     let resources = vec![Resource::new("s3.Bucket", "test").with_attribute(
         "bucket",
         Value::Concrete(ConcreteValue::String("my-bucket".into())),
@@ -4334,11 +4315,272 @@ fn create_plan_skips_update_when_only_non_removable_removal() {
         &[],
     );
 
+    assert_rejected_attribute_removal(&plan, "region", false);
+}
+
+fn assert_rejected_attribute_removal(plan: &crate::plan::Plan, attribute: &str, create_only: bool) {
+    assert_eq!(plan.errors().len(), 1, "expected removal error: {plan:?}");
     assert!(
         plan.effects().is_empty(),
-        "Should not generate spurious Update for non-removable attribute removal, got {:?}",
-        plan.effects()
+        "rejected update must not execute"
     );
+    let PlanErrorKind::AttributeRemoval(error) = &plan.errors()[0].kind else {
+        panic!(
+            "expected typed attribute removal error: {:?}",
+            plan.errors()
+        );
+    };
+    assert_eq!(error.attribute(), attribute);
+    assert_eq!(
+        error.restriction(),
+        if create_only {
+            crate::plan::AttributeRemovalRestriction::CreateOnly
+        } else {
+            crate::plan::AttributeRemovalRestriction::NonRemovable
+        },
+    );
+    let message = plan.errors()[0]
+        .display_with_project_dir(std::path::Path::new("."))
+        .to_string();
+    assert!(message.contains(attribute), "{message}");
+    assert!(message.contains("put the line back"), "{message}");
+    assert_eq!(
+        message.contains("must be replaced"),
+        create_only,
+        "{message}"
+    );
+}
+
+struct AttributeRemovalFixture {
+    desired: Resource,
+    current: HashMap<ResourceId, PlanInputCurrent>,
+    schemas: SchemaRegistry,
+    previous: HashMap<ResourceId, ExplicitFieldsView>,
+}
+
+impl AttributeRemovalFixture {
+    fn new(attribute: &str, authored: bool, replace: bool, update_comment: bool) -> Self {
+        let string = |value: &str| Value::Concrete(ConcreteValue::String(value.into()));
+        let mut desired = Resource::with_provider("mock", "test.resource", "r", None)
+            .with_attribute("name", string(if replace { "r2" } else { "r" }));
+        if update_comment {
+            desired = desired.with_attribute("comment", string("new"));
+        }
+        let id = desired.id.clone();
+        let mut schemas = SchemaRegistry::new();
+        schemas.insert(
+            "mock",
+            PatternResourceSchema::new("test.resource")
+                .attribute(
+                    PatternAttributeSchema::required("name", PatternAttributeType::string())
+                        .create_only()
+                        .build(),
+                )
+                .attribute(
+                    PatternAttributeSchema::optional(
+                        "replacement_key",
+                        PatternAttributeType::string(),
+                    )
+                    .create_only()
+                    .build(),
+                )
+                .attribute(
+                    PatternAttributeSchema::optional(
+                        "non_removable_value",
+                        PatternAttributeType::string(),
+                    )
+                    .non_removable()
+                    .build(),
+                )
+                .attribute(
+                    PatternAttributeSchema::optional("comment", PatternAttributeType::string())
+                        .build(),
+                )
+                .validate()
+                .unwrap(),
+        );
+        let current = crate::resource::into_plan_input_current_map_from_states(
+            HashMap::from([(
+                id.clone(),
+                existing_state(
+                    id.clone(),
+                    HashMap::from([
+                        ("name".into(), string("r")),
+                        (attribute.into(), string("a")),
+                    ]),
+                ),
+            )]),
+            &schemas,
+            std::slice::from_ref(&desired),
+        );
+        let keys = if authored {
+            vec!["name", attribute]
+        } else {
+            vec!["name"]
+        };
+        Self {
+            desired,
+            current,
+            schemas,
+            previous: HashMap::from([(id, explicit_top_level(&keys))]),
+        }
+    }
+
+    fn plan(&self) -> crate::plan::Plan {
+        create_plan(
+            std::slice::from_ref(&self.desired),
+            &[],
+            &crate::provider::ProviderRouter::new(),
+            &self.current,
+            &HashMap::new(),
+            &self.schemas,
+            &empty_lifted_saved_attrs(),
+            &self.previous,
+            &Orphans::new(),
+            &[],
+        )
+    }
+
+    fn stability(&self) -> PlanComparisonResult<HashMap<ResourceId, ManagedBindingStability>> {
+        let (schemas, provider) = crate::provider::comparison_fixture_for_test(
+            &self.schemas,
+            std::iter::once(&self.desired.id),
+        );
+        pre_graph_managed_binding_stability(
+            std::slice::from_ref(&self.desired),
+            &self.current,
+            &schemas,
+            &empty_lifted_saved_attrs(),
+            &self.previous,
+            &provider,
+            &crate::references::prepare_empty_for_tests(),
+        )
+        .expect("fixture lifecycle must resolve")
+    }
+}
+
+#[test]
+fn create_plan_rejects_authored_create_only_removal() {
+    for update_comment in [false, true] {
+        let fixture = AttributeRemovalFixture::new("replacement_key", true, false, update_comment);
+        let plan = fixture.plan();
+        assert_rejected_attribute_removal(&plan, "replacement_key", true);
+        assert_eq!(plan.errors()[0].resource_id, fixture.desired.id);
+    }
+}
+
+#[test]
+fn create_plan_rejects_create_only_removal_declared_removable() {
+    let mut fixture = AttributeRemovalFixture::new("replacement_key", true, false, false);
+    fixture.schemas.insert(
+        "mock",
+        PatternResourceSchema::new("test.resource")
+            .attribute(
+                PatternAttributeSchema::required("name", PatternAttributeType::string())
+                    .create_only()
+                    .build(),
+            )
+            .attribute(
+                PatternAttributeSchema::optional("replacement_key", PatternAttributeType::string())
+                    .create_only()
+                    .removable()
+                    .build(),
+            )
+            .validate()
+            .unwrap(),
+    );
+    assert_rejected_attribute_removal(&fixture.plan(), "replacement_key", true);
+    assert!(fixture.stability().is_err());
+}
+
+#[test]
+fn create_plan_keeps_provider_filled_unwritten_create_only_value() {
+    let fixture = AttributeRemovalFixture::new("replacement_key", false, false, false);
+    let plan = fixture.plan();
+    assert!(!plan.has_errors(), "{plan:?}");
+    assert!(plan.effects().is_empty(), "{plan:?}");
+    assert_eq!(
+        fixture.stability().unwrap().get(&fixture.desired.id),
+        Some(&ManagedBindingStability::NoPlannedEffect),
+    );
+}
+
+#[test]
+fn create_plan_allows_create_only_removal_during_replacement() {
+    let fixture = AttributeRemovalFixture::new("replacement_key", true, true, false);
+    let plan = fixture.plan();
+    assert!(!plan.has_errors(), "{plan:?}");
+    assert_eq!(plan.replace_display.len(), 1, "{plan:?}");
+    assert_eq!(plan.effects().len(), 2, "{plan:?}");
+    assert_eq!(
+        &*plan.replace_display[0].changed_create_only,
+        &["name".to_string()]
+    );
+    assert!(
+        plan.replace_display[0]
+            .previous_attributes
+            .contains_key("replacement_key")
+    );
+    assert_eq!(
+        fixture.stability().unwrap().get(&fixture.desired.id),
+        Some(&ManagedBindingStability::Unavailable),
+    );
+}
+
+#[test]
+fn create_plan_rejects_mutable_non_removable_removal() {
+    let fixture = AttributeRemovalFixture::new("non_removable_value", true, false, true);
+    assert_rejected_attribute_removal(&fixture.plan(), "non_removable_value", false);
+}
+
+#[test]
+fn create_plan_updates_mutable_non_removable_value() {
+    let mut fixture = AttributeRemovalFixture::new("non_removable_value", true, false, false);
+    fixture.desired = fixture.desired.with_attribute(
+        "non_removable_value",
+        Value::Concrete(ConcreteValue::String("b".into())),
+    );
+    let plan = fixture.plan();
+    assert!(!plan.has_errors(), "{plan:?}");
+    assert!(
+        matches!(plan.effects(), [Effect::Update { changed_attributes, .. }]
+        if changed_attributes == &["non_removable_value".to_string()])
+    );
+}
+
+#[test]
+fn create_plan_applies_removable_attribute_removal() {
+    let fixture = AttributeRemovalFixture::new("comment", true, false, false);
+    let plan = fixture.plan();
+    assert!(!plan.has_errors(), "{plan:?}");
+    assert!(
+        matches!(plan.effects(), [Effect::Update { changed_attributes, .. }]
+        if changed_attributes == &["comment".to_string()])
+    );
+    assert!(
+        matches!(fixture.stability().unwrap().get(&fixture.desired.id),
+        Some(ManagedBindingStability::Updating { changed_attributes, .. })
+        if changed_attributes == &HashSet::from(["comment".to_string()]))
+    );
+}
+
+#[test]
+fn managed_binding_stability_rejects_authored_non_removable_removal() {
+    for attribute in ["replacement_key", "non_removable_value"] {
+        let fixture = AttributeRemovalFixture::new(attribute, true, false, true);
+        let error = fixture
+            .stability()
+            .expect_err("removal must not be silently discarded");
+        let source = std::error::Error::source(&error).expect("keep the typed source");
+        let removal = source
+            .downcast_ref::<crate::plan::AttributeRemovalError>()
+            .expect("comparison must retain the removal error type");
+        assert_eq!(removal.resource_id(), &fixture.desired.id);
+        assert_eq!(removal.attribute(), attribute);
+        let message = source.to_string();
+        assert!(message.contains("r"), "{message}");
+        assert!(message.contains(attribute), "{message}");
+    }
 }
 
 #[test]

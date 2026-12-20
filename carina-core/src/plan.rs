@@ -61,6 +61,74 @@ pub struct PlanError {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AttributeRemovalRestriction {
+    CreateOnly,
+    NonRemovable,
+}
+
+/// A previously authored top-level input cannot be omitted from an in-place update.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttributeRemovalError {
+    resource_id: Box<ResourceId>,
+    attribute: String,
+    restriction: AttributeRemovalRestriction,
+}
+
+impl AttributeRemovalError {
+    pub(crate) fn new(
+        resource_id: ResourceId,
+        attribute: String,
+        restriction: AttributeRemovalRestriction,
+    ) -> Self {
+        Self {
+            resource_id: Box::new(resource_id),
+            attribute,
+            restriction,
+        }
+    }
+
+    pub fn resource_id(&self) -> &ResourceId {
+        &self.resource_id
+    }
+
+    pub fn attribute(&self) -> &str {
+        &self.attribute
+    }
+
+    pub fn restriction(&self) -> AttributeRemovalRestriction {
+        self.restriction
+    }
+}
+
+impl std::fmt::Display for AttributeRemovalError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut text = crate::provider_text::DiagnosticTextBuilder::default();
+        text.push_inline_str(&format!(
+            "{}: cannot remove attribute '{}'",
+            self.resource_id, self.attribute,
+        ));
+        text.push_str(match self.restriction {
+            AttributeRemovalRestriction::CreateOnly => {
+                ": it is create-only; put the line back, or the resource must be replaced"
+            }
+            AttributeRemovalRestriction::NonRemovable => ": it is non-removable; put the line back",
+        });
+        write!(f, "{}", text.finish())
+    }
+}
+
+impl std::error::Error for AttributeRemovalError {}
+
+impl From<AttributeRemovalError> for PlanError {
+    fn from(error: AttributeRemovalError) -> Self {
+        Self::new(
+            error.resource_id().clone(),
+            PlanErrorKind::AttributeRemoval(error),
+        )
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PreventDestroyAction {
     Replace,
     Delete,
@@ -145,6 +213,7 @@ pub enum CreateBeforeDestroyError {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum PlanErrorKind {
+    AttributeRemoval(AttributeRemovalError),
     InputRule {
         path: String,
         code: String,
@@ -391,11 +460,12 @@ impl PlanErrorKind {
         f: &mut std::fmt::Formatter<'_>,
         project_dir: &Path,
     ) -> std::fmt::Result {
-        // Input-rule, unique-name and dependent-list diagnostics own their budget.
+        // Input-rule, removal, unique-name and dependent-list diagnostics own their budget.
         // Preserve their complete truncation marker rather than budgeting twice.
         if matches!(
             self,
             Self::InputRule { .. }
+                | Self::AttributeRemoval(_)
                 | Self::UnchangedUniqueName(_)
                 | Self::CreateBeforeDestroyRequiredByDependent { .. }
         ) {
@@ -424,6 +494,7 @@ impl PlanErrorKind {
 
     fn fmt_context(&self, f: &mut std::fmt::Formatter<'_>, project_dir: &Path) -> std::fmt::Result {
         match self {
+            Self::AttributeRemoval(error) => write!(f, "{error}"),
             Self::InputRule { path, code, reason, context } => {
                 let operation = match context {
                     crate::input_rules::InputWriteContext::Update => "update",
@@ -576,6 +647,7 @@ impl PlanError {
             // The synthetic `_virtual` id is internal correlation metadata,
             // not a second user-facing resource identity.
             PlanErrorKind::ModuleConstraint(diagnostic) => write!(f, "{diagnostic}"),
+            PlanErrorKind::AttributeRemoval(error) => write!(f, "{error}"),
             PlanErrorKind::Knowledge { attribute, error } => {
                 write!(f, "{}.{attribute}: {error}", self.resource_id)
             }
