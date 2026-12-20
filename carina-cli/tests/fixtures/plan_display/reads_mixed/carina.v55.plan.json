@@ -383,7 +383,7 @@
             "kind": "resource",
             "resource_type": "test.resource",
             "fingerprint": {
-              "present": "71f6a6d8fca48500b64086bf01eaa8a7db578cd96e3ae3f5bd312500b2d7d24c"
+              "present": "96bda742807588ec0fac68ce99d6c7bfe2fbee8d87907b2487fa55931eab48ba"
             }
           },
           {

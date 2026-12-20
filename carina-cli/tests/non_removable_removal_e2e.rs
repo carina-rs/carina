@@ -143,6 +143,155 @@ fn assert_removal_error(output: &Output, attribute: &str, create_only: bool) {
 }
 
 #[test]
+fn non_removable_removal_write_only_create_secret_rejects_plan_and_apply() {
+    assert_write_only_removal_rejected("write_only_create", "create_secret", true);
+}
+
+#[test]
+fn non_removable_removal_write_only_pinned_secret_rejects_plan_and_apply() {
+    assert_write_only_removal_rejected("write_only_pinned", "pinned_secret", false);
+}
+
+fn assert_write_only_removal_rejected(case: &str, attribute: &str, create_only: bool) {
+    let scenario = Scenario::applied(case);
+    assert_eq!(
+        scenario.stored_row()["current"]["attributes"][attribute],
+        "accepted"
+    );
+    assert!(
+        scenario.stored_row()["explicit"]["children"]
+            .get(attribute)
+            .is_some()
+    );
+    scenario.edit();
+    let state = fs::read(&scenario.state).unwrap();
+    let provider = fs::read(&scenario.provider_state).unwrap();
+
+    let plan = scenario.carina(&["plan", "."]);
+    let apply = scenario.carina(&["apply", "--auto-approve", "."]);
+    assert_removal_error(&plan, attribute, create_only);
+    assert_removal_error(&apply, attribute, create_only);
+    assert_eq!(plan.status.code(), Some(1), "{}", text(&plan));
+    assert_eq!(apply.status.code(), plan.status.code(), "{}", text(&apply));
+    assert!(text(&apply).contains("Lock acquired"), "{}", text(&apply));
+    let plan_text = text(&plan);
+    let error = plan_text
+        .lines()
+        .find(|line| line.contains("put the line back"))
+        .unwrap();
+    assert!(
+        text(&apply).lines().any(|line| line == error),
+        "{}",
+        text(&apply)
+    );
+    assert_eq!(fs::read(&scenario.state).unwrap(), state);
+    assert_eq!(fs::read(&scenario.provider_state).unwrap(), provider);
+    assert_eq!(scenario.provider_attributes()[attribute], "accepted");
+    scenario.assert_no_mutations();
+}
+
+#[test]
+fn non_removable_removal_write_only_password_removal_stays_an_ordinary_update_as_on_main() {
+    let scenario = Scenario::applied("write_only_removable");
+    scenario.edit();
+    let provider = fs::read(&scenario.provider_state).unwrap();
+
+    let plan = scenario.success(&["plan", "."]);
+    assert_eq!(plan.status.code(), Some(0), "{}", text(&plan));
+    // Plan body recorded from origin/main with the same fixture.
+    assert!(
+        text(&plan).contains(concat!(
+            "Execution Plan:\n\n",
+            "  ~ mock.test.resource r\n",
+            "      password: 'accepted' → (removed)\n",
+            "      # (1 unchanged attribute hidden)\n\n",
+            "Plan: 0 to add, 1 to change, 0 to destroy."
+        )),
+        "{}",
+        text(&plan)
+    );
+    assert_eq!(fs::read(&scenario.provider_state).unwrap(), provider);
+    scenario.assert_no_mutations();
+
+    scenario.success(&["apply", "--auto-approve", "."]);
+    assert!(scenario.provider_attributes().get("password").is_none());
+    assert!(
+        scenario.stored_row()["current"]["attributes"]
+            .get("password")
+            .is_none()
+    );
+    let operations = fs::read_to_string(&scenario.operations).unwrap();
+    let mutations: Vec<_> = operations
+        .lines()
+        .filter(|line| !line.starts_with("read "))
+        .collect();
+    assert_eq!(mutations, vec!["update test.resource.r"], "{operations}");
+}
+
+#[test]
+fn non_removable_removal_write_only_replacement_has_expected_body_without_error() {
+    let scenario = Scenario::applied("write_only_replacement");
+    scenario.edit();
+    let plan = scenario.success(&["plan", "."]);
+    let message = text(&plan);
+    let lines: Vec<_> = message
+        .lines()
+        .skip_while(|line| *line != "Execution Plan:")
+        .collect();
+    let summary = lines
+        .iter()
+        .position(|line| line.starts_with("Plan:"))
+        .unwrap();
+    assert_eq!(
+        lines[..=summary].join("\n"),
+        include_str!("fixtures/non_removable_removal/write_only_replacement/expected.plan.txt")
+            .trim_end(),
+        "{message}"
+    );
+    scenario.assert_no_mutations();
+}
+
+#[test]
+fn non_removable_removal_write_only_never_authored_stays_clean_after_refresh() {
+    let scenario = Scenario::applied("provider_default");
+    let mut provider = read_json(&scenario.provider_state);
+    let attributes = provider["states"]
+        .as_object_mut()
+        .unwrap()
+        .values_mut()
+        .next()
+        .unwrap();
+    for key in ["create_secret", "pinned_secret"] {
+        attributes[key] = json!("provider-default");
+    }
+    fs::write(
+        &scenario.provider_state,
+        serde_json::to_vec_pretty(&provider).unwrap(),
+    )
+    .unwrap();
+    let provider_before = fs::read(&scenario.provider_state).unwrap();
+
+    for refresh in [false, true] {
+        if refresh {
+            scenario.success(&["state", "refresh", "."]);
+        }
+        let row = scenario.stored_row();
+        let decoded: carina_state::ResourceState = serde_json::from_value(row.clone()).unwrap();
+        assert!(decoded.write_only_attributes().is_empty(), "{row}");
+        assert!(decoded.nested_write_only().is_empty(), "{row}");
+        for key in ["create_secret", "pinned_secret"] {
+            assert!(row["current"]["attributes"].get(key).is_none(), "{row}");
+            assert!(row["explicit"]["children"].get(key).is_none(), "{row}");
+        }
+        let plan = scenario.success(&["plan", "."]);
+        assert_eq!(plan.status.code(), Some(0), "{}", text(&plan));
+        assert!(text(&plan).contains("No changes"), "{}", text(&plan));
+    }
+    assert_eq!(fs::read(&scenario.provider_state).unwrap(), provider_before);
+    scenario.assert_no_mutations();
+}
+
+#[test]
 fn non_removable_removal_r1_plan_rejects_authored_create_only_removal() {
     let scenario = Scenario::applied("create_only");
     scenario.edit();
