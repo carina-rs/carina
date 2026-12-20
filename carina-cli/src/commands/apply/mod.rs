@@ -2197,6 +2197,7 @@ async fn run_apply_locked_owned(
                 moved_origins,
                 prev_explicit,
                 wait_aliases,
+                resolved_wait_bindings: _,
             } = artifacts;
             let execution_plan = plan.checked();
             #[cfg(any(test, feature = "test-utils"))]

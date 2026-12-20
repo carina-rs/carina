@@ -5,6 +5,46 @@ use crate::parser::{ProviderContext, TypeExpr};
 use crate::schema::SchemaRegistry;
 
 #[test]
+fn read_input_before_folding_looks_up_canonical_name_through_authored_alias() {
+    use crate::schema::{AttributeSchema, AttributeType, ResourceSchema};
+    let mut parsed =
+        crate::parser::parse_and_resolve("let q = read mock.Test { item = ['authored'] }").unwrap();
+    let source = &mut parsed.data_sources[0];
+    source
+        .authored_slots
+        .preserve_read_inputs_before_folding(&source.attributes);
+    let schema = ResourceSchema::new("Test")
+        .as_data_source()
+        .attribute(
+            AttributeSchema::optional("items", AttributeType::list(AttributeType::string()))
+                .with_block_name("item")
+                .build(),
+        )
+        .validate()
+        .unwrap();
+    source.authored_slots.bind_schema(schema.as_schema());
+    let ReadInputs::Captured(inputs) = source.authored_slots.read_inputs_before_folding() else {
+        panic!("expected captured read inputs");
+    };
+    assert!(!inputs.contains_key("items"));
+    for name in ["item", "items"] {
+        crate::assert_differ_eq!(
+            source
+                .authored_slots
+                .read_input_before_folding(name)
+                .unwrap(),
+            &inputs["item"]
+        );
+    }
+    assert!(
+        source
+            .authored_slots
+            .read_input_before_folding("missing")
+            .is_none()
+    );
+}
+
+#[test]
 fn round5_resource_and_data_source_references_do_not_enter_definition_blocks() {
     for read in [false, true] {
         let source = format!(

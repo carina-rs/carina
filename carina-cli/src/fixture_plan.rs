@@ -828,6 +828,7 @@ where
                 moved_origins,
                 prev_explicit,
                 wait_aliases: _,
+                resolved_wait_bindings: _,
             } = artifacts;
 
             let moved_hints =
@@ -896,6 +897,7 @@ where
                 moved_origins,
                 prev_explicit,
                 wait_aliases: _,
+                resolved_wait_bindings: _,
             } = artifacts;
 
             let classified = plan.classified().clone();

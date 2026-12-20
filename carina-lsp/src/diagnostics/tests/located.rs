@@ -1959,6 +1959,30 @@ fn cycle_belongs_only_to_members_and_preserves_value_edge() {
     );
 }
 
+#[test]
+fn cycle_through_wait_and_read_has_each_members_location() {
+    let directory = Directory::new(&[
+        ("main.crn", "provider aws {}\n"),
+        (
+            "sibling.crn",
+            "let cert = aws.acm.Certificate { domain_name = lookup.domain_name }\n",
+        ),
+        (
+            "wait.crn",
+            "let ready = wait cert { until = cert.status == 'ISSUED' }\n",
+        ),
+        (
+            "read.crn",
+            "let lookup = read aws.acm.Certificate { domain_name = ready.domain_name }\n",
+        ),
+    ]);
+    let engine = test_engine_with_wait_target();
+    let message = "Circular dependency detected: cert -> lookup -> ready -> cert";
+    directory.assert_sibling_owner(&engine, message, &[("lookup.domain_name", 0)]);
+    directory.assert_ranges(&engine, "wait.crn", message, &[("cert", 0)]);
+    directory.assert_ranges(&engine, "read.crn", message, &[("ready.domain_name", 0)]);
+}
+
 fn deferred_engine() -> DiagnosticEngine {
     use carina_core::schema::{AttributeSchema, AttributeType, ResourceSchema};
     let mut schemas = SchemaRegistry::new();

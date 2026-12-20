@@ -205,12 +205,6 @@ pub enum PlanErrorKind {
         wait_binding: String,
         reason: crate::provider_text::DiagnosticText,
     },
-    /// A plan-time observation cannot satisfy a read through a pending wait.
-    DataSourceReadBeforeWait {
-        wait_binding: String,
-        target: ResourceId,
-        target_binding: crate::resource::AbsoluteBindingAddress,
-    },
     /// A schema value constraint failed after one or more authored
     /// references became known.
     ResolvedValueConstraint {
@@ -528,14 +522,6 @@ impl PlanErrorKind {
                 wait_binding,
                 reason,
             } => write!(f, "wait `{wait_binding}`: {reason}"),
-            Self::DataSourceReadBeforeWait {
-                wait_binding,
-                target,
-                target_binding,
-            } => write!(
-                f,
-                "data source was read during planning before wait `{wait_binding}` on target `{target}` could hold; this combination is not supported yet. If the read does not need to wait, reference `{target_binding}` directly instead of `{wait_binding}`."
-            ),
             Self::Knowledge { attribute, error } => write!(f, "{attribute}: {error}"),
             Self::ValueResolution { attribute, error } => write!(f, "{attribute}: {error}"),
             Self::ResolvedValueConstraint {
@@ -623,7 +609,6 @@ impl PlanError {
             | PlanErrorKind::WaitTargetMissing { .. }
             | PlanErrorKind::WaitTargetIsDataSource { .. }
             | PlanErrorKind::WaitPredicateInvalid { .. }
-            | PlanErrorKind::DataSourceReadBeforeWait { .. }
             | PlanErrorKind::UnavailableSecret(_)
             | PlanErrorKind::IgnoredWriteOnlyValueUnavailable { .. }
             | PlanErrorKind::ResolvedValueConstraint { .. }) => {
