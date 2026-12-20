@@ -3026,12 +3026,10 @@ fn test_reconcile_prefixed_names_keeps_pending_when_prefix_changes() {
 
 #[test]
 fn test_reconcile_prefixed_names_issued_names() {
-    use crate::provider::{IssuedNames, PersistedAttributes};
+    use crate::provider::IssuedNames;
 
-    let recorded = IssuedNames::Recorded(
-        PersistedAttributes::from_encoded([("name".to_string(), serde_json::json!("a-issued12"))])
-            .unwrap(),
-    );
+    let recorded: IssuedNames =
+        serde_json::from_value(serde_json::json!({"name": "a-issued12"})).unwrap();
     for (issued_names, configured_prefix, expected) in [
         (recorded.clone(), "a-", Some("a-issued12")),
         (recorded, "b-", None),

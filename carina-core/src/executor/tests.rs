@@ -3531,7 +3531,7 @@ async fn create_dispatch_outcome_unknown_records_prepared_issued_names() {
         panic!("a prepared request must record its sent names");
     };
     assert_eq!(
-        names.plain_string_values(),
+        names.attributes().plain_string_values(),
         BTreeMap::from([("name".into(), sent_name.clone())])
     );
     let current = serde_json::to_value(
@@ -3572,7 +3572,7 @@ async fn cancelled_create_outcome_unknown_records_prepared_issued_names() {
         panic!("a cancelled prepared request must record its sent names");
     };
     assert_eq!(
-        names.plain_string_values(),
+        names.attributes().plain_string_values(),
         BTreeMap::from([("name".into(), sent_name.clone())])
     );
     let current = serde_json::to_value(

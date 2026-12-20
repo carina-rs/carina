@@ -589,7 +589,7 @@ fn outcome_unknown_blocks_both_desired_create_and_orphan_cleanup() {
         desired_plan.errors()[0].kind,
         PlanErrorKind::CreateOutcomeUnknown {
             resource: desired_id.clone(),
-            issued_names: crate::provider::IssuedNames::Recorded(Default::default()),
+            issued_names: serde_json::from_str("{}").unwrap(),
         }
     );
 
@@ -624,7 +624,7 @@ fn outcome_unknown_blocks_both_desired_create_and_orphan_cleanup() {
         orphan_plan.errors()[0].kind,
         PlanErrorKind::CreateOutcomeUnknown {
             resource: orphan_id,
-            issued_names: crate::provider::IssuedNames::Recorded(Default::default()),
+            issued_names: serde_json::from_str("{}").unwrap(),
         }
     );
 }

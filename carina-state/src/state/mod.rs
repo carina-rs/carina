@@ -3134,12 +3134,6 @@ impl ResourceState {
                     existing,
                     preferred_hashes,
                 )?;
-                let issued_names =
-                    carina_core::provider::IssuedNames::from_prepared_request_values(
-                        fresh.writeback(),
-                        &resource.prefixes,
-                        fresh.sent(),
-                    )?;
                 let mut write_only = selected.clone();
                 let sent_write_only = Self::sent_write_only_keys(schema, &selected);
                 write_only.retain_keys(|key| sent_write_only.contains(key));
@@ -3151,7 +3145,7 @@ impl ResourceState {
                         .is_some_and(carina_core::value::contains_secret)
                 });
                 (
-                    fresh.persist(write_only, secrets, issued_names),
+                    fresh.persist(write_only, secrets, &resource.prefixes)?,
                     Some(fresh.sent_desired_attributes()),
                 )
             }

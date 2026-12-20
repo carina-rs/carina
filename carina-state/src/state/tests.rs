@@ -8967,6 +8967,88 @@ async fn create_rows_agree_on_sent_membership_after_normalizer_drops_attribute()
 }
 
 #[test]
+fn in_flight_create_records_only_prepared_sent_prefix_names() {
+    use carina_core::provider::{HostCreateFailureKind, IssuedNames, PendingToken, ProviderError};
+
+    let string = |value: &str| Value::Concrete(ConcreteValue::String(value.into()));
+    for (sent, has_prefixes, expected) in [
+        (
+            Sent::AllRequestAttributes,
+            true,
+            serde_json::json!({"name": "a-prepared12", "other_name": "b-prepared34"}),
+        ),
+        (
+            Sent::only(["name", "sibling", "ordinary"]),
+            true,
+            serde_json::json!({"name": "a-prepared12"}),
+        ),
+        (Sent::only(["sibling"]), true, serde_json::json!({})),
+        (
+            Sent::only(Vec::<String>::new()),
+            true,
+            serde_json::json!({}),
+        ),
+        (Sent::AllRequestAttributes, false, serde_json::json!({})),
+    ] {
+        let mut resource = Resource::with_provider("mock", "test.resource", "issued-names", None)
+            .with_attribute("name", string("a-prepared12"))
+            .with_attribute("other_name", string("b-prepared34"))
+            .with_attribute("ordinary", string("non-prefix-value"))
+            .with_attribute(
+                "sibling",
+                Value::Deferred(DeferredValue::Secret(
+                    carina_core::resource::SecretPayload::from_observation(string(
+                        "secret sibling",
+                    )),
+                )),
+            );
+        if has_prefixes {
+            resource.prefixes = BTreeMap::from([
+                ("name".into(), "a-".into()),
+                ("other_name".into(), "b-".into()),
+            ]);
+        }
+        let prepared = prepared_write::create_permit(&resource);
+        let provider = create_fixture_provider("mock", move |attempt| {
+            Box::pin(std::future::ready(Err(attempt
+                .pending(PendingToken::new("issued-names-token"), sent.clone(), 1)
+                .preserve(ProviderError::internal("create remains in flight")))))
+        });
+        let boundary = crate::provider_text_fixtures::boundary(Box::new(provider));
+        let (create, _cancellation) = carina_core::executor::dispatch_create(&boundary, prepared);
+        let Err(failure) = ready_for_test(create) else {
+            panic!("fixture create must remain in flight");
+        };
+        let HostCreateFailureKind::InFlight { pending, .. } = failure.into_kind() else {
+            panic!("fixture must retain a fresh create continuation");
+        };
+
+        // The row's current desired values cannot replace what the prepared
+        // request actually sent.
+        resource.set_attr("name", string("a-not-sent"));
+        resource.set_attr("other_name", string("b-not-sent"));
+        let row = ResourceState::from_in_flight(
+            &resolved(&resource),
+            &pending,
+            None,
+            None,
+            None,
+            &exact_comparison_context(),
+        )
+        .unwrap();
+        let CurrentInstance::CreateInFlight { pending } = row.current() else {
+            panic!("row must retain its create continuation");
+        };
+        assert!(matches!(pending.issued_names(), IssuedNames::Recorded(_)));
+        let encoded = serde_json::to_value(&row).unwrap();
+        assert_eq!(encoded["current"]["envelope"]["issued_names"], expected);
+        assert!(!encoded.to_string().contains("secret sibling"));
+        let reloaded: ResourceState = serde_json::from_value(encoded.clone()).unwrap();
+        assert_eq!(serde_json::to_value(reloaded).unwrap(), encoded);
+    }
+}
+
+#[test]
 fn in_flight_create_explicit_matches_applied_after_request_canonicalization() {
     use carina_core::provider::{HostCreateFailureKind, PendingToken, ProviderError};
 

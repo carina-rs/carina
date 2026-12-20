@@ -1945,6 +1945,7 @@ pub fn reconcile_prefixed_names(
         let issued_values = match &state_info.issued_names {
             IssuedNames::NotRecorded => BTreeMap::new(),
             IssuedNames::Recorded(names) => names
+                .attributes()
                 .plain_string_values()
                 .into_iter()
                 .map(|(attribute, name)| (attribute, PrefixStateValue::Known(name)))

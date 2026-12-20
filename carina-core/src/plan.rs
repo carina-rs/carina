@@ -480,6 +480,7 @@ impl PlanErrorKind {
                     create_outcome_unknown_absent_resolution().hint(resource, project_dir);
                 f.write_str("the create may have reached the cloud, but its outcome is unknown")?;
                 if let IssuedNames::Recorded(names) = issued_names {
+                    let names = names.attributes();
                     for key in names.keys() {
                         let Some(value) = names.get(key) else { continue };
                         let rendered = match &value {
@@ -2929,32 +2930,21 @@ mod tests {
 
     #[test]
     fn create_outcome_unknown_hint_renders_issued_names_and_redacts_secret_hashes() {
-        use crate::provider::PersistedAttributes;
-
         let resource = ResourceId::with_provider_identity("mock", "test.resource", "r", None);
         let secret = "secret-prefix-issued12";
         let hash = crate::resource::RedactedSecretHash::generate(secret.as_bytes());
         for (issued_names, sent) in [
             (IssuedNames::NotRecorded, ""),
-            (IssuedNames::Recorded(PersistedAttributes::default()), ""),
+            (serde_json::from_str("{}").unwrap(), ""),
             (
-                IssuedNames::Recorded(
-                    PersistedAttributes::from_encoded([(
-                        "name".to_string(),
-                        serde_json::json!("a-804a0f92"),
-                    )])
-                    .unwrap(),
-                ),
+                serde_json::from_value(serde_json::json!({"name": "a-804a0f92"})).unwrap(),
                 "; sent name = \"a-804a0f92\"",
             ),
             (
-                IssuedNames::Recorded(
-                    PersistedAttributes::from_encoded([(
-                        "name".to_string(),
-                        serde_json::json!({"$secret": hash.encoded_digest()}),
-                    )])
-                    .unwrap(),
-                ),
+                serde_json::from_value(serde_json::json!({
+                    "name": {"$secret": hash.encoded_digest()}
+                }))
+                .unwrap(),
                 "; sent name = (secret)",
             ),
         ] {

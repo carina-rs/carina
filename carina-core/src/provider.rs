@@ -3226,6 +3226,43 @@ impl FreshPendingCreate {
     pub fn resolved_desired_attributes(&self) -> &SecretPreservingAttributes {
         self.writeback.attributes()
     }
+
+    /// Persist this continuation with names derived from its prepared request
+    /// and sent attributes, restricted to the resource's prefix attributes.
+    /// Callers cannot substitute an issued-name record.
+    ///
+    /// ```compile_fail,E0308
+    /// use carina_core::provider::{FreshPendingCreate, IssuedNames, PersistedAttributes};
+    ///
+    /// fn bypass(fresh: &FreshPendingCreate) {
+    ///     let _ = fresh.persist(
+    ///         PersistedAttributes::default(),
+    ///         PersistedAttributes::default(),
+    ///         IssuedNames::NotRecorded,
+    ///     );
+    /// }
+    /// ```
+    pub fn persist(
+        &self,
+        write_only: PersistedAttributes,
+        secrets: PersistedAttributes,
+        prefixes: &BTreeMap<String, String>,
+    ) -> Result<InFlightCreate, PersistedAttributesError> {
+        let issued_names =
+            IssuedNames::from_prepared_request_values(&self.writeback, prefixes, &self.sent)?;
+        Ok(InFlightCreate {
+            id: self.id.clone(),
+            pending: PendingRecord::Persisted(PendingEnvelope::new(
+                self.token.clone(),
+                self.identifier().cloned(),
+                write_only,
+                secrets,
+                issued_names,
+            )),
+            started_at: self.started_at.clone(),
+            dependency_bindings: Default::default(),
+        })
+    }
 }
 
 impl<W> FreshPendingCreate<W> {
@@ -3255,26 +3292,6 @@ impl<W> FreshPendingCreate<W> {
 
     pub fn started_at(&self) -> &Timestamp {
         &self.started_at
-    }
-
-    pub fn persist(
-        &self,
-        write_only: PersistedAttributes,
-        secrets: PersistedAttributes,
-        issued_names: IssuedNames,
-    ) -> InFlightCreate {
-        InFlightCreate {
-            id: self.id.clone(),
-            pending: PendingRecord::Persisted(PendingEnvelope::new(
-                self.token.clone(),
-                self.identifier().cloned(),
-                write_only,
-                secrets,
-                issued_names,
-            )),
-            started_at: self.started_at.clone(),
-            dependency_bindings: Default::default(),
-        }
     }
 
     #[cfg(any(test, feature = "test-utils"))]
@@ -3443,17 +3460,55 @@ impl PollAttempt {
 /// Prefix-generated names sent by this create. A legacy missing record is
 /// distinct from a recorded empty set (no prefix-generated names were sent).
 /// Values use the same persisted encoding and secret protection as attributes.
+///
+/// Arbitrary persisted attributes cannot become an issued-name record:
+///
+/// ```compile_fail,E0308
+/// use carina_core::provider::{IssuedNames, PersistedAttributes};
+///
+/// let attributes = PersistedAttributes::from_encoded([
+///     ("sibling".to_string(), serde_json::json!("arbitrary")),
+/// ]).unwrap();
+/// let _ = IssuedNames::Recorded(attributes);
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(untagged)]
 pub enum IssuedNames {
     NotRecorded,
-    Recorded(PersistedAttributes),
+    Recorded(RecordedNames),
+}
+
+/// Read-only names derived from a prepared create request or decoded from state.
+/// Its persisted attributes cannot be supplied by callers.
+///
+/// ```compile_fail,E0423
+/// use carina_core::provider::{PersistedAttributes, RecordedNames};
+///
+/// let _ = RecordedNames(PersistedAttributes::default());
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(transparent)]
+pub struct RecordedNames(PersistedAttributes);
+
+impl RecordedNames {
+    pub fn attributes(&self) -> &PersistedAttributes {
+        &self.0
+    }
+}
+
+impl<'de> Deserialize<'de> for RecordedNames {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let encoded = BTreeMap::<String, serde_json::Value>::deserialize(deserializer)?;
+        let names = PersistedAttributes::from_encoded(encoded)
+            .map_err(|error| serde::de::Error::custom(ProviderErrorSourceChain(&error)))?;
+        Ok(Self(names))
+    }
 }
 
 impl IssuedNames {
     /// Record prefix-generated values from the prepared request, restricted
     /// to the attributes sent by this create. An empty set is still recorded.
-    pub fn from_prepared_request_values(
+    pub(crate) fn from_prepared_request_values(
         writeback: &PreparedCreateWriteback,
         prefixes: &BTreeMap<String, String>,
         sent: &Sent,
@@ -3465,7 +3520,8 @@ impl IssuedNames {
             .iter()
             .filter(|(key, _)| prefixes.contains_key(*key) && sent.contains(*key))
             .map(|(key, value)| (key.clone(), value.clone()));
-        PersistedAttributes::from_typed_persisted_wire_values(values).map(Self::Recorded)
+        PersistedAttributes::from_typed_persisted_wire_values(values)
+            .map(|names| Self::Recorded(RecordedNames(names)))
     }
 
     pub(crate) fn is_not_recorded(&self) -> bool {
@@ -3479,10 +3535,7 @@ pub(crate) fn issued_names_not_recorded() -> IssuedNames {
 
 impl<'de> Deserialize<'de> for IssuedNames {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let encoded = BTreeMap::<String, serde_json::Value>::deserialize(deserializer)?;
-        let names = PersistedAttributes::from_encoded(encoded)
-            .map_err(|error| serde::de::Error::custom(ProviderErrorSourceChain(&error)))?;
-        Ok(Self::Recorded(names))
+        RecordedNames::deserialize(deserializer).map(Self::Recorded)
     }
 }
 
@@ -5310,7 +5363,7 @@ impl CreateAttempt {
         (
             Self::from_prepared_request(
                 id,
-                IssuedNames::Recorded(PersistedAttributes::default()),
+                serde_json::from_str("{}").expect("empty issued-name fixture must decode"),
                 reporter,
             ),
             receiver,
