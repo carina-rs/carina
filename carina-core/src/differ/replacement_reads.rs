@@ -121,7 +121,7 @@ impl<'a> ReplacementReadView<'a> {
             bindings.set_historical_with_completeness(
                 binding.as_str(),
                 attributes,
-                BindingValueSource::Local,
+                BindingValueSource::Managed,
                 completeness,
             );
         }
@@ -165,7 +165,7 @@ impl<'a> ReplacementReadView<'a> {
                 let Some(original) = original else { continue };
                 // Projection never falls back to an evaluated old value. Normal
                 // resolution/admission retains ownership of expression errors.
-                let value = match crate::resolver::project_ref_value_status(
+                let value = match crate::resolver::project_deferred_ref_value_status(
                     original,
                     &self.bindings,
                     &context,
