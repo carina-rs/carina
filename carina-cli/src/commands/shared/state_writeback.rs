@@ -188,43 +188,83 @@ impl NoProviderWrites {
     }
 }
 
+mod managed_observations {
+    use super::{Current, HashMap, NoProviderWrites, ResourceId, StateFile};
+
+    /// Managed observations admitted at the post-observation boundary.
+    /// The private field prevents a pre-apply map from bypassing either
+    /// state-row reconstruction or the no-provider-writes witness.
+    #[derive(Debug, Clone)]
+    pub(super) struct ManagedObservations {
+        current: HashMap<ResourceId, Current>,
+    }
+
+    impl ManagedObservations {
+        pub(super) fn from_saved_state<'a>(
+            state: &StateFile,
+            identities: impl Iterator<Item = &'a ResourceId>,
+        ) -> Self {
+            // Execution outcomes have already been materialized into these
+            // rows. A completed delete with no current row is explicitly Absent;
+            // a surviving or recreated current row remains authoritative.
+            let mut current = HashMap::new();
+            Self::overlay_state_rows(&mut current, state);
+            for id in identities {
+                current
+                    .entry(id.clone())
+                    .or_insert_with(|| Current::absent(id.clone()));
+            }
+            Self { current }
+        }
+
+        pub(super) fn without_mutations(
+            _no_provider_writes: NoProviderWrites,
+            observations: &HashMap<ResourceId, Current>,
+            state: &StateFile,
+        ) -> Self {
+            let mut current = observations.clone();
+            Self::overlay_state_rows(&mut current, state);
+            Self { current }
+        }
+
+        fn overlay_state_rows(current: &mut HashMap<ResourceId, Current>, state: &StateFile) {
+            for row in state.resources() {
+                let id = ResourceId::with_provider_identity(
+                    row.provider.clone(),
+                    row.resource_type.clone(),
+                    row.identity.clone(),
+                    row.directives.provider_instance.clone(),
+                );
+                let observation = state.build_state_for_resource(&id);
+                current.insert(id, observation);
+            }
+        }
+
+        pub(super) fn current(&self) -> &HashMap<ResourceId, Current> {
+            &self.current
+        }
+    }
+}
+
 /// Managed identities and observations ready for export resolution after an
 /// apply or state refresh.
 ///
 /// Resources supply binding identities and schema correspondence only.
-/// Managed attribute values enter the post-observation view exclusively
-/// through `ObservedManagedBindings`, built from the merged current states
-/// and the accepted nested write-only records in the current state rows.
-/// Export resolution accepts this bundle instead of a separate, potentially
-/// stale resource slice.
+/// Managed values after execution come from the state rows produced by
+/// writeback, including recorded create/read outcomes. Missing rows classify
+/// known identities as Absent; the executor's pre-apply snapshots cannot enter
+/// this view. Without provider writes, refreshed observations can also enter
+/// behind `NoProviderWrites`, with saved state rows taking precedence.
 ///
-/// Pinning the merge rule in a type closes a class of bug that
-/// recurred between #3266 and #3271. Two facts about the inputs:
-///
-/// 1. `state.resources` carries only **managed** resources — data
-///    sources are read each run and discarded at writeback, so
-///    consulting `state.resources` alone leaves any
-///    `<data_source>.<attr>` reference in `exports {}` unresolved
-///    (carina#3266, carina#3271).
-/// 2. `managed_current` and `data_source_values` together hold the live
-///    execution view. For managed resources, `managed_current` may still
-///    carry the **pre-apply** snapshot
-///    (whatever the executor read at refresh time, before the apply
-///    mutation ran), so the post-apply attribute values in
-///    `state.resources` must win on key collision.
-///
-/// The single correct merge is therefore: preserve the transient data-source
-/// map, clone `managed_current`, then overlay entries derived from
-/// `state.resources` so managed post-apply values win. Earlier ad-hoc call
-/// sites re-introduced the bug each time they forgot one half of the merge;
-/// this newtype forces the merge to happen exactly once, in
-/// the constructors below.
+/// Accepted nested write-only values come from the same current state rows.
+/// Transient data-source values remain separate because they have no managed
+/// state rows (carina#3266, carina#3271).
 #[derive(Debug, Clone)]
 pub(crate) struct PostApplyStates {
     managed_resources: Vec<
         Resource<ModuleSource, carina_core::resource::NoPlaceholder, AbsoluteBindingAddress, ()>,
     >,
-    managed_current: HashMap<ResourceId, Current>,
+    managed_observations: managed_observations::ManagedObservations,
     accepted: carina_core::provider::RawSavedAttrs,
     data_source_values: DataSourceValues,
 }
@@ -242,12 +282,20 @@ impl PostApplyStates {
         data_source_values: &DataSourceValues,
         state: &StateFile,
     ) -> Self {
-        Self::from_observations(
-            resources,
-            &result.managed_current,
-            data_source_values,
+        let managed_observations = managed_observations::ManagedObservations::from_saved_state(
             state,
-        )
+            resources
+                .iter()
+                .map(|resource| &resource.id)
+                .chain(result.applied_states.keys())
+                .chain(
+                    result
+                        .successfully_deleted
+                        .iter()
+                        .map(DeletedInstanceKey::id),
+                ),
+        );
+        Self::from_observations(resources, managed_observations, data_source_values, state)
     }
 
     /// Combine refreshed observations when no mutation ran in this process.
@@ -255,7 +303,7 @@ impl PostApplyStates {
     /// State-derived managed entries win on key collision (see the
     /// type-level doc-comment for why).
     pub(crate) fn without_mutations(
-        _no_provider_writes: NoProviderWrites,
+        no_provider_writes: NoProviderWrites,
         resources: &[Resource<
             ModuleSource,
             carina_core::resource::NoPlaceholder,
@@ -266,7 +314,12 @@ impl PostApplyStates {
         data_source_values: &DataSourceValues,
         state: &StateFile,
     ) -> Self {
-        Self::from_observations(resources, managed_current, data_source_values, state)
+        let managed_observations = managed_observations::ManagedObservations::without_mutations(
+            no_provider_writes,
+            managed_current,
+            state,
+        );
+        Self::from_observations(resources, managed_observations, data_source_values, state)
     }
 
     fn from_observations(
@@ -276,32 +329,20 @@ impl PostApplyStates {
             AbsoluteBindingAddress,
             (),
         >],
-        managed_current: &HashMap<ResourceId, Current>,
+        managed_observations: managed_observations::ManagedObservations,
         data_source_values: &DataSourceValues,
         state: &StateFile,
     ) -> Self {
-        let mut managed_current = managed_current.clone();
-        for rs in state.resources() {
-            let identity = rs.identity.clone();
-            let id = ResourceId::with_provider_identity(
-                rs.provider.clone(),
-                rs.resource_type.clone(),
-                identity,
-                rs.directives.provider_instance.clone(),
-            );
-            let current = state.build_state_for_resource(&id);
-            managed_current.insert(id, current);
-        }
         Self {
             managed_resources: resources.to_vec(),
-            managed_current,
+            managed_observations,
             accepted: state.build_saved_attrs(),
             data_source_values: data_source_values.clone(),
         }
     }
 
     pub(crate) fn managed_current(&self) -> &HashMap<ResourceId, Current> {
-        &self.managed_current
+        self.managed_observations.current()
     }
 
     pub(crate) fn data_source_values(&self) -> &DataSourceValues {
@@ -700,9 +741,9 @@ pub(crate) struct SkippedExport {
 /// The fix splits the resources by kind and re-resolves composition
 /// attributes against the post-apply view before exports use them:
 ///
-/// 1. Build `post_apply_states` from the live managed and data-source maps,
-///    overlaying managed entries derived from `state.resources` so applied
-///    attributes win over any pre-apply managed snapshot (carina#3266).
+/// 1. Build `post_apply_states` from managed rows after writeback and execution
+///    identities, classifying missing rows as Absent. Preserve the transient
+///    data-source map separately (carina#3266).
 /// 2. Split the resources into a managed view (Managed +
 ///    DataSource collapsed onto `Resource` by field projection)
 ///    and a composition view ([`LiveComposition::try_from`]).
@@ -2130,6 +2171,141 @@ mod post_apply_states_tests {
     use super::*;
     use carina_core::resource::{ConcreteValue, ResourceId, State, Value};
     use carina_state::{DeposedInstance, DeposedKey, ResourceState, StateFile};
+
+    #[test]
+    fn post_execution_observation_requires_matching_provider_instance() {
+        let old_id = ResourceId::with_provider_identity("mock", "test.resource", "r", None);
+        let resource =
+            Resource::with_provider("mock", "test.resource", "r", Some("other".to_string()))
+                .with_test_binding("r");
+        let observed = State::<carina_core::resource::NoPlaceholder>::existing(
+            old_id.clone(),
+            HashMap::from([(
+                "comment".into(),
+                Value::Concrete(ConcreteValue::String("c4".into())),
+            )]),
+        )
+        .with_identifier("old-id");
+        let mut state = StateFile::new();
+        state
+            .upsert_resource(
+                ResourceState::from_provider_state("test.resource", "r", "mock", &observed)
+                    .unwrap(),
+            )
+            .unwrap();
+        let mut result = ExecutionResult::<ModuleSource>::empty();
+        result
+            .managed_current
+            .insert(resource.id.clone(), Current::absent(resource.id.clone()));
+
+        let post = PostApplyStates::from_execution(
+            &result,
+            &[resource.clone().into_value_snapshot()],
+            &DataSourceValues::empty(),
+            &state,
+        );
+
+        let current = post.managed_current().get(&resource.id).unwrap();
+        assert!(matches!(current, Current::Absent(_)), "{current:?}");
+        assert!(matches!(
+            post.managed_current().get(&old_id),
+            Some(Current::Present(_))
+        ));
+    }
+
+    #[test]
+    fn completed_delete_without_recreation_is_absent_after_execution() {
+        let resource = Resource::with_provider("mock", "test.resource", "r", None)
+            .with_test_binding("r")
+            .with_attribute(
+                "comment",
+                Value::Concrete(ConcreteValue::String("c5".into())),
+            );
+        let old = State::<carina_core::resource::NoPlaceholder>::existing(
+            resource.id.clone(),
+            HashMap::from([(
+                "comment".into(),
+                Value::Concrete(ConcreteValue::String("c4".into())),
+            )]),
+        )
+        .with_identifier("old-id");
+        let mut result = ExecutionResult::<ModuleSource>::empty();
+        result.managed_current.insert(
+            resource.id.clone(),
+            Current::from_snapshot(old.to_snapshot()),
+        );
+        result
+            .successfully_deleted
+            .insert(DeletedInstanceKey::current(resource.id.clone(), "old-id"));
+
+        let post = PostApplyStates::from_execution(
+            &result,
+            &[resource.clone().into_value_snapshot()],
+            &DataSourceValues::empty(),
+            &StateFile::new(),
+        );
+
+        let current = post.managed_current().get(&resource.id).unwrap();
+        assert!(matches!(current, Current::Absent(_)), "{current:?}");
+    }
+
+    #[test]
+    fn completed_delete_does_not_hide_saved_replacement_observation() {
+        let resource = Resource::with_provider("mock", "test.resource", "r", None)
+            .with_test_binding("r")
+            .with_attribute(
+                "comment",
+                Value::Concrete(ConcreteValue::String("configured".into())),
+            );
+        let old = State::<carina_core::resource::NoPlaceholder>::existing(
+            resource.id.clone(),
+            HashMap::from([(
+                "comment".into(),
+                Value::Concrete(ConcreteValue::String("c4".into())),
+            )]),
+        )
+        .with_identifier("old-id");
+        let observed = State::<carina_core::resource::NoPlaceholder>::existing(
+            resource.id.clone(),
+            HashMap::from([(
+                "comment".into(),
+                Value::Concrete(ConcreteValue::String("c5".into())),
+            )]),
+        )
+        .with_identifier("new-id");
+        let mut state = StateFile::new();
+        state
+            .upsert_resource(
+                ResourceState::from_provider_state("test.resource", "r", "mock", &observed)
+                    .unwrap(),
+            )
+            .unwrap();
+        let mut result = ExecutionResult::<ModuleSource>::empty();
+        result.managed_current.insert(
+            resource.id.clone(),
+            Current::from_snapshot(old.to_snapshot()),
+        );
+        result
+            .successfully_deleted
+            .insert(DeletedInstanceKey::current(resource.id.clone(), "old-id"));
+
+        let post = PostApplyStates::from_execution(
+            &result,
+            &[resource.clone().into_value_snapshot()],
+            &DataSourceValues::empty(),
+            &state,
+        );
+
+        let current = post.managed_current().get(&resource.id).unwrap();
+        let Current::Present(current) = current else {
+            panic!("saved replacement must remain present: {current:?}");
+        };
+        assert_eq!(current.identifier().as_str(), "new-id");
+        carina_core::assert_differ_eq!(
+            current.state().attributes.get("comment"),
+            observed.to_snapshot().attributes.get("comment"),
+        );
+    }
 
     /// Type-level contract pin for the carina#3266 + carina#3271 merge rule.
     ///

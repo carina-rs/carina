@@ -228,6 +228,122 @@ fn failed_create_leaves_export_unwritten_and_saves_successful_sibling() {
     scenario.assert_unwritten(&output);
 }
 
+fn failed_replacement_create(create_before_destroy: bool) {
+    let scenario = Scenario::new();
+    let name = if create_before_destroy {
+        "name_prefix = \"r-\""
+    } else {
+        "name = \"r\""
+    };
+    let directives = if create_before_destroy {
+        "directives { create_before_destroy = true }"
+    } else {
+        ""
+    };
+    let source = format!(
+        "let r = mock.test.resource {{ {name}\n comment = \"c4\"\n replacement_key = \"k4\"\n {directives} }}\n"
+    );
+    fs::write(scenario.project.join("main.crn"), &source).unwrap();
+    fs::write(
+        scenario.project.join("exports.crn"),
+        "exports { x: String = r.comment }\n",
+    )
+    .unwrap();
+    assert_success(&scenario.apply());
+    let before = scenario.state();
+    fs::write(
+        scenario.project.join("main.crn"),
+        source.replace("c4", "c5").replace("k4", "k5"),
+    )
+    .unwrap();
+    fs::write(
+        scenario.project.join("exports.crn"),
+        "exports { x: String = r.comment z: String = r.replacement_key }\n",
+    )
+    .unwrap();
+
+    let output = scenario
+        .command()
+        .env("CARINA_MOCK_CREATE_FAIL_FOR", "test.resource.r")
+        .env(
+            "CARINA_MOCK_OP_LOG",
+            scenario.project.join("replacement-ops.log"),
+        )
+        .args(["apply", "--auto-approve", "."])
+        .output()
+        .unwrap();
+
+    let text = output_text(&output);
+    assert_eq!(output.status.code(), Some(1), "{text}");
+    assert!(text.contains("1 failed"), "{text}");
+    assert!(text.contains("State saved"), "{text}");
+    let after = scenario.state();
+    assert!(after["serial"].as_u64() > before["serial"].as_u64());
+    let provider: Value =
+        serde_json::from_slice(&fs::read(scenario.project.join("mock-state.json")).unwrap())
+            .unwrap();
+    let operations = fs::read_to_string(scenario.project.join("replacement-ops.log")).unwrap();
+    if create_before_destroy {
+        assert!(text.contains("create before destroy"), "{text}");
+        assert!(!text.contains("not written"), "{text}");
+        let old_current = &resource(&before, "r")["current"];
+        let current = &resource(&after, "r")["current"];
+        assert_eq!(
+            current["identifier"], old_current["identifier"],
+            "{after:#}"
+        );
+        assert_eq!(after["exports"]["x"], "c4", "{after:#}");
+        assert_eq!(after["exports"]["z"], "k4", "{after:#}");
+        let observed = &provider["states"][current["identifier"].as_str().unwrap()];
+        assert_eq!(observed["comment"], "c4", "{provider:#}");
+        assert_eq!(observed["replacement_key"], "k4", "{provider:#}");
+        assert!(
+            !operations.lines().any(|line| line.starts_with("delete ")),
+            "{operations}"
+        );
+    } else {
+        assert!(
+            after["resources"].as_array().unwrap().is_empty(),
+            "{after:#}"
+        );
+        assert!(
+            provider["states"].as_object().unwrap().is_empty(),
+            "{provider:#}"
+        );
+        assert!(
+            operations.lines().any(|line| line.starts_with("delete ")),
+            "{operations}"
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        for export in ["x", "z"] {
+            assert!(
+                stdout.contains(&format!("! export {export} not written")),
+                "{text}"
+            );
+        }
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("2 exports not written to state: x, z"),
+            "{text}"
+        );
+        assert_eq!(
+            after["exports"]["x"], "c4",
+            "unwritten prior exports are preserved: {after:#}"
+        );
+        assert!(after["exports"].get("z").is_none(), "{after:#}");
+    }
+}
+
+#[test]
+fn deleted_replacement_with_failed_create_leaves_both_exports_unwritten() {
+    failed_replacement_create(false);
+}
+
+#[test]
+fn create_before_destroy_failed_create_exports_surviving_observed_instance() {
+    failed_replacement_create(true);
+}
+
 // Saved plans do not retain export expressions. These cases pin their existing
 // preservation behavior; they do not claim that saved-plan apply resolves exports.
 #[test]
