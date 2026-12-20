@@ -106,7 +106,10 @@ pub use credential_inputs::{PreparedProviderSecrets, RuntimeCredentialCatalog};
 
 use crate::commands::plan::LoadedUpstreamBindings;
 use crate::runtime::CommandRuntime;
-use carina_core::binding_index::{LivePreApplyInputs, ResolvedBindings, WaitAliasSpec};
+use carina_core::binding_index::{
+    LivePostObservationInputs, LivePreApplyInputs, ObservedManagedBindings, ResolvedBindings,
+    WaitAliasSpec,
+};
 use carina_core::data_source_value::{DataSourceValue, DataSourceValues};
 use carina_core::deps::{
     get_composition_dependencies, get_data_source_dependencies, get_resource_dependencies,
@@ -186,14 +189,23 @@ pub(crate) fn post_observation_live_bindings<D>(
     managed: &[Resource<ModuleSource, NoPlaceholder, AbsoluteBindingAddress, D>],
     compositions: &[LiveComposition],
     managed_current: &HashMap<ResourceId, carina_core::resource::PlanInputCurrent>,
+    accepted: &carina_core::provider::LiftedSavedAttrs,
     data_source_values: &DataSourceValues,
     remote_bindings: &LoadedUpstreamBindings,
     wait_aliases: &[WaitAliasSpec],
 ) -> ResolvedBindings {
-    ResolvedBindings::post_observation_live(LivePreApplyInputs {
-        managed,
+    ResolvedBindings::post_observation_live(LivePostObservationInputs {
+        managed: ObservedManagedBindings::from_current(
+            managed.iter().filter_map(|resource| {
+                resource
+                    .binding
+                    .as_ref()
+                    .map(|binding| (&resource.id, binding))
+            }),
+            managed_current,
+            accepted,
+        ),
         compositions,
-        managed_current,
         data_source_values,
         remote_bindings: remote_bindings.as_admitted(),
         wait_aliases,

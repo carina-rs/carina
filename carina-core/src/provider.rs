@@ -2336,6 +2336,31 @@ impl NestedWriteOnlyRecord {
         self.0.get(key).map(Vec::as_slice)
     }
 
+    /// Restore accepted leaves without consulting the current configuration.
+    pub(crate) fn extend_observed_attributes(
+        &self,
+        attributes: &mut BTreeMap<String, SnapshotValue>,
+    ) {
+        for (key, leaves) in &self.0 {
+            for (path, accepted) in leaves {
+                let Some(accepted) = accepted.decode() else {
+                    continue;
+                };
+                match attributes.entry(key.clone()) {
+                    std::collections::btree_map::Entry::Occupied(mut entry) => {
+                        graft_accepted_leaf(entry.get_mut(), path.segments(), accepted);
+                    }
+                    std::collections::btree_map::Entry::Vacant(entry) => {
+                        let mut value = accepted_leaf_container(path.segments());
+                        if graft_accepted_leaf(&mut value, path.segments(), accepted) {
+                            entry.insert(value);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// Replace leaf records for write-only-bearing attributes that were sent
     /// to the provider. Ordinary keys and absent values are ignored. Taking
     /// the resource-owned `IndexMap` prevents an encoded persisted envelope
@@ -2375,6 +2400,75 @@ impl NestedWriteOnlyRecord {
 
     pub fn remove_attribute(&mut self, key: &str) {
         self.0.remove(key);
+    }
+}
+
+fn accepted_leaf_container(path: &[LeafPathSegment]) -> SnapshotValue {
+    match path.first() {
+        Some(LeafPathSegment::ListIndex(_)) => Value::Concrete(ConcreteValue::List(Vec::new())),
+        Some(LeafPathSegment::StructField(_) | LeafPathSegment::MapKey(_)) | None => {
+            Value::Concrete(ConcreteValue::Map(IndexMap::new()))
+        }
+    }
+}
+
+fn graft_accepted_leaf(
+    value: &mut SnapshotValue,
+    path: &[LeafPathSegment],
+    accepted: SnapshotValue,
+) -> bool {
+    let Some((segment, rest)) = path.split_first() else {
+        *value = accepted;
+        return true;
+    };
+    match segment {
+        LeafPathSegment::StructField(name) => graft_accepted_map_leaf(value, name, rest, accepted),
+        LeafPathSegment::MapKey(key) => {
+            graft_accepted_map_leaf(value, key.expose_plaintext(), rest, accepted)
+        }
+        LeafPathSegment::ListIndex(index) => {
+            let Value::Concrete(ConcreteValue::List(items)) = value else {
+                return false;
+            };
+            if let Some(child) = items.get_mut(*index) {
+                return graft_accepted_leaf(child, rest, accepted);
+            }
+            // A recorded index can extend a missing list, but cannot justify
+            // inventing values for gaps in the provider observation.
+            if *index != items.len() {
+                return false;
+            }
+            let mut child = accepted_leaf_container(rest);
+            if !graft_accepted_leaf(&mut child, rest, accepted) {
+                return false;
+            }
+            items.push(child);
+            true
+        }
+    }
+}
+
+fn graft_accepted_map_leaf(
+    value: &mut SnapshotValue,
+    key: &str,
+    path: &[LeafPathSegment],
+    accepted: SnapshotValue,
+) -> bool {
+    let Value::Concrete(ConcreteValue::Map(fields)) = value else {
+        return false;
+    };
+    match fields.entry(key.to_owned()) {
+        indexmap::map::Entry::Occupied(mut entry) => {
+            graft_accepted_leaf(entry.get_mut(), path, accepted)
+        }
+        indexmap::map::Entry::Vacant(entry) => {
+            let mut value = accepted_leaf_container(path);
+            if !graft_accepted_leaf(&mut value, path, accepted) {
+                return false;
+            }
+            entry.insert(value);
+            true
+        }
     }
 }
 
