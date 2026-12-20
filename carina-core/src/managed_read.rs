@@ -5,26 +5,61 @@ use std::time::Duration;
 use crate::provider::{AppliedIdentifier, AppliedState, HostError, HostProvider, ReadOutcome};
 use crate::resource::{ResourceId, SnapshotState};
 
-/// Permission to forward a managed read dispatched by this module.
-/// Providers and transport adapters receive this request; they cannot mint one.
+/// Provider-side managed read request, also used by native transport forwarders
+/// and providers' internal read-back operations.
+///
+/// Mirrors `read-request` in `wit/types.wit`; it has no operational fields today.
+/// Explicit `Unbound` provider bounds retain the same request shape:
+///
+/// ```
+/// use carina_core::{provider::{AppliedIdentifier, BoxFuture, Provider, ProviderResult, ReadOutcome, ReadRequest}, provider_text::Unbound, resource::ResourceId};
+/// fn read_back<'a, P: Provider<Unbound>>(
+///     provider: &'a P, id: &ResourceId, identifier: &AppliedIdentifier,
+/// ) -> BoxFuture<'a, ProviderResult<ReadOutcome>> {
+///     let _default_request = ReadRequest::default();
+///     provider.read(id, identifier, ReadRequest)
+/// }
+/// ```
+#[derive(Debug, Clone, Default)]
+pub struct ReadRequest;
+
+/// Permission to forward a host managed read dispatched by this module.
+/// Only the Bound side requires this token; the provider boundary consumes it
+/// and sends the provider a public [`ReadRequest`].
 /// Data-source reads have a separate operation and do not use this request.
 ///
 /// ```compile_fail,E0423
-/// use carina_core::provider::ReadRequest;
-/// let request = ReadRequest;
+/// use carina_core::provider::HostReadRequest;
+/// let request = HostReadRequest;
 /// ```
 ///
 /// ```compile_fail,E0451
-/// use carina_core::provider::ReadRequest;
-/// let request = ReadRequest { _private: () };
+/// use carina_core::provider::HostReadRequest;
+/// let request = HostReadRequest { _private: () };
 /// ```
 ///
 /// ```compile_fail,E0599
-/// use carina_core::provider::ReadRequest;
-/// let request = ReadRequest::default();
+/// use carina_core::provider::HostReadRequest;
+/// let request = HostReadRequest::default();
 /// ```
-#[derive(Debug, Clone)]
-pub struct ReadRequest {
+///
+/// The public provider request cannot bypass the host classification boundary.
+///
+/// ```compile_fail,E0308
+/// use carina_core::{provider::{AppliedIdentifier, HostProvider, ReadRequest}, resource::ResourceId};
+/// fn bypass(provider: &dyn HostProvider, id: &ResourceId, identifier: &AppliedIdentifier) {
+///     let _ = provider.read(id, identifier, ReadRequest);
+/// }
+/// ```
+///
+/// ```compile_fail,E0308
+/// use carina_core::{provider::{AppliedIdentifier, Provider, ReadRequest}, provider_text::Bound, resource::ResourceId};
+/// fn bypass<P: Provider<Bound>>(provider: &P, id: &ResourceId, identifier: &AppliedIdentifier) {
+///     let _ = provider.read(id, identifier, ReadRequest::default());
+/// }
+/// ```
+#[derive(Debug)]
+pub struct HostReadRequest {
     _private: (),
 }
 
@@ -115,7 +150,7 @@ pub async fn read_managed_resource_once<P: HostProvider + ?Sized>(
 ) -> Result<ManagedObservation, HostError> {
     let observed = classify_read(
         provider
-            .read(id, identifier, ReadRequest { _private: () })
+            .read(id, identifier, HostReadRequest { _private: () })
             .await,
     )?;
     Ok(ManagedObservation {

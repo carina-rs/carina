@@ -555,13 +555,13 @@ impl Provider<super::Bound> for ProviderBoundary<'_> {
         &self,
         id: &ResourceId,
         identifier: &AppliedIdentifier,
-        request: ReadRequest,
+        _request: HostReadRequest,
     ) -> BoxFuture<'_, HostResult<ReadOutcome>> {
         self.diagnostics.include_address(id);
         let secrets = self.secrets.clone();
         let call = self
             .diagnostics
-            .dispatch(|| self.provider.read(id, identifier, request));
+            .dispatch(|| self.provider.read(id, identifier, ReadRequest));
         Box::pin(async move { call.await.map_err(|error| error.with_secrets(&secrets)) })
     }
 

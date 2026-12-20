@@ -1094,7 +1094,7 @@ impl CreateRequest {
     }
 }
 
-pub use crate::managed_read::ReadRequest;
+pub use crate::managed_read::{HostReadRequest, ReadRequest};
 
 /// Protected desired evidence and its exact checked patch, minted together
 /// only by UpdateRequest::checked. No constructor accepts an existing request
@@ -6860,14 +6860,25 @@ pub trait Provider<S: TextState = Unbound>: Send + Sync {
     /// boundary. The result distinguishes absence from a present observation,
     /// which itself also carries a validated identifier.
     ///
-    /// `request` carries no operationally meaningful fields today; it
-    /// exists so future fields (e.g. a freshness hint or an attribute
-    /// projection) can be added without breaking the signature.
+    /// Providers implement the default `Unbound` state and receive the public
+    /// [`ReadRequest`], including for their own internal read-back operations.
+    /// Host `Bound` calls require a [`HostReadRequest`] issued only by
+    /// [`crate::managed_read`], which classifies both NotFound answer forms.
+    /// Generic forwarding preserves the state's request type:
+    ///
+    /// ```
+    /// use carina_core::{provider::{AppliedIdentifier, BoxFuture, Provider, ProviderResult, ReadOutcome}, provider_text::TextState, resource::ResourceId};
+    /// fn forward<'a, S: TextState, P: Provider<S> + ?Sized>(
+    ///     provider: &'a P, id: &ResourceId, identifier: &AppliedIdentifier, request: S::ReadRequest,
+    /// ) -> BoxFuture<'a, ProviderResult<ReadOutcome, S>> {
+    ///     provider.read(id, identifier, request)
+    /// }
+    /// ```
     fn read(
         &self,
         id: &ResourceId,
         identifier: &AppliedIdentifier,
-        request: ReadRequest,
+        request: S::ReadRequest,
     ) -> BoxFuture<'_, ProviderResult<ReadOutcome, S>>;
 
     /// Read a data source resource.
@@ -8479,7 +8490,7 @@ impl Provider<Bound> for ProviderRouter {
         &self,
         id: &ResourceId,
         identifier: &AppliedIdentifier,
-        request: ReadRequest,
+        request: HostReadRequest,
     ) -> BoxFuture<'_, HostResult<ReadOutcome>> {
         match self.get_provider_or_error(id) {
             Ok(provider) => provider.read(id, identifier, request),

@@ -185,6 +185,9 @@ pub trait TextState:
     type Message: From<String> + for<'a> From<&'a str>;
     type Context;
     type PartialReadReason;
+    /// Provider requests remain publicly constructible; host reads require a
+    /// token issued by the managed-read classification boundary.
+    type ReadRequest;
 }
 /// Provider-owned text, with no host display/storage authority.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -215,12 +218,14 @@ impl TextState for Unbound {
     type Message = ProviderText;
     type Context = ProviderContext;
     type PartialReadReason = ProviderDiagnostic;
+    type ReadRequest = crate::provider::ReadRequest;
 }
 impl TextState for Bound {
     const BOUND: bool = true;
     type Message = String;
     type Context = &'static str;
     type PartialReadReason = String;
+    type ReadRequest = crate::provider::HostReadRequest;
 }
 
 pub type ProviderErrorText = ErrorText<Unbound>;

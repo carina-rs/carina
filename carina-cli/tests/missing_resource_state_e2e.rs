@@ -1582,18 +1582,31 @@ fn assert_saved_plan_configured_answer(answer: ReadAnswer) {
         answer
     };
     let old_identifier = s.prepare_read_answer(planning_answer);
+    let before = s.state_bytes();
     let plan = s.run(
         &["plan", "--out", "configured.plan.json", "."],
         planning_answer.controls(),
     );
     clean_success(&plan);
-    let before = s.state_bytes();
+    let saved: Value =
+        serde_json::from_slice(&fs::read(s.project.path().join("configured.plan.json")).unwrap())
+            .unwrap();
+    let effects = saved["plan"]["effects"].as_array().unwrap();
+    assert_eq!(effects.len(), 1, "{saved}");
+    assert!(effects[0].get("Create").is_some(), "{saved}");
+    assert_eq!(s.state_bytes(), before, "planning must retain the old row");
+    let store_before = fs::read(s.project.path().join("mock-state.json")).unwrap();
     let output = s.run(
         &["apply", "--auto-approve", "configured.plan.json"],
         answer.controls(),
     );
     if matches!(answer, ReadAnswer::Failure) {
         assert_read_failure_preserved(&s, &output, &before);
+        assert_eq!(
+            fs::read(s.project.path().join("mock-state.json")).unwrap(),
+            store_before,
+            "read failure must abort before creating a new object"
+        );
         return;
     }
     let rendered = clean_success(&output);
@@ -1625,4 +1638,44 @@ fn saved_plan_configured_not_found_error_recreates_row_without_deposing_missing_
 #[test]
 fn saved_plan_configured_read_error_keeps_row() {
     assert_saved_plan_configured_answer(ReadAnswer::Failure);
+}
+
+#[test]
+fn saved_plan_configured_reappeared_resource_rejects_create_and_keeps_row() {
+    let s = Scenario::new("single");
+    let (old_identifier, object) = s.remove_object("r");
+    let before = s.state_bytes();
+    s.success(&["plan", "--out", "configured.plan.json", "."]);
+    let saved: Value =
+        serde_json::from_slice(&fs::read(s.project.path().join("configured.plan.json")).unwrap())
+            .unwrap();
+    let effects = saved["plan"]["effects"].as_array().unwrap();
+    assert_eq!(effects.len(), 1, "{saved}");
+    assert!(effects[0].get("Create").is_some(), "{saved}");
+    assert_eq!(s.state_bytes(), before, "planning must retain the old row");
+
+    // Restore the same cloud identifier after planning: only the locked live
+    // re-read can distinguish this from the saved absent observation.
+    let store_path = s.project.path().join("mock-state.json");
+    let mut store: Value = serde_json::from_slice(&fs::read(&store_path).unwrap()).unwrap();
+    store["states"][&old_identifier] = object;
+    let store_before = serde_json::to_vec_pretty(&store).unwrap();
+    fs::write(&store_path, &store_before).unwrap();
+
+    let output = s.run(&["apply", "--auto-approve", "configured.plan.json"], &[]);
+    let rendered = text(&output);
+    assert!(!output.status.success(), "{rendered}");
+    assert!(
+        rendered.contains("Infrastructure drift detected")
+            && rendered.contains("the resource exists again; create a new plan before applying"),
+        "{rendered}"
+    );
+    assert!(!rendered.contains("Apply complete!"), "{rendered}");
+    assert_eq!(s.state_bytes(), before, "drift must preserve the old row");
+    assert_eq!(
+        fs::read(&store_path).unwrap(),
+        store_before,
+        "drift must abort before creating or changing any object"
+    );
+    s.assert_no_delete();
 }
