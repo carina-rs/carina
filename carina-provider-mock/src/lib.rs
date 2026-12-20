@@ -1,9 +1,9 @@
 pub mod references;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::{self, ErrorKind, Write};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use carina_core::parser::ProviderLoadingConfig;
 use carina_core::provider::{
@@ -810,6 +810,7 @@ pub struct MockProvider {
     behavior: MockBehavior,
     scope: MockScope,
     telemetry: Arc<scope::UpdateTelemetry>,
+    failed_updates: Mutex<HashSet<ResourceId>>,
 }
 
 /// One invocation owns the storage scope and update telemetry shared by all aliases.
@@ -835,6 +836,7 @@ impl ConfiguredBuiltinMock {
             behavior: self.behavior.clone(),
             scope: self.scope.clone(),
             telemetry: self.telemetry.clone(),
+            failed_updates: Mutex::new(HashSet::new()),
         }
     }
     pub fn create_normalizer(&self) -> MockNormalizer {
@@ -1942,6 +1944,25 @@ impl Provider for MockProvider {
         let id = id.clone();
         let identifier = identifier.clone();
         Box::pin(async move {
+            let recovery_answer = if let Some(answer) = self.behavior.recovery_read_answer {
+                let failed_updates = self.failed_updates.lock().map_err(|_| {
+                    ProviderError::internal("mock failed-update tracking lock poisoned")
+                })?;
+                failed_updates.contains(&id).then_some(answer)
+            } else {
+                None
+            };
+            if let Some(answer) = recovery_answer {
+                return match answer {
+                    RecoveryReadAnswer::Absent => Ok(ReadOutcome::not_found(id)),
+                    RecoveryReadAnswer::NotFoundError => Err(ProviderError::not_found(format!(
+                        "CARINA_MOCK_RECOVERY_READ_ANSWER requested not found for {id}"
+                    ))),
+                    RecoveryReadAnswer::Failure => Err(ProviderError::api_error(format!(
+                        "CARINA_MOCK_RECOVERY_READ_ANSWER requested read failure for {id}"
+                    ))),
+                };
+            }
             if self
                 .behavior
                 .read_fail_for
@@ -2213,6 +2234,14 @@ impl Provider for MockProvider {
                 tokio::time::sleep(delay).await;
             }
             if let Some(error) = self.update_fail_error_for(&id) {
+                if self.behavior.recovery_read_answer.is_some() {
+                    self.failed_updates
+                        .lock()
+                        .map_err(|_| {
+                            ProviderError::internal("mock failed-update tracking lock poisoned")
+                        })?
+                        .insert(id.clone());
+                }
                 return Err(error);
             }
             self.append_update_request_if_configured(&request)?;
@@ -2502,11 +2531,11 @@ mod tests {
         assert_eq!(behavior.identifier_suffix.as_deref(), Some("v2"));
         let replacement = ConfiguredBuiltinMock::new(behavior, scope).create_provider();
         let id = &resource.id;
-        let old_state = replacement
-            .read(id, &old, ReadRequest)
-            .await
-            .unwrap()
-            .into_state();
+        let old_state =
+            carina_core::managed_read::read_provider_once_for_test(&replacement, id, &old)
+                .await
+                .unwrap()
+                .into_state();
         carina_core::assert_differ_eq!(
             old_state.attributes["identifier"],
             string_value("a-id").to_snapshot()
@@ -2517,8 +2546,7 @@ mod tests {
                 .await
                 .unwrap(),
         );
-        let new_state = original
-            .read(id, &new, ReadRequest)
+        let new_state = carina_core::managed_read::read_provider_once_for_test(&original, id, &new)
             .await
             .unwrap()
             .into_state();
@@ -2534,11 +2562,14 @@ mod tests {
                 .await
                 .unwrap(),
         );
-        let zone_state = replacement
-            .read(&zone.id, &zone_identifier, ReadRequest)
-            .await
-            .unwrap()
-            .into_state();
+        let zone_state = carina_core::managed_read::read_provider_once_for_test(
+            &replacement,
+            &zone.id,
+            &zone_identifier,
+        )
+        .await
+        .unwrap()
+        .into_state();
         carina_core::assert_differ_eq!(
             zone_state.attributes["id"],
             string_value("zone-id").to_snapshot()
@@ -2738,11 +2769,14 @@ mod tests {
                 .await
                 .is_err()
         );
-        let before = provider
-            .read(&resource.id, &identifier, ReadRequest)
-            .await
-            .unwrap()
-            .into_state();
+        let before = carina_core::managed_read::read_provider_once_for_test(
+            &provider,
+            &resource.id,
+            &identifier,
+        )
+        .await
+        .unwrap()
+        .into_state();
         dispatch_mock_update(
             &provider,
             identifier,
@@ -3057,20 +3091,23 @@ mod tests {
         assert_minted_identifier(&second);
         assert_ne!(first, second);
         let moved = ResourceId::with_provider_identity("mock", "test.resource", "moved", None);
-        let observed = provider
-            .read(&moved, &first, ReadRequest)
-            .await
-            .unwrap()
-            .into_state();
+        let observed =
+            carina_core::managed_read::read_provider_once_for_test(&provider, &moved, &first)
+                .await
+                .unwrap()
+                .into_state();
         carina_core::assert_differ_eq!(
             observed.attributes["comment"],
             string_value("first").to_snapshot()
         );
-        let absent = provider
-            .read(&moved, &MockProvider::mint_identifier(), ReadRequest)
-            .await
-            .unwrap()
-            .into_state();
+        let absent = carina_core::managed_read::read_provider_once_for_test(
+            &provider,
+            &moved,
+            &MockProvider::mint_identifier(),
+        )
+        .await
+        .unwrap()
+        .into_state();
         assert!(!absent.exists);
         carina_core::executor::dispatch_delete(
             &mock_boundary(&provider),
@@ -3084,18 +3121,17 @@ mod tests {
         .await
         .unwrap();
         assert!(
-            !provider
-                .read(&moved, &first, ReadRequest)
+            !carina_core::managed_read::read_provider_once_for_test(&provider, &moved, &first)
                 .await
                 .unwrap()
                 .into_state()
                 .exists
         );
-        let observed = provider
-            .read(&moved, &second, ReadRequest)
-            .await
-            .unwrap()
-            .into_state();
+        let observed =
+            carina_core::managed_read::read_provider_once_for_test(&provider, &moved, &second)
+                .await
+                .unwrap()
+                .into_state();
         carina_core::assert_differ_eq!(
             observed.attributes["comment"],
             string_value("second").to_snapshot()
@@ -3190,12 +3226,15 @@ mod tests {
                 .is_empty()
         );
         assert!(
-            !provider
-                .read(&resource.id, &identifier, ReadRequest)
-                .await
-                .unwrap()
-                .into_state()
-                .exists
+            !carina_core::managed_read::read_provider_once_for_test(
+                &provider,
+                &resource.id,
+                &identifier
+            )
+            .await
+            .unwrap()
+            .into_state()
+            .exists
         );
     }
 
@@ -3223,11 +3262,11 @@ mod tests {
             .unwrap(),
         );
         let before = provider.lock_state_file().unwrap().load().unwrap().states;
-        let from = provider
-            .read(&resource.id, &first, ReadRequest)
-            .await
-            .unwrap()
-            .into_state();
+        let from =
+            carina_core::managed_read::read_provider_once_for_test(&provider, &resource.id, &first)
+                .await
+                .unwrap()
+                .into_state();
         let provider = ConfiguredBuiltinMock::new(
             MockBehavior {
                 update_result_identifier: Some(second.as_str().to_owned()),
@@ -3749,7 +3788,11 @@ mod tests {
         assert_eq!(raw["states"][identifier.as_str()]["tags"]["nested"], marker);
 
         let state = runtime
-            .block_on(provider.read(&id, &identifier, ReadRequest))
+            .block_on(carina_core::managed_read::read_provider_once_for_test(
+                &provider,
+                &id,
+                &identifier,
+            ))
             .expect("fresh mock v3 state should reload")
             .into_state();
         carina_core::assert_differ_eq!(state.attributes.get("comment"), Some(&plain.to_snapshot()));
@@ -3797,7 +3840,11 @@ mod tests {
             .map(created_identifier)
             .expect("create should persist the write-only request value");
         let state = runtime
-            .block_on(provider.read(&id, &identifier, ReadRequest))
+            .block_on(carina_core::managed_read::read_provider_once_for_test(
+                &provider,
+                &id,
+                &identifier,
+            ))
             .expect("read should succeed")
             .into_state();
 
@@ -3852,13 +3899,12 @@ mod tests {
         ] {
             fs::write(&state_file, content).unwrap();
             let error = runtime
-                .block_on(provider.read(
+                .block_on(carina_core::managed_read::read_provider_once_for_test(
+                    &provider,
                     &id,
                     &AppliedIdentifier::new("mock-id").unwrap(),
-                    ReadRequest,
                 ))
-                .expect_err("corrupt mock state must not look like an empty store")
-                .into_host_for_test();
+                .expect_err("corrupt mock state must not look like an empty store");
             let rendered = error.to_string();
             assert!(
                 rendered.contains("Failed to load mock state")
@@ -3901,7 +3947,11 @@ mod tests {
         assert!(raw.get("states").is_some());
 
         let state = runtime
-            .block_on(provider.read(&id, &identifier, ReadRequest))
+            .block_on(carina_core::managed_read::read_provider_once_for_test(
+                &provider,
+                &id,
+                &identifier,
+            ))
             .expect("new mock state should reload")
             .into_state();
         carina_core::assert_differ_eq!(
@@ -3953,8 +4003,7 @@ mod tests {
                     .await
                     .expect("create succeeds"),
             );
-            provider
-                .read(&id, &identifier, ReadRequest)
+            carina_core::managed_read::read_provider_once_for_test(&provider, &id, &identifier)
                 .await
                 .expect("read succeeds")
                 .into_state()
@@ -4119,8 +4168,7 @@ mod tests {
                     .expect("create should succeed"),
             );
             fs::write(&log_path, "").expect("clear create log");
-            provider
-                .read(&id, &identifier, ReadRequest)
+            carina_core::managed_read::read_provider_once_for_test(&provider, &id, &identifier)
                 .await
                 .expect("read should succeed");
         });
@@ -4228,19 +4276,23 @@ mod tests {
             let id = ResourceId::with_provider_identity("mock", "test.resource", "r", None);
             let identifier = AppliedIdentifier::new("missing-id").unwrap();
             assert!(matches!(
-                provider.read(&id, &identifier, ReadRequest).await,
-                Err(ProviderError::ApiError(_))
+                carina_core::managed_read::read_provider_once_for_test(&provider, &id, &identifier)
+                    .await,
+                Err(carina_core::provider::HostError::ApiError(_))
             ));
             if selector != "*" {
                 let other =
                     ResourceId::with_provider_identity("mock", "test.resource", "other", None);
-                assert!(matches!(
-                    provider
-                        .read(&other, &identifier, ReadRequest)
-                        .await
-                        .unwrap(),
-                    ReadOutcome::NotFound { .. }
-                ));
+                assert!(
+                    carina_core::managed_read::read_provider_once_for_test(
+                        &provider,
+                        &other,
+                        &identifier
+                    )
+                    .await
+                    .unwrap()
+                    .is_absent()
+                );
             }
         }
     }
@@ -4260,18 +4312,25 @@ mod tests {
             );
             let id = ResourceId::with_provider_identity("mock", "test.resource", "r", None);
             let identifier = AppliedIdentifier::new("missing-id").unwrap();
-            let error = provider
-                .read(&id, &identifier, ReadRequest)
-                .await
-                .unwrap_err();
-            assert!(matches!(error, ProviderError::NotFound(_)));
+            let error =
+                carina_core::managed_read::read_provider_once_for_test(&provider, &id, &identifier)
+                    .await
+                    .unwrap()
+                    .into_present(|| panic!("the injected NotFound error must preserve its source"))
+                    .unwrap_err();
+            assert!(matches!(
+                error,
+                carina_core::provider::HostError::NotFound(_)
+            ));
             let boundary = carina_core::test_utils::provider_text::boundary(Box::new(
                 std::sync::Arc::clone(&provider),
             ));
-            let host_error = boundary
-                .read(&id, &identifier, ReadRequest)
-                .await
-                .unwrap_err();
+            let host_error =
+                carina_core::managed_read::read_managed_resource_once(&boundary, &id, &identifier)
+                    .await
+                    .unwrap()
+                    .into_present(|| panic!("the injected NotFound error must preserve its source"))
+                    .unwrap_err();
             assert!(matches!(
                 host_error,
                 carina_core::provider::HostError::NotFound(_)
@@ -4284,13 +4343,16 @@ mod tests {
             if selector != "*" {
                 let other =
                     ResourceId::with_provider_identity("mock", "test.resource", "other", None);
-                assert!(matches!(
-                    provider
-                        .read(&other, &identifier, ReadRequest)
-                        .await
-                        .unwrap(),
-                    ReadOutcome::NotFound { .. }
-                ));
+                assert!(
+                    carina_core::managed_read::read_provider_once_for_test(
+                        &provider,
+                        &other,
+                        &identifier
+                    )
+                    .await
+                    .unwrap()
+                    .is_absent()
+                );
             }
         }
     }
@@ -4534,11 +4596,11 @@ mod tests {
         let id = resource.id.clone();
         let identifier =
             created_identifier(dispatch_mock_create(&provider, resource).await.unwrap());
-        let state = provider
-            .read(&id, &identifier, ReadRequest)
-            .await
-            .unwrap()
-            .into_state();
+        let state =
+            carina_core::managed_read::read_provider_once_for_test(&provider, &id, &identifier)
+                .await
+                .unwrap()
+                .into_state();
         let expected: carina_core::resource::SnapshotValue =
             Value::Concrete(ConcreteValue::List(vec![
                 Value::Concrete(ConcreteValue::String("a".into())),

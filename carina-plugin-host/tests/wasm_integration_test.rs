@@ -30,7 +30,7 @@ use carina_core::provider::{
     HostResumeFailureKind as ResumeFailureKind, HostResumeOutcome as ResumeOutcome,
     HostResumeOutcomeKind as ResumeOutcomeKind, HostUnobservedReason as UnobservedReason,
     InFlightCreate, ProviderErrorKind, ProviderFactory, ProviderReadyConfig, RawSavedAttrs,
-    ReadRequest, ResumeCreateRequest, SavedAttrs, Sent, SentRecord, UpdateRequest,
+    ResumeCreateRequest, SavedAttrs, Sent, SentRecord, UpdateRequest,
     hydrate_host_provider_states as hydrate_provider_states,
     normalize_host_provider_states as normalize_provider_states,
 };
@@ -1604,11 +1604,13 @@ async fn untrusted_metadata_denial_poisons_the_provider_instance() {
         "after-metadata-denial",
         None,
     );
-    let followup_error = provider
-        .provider()
-        .read(&followup_id, &mock_identifier(), ReadRequest)
-        .await
-        .expect_err("the trapping metadata denial must poison the shared instance");
+    let followup_error = carina_core::managed_read::read_managed_resource_once(
+        provider.provider(),
+        &followup_id,
+        &mock_identifier(),
+    )
+    .await
+    .expect_err("the trapping metadata denial must poison the shared instance");
     let followup_rendered = followup_error.to_string();
 
     assert!(
@@ -1674,11 +1676,13 @@ async fn post_resolution_metadata_denial_traps_and_poisons_the_provider_instance
         "after-resolved-metadata-denial",
         None,
     );
-    let followup_error = provider
-        .provider()
-        .read(&followup_id, &mock_identifier(), ReadRequest)
-        .await
-        .expect_err("the post-resolution metadata trap must poison the shared instance");
+    let followup_error = carina_core::managed_read::read_managed_resource_once(
+        provider.provider(),
+        &followup_id,
+        &mock_identifier(),
+    )
+    .await
+    .expect_err("the post-resolution metadata trap must poison the shared instance");
     let followup_rendered = followup_error.to_string();
 
     assert!(
@@ -2391,12 +2395,14 @@ async fn test_wasm_create_read_back_budget_returns_partial_then_refresh_complete
     .expect("the retained identifier is non-empty");
     assert_minted_mock_identifier(partial_identifier.as_str());
 
-    let refreshed = provider
-        .provider()
-        .read(&id, &partial_identifier, ReadRequest)
-        .await
-        .expect("the next refresh should re-read the created resource")
-        .into_state();
+    let refreshed = carina_core::managed_read::read_managed_resource_once(
+        provider.provider(),
+        &id,
+        &partial_identifier,
+    )
+    .await
+    .expect("the next refresh should re-read the created resource")
+    .into_state();
     carina_core::assert_differ_eq!(
         refreshed.attributes.get("computed"),
         Some(&Value::Concrete(ConcreteValue::String("ready".into())))
@@ -2605,12 +2611,11 @@ async fn test_wasm_fresh_read_uses_updated_read_back_controls() {
     let config = ready_config(&factory, &indexmap::IndexMap::new());
     let reader = factory.initialize_fixture(None, &config).await.unwrap();
     let identifier = AppliedIdentifier::new(updated.identifier.unwrap()).unwrap();
-    let state = reader
-        .provider()
-        .read(&id, &identifier, ReadRequest)
-        .await
-        .unwrap()
-        .into_state();
+    let state =
+        carina_core::managed_read::read_managed_resource_once(reader.provider(), &id, &identifier)
+            .await
+            .unwrap()
+            .into_state();
     carina_core::assert_differ_eq!(
         state.attributes.get("computed"),
         Some(&Value::Concrete(ConcreteValue::String("ready".into()))),
@@ -2771,12 +2776,14 @@ async fn test_wasm_update_read_back_budget_returns_partial_then_refresh_complete
     assert!(partial.partial_read.is_some());
 
     let partial_identifier = AppliedIdentifier::new(partial.identifier.clone().unwrap()).unwrap();
-    let refreshed = provider
-        .provider()
-        .read(&id, &partial_identifier, ReadRequest)
-        .await
-        .expect("the next refresh should re-read the updated resource")
-        .into_state();
+    let refreshed = carina_core::managed_read::read_managed_resource_once(
+        provider.provider(),
+        &id,
+        &partial_identifier,
+    )
+    .await
+    .expect("the next refresh should re-read the updated resource")
+    .into_state();
     carina_core::assert_differ_eq!(
         refreshed.attributes.get("computed"),
         Some(&Value::Concrete(ConcreteValue::String("ready".into())))
@@ -2839,12 +2846,14 @@ async fn test_wasm_update_read_back_phase_regression_is_protocol_violation_and_r
         .expect_err("read-back must not regress to operation pending");
     assert!(error.to_string().contains("polling protocol"), "{error}");
 
-    let recovered = provider
-        .provider()
-        .read(&id, &created_identifier, ReadRequest)
-        .await
-        .expect("the retained update identifier must remain usable for recovery")
-        .into_state();
+    let recovered = carina_core::managed_read::read_managed_resource_once(
+        provider.provider(),
+        &id,
+        &created_identifier,
+    )
+    .await
+    .expect("the retained update identifier must remain usable for recovery")
+    .into_state();
     carina_core::assert_differ_eq!(
         recovered.attributes.get("value"),
         Some(&Value::Concrete(ConcreteValue::Int(2)))
@@ -2899,12 +2908,14 @@ async fn test_wasm_pending_delete_polls_until_success() {
         assert_eq!(recorded.iter().filter(|event| matches!(event, PollEventForTest::Sleep { operation: "delete", delay } if *delay == Duration::from_secs(1))).count(), PENDING_POLLS as usize);
     }
 
-    let state = provider
-        .provider()
-        .read(&id, &identifier, ReadRequest)
-        .await
-        .expect("provider should remain usable")
-        .into_state();
+    let state = carina_core::managed_read::read_managed_resource_once(
+        provider.provider(),
+        &id,
+        &identifier,
+    )
+    .await
+    .expect("provider should remain usable")
+    .into_state();
     assert!(!state.exists);
 }
 
@@ -3973,9 +3984,11 @@ async fn test_wasm_queued_sibling_observes_poison_before_dead_store() {
 
     let timed_out = provider.provider().create_for_test(&slow_id, slow);
     let identifier = mock_identifier();
-    let sibling = provider
-        .provider()
-        .read(&sibling_id, &identifier, ReadRequest);
+    let sibling = carina_core::managed_read::read_managed_resource_once(
+        provider.provider(),
+        &sibling_id,
+        &identifier,
+    );
     tokio::pin!(timed_out, sibling);
     assert!(timed_out.as_mut().poll(&mut context).is_pending());
     assert!(sibling.as_mut().poll(&mut context).is_pending());
@@ -4040,11 +4053,13 @@ async fn test_wasm_cancelled_guest_call_drops_live_instance_before_followup() {
 
     let followup_id =
         ResourceId::with_provider_identity("mock", "test.resource", "after-cancel", None);
-    let followup = provider
-        .provider()
-        .read(&followup_id, &mock_identifier(), ReadRequest)
-        .await
-        .expect_err("cancelling an in-flight call must poison the configured instance");
+    let followup = carina_core::managed_read::read_managed_resource_once(
+        provider.provider(),
+        &followup_id,
+        &mock_identifier(),
+    )
+    .await
+    .expect_err("cancelling an in-flight call must poison the configured instance");
     let rendered = followup.to_string();
     assert!(
         rendered.contains("prior operation was cancelled"),
@@ -4100,9 +4115,11 @@ async fn test_wasm_poll_sleep_does_not_block_sibling_operation() {
     // wall-clock-ok: original 500ms hang guard around the sibling read alone; setup guest work has already completed.
     let sibling_state = tokio::time::timeout(
         Duration::from_millis(500),
-        provider
-            .provider()
-            .read(&sibling_id, &mock_identifier(), ReadRequest),
+        carina_core::managed_read::read_managed_resource_once(
+            provider.provider(),
+            &sibling_id,
+            &mock_identifier(),
+        ),
     )
     .await
     .expect("poll sleep must not hold the provider store lock")
@@ -4568,12 +4585,14 @@ async fn test_wasm_mock_provider_create_and_read() {
 
     // Read before create - should return a state with no identifier and empty attributes
     let id = ResourceId::with_provider_identity("mock", "test.resource", "my-resource", None);
-    let state = provider
-        .provider()
-        .read(&id, &mock_identifier(), ReadRequest)
-        .await
-        .expect("read should not error")
-        .into_state();
+    let state = carina_core::managed_read::read_managed_resource_once(
+        provider.provider(),
+        &id,
+        &mock_identifier(),
+    )
+    .await
+    .expect("read should not error")
+    .into_state();
     assert!(state.identifier.is_none());
     assert!(state.attributes.is_empty());
 
@@ -4622,12 +4641,14 @@ async fn test_wasm_mock_provider_create_and_read() {
     );
 
     // Read back - should return the created state
-    let read_state = provider
-        .provider()
-        .read(&id, &created_identifier, ReadRequest)
-        .await
-        .expect("read should not error")
-        .into_state();
+    let read_state = carina_core::managed_read::read_managed_resource_once(
+        provider.provider(),
+        &id,
+        &created_identifier,
+    )
+    .await
+    .expect("read should not error")
+    .into_state();
     assert_eq!(
         read_state.identifier.as_deref(),
         Some(created_identifier.as_str())
@@ -4658,11 +4679,13 @@ async fn test_wasm_host_rejects_raw_non_finite_read_values_as_provider_errors() 
     for (selector, category) in NON_FINITE_FLOAT_CASES {
         let id = ResourceId::with_provider_identity("mock", "test.resource", selector, None);
         let identifier = AppliedIdentifier::new(selector).unwrap();
-        let error = provider
-            .provider()
-            .read(&id, &identifier, ReadRequest)
-            .await
-            .unwrap_err();
+        let error = carina_core::managed_read::read_managed_resource_once(
+            provider.provider(),
+            &id,
+            &identifier,
+        )
+        .await
+        .unwrap_err();
         assert_eq!(
             error
                 .detail()
@@ -4789,12 +4812,14 @@ async fn test_wasm_mock_provider_update_and_delete() {
 
     let updated_identifier = AppliedIdentifier::new(updated.identifier.clone().unwrap()).unwrap();
     // Read to verify update persisted in memory
-    let read_state = provider
-        .provider()
-        .read(&id, &updated_identifier, ReadRequest)
-        .await
-        .expect("read should not error")
-        .into_state();
+    let read_state = carina_core::managed_read::read_managed_resource_once(
+        provider.provider(),
+        &id,
+        &updated_identifier,
+    )
+    .await
+    .expect("read should not error")
+    .into_state();
     carina_core::assert_differ_eq!(
         read_state.attributes.get("color"),
         Some(&Value::Concrete(ConcreteValue::String("blue".into())))
@@ -4806,12 +4831,14 @@ async fn test_wasm_mock_provider_update_and_delete() {
         .expect("delete should succeed");
 
     // Read after delete - should return empty state (no identifier, no attributes)
-    let deleted_state = provider
-        .provider()
-        .read(&id, &updated_identifier, ReadRequest)
-        .await
-        .expect("read should not error")
-        .into_state();
+    let deleted_state = carina_core::managed_read::read_managed_resource_once(
+        provider.provider(),
+        &id,
+        &updated_identifier,
+    )
+    .await
+    .expect("read should not error")
+    .into_state();
     assert!(deleted_state.identifier.is_none());
     assert!(deleted_state.attributes.is_empty());
 }
@@ -4971,12 +4998,14 @@ async fn test_wasm_update_preserves_cloud_attribute_with_nested_stored_secret_fo
         .into_state_for_writeback();
     let updated_identifier = AppliedIdentifier::new(updated.identifier.unwrap()).unwrap();
 
-    let read = provider
-        .provider()
-        .read(&id, &updated_identifier, ReadRequest)
-        .await
-        .expect("read after update should succeed")
-        .into_state();
+    let read = carina_core::managed_read::read_managed_resource_once(
+        provider.provider(),
+        &id,
+        &updated_identifier,
+    )
+    .await
+    .expect("read after update should succeed")
+    .into_state();
     carina_core::assert_differ_eq!(
         read.attributes.get("payload"),
         Some(&cloud_payload.to_snapshot())
@@ -6169,11 +6198,13 @@ async fn test_wasm_crud_trap_poisons_instance_with_original_operation() {
 
     let followup_id =
         ResourceId::with_provider_identity("mock", "test.resource", "after-create-trap", None);
-    let followup_error = provider
-        .provider()
-        .read(&followup_id, &mock_identifier(), ReadRequest)
-        .await
-        .expect_err("the shared instance must remain poisoned after a CRUD trap");
+    let followup_error = carina_core::managed_read::read_managed_resource_once(
+        provider.provider(),
+        &followup_id,
+        &mock_identifier(),
+    )
+    .await
+    .expect_err("the shared instance must remain poisoned after a CRUD trap");
     let rendered = followup_error.to_string();
 
     assert!(
@@ -6217,12 +6248,14 @@ async fn test_wasm_provider_returned_error_does_not_poison_instance() {
 
     let followup_id =
         ResourceId::with_provider_identity("mock", "test.resource", "after-create-error", None);
-    let state = provider
-        .provider()
-        .read(&followup_id, &mock_identifier(), ReadRequest)
-        .await
-        .expect("a provider-returned error must not poison the shared instance")
-        .into_state();
+    let state = carina_core::managed_read::read_managed_resource_once(
+        provider.provider(),
+        &followup_id,
+        &mock_identifier(),
+    )
+    .await
+    .expect("a provider-returned error must not poison the shared instance")
+    .into_state();
     assert!(!state.exists);
 }
 
@@ -6238,22 +6271,26 @@ async fn test_wasm_provider_returned_wit_error_does_not_poison_fail_fast_instanc
     let error_identifier = AppliedIdentifier::new("__mock_read_error__")
         .expect("the read-error fixture identifier is non-empty");
 
-    let error = provider
-        .provider()
-        .read(&error_id, &error_identifier, ReadRequest)
-        .await
-        .expect_err("the mock read hook must return a WIT provider-error");
+    let error = carina_core::managed_read::read_managed_resource_once(
+        provider.provider(),
+        &error_id,
+        &error_identifier,
+    )
+    .await
+    .expect_err("the mock read hook must return a WIT provider-error");
     assert_eq!(error.variant_name(), "internal");
     assert_eq!(error.detail().context(), "intentional mock read error");
 
     let followup_id =
         ResourceId::with_provider_identity("mock", "test.resource", "after-read-error", None);
-    let state = provider
-        .provider()
-        .read(&followup_id, &mock_identifier(), ReadRequest)
-        .await
-        .expect("a provider-returned WIT error must not poison the FailFast instance")
-        .into_state();
+    let state = carina_core::managed_read::read_managed_resource_once(
+        provider.provider(),
+        &followup_id,
+        &mock_identifier(),
+    )
+    .await
+    .expect("a provider-returned WIT error must not poison the FailFast instance")
+    .into_state();
     assert!(!state.exists);
 }
 
@@ -6424,12 +6461,14 @@ async fn test_wasm_provider_normalizer_errors_are_structured_and_do_not_poison_i
         "after-normalizer-errors",
         None,
     );
-    let state = provider
-        .provider()
-        .read(&read_id, &mock_identifier(), ReadRequest)
-        .await
-        .expect("provider-returned normalizer errors must not poison a later CRUD call")
-        .into_state();
+    let state = carina_core::managed_read::read_managed_resource_once(
+        provider.provider(),
+        &read_id,
+        &mock_identifier(),
+    )
+    .await
+    .expect("provider-returned normalizer errors must not poison a later CRUD call")
+    .into_state();
     assert!(!state.exists);
 }
 

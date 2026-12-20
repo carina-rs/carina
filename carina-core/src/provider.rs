@@ -1094,14 +1094,7 @@ impl CreateRequest {
     }
 }
 
-/// Per-operation request record for [`Provider::read`].
-///
-/// Mirrors `read-request` in `wit/types.wit`. Has no operationally
-/// meaningful fields today; the record exists so future fields (e.g.
-/// a freshness hint or an attribute projection) can be added without
-/// breaking the `read` signature.
-#[derive(Debug, Clone, Default)]
-pub struct ReadRequest;
+pub use crate::managed_read::ReadRequest;
 
 /// Protected desired evidence and its exact checked patch, minted together
 /// only by UpdateRequest::checked. No constructor accepts an existing request
@@ -13889,10 +13882,13 @@ mod tests {
         ] {
             let (boundary, events) = captured_async_flood(emission);
             let id = ResourceId::with_provider_identity("mock", "test", "detached", None);
-            boundary
-                .read(&id, &fixture_applied_identifier("detached"), ReadRequest)
-                .await
-                .unwrap();
+            crate::managed_read::read_managed_resource_once(
+                &boundary,
+                &id,
+                &fixture_applied_identifier("detached"),
+            )
+            .await
+            .unwrap();
             let admitted = {
                 let captured = events.lock().unwrap();
                 assert!(captured.iter().all(|event| {
@@ -13954,8 +13950,8 @@ mod tests {
         let first = fixture_applied_identifier("first");
         let second = fixture_applied_identifier("second");
         let (first_result, second_result) = tokio::join!(
-            boundary.read(&id, &first, ReadRequest),
-            boundary.read(&id, &second, ReadRequest),
+            crate::managed_read::read_managed_resource_once(&boundary, &id, &first),
+            crate::managed_read::read_managed_resource_once(&boundary, &id, &second),
         );
         first_result.unwrap();
         second_result.unwrap();
@@ -14053,10 +14049,13 @@ mod tests {
         boundary.set_fixture_session(session, &SchemaRegistry::new());
         let id = ResourceId::with_provider_identity("mock", "test", "calls", None);
         for _ in 0..2 {
-            boundary
-                .read(&id, &fixture_applied_identifier("calls"), ReadRequest)
-                .await
-                .unwrap();
+            crate::managed_read::read_managed_resource_once(
+                &boundary,
+                &id,
+                &fixture_applied_identifier("calls"),
+            )
+            .await
+            .unwrap();
             let captured = std::mem::take(&mut *events.lock().unwrap());
             let rendered = captured
                 .iter()
@@ -14165,8 +14164,7 @@ mod tests {
         let provider = MockProvider;
         let id = ResourceId::with_identity("test", "example");
         let identifier = fixture_applied_identifier("mock-id");
-        let state = provider
-            .read(&id, &identifier, ReadRequest)
+        let state = crate::managed_read::read_provider_once_for_test(&provider, &id, &identifier)
             .await
             .unwrap()
             .into_state();
@@ -14597,8 +14595,7 @@ mod tests {
 
         let id = ResourceId::with_provider_identity("mock", "test", "example", None);
         let identifier = fixture_applied_identifier("mock-id");
-        let state = router
-            .read(&id, &identifier, ReadRequest)
+        let state = crate::managed_read::read_managed_resource_once(&router, &id, &identifier)
             .await
             .unwrap()
             .into_state();
@@ -16370,7 +16367,8 @@ mod tests {
         let router = ProviderRouter::new();
         let id = ResourceId::with_provider_identity("nonexistent", "test", "example", None);
         let identifier = fixture_applied_identifier("mock-id");
-        let result = router.read(&id, &identifier, ReadRequest).await;
+        let result =
+            crate::managed_read::read_managed_resource_once(&router, &id, &identifier).await;
         assert!(result.is_err());
         let err = result.unwrap_err();
         {
@@ -16464,11 +16462,11 @@ mod tests {
 
         let default_id = ResourceId::with_provider_identity("mock", "test", "a", None);
         let identifier = fixture_applied_identifier("mock-id");
-        let state = router
-            .read(&default_id, &identifier, ReadRequest)
-            .await
-            .unwrap()
-            .into_state();
+        let state =
+            crate::managed_read::read_managed_resource_once(&router, &default_id, &identifier)
+                .await
+                .unwrap()
+                .into_state();
         crate::assert_differ_eq!(
             state.attributes.get("tag"),
             Some(&(Value::Concrete(ConcreteValue::String("default".into()))).to_snapshot()),
@@ -16476,8 +16474,7 @@ mod tests {
         );
 
         let us_id = ResourceId::with_provider_identity("mock", "test", "b", Some("us".to_string()));
-        let state = router
-            .read(&us_id, &identifier, ReadRequest)
+        let state = crate::managed_read::read_managed_resource_once(&router, &us_id, &identifier)
             .await
             .unwrap()
             .into_state();
@@ -16651,8 +16648,7 @@ mod tests {
         let id =
             ResourceId::with_provider_identity("mock", "test", "x", Some("missing".to_string()));
         let identifier = fixture_applied_identifier("mock-id");
-        let err = router
-            .read(&id, &identifier, ReadRequest)
+        let err = crate::managed_read::read_managed_resource_once(&router, &id, &identifier)
             .await
             .unwrap_err();
         let msg = err.to_string();

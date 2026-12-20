@@ -756,6 +756,10 @@ impl<'a> ProviderBoundary<'a> {
         self.normalizer.diagnostic_inputs = diagnostic_inputs;
         self.normalizer.schemas = schemas.clone();
     }
+}
+
+#[cfg(any(test, feature = "test-utils"))]
+impl<'a> ProviderBoundary<'a> {
     pub(crate) fn fixture(provider: impl Provider + 'a) -> Self {
         let session = ProviderPlan::state_only().test_session("", None, None);
         let diagnostic_inputs = session.guest_inputs();

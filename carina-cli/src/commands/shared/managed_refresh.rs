@@ -6,11 +6,12 @@ use std::fmt::Write;
 
 use carina_core::differ::Orphans;
 use carina_core::effect::Effect;
-use carina_core::managed_read::read_managed_resource;
+use carina_core::managed_read::{ManagedObservation, read_managed_resource};
 use carina_core::planning_state::{StateOnlyEffect, StatePlanEdits};
-use carina_core::provider::{HostError, HostProvider};
+use carina_core::provider::{AppliedIdentifier, HostError, HostProvider};
 use carina_core::resource::{
-    Current, Directives, ResolvedResource, ResolvedResourceId, ResourceId, SnapshotState,
+    Current, DeposedKey, Directives, ResolvedResource, ResolvedResourceId, ResourceId,
+    SnapshotState,
 };
 use carina_core::schema::{SchemaKind, SchemaRegistry};
 use carina_state::{RefreshTarget, ResolvedRemovedClaims, StateFile};
@@ -19,13 +20,15 @@ use super::incremental_state_saver::MidRunStateWriter;
 use crate::commands::apply::saved_plan::RecordedSavedPlanRemoval;
 use crate::error::AppError;
 
-/// A live not-found observation bound to one persisted current instance.
+/// A live not-found observation bound to one persisted instance or generation.
 /// Neither saved observations nor partial-read markers can construct it.
 ///
 /// ```compile_fail,E0451
 /// use carina_cli::wiring::ConfirmedNotFound;
 /// fn forge(target: carina_state::RefreshTarget) -> ConfirmedNotFound {
-///     ConfirmedNotFound { target, current: serde_json::Value::Null }
+///     ConfirmedNotFound {
+///         id: target.id().clone(), identifier: target.identifier().clone(), instance: todo!(),
+///     }
 /// }
 /// ```
 ///
@@ -33,10 +36,99 @@ use crate::error::AppError;
 /// use carina_cli::wiring::ConfirmedNotFound;
 /// let _: ConfirmedNotFound = serde_json::from_str("{}").unwrap();
 /// ```
+///
+/// An absent snapshot or current projection grants no retirement authority:
+///
+/// ```compile_fail,E0277
+/// use carina_cli::wiring::ConfirmedNotFound;
+/// use carina_core::resource::{ResourceId, SnapshotState};
+/// let absent = SnapshotState::not_found(ResourceId::with_identity("test.Resource", "r"));
+/// let evidence: ConfirmedNotFound = absent.into();
+/// ```
+///
+/// ```compile_fail,E0277
+/// use carina_cli::wiring::ConfirmedNotFound;
+/// use carina_core::resource::{Current, ResourceId};
+/// let absent = Current::absent(ResourceId::with_identity("test.Resource", "r"));
+/// let evidence: ConfirmedNotFound = absent.into();
+/// ```
 #[derive(Clone)]
 pub struct ConfirmedNotFound {
-    target: RefreshTarget,
-    current: serde_json::Value,
+    id: ResourceId,
+    identifier: AppliedIdentifier,
+    instance: MissingInstance,
+}
+
+#[derive(Clone)]
+enum MissingInstance {
+    Current(serde_json::Value),
+    Deposed {
+        row_id: ResolvedResourceId,
+        key: DeposedKey,
+    },
+}
+
+enum ObservedInstance<'a> {
+    Current,
+    Deposed(&'a carina_state::RefreshableDeposed),
+}
+
+/// The sole evidence mint: require an absent classified read and bind its
+/// actual routed address and identifier to the persisted instance it observed.
+fn confirm_not_found(
+    observation: &ManagedObservation,
+    state: Option<&StateFile>,
+    instance: ObservedInstance<'_>,
+) -> Option<ConfirmedNotFound> {
+    if !observation.is_absent() {
+        return None;
+    }
+    let state = state?;
+    let id = observation.id();
+    let identifier = observation.identifier();
+    let instance = match instance {
+        ObservedInstance::Current => {
+            let row = state.find_resource_for_id(id)?;
+            if row.directives.provider_instance != id.provider_instance
+                || row.identifier() != Some(identifier)
+            {
+                return None;
+            }
+            MissingInstance::Current(
+                serde_json::to_value(row.current()).expect("persisted current instance serializes"),
+            )
+        }
+        ObservedInstance::Deposed(target) => {
+            if target.id().as_inner() != id || target.generation().identifier != identifier.as_str()
+            {
+                return None;
+            }
+            let row_id = target.row_id();
+            let generation = state
+                .find_resource(
+                    &row_id.provider,
+                    &row_id.resource_type,
+                    row_id.identity_str(),
+                )?
+                .deposed
+                .iter()
+                .find(|generation| generation.key == target.generation().key)?;
+            if generation.identifier != identifier.as_str()
+                || generation.provider_instance != id.provider_instance
+            {
+                return None;
+            }
+            MissingInstance::Deposed {
+                row_id: row_id.clone(),
+                key: generation.key.clone(),
+            }
+        }
+    };
+    Some(ConfirmedNotFound {
+        id: id.clone(),
+        identifier: identifier.clone(),
+        instance,
+    })
 }
 
 pub(crate) struct ManagedRefreshRead<T = SnapshotState> {
@@ -54,26 +146,35 @@ impl<T> ManagedRefreshRead<T> {
 }
 
 /// Bind the shared live-read classification to a persisted current instance.
-/// Only this boundary mints retirement evidence; deposed reads use the core
-/// reader directly and cannot mint current-instance evidence.
+/// All absence-driven retirements use the same evidence adapter.
 pub(crate) async fn read_managed_observation(
     provider: &dyn HostProvider,
     target: &RefreshTarget,
     state_file: Option<&StateFile>,
 ) -> Result<ManagedRefreshRead, HostError> {
     let observation = read_managed_resource(provider, target.id(), target.identifier()).await?;
-    let not_found = if observation.is_absent() {
-        state_file
-            .and_then(|state| state.find_resource_for_id(target.id()))
-            .filter(|row| row.identifier() == Some(target.identifier()))
-            .map(|row| ConfirmedNotFound {
-                target: target.clone(),
-                current: serde_json::to_value(row.current())
-                    .expect("persisted current instance serializes"),
-            })
-    } else {
-        None
-    };
+    let not_found = confirm_not_found(&observation, state_file, ObservedInstance::Current);
+    Ok(ManagedRefreshRead {
+        value: observation.into_state(),
+        not_found,
+    })
+}
+
+pub(crate) async fn read_deposed_observation<P: HostProvider + ?Sized>(
+    provider: &P,
+    target: &carina_state::RefreshableDeposed,
+    state: &StateFile,
+) -> Result<ManagedRefreshRead, HostError> {
+    let read = target
+        .read_target()
+        .expect("deposed read eligibility was checked");
+    let observation = read_managed_resource(provider, read.id(), read.identifier()).await?;
+    let not_found = confirm_not_found(&observation, Some(state), ObservedInstance::Deposed(target));
+    if observation.is_absent() && not_found.is_none() {
+        return Err(HostError::internal(
+            "persisted deposed generation changed during refresh",
+        ));
+    }
     Ok(ManagedRefreshRead {
         value: observation.into_state(),
         not_found,
@@ -86,7 +187,24 @@ pub(crate) fn retire_confirmed_missing(
     state: &mut StateFile,
     evidence: &ConfirmedNotFound,
 ) -> Result<bool, AppError> {
-    let id = evidence.target.id();
+    if !confirmed_current_is_unchanged(state, evidence)? {
+        return Ok(false);
+    }
+    let id = &evidence.id;
+    state.remove_resource(&id.provider, &id.resource_type, id.identity_str().unwrap());
+    Ok(true)
+}
+
+fn confirmed_current_is_unchanged(
+    state: &StateFile,
+    evidence: &ConfirmedNotFound,
+) -> Result<bool, AppError> {
+    let MissingInstance::Current(current) = &evidence.instance else {
+        return Err(AppError::Validation(
+            "deposed absence cannot retire a current instance".into(),
+        ));
+    };
+    let id = &evidence.id;
     let identity = id
         .identity_str()
         .expect("persisted read target has an identity");
@@ -97,16 +215,53 @@ pub(crate) fn retire_confirmed_missing(
         return Ok(false);
     }
     if row.directives.provider_instance != id.provider_instance
-        || row.identifier() != Some(evidence.target.identifier())
+        || row.identifier() != Some(&evidence.identifier)
         || serde_json::to_value(row.current()).expect("persisted current instance serializes")
-            != evidence.current
+            != *current
     {
         return Err(AppError::Validation(format!(
             "Cannot retire {} from state: the persisted current instance changed; create a new plan before applying",
             id.human(),
         )));
     }
-    state.remove_resource(&id.provider, &id.resource_type, identity);
+    Ok(true)
+}
+
+/// Retire only the generation whose identifier and route were read. An absent
+/// snapshot alone cannot call this operation or authorize removal.
+pub(crate) fn retire_confirmed_deposed(
+    state: &mut StateFile,
+    evidence: &ConfirmedNotFound,
+) -> Result<bool, AppError> {
+    let MissingInstance::Deposed { row_id, key } = &evidence.instance else {
+        return Err(AppError::Validation(
+            "current absence cannot retire a deposed generation".into(),
+        ));
+    };
+    let Some(generation) = state
+        .find_resource(
+            &row_id.provider,
+            &row_id.resource_type,
+            row_id.identity_str(),
+        )
+        .and_then(|row| row.deposed.iter().find(|generation| &generation.key == key))
+    else {
+        return Ok(false);
+    };
+    if generation.identifier != evidence.identifier.as_str()
+        || generation.provider_instance != evidence.id.provider_instance
+    {
+        return Err(AppError::Validation(format!(
+            "Cannot retire {} generation {key} from state: the persisted generation changed; refresh again before applying",
+            row_id.human(),
+        )));
+    }
+    state.remove_deposed_generation(
+        &row_id.provider,
+        &row_id.resource_type,
+        row_id.identity_str(),
+        key,
+    );
     Ok(true)
 }
 
@@ -164,7 +319,7 @@ fn retired_row_was_protected(
 impl MissingStateRetirements {
     pub(crate) fn record(&mut self, evidence: Option<ConfirmedNotFound>) {
         if let Some(evidence) = evidence {
-            let id = ResolvedResourceId::try_new(evidence.target.id().clone())
+            let id = ResolvedResourceId::try_new(evidence.id.clone())
                 .expect("persisted read target has a resolved identity");
             self.0.insert(RetirementId(id), evidence);
         }
@@ -177,6 +332,37 @@ impl MissingStateRetirements {
 
     pub(crate) fn is_empty(&self) -> bool {
         self.0.is_empty()
+    }
+
+    /// Recovery carries the actual classified reads across the executor
+    /// boundary. Bind them to the immutable pre-execution persisted state,
+    /// then check that instance again at each checkpoint and the final save.
+    pub(crate) fn from_recovery<'a>(
+        reads: impl IntoIterator<Item = &'a ManagedObservation>,
+        state_at_execution: Option<&StateFile>,
+    ) -> Self {
+        let mut missing = Self::default();
+        for observation in reads {
+            missing.record(confirm_not_found(
+                observation,
+                state_at_execution,
+                ObservedInstance::Current,
+            ));
+        }
+        missing
+    }
+
+    pub(crate) fn retire_in(&self, state: &mut StateFile) -> Result<(), AppError> {
+        for evidence in self.0.values() {
+            retire_confirmed_missing(state, evidence)?;
+        }
+        Ok(())
+    }
+
+    fn confirms_current(&self, state: &StateFile, id: &ResourceId) -> Result<bool, AppError> {
+        self.get(id).map_or(Ok(false), |evidence| {
+            confirmed_current_is_unchanged(state, evidence)
+        })
     }
 
     pub(crate) fn ids(&self) -> impl Iterator<Item = ResolvedResourceId> + '_ {
@@ -209,7 +395,7 @@ impl MissingStateRetirements {
             self.0
                 .iter()
                 .filter(|(_, evidence)| {
-                    let target = evidence.target.id();
+                    let target = &evidence.id;
                     effects.iter().any(
                         |effect| matches!(effect, Effect::Remove { id } if id.as_inner() == target),
                     )
@@ -232,7 +418,7 @@ impl MissingStateRetirements {
         let mut retired = Vec::new();
         for evidence in self.0.values() {
             if retire_confirmed_missing(&mut next, evidence)? {
-                let id = evidence.target.id();
+                let id = &evidence.id;
                 retired.push((
                     id,
                     retired_row_was_protected(state, id, configured_directives(id), schemas),
@@ -266,6 +452,7 @@ pub(crate) struct ApplyStateRemovals {
     explicit: ResolvedRemovedClaims,
     recorded: HashMap<ResolvedResourceId, RecordedSavedPlanRemoval>,
     missing: MissingStateRetirements,
+    displaced_missing: MissingStateRetirements,
     already_removed: HashSet<ResolvedResourceId>,
 }
 
@@ -282,8 +469,22 @@ impl ApplyStateRemovals {
             explicit,
             recorded: HashMap::new(),
             missing,
+            displaced_missing: MissingStateRetirements::default(),
             already_removed: HashSet::new(),
         }
+    }
+
+    pub(crate) fn with_displaced_missing(mut self, missing: MissingStateRetirements) -> Self {
+        self.displaced_missing = missing;
+        self
+    }
+
+    pub(crate) fn confirms_displaced_missing(
+        &self,
+        state: &StateFile,
+        id: &ResourceId,
+    ) -> Result<bool, AppError> {
+        self.displaced_missing.confirms_current(state, id)
     }
 
     /// Accept only routed witnesses minted by the saved-plan removal decode.
@@ -512,6 +713,149 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn deposed_absence_evidence_checks_row_key_identifier_and_route() {
+        for behavior in [
+            MockBehavior::default(),
+            MockBehavior {
+                read_not_found_error_for: Some(carina_provider_mock::ResourceSelector::Any),
+                ..MockBehavior::default()
+            },
+        ] {
+            let mut original = state();
+            let mut row = original.resources()[0].clone();
+            for key in ["old", "sibling"] {
+                row.deposed
+                    .push(carina_state::DeposedInstance::from_persisted_json(
+                        serde_json::from_value(serde_json::json!(key)).unwrap(),
+                        format!("{key}-id"),
+                        None,
+                        [],
+                        Default::default(),
+                    ));
+            }
+            original.upsert_resource(row).unwrap();
+            let rows = PreparedRows::from_state(
+                Some(&original),
+                &ResolvedRemovedClaims::resolve(&[], None),
+            );
+            let target = rows.refreshable.deposed_targets(&original).next().unwrap();
+            let provider = provider(behavior);
+            let evidence = read_deposed_observation(&provider, &target, &original)
+                .await
+                .unwrap()
+                .not_found
+                .unwrap();
+            for change in ["identifier", "route"] {
+                let mut changed = StateFile::new();
+                let mut row = original.resources()[0].clone();
+                if change == "identifier" {
+                    row.deposed[0].identifier = "replacement-id".into();
+                } else {
+                    row.deposed[0].provider_instance = Some("other".into());
+                }
+                changed.upsert_resource(row).unwrap();
+                let before = serde_json::to_value(&changed).unwrap();
+                assert!(retire_confirmed_deposed(&mut changed, &evidence).is_err());
+                assert_eq!(serde_json::to_value(&changed).unwrap(), before);
+            }
+            let mut other_key = StateFile::new();
+            let mut row = original.resources()[0].clone();
+            row.deposed[0].key = serde_json::from_value(serde_json::json!("new-key")).unwrap();
+            other_key.upsert_resource(row).unwrap();
+            assert!(!retire_confirmed_deposed(&mut other_key, &evidence).unwrap());
+            assert_eq!(other_key.resources()[0].deposed.len(), 2);
+            let mut other_row = StateFile::new();
+            let mut row = original.resources()[0].clone();
+            row.identity = "other".into();
+            other_row.upsert_resource(row).unwrap();
+            assert!(!retire_confirmed_deposed(&mut other_row, &evidence).unwrap());
+            assert_eq!(other_row.resources()[0].deposed.len(), 2);
+            assert!(retire_confirmed_missing(&mut original.clone(), &evidence).is_err());
+            let mut retired = original.clone();
+            assert!(retire_confirmed_deposed(&mut retired, &evidence).unwrap());
+            assert!(!retire_confirmed_deposed(&mut retired, &evidence).unwrap());
+            assert_eq!(
+                retired.resources()[0].identifier(),
+                original.resources()[0].identifier()
+            );
+            assert_eq!(retired.resources()[0].deposed.len(), 1);
+            assert_eq!(retired.resources()[0].deposed[0].identifier, "sibling-id");
+        }
+    }
+
+    #[tokio::test]
+    async fn recovery_absence_evidence_checks_unchanged_current_at_every_writeback() {
+        for behavior in [
+            MockBehavior::default(),
+            MockBehavior {
+                read_not_found_error_for: Some(carina_provider_mock::ResourceSelector::Any),
+                ..MockBehavior::default()
+            },
+        ] {
+            let mut original = state();
+            let mut row = original.resources()[0].clone();
+            row.deposed
+                .push(carina_state::DeposedInstance::from_persisted_json(
+                    serde_json::from_value(serde_json::json!("old")).unwrap(),
+                    "old-id".into(),
+                    None,
+                    [],
+                    Default::default(),
+                ));
+            original.upsert_resource(row).unwrap();
+            let target = target(&original);
+            let read = read_managed_resource(&provider(behavior), target.id(), target.identifier())
+                .await
+                .unwrap();
+            let mut result: carina_core::executor::ExecutionResult =
+                carina_core::executor::ExecutionResult::empty();
+            result.managed_current.insert(
+                target.id().clone(),
+                Current::from_snapshot(read.clone().into_state()),
+            );
+            result.recovery_reads.insert(target.id().clone(), read);
+            let inputs =
+                crate::commands::shared::state_writeback::ApplyStateSaveInputs::new_for_test(
+                    vec![],
+                    carina_core::plan::Plan::new(),
+                    SchemaRegistry::new(),
+                    None,
+                    ApplyStateRemovals::new(
+                        ResolvedRemovedClaims::resolve(&[], None),
+                        Default::default(),
+                    ),
+                )
+                .with_recovery_state(Some(&original));
+            for change in ["identifier", "route", "attributes"] {
+                let mut changed = original.clone();
+                let mut row = changed.resources()[0].clone();
+                if change == "identifier" {
+                    row =
+                        ResourceState::try_applied("test.resource", "r", "mock", "new-id").unwrap();
+                } else if change == "route" {
+                    row.directives.provider_instance = Some("other".into());
+                } else {
+                    row = row.with_attribute("name", serde_json::json!("changed"));
+                }
+                changed.upsert_resource(row).unwrap();
+                let error = inputs.build_state(changed, &result).unwrap_err();
+                assert!(
+                    error
+                        .to_string()
+                        .contains("persisted current instance changed")
+                );
+            }
+            let checkpoint = inputs.build_state(original.clone(), &result).unwrap();
+            let final_state = inputs.build_state(original, &result).unwrap();
+            let repeated = inputs.build_state(checkpoint.clone(), &result).unwrap();
+            for state in [checkpoint, final_state, repeated] {
+                assert!(!state.resources()[0].has_current_instance());
+                assert_eq!(state.resources()[0].deposed[0].identifier, "old-id");
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn both_not_found_answers_mint_evidence_only_for_matching_current_instances() {
         for behavior in [
             MockBehavior::default(),
@@ -669,10 +1013,7 @@ mod tests {
         );
         let west =
             ResourceId::with_provider_identity("mock", "test.resource", "r", Some("west".into()));
-        assert_eq!(
-            missing.get(&west).unwrap().target.identifier().as_str(),
-            "new-id"
-        );
+        assert_eq!(missing.get(&west).unwrap().identifier.as_str(), "new-id");
     }
 
     #[tokio::test]

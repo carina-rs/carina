@@ -54,7 +54,8 @@ use crate::commands::plan::load_and_resolve_refresh_provider_configs;
 use crate::commands::shared::finalize::{FinalizationContext, release_lock_after_execute};
 use crate::commands::shared::lock_heartbeat::{StateLock, StateLockMode, StateLockRef};
 use crate::commands::shared::managed_refresh::{
-    ManagedRefreshRead, MissingStateRetirements, read_managed_observation, retire_confirmed_missing,
+    ManagedRefreshRead, MissingStateRetirements, read_deposed_observation,
+    read_managed_observation, retire_confirmed_deposed, retire_confirmed_missing,
 };
 use crate::commands::shared::progress::{
     ProgressBackend, ProgressSink, RefreshPhase, emit_newline_on_interrupt,
@@ -2329,7 +2330,7 @@ where
             LoopShutdownPhase::Graceful => return Err(AppError::Interrupted),
         }
 
-        let read_target = match target.read_target() {
+        let _read_target = match target.read_target() {
             Some(target) => target,
             None => {
                 eprintln!(
@@ -2348,11 +2349,7 @@ where
         };
 
         let read_result = match cleanup_wait
-            .until_cleanup_priority(carina_core::managed_read::read_managed_resource(
-                provider,
-                read_target.id(),
-                read_target.identifier(),
-            ))
+            .until_cleanup_priority(read_deposed_observation(provider, &target, state))
             .await
         {
             CleanupInterrupted::Completed(result) => result,
@@ -2365,8 +2362,8 @@ where
             }
         }
 
-        let fresh_state = match read_result {
-            Ok(outcome) => outcome.into_state(),
+        let fresh = match read_result {
+            Ok(outcome) => outcome,
             Err(err) => {
                 eprintln!(
                     "{}",
@@ -2388,13 +2385,8 @@ where
             }
         };
 
-        if !fresh_state.exists {
-            state.remove_deposed_generation(
-                &target.row_id().provider,
-                &target.row_id().resource_type,
-                target.row_id().identity().as_str(),
-                &target.generation().key,
-            );
+        if let Some(evidence) = &fresh.not_found {
+            retire_confirmed_deposed(state, evidence)?;
             summary.removed_generations += 1;
             println!(
                 "  {} \"{}\" {}:",
@@ -2411,7 +2403,7 @@ where
         let masking_resource = desired_resource
             .cloned()
             .unwrap_or_else(|| synthetic_deposed_resource(&target));
-        let mut fresh_state = fresh_state;
+        let mut fresh_state = fresh.value;
         normalize_deposed_read_state(
             provider,
             &target,

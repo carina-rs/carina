@@ -67,7 +67,7 @@ use crate::commands::shared::lock_heartbeat::{
     UnlockedStateLock, with_lock_heartbeat,
 };
 use crate::commands::shared::managed_refresh::{
-    ApplyStateRemovals, ManagedRefreshRead, MissingStateRetirements, format_missing_removal_reasons,
+    ApplyStateRemovals, ManagedRefreshRead, format_missing_removal_reasons,
 };
 use crate::commands::shared::observer::CliObserver;
 use crate::commands::shared::progress::{
@@ -91,7 +91,7 @@ use crate::wiring::{
     observe_loaded_orphan_with_retry, read_managed_state_with_retry,
 };
 #[cfg(test)]
-use crate::wiring::{ValidatedWiring, WiringContext, read_with_retry};
+use crate::wiring::{ValidatedWiring, WiringContext};
 use carina_core::hint::ProjectCommand;
 use saved_plan::{
     HistoricalResourceAddresses, InputCheckedExecutablePlanFile, InspectedPlanFile,
@@ -939,10 +939,8 @@ pub async fn refresh_pending_states(
     provider: &dyn HostProvider,
     managed_current: &mut HashMap<ResourceId, Current>,
     pending_refreshes: &HashMap<ResourceId, AppliedIdentifier>,
-) -> HashSet<ResourceId> {
-    if pending_refreshes.is_empty() {
-        return HashSet::new();
-    }
+) -> carina_core::executor::ExecutionResult {
+    let mut result = carina_core::executor::ExecutionResult::empty();
 
     println!();
     println!(
@@ -952,23 +950,26 @@ pub async fn refresh_pending_states(
 
     let mut refreshes: Vec<_> = pending_refreshes.iter().collect();
     refreshes.sort_by_key(|(left_id, _)| left_id.to_string());
-    let mut failed_refreshes = HashSet::new();
 
     for (id, identifier) in refreshes {
-        let target = crate::test_support::refresh_target(id, identifier);
-        match read_with_retry(provider, &target).await {
-            Ok(state) => {
+        match carina_core::managed_read::read_managed_resource(provider, id, identifier).await {
+            Ok(read) => {
                 println!("  {} Refresh {}", "✓".green(color_mode), id);
-                managed_current.insert(id.clone(), Current::from_snapshot(state));
+                managed_current.insert(
+                    id.clone(),
+                    Current::from_snapshot(read.clone().into_state()),
+                );
+                result.recovery_reads.insert(id.clone(), read);
             }
             Err(error) => {
                 println!("  {} Refresh {} - {}", "!".yellow(color_mode), id, error);
-                failed_refreshes.insert(id.clone());
+                result.failed_refreshes.insert(id.clone());
             }
         }
     }
 
-    failed_refreshes
+    result.managed_current = managed_current.clone();
+    result
 }
 
 /// Save state after apply. Does NOT release the lock -- caller is responsible.
@@ -2065,7 +2066,7 @@ async fn run_apply_locked_owned(
             // phase 2 below.
             let persisted_state = state_file.as_ref();
             let schemas = ctx.schemas();
-            expansion_prelude
+            let mut missing_retirements = expansion_prelude
                 .refresh_managed_resource_set(
                     ProjectedPhase1RefreshInputs {
                         provider: provider_ref,
@@ -2080,7 +2081,6 @@ async fn run_apply_locked_owned(
             // automatic move transfer below so old-address entries are present
             // for the shared resolved-move path to transfer.
             let mut orphans = Orphans::new();
-            let mut missing_retirements = MissingStateRetirements::default();
             // Ids the orphan pass already live-read this run. A for-loop child
             // applied previously is in state but not yet a desired resource at
             // orphan time (expansion is post-refresh); the orphan pass live-reads
@@ -2441,7 +2441,8 @@ async fn run_apply_locked_owned(
             let removals = ApplyStateRemovals::new(
                 resolved_state_block_targets.removed_from.clone(),
                 missing_retirements.for_effects(execution_plan.effects()),
-            );
+            )
+            .with_displaced_missing(missing_retirements.clone());
             let observer = observer_factory(color_mode, execution_plan, project_display);
             let provider = Arc::new(provider);
             let state_save_inputs = Arc::new(
@@ -2453,6 +2454,7 @@ async fn run_apply_locked_owned(
                     removals,
                     provider.as_ref(),
                 )?
+                .with_recovery_state(state_file.as_ref())
                 .with_reference_evidence(Some(plan.references().clone()))
                 .with_final_desired(final_desired)
                 .with_name_override_cleanup(name_override_cleanup),
@@ -4006,7 +4008,7 @@ async fn run_apply_from_plan_locked_owned(
                 Some(rehydrated_plan_file.planned_secret_hashes().clone()),
                 removals,
                 provider.as_ref(),
-            )?.with_name_override_cleanup(name_override_cleanup));
+            )?.with_recovery_state(state_file.as_ref()).with_name_override_cleanup(name_override_cleanup));
             let state_only_success_count = state_save_inputs.execute_state_only_effects(
                 color_mode,
                 state_file.as_mut(),

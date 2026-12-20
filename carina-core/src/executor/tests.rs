@@ -1833,22 +1833,7 @@ fn ok_state(id: &ResourceId) -> State {
 }
 
 fn empty_execution_result() -> ExecutionResult {
-    ExecutionResult {
-        success_count: 0,
-        failures: FailureSink::default(),
-        partial_count: 0,
-        partial_diagnostics: Vec::new(),
-        skip_count: 0,
-        interrupted_count: 0,
-        applied_states: Default::default(),
-        runtime_synthesized_resources: Vec::new(),
-        replacement_writeback: Vec::new(),
-        successfully_deleted: HashSet::new(),
-        managed_current: HashMap::new(),
-        data_source_states: HashMap::new(),
-        bindings: ResolvedBindings::default(),
-        failed_refreshes: HashSet::new(),
-    }
+    ExecutionResult::empty()
 }
 
 fn provider_config_with_default_tags(
@@ -10125,6 +10110,7 @@ async fn failed_operation_refresh_classifies_both_absence_answers_and_keeps_read
         let result = accumulator.finish(&ExecutionCheckpointSink::noop());
         assert_eq!(result.failed_refreshes.contains(&id), failed);
         if failed {
+            assert!(result.recovery_reads.is_empty());
             crate::assert_differ_eq!(result.managed_current[&id], prior);
             assert!(
                 observer
@@ -10134,6 +10120,10 @@ async fn failed_operation_refresh_classifies_both_absence_answers_and_keeps_read
             );
         } else {
             assert!(matches!(result.managed_current[&id], Current::Absent(_)));
+            let read = &result.recovery_reads[&id];
+            assert!(read.is_absent());
+            assert_eq!(read.id(), &id);
+            assert_eq!(read.identifier().as_str(), "r-id");
             assert!(
                 observer
                     .events()
@@ -10148,9 +10138,16 @@ async fn failed_operation_refresh_classifies_both_absence_answers_and_keeps_read
 #[tokio::test]
 async fn import_not_found_answers_use_shared_absence_failure() {
     let id = ResolvedResourceId::with_identity("test", "missing-import");
-    for answer in [
-        Ok(State::not_found(id.as_inner().clone())),
-        Err(ProviderError::not_found("provider missing")),
+    for (answer, source) in [
+        (Ok(State::not_found(id.as_inner().clone())), None),
+        (
+            Err(ProviderError::not_found("provider missing")),
+            Some("provider missing"),
+        ),
+        (
+            Err(ProviderError::api_error("provider denied")),
+            Some("provider denied"),
+        ),
     ] {
         let provider = MockProvider::new();
         provider.push_read(answer);
@@ -10168,10 +10165,17 @@ async fn import_not_found_answers_use_shared_absence_failure() {
         let import::ImportOutcome::Failed(error) = outcome else {
             panic!("a missing import must fail: {outcome:?}");
         };
-        assert_eq!(
-            error.to_string(),
-            format!("Import failed: resource {id} with id missing-id not found"),
-        );
+        if let Some(source) = source {
+            assert_eq!(error.to_string(), format!("Import failed for {id}"));
+            let chain = render_error_chain(&error);
+            assert!(chain.contains(source), "{chain}");
+            assert!(matches!(error, EffectFailureKind::Provider { .. }));
+        } else {
+            assert_eq!(
+                error.to_string(),
+                format!("Import failed: resource {id} with id missing-id not found")
+            );
+        }
         assert_eq!(provider.calls(), vec![("read".to_owned(), id.to_string())]);
     }
 }

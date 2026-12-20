@@ -6781,7 +6781,7 @@ impl<'state> DetectedDeferredForExpansionPrelude<'state> {
         &self,
         inputs: ProjectedPhase1RefreshInputs<'_, '_>,
         managed_current: &mut HashMap<ResourceId, Current>,
-    ) -> Result<(), AppError> {
+    ) -> Result<MissingStateRetirements, AppError> {
         let saved_dep_bindings = self.saved_dependency_bindings();
         let projection = self
             .automatic_moves
@@ -9037,7 +9037,7 @@ async fn create_plan_from_parsed_with_upstream_with_ctx_inner<E: Clone>(
         // from their dependencies (#1683). Phase 1: managed resources in
         // parallel. Phase 2: data sources whose input attributes have
         // been resolved against phase 1's `managed_current`.
-        expansion_prelude
+        missing_retirements = expansion_prelude
             .refresh_managed_resource_set(
                 ProjectedPhase1RefreshInputs {
                     provider: provider_ref,
@@ -10160,7 +10160,9 @@ pub(crate) async fn refresh_resource_set<'a>(
     resources: impl Iterator<Item = &'a Resource>,
     managed_current: &mut HashMap<ResourceId, Current>,
 ) -> Result<(), AppError> {
-    refresh_resource_set_with_state_reads(inputs, None, resources, managed_current).await
+    refresh_resource_set_with_state_reads(inputs, None, resources, managed_current)
+        .await
+        .map(|_| ())
 }
 
 async fn refresh_resource_set_with_state_reads<'a>(
@@ -10168,8 +10170,8 @@ async fn refresh_resource_set_with_state_reads<'a>(
     state_reads: Option<&ProjectedStateRead<'_>>,
     resources: impl Iterator<Item = &'a Resource>,
     managed_current: &mut HashMap<ResourceId, Current>,
-) -> Result<(), AppError> {
-    let results: Vec<Result<(ResourceId, Current), AppError>> =
+) -> Result<MissingStateRetirements, AppError> {
+    let results: Vec<Result<(ResourceId, ManagedRefreshRead<Current>), AppError>> =
         // carina#3181: `resources` is a managed-resource iterator —
         // data sources go through the data-source refresh path and
         // compositions carry no provider state.
@@ -10180,27 +10182,29 @@ async fn refresh_resource_set_with_state_reads<'a>(
                 let loaded = inputs.refresh_rows.current(&loaded_id);
                 let dep_bindings = inputs.saved_dep_bindings.get(&resource.id).cloned();
                 async move {
-                    let mut current = match loaded {
-                        Some(loaded) => refresh_loaded_resource_with_retry(
+                    let mut read = match loaded {
+                        Some(loaded) => observe_loaded_resource_with_retry(
                             inputs.provider, loaded, inputs.state_file, inputs.schemas,
                         ).await.map_err(AppError::Provider)?,
-                        None => Current::absent(loaded_id.clone()),
+                        None => ManagedRefreshRead { value: Current::absent(loaded_id.clone()), not_found: None },
                     };
                     if let Some(deps) = dep_bindings {
-                        current.set_dependency_bindings(deps);
+                        read.value.set_dependency_bindings(deps);
                     }
                     progress.finish();
-                    Ok((loaded_id, current))
+                    Ok((loaded_id, read))
                 }
             })
             .buffer_unordered(5)
             .collect()
             .await;
+    let mut missing = MissingStateRetirements::default();
     for result in results {
-        let (id, current) = result?;
-        managed_current.insert(id, current);
+        let (id, read) = result?;
+        missing.record(read.not_found);
+        managed_current.insert(id, read.value);
     }
-    Ok(())
+    Ok(missing)
 }
 
 /// Read a data source resource via the provider with retry on transient errors.

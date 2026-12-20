@@ -16314,12 +16314,15 @@ async fn builtin_wiring_keeps_alias_storage_and_normalizer_observations_scoped()
                     legacy
                 };
                 assert!(
-                    provider
-                        .read(&read_id, &identifier, carina_core::provider::ReadRequest)
-                        .await
-                        .unwrap()
-                        .into_state()
-                        .exists
+                    carina_core::managed_read::read_managed_resource_once(
+                        &provider,
+                        &read_id,
+                        &identifier
+                    )
+                    .await
+                    .unwrap()
+                    .into_state()
+                    .exists
                 );
                 carina_core::executor::dispatch_delete(
                     &provider,
@@ -16333,12 +16336,15 @@ async fn builtin_wiring_keeps_alias_storage_and_normalizer_observations_scoped()
                 .await
                 .unwrap();
                 assert!(
-                    !provider
-                        .read(&id, &identifier, carina_core::provider::ReadRequest)
-                        .await
-                        .unwrap()
-                        .into_state()
-                        .exists
+                    !carina_core::managed_read::read_managed_resource_once(
+                        &provider,
+                        &id,
+                        &identifier
+                    )
+                    .await
+                    .unwrap()
+                    .into_state()
+                    .exists
                 );
                 assert_eq!(runtime.provider_load_count(), 1);
             }

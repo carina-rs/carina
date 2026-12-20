@@ -1057,6 +1057,7 @@ impl InitializedDesiredPlan {
             ApplyStateRemovals, MissingStateRetirements, read_managed_observation,
         };
         let mut missing = MissingStateRetirements::default();
+        let mut displaced_missing = MissingStateRetirements::default();
         let mut recorded = Vec::new();
         let mut already_removed = Vec::new();
         let rows = carina_state::PreparedRows::from_state(
@@ -1065,6 +1066,22 @@ impl InitializedDesiredPlan {
         )
         .refreshable;
         for effect in self.observation_plan().effects() {
+            if let carina_core::effect::Effect::Create(resource) = effect
+                && self.current_states().iter().any(|entry| {
+                    let ReloadedCurrentStateEntry::Managed { id, current } = entry;
+                    id == &resource.id && matches!(current.as_ref(), Current::Absent(_))
+                })
+                && let Some(target) = rows.current(&resource.id).and_then(|row| row.read_target())
+            {
+                let observed = read_managed_observation(self.provider(), &target, state_file)
+                    .await
+                    .map_err(AppError::Provider)?;
+                let evidence = observed.not_found.ok_or_else(|| AppError::Validation(format!(
+                    "Infrastructure drift detected for {}: the resource exists again; create a new plan before applying",
+                    resource.id.human(),
+                )))?;
+                displaced_missing.record(Some(evidence));
+            }
             let carina_core::effect::Effect::Remove { id } = effect else {
                 continue;
             };
@@ -1115,6 +1132,7 @@ impl InitializedDesiredPlan {
             carina_state::ResolvedRemovedClaims::resolve(&[], None),
             missing,
         )
+        .with_displaced_missing(displaced_missing)
         .with_recorded_saved_plan_removals(recorded)
         .with_already_removed(already_removed);
         removals.validate(self.observation_plan().effects())?;

@@ -31,6 +31,14 @@ pub enum ResumeMode {
     Unsupported(String),
 }
 
+/// A managed-read answer enabled only after this resource's injected update failure.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RecoveryReadAnswer {
+    Absent,
+    NotFoundError,
+    Failure,
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub enum SentAttributes {
     #[default]
@@ -137,6 +145,7 @@ pub struct MockBehavior {
     pub create_fail_for: Option<String>,
     pub read_fail_for: Option<ResourceSelector>,
     pub read_not_found_error_for: Option<ResourceSelector>,
+    pub recovery_read_answer: Option<RecoveryReadAnswer>,
     pub update_fail_for: Option<ResourceSelector>,
     pub delete_fail_for: Option<ResourceSelector>,
     pub delete_fail_identifier: Option<String>,
@@ -234,6 +243,12 @@ pub fn decode_controls(environment: &carina_core::EnvironmentSnapshot) -> Decode
             create_fail_for: text("CREATE_FAIL_FOR"),
             read_fail_for: text("READ_FAIL_FOR").map(ResourceSelector::parse),
             read_not_found_error_for: text("READ_NOT_FOUND_ERROR_FOR").map(ResourceSelector::parse),
+            recovery_read_answer: match text("RECOVERY_READ_ANSWER").as_deref() {
+                Some("absent") => Some(RecoveryReadAnswer::Absent),
+                Some("not_found_error") => Some(RecoveryReadAnswer::NotFoundError),
+                Some("failure") => Some(RecoveryReadAnswer::Failure),
+                _ => None,
+            },
             update_fail_for: text("UPDATE_FAIL_FOR").map(ResourceSelector::parse),
             delete_fail_for: text("DELETE_FAIL_FOR").map(ResourceSelector::parse),
             delete_fail_identifier: text("DELETE_FAIL_IDENTIFIER"),
@@ -449,6 +464,7 @@ mod tests {
                 create_fail_for: Some("test.resource.a".to_owned()),
                 read_fail_for: None,
                 read_not_found_error_for: None,
+                recovery_read_answer: None,
                 update_fail_for: Some(ResourceSelector::Any),
                 delete_fail_for: Some(ResourceSelector::Address("mock.test.resource.a".to_owned())),
                 delete_fail_identifier: Some("old-id".to_owned()),

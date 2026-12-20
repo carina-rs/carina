@@ -410,11 +410,12 @@ impl BindProviderText for ProviderError {
     type Host = HostError;
     fn with_secrets_for_test(self, context: &Context) -> HostError {
         let fixture = fixture(Payload::Error(self), context);
-        block_on(fixture.provider().read(
+        block_on(crate::managed_read::read_managed_resource_once(
+            fixture.provider(),
             &id(),
             &AppliedIdentifier::new("fixture").unwrap(),
-            ReadRequest,
         ))
+        .and_then(|observation| observation.into_present(|| HostError::not_found("fixture")))
         .unwrap_err()
     }
 }

@@ -797,7 +797,7 @@ pub(super) async fn execute_wait_effect_with_heartbeat_cadence<S>(
                     .for_resource(target_id.clone()),
                 ));
             };
-            let observation = match crate::managed_read::read_managed_resource(
+            let observation = match crate::managed_read::read_managed_resource_once(
                 provider,
                 target_id,
                 &target_identifier,
@@ -974,6 +974,7 @@ mod tests {
         read_started: tokio::sync::Notify,
         pending: bool,
         not_found_error: bool,
+        transient_error: bool,
     }
 
     impl ReadSequenceProvider {
@@ -984,6 +985,7 @@ mod tests {
                 read_started: tokio::sync::Notify::new(),
                 pending: false,
                 not_found_error: false,
+                transient_error: false,
             }
         }
 
@@ -994,6 +996,7 @@ mod tests {
                 read_started: tokio::sync::Notify::new(),
                 pending: true,
                 not_found_error: false,
+                transient_error: false,
             }
         }
 
@@ -1025,6 +1028,10 @@ mod tests {
                 }
                 if self.not_found_error {
                     return Err(ProviderError::not_found("poll target disappeared"));
+                }
+                if self.transient_error {
+                    return Err(ProviderError::timeout("poll temporarily unavailable")
+                        .with_retryability(crate::provider_text::Retryability::Transient));
                 }
                 let mut responses = self.responses.lock().unwrap();
                 if responses.len() > 1 {
@@ -1644,6 +1651,31 @@ mod tests {
         };
         assert!(error.to_string().contains("poll target disappeared"));
         assert_eq!(provider.read_count(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn wait_transient_read_error_has_no_inner_retries_or_backoff() {
+        let mut provider = ReadSequenceProvider::new(vec![]);
+        provider.transient_error = true;
+        let effect = wait_effect(Duration::from_millis(10), Duration::from_millis(1));
+        let (_cancel_tx, cancel_rx) = watch::channel(WaitSignal::Continue);
+        let shutdown = crate::shutdown::ShutdownToken::running();
+        let began = tokio::time::Instant::now();
+        let result = execute_wait_effect(
+            &shutdown.cleanup_aware_loop(),
+            &crate::provider::ProviderBoundary::fixture(&provider),
+            WaitEffectRef::from_effect(&effect).unwrap(),
+            &provider_identifier,
+            cancel_rx,
+            &NoopWaitObserver,
+        )
+        .await;
+        let WaitOutcome::ReadFailed(error) = result else {
+            panic!("a single transient poll must fail immediately: {result:?}");
+        };
+        assert!(error.is_transient());
+        assert_eq!(provider.read_count(), 1);
+        assert_eq!(began.elapsed(), Duration::ZERO);
     }
 
     #[tokio::test(start_paused = true)]
