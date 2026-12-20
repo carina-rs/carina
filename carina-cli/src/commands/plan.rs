@@ -430,7 +430,8 @@ mod provider_instance_evidence_tests {
                         carina_provider_mock::MockBehavior::default(),
                         carina_provider_mock::MockScope::memory(),
                     )
-                    .create_provider(),
+                    .create_provider()
+                    .into_inner_for_test(),
                 )),
             );
         }
@@ -506,7 +507,8 @@ mod provider_instance_evidence_tests {
                     carina_provider_mock::MockBehavior::default(),
                     carina_provider_mock::MockScope::memory(),
                 )
-                .create_provider(),
+                .create_provider()
+                .into_inner_for_test(),
             )),
         );
 
@@ -1846,7 +1848,8 @@ fn test_provider_router(instances: &BTreeSet<ProviderInstanceKey>) -> ProviderRo
                     carina_provider_mock::MockBehavior::default(),
                     carina_provider_mock::MockScope::memory(),
                 )
-                .create_provider(),
+                .create_provider()
+                .into_inner_for_test(),
             )),
         );
     }
@@ -3122,7 +3125,7 @@ mod historical_display_tests {
     }
 
     struct CountingReferences {
-        inner: carina_provider_mock::MockProvider,
+        inner: Box<dyn carina_core::provider::Provider>,
         calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     }
 
@@ -3258,7 +3261,11 @@ mod historical_display_tests {
                 "mock".into(),
                 crate::provider_text_fixtures::initialized(Box::new(CountingReferences {
                     calls: calls.clone(),
-                    inner: runtime.builtin_mock().unwrap().create_provider(),
+                    inner: runtime
+                        .builtin_mock()
+                        .unwrap()
+                        .create_provider()
+                        .into_inner_for_test(),
                 })),
             );
             let target = Resource::with_provider("mock", "test.reference", "example", None)
@@ -3458,7 +3465,11 @@ mod historical_display_tests {
         provider.add_provider(
             "mock".into(),
             crate::provider_text_fixtures::initialized(Box::new(
-                runtime.builtin_mock().unwrap().create_provider(),
+                runtime
+                    .builtin_mock()
+                    .unwrap()
+                    .create_provider()
+                    .into_inner_for_test(),
             )),
         );
         let target = Resource::with_provider("mock", "test.reference", "new", None)
@@ -7681,7 +7692,7 @@ mod load_upstream_states_tests {
             _: &carina_core::provider::ProviderSession,
         ) -> carina_core::provider::BoxFuture<
             '_,
-            carina_core::provider::ProviderResult<Box<dyn carina_core::provider::Provider>>,
+            carina_core::provider::ProviderResult<carina_core::provider::UnboundProvider>,
         > {
             unreachable!(
                 "upstream admission uses installed metadata without provider initialization"

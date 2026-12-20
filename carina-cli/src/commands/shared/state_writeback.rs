@@ -498,7 +498,7 @@ impl<S: Clone> ApplyStateSaveInputs<S> {
         &self,
         mut state: StateFile,
         result: &ExecutionResult<S>,
-    ) -> Result<StateFile, AppError> {
+    ) -> Result<ApplyStateWriteback, AppError> {
         #[allow(clippy::iter_over_hash_type)]
         // commutative: evidence is indexed by routed identity into an ordered map
         let recovery_missing = super::managed_refresh::MissingStateRetirements::from_recovery(
@@ -528,10 +528,18 @@ impl<S: Clone> ApplyStateSaveInputs<S> {
             self.final_desired.as_ref(),
             &self.removals,
         )?;
-        recovery_missing.retire_in(&mut state);
+        let skipped_retirements = recovery_missing.retire_in(&mut state);
         state.apply_name_override_cleanup(&self.name_override_cleanup);
-        Ok(state)
+        Ok(ApplyStateWriteback {
+            state,
+            skipped_retirements,
+        })
     }
+}
+
+pub(crate) struct ApplyStateWriteback {
+    pub state: StateFile,
+    pub skipped_retirements: Vec<super::managed_refresh::SkippedRetirement>,
 }
 
 /// Source-driven inputs needed to resolve exports after apply.
@@ -2789,7 +2797,8 @@ mod apply_state_save_tests {
                     carina_provider_mock::MockBehavior::default(),
                     carina_provider_mock::MockScope::memory(),
                 )
-                .create_provider(),
+                .create_provider()
+                .into_inner_for_test(),
             )),
         );
 
@@ -2860,7 +2869,11 @@ mod apply_state_save_tests {
         provider.add_provider(
             "mock".into(),
             crate::provider_text_fixtures::initialized(Box::new(
-                runtime.builtin_mock().unwrap().create_provider(),
+                runtime
+                    .builtin_mock()
+                    .unwrap()
+                    .create_provider()
+                    .into_inner_for_test(),
             )),
         );
         let rules = |key: &str, default: bool| {
@@ -2939,7 +2952,7 @@ mod apply_state_save_tests {
                 .with_reference_evidence(Some(references));
         let mut result = ExecutionResult::empty();
         result.managed_current = current;
-        let state = inputs.build_state(state, &result).unwrap();
+        let state = inputs.build_state(state, &result).unwrap().state;
         let row = state
             .find_resource("mock", "keys.Resource", "example")
             .unwrap();
@@ -5577,8 +5590,11 @@ mod apply_state_save_tests {
             id.clone(),
             complete_create(applied_name_state(&id, "dsl-new"), &resources[0]),
         );
-        let checkpoint = inputs.build_state(base, &result).unwrap();
-        let final_state = inputs.build_state(checkpoint.clone(), &result).unwrap();
+        let checkpoint = inputs.build_state(base, &result).unwrap().state;
+        let final_state = inputs
+            .build_state(checkpoint.clone(), &result)
+            .unwrap()
+            .state;
         for state in [checkpoint, final_state] {
             let row = state.find_resource_for_id(&id).unwrap();
             assert!(row.name_overrides.is_empty());
@@ -6262,7 +6278,8 @@ mod apply_state_save_tests {
                 carina_provider_mock::MockBehavior::default(),
                 carina_provider_mock::MockScope::memory(),
             )
-            .create_provider(),
+            .create_provider()
+            .into_inner_for_test(),
         ));
         let target = crate::test_support::refresh_target(
             &id,
@@ -6311,7 +6328,8 @@ mod apply_state_save_tests {
             .insert(id, complete_create(applied_state, &desired));
         let state = inputs
             .build_state(state_file, &result)
-            .expect("writeback should treat the old identifier as already absent");
+            .expect("writeback should treat the old identifier as already absent")
+            .state;
 
         let row = state
             .find_resource("awscc", "ec2.Vpc", "main")
@@ -8439,8 +8457,11 @@ mod apply_state_save_tests {
                 &result.runtime_synthesized_resources[0],
             ),
         );
-        let checkpoint = inputs.build_state(StateFile::new(), &result).unwrap();
-        let final_state = inputs.build_state(checkpoint.clone(), &result).unwrap();
+        let checkpoint = inputs.build_state(StateFile::new(), &result).unwrap().state;
+        let final_state = inputs
+            .build_state(checkpoint.clone(), &result)
+            .unwrap()
+            .state;
         for state in [&checkpoint, &final_state] {
             let row = state.find_resource_for_id(&id).unwrap();
             assert!(row.name_overrides.is_empty());

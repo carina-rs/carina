@@ -1647,16 +1647,17 @@ mod tests {
         fn create_provider(
             &self,
             _config: &carina_core::provider::ProviderSession,
-        ) -> BoxFuture<'_, ProviderResult<Box<dyn carina_core::provider::Provider>>> {
+        ) -> BoxFuture<'_, ProviderResult<carina_core::provider::UnboundProvider>> {
             Box::pin(async {
-                Ok(Box::new(
+                Ok(carina_core::provider::UnboundProvider::new(Box::new(
                     carina_provider_mock::ConfiguredBuiltinMock::new(
                         carina_provider_mock::MockBehavior::default(),
                         carina_provider_mock::MockScope::memory(),
                     )
-                    .create_provider(),
+                    .create_provider()
+                    .into_inner_for_test(),
                 )
-                    as Box<dyn carina_core::provider::Provider>)
+                    as Box<dyn carina_core::provider::Provider>))
             })
         }
 
@@ -1861,7 +1862,8 @@ mod tests {
                     behavior,
                     carina_provider_mock::MockScope::memory(),
                 )
-                .create_provider(),
+                .create_provider()
+                .into_inner_for_test(),
             ));
             for (identifier, route) in [("changed-id", None), ("r-id", Some("other"))] {
                 let mut state = StateFile::new();
@@ -2596,7 +2598,8 @@ mod tests {
                         carina_provider_mock::MockBehavior::default(),
                         carina_provider_mock::MockScope::memory(),
                     )
-                    .create_provider(),
+                    .create_provider()
+                    .into_inner_for_test(),
                 )),
                 &mut actual_states,
                 &mut verified_planned_states,
@@ -2667,13 +2670,17 @@ mod tests {
         fn create_provider(
             &self,
             session: &carina_core::provider::ProviderSession,
-        ) -> BoxFuture<'_, ProviderResult<Box<dyn carina_core::provider::Provider>>> {
+        ) -> BoxFuture<'_, ProviderResult<carina_core::provider::UnboundProvider>> {
             self.received.lock().unwrap().push(ReceivedConfiguration {
                 phase: "provider",
                 binding: session.binding().map(str::to_owned),
                 attributes: session.configuration().attributes().clone(),
             });
-            Box::pin(async { Ok(carina_core::test_utils::provider_text::idle_provider()) })
+            Box::pin(async {
+                Ok(carina_core::provider::UnboundProvider::new(
+                    carina_core::test_utils::provider_text::idle_provider(),
+                ))
+            })
         }
         fn create_normalizer(
             &self,

@@ -269,7 +269,12 @@ fn start_apply_state_saver<S: Clone + Send + Sync + 'static>(
     IncrementalStateSaver::start(
         state_file.unwrap_or_default(),
         writer,
-        move |state, result: &ExecutionResult<S>| state_save_inputs.build_state(state, result),
+        move |state, result: &ExecutionResult<S>| {
+            // The final save reports skipped recovery retirements once.
+            state_save_inputs
+                .build_state(state, result)
+                .map(|writeback| writeback.state)
+        },
     )
 }
 
@@ -987,9 +992,10 @@ pub(crate) async fn finalize_apply<S: Clone>(
     println!();
     println!("{}", "Saving state...".cyan(color_mode));
 
-    let mut state = input
+    let writeback = input
         .state_save_inputs
         .build_state(input.state_base.into_state(), input.result)?;
+    let mut state = writeback.state;
 
     // `Some` with empty export params is meaningful: the user removed the `exports {}` block,
     // so stale entries the previous apply persisted must be cleared
@@ -1032,6 +1038,9 @@ pub(crate) async fn finalize_apply<S: Clone>(
             save_state_unlocked_after_execute(input.backend, disabled, &mut state, persistence)
                 .await?;
         }
+    }
+    for skipped in writeback.skipped_retirements {
+        log::warn!("{skipped}");
     }
     println!(
         "  {} State saved (serial: {})",

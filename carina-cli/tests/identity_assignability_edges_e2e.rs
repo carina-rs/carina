@@ -112,12 +112,14 @@ impl ProviderFactory for RuntimeEdgeFactory {
     fn create_provider(
         &self,
         _: &carina_core::provider::ProviderSession,
-    ) -> BoxFuture<'_, ProviderResult<Box<dyn carina_core::provider::Provider>>> {
+    ) -> BoxFuture<'_, ProviderResult<carina_core::provider::UnboundProvider>> {
         Box::pin(async {
-            Ok(Box::new(OutputMock {
-                output: Value::Concrete(ConcreteValue::String("good-value".into())),
-                creates: Mutex::new(Vec::new()),
-            }) as Box<dyn carina_core::provider::Provider>)
+            Ok(carina_core::provider::UnboundProvider::new(
+                Box::new(OutputMock {
+                    output: Value::Concrete(ConcreteValue::String("good-value".into())),
+                    creates: Mutex::new(Vec::new()),
+                }) as Box<dyn carina_core::provider::Provider>,
+            ))
         })
     }
 }
@@ -274,7 +276,7 @@ impl ProviderFactory for ForwardFactory {
     fn create_provider(
         &self,
         _: &carina_core::provider::ProviderSession,
-    ) -> BoxFuture<'_, ProviderResult<Box<dyn carina_core::provider::Provider>>> {
+    ) -> BoxFuture<'_, ProviderResult<carina_core::provider::UnboundProvider>> {
         Box::pin(async { unreachable!("validation only") })
     }
 }

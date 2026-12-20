@@ -3376,11 +3376,13 @@ mod tests {
         fn create_provider(
             &self,
             _config: &carina_core::provider::ProviderSession,
-        ) -> BoxFuture<'_, ProviderResult<Box<dyn carina_core::provider::Provider>>> {
+        ) -> BoxFuture<'_, ProviderResult<carina_core::provider::UnboundProvider>> {
             let reads = self.reads.clone();
             Box::pin(async move {
-                Ok(Box::new(ModuleConstraintRefreshProvider { reads })
-                    as Box<dyn carina_core::provider::Provider>)
+                Ok(carina_core::provider::UnboundProvider::new(Box::new(
+                    ModuleConstraintRefreshProvider { reads },
+                )
+                    as Box<dyn carina_core::provider::Provider>))
             })
         }
 
@@ -3507,14 +3509,14 @@ mod tests {
         fn create_provider(
             &self,
             _config: &carina_core::provider::ProviderSession,
-        ) -> BoxFuture<'_, ProviderResult<Box<dyn carina_core::provider::Provider>>> {
+        ) -> BoxFuture<'_, ProviderResult<carina_core::provider::UnboundProvider>> {
             let reads = self.reads.clone();
             let trigger = self.trigger.clone();
             Box::pin(async move {
-                Ok(
-                    Box::new(CancellingDataSourceRefreshProvider { reads, trigger })
-                        as Box<dyn carina_core::provider::Provider>,
+                Ok(carina_core::provider::UnboundProvider::new(Box::new(
+                    CancellingDataSourceRefreshProvider { reads, trigger },
                 )
+                    as Box<dyn carina_core::provider::Provider>))
             })
         }
 

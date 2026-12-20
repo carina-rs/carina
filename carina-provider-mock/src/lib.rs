@@ -830,7 +830,12 @@ impl ConfiguredBuiltinMock {
             telemetry,
         }
     }
-    pub fn create_provider(&self) -> MockProvider {
+    /// Seal the built-in provider until it enters `ProviderBoundary`.
+    pub fn create_provider(&self) -> carina_core::provider::UnboundProvider {
+        carina_core::provider::UnboundProvider::new(Box::new(self.unbound_provider()))
+    }
+
+    fn unbound_provider(&self) -> MockProvider {
         MockProvider {
             function_instance: "mock".into(),
             behavior: self.behavior.clone(),
@@ -869,10 +874,14 @@ impl carina_core::provider::ProviderFactory for ConfiguredBuiltinMock {
     fn create_provider(
         &self,
         session: &carina_core::provider::ProviderSession,
-    ) -> BoxFuture<'_, ProviderResult<Box<dyn carina_core::provider::Provider>>> {
-        let mut provider = self.create_provider();
+    ) -> BoxFuture<'_, ProviderResult<carina_core::provider::UnboundProvider>> {
+        let mut provider = self.unbound_provider();
         provider.function_instance = session.binding().unwrap_or("mock").to_owned();
-        Box::pin(async move { Ok(Box::new(provider) as Box<dyn carina_core::provider::Provider>) })
+        Box::pin(async move {
+            Ok(carina_core::provider::UnboundProvider::new(
+                Box::new(provider) as Box<dyn carina_core::provider::Provider>,
+            ))
+        })
     }
 }
 
@@ -907,7 +916,7 @@ impl carina_core::provider::ProviderFactory for MockNormalizer {
     fn create_provider(
         &self,
         _: &carina_core::provider::ProviderSession,
-    ) -> BoxFuture<'_, ProviderResult<Box<dyn carina_core::provider::Provider>>> {
+    ) -> BoxFuture<'_, ProviderResult<carina_core::provider::UnboundProvider>> {
         Box::pin(async {
             Err(ProviderError::internal(
                 "normalizer-only factory cannot create providers",
@@ -2492,7 +2501,7 @@ mod tests {
                 scope: provider.scope.clone(),
                 telemetry: provider.telemetry.clone(),
             }
-            .create_provider(),
+            .unbound_provider(),
         ))
     }
 
@@ -2514,7 +2523,7 @@ mod tests {
     async fn identifier_suffix_changes_only_new_test_resource_outputs() {
         let scope = MockScope::memory();
         let original =
-            ConfiguredBuiltinMock::new(MockBehavior::default(), scope.clone()).create_provider();
+            ConfiguredBuiltinMock::new(MockBehavior::default(), scope.clone()).unbound_provider();
         let resource = Resource::with_provider("mock", "test.resource", "r", None)
             .with_attribute("name", string_value("a"));
         let old = created_identifier(
@@ -2529,7 +2538,7 @@ mod tests {
         let behavior = decode_controls(&environment).behavior;
         assert_eq!(behavior.create_mode, CreateMode::Success);
         assert_eq!(behavior.identifier_suffix.as_deref(), Some("v2"));
-        let replacement = ConfiguredBuiltinMock::new(behavior, scope).create_provider();
+        let replacement = ConfiguredBuiltinMock::new(behavior, scope).unbound_provider();
         let id = &resource.id;
         let old_state =
             carina_core::managed_read::read_provider_once_for_test(&replacement, id, &old)
@@ -2629,7 +2638,7 @@ mod tests {
             MockBehavior::default(),
             MockScope::file(state_file).unwrap(),
         )
-        .create_provider();
+        .unbound_provider();
         for (identity, input, expected) in [
             ("q", "a-id", "old"),
             ("q", "a-v2-id", "new"),
@@ -2731,7 +2740,7 @@ mod tests {
             MockBehavior::default(),
             MockScope::file(state_file).unwrap(),
         )
-        .create_provider();
+        .unbound_provider();
         // Neither an absent object nor another data-source output is a match.
         assert!(
             provider
@@ -2860,7 +2869,7 @@ mod tests {
             MockBehavior::default(),
             MockScope::file(tmp.path().join("mock-state.json")).unwrap(),
         )
-        .create_provider();
+        .unbound_provider();
         let resource =
             Resource::with_provider("mock", "test.creation_constrained", "invalid", None)
                 .with_attribute("name", string_value("192.168.1.1"));
@@ -2931,7 +2940,7 @@ mod tests {
                 },
                 MockScope::memory(),
             )
-            .create_provider();
+            .unbound_provider();
             let error = provider.delete_fail_error_for(&id, "id").unwrap();
             assert_eq!(error.retryability(), retryability);
             assert_eq!(
@@ -2961,7 +2970,7 @@ mod tests {
             },
             MockScope::file(tmp.path().join("a.json")).unwrap(),
         )
-        .create_provider();
+        .unbound_provider();
         let b = ConfiguredBuiltinMock::new(
             MockBehavior {
                 observations: MockObservations {
@@ -2972,7 +2981,7 @@ mod tests {
             },
             MockScope::file(tmp.path().join("b.json")).unwrap(),
         )
-        .create_provider();
+        .unbound_provider();
         let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
         let worker = |provider: MockProvider, barrier: std::sync::Arc<std::sync::Barrier>| {
             std::thread::spawn(move || {
@@ -3035,7 +3044,7 @@ mod tests {
                 let configured = shared_mock.clone();
                 let barrier = barrier.clone();
                 threads.spawn(move || {
-                    let provider = configured.create_provider();
+                    let provider = configured.unbound_provider();
                     let runtime = tokio::runtime::Builder::new_current_thread()
                         .enable_time()
                         .build()
@@ -3070,7 +3079,7 @@ mod tests {
     #[tokio::test]
     async fn created_objects_at_the_same_address_keep_independent_provider_identifiers() {
         let provider = ConfiguredBuiltinMock::new(MockBehavior::default(), MockScope::memory())
-            .create_provider();
+            .unbound_provider();
         let resource = Resource::with_provider("mock", "test.resource", "same", None)
             .with_attribute("name", string_value("same"))
             .with_attribute("comment", string_value("first"));
@@ -3190,7 +3199,7 @@ mod tests {
             },
             MockScope::memory(),
         )
-        .create_provider();
+        .unbound_provider();
         let identifier = AppliedIdentifier::new("never-created").unwrap();
         let resource = Resource::with_provider("mock", "test.resource", "missing", None)
             .with_attribute("name", string_value("missing"))
@@ -3242,7 +3251,7 @@ mod tests {
     async fn update_result_identifier_collision_preserves_both_objects() {
         let scope = MockScope::memory();
         let provider =
-            ConfiguredBuiltinMock::new(MockBehavior::default(), scope.clone()).create_provider();
+            ConfiguredBuiltinMock::new(MockBehavior::default(), scope.clone()).unbound_provider();
         let resource = Resource::with_provider("mock", "test.resource", "same", None)
             .with_attribute("name", string_value("same"))
             .with_attribute("comment", string_value("first"));
@@ -3274,7 +3283,7 @@ mod tests {
             },
             scope,
         )
-        .create_provider();
+        .unbound_provider();
 
         let error = dispatch_mock_update(
             &provider,
@@ -3298,7 +3307,7 @@ mod tests {
     #[tokio::test]
     async fn issued_resume_identifier_collision_preserves_existing_object() {
         let provider = ConfiguredBuiltinMock::new(MockBehavior::default(), MockScope::memory())
-            .create_provider();
+            .unbound_provider();
         let existing = Resource::with_provider("mock", "test.resource", "existing", None)
             .with_attribute("name", string_value("existing"));
         let identifier =
@@ -3389,7 +3398,7 @@ mod tests {
             MockBehavior::default(),
             MockScope::file(tmp.path().join("mock-state.json")).unwrap(),
         )
-        .create_provider();
+        .unbound_provider();
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_time()
             .build()
@@ -3409,7 +3418,7 @@ mod tests {
                 .behavior,
                 provider.scope.clone(),
             )
-            .create_provider();
+            .unbound_provider();
             let identity = format!("create-{mode}");
             let resource = Resource::with_provider(
                 "mock",
@@ -3474,7 +3483,7 @@ mod tests {
             },
             provider.scope.clone(),
         )
-        .create_provider();
+        .unbound_provider();
         let id = ResourceId::with_provider_identity("mock", "test.resource", "resume-modes", None);
         let resource = Resource::with_provider("mock", "test.resource", "resume-modes", None)
             .with_attribute("name", string_value("resume-modes"));
@@ -3519,7 +3528,7 @@ mod tests {
                 .behavior,
                 provider.scope.clone(),
             )
-            .create_provider();
+            .unbound_provider();
             let request = runtime.block_on(async {
                 let bindings = carina_core::binding_index::ResolvedBindings::default();
                 let module_gate =
@@ -3702,7 +3711,7 @@ mod tests {
             MockBehavior::default(),
             MockScope::file(state_file.clone()).unwrap(),
         )
-        .create_provider();
+        .unbound_provider();
         let mut states = MockStates::default();
         let mut entry = HashMap::new();
         entry.insert(
@@ -3758,7 +3767,7 @@ mod tests {
             MockBehavior::default(),
             MockScope::file(state_file.clone()).unwrap(),
         )
-        .create_provider();
+        .unbound_provider();
         let marker = valid_legacy_marker_shaped_string("mock-v3-collision");
         let plain = string_value(marker.clone());
         let id = ResourceId::with_provider_identity("mock", "test.resource", "collision", None);
@@ -3806,7 +3815,7 @@ mod tests {
     #[tokio::test]
     async fn data_source_read_with_unresolved_identity_returns_not_found() {
         let provider = ConfiguredBuiltinMock::new(MockBehavior::default(), MockScope::memory())
-            .create_provider();
+            .unbound_provider();
         let id = ResourceId::pending_with_provider("mock", "test.resource", None);
 
         assert!(
@@ -3826,7 +3835,7 @@ mod tests {
             MockBehavior::default(),
             MockScope::file(state_file).unwrap(),
         )
-        .create_provider();
+        .unbound_provider();
         let id = ResourceId::with_provider_identity("mock", "test.resource", "hidden", None);
         let resource = Resource::with_provider("mock", "test.resource", "hidden", None)
             .with_attribute("name", string_value("hidden"))
@@ -3863,7 +3872,7 @@ mod tests {
             MockBehavior::default(),
             MockScope::file(state_file.clone()).unwrap(),
         )
-        .create_provider();
+        .unbound_provider();
         let id = ResourceId::with_provider_identity("mock", "test.resource", "broken", None);
         let runtime = tokio::runtime::Builder::new_current_thread()
             .build()
@@ -3923,7 +3932,7 @@ mod tests {
             MockBehavior::default(),
             MockScope::file(state_file.clone()).unwrap(),
         )
-        .create_provider();
+        .unbound_provider();
         let id = ResourceId::with_provider_identity("mock", "test.resource", "versioned", None);
         let payload = Value::Concrete(ConcreteValue::Map(
             [("$x".to_string(), string_value("kept"))]
@@ -3967,7 +3976,7 @@ mod tests {
             MockBehavior::default(),
             MockScope::file(tmp.path().join("mock-state.json")).unwrap(),
         )
-        .create_provider();
+        .unbound_provider();
         let id = ResourceId::with_provider_identity("mock", "test.resource", "enum", None);
         let canonical: carina_core::value::PersistedValue =
             serde_json::from_value(serde_json::json!({
@@ -4051,7 +4060,7 @@ mod tests {
             },
             MockScope::file(state_file).unwrap(),
         )
-        .create_provider();
+        .unbound_provider();
         let id = ResourceId::with_provider_identity("mock", "test.resource", "web-acl-new", None);
         let resource = Resource::with_provider("mock", "test.resource", "web-acl-new", None)
             .with_attribute("name", string_value("web-acl-new"))
@@ -4153,7 +4162,7 @@ mod tests {
             },
             MockScope::file(state_file).unwrap(),
         )
-        .create_provider();
+        .unbound_provider();
         let id = ResourceId::with_provider_identity("mock", "test.resource", "read-me", None);
         let resource = Resource::with_provider("mock", "test.resource", "read-me", None)
             .with_attribute("name", string_value("read-me"));
@@ -4195,7 +4204,7 @@ mod tests {
             },
             MockScope::file(tmp.path().join("mock-state.json")).unwrap(),
         )
-        .create_provider();
+        .unbound_provider();
         let mut resources =
             vec![Resource::with_provider("mock", "test.resource", "normalize-me", None).into()];
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -4232,7 +4241,7 @@ mod tests {
             },
             MockScope::file(state_file).unwrap(),
         )
-        .create_provider();
+        .unbound_provider();
         let resource = Resource::with_provider("mock", "test.resource", "blocked", None)
             .with_attribute("name", string_value("blocked"));
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -4272,7 +4281,7 @@ mod tests {
                 decode_controls(&controls).behavior,
                 MockScope::memory(),
             )
-            .create_provider();
+            .unbound_provider();
             let id = ResourceId::with_provider_identity("mock", "test.resource", "r", None);
             let identifier = AppliedIdentifier::new("missing-id").unwrap();
             assert!(matches!(
@@ -4308,7 +4317,7 @@ mod tests {
                     },
                     MockScope::memory(),
                 )
-                .create_provider(),
+                .unbound_provider(),
             );
             let id = ResourceId::with_provider_identity("mock", "test.resource", "r", None);
             let identifier = AppliedIdentifier::new("missing-id").unwrap();
@@ -4377,7 +4386,7 @@ mod tests {
             },
             MockScope::file(tmp.path().join("mock-state.json")).unwrap(),
         )
-        .create_provider();
+        .unbound_provider();
         let resource = Resource::with_provider("mock", "test.resource", "slow", None)
             .with_attribute("name", string_value("slow"));
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -4436,7 +4445,7 @@ mod tests {
             },
             MockScope::file(tmp.path().join("mock-state.json")).unwrap(),
         )
-        .create_provider();
+        .unbound_provider();
         let resource = Resource::with_provider("mock", "test.resource", "slow", None)
             .with_attribute("name", string_value("slow"));
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -4475,7 +4484,7 @@ mod tests {
             },
             MockScope::file(tmp.path().join("mock-state.json")).unwrap(),
         )
-        .create_provider();
+        .unbound_provider();
         let id = ResourceId::with_provider_identity("mock", "test.resource", "slow", None);
         let identifier = AppliedIdentifier::new("mock-id").unwrap();
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -4545,7 +4554,7 @@ mod tests {
             },
             MockScope::file(state_file).unwrap(),
         )
-        .create_provider();
+        .unbound_provider();
         let id = ResourceId::with_provider_identity("mock", "test.resource", "slow", None);
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_time()
@@ -4590,7 +4599,7 @@ mod tests {
         )]);
         let controls = crate::behavior::decode_controls(&environment);
         let provider =
-            ConfiguredBuiltinMock::new(controls.behavior, MockScope::memory()).create_provider();
+            ConfiguredBuiltinMock::new(controls.behavior, MockScope::memory()).unbound_provider();
         let resource = Resource::with_provider("mock", "test.deferred_source", "source", None)
             .with_attribute("name", string_value("producer"));
         let id = resource.id.clone();

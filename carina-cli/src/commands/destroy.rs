@@ -2229,7 +2229,8 @@ mod tests {
             },
             MockScope::memory(),
         )
-        .create_provider();
+        .create_provider()
+        .into_inner_for_test();
         let parent = ResolvedResourceId::try_new(ResourceId::with_provider_identity(
             "mock",
             "test.resource",

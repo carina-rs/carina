@@ -460,7 +460,7 @@ pub fn loaded_fixture_snapshot(
             _: &crate::provider::ProviderSession,
         ) -> crate::provider::BoxFuture<
             '_,
-            crate::provider::ProviderResult<Box<dyn crate::provider::Provider>>,
+            crate::provider::ProviderResult<crate::provider::UnboundProvider>,
         > {
             Box::pin(async {
                 Err(crate::provider::ProviderError::internal(

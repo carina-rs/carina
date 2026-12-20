@@ -180,9 +180,9 @@ impl ProviderFactory for NativeFactory {
     fn create_provider(
         &self,
         _: &ProviderSession,
-    ) -> BoxFuture<'_, ProviderResult<Box<dyn Provider>>> {
+    ) -> BoxFuture<'_, ProviderResult<crate::provider::UnboundProvider>> {
         let provider = self.provider.lock().unwrap().take().unwrap();
-        Box::pin(async move { Ok(provider) })
+        Box::pin(async move { Ok(crate::provider::UnboundProvider::new(provider)) })
     }
     fn create_normalizer(
         &self,

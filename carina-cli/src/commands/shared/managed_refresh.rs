@@ -187,6 +187,14 @@ pub(crate) fn retire_confirmed_missing(
     state: &mut StateFile,
     evidence: &ConfirmedNotFound,
 ) -> Result<bool, AppError> {
+    try_retire_confirmed_missing(state, evidence)
+        .map_err(|reason| reason.validation_error(&evidence.id))
+}
+
+fn try_retire_confirmed_missing(
+    state: &mut StateFile,
+    evidence: &ConfirmedNotFound,
+) -> Result<bool, RetirementSkipReason> {
     if !confirmed_current_is_unchanged(state, evidence)? {
         return Ok(false);
     }
@@ -198,11 +206,9 @@ pub(crate) fn retire_confirmed_missing(
 fn confirmed_current_is_unchanged(
     state: &StateFile,
     evidence: &ConfirmedNotFound,
-) -> Result<bool, AppError> {
+) -> Result<bool, RetirementSkipReason> {
     let MissingInstance::Current(current) = &evidence.instance else {
-        return Err(AppError::Validation(
-            "deposed absence cannot retire a current instance".into(),
-        ));
+        return Err(RetirementSkipReason::DeposedEvidence);
     };
     let id = &evidence.id;
     let identity = id
@@ -219,10 +225,7 @@ fn confirmed_current_is_unchanged(
         || serde_json::to_value(row.current()).expect("persisted current instance serializes")
             != *current
     {
-        return Err(AppError::Validation(format!(
-            "Cannot retire {} from state: the persisted current instance changed; create a new plan before applying",
-            id.human(),
-        )));
+        return Err(RetirementSkipReason::CurrentInstanceChanged);
     }
     Ok(true)
 }
@@ -295,6 +298,46 @@ impl PartialOrd for RetirementId {
 #[derive(Clone, Default)]
 pub(crate) struct MissingStateRetirements(BTreeMap<RetirementId, ConfirmedNotFound>);
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum RetirementSkipReason {
+    CurrentInstanceChanged,
+    DeposedEvidence,
+}
+
+impl RetirementSkipReason {
+    fn validation_error(self, id: &ResourceId) -> AppError {
+        AppError::Validation(match self {
+            Self::CurrentInstanceChanged => format!(
+                "Cannot retire {} from state: the persisted current instance changed; create a new plan before applying",
+                id.human(),
+            ),
+            Self::DeposedEvidence => "deposed absence cannot retire a current instance".into(),
+        })
+    }
+}
+
+/// Recovery diagnostics carry only the address and a host-defined reason.
+/// Checkpoints discard them; the final save reports them after persistence.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct SkippedRetirement {
+    pub id: ResourceId,
+    pub reason: RetirementSkipReason,
+}
+
+impl std::fmt::Display for SkippedRetirement {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let reason = match self.reason {
+            RetirementSkipReason::CurrentInstanceChanged => {
+                "it was not found after the failed operation, but its state row changed since that read"
+            }
+            RetirementSkipReason::DeposedEvidence => {
+                "the not-found read was for a deposed instance"
+            }
+        };
+        write!(formatter, "Kept {} in state: {reason}", self.id.human())
+    }
+}
+
 /// Describe protection before retirement removes the persisted current row.
 /// Match delete guards: configuration overrides state, then schema defaults apply.
 fn retired_row_was_protected(
@@ -354,20 +397,23 @@ impl MissingStateRetirements {
 
     /// Recovery follows provider mutations. Keep changed instances without
     /// blocking checkpoint or final persistence of the execution result.
-    pub(crate) fn retire_in(&self, state: &mut StateFile) {
+    pub(crate) fn retire_in(&self, state: &mut StateFile) -> Vec<SkippedRetirement> {
+        let mut skipped = Vec::new();
         for evidence in self.0.values() {
-            if let Err(error) = retire_confirmed_missing(state, evidence) {
-                log::warn!(
-                    "Skipping recovery retirement for {}: {error}",
-                    evidence.id.human(),
-                );
+            if let Err(reason) = try_retire_confirmed_missing(state, evidence) {
+                skipped.push(SkippedRetirement {
+                    id: evidence.id.clone(),
+                    reason,
+                });
             }
         }
+        skipped
     }
 
     fn confirms_current(&self, state: &StateFile, id: &ResourceId) -> Result<bool, AppError> {
         self.get(id).map_or(Ok(false), |evidence| {
             confirmed_current_is_unchanged(state, evidence)
+                .map_err(|reason| reason.validation_error(&evidence.id))
         })
     }
 
@@ -657,7 +703,9 @@ mod tests {
 
     fn provider(behavior: MockBehavior) -> impl HostProvider {
         crate::provider_text_fixtures::boundary(Box::new(
-            ConfiguredBuiltinMock::new(behavior, MockScope::memory()).create_provider(),
+            ConfiguredBuiltinMock::new(behavior, MockScope::memory())
+                .create_provider()
+                .into_inner_for_test(),
         ))
     }
 
@@ -791,26 +839,6 @@ mod tests {
 
     #[tokio::test]
     async fn recovery_absence_evidence_checks_unchanged_current_at_every_writeback() {
-        struct Warnings(std::sync::Mutex<Vec<String>>);
-
-        impl log::Log for Warnings {
-            fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
-                metadata.level() == log::Level::Warn
-            }
-
-            fn log(&self, record: &log::Record<'_>) {
-                if self.enabled(record.metadata()) {
-                    self.0.lock().unwrap().push(record.args().to_string());
-                }
-            }
-
-            fn flush(&self) {}
-        }
-
-        static WARNINGS: Warnings = Warnings(std::sync::Mutex::new(Vec::new()));
-        log::set_logger(&WARNINGS).unwrap();
-        log::set_max_level(log::LevelFilter::Warn);
-
         for behavior in [
             MockBehavior::default(),
             MockBehavior {
@@ -911,10 +939,10 @@ mod tests {
                 .unwrap();
                 assert!(changed.find_resource_for_id(&written.id).is_none());
                 for save in ["checkpoint", "final save"] {
-                    WARNINGS.0.lock().unwrap().clear();
-                    let saved = inputs
+                    let writeback = inputs
                         .build_state(changed.clone(), &result)
                         .unwrap_or_else(|error| panic!("{save} must keep writing: {error}"));
+                    let saved = writeback.state;
                     assert_eq!(
                         serde_json::to_value(
                             saved.find_resource("mock", "test.resource", "r").unwrap()
@@ -934,24 +962,38 @@ mod tests {
                         "{save} must persist completed provider writes",
                     );
                     assert!(saved.find_resource_for_id(&other_id).is_none());
-                    let warnings = WARNINGS.0.lock().unwrap();
-                    assert_eq!(warnings.len(), 1, "{save}: {warnings:?}");
-                    assert!(warnings[0].contains("mock.test.resource r"), "{warnings:?}");
-                    assert!(
-                        warnings[0].contains("persisted current instance changed"),
-                        "{warnings:?}",
+                    let expected = vec![SkippedRetirement {
+                        id: target.id().clone(),
+                        reason: RetirementSkipReason::CurrentInstanceChanged,
+                    }];
+                    assert_eq!(writeback.skipped_retirements, expected, "{save}");
+                    let missing = MissingStateRetirements::from_recovery(
+                        [
+                            &result.recovery_reads[target.id()],
+                            &result.recovery_reads[&other_id],
+                        ],
+                        Some(&original),
+                    );
+                    assert_eq!(missing.retire_in(&mut changed.clone()), expected);
+                    assert_eq!(
+                        expected[0].to_string(),
+                        "Kept mock.test.resource r in state: it was not found after the failed operation, but its state row changed since that read",
                     );
                 }
             }
-            WARNINGS.0.lock().unwrap().clear();
             let checkpoint = inputs.build_state(original.clone(), &result).unwrap();
             let final_state = inputs.build_state(original, &result).unwrap();
-            let repeated = inputs.build_state(checkpoint.clone(), &result).unwrap();
-            for state in [checkpoint, final_state, repeated] {
-                assert!(!state.resources()[0].has_current_instance());
-                assert_eq!(state.resources()[0].deposed[0].identifier, "old-id");
+            let repeated = inputs
+                .build_state(checkpoint.state.clone(), &result)
+                .unwrap();
+            for writeback in [checkpoint, final_state, repeated] {
+                assert!(!writeback.state.resources()[0].has_current_instance());
+                assert_eq!(
+                    writeback.state.resources()[0].deposed[0].identifier,
+                    "old-id"
+                );
+                assert!(writeback.skipped_retirements.is_empty());
             }
-            assert!(WARNINGS.0.lock().unwrap().is_empty());
         }
     }
 
@@ -1214,9 +1256,12 @@ mod tests {
             ApplyStateRemovals::new(ResolvedRemovedClaims::resolve(&[], None), missing),
         );
         let result = carina_core::executor::ExecutionResult::empty();
-        let checkpoint = inputs.build_state(state.clone(), &result).unwrap();
-        let final_state = inputs.build_state(state, &result).unwrap();
-        let repeated = inputs.build_state(checkpoint.clone(), &result).unwrap();
+        let checkpoint = inputs.build_state(state.clone(), &result).unwrap().state;
+        let final_state = inputs.build_state(state, &result).unwrap().state;
+        let repeated = inputs
+            .build_state(checkpoint.clone(), &result)
+            .unwrap()
+            .state;
         for state in [checkpoint, final_state, repeated] {
             assert_eq!(state.resources().len(), 1);
             let row = &state.resources()[0];

@@ -87,10 +87,8 @@ impl ProviderFactory for MalformedConfigFactory {
     fn create_provider(
         &self,
         _: &carina_core::provider::ProviderSession,
-    ) -> BoxFuture<
-        '_,
-        carina_core::provider::ProviderResult<Box<dyn carina_core::provider::Provider>>,
-    > {
+    ) -> BoxFuture<'_, carina_core::provider::ProviderResult<carina_core::provider::UnboundProvider>>
+    {
         panic!("invalid config must not initialize")
     }
     fn schemas(&self) -> Vec<carina_core::schema::ValidatedResourceSchema> {

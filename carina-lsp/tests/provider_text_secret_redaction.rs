@@ -3,9 +3,8 @@
 use std::sync::Arc;
 
 use carina_core::provider::{
-    BoxFuture, CanonicalProviderConfigAttributes, Provider, ProviderError, ProviderFactory,
-    ProviderResult, ProviderSession, ProviderValidationInputs,
-    loaded_provider_snapshot_from_factories,
+    BoxFuture, CanonicalProviderConfigAttributes, ProviderError, ProviderFactory, ProviderResult,
+    ProviderSession, ProviderValidationInputs, loaded_provider_snapshot_from_factories,
 };
 use carina_core::schema::{
     SchemaRegistry, ValidatedProviderSchemaWitness, ValidatedResourceSchema,
@@ -51,7 +50,7 @@ impl ProviderFactory for CredentialValidationFactory {
     fn create_provider(
         &self,
         config: &ProviderSession,
-    ) -> BoxFuture<'_, ProviderResult<Box<dyn Provider>>> {
+    ) -> BoxFuture<'_, ProviderResult<carina_core::provider::UnboundProvider>> {
         self.0.create_provider(config)
     }
 

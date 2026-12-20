@@ -28,10 +28,10 @@ impl ProviderFactory for LateFactory {
         &self,
         _: &ProviderSession,
 
-    ) -> BoxFuture<'_, ProviderResult<Box<dyn Provider>>> {
+    ) -> BoxFuture<'_, ProviderResult<carina_core::provider::UnboundProvider>> {
         let provider = LateProvider(self.0.clone());
         Box::pin(
-            async move { Ok(Box::new(provider) as Box<dyn carina_core::provider::Provider>) },
+            async move { Ok(carina_core::provider::UnboundProvider::new(Box::new(provider) as Box<dyn carina_core::provider::Provider>)) },
         )
     }
 }

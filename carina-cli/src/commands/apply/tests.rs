@@ -1989,9 +1989,11 @@ impl ProviderFactory for FailBCreateFactory {
     fn create_provider(
         &self,
         _config: &carina_core::provider::ProviderSession,
-    ) -> BoxFuture<'_, ProviderResult<Box<dyn carina_core::provider::Provider>>> {
+    ) -> BoxFuture<'_, ProviderResult<carina_core::provider::UnboundProvider>> {
         Box::pin(async {
-            Ok(Box::new(FailBCreateProvider) as Box<dyn carina_core::provider::Provider>)
+            Ok(carina_core::provider::UnboundProvider::new(
+                Box::new(FailBCreateProvider) as Box<dyn carina_core::provider::Provider>,
+            ))
         })
     }
 
@@ -2468,11 +2470,13 @@ impl ProviderFactory for ApplyTimeReadFactory {
     fn create_provider(
         &self,
         _config: &carina_core::provider::ProviderSession,
-    ) -> BoxFuture<'_, ProviderResult<Box<dyn carina_core::provider::Provider>>> {
+    ) -> BoxFuture<'_, ProviderResult<carina_core::provider::UnboundProvider>> {
         let shared = self.shared.clone();
         Box::pin(async move {
-            Ok(Box::new(ApplyTimeReadProvider { shared })
-                as Box<dyn carina_core::provider::Provider>)
+            Ok(carina_core::provider::UnboundProvider::new(
+                Box::new(ApplyTimeReadProvider { shared })
+                    as Box<dyn carina_core::provider::Provider>,
+            ))
         })
     }
 
@@ -2740,11 +2744,13 @@ impl ProviderFactory for ApplyCascadeAwsccFactory {
     fn create_provider(
         &self,
         _config: &carina_core::provider::ProviderSession,
-    ) -> BoxFuture<'_, ProviderResult<Box<dyn carina_core::provider::Provider>>> {
+    ) -> BoxFuture<'_, ProviderResult<carina_core::provider::UnboundProvider>> {
         let shared = self.shared.clone();
         Box::pin(async move {
-            Ok(Box::new(ApplyCascadeProvider { shared })
-                as Box<dyn carina_core::provider::Provider>)
+            Ok(carina_core::provider::UnboundProvider::new(
+                Box::new(ApplyCascadeProvider { shared })
+                    as Box<dyn carina_core::provider::Provider>,
+            ))
         })
     }
 

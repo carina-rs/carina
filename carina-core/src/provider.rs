@@ -63,7 +63,7 @@ use crate::wait::predicate::AttrPath;
 pub(crate) use crate::provider_text::boundary::prepare_provider_session;
 pub use crate::provider_text::boundary::{
     ProviderBoundary, ProviderPlan, ProviderSession, ProviderSessionBuilder,
-    ProviderValidationInputs,
+    ProviderValidationInputs, UnboundProvider,
 };
 
 pub use crate::executor::provider_ready::{
@@ -7685,9 +7685,9 @@ impl InitializedProvider {
             fn create_provider(
                 &self,
                 _: &crate::provider::ProviderSession,
-            ) -> BoxFuture<'_, ProviderResult<Box<dyn Provider>>> {
+            ) -> BoxFuture<'_, ProviderResult<crate::provider::UnboundProvider>> {
                 let provider = self.provider.lock().unwrap().take().unwrap();
-                Box::pin(async move { Ok(provider) })
+                Box::pin(async move { Ok(crate::provider::UnboundProvider::new(provider)) })
             }
         }
         futures::executor::block_on(ProviderBoundary::initialize_for_test(
@@ -9091,10 +9091,24 @@ pub trait ProviderFactory: Send + Sync {
     /// through the boundary, which redacts provider-derived text. The sealed
     /// [`ProviderReadyConfig`] proves that resolution, host-side schema
     /// validation, and [`ProviderFactory::validate_config`] already ran.
+    ///
+    /// The factory output is opaque until [`ProviderBoundary::initialize`]
+    /// opens it. Host code cannot issue a raw read or classify its result:
+    ///
+    /// ```compile_fail,E0599
+    /// use carina_core::provider::{AppliedIdentifier, Provider, ProviderFactory, ProviderSession, ReadRequest};
+    /// use carina_core::resource::ResourceId;
+    ///
+    /// async fn bypass(factory: &dyn ProviderFactory, session: &ProviderSession,
+    ///                 id: &ResourceId, identifier: &AppliedIdentifier) {
+    ///     let provider = factory.create_provider(session).await.unwrap();
+    ///     let _ = provider.read(id, identifier, ReadRequest).await;
+    /// }
+    /// ```
     fn create_provider(
         &self,
         config: &crate::provider::ProviderSession,
-    ) -> BoxFuture<'_, ProviderResult<Box<dyn Provider>>>;
+    ) -> BoxFuture<'_, ProviderResult<crate::provider::UnboundProvider>>;
 
     /// Create a normalizer instance from configuration attributes.
     ///
@@ -10616,7 +10630,7 @@ mod tests {
 
         use crate::parser::SchemaTypeOwner;
         use crate::provider::{
-            BoxFuture, CanonicalProviderConfigAttributes, Provider, ProviderError, ProviderFactory,
+            BoxFuture, CanonicalProviderConfigAttributes, ProviderError, ProviderFactory,
             ProviderResult, loaded_provider_snapshot_from_factories,
         };
         use crate::schema::{
@@ -10668,7 +10682,7 @@ mod tests {
             fn create_provider(
                 &self,
                 _: &crate::provider::ProviderSession,
-            ) -> BoxFuture<'_, ProviderResult<Box<dyn Provider>>> {
+            ) -> BoxFuture<'_, ProviderResult<crate::provider::UnboundProvider>> {
                 Box::pin(async { Err(ProviderError::internal("schema-only test")) })
             }
         }
@@ -11627,7 +11641,7 @@ mod tests {
         fn create_provider(
             &self,
             _config: &crate::provider::ProviderSession,
-        ) -> BoxFuture<'_, ProviderResult<Box<dyn Provider>>> {
+        ) -> BoxFuture<'_, ProviderResult<crate::provider::UnboundProvider>> {
             Box::pin(async { Err(ProviderError::internal("not used")) })
         }
     }
@@ -11675,7 +11689,7 @@ mod tests {
             fn create_provider(
                 &self,
                 _: &ProviderSession,
-            ) -> BoxFuture<'_, ProviderResult<Box<dyn Provider>>> {
+            ) -> BoxFuture<'_, ProviderResult<crate::provider::UnboundProvider>> {
                 Box::pin(async { Err(ProviderError::internal("not used")) })
             }
         }
@@ -11980,7 +11994,7 @@ mod tests {
         fn create_provider(
             &self,
             _config: &crate::provider::ProviderSession,
-        ) -> BoxFuture<'_, ProviderResult<Box<dyn Provider>>> {
+        ) -> BoxFuture<'_, ProviderResult<crate::provider::UnboundProvider>> {
             Box::pin(async { Err(ProviderError::internal("not used")) })
         }
     }
@@ -16695,7 +16709,7 @@ mod tests {
             fn create_provider(
                 &self,
                 _config: &crate::provider::ProviderSession,
-            ) -> BoxFuture<'_, ProviderResult<Box<dyn Provider>>> {
+            ) -> BoxFuture<'_, ProviderResult<crate::provider::UnboundProvider>> {
                 Box::pin(async {
                     Err(ProviderError::invalid_input(
                         "AWS account ID '019115212452' is not in the provider's \
@@ -16791,14 +16805,16 @@ mod tests {
             fn create_provider(
                 &self,
                 _config: &crate::provider::ProviderSession,
-            ) -> BoxFuture<'_, ProviderResult<Box<dyn Provider>>> {
+            ) -> BoxFuture<'_, ProviderResult<crate::provider::UnboundProvider>> {
                 self.calls
                     .lock()
                     .unwrap()
                     .push(_config.binding().map(|s| s.to_string()));
                 Box::pin(async {
-                    Ok(Box::new(MockProvider) as Box<dyn Provider>
-                        as Box<dyn crate::provider::Provider>)
+                    Ok(crate::provider::UnboundProvider::new(
+                        Box::new(MockProvider) as Box<dyn Provider>
+                            as Box<dyn crate::provider::Provider>,
+                    ))
                 })
             }
             fn schema_witness(&self) -> crate::schema::ValidatedProviderSchemaWitness {

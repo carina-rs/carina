@@ -188,15 +188,17 @@ impl ProviderFactory for EvidenceTestFactory {
     fn create_provider(
         &self,
         _config: &carina_core::provider::ProviderSession,
-    ) -> BoxFuture<'_, ProviderResult<Box<dyn carina_core::provider::Provider>>> {
+    ) -> BoxFuture<'_, ProviderResult<carina_core::provider::UnboundProvider>> {
         Box::pin(async {
-            Ok(Box::new(
+            Ok(carina_core::provider::UnboundProvider::new(Box::new(
                 carina_provider_mock::ConfiguredBuiltinMock::new(
                     carina_provider_mock::MockBehavior::default(),
                     carina_provider_mock::MockScope::memory(),
                 )
-                .create_provider(),
-            ) as Box<dyn carina_core::provider::Provider>)
+                .create_provider()
+                .into_inner_for_test(),
+            )
+                as Box<dyn carina_core::provider::Provider>))
         })
     }
 
@@ -706,7 +708,7 @@ async fn refresh_pending_states_updates_saved_state_from_provider_read() {
         ),
     )
     .with_recovery_state(Some(&existing_state));
-    let saved = inputs.build_state(existing_state, &refresh).unwrap();
+    let saved = inputs.build_state(existing_state, &refresh).unwrap().state;
 
     let saved_resource = saved.find_resource("aws", "s3.Bucket", "bucket").unwrap();
     carina_core::assert_differ_eq!(
@@ -779,7 +781,7 @@ async fn refresh_pending_states_removes_not_found_resource_from_saved_state() {
         ),
     )
     .with_recovery_state(Some(&existing_state));
-    let saved = inputs.build_state(existing_state, &refresh).unwrap();
+    let saved = inputs.build_state(existing_state, &refresh).unwrap().state;
 
     assert!(saved.find_resource("aws", "s3.Bucket", "bucket").is_none());
 }
@@ -839,7 +841,7 @@ async fn refresh_pending_states_does_not_overwrite_with_stale_snapshot_when_refr
         ),
     )
     .with_recovery_state(Some(&existing_state));
-    let saved = inputs.build_state(existing_state, &refresh).unwrap();
+    let saved = inputs.build_state(existing_state, &refresh).unwrap().state;
 
     let saved_resource = saved.find_resource("aws", "s3.Bucket", "bucket").unwrap();
     carina_core::assert_differ_eq!(

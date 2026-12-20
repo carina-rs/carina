@@ -33,7 +33,7 @@ impl ProviderFactory for Factory {
     fn create_provider(
         &self,
         _: &ProviderSession,
-    ) -> BoxFuture<'_, ProviderResult<Box<dyn Provider>>> {
+    ) -> BoxFuture<'_, ProviderResult<carina_core::provider::UnboundProvider>> {
         unreachable!("diagnostics never initializes providers")
     }
 }
