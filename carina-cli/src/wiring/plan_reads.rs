@@ -181,32 +181,55 @@ fn inputs_differ(
     }) || !planned.differ_eq(current)
 }
 
-fn updated_read_inputs(
-    plan: &Plan,
-    deferrals: &DeferralsByPlan,
-    values: &DataSourceValues,
-    held_errors: &[(DataSource, AppError)],
+#[derive(Debug, PartialEq, Eq)]
+enum InputComparison {
+    Same,
+    Changed,
+}
+
+impl InputComparison {
+    fn settle(
+        id: &ResourceId,
+        checks: carina_core::validation::deferred_types::ProviderTypeCheckResult<
+            Result<Self, AppError>,
+        >,
+    ) -> Self {
+        // Current-state evaluation is only evidence for deferral. Even errors
+        // raised while settling its type checks mean the input may have changed.
+        settle_type_checks_with_warning_policy(
+            checks,
+            AppError::Validation,
+            DeferredForWarningPolicy::Suppress,
+        )
+        .unwrap_or_else(|_| {
+            log::debug!(
+                "Current-state input evaluation failed for read {}; treating input as changed",
+                id
+            );
+            Self::Changed
+        })
+    }
+}
+
+fn compare_current_read_inputs(
+    source: &DataSource,
+    planned: &IndexMap<String, carina_core::resource::Value>,
     bindings: &ResolvedBindings,
     schemas: &SchemaRegistry,
-    session: &ValidationProviderCatalog<'_>,
-) -> Result<HashSet<ResourceId>, AppError> {
-    let sources = values
-        .data_sources()
-        .iter()
-        .map(|source| (&source.id, source))
-        .collect();
-    let mut changed = HashSet::new();
-    for effect in plan.effects() {
-        let Effect::Read { resource } = effect else {
-            continue;
-        };
-        if !deferrals.input_is_updated(resource) || deferrals.reason(resource, false).is_some() {
-            continue;
-        }
-        let mut current = configured_source_for_read(&sources, &resource.id)?.clone();
-        let input_changed = match current.authored_slots.read_inputs_before_folding() {
-            ReadInputs::NotCaptured => true,
-            ReadInputs::Captured(_) => {
+    provider_context: &carina_core::parser::LoadedProviderContext,
+) -> InputComparison {
+    if matches!(
+        source.authored_slots.read_inputs_before_folding(),
+        ReadInputs::NotCaptured
+    ) {
+        return InputComparison::Changed;
+    }
+    InputComparison::settle(
+        &source.id,
+        carina_core::validation::deferred_types::TypeCheckSession::run(
+            provider_context,
+            |session| {
+                let mut current = source.clone();
                 // Retain schema-supplied inputs, and replace only authored expressions.
                 // Canonical attribute names can differ from authored block aliases.
                 let retained = current.attributes.keys().filter_map(|name| {
@@ -228,14 +251,46 @@ fn updated_read_inputs(
                     std::slice::from_mut(&mut current),
                     schemas,
                 )?;
-                let planned = held_errors
-                    .iter()
-                    .find(|(input, _)| input.id == resource.id)
-                    .map_or(&resource.attributes, |(input, _)| &input.attributes);
-                inputs_differ(planned, &current.attributes)
-            }
+                Ok(if inputs_differ(planned, &current.attributes) {
+                    InputComparison::Changed
+                } else {
+                    InputComparison::Same
+                })
+            },
+        ),
+    )
+}
+
+fn updated_read_inputs(
+    plan: &Plan,
+    deferrals: &DeferralsByPlan,
+    values: &DataSourceValues,
+    held_errors: &[(DataSource, AppError)],
+    bindings: &ResolvedBindings,
+    schemas: &SchemaRegistry,
+    provider_context: &carina_core::parser::LoadedProviderContext,
+) -> Result<HashSet<ResourceId>, AppError> {
+    let sources = values
+        .data_sources()
+        .iter()
+        .map(|source| (&source.id, source))
+        .collect();
+    let mut changed = HashSet::new();
+    for effect in plan.effects() {
+        let Effect::Read { resource } = effect else {
+            continue;
         };
-        if input_changed {
+        if !deferrals.input_is_updated(resource) || deferrals.reason(resource, false).is_some() {
+            continue;
+        }
+        let current = configured_source_for_read(&sources, &resource.id)?;
+        let planned = held_errors
+            .iter()
+            .find(|(input, _)| input.id == resource.id)
+            .map_or(&resource.attributes, |(input, _)| &input.attributes);
+        if compare_current_read_inputs(current, planned, bindings, schemas, provider_context)
+            == InputComparison::Changed
+        {
             changed.insert(resource.id.clone());
         }
     }
@@ -553,23 +608,14 @@ where
                 schemas,
                 &artifacts.wait_aliases,
             );
-            settle_type_checks_with_warning_policy(
-                carina_core::validation::deferred_types::TypeCheckSession::run(
-                    provider_context,
-                    |session| {
-                        updated_read_inputs(
-                            plan,
-                            &deferrals,
-                            &values,
-                            &held_errors,
-                            &current_input_bindings,
-                            schemas,
-                            session,
-                        )
-                    },
-                ),
-                AppError::Validation,
-                DeferredForWarningPolicy::Suppress,
+            updated_read_inputs(
+                plan,
+                &deferrals,
+                &values,
+                &held_errors,
+                &current_input_bindings,
+                schemas,
+                provider_context,
             )?
         };
         let before = pinned.len();
@@ -804,19 +850,14 @@ mod tests {
             &schemas,
             &[],
         );
-        let changed = carina_core::validation::deferred_types::with_session_for_test(
+        let changed = updated_read_inputs(
+            &plan,
+            &deferrals,
+            &values,
+            &[],
+            &bindings,
+            &schemas,
             &carina_core::parser::LoadedProviderContext::empty_for_test(),
-            |session| {
-                updated_read_inputs(
-                    &plan,
-                    &deferrals,
-                    &values,
-                    &[],
-                    &bindings,
-                    &schemas,
-                    session,
-                )
-            },
         )
         .unwrap();
         assert_eq!(
@@ -948,6 +989,32 @@ mod tests {
         assert!(inputs_differ(&unknown, &known));
         assert!(inputs_differ(&unknown, &unknown));
         assert!(!inputs_differ(&known, &known));
+    }
+
+    #[test]
+    fn defer_reason_current_input_type_check_failure_counts_as_changed() {
+        use carina_core::validation::deferred_types::{
+            ProviderTypeCheckDiagnostic, TypeCheckSession,
+        };
+
+        let context = carina_core::parser::LoadedProviderContext::empty_for_test();
+        let id = source(text("valid")).id;
+        let checks = TypeCheckSession::run(&context, |session| {
+            session.record_type(&carina_core::parser::TypeExpr::String, "current read input");
+            Ok(InputComparison::Same)
+        });
+        assert!(matches!(
+            checks.diagnostics(),
+            [ProviderTypeCheckDiagnostic::UnsettledLoadedCheck(_)]
+        ));
+        assert_eq!(
+            InputComparison::settle(&id, checks),
+            InputComparison::Changed
+        );
+
+        // A failed comparison must not contaminate another read's type checks.
+        let checks = TypeCheckSession::run(&context, |_| Ok(InputComparison::Same));
+        assert_eq!(InputComparison::settle(&id, checks), InputComparison::Same);
     }
 
     #[test]

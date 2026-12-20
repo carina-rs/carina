@@ -523,6 +523,107 @@ fn update_input_absent_from_current_state_defers_live_and_saved() {
         scenario.clean();
     }
 }
+
+#[test]
+fn current_state_input_evaluation_failure_defers_live_and_saved() {
+    for saved in [false, true] {
+        let scenario = Scenario::new();
+        scenario.write(
+            "main.crn",
+            "let r = mock.test.resource { name = 'a' comment = 'not-a-cidr' }\n",
+        );
+        scenario.run(&["apply", "--auto-approve", "."]);
+        assert_eq!(scenario.attributes("r")["comment"], "not-a-cidr");
+        scenario.write(
+            "main.crn",
+            r#"
+let r = mock.test.resource { name = 'a' comment = '10.0.0.0/16' }
+let q = read mock.iam.Roles { name_regex = cidr_subnet(r.comment, 8, 1) }
+let c = mock.test.resource { name = 'c' comment = q.names[0] }
+"#,
+        );
+        let output = scenario.run(&["plan", "--out", "change.plan", "."]);
+        let rendered = text(&output);
+        assert!(rendered.contains("~ mock.test.resource r"), "{rendered}");
+        assert!(rendered.contains("<= mock.iam.Roles q"), "{rendered}");
+        assert!(
+            !rendered.contains("Data sources read during plan:"),
+            "{rendered}"
+        );
+        let plan = scenario.timing("q", true);
+        let read = plan["plan"]["effects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find_map(|effect| effect.get("Read"))
+            .unwrap();
+        assert_eq!(
+            read["resource"]["attributes"]["name_regex"],
+            json!({"String": "10.0.1.0/24"}),
+            "{plan:#}"
+        );
+        scenario.clear();
+        let apply = scenario.apply(saved);
+        ordered(
+            &text(&apply),
+            &[
+                "  ✓ Update mock.test.resource r",
+                "  ✓ Read mock.iam.Roles q",
+                "  ✓ Create mock.test.resource c",
+            ],
+        );
+        ordered(
+            &scenario.operations(),
+            &[
+                "update test.resource.r",
+                "read iam.Roles.q",
+                "create test.resource.c",
+            ],
+        );
+        assert_eq!(scenario.attributes("r")["comment"], "10.0.0.0/16");
+        assert_eq!(scenario.attributes("c")["comment"], "10.0.1.0/24");
+        scenario.clean();
+    }
+}
+
+#[test]
+fn invalid_plan_time_input_still_fails_plan_and_apply() {
+    let scenario = Scenario::new();
+    scenario.write(
+        "main.crn",
+        "let r = mock.test.resource { name = 'a' comment = '10.0.0.0/16' }\n",
+    );
+    scenario.run(&["apply", "--auto-approve", "."]);
+    scenario.write(
+        "main.crn",
+        r#"
+let r = mock.test.resource { name = 'a' comment = 'not-a-cidr' }
+let q = read mock.iam.Roles { name_regex = cidr_subnet(r.comment, 8, 1) }
+"#,
+    );
+    scenario.clear();
+    for args in [vec!["plan", "."], vec!["apply", "--auto-approve", "."]] {
+        let output = scenario.output(&args);
+        let rendered = text(&output);
+        assert!(!output.status.success(), "{args:?}:\n{rendered}");
+        assert!(
+            rendered.contains(
+                "cidr_subnet() invalid CIDR format: 'not-a-cidr' (expected 'address/prefix')"
+            ),
+            "{args:?}:\n{rendered}"
+        );
+    }
+    assert!(
+        scenario
+            .operations()
+            .lines()
+            .all(|line| line.starts_with("read ")),
+        "{}",
+        scenario.operations()
+    );
+    assert_eq!(scenario.attributes("r")["comment"], "10.0.0.0/16");
+}
+
 #[test]
 fn u2_equal_input_on_other_update_stays_plan_time() {
     update_case("r.comment", false, true, false, false, false, false, "1");
