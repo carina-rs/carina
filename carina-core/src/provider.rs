@@ -41,8 +41,8 @@ use crate::provider_text::{
 };
 use crate::resource::{
     CanonicalEnumValue, ConcreteValue, Directives, PartialReadMarker, PendingReRead,
-    PreventDestroyResolution, PreventDestroySource, ProviderResource, ResolvedResourceId, Resource,
-    ResourceId, SnapshotState, SnapshotValue, State, StateValueLeaf, UnavailableSecretError, Value,
+    PreventDestroyResolution, PreventDestroySource, ProviderResource, Resource, ResourceId,
+    SnapshotState, SnapshotValue, State, StateValueLeaf, UnavailableSecretError, Value,
     ValueString,
 };
 #[cfg(test)]
@@ -3269,6 +3269,7 @@ impl FreshPendingCreate {
         secrets: PersistedAttributes,
     ) -> InFlightCreate {
         InFlightCreate {
+            prefixes: self.writeback.prefixes().clone(),
             id: self.id.clone(),
             pending: PendingRecord::Persisted(PendingEnvelope::new(
                 self.token.clone(),
@@ -3404,6 +3405,7 @@ impl PendingCreate {
         secrets: PersistedAttributes,
     ) -> InFlightCreate {
         InFlightCreate {
+            prefixes: BTreeMap::new(),
             id: self.id.clone(),
             pending: PendingRecord::Persisted(PendingEnvelope::new(
                 self.token.clone(),
@@ -3668,6 +3670,8 @@ enum EncodedStateRowCurrent {
 
 #[derive(Deserialize)]
 struct EncodedStateRowWithCurrent {
+    #[serde(default)]
+    prefixes: BTreeMap<String, String>,
     resource_type: String,
     identity: crate::resource::ResourceIdentity,
     provider: String,
@@ -3958,9 +3962,8 @@ pub enum InFlightPersistence<'a, W = PreparedCreateWriteback> {
 
 /// A create continuation bound to the exact resource route it was issued for.
 ///
-/// State loaders must decode the complete row. Core's typed state-row
-/// projection also restores an in-memory payload's binding from its containing
-/// row; standalone payload binding is crate-private.
+/// State loaders decode the complete row. The legacy orphan projection can
+/// rebind a current payload to a caller-supplied row address (carina#4519).
 ///
 /// ```compile_fail
 /// use carina_core::provider::{InFlightCreate, PendingEnvelope, Timestamp};
@@ -3984,8 +3987,16 @@ pub enum InFlightPersistence<'a, W = PreparedCreateWriteback> {
 ///     let _ = pending.repend(token);
 /// }
 /// ```
+///
+/// Raw state adapters cannot be named or deserialized by callers:
+///
+/// ```compile_fail,E0603
+/// use carina_core::provider::StateRowInFlightCreate;
+/// let _: StateRowInFlightCreate = serde_json::from_str("{}").unwrap();
+/// ```
 #[derive(Debug, Clone, PartialEq)]
 pub struct InFlightCreate<W = PreparedCreateWriteback> {
+    prefixes: BTreeMap<String, String>,
     id: ResourceId,
     pending: PendingRecord<W>,
     started_at: Timestamp,
@@ -3996,18 +4007,21 @@ pub struct InFlightCreate<W = PreparedCreateWriteback> {
 impl<W: crate::resource::DifferEq> crate::resource::DifferEq for InFlightCreate<W> {
     fn differ_eq(&self, other: &Self) -> bool {
         let Self {
+            prefixes: left_prefixes,
             id: left_id,
             pending: left_pending,
             started_at: left_started_at,
             dependency_bindings: left_dependency_bindings,
         } = self;
         let Self {
+            prefixes: right_prefixes,
             id: right_id,
             pending: right_pending,
             started_at: right_started_at,
             dependency_bindings: right_dependency_bindings,
         } = other;
         left_id == right_id
+            && left_prefixes == right_prefixes
             && crate::resource::DifferEq::differ_eq(left_pending, right_pending)
             && left_started_at == right_started_at
             && left_dependency_bindings == right_dependency_bindings
@@ -4035,37 +4049,15 @@ impl<W> Serialize for InFlightCreate<W> {
     }
 }
 
-/// Binding of an ID-less persisted envelope to its containing state row.
-/// Complete-row decoding and the
-/// [`current_from_state_row`](crate::state_document::current_from_state_row)
-/// projection produce this binding. That projection is public and trusts its
-/// caller to pass the row's own address; tying the address to the row by type
-/// is tracked in carina#4519. The tuple field is private, and
-/// [`InFlightCreate`] itself does not implement `Deserialize`; state loaders
-/// must decode the complete row.
-///
-/// ```compile_fail
-/// use carina_core::provider::{InFlightCreate, StateRowInFlightCreate};
-///
-/// fn bypass(pending: InFlightCreate) -> StateRowInFlightCreate {
-///     StateRowInFlightCreate(pending)
-/// }
-/// ```
-///
-/// ```compile_fail,E0624
-/// use carina_core::provider::{InFlightCreate, StateRowInFlightCreate};
-/// use carina_core::resource::ResolvedResourceId;
-/// fn bypass(id: &ResolvedResourceId, pending: InFlightCreate) -> StateRowInFlightCreate {
-///     StateRowInFlightCreate::bind(id, pending)
-/// }
-/// ```
+/// Core-private complete-row decoder for an in-flight create.
 #[derive(Debug)]
-pub struct StateRowInFlightCreate(InFlightCreate);
+pub(crate) struct StateRowInFlightCreate(InFlightCreate);
 
 impl StateRowInFlightCreate {
-    /// Bind an in-memory continuation to its persisted row address, including
-    /// the provider instance that the row would supply during decoding.
-    pub(crate) fn bind(id: &ResolvedResourceId, mut pending: InFlightCreate) -> Self {
+    pub(crate) fn bind(
+        id: &crate::resource::ResolvedResourceId,
+        mut pending: InFlightCreate,
+    ) -> Self {
         pending.id = id.as_inner().clone();
         if let PendingRecord::Fresh(fresh) = &mut pending.pending {
             fresh.id = id.as_inner().clone();
@@ -4073,35 +4065,25 @@ impl StateRowInFlightCreate {
         Self(pending)
     }
 
-    pub fn into_inner(self) -> InFlightCreate {
+    pub(crate) fn into_inner(self) -> InFlightCreate {
         self.0
     }
 }
 
-/// Binding of an outcome-unknown timestamp to its containing state-row address.
-/// Complete-row decoding and the
-/// [`current_from_state_row`](crate::state_document::current_from_state_row)
-/// projection produce this binding (see [`StateRowInFlightCreate`] for the
-/// caller-trust caveat); state loaders must decode the complete row.
-///
-/// ```compile_fail,E0624
-/// use carina_core::provider::{StateRowUnknownCreateOutcome, UnknownCreateOutcome};
-/// use carina_core::resource::ResolvedResourceId;
-/// fn bypass(id: &ResolvedResourceId, unknown: UnknownCreateOutcome) -> StateRowUnknownCreateOutcome {
-///     StateRowUnknownCreateOutcome::bind(id, unknown)
-/// }
-/// ```
+/// Core-private complete-row decoder for an outcome-unknown create.
 #[derive(Debug)]
-pub struct StateRowUnknownCreateOutcome(UnknownCreateOutcome);
+pub(crate) struct StateRowUnknownCreateOutcome(UnknownCreateOutcome);
 
 impl StateRowUnknownCreateOutcome {
-    /// Bind an in-memory unknown outcome to the address supplied by its row.
-    pub(crate) fn bind(id: &ResolvedResourceId, mut unknown: UnknownCreateOutcome) -> Self {
+    pub(crate) fn bind(
+        id: &crate::resource::ResolvedResourceId,
+        mut unknown: UnknownCreateOutcome,
+    ) -> Self {
         unknown.id = id.as_inner().clone();
         Self(unknown)
     }
 
-    pub fn into_inner(self) -> UnknownCreateOutcome {
+    pub(crate) fn into_inner(self) -> UnknownCreateOutcome {
         self.0
     }
 }
@@ -4128,6 +4110,7 @@ impl<'de> Deserialize<'de> for StateRowUnknownCreateOutcome {
             id,
             started_at,
             issued_names,
+            row.prefixes,
         )))
     }
 }
@@ -4155,6 +4138,7 @@ impl<'de> Deserialize<'de> for StateRowInFlightCreate {
             row.directives.provider_instance,
         );
         Ok(Self(InFlightCreate {
+            prefixes: row.prefixes,
             id,
             pending: PendingRecord::Persisted(PendingEnvelope::new(
                 envelope.token,
@@ -4174,6 +4158,7 @@ impl InFlightCreate<ProviderCreateRecord> {
         let id = pending.id.clone();
         let started_at = pending.started_at.clone();
         Self {
+            prefixes: BTreeMap::new(),
             id,
             pending: PendingRecord::Fresh(pending.into()),
             started_at,
@@ -4181,12 +4166,20 @@ impl InFlightCreate<ProviderCreateRecord> {
         }
     }
 
-    pub(crate) fn into_writeback(self, attributes: PreparedCreateWriteback) -> InFlightCreate {
+    pub(crate) fn into_writeback(mut self, attributes: PreparedCreateWriteback) -> InFlightCreate {
+        if matches!(self.pending, PendingRecord::Fresh(_)) {
+            self.prefixes = attributes.prefixes().clone();
+        }
         self.map_writeback(|ProviderCreateRecord| attributes)
     }
 }
 
 impl<W> InFlightCreate<W> {
+    /// Prefix provenance captured with this record's issued names and address.
+    pub fn prefixes(&self) -> &BTreeMap<String, String> {
+        &self.prefixes
+    }
+
     fn map_writeback<T>(self, map: impl FnOnce(W) -> T) -> InFlightCreate<T> {
         let pending = match self.pending {
             PendingRecord::Fresh(fresh) => PendingRecord::Fresh(FreshPendingCreate {
@@ -4201,6 +4194,7 @@ impl<W> InFlightCreate<W> {
             PendingRecord::Persisted(envelope) => PendingRecord::Persisted(envelope),
         };
         InFlightCreate {
+            prefixes: self.prefixes,
             id: self.id,
             pending,
             started_at: self.started_at,
@@ -4293,6 +4287,7 @@ impl<W> InFlightCreate<W> {
         match self.pending {
             PendingRecord::Fresh(pending) => Ok(pending.into_authority()),
             PendingRecord::Persisted(envelope) => Err(Box::new(Self {
+                prefixes: self.prefixes,
                 id: self.id,
                 pending: PendingRecord::Persisted(envelope),
                 started_at: self.started_at,
@@ -4326,6 +4321,7 @@ impl<W> InFlightCreate<W> {
             }
         };
         Self {
+            prefixes: self.prefixes,
             id: self.id,
             pending,
             started_at: self.started_at,
@@ -4365,6 +4361,7 @@ impl<W> InFlightCreate<W> {
             }
         };
         Self {
+            prefixes: self.prefixes,
             id: self.id,
             pending,
             started_at: self.started_at,
@@ -4546,8 +4543,14 @@ impl Drop for PendingCallEgress {
 
 /// Address, start time, and sent names retained when a create may have reached
 /// the cloud but returned no identifier or continuation.
+///
+/// ```compile_fail,E0603
+/// use carina_core::provider::StateRowUnknownCreateOutcome;
+/// let _: StateRowUnknownCreateOutcome = serde_json::from_str("{}").unwrap();
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnknownCreateOutcome {
+    prefixes: BTreeMap<String, String>,
     id: ResourceId,
     started_at: Timestamp,
     issued_names: IssuedNames,
@@ -4573,8 +4576,19 @@ impl Serialize for UnknownCreateOutcome {
 }
 
 impl UnknownCreateOutcome {
-    fn new(id: ResourceId, started_at: Timestamp, issued_names: IssuedNames) -> Self {
+    /// Prefix provenance captured with this record's issued names and address.
+    pub fn prefixes(&self) -> &BTreeMap<String, String> {
+        &self.prefixes
+    }
+
+    fn new(
+        id: ResourceId,
+        started_at: Timestamp,
+        issued_names: IssuedNames,
+        prefixes: BTreeMap<String, String>,
+    ) -> Self {
         Self {
+            prefixes,
             id,
             started_at,
             issued_names,
@@ -5379,6 +5393,7 @@ impl DeleteAttempt {
 /// ```
 #[derive(Debug)]
 pub struct CreateAttempt {
+    prefixes: BTreeMap<String, String>,
     id: ResourceId,
     started_at: Timestamp,
     issued_names: IssuedNames,
@@ -5391,6 +5406,7 @@ impl CreateAttempt {
         cancellation: CreateCallCancellationReporter,
     ) -> Self {
         Self {
+            prefixes: permit.request().resource().prefixes.clone(),
             id: permit.target().clone(),
             started_at: Timestamp::now(),
             issued_names: permit
@@ -5407,6 +5423,7 @@ impl CreateAttempt {
         let (reporter, receiver) = CreateCallCancellationReporter::channel();
         (
             Self {
+                prefixes: BTreeMap::new(),
                 id,
                 started_at: Timestamp::now(),
                 issued_names: serde_json::from_str("{}")
@@ -5429,7 +5446,7 @@ impl CreateAttempt {
     /// Both failed and cancelled calls retain the same prepared sent names.
     fn into_unknown_outcome(self) -> (UnknownCreateOutcome, CreateCallCancellationReporter) {
         (
-            UnknownCreateOutcome::new(self.id, self.started_at, self.issued_names),
+            UnknownCreateOutcome::new(self.id, self.started_at, self.issued_names, self.prefixes),
             self.cancellation,
         )
     }

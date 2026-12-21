@@ -119,6 +119,7 @@ pub struct PreparedWrite<R: PreparedRequest> {
 /// ```
 #[derive(Debug, Clone)]
 pub struct PreparedCreateWriteback {
+    prefixes: std::collections::BTreeMap<String, String>,
     attributes: SecretPreservingAttributes,
     sent_attributes: SentAttributes,
     issued_names: IssuedNames,
@@ -127,11 +128,13 @@ pub struct PreparedCreateWriteback {
 impl crate::resource::DifferEq for PreparedCreateWriteback {
     fn differ_eq(&self, other: &Self) -> bool {
         let Self {
+            prefixes: left_prefixes,
             attributes: left_attributes,
             sent_attributes: left_sent_attributes,
             issued_names: left_issued_names,
         } = self;
         let Self {
+            prefixes: right_prefixes,
             attributes: right_attributes,
             sent_attributes: right_sent_attributes,
             issued_names: right_issued_names,
@@ -139,10 +142,15 @@ impl crate::resource::DifferEq for PreparedCreateWriteback {
         crate::resource::DifferEq::differ_eq(left_attributes, right_attributes)
             && left_sent_attributes == right_sent_attributes
             && left_issued_names == right_issued_names
+            && left_prefixes == right_prefixes
     }
 }
 
 impl PreparedCreateWriteback {
+    pub(crate) fn prefixes(&self) -> &std::collections::BTreeMap<String, String> {
+        &self.prefixes
+    }
+
     pub(crate) fn attributes(&self) -> &SecretPreservingAttributes {
         &self.attributes
     }
@@ -390,6 +398,7 @@ impl WriteCheck {
                 )
             })?;
         let writeback = PreparedCreateWriteback {
+            prefixes: request.resource().prefixes.clone(),
             attributes: writeback,
             sent_attributes: request.sent_attributes(),
             issued_names,

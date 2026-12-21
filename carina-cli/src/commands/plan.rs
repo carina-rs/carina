@@ -4571,8 +4571,9 @@ mod managed_current_serde_tests {
         assert!(encoded["current"].get("state").is_none());
 
         let row = ResourceState::from_unknown_create_outcome(
-            &resource,
-            &unknown,
+            carina_state::CreateRowResources::new([&resource])
+                .outcome_unknown(&unknown)
+                .unwrap(),
             None,
             None,
             &carina_core::differ::exact_comparison_context_for_tests(),
@@ -4701,8 +4702,9 @@ mod managed_current_serde_tests {
             Sent::AllRequestAttributes,
         );
         let row = ResourceState::from_in_flight(
-            &resource,
-            &pending,
+            carina_state::CreateRowResources::new([&resource])
+                .in_flight(&pending)
+                .unwrap(),
             None,
             None,
             None,
@@ -4756,8 +4758,9 @@ mod managed_current_serde_tests {
             Sent::AllRequestAttributes,
         );
         let row = ResourceState::from_in_flight(
-            &unexpected_resource,
-            &pending,
+            carina_state::CreateRowResources::new([&unexpected_resource])
+                .in_flight(&pending)
+                .unwrap(),
             None,
             None,
             None,
@@ -4797,8 +4800,9 @@ mod managed_current_serde_tests {
             Sent::AllRequestAttributes,
         );
         let row = ResourceState::from_in_flight(
-            &source_resource,
-            &pending,
+            carina_state::CreateRowResources::new([&source_resource])
+                .in_flight(&pending)
+                .unwrap(),
             None,
             None,
             None,
@@ -4861,8 +4865,9 @@ mod managed_current_serde_tests {
         let unknown = unknown_outcome(source.clone());
         let started_at = unknown.started_at().clone();
         let row = ResourceState::from_unknown_create_outcome(
-            &source_resource,
-            &unknown,
+            carina_state::CreateRowResources::new([&source_resource])
+                .outcome_unknown(&unknown)
+                .unwrap(),
             None,
             None,
             &carina_core::differ::exact_comparison_context_for_tests(),
@@ -5799,7 +5804,7 @@ pub(crate) async fn run_plan_using(
     let crate::wiring::StateBlockResolution {
         claims: state_block_claims,
         targets: resolved_state_block_targets,
-    } = validated_config.reconcile_identities_with_state(&state_file);
+    } = validated_config.reconcile_identities_with_state(&state_file)?;
     let catalog = validated_config
         .context()
         .provider_context()
@@ -6155,7 +6160,7 @@ pub(crate) async fn prepare_plan_identity_and_provider_inputs(
     base_dir: &ResolvedPath,
     provider_context: &ProviderContext,
 ) -> Result<PreparedPlanIdentityData, AppError> {
-    let state_blocks = validated_config.reconcile_identities_with_state(state_file);
+    let state_blocks = validated_config.reconcile_identities_with_state(state_file)?;
 
     let provider_inputs = load_and_resolve_provider_configs(
         validated_config.context().runtime(),
@@ -9480,9 +9485,9 @@ mod run_plan_out_tests {
         )
         .expect("fixture identifier is non-empty");
         bucket.set_persisted_attribute("name".to_string(), serde_json::json!("pref-existing"));
-        bucket
-            .prefixes
-            .insert("name".to_string(), "pref-".to_string());
+        bucket = bucket.into_writable().unwrap().with_prefixes_for_test(
+            std::collections::BTreeMap::from([("name".to_string(), "pref-".to_string())]),
+        );
         state.upsert_resource(bucket).unwrap();
         fs::write(
             dir.join("carina.state.json"),

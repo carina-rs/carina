@@ -2044,28 +2044,60 @@ pub enum PrefixStateValue {
     PendingReRead(PendingReRead),
 }
 
+/// Route-exact prefix inputs built only from complete decoded rows.
+/// Refreshed snapshots are indexed by their own complete resource IDs.
+#[derive(Clone, Default)]
+pub struct PrefixReconciliation {
+    by_id: HashMap<ResourceId, PrefixStateInfo>,
+}
+
+impl PrefixReconciliation {
+    pub fn from_state_rows<'a>(
+        rows: impl IntoIterator<Item = crate::state_document::DecodedResourceState>,
+        current: impl IntoIterator<Item = &'a crate::resource::SnapshotState>,
+    ) -> Self {
+        let current: HashMap<_, _> = current
+            .into_iter()
+            .map(|state| (&state.id, state))
+            .collect();
+        let by_id = rows
+            .into_iter()
+            .filter_map(|row| {
+                let id = ResourceId::with_provider_identity(
+                    row.provider.clone(),
+                    row.resource_type.clone(),
+                    row.identity.clone(),
+                    row.directives.provider_instance.clone(),
+                );
+                let info = row.prefix_state_info(current.get(&id).copied())?;
+                Some((id, info))
+            })
+            .collect();
+        Self { by_id }
+    }
+}
+
 /// Reconcile prefixed names with existing state.
 ///
 /// For resources that have prefixes and a matching entry in state (same prefix),
 /// reuses the existing name from state instead of pending creation intent.
 /// If the prefix has changed or there's no state match, keeps the pending name.
-pub fn reconcile_prefixed_names(
-    resources: &mut [Resource],
-    find_state: &dyn Fn(&str, &str, &str) -> Option<PrefixStateInfo>,
-) {
+///
+/// Arbitrary per-resource prefix views cannot be supplied by a caller:
+///
+/// ```compile_fail,E0308
+/// use carina_core::{identifier::{reconcile_prefixed_names, PrefixStateInfo}, resource::Resource};
+/// fn bypass(resources: &mut [Resource], lookup: &dyn Fn(&str, &str, &str) -> Option<PrefixStateInfo>) {
+///     reconcile_prefixed_names(resources, lookup);
+/// }
+/// ```
+pub fn reconcile_prefixed_names(resources: &mut [Resource], state: &PrefixReconciliation) {
     for resource in resources.iter_mut() {
         if resource.prefixes.is_empty() {
             continue;
         }
-        let Some(identity) = resource.id.identity_str() else {
+        let Some(state_info) = state.by_id.get(&resource.id) else {
             continue;
-        };
-
-        // Find matching resource in state
-        let state_info = find_state(&resource.id.provider, &resource.id.resource_type, identity);
-        let state_info = match state_info {
-            Some(si) => si,
-            None => continue,
         };
 
         let issued_values = match &state_info.issued_names {

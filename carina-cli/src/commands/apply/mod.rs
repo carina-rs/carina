@@ -1990,7 +1990,7 @@ async fn run_apply_locked_owned(
             let crate::wiring::StateBlockResolution {
                 claims: state_block_claims,
                 targets: resolved_state_block_targets,
-            } = validated_config.reconcile_identities_with_state(&state_file);
+            } = validated_config.reconcile_identities_with_state(&state_file)?;
             let provider_inputs = {
                 let (_, canonical_resources) = validated_config.context_and_resources();
                 load_apply_provider_inputs(

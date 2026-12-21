@@ -803,13 +803,14 @@ fn create_outcome_unknown_row_retains_recorded_issued_names() {
         ));
         let resolved = resolved(&resource);
         let row = ResourceState::from_unknown_create_outcome(
-            &resolved,
-            &unknown,
+            crate::CreateRowResources::new([&resolved])
+                .outcome_unknown(&unknown)
+                .unwrap(),
             Some(&state.resources()[0]),
             None,
             &exact_comparison_context(),
         );
-        assert!(row.prefix_state_info(None).is_none());
+        assert!(row.prefix_state_info(None).unwrap().is_none());
         let current = serde_json::to_value(row.current()).unwrap();
         assert_eq!(current, document["resources"][0]["current"]);
         let encoded = serde_json::to_value(&state).unwrap();
@@ -2034,9 +2035,10 @@ fn remove_resource_clears_current_instance_and_keeps_deposed_generations() {
     resource.protected = true;
     resource.directives.create_before_destroy = true;
     resource.directives.provider_instance = Some("west".to_string());
-    resource
-        .prefixes
-        .insert("name".to_string(), "main-".to_string());
+    resource = resource
+        .into_writable()
+        .unwrap()
+        .with_prefixes_for_test(BTreeMap::from([("name".to_string(), "main-".to_string())]));
     resource.name_overrides.insert(
         "name".to_string(),
         NameOverride {
@@ -2100,7 +2102,7 @@ fn remove_resource_clears_current_instance_and_keeps_deposed_generations() {
         StateFile::id_for_resource_state(retained),
         ResourceId::with_provider_identity("aws", "ec2.Vpc", "main", Some("west".to_string()))
     );
-    assert!(retained.prefixes.is_empty());
+    assert!(retained.prefixes().is_empty());
     assert!(retained.name_overrides.is_empty());
     assert_eq!(
         retained.stored_explicit.authored_for_assertion(),
@@ -2147,15 +2149,19 @@ fn test_resource_state_prefixes_serialization() {
         "bucket_name".to_string(),
         serde_json::json!("my-app-abcd1234"),
     );
-    resource
-        .prefixes
-        .insert("bucket_name".to_string(), "my-app-".to_string());
+    resource = resource
+        .into_writable()
+        .unwrap()
+        .with_prefixes_for_test(BTreeMap::from([(
+            "bucket_name".to_string(),
+            "my-app-".to_string(),
+        )]));
 
     let json = serde_json::to_string_pretty(&resource).unwrap();
     let deserialized: ResourceState = serde_json::from_str(&json).unwrap();
 
     assert_eq!(
-        deserialized.prefixes.get("bucket_name"),
+        deserialized.prefixes().get("bucket_name"),
         Some(&"my-app-".to_string())
     );
 }
@@ -2512,7 +2518,10 @@ fn test_from_provider_state() {
     );
     assert!(rs.protected);
     assert!(rs.directives.force_delete);
-    assert_eq!(rs.prefixes.get("bucket_name"), Some(&"my-app-".to_string()));
+    assert_eq!(
+        rs.prefixes().get("bucket_name"),
+        Some(&"my-app-".to_string())
+    );
 }
 
 #[test]
@@ -8853,8 +8862,9 @@ async fn dropped_key_create_rows(secret: bool, nested: bool) -> [ResourceState; 
     };
     let resource = graph.resolve_resource(transport, &schemas).unwrap();
     let in_flight = ResourceState::from_in_flight(
-        &resource,
-        &pending,
+        crate::CreateRowResources::new([&resource])
+            .in_flight(&pending)
+            .unwrap(),
         None,
         Some(schema.as_schema()),
         None,
@@ -9009,6 +9019,7 @@ fn in_flight_create_records_only_prepared_sent_prefix_names() {
                 ("other_name".into(), "b-".into()),
             ]);
         }
+        let prepared_prefixes = resource.prefixes.clone();
         let prepared = prepared_write::create_permit(&resource);
         let provider = create_fixture_provider("mock", move |attempt| {
             Box::pin(std::future::ready(Err(attempt
@@ -9023,6 +9034,15 @@ fn in_flight_create_records_only_prepared_sent_prefix_names() {
         let HostCreateFailureKind::InFlight { pending, .. } = failure.into_kind() else {
             panic!("fixture must retain a fresh create continuation");
         };
+
+        let mut unpersisted = ResourceState::new("test.resource", "issued-names", "mock");
+        unpersisted.current = CurrentInstance::CreateInFlight {
+            pending: pending.clone(),
+        };
+        assert!(matches!(
+            unpersisted.prefix_state_info(None),
+            Err(ResourceStateEncodingError::StateRowProjection(_))
+        ));
 
         // The row's current desired values cannot replace what the prepared
         // request actually sent.
@@ -9040,14 +9060,16 @@ fn in_flight_create_records_only_prepared_sent_prefix_names() {
             // record a non-prefix attribute, even when it is a secret.
             resource.prefixes = prefixes;
             let row = ResourceState::from_in_flight(
-                &resolved(&resource),
-                &pending,
+                crate::CreateRowResources::new([&resolved(&resource)])
+                    .in_flight(&pending)
+                    .unwrap(),
                 None,
                 None,
                 None,
                 &exact_comparison_context(),
             )
             .unwrap();
+            assert_eq!(row.prefixes(), &prepared_prefixes);
             let CurrentInstance::CreateInFlight { pending } = row.current() else {
                 panic!("row must retain its create continuation");
             };
@@ -9145,8 +9167,9 @@ fn in_flight_create_explicit_matches_applied_after_request_canonicalization() {
     };
     let resource = resolved(&resource);
     let in_flight = ResourceState::from_in_flight(
-        &resource,
-        &pending,
+        crate::CreateRowResources::new([&resource])
+            .in_flight(&pending)
+            .unwrap(),
         None,
         Some(schema.as_schema()),
         None,

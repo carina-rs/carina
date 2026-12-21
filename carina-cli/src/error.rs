@@ -1145,6 +1145,10 @@ pub enum AppError {
     #[error(transparent)]
     ResourceStateEncoding(Box<LocatedResourceStateEncodingError>),
 
+    /// A complete state row could not supply a prefix reconciliation view.
+    #[error(transparent)]
+    PrefixReconciliation(#[from] carina_state::ResourceStateEncodingError),
+
     /// A recorded state-only directive target no longer exists in the
     /// resolved desired-resource set supplied to writeback.
     #[error("directive change target '{resource_id}' is absent from desired resources")]
@@ -1773,6 +1777,7 @@ fn parse_failures_for_display(error: &AppError) -> Option<Vec<&carina_core::pars
         | AppError::StateForget(_)
         | AppError::LockedStateReload(_)
         | AppError::ResourceStateEncoding(_)
+        | AppError::PrefixReconciliation(_)
         | AppError::PersistedDirectiveTargetMissingFromDesired { .. }
         | AppError::PersistedDirectiveTargetMissingFromLockedState { .. }
         | AppError::ProjectBackend(_)

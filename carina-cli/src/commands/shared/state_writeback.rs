@@ -1890,6 +1890,11 @@ fn build_state_after_apply_with_comparisons<S: Clone>(
         &moved_origins,
         runtime_replacements,
     )?;
+    let create_resources = carina_state::CreateRowResources::new(
+        sorted_resources
+            .iter()
+            .chain(runtime_synthesized_resources.iter()),
+    );
     for (id, planned) in &writeback.upserts {
         let resource = planned.resource;
         let existing = moved_origins.find_persisted_row(&state, id);
@@ -1972,8 +1977,9 @@ fn build_state_after_apply_with_comparisons<S: Clone>(
                     UpsertSource::CreateInFlight(pending)
                     | UpsertSource::CurrentCreateInFlight(pending) => {
                         ResourceState::from_in_flight(
-                            resource,
-                            pending,
+                            create_resources.in_flight(pending).map_err(|source| {
+                                AppError::from_resource_state_encoding(id.clone(), source)
+                            })?,
                             existing,
                             schema,
                             preferred_hashes,
@@ -1986,7 +1992,14 @@ fn build_state_after_apply_with_comparisons<S: Clone>(
                     UpsertSource::CreateOutcomeUnknown(unknown)
                     | UpsertSource::CurrentCreateOutcomeUnknown(unknown) => {
                         ResourceState::from_unknown_create_outcome(
-                            resource, unknown, existing, schema, comparison,
+                            create_resources
+                                .outcome_unknown(unknown)
+                                .map_err(|source| {
+                                    AppError::from_resource_state_encoding(id.clone(), source)
+                                })?,
+                            existing,
+                            schema,
+                            comparison,
                         )
                     }
                 })
@@ -2144,7 +2157,7 @@ pub(crate) fn build_orphan_resource(
         .expect("orphan must exist in state file");
     let mut resource = Resource::from_id(id.as_inner().clone());
     resource.directives = rs.directives.clone().into();
-    resource.prefixes = rs.prefixes.clone();
+    resource.prefixes = rs.prefixes().clone();
     resource.binding = rs.binding.clone();
     resource
 }
@@ -4957,8 +4970,9 @@ mod apply_state_save_tests {
             &resolved_resource.attributes,
         );
         let mut existing = ResourceState::from_in_flight(
-            &resolved_resource,
-            &fresh,
+            carina_state::CreateRowResources::new([&resolved_resource])
+                .in_flight(&fresh)
+                .unwrap(),
             None,
             None,
             None,
@@ -4984,8 +4998,9 @@ mod apply_state_save_tests {
         );
 
         let seeded_without_prior = ResourceState::from_in_flight(
-            &resolved_resource,
-            &repended,
+            carina_state::CreateRowResources::new([&resolved_resource])
+                .in_flight(&repended)
+                .unwrap(),
             None,
             None,
             None,
@@ -5002,8 +5017,9 @@ mod apply_state_save_tests {
         );
 
         let repaired = ResourceState::from_in_flight(
-            &resolved_resource,
-            &repended,
+            carina_state::CreateRowResources::new([&resolved_resource])
+                .in_flight(&repended)
+                .unwrap(),
             Some(&existing),
             None,
             None,
@@ -5043,8 +5059,9 @@ mod apply_state_save_tests {
             &source_resource.attributes,
         );
         let source_row = ResourceState::from_in_flight(
-            &source_resource,
-            &source_pending,
+            carina_state::CreateRowResources::new([&source_resource])
+                .in_flight(&source_pending)
+                .unwrap(),
             None,
             None,
             None,
@@ -5066,8 +5083,9 @@ mod apply_state_save_tests {
             &destination_resource.attributes,
         );
         let destination_row = ResourceState::from_in_flight(
-            &destination_resource,
-            &destination_pending,
+            carina_state::CreateRowResources::new([&destination_resource])
+                .in_flight(&destination_pending)
+                .unwrap(),
             None,
             None,
             None,
@@ -5207,7 +5225,7 @@ mod apply_state_save_tests {
         assert_eq!(row.binding, before.binding);
         assert_eq!(row.dependency_bindings, before.dependency_bindings);
         assert_eq!(row.directives, before.directives);
-        assert_eq!(row.prefixes, before.prefixes);
+        assert_eq!(row.prefixes(), before.prefixes());
         assert_eq!(row.name_overrides, before.name_overrides);
         assert_eq!(
             row.stored_explicit_for_test().authored_for_assertion(),

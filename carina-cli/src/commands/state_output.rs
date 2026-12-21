@@ -430,8 +430,9 @@ mod tests {
             Sent::AllRequestAttributes,
         );
         let mut pending = ResourceState::from_in_flight(
-            &pending_resource,
-            &pending,
+            carina_state::CreateRowResources::new([&pending_resource])
+                .in_flight(&pending)
+                .unwrap(),
             None,
             None,
             None,
@@ -449,8 +450,9 @@ mod tests {
             ProviderError::api_error("guest trapped"),
         );
         let mut unknown = ResourceState::from_unknown_create_outcome(
-            &unknown_resource,
-            &unknown,
+            carina_state::CreateRowResources::new([&unknown_resource])
+                .outcome_unknown(&unknown)
+                .unwrap(),
             None,
             None,
             &carina_core::differ::exact_comparison_context_for_tests(),

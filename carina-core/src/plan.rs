@@ -3005,7 +3005,7 @@ mod tests {
             if let Some(names) = &issued_names {
                 current["issued_names"] = names.clone();
             }
-            let unknown = serde_json::from_value::<crate::provider::StateRowUnknownCreateOutcome>(
+            let unknown = serde_json::from_value::<crate::state_document::DecodedResourceState>(
                 serde_json::json!({
                     "provider": "mock",
                     "resource_type": "test.resource",
@@ -3013,9 +3013,13 @@ mod tests {
                     "current": current,
                 }),
             )
-            .unwrap()
-            .into_inner();
-            let error = PlanError::create_outcome_unknown(&unknown);
+            .unwrap();
+            let crate::state_document::CurrentInstance::CreateOutcomeUnknown { unknown } =
+                unknown.current()
+            else {
+                panic!("unknown fixture")
+            };
+            let error = PlanError::create_outcome_unknown(unknown);
             let rendered = error.display_with_project_dir(Path::new(".")).to_string();
             assert_eq!(
                 rendered,
@@ -3041,7 +3045,7 @@ mod tests {
 
     #[test]
     fn create_outcome_unknown_error_keeps_outcome_address_and_issued_names() {
-        let unknown = serde_json::from_value::<crate::provider::StateRowUnknownCreateOutcome>(
+        let unknown = serde_json::from_value::<crate::state_document::DecodedResourceState>(
             serde_json::json!({
                 "provider": "mock",
                 "resource_type": "test.resource",
@@ -3053,9 +3057,13 @@ mod tests {
                 },
             }),
         )
-        .unwrap()
-        .into_inner();
-        let error = PlanError::create_outcome_unknown(&unknown);
+        .unwrap();
+        let crate::state_document::CurrentInstance::CreateOutcomeUnknown { unknown } =
+            unknown.current()
+        else {
+            panic!("unknown fixture")
+        };
+        let error = PlanError::create_outcome_unknown(unknown);
         assert_eq!(&error.resource_id, unknown.id());
         let PlanErrorKind::CreateOutcomeUnknown(recovery) = &error.kind else {
             panic!("recovery must retain the outcome-unknown classification");

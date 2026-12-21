@@ -1495,7 +1495,7 @@ pub(crate) async fn run_state_refresh_locked(
         return Ok(());
     }
 
-    let state_blocks = validated_config.reconcile_for_state_refresh(&state_file);
+    let state_blocks = validated_config.reconcile_for_state_refresh(&state_file)?;
     let (ctx, parsed) = validated_config.context_and_resources();
 
     let provider_inputs = load_and_resolve_refresh_provider_configs(
@@ -5054,8 +5054,9 @@ mod tests {
             Sent::AllRequestAttributes,
         );
         let mut row = ResourceState::from_in_flight(
-            &resource,
-            &pending,
+            carina_state::CreateRowResources::new([&resource])
+                .in_flight(&pending)
+                .unwrap(),
             None,
             None,
             None,
@@ -6009,8 +6010,13 @@ mod tests {
                 None,
             )]),
         );
-        row.prefixes =
-            std::collections::BTreeMap::from([("name".to_string(), "prod-".to_string())]);
+        row =
+            row.into_writable()
+                .unwrap()
+                .with_prefixes_for_test(std::collections::BTreeMap::from([(
+                    "name".to_string(),
+                    "prod-".to_string(),
+                )]));
         row.protected = true;
         row.name_overrides.insert(
             "name".to_string(),
@@ -6109,7 +6115,7 @@ mod tests {
             )
         );
         assert_eq!(
-            refreshed.prefixes,
+            *refreshed.prefixes(),
             std::collections::BTreeMap::from([("name".to_string(), "prod-".to_string())])
         );
         assert!(matches!(

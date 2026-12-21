@@ -513,7 +513,7 @@ where
     let crate::wiring::StateBlockResolution {
         claims: state_block_claims,
         targets: resolved_state_block_targets,
-    } = validated_config.reconcile_identities_with_state(&state_file);
+    } = validated_config.reconcile_identities_with_state(&state_file)?;
     let (wiring, canonical_resources) = validated_config.context_and_resources();
     let parsed = canonical_resources.parsed();
 

@@ -471,7 +471,7 @@ async fn run_destroy_locked_owned(
         lock,
         cancel,
         async |cancel, mid_run_writer| {
-    let state_blocks = validated_config.reconcile_for_destroy(&state_file);
+    let state_blocks = validated_config.reconcile_for_destroy(&state_file)?;
     let state_block_claims = &state_blocks.claims;
     let (ctx, parsed) = validated_config.context_and_resources();
 

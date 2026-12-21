@@ -2,6 +2,9 @@
 
 use std::borrow::Cow;
 
+mod create_rows;
+pub use create_rows::{CreateRowResources, InFlightResource, UnknownCreateResource};
+
 use carina_core::binding_index::SecretPreservingAttributes;
 use carina_core::differ::{ComparisonContext, Orphan, ReferenceEquality};
 use carina_core::effect::{MoveAuthority, ReleaseListKeysEffect};
@@ -15,9 +18,9 @@ use carina_core::parser::StateBlockAddress;
 use carina_core::plan::ReplacementPreviousAttributesForStateWriteback;
 use carina_core::provider::{
     AppliedIdentifier, EmptyAppliedIdentifier, HostCreateObservation, HostIdentifiedCreate,
-    InFlightCreate, InFlightPersistence, NestedWriteOnlyRecord, PersistedAttributes,
-    PersistedAttributesError, RawSavedAttrs, Sent, SentAttributes, SentRecord, StateTransformMap,
-    UnknownCreateOutcome, merge_previous_secret_hashes_into_provider_value, previous_hash,
+    InFlightPersistence, NestedWriteOnlyRecord, PersistedAttributes, PersistedAttributesError,
+    RawSavedAttrs, Sent, SentAttributes, SentRecord, StateTransformMap,
+    merge_previous_secret_hashes_into_provider_value, previous_hash,
     restrict_previous_secret_hashes_to_leaves,
 };
 pub use carina_core::resource::DeposedKey;
@@ -531,6 +534,10 @@ impl SelectedStateAttributes {
 /// A provider or desired value could not be encoded into persisted state.
 #[derive(Debug, thiserror::Error)]
 pub enum ResourceStateEncodingError {
+    #[error("create record '{id}' is absent from desired resources")]
+    MissingCreateResource { id: Box<ResourceId> },
+    #[error("could not project the complete state row")] // error-chain: caller-renders-sources
+    StateRowProjection(#[from] serde_json::Error),
     #[error(transparent)]
     Serialization(#[from] SerializationError),
     #[error(transparent)]
@@ -1184,6 +1191,22 @@ impl StateFile {
                 && row.identity.as_str() == identity
                 && row.directives.provider_instance == id.provider_instance
         })
+    }
+
+    /// Select complete rows by the desired resources' full provider routes.
+    /// Snapshot overlays are indexed by their own full IDs inside the view.
+    pub fn prefix_reconciliation<'a>(
+        &self,
+        resources: impl IntoIterator<Item = &'a carina_core::resource::Resource>,
+        current: impl IntoIterator<Item = &'a SnapshotState>,
+    ) -> Result<carina_core::identifier::PrefixReconciliation, ResourceStateEncodingError> {
+        let rows = resources
+            .into_iter()
+            .filter(|resource| !resource.prefixes.is_empty())
+            .filter_map(|resource| self.find_resource_for_id(&resource.id))
+            .map(ResourceState::decoded_for_projection)
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(carina_core::identifier::PrefixReconciliation::from_state_rows(rows, current))
     }
 
     /// Find all resources matching a provider and resource type
@@ -2097,6 +2120,17 @@ impl DeposedInstance {
 /// let state = ResourceState::new("mock.test.resource", "example", "mock");
 /// let _ = &state.stored_explicit.pending_removals;
 /// ```
+/// Prefix provenance is read-only outside the state writer.
+///
+/// ```compile_fail,E0616
+/// use carina_state::ResourceState;
+/// fn read(row: &ResourceState) { let _ = &row.prefixes; }
+/// ```
+///
+/// ```compile_fail,E0616
+/// use carina_state::ResourceState;
+/// fn replace(row: &mut ResourceState) { row.prefixes = Default::default(); }
+/// ```
 #[derive(Debug, Clone, Serialize)]
 pub struct ResourceState {
     /// Resource type (e.g., "s3.Bucket", "ec2.Vpc")
@@ -2120,7 +2154,7 @@ pub struct ResourceState {
     pub directives: PersistedDirectives,
     /// Attribute prefixes used to generate names (e.g., {"bucket_name": "my-app-"})
     #[serde(default)]
-    pub prefixes: std::collections::BTreeMap<String, String>,
+    prefixes: std::collections::BTreeMap<String, String>,
     /// Compatibility records left by automatic naming in earlier versions.
     /// Retained until configuration admission authorizes their cleanup.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
@@ -2179,14 +2213,18 @@ impl ResourceState {
     pub fn prefix_state_info(
         &self,
         current: Option<&SnapshotState>,
-    ) -> Option<carina_core::identifier::PrefixStateInfo> {
-        // Use the existing complete-row decoder; callers cannot construct the
-        // core row's private prefix/current pair from independent parts.
-        let row: carina_core::state_document::DecodedResourceState = serde_json::from_value(
-            serde_json::to_value(self).expect("state rows are serializable"),
-        )
-        .expect("persisted state row has a valid complete-row encoding");
-        row.prefix_state_info(current)
+    ) -> Result<Option<carina_core::identifier::PrefixStateInfo>, ResourceStateEncodingError> {
+        Ok(self.decoded_for_projection()?.prefix_state_info(current))
+    }
+
+    fn decoded_for_projection(
+        &self,
+    ) -> Result<carina_core::state_document::DecodedResourceState, ResourceStateEncodingError> {
+        Ok(serde_json::from_value(serde_json::to_value(self)?)?)
+    }
+
+    pub fn prefixes(&self) -> &BTreeMap<String, String> {
+        &self.prefixes
     }
 
     /// Read authored fields and pending removals as one comparison view.
@@ -2247,6 +2285,11 @@ impl ResourceState {
 
 #[cfg(any(test, feature = "test-utils"))]
 impl WritableResourceState {
+    #[doc(hidden)]
+    pub fn with_prefixes_for_test(mut self, prefixes: BTreeMap<String, String>) -> ResourceState {
+        self.0.prefixes = prefixes;
+        self.0
+    }
     #[doc(hidden)]
     pub fn with_attributes_from_state<P: StateValueLeaf>(
         mut self,
@@ -3087,14 +3130,27 @@ impl ResourceState {
     /// known authoring record. A legacy `Unrecorded` authoring record is seeded
     /// from desired keys. A freshly sent create encodes sent write-only and
     /// secret values and establishes the current desired authoring baseline.
+    /// The desired resource and record cannot be supplied separately:
+    ///
+    /// ```compile_fail,E0061
+    /// use carina_core::{differ::{ComparisonContext, ReferenceEquality}, provider::InFlightCreate, resource::ResolvedResource};
+    /// use carina_state::ResourceState;
+    /// fn bypass<R: ReferenceEquality>(resource: &ResolvedResource, record: &InFlightCreate, comparison: &ComparisonContext<'_, R>) {
+    ///     let _ = ResourceState::from_in_flight(resource, record, None, None, None, comparison);
+    /// }
+    /// ```
     pub fn from_in_flight<S: Clone, R: ReferenceEquality>(
-        resource: &ResolvedResource<S>,
-        pending: &InFlightCreate,
+        paired: InFlightResource<'_, S>,
         existing: Option<&ResourceState>,
         schema: Option<&ResourceSchema>,
         preferred_hashes: Option<&PersistedAttributes>,
         comparison: &ComparisonContext<'_, R>,
     ) -> Result<Self, ResourceStateEncodingError> {
+        let InFlightResource {
+            id,
+            resource,
+            record: pending,
+        } = paired;
         let applied_desired = match pending.persistence() {
             InFlightPersistence::Fresh(fresh) => Some(resource_with_secret_shape_union(
                 resource,
@@ -3112,9 +3168,10 @@ impl ResourceState {
                     // that owns it. Write the cloned metadata under the
                     // desired/pending address so Move cleanup cannot delete
                     // the continuation we just preserved.
-                    row.provider = resource.id.provider.clone();
-                    row.resource_type = resource.id.resource_type.clone();
-                    row.identity = resource.identity().clone();
+                    row.provider = pending.id().provider.clone();
+                    row.resource_type = pending.id().resource_type.clone();
+                    row.identity = id.identity().clone();
+                    row.prefixes = pending.prefixes().clone();
                     // A persisted envelope intentionally contains no route.
                     // Persist the route carried by the rebound continuation,
                     // which is also the route ResumeCreate just used, so the
@@ -3166,9 +3223,9 @@ impl ResourceState {
         };
 
         let mut row = Self::new(
-            &resource.id.resource_type,
-            resource.identity().clone(),
-            resource.id.provider.clone(),
+            &pending.id().resource_type,
+            id.identity().clone(),
+            pending.id().provider.clone(),
         );
         row.current = CurrentInstance::CreateInFlight { pending: persisted };
         let authoring_basis = sent_desired
@@ -3182,28 +3239,42 @@ impl ResourceState {
             authoring_basis,
             comparison,
         );
+        row.directives.provider_instance = pending.id().provider_instance.clone();
+        row.prefixes = pending.prefixes().clone();
         Ok(row)
     }
 
     /// Build the token-less protected row for a create whose cloud outcome is
     /// unknown. Existing host metadata and deposed generations are retained.
+    ///
+    /// ```compile_fail,E0061
+    /// use carina_core::{differ::{ComparisonContext, ReferenceEquality}, provider::UnknownCreateOutcome, resource::ResolvedResource};
+    /// use carina_state::ResourceState;
+    /// fn bypass<R: ReferenceEquality>(resource: &ResolvedResource, record: &UnknownCreateOutcome, comparison: &ComparisonContext<'_, R>) {
+    ///     let _ = ResourceState::from_unknown_create_outcome(resource, record, None, None, comparison);
+    /// }
+    /// ```
     pub fn from_unknown_create_outcome<S, R: ReferenceEquality>(
-        resource: &ResolvedResource<S>,
-        unknown: &UnknownCreateOutcome,
+        paired: UnknownCreateResource<'_, S>,
         existing: Option<&ResourceState>,
         schema: Option<&ResourceSchema>,
         comparison: &ComparisonContext<'_, R>,
     ) -> Self {
+        let UnknownCreateResource {
+            id,
+            resource,
+            record: unknown,
+        } = paired;
         let mut row = existing.cloned().unwrap_or_else(|| {
             Self::new(
-                &resource.id.resource_type,
-                resource.identity().clone(),
-                resource.id.provider.clone(),
+                &unknown.id().resource_type,
+                id.identity().clone(),
+                unknown.id().provider.clone(),
             )
         });
-        row.provider = resource.id.provider.clone();
-        row.resource_type = resource.id.resource_type.clone();
-        row.identity = resource.identity().clone();
+        row.provider = unknown.id().provider.clone();
+        row.resource_type = unknown.id().resource_type.clone();
+        row.identity = id.identity().clone();
         row.current = CurrentInstance::CreateOutcomeUnknown {
             unknown: unknown.clone(),
         };
@@ -3215,6 +3286,8 @@ impl ResourceState {
             DesiredAuthoringBasis::DesiredRead,
             comparison,
         );
+        row.directives.provider_instance = unknown.id().provider_instance.clone();
+        row.prefixes = unknown.prefixes().clone();
         row
     }
 
@@ -3486,6 +3559,9 @@ impl ResourceState {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod provider_instance_prefix_tests;
 
 /// State-load wrapper retaining immutable core authority, including a
 /// backend-confirmed absence. Its fields and raw constructors are private.

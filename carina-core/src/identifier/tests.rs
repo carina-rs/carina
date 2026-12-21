@@ -2969,7 +2969,7 @@ fn test_reconcile_prefixed_names_reuses_state_name_when_prefix_matches() {
     );
 
     let mut resources = vec![resource];
-    reconcile_prefixed_names(&mut resources, &|_provider, _resource_type, _name| {
+    let state = {
         let row: crate::state_document::DecodedResourceState =
             serde_json::from_value(serde_json::json!({
                 "provider": "awscc",
@@ -2984,8 +2984,9 @@ fn test_reconcile_prefixed_names_reuses_state_name_when_prefix_matches() {
                 },
             }))
             .unwrap();
-        row.prefix_state_info(None)
-    });
+        PrefixReconciliation::from_state_rows([row], std::iter::empty())
+    };
+    reconcile_prefixed_names(&mut resources, &state);
 
     // Matching prefix provenance fixes the pending name to the existing value.
     crate::assert_differ_eq!(
@@ -3010,7 +3011,7 @@ fn test_reconcile_prefixed_names_keeps_pending_when_prefix_changes() {
     );
 
     let mut resources = vec![resource];
-    reconcile_prefixed_names(&mut resources, &|_provider, _resource_type, _name| {
+    let state = {
         let row: crate::state_document::DecodedResourceState =
             serde_json::from_value(serde_json::json!({
                 "provider": "awscc",
@@ -3025,8 +3026,9 @@ fn test_reconcile_prefixed_names_keeps_pending_when_prefix_changes() {
                 },
             }))
             .unwrap();
-        row.prefix_state_info(None)
-    });
+        PrefixReconciliation::from_state_rows([row], std::iter::empty())
+    };
+    reconcile_prefixed_names(&mut resources, &state);
 
     // The pending creation intent survives reconciliation.
     assert!(matches!(resources[0].get_attr("bucket_name"),
@@ -3084,9 +3086,8 @@ fn test_reconcile_prefixed_names_issued_names() {
             .to_snapshot()
         });
         let mut resources = vec![resource];
-        reconcile_prefixed_names(&mut resources, &|_, _, _| {
-            row.prefix_state_info(current.as_ref())
-        });
+        let state = PrefixReconciliation::from_state_rows([row], current.iter());
+        reconcile_prefixed_names(&mut resources, &state);
         if let Some(expected) = expected {
             crate::assert_differ_eq!(
                 resources[0].get_attr("name"),
@@ -3144,7 +3145,7 @@ fn test_reconcile_prefixed_names_keeps_pending_when_no_state() {
     );
 
     let mut resources = vec![resource];
-    reconcile_prefixed_names(&mut resources, &|_provider, _resource_type, _name| None);
+    reconcile_prefixed_names(&mut resources, &PrefixReconciliation::default());
 
     // The pending creation intent survives reconciliation.
     assert!(matches!(resources[0].get_attr("bucket_name"),
