@@ -4054,17 +4054,6 @@ impl<W> Serialize for InFlightCreate<W> {
 pub(crate) struct StateRowInFlightCreate(InFlightCreate);
 
 impl StateRowInFlightCreate {
-    pub(crate) fn bind(
-        id: &crate::resource::ResolvedResourceId,
-        mut pending: InFlightCreate,
-    ) -> Self {
-        pending.id = id.as_inner().clone();
-        if let PendingRecord::Fresh(fresh) = &mut pending.pending {
-            fresh.id = id.as_inner().clone();
-        }
-        Self(pending)
-    }
-
     pub(crate) fn into_inner(self) -> InFlightCreate {
         self.0
     }
@@ -4075,14 +4064,6 @@ impl StateRowInFlightCreate {
 pub(crate) struct StateRowUnknownCreateOutcome(UnknownCreateOutcome);
 
 impl StateRowUnknownCreateOutcome {
-    pub(crate) fn bind(
-        id: &crate::resource::ResolvedResourceId,
-        mut unknown: UnknownCreateOutcome,
-    ) -> Self {
-        unknown.id = id.as_inner().clone();
-        Self(unknown)
-    }
-
     pub(crate) fn into_inner(self) -> UnknownCreateOutcome {
         self.0
     }
@@ -5383,12 +5364,12 @@ impl DeleteAttempt {
 /// let attempt = CreateAttempt::for_test(ResourceId::with_provider_identity("p", "t", "n", None));
 /// ```
 ///
-/// Callers cannot supply names when constructing an attempt:
+/// The issued names captured by an attempt cannot be substituted:
 ///
-/// ```compile_fail,E0599
-/// use carina_core::{provider::{CreateAttempt, IssuedNames}, resource::ResourceId};
-/// fn forge(id: ResourceId, names: IssuedNames) {
-///     let _ = CreateAttempt::from_prepared_request(id, names, todo!());
+/// ```compile_fail,E0616
+/// use carina_core::provider::{CreateAttempt, IssuedNames};
+/// fn forge(attempt: &mut CreateAttempt) {
+///     attempt.issued_names = IssuedNames::NotRecorded;
 /// }
 /// ```
 #[derive(Debug)]

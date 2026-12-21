@@ -99,10 +99,11 @@ pub use heartbeat::{HeartbeatGuard, LockHeartbeat, LockLost, LockedStateWriter};
 pub use lock::{HeldLock, LockInfo};
 pub use state::{
     CreateRowResources, CurrentInstance, DeposedAttributes, DeposedInstance, DeposedKey,
-    ImportTargetDisposition, InFlightResource, LoadedOrphans, NameOverride, NotOutcomeUnknown,
-    NotOutcomeUnknownKind, ObservationStateAuthority, ObservedStateFile, OutcomeUnknownRow,
-    PublishedExports, ResourceState, ResourceStateEncodingError, ResourceStateWrite, RowBasis,
-    StateFile, UnknownCreateResource, load_state, load_state_bytes,
+    DuplicateCreateResource, ImportTargetDisposition, InFlightResource, LoadedOrphans,
+    NameOverride, NotOutcomeUnknown, NotOutcomeUnknownKind, ObservationStateAuthority,
+    ObservedStateFile, OutcomeUnknownRow, PrefixReconciliationError, PublishedExports,
+    ResourceState, ResourceStateEncodingError, ResourceStateWrite, RowBasis, StateFile,
+    UnknownCreateResource, load_state, load_state_bytes,
 };
 
 #[cfg(any(test, feature = "test-utils"))]

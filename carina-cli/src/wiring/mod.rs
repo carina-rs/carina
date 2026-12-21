@@ -2949,7 +2949,7 @@ where
                 state
                     .resources_by_type(provider, resource_type)
                     .into_iter()
-                    .map(|resource| resource.identity.to_string())
+                    .map(|resource| resource.identity().to_string())
                     .collect()
             },
             &state_blocks.claims,
@@ -3009,7 +3009,7 @@ impl ValidatedConfig<ExpandedInferredFile> {
                     state
                         .resources_by_type(provider, resource_type)
                         .into_iter()
-                        .map(|resource| resource.identity.to_string())
+                        .map(|resource| resource.identity().to_string())
                         .collect()
                 },
                 &state_blocks.claims,
@@ -4274,10 +4274,7 @@ impl AnonymousReconciliationStateView {
             .map(|(from, to)| (from.as_inner().clone(), to.clone()))
             .collect::<HashMap<_, _>>();
         for state_resource in state_file.resources() {
-            let state_row_id = resolved_state_row_id(
-                state_resource,
-                state_resource.directives.provider_instance.clone(),
-            );
+            let state_row_id = state_resource.id();
             let projected_target = moved_targets.get(state_row_id.as_inner());
             let projected_id = projected_target
                 .cloned()
@@ -6137,12 +6134,12 @@ impl<'state> ProjectedStateRead<'state> {
             .resources()
             .iter()
             .map(|row| {
-                let source = resolved_state_row_id(row, row.directives.provider_instance.clone());
+                let source = row.id();
                 let id = self
                     .target_by_source
                     .get(source.as_inner())
                     .map_or_else(|| source.into_inner(), |target| target.as_inner().clone());
-                (id, row.directives.clone())
+                (id, row.directives().clone())
             })
             .collect()
     }
@@ -6670,10 +6667,7 @@ impl<'state> DetectedDeferredForExpansionPrelude<'state> {
                 if let Some(row) =
                     state_file.find_resource_by_state_block_address(&addresses.from())
                 {
-                    explicit_origins.insert(
-                        resolved_state_row_id(row, row.directives.provider_instance.clone())
-                            .into_inner(),
-                    );
+                    explicit_origins.insert(row.id().into_inner());
                 }
             }
         }
@@ -9175,9 +9169,9 @@ fn resolved_state_row_id(
     provider_instance: Option<String>,
 ) -> ResolvedResourceId {
     ResolvedResourceId::with_provider_identity(
-        row.provider.clone(),
-        row.resource_type.clone(),
-        row.identity.clone(),
+        row.provider().to_owned(),
+        row.resource_type().to_owned(),
+        row.identity().clone(),
         provider_instance,
     )
 }
@@ -9203,7 +9197,7 @@ fn resolve_explicit_moved_blocks(
         let resolved_from = state_file.as_ref().and_then(|state| {
             state
                 .find_resource_by_state_block_address(&from)
-                .map(|row| resolved_state_row_id(row, row.directives.provider_instance.clone()))
+                .map(|row| row.id())
         });
         let Some(resolved_from) = resolved_from else {
             let to_exists = state_file

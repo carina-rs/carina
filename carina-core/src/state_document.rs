@@ -52,9 +52,16 @@ pub struct DecodedStateDocument {
     pub serial: u64,
     pub lineage: String,
     pub carina_version: String,
-    pub resources: Vec<DecodedResourceState>,
+    pub(crate) resources: Vec<DecodedResourceState>,
     pub exports: HashMap<String, PersistedExportValue>,
     pub wire_order: std::sync::Arc<crate::json_field_order::JsonFieldOrder>,
+}
+
+impl DecodedStateDocument {
+    /// Rows minted by the complete document decoder.
+    pub fn resources(&self) -> &[DecodedResourceState] {
+        &self.resources
+    }
 }
 
 #[derive(Deserialize)]
@@ -228,11 +235,32 @@ pub enum CurrentInstance {
     },
 }
 
-/// Project a row's typed address, stored current payload, and destroy metadata
-/// into planner state. The containing row supplies the complete provider route,
-/// matching complete-row decoding even when an in-memory payload has an older
-/// address. The caller must pass the row's own address: this function cannot
-/// check that `id` belongs to the row that stored `stored` (carina#4519).
+impl CurrentInstance {
+    /// Rebind the current payload and return the address it actually owns.
+    /// An in-flight create retains its issuing provider instance.
+    pub fn rebind_for_move(&mut self, to: &ResolvedResourceId) -> ResolvedResourceId {
+        match self {
+            Self::CreateInFlight { pending } => {
+                *pending = pending
+                    .clone()
+                    .rebind_for_move(crate::parser::StateBlockAddress {
+                        provider: to.provider.clone(),
+                        resource_type: to.resource_type.clone(),
+                        name: to.identity().clone(),
+                    });
+                ResolvedResourceId::new(pending.id().clone())
+            }
+            Self::CreateOutcomeUnknown { unknown } => {
+                unknown.rebind_for_move(to.as_inner().clone());
+                ResolvedResourceId::new(unknown.id().clone())
+            }
+            Self::None | Self::Applied { .. } | Self::MissingIdentifier { .. } => to.clone(),
+        }
+    }
+}
+
+/// Project stored current values. Create records retain their own address;
+/// the supplied row address is used only for non-create snapshots.
 pub fn current_from_state_row(
     id: &ResolvedResourceId,
     stored: &CurrentInstance,
@@ -251,14 +279,10 @@ pub fn current_from_state_row(
             partial_read,
         ),
         CurrentInstance::CreateInFlight { pending } => {
-            return Current::create_in_flight(
-                StateRowInFlightCreate::bind(id, pending.clone()).into_inner(),
-            );
+            return Current::create_in_flight(pending.clone());
         }
         CurrentInstance::CreateOutcomeUnknown { unknown } => {
-            return Current::create_outcome_unknown(
-                StateRowUnknownCreateOutcome::bind(id, unknown.clone()).into_inner(),
-            );
+            return Current::create_outcome_unknown(unknown.clone());
         }
         CurrentInstance::MissingIdentifier {
             attributes,
@@ -324,25 +348,67 @@ enum EncodedCurrentInstance {
 ///     row.current = current;
 /// }
 /// ```
+/// The row address is immutable outside its owner.
+///
+/// ```compile_fail,E0616
+/// use carina_core::state_document::DecodedResourceState;
+/// fn read(row: &mut DecodedResourceState) { let _ = &row.provider; }
+/// ```
+///
+/// ```compile_fail,E0616
+/// use carina_core::state_document::DecodedResourceState;
+/// fn replace(row: &mut DecodedResourceState) { row.provider = Default::default(); }
+/// ```
+///
+/// ```compile_fail,E0616
+/// use carina_core::state_document::DecodedResourceState;
+/// fn read(row: &mut DecodedResourceState) { let _ = &row.resource_type; }
+/// ```
+///
+/// ```compile_fail,E0616
+/// use carina_core::state_document::DecodedResourceState;
+/// fn replace(row: &mut DecodedResourceState) { row.resource_type = Default::default(); }
+/// ```
+///
+/// ```compile_fail,E0616
+/// use carina_core::state_document::DecodedResourceState;
+/// fn read(row: &mut DecodedResourceState) { let _ = &row.identity; }
+/// ```
+///
+/// ```compile_fail,E0616
+/// use carina_core::state_document::DecodedResourceState;
+/// fn replace(row: &mut DecodedResourceState) { row.identity = "other".into(); }
+/// ```
+///
+/// ```compile_fail,E0616
+/// use carina_core::state_document::DecodedResourceState;
+/// fn read(row: &mut DecodedResourceState) { let _ = &row.directives; }
+/// ```
+///
+/// ```compile_fail,E0616
+/// use carina_core::state_document::DecodedResourceState;
+/// fn replace(row: &mut DecodedResourceState) { row.directives = Default::default(); }
+/// ```
+///
 #[derive(Debug, Clone)]
 pub struct DecodedResourceState {
     /// Resource type (e.g., "s3.Bucket", "ec2.Vpc")
-    pub resource_type: String,
+    resource_type: String,
     /// Resource identity (from the DSL resource address identity)
-    pub identity: ResourceIdentity,
+    identity: ResourceIdentity,
     /// Provider name (e.g., "aws")
-    pub provider: String,
+    provider: String,
     /// The current resource instance, if any.
-    pub(crate) current: CurrentInstance,
+    current: CurrentInstance,
     /// Old replacement generations that still need a successful Delete.
     pub deposed: Vec<DecodedDeposedInstance>,
     /// Legacy flag carried forward for state-file compatibility.
     /// Carina no longer sets it, and destroy does not honour it.
     pub protected: bool,
     /// Carina-side directives persisted from the DSL `directives` block.
-    pub directives: PersistedDirectives,
+    directives: PersistedDirectives,
     /// Attribute prefixes used to generate names (e.g., {"bucket_name": "my-app-"})
-    pub(crate) prefixes: std::collections::BTreeMap<String, String>,
+    prefixes: std::collections::BTreeMap<String, String>,
     /// Compatibility records left by automatic naming in earlier versions.
     /// Retained until configuration admission authorizes their cleanup.
     pub name_overrides: HashMap<String, NameOverride>,
@@ -360,6 +426,32 @@ pub struct DecodedResourceState {
 }
 
 impl DecodedResourceState {
+    pub fn provider(&self) -> &str {
+        &self.provider
+    }
+    pub fn resource_type(&self) -> &str {
+        &self.resource_type
+    }
+    pub fn identity(&self) -> &ResourceIdentity {
+        &self.identity
+    }
+    pub fn directives(&self) -> &PersistedDirectives {
+        &self.directives
+    }
+    pub fn provider_instance(&self) -> Option<&str> {
+        self.directives.provider_instance.as_deref()
+    }
+
+    /// The complete address decoded together with this row's current instance.
+    pub fn id(&self) -> ResolvedResourceId {
+        ResolvedResourceId::with_provider_identity(
+            self.provider.clone(),
+            self.resource_type.clone(),
+            self.identity.clone(),
+            self.directives.provider_instance.clone(),
+        )
+    }
+
     /// Borrow the current instance decoded together with this row's prefixes.
     pub fn current(&self) -> &CurrentInstance {
         &self.current
@@ -373,7 +465,7 @@ impl DecodedResourceState {
     /// Read prefixes, persisted values, and issued names from this complete row.
     /// Refreshed values and their pending re-read marker take precedence over
     /// persisted values; the overlay cannot replace prefixes or issued names.
-    pub fn prefix_state_info(
+    pub(crate) fn prefix_state_info(
         &self,
         current: Option<&crate::resource::SnapshotState>,
     ) -> Option<crate::identifier::PrefixStateInfo> {
@@ -788,6 +880,44 @@ pub(crate) fn decode_state_document(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn issued_names_current_projection_keeps_record_address() {
+        for kind in ["create_in_flight", "create_outcome_unknown"] {
+            let mut current =
+                serde_json::json!({"kind": kind, "started_at": "2026-10-23T08:00:00Z"});
+            if kind == "create_in_flight" {
+                current["envelope"] = serde_json::json!({"token": "pending", "write_only": {}, "secrets": {},
+                    "issued_names": {"name": "issued-second"}});
+            } else {
+                current["issued_names"] = serde_json::json!({"name": "issued-second"});
+            }
+            let row: DecodedResourceState = serde_json::from_value(serde_json::json!({
+                "provider": "mock", "resource_type": "test.resource", "identity": "owner",
+                "directives": {"provider_instance": "second"},
+                "prefixes": {"name": "issued-"}, "current": current,
+            }))
+            .unwrap();
+            let unrelated = ResolvedResourceId::with_provider_identity(
+                "other",
+                "other.Resource",
+                "unrelated",
+                Some("wrong".into()),
+            );
+            let projected =
+                current_from_state_row(&unrelated, row.current(), &row.dependency_bindings);
+            assert_eq!(projected.id(), row.id().as_inner());
+            let names = match projected {
+                Current::CreateInFlight(pending) => pending.issued_names().clone(),
+                Current::CreateOutcomeUnknown(unknown) => unknown.issued_names().clone(),
+                _ => panic!("create lifecycle must be retained"),
+            };
+            assert_eq!(
+                serde_json::to_value(names).unwrap(),
+                serde_json::json!({"name": "issued-second"})
+            );
+        }
+    }
 
     #[test]
     fn v24_is_rejected_before_exports_and_row_decoding() {

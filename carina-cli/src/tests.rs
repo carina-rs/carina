@@ -3566,7 +3566,7 @@ fn import_effect_preserves_resource_metadata_in_state() {
 
     // Metadata must survive the import
     assert!(
-        saved_resource.directives.force_delete,
+        saved_resource.directives().force_delete,
         "directives.force_delete should be preserved after import"
     );
     assert_eq!(

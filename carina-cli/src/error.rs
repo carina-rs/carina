@@ -1147,7 +1147,10 @@ pub enum AppError {
 
     /// A complete state row could not supply a prefix reconciliation view.
     #[error(transparent)]
-    PrefixReconciliation(#[from] carina_state::ResourceStateEncodingError),
+    PrefixReconciliation(#[from] carina_state::PrefixReconciliationError),
+
+    #[error(transparent)]
+    DuplicateCreateResource(#[from] carina_state::DuplicateCreateResource),
 
     /// A recorded state-only directive target no longer exists in the
     /// resolved desired-resource set supplied to writeback.
@@ -1777,6 +1780,7 @@ fn parse_failures_for_display(error: &AppError) -> Option<Vec<&carina_core::pars
         | AppError::StateForget(_)
         | AppError::LockedStateReload(_)
         | AppError::ResourceStateEncoding(_)
+        | AppError::DuplicateCreateResource(_)
         | AppError::PrefixReconciliation(_)
         | AppError::PersistedDirectiveTargetMissingFromDesired { .. }
         | AppError::PersistedDirectiveTargetMissingFromLockedState { .. }
@@ -1937,6 +1941,33 @@ impl From<carina_core::upstream_exports::UpstreamSourceLoadError> for AppError {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn issued_names_prefix_reconciliation_error_keeps_row_context_and_source_chain() {
+        let id = ResourceId::with_provider_identity(
+            "mock",
+            "test.Resource",
+            "broken",
+            Some("west".into()),
+        );
+        let source = serde_json::from_str::<serde_json::Value>("{").unwrap_err();
+        let terminal = source.to_string();
+        let error = AppError::PrefixReconciliation(carina_state::PrefixReconciliationError {
+            resource_id: Box::new(id.clone()),
+            source: carina_state::ResourceStateEncodingError::StateRowProjection(source),
+        });
+        assert!(std::error::Error::source(&error).is_some());
+        let rendered = format_error_with_source_chain(&error);
+        assert!(rendered.contains(&id.to_string()), "{rendered}");
+        assert_eq!(rendered.matches(&terminal).count(), 1, "{rendered}");
+        assert_eq!(
+            rendered
+                .matches("could not project the complete state row")
+                .count(),
+            1,
+            "{rendered}"
+        );
+    }
+
     use super::*;
     use crate::provider_text_fixtures::BindProviderText;
     use carina_core::provider::HostError as ProviderError;

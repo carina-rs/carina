@@ -324,13 +324,6 @@ impl PlanError {
     ///     let _ = PlanError::create_outcome_unknown(id, IssuedNames::NotRecorded);
     /// }
     /// ```
-    ///
-    /// ```compile_fail,E0599
-    /// use carina_core::{plan::PlanError, provider::UnknownCreateOutcome, resource::ResourceId};
-    /// fn substitute_address(id: ResourceId, unknown: &UnknownCreateOutcome) {
-    ///     let _ = PlanError::create_outcome_unknown_at(id, unknown);
-    /// }
-    /// ```
     pub fn create_outcome_unknown(unknown: &UnknownCreateOutcome) -> Self {
         let resource_id = unknown.id().clone();
         Self::new(

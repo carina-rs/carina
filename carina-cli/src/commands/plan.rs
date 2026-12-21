@@ -2108,12 +2108,7 @@ impl DecodedPlanFile {
 
         if let Some(state_file) = state_file {
             for row in state_file.resources() {
-                let locked_id = ResourceId::with_provider_identity(
-                    row.provider.clone(),
-                    row.resource_type.clone(),
-                    row.identity.clone(),
-                    row.directives.provider_instance.clone(),
-                );
+                let locked_id = row.id().into_inner();
                 // Removed rows have no saved refresh snapshot or continuation
                 // marker. Their recorded state-only effect needs neither.
                 if planned_removals.contains(&locked_id) {
@@ -2122,12 +2117,6 @@ impl DecodedPlanFile {
                 let row_in_flight = match row.current() {
                     carina_state::CurrentInstance::CreateInFlight { pending: _pending } => true,
                     carina_state::CurrentInstance::CreateOutcomeUnknown { unknown } => {
-                        if &locked_id != unknown.id() {
-                            return Err(LockedStateReloadError::Config(format!(
-                                "locked state row {locked_id} contains an outcome-unknown create for {}; cannot pair recovery names with a different address",
-                                unknown.id(),
-                            )));
-                        }
                         if planned_unknown_origins.get(&locked_id) != Some(unknown.started_at()) {
                             return Err(carina_core::plan::PlanError::create_outcome_unknown(
                                 unknown,
@@ -4572,6 +4561,7 @@ mod managed_current_serde_tests {
 
         let row = ResourceState::from_unknown_create_outcome(
             carina_state::CreateRowResources::new([&resource])
+                .unwrap()
                 .outcome_unknown(&unknown)
                 .unwrap(),
             None,
@@ -4703,6 +4693,7 @@ mod managed_current_serde_tests {
         );
         let row = ResourceState::from_in_flight(
             carina_state::CreateRowResources::new([&resource])
+                .unwrap()
                 .in_flight(&pending)
                 .unwrap(),
             None,
@@ -4759,6 +4750,7 @@ mod managed_current_serde_tests {
         );
         let row = ResourceState::from_in_flight(
             carina_state::CreateRowResources::new([&unexpected_resource])
+                .unwrap()
                 .in_flight(&pending)
                 .unwrap(),
             None,
@@ -4801,6 +4793,7 @@ mod managed_current_serde_tests {
         );
         let row = ResourceState::from_in_flight(
             carina_state::CreateRowResources::new([&source_resource])
+                .unwrap()
                 .in_flight(&pending)
                 .unwrap(),
             None,
@@ -4866,6 +4859,7 @@ mod managed_current_serde_tests {
         let started_at = unknown.started_at().clone();
         let row = ResourceState::from_unknown_create_outcome(
             carina_state::CreateRowResources::new([&source_resource])
+                .unwrap()
                 .outcome_unknown(&unknown)
                 .unwrap(),
             None,
@@ -5087,10 +5081,10 @@ fn build_plan_file_contents<E>(
             .map(|resource| {
                 (
                     (
-                        resource.provider.as_str(),
-                        resource.resource_type.as_str(),
-                        resource.identity.as_str(),
-                        resource.directives.provider_instance.as_deref(),
+                        resource.provider(),
+                        resource.resource_type(),
+                        resource.identity().as_str(),
+                        resource.directives().provider_instance.as_deref(),
                     ),
                     resource,
                 )

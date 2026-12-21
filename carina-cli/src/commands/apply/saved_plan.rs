@@ -553,19 +553,19 @@ pub(super) struct ExpansionPriorStates {
 fn saved_orphan_from_current(current: Current, row: &ResourceState) -> Orphan {
     let mut orphan = match current {
         Current::Absent(state) => {
-            Orphan::absent(state, row.binding.clone(), row.directives.clone())
+            Orphan::absent(state, row.binding.clone(), row.directives().clone())
         }
         Current::Present(present) => {
-            Orphan::present(present, row.binding.clone(), row.directives.clone())
+            Orphan::present(present, row.binding.clone(), row.directives().clone())
         }
         Current::CreateInFlight(pending) => {
-            Orphan::create_in_flight(pending, row.binding.clone(), row.directives.clone())
+            Orphan::create_in_flight(pending, row.binding.clone(), row.directives().clone())
         }
         Current::CreateOutcomeUnknown(unknown) => {
-            Orphan::create_outcome_unknown(unknown, row.binding.clone(), row.directives.clone())
+            Orphan::create_outcome_unknown(unknown, row.binding.clone(), row.directives().clone())
         }
         Current::MissingIdentifier(state) => {
-            Orphan::missing_identifier(state, row.binding.clone(), row.directives.clone())
+            Orphan::missing_identifier(state, row.binding.clone(), row.directives().clone())
         }
     };
     orphan.set_dependency_bindings(row.dependency_bindings.clone());
@@ -832,10 +832,10 @@ impl SchemaCheckedPendingPlanFile {
                             to: Box::new(ResolvedResourceId::new(id.clone())),
                         })?;
                     let key = ResolvedResourceId::with_provider_identity(
-                        row.provider.clone(),
-                        row.resource_type.clone(),
-                        row.identity.clone(),
-                        row.directives.provider_instance.clone(),
+                        row.provider().to_owned(),
+                        row.resource_type().to_owned(),
+                        row.identity().clone(),
+                        row.directives().provider_instance.clone(),
                     );
                     orphans.insert(key, saved_orphan_from_current(current, row));
                 } else {
@@ -1855,7 +1855,7 @@ mod tests {
             "resource-id",
         )
         .expect("fixture identifier is non-empty");
-        source_row.directives.provider_instance = from.provider_instance.clone();
+        source_row = source_row.with_provider_instance_for_test(from.provider_instance.clone());
         let mut locked_state = StateFile::new();
         locked_state
             .upsert_resource(source_row)

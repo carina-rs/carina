@@ -136,7 +136,7 @@ use carina_core::schema::{
 use indexmap::IndexMap;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-fn mismatched_create_orphan_state(kind: &str) -> (StateFile, ResolvedResourceId, Current) {
+fn moved_create_orphan_state(kind: &str) -> (StateFile, ResolvedResourceId, Current) {
     let mut current = serde_json::json!({
         "kind": kind,
         "started_at": "2026-10-23T08:00:00Z"
@@ -157,15 +157,13 @@ fn mismatched_create_orphan_state(kind: &str) -> (StateFile, ResolvedResourceId,
         "directives": {"provider_instance": "payload-route"}
     }))
     .unwrap();
-    // In-memory rows can retain a continuation from a different address.
-    row.identity = ResourceIdentity::try_from("row-address".to_owned()).unwrap();
-    row.directives.provider_instance = Some("row-route".to_owned());
     let id = ResolvedResourceId::with_provider_identity(
-        row.provider.clone(),
-        row.resource_type.clone(),
-        row.identity.clone(),
-        row.directives.provider_instance.clone(),
+        "mock",
+        "test.Resource",
+        "row-address",
+        Some("payload-route".to_owned()),
     );
+    row.rebind_for_move(&id);
     let decoded: ResourceState =
         serde_json::from_value(serde_json::to_value(&row).unwrap()).unwrap();
     let expected = match decoded.current() {
@@ -180,16 +178,16 @@ fn mismatched_create_orphan_state(kind: &str) -> (StateFile, ResolvedResourceId,
         CurrentInstance::CreateOutcomeUnknown { unknown } => unknown.id(),
         _ => panic!("expected in-memory create continuation"),
     };
-    assert_ne!(payload_id, id.as_inner());
+    assert_eq!(payload_id, id.as_inner());
     let mut state = StateFile::new();
     state.upsert_resource(row).unwrap();
     (state, id, expected)
 }
 
 #[test]
-fn issue_4491_cached_orphans_rebind_in_memory_create_payload_to_row_address() {
+fn issue_4491_cached_orphans_preserve_moved_create_row_address() {
     for kind in ["create_in_flight", "create_outcome_unknown"] {
-        let (state, id, expected) = mismatched_create_orphan_state(kind);
+        let (state, id, expected) = moved_create_orphan_state(kind);
         let orphans = state.build_orphans(&HashSet::new());
         let entries: Vec<_> = orphans.iter().collect();
         assert_eq!(entries.len(), 1);
@@ -199,10 +197,10 @@ fn issue_4491_cached_orphans_rebind_in_memory_create_payload_to_row_address() {
 }
 
 #[test]
-fn issue_4491_prepared_orphans_rebind_in_memory_create_payload_to_row_address() {
+fn issue_4491_prepared_orphans_preserve_moved_create_row_address() {
     use crate::{PreparedRows, ResolvedRemovedClaims};
     for kind in ["create_in_flight", "create_outcome_unknown"] {
-        let (state, id, expected) = mismatched_create_orphan_state(kind);
+        let (state, id, expected) = moved_create_orphan_state(kind);
         let prepared = PreparedRows::from_state(
             Some(&state),
             &ResolvedRemovedClaims::resolve(&[], Some(&state)),
@@ -311,7 +309,7 @@ fn destroy_refresh_projection_uses_the_stored_route_observation() {
     };
     let mut row =
         ResourceState::try_applied("test.Bucket", "stored", "mock", "persisted-id").unwrap();
-    row.directives.provider_instance = id.provider_instance.clone();
+    row = row.with_provider_instance_for_test(id.provider_instance.clone());
     let mut state = StateFile::new();
     state.upsert_resource(row).unwrap();
     let before = serde_json::to_value(&state).unwrap();
@@ -344,7 +342,7 @@ fn destroy_refresh_projection_rejects_an_observation_from_another_instance() {
 
     let mut row =
         ResourceState::try_applied("test.Bucket", "stored", "mock", "persisted-east").unwrap();
-    row.directives.provider_instance = Some("east".into());
+    row = row.with_provider_instance_for_test(Some("east".into()));
     let mut state = StateFile::new();
     state.upsert_resource(row).unwrap();
     let before = serde_json::to_value(&state).unwrap();
@@ -804,13 +802,13 @@ fn create_outcome_unknown_row_retains_recorded_issued_names() {
         let resolved = resolved(&resource);
         let row = ResourceState::from_unknown_create_outcome(
             crate::CreateRowResources::new([&resolved])
+                .unwrap()
                 .outcome_unknown(&unknown)
                 .unwrap(),
             Some(&state.resources()[0]),
             None,
             &exact_comparison_context(),
         );
-        assert!(row.prefix_state_info(None).unwrap().is_none());
         let current = serde_json::to_value(row.current()).unwrap();
         assert_eq!(current, document["resources"][0]["current"]);
         let encoded = serde_json::to_value(&state).unwrap();
@@ -1947,7 +1945,7 @@ fn upsert_resource_drops_deposed_generation_matching_current_identifier() {
     let mut incoming = ResourceState::try_applied("ec2.Vpc", "main", "aws", "vpc-reused")
         .expect("fixture identifier is non-empty")
         .with_attribute("cidr_block", serde_json::json!("10.2.0.0/16"));
-    incoming.directives.provider_instance = Some("west".to_string());
+    incoming = incoming.with_provider_instance_for_test(Some("west".to_string()));
     state
         .upsert_resource(incoming)
         .expect("test state setup must be valid");
@@ -1988,7 +1986,7 @@ fn upsert_resource_keeps_deposed_generation_with_same_identifier_on_other_provid
     let mut incoming = ResourceState::try_applied("ec2.Vpc", "main", "aws", "vpc-reused")
         .expect("fixture identifier is non-empty")
         .with_attribute("cidr_block", serde_json::json!("10.2.0.0/16"));
-    incoming.directives.provider_instance = Some("east".to_string());
+    incoming = incoming.with_provider_instance_for_test(Some("east".to_string()));
     state
         .upsert_resource(incoming)
         .expect("test state setup must be valid");
@@ -2034,7 +2032,7 @@ fn remove_resource_clears_current_instance_and_keeps_deposed_generations() {
         .with_attribute("cidr_block", serde_json::json!("10.1.0.0/16"));
     resource.protected = true;
     resource.directives.create_before_destroy = true;
-    resource.directives.provider_instance = Some("west".to_string());
+    resource = resource.with_provider_instance_for_test(Some("west".to_string()));
     resource = resource
         .into_writable()
         .unwrap()
@@ -4599,7 +4597,7 @@ fn state_block_address_lookup_ignores_provider_instance() {
 
     let mut state = StateFile::new();
     let mut resource = ResourceState::new("test.Resource", "target", "mock");
-    resource.directives.provider_instance = Some("secondary".to_string());
+    resource = resource.with_provider_instance_for_test(Some("secondary".to_string()));
     state
         .upsert_resource(resource)
         .expect("test state setup must be valid");
@@ -4623,7 +4621,7 @@ fn state_block_address_lookup_ignores_provider_instance() {
 fn directive_only_update_requires_the_exact_provider_route() {
     let mut state = StateFile::new();
     let mut resource = ResourceState::new("test.Resource", "target", "mock");
-    resource.directives.provider_instance = Some("secondary".to_string());
+    resource = resource.with_provider_instance_for_test(Some("secondary".to_string()));
     state
         .upsert_resource(resource)
         .expect("test state setup must be valid");
@@ -5366,7 +5364,10 @@ fn state_json_cannot_persist_ignore_changes_paths() {
     assert_eq!(runtime.ignore_changes.len(), 1);
 
     let mut row = ResourceState::new("test.Widget", "example", "mock");
-    row.directives = PersistedDirectives::from_resolved(&runtime, Default::default());
+    row.update_directives(PersistedDirectives::from_resolved(
+        &runtime,
+        Default::default(),
+    ));
     let encoded = serde_json::to_string(&row).expect("state row serializes");
 
     assert!(row.directives.explicitly_prevents_destroy());
@@ -8863,6 +8864,7 @@ async fn dropped_key_create_rows(secret: bool, nested: bool) -> [ResourceState; 
     let resource = graph.resolve_resource(transport, &schemas).unwrap();
     let in_flight = ResourceState::from_in_flight(
         crate::CreateRowResources::new([&resource])
+            .unwrap()
             .in_flight(&pending)
             .unwrap(),
         None,
@@ -9039,9 +9041,17 @@ fn in_flight_create_records_only_prepared_sent_prefix_names() {
         unpersisted.current = CurrentInstance::CreateInFlight {
             pending: pending.clone(),
         };
+        let mut selector = Resource::from_id(unpersisted.id().into_inner());
+        selector.prefixes.insert("name".into(), "select-".into());
+        let projected = StateFile::from_unchecked_resources_for_test(vec![unpersisted]);
+        let error = match projected.prefix_reconciliation([&selector], std::iter::empty()) {
+            Ok(_) => panic!("a fresh continuation cannot be projected before writeback"),
+            Err(error) => error,
+        };
+        assert_eq!(error.resource_id.as_ref(), &selector.id);
         assert!(matches!(
-            unpersisted.prefix_state_info(None),
-            Err(ResourceStateEncodingError::StateRowProjection(_))
+            error.source,
+            ResourceStateEncodingError::StateRowProjection(_)
         ));
 
         // The row's current desired values cannot replace what the prepared
@@ -9061,6 +9071,7 @@ fn in_flight_create_records_only_prepared_sent_prefix_names() {
             resource.prefixes = prefixes;
             let row = ResourceState::from_in_flight(
                 crate::CreateRowResources::new([&resolved(&resource)])
+                    .unwrap()
                     .in_flight(&pending)
                     .unwrap(),
                 None,
@@ -9168,6 +9179,7 @@ fn in_flight_create_explicit_matches_applied_after_request_canonicalization() {
     let resource = resolved(&resource);
     let in_flight = ResourceState::from_in_flight(
         crate::CreateRowResources::new([&resource])
+            .unwrap()
             .in_flight(&pending)
             .unwrap(),
         None,
@@ -11835,7 +11847,7 @@ fn build_directives_keys_include_provider_instance() {
 
     let mut state = StateFile::new();
     let mut rs = ResourceState::new("s3.Bucket", "shared-name", "aws");
-    rs.directives.provider_instance = Some("us".to_string());
+    rs = rs.with_provider_instance_for_test(Some("us".to_string()));
     state
         .upsert_resource(rs)
         .expect("test state setup must be valid");

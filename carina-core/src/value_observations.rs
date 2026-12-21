@@ -38,23 +38,23 @@ impl ObservationState {
                 // decoding. Index the same row under that spelling without
                 // serializing or decoding its persisted values again.
                 let identity = crate::resource::ResourceIdentity::try_from(
-                    crate::utils::canonicalize_map_key_address(row.identity.as_str()),
+                    crate::utils::canonicalize_map_key_address(row.identity().as_str()),
                 )
                 .map_err(|source| {
                     crate::state_document::StateDocumentDecodeError::InvalidResourceIdentity {
                         resource_index: index,
-                        provider: row.provider.clone(),
-                        resource_type: row.resource_type.clone(),
+                        provider: row.provider().to_owned(),
+                        resource_type: row.resource_type().to_owned(),
                         identifier: None,
                         source,
                     }
                 })?;
                 Ok((
                     ResourceId::with_provider_identity(
-                        &row.provider,
-                        &row.resource_type,
+                        row.provider(),
+                        row.resource_type(),
                         identity,
-                        row.directives.provider_instance.clone(),
+                        row.directives().provider_instance.clone(),
                     ),
                     index,
                 ))
@@ -83,7 +83,7 @@ impl ObservationState {
     )> {
         use crate::state_document::CurrentInstance;
         let row = &self.document.resources[*self.rows.get(id)?];
-        match &row.current {
+        match row.current() {
             CurrentInstance::Applied {
                 attributes,
                 nested_write_only,

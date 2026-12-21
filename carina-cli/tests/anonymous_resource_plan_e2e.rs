@@ -650,9 +650,9 @@ fn assert_kept_anonymous_resource_state_block_collision(
     let initial_entry = initial_state
         .resources()
         .iter()
-        .find(|entry| entry.provider == "mock" && entry.resource_type == "test.resource")
+        .find(|entry| entry.provider() == "mock" && entry.resource_type() == "test.resource")
         .expect("alpha state entry");
-    let initial_identity = initial_entry.identity.as_str().to_string();
+    let initial_identity = initial_entry.identity().as_str().to_string();
     let initial_state_bytes =
         fs::read(scenario.project.join("carina.state.json")).expect("read initial state bytes");
     let collision = expected_collision(&initial_identity);
@@ -687,7 +687,7 @@ fn assert_kept_anonymous_resource_state_block_collision(
             && !apply_output.lines().any(|line| line.contains("Create"))
             && final_state_bytes == initial_state_bytes
             && final_state.resources().len() == 1
-            && final_state.resources()[0].identity.as_str() == initial_identity,
+            && final_state.resources()[0].identity().as_str() == initial_identity,
         "apply must reject the collision before provider mutation or state write\n\
          expected collision: {collision}\nstatus: {}\noutput:\n{apply_output}\n\
          initial state:\n{}\nfinal state:\n{}",

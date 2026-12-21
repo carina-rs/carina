@@ -12,14 +12,32 @@ pub struct CreateRowResources<'a, S> {
     by_id: HashMap<ResolvedResourceId, &'a ResolvedResource<S>>,
 }
 
+/// More than one desired resource supplied the same complete create address.
+#[derive(Debug, thiserror::Error)]
+#[error("duplicate create resource '{id}'")]
+pub struct DuplicateCreateResource {
+    pub id: Box<ResolvedResourceId>,
+}
+
 impl<'a, S> CreateRowResources<'a, S> {
-    pub fn new(resources: impl IntoIterator<Item = &'a ResolvedResource<S>>) -> Self {
-        Self {
-            by_id: resources
-                .into_iter()
-                .map(|resource| (resource.resolved_id(), resource))
-                .collect(),
+    pub fn new(
+        resources: impl IntoIterator<Item = &'a ResolvedResource<S>>,
+    ) -> Result<Self, DuplicateCreateResource> {
+        let mut by_id = HashMap::new();
+        for resource in resources {
+            let id = resource.resolved_id();
+            match by_id.entry(id) {
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    entry.insert(resource);
+                }
+                std::collections::hash_map::Entry::Occupied(entry) => {
+                    return Err(DuplicateCreateResource {
+                        id: Box::new(entry.key().clone()),
+                    });
+                }
+            }
         }
+        Ok(Self { by_id })
     }
 
     pub fn in_flight<'b>(

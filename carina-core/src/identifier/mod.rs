@@ -1942,14 +1942,6 @@ pub fn resolve_attr_prefix_findings<
 /// fn read(info: &PrefixStateInfo) { let _ = &info.issued_names; }
 /// ```
 ///
-/// Prefixes and pending names cannot be supplied separately:
-///
-/// ```compile_fail,E0599
-/// use carina_core::{identifier::PrefixStateInfo, provider::InFlightCreate};
-/// fn substitute_prefixes(pending: &InFlightCreate) {
-///     let _ = PrefixStateInfo::new(Default::default(), Default::default(), Some(pending));
-/// }
-/// ```
 #[derive(Clone)]
 pub struct PrefixStateInfo {
     /// Attribute prefixes stored in state (e.g., {"bucket_name": "my-app-"})
@@ -1967,7 +1959,7 @@ impl PrefixStateInfo {
     ) -> Option<Self> {
         use crate::state_document::CurrentInstance;
 
-        let (persisted_values, persisted_marker, issued_names) = match &row.current {
+        let (persisted_values, persisted_marker, issued_names) = match row.current() {
             CurrentInstance::Applied {
                 attributes,
                 partial_read,
@@ -2029,7 +2021,7 @@ impl PrefixStateInfo {
             }
         }
         Some(Self {
-            prefixes: row.prefixes.clone(),
+            prefixes: row.prefixes().clone(),
             attribute_values,
             issued_names,
         })
@@ -2046,15 +2038,36 @@ pub enum PrefixStateValue {
 
 /// Route-exact prefix inputs built only from complete decoded rows.
 /// Refreshed snapshots are indexed by their own complete resource IDs.
+/// Raw row construction stays inside core; public inputs must be complete decoded documents.
+///
+/// ```compile_fail,E0624
+/// use carina_core::{identifier::PrefixReconciliation, state_document::DecodedResourceState};
+/// fn bypass(row: &DecodedResourceState) {
+///     let _ = PrefixReconciliation::from_state_rows([row], std::iter::empty());
+/// }
+/// ```
 #[derive(Clone, Default)]
 pub struct PrefixReconciliation {
     by_id: HashMap<ResourceId, PrefixStateInfo>,
 }
 
 impl PrefixReconciliation {
-    pub fn from_state_rows<'a>(
-        rows: impl IntoIterator<Item = crate::state_document::DecodedResourceState>,
-        current: impl IntoIterator<Item = &'a crate::resource::SnapshotState>,
+    /// Build the view using only rows owned by complete decoded documents.
+    pub fn from_state_documents<'rows, 'current>(
+        documents: impl IntoIterator<Item = &'rows crate::state_document::DecodedStateDocument>,
+        current: impl IntoIterator<Item = &'current crate::resource::SnapshotState>,
+    ) -> Self {
+        Self::from_state_rows(
+            documents
+                .into_iter()
+                .flat_map(|document| document.resources()),
+            current,
+        )
+    }
+
+    pub(crate) fn from_state_rows<'rows, 'current>(
+        rows: impl IntoIterator<Item = &'rows crate::state_document::DecodedResourceState>,
+        current: impl IntoIterator<Item = &'current crate::resource::SnapshotState>,
     ) -> Self {
         let current: HashMap<_, _> = current
             .into_iter()
@@ -2063,12 +2076,7 @@ impl PrefixReconciliation {
         let by_id = rows
             .into_iter()
             .filter_map(|row| {
-                let id = ResourceId::with_provider_identity(
-                    row.provider.clone(),
-                    row.resource_type.clone(),
-                    row.identity.clone(),
-                    row.directives.provider_instance.clone(),
-                );
+                let id = row.id().into_inner();
                 let info = row.prefix_state_info(current.get(&id).copied())?;
                 Some((id, info))
             })

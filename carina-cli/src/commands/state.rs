@@ -169,7 +169,7 @@ fn complete_state_lookup(current: &OsStr) -> Vec<CompletionCandidate> {
 ///   carries — module-prefixed (`r.distribution`) shows up as one
 ///   candidate, just like `state list` already prints it. No splitting
 ///   on `.`; matched by `starts_with(current)`. (Top-level identities
-///   with no binding fall back to `rs.identity`.)
+///   with no binding fall back to `rs.identity()`.)
 /// - **Resource attributes**: once a resource address and `.` are present,
 ///   surface the persisted attribute names on that resource.
 fn complete_state_lookup_from(state: &StateFile, current: &str) -> Vec<CompletionCandidate> {
@@ -198,7 +198,7 @@ fn complete_state_lookup_from(state: &StateFile, current: &str) -> Vec<Completio
             .binding
             .as_ref()
             .map(|binding| binding.as_str())
-            .unwrap_or(rs.identity.as_str());
+            .unwrap_or(rs.identity().as_str());
         if display_name.starts_with(current) {
             candidates.push(CompletionCandidate::new(display_name));
         }
@@ -748,7 +748,7 @@ fn find_resource_by_query<'a>(state: &'a StateFile, name: &str) -> Option<&'a Re
             state
                 .resources()
                 .iter()
-                .find(|r| r.identity.as_str() == name)
+                .find(|r| r.identity().as_str() == name)
         })
 }
 
@@ -794,13 +794,8 @@ impl<'a> From<&'a Current> for StateCommandCurrent<'a> {
 }
 
 fn current_for_state_command(state: &StateFile, row: &ResourceState) -> Current {
-    let id = ResourceId::with_provider_identity(
-        row.provider.clone(),
-        row.resource_type.clone(),
-        row.identity.clone(),
-        row.directives.provider_instance.clone(),
-    );
-    state.build_state_for_resource(&id)
+    let id = row.id();
+    state.build_state_for_resource(id.as_inner())
 }
 
 fn create_in_flight_status(pending: &InFlightCreate) -> String {
@@ -822,8 +817,8 @@ fn format_state_list(state: &StateFile) -> Vec<String> {
             .binding
             .as_ref()
             .map(|binding| binding.as_str())
-            .unwrap_or(rs.identity.as_str());
-        let row_prefix = format!("{}.{} {}", rs.provider, rs.resource_type, display_name);
+            .unwrap_or(rs.identity().as_str());
+        let row_prefix = format!("{}.{} {}", rs.provider(), rs.resource_type(), display_name);
         let current = current_for_state_command(state, rs);
         match StateCommandCurrent::from(&current) {
             StateCommandCurrent::State {
@@ -994,7 +989,7 @@ fn format_state_lookup_json(
                 .binding
                 .as_ref()
                 .map(|binding| binding.as_str())
-                .unwrap_or(row.identity.as_str());
+                .unwrap_or(row.identity().as_str());
             return Err(AppError::Config(format!(
                 "Cannot look up attribute '{attribute}' on resource '{display_name}': {}.",
                 create_in_flight_status(pending)
@@ -1010,7 +1005,7 @@ fn format_state_lookup_json(
                     .binding
                     .as_ref()
                     .map(|binding| binding.as_str())
-                    .unwrap_or(row.identity.as_str());
+                    .unwrap_or(row.identity().as_str());
                 AppError::Config(format!(
                     "Attribute '{attribute}' not found on resource '{display_name}'."
                 ))
@@ -1028,7 +1023,7 @@ fn candidate_addresses(rs: &ResourceState) -> impl Iterator<Item = (&str, bool)>
         .as_ref()
         .map(|binding| (binding.as_str(), true))
         .into_iter()
-        .chain(std::iter::once((rs.identity.as_str(), false)))
+        .chain(std::iter::once((rs.identity().as_str(), false)))
 }
 
 /// `true` if `query` is exactly `address` or starts with `address` + '.'.
@@ -1069,7 +1064,7 @@ fn format_resource_value(
                     .binding
                     .as_ref()
                     .map(|binding| binding.as_str())
-                    .unwrap_or(rs.identity.as_str());
+                    .unwrap_or(rs.identity().as_str());
                 Err(AppError::Config(format!(
                     "Cannot look up attribute '{attr}' on resource '{display_name}': {}.",
                     create_in_flight_status(pending)
@@ -1091,7 +1086,7 @@ fn format_resource_value(
                     .binding
                     .as_ref()
                     .map(|binding| binding.as_str())
-                    .unwrap_or(rs.identity.as_str());
+                    .unwrap_or(rs.identity().as_str());
                 Err(AppError::Config(format!(
                     "Cannot look up attribute '{attr}' on resource '{display_name}': {}.",
                     create_outcome_unknown_status(unknown)
@@ -1130,7 +1125,7 @@ fn missing_attribute_error<T>(rs: &ResourceState, attr: &str) -> Result<T, AppEr
         .binding
         .as_ref()
         .map(|binding| binding.as_str())
-        .unwrap_or(rs.identity.as_str());
+        .unwrap_or(rs.identity().as_str());
     Err(AppError::Config(format!(
         "Attribute '{}' not found on resource '{}'.",
         attr, display_name
@@ -1161,10 +1156,10 @@ fn build_plan_from_state(state: &StateFile) -> carina_core::plan::SnapshotPlan {
     let mut plan = carina_core::plan::SnapshotPlan::default();
     for rs in state.resources() {
         let id = ResolvedResourceId::with_provider_identity(
-            &rs.provider,
-            &rs.resource_type,
-            rs.identity.clone(),
-            rs.directives.provider_instance.clone(),
+            rs.provider(),
+            rs.resource_type(),
+            rs.identity().clone(),
+            rs.directives().provider_instance.clone(),
         );
         let attributes = rs
             .persisted_attributes()
@@ -1177,10 +1172,10 @@ fn build_plan_from_state(state: &StateFile) -> carina_core::plan::SnapshotPlan {
             resource: ResolvedDataSource::from_persisted_parts(
                 id,
                 attributes,
-                rs.directives.clone().into(),
+                rs.directives().clone().into(),
                 rs.binding.clone(),
                 rs.dependency_bindings.clone(),
-                rs.directives.depends_on.clone(),
+                rs.directives().depends_on.clone(),
             ),
         });
     }
@@ -1200,10 +1195,12 @@ fn format_state_show(state: &StateFile) -> String {
             .binding
             .as_ref()
             .map(|binding| binding.as_str())
-            .unwrap_or(rs.identity.as_str());
+            .unwrap_or(rs.identity().as_str());
         output.push_str(&format!(
             "# {}.{} ({})\n",
-            rs.provider, rs.resource_type, display_name
+            rs.provider(),
+            rs.resource_type(),
+            display_name
         ));
 
         let current = current_for_state_command(state, rs);
@@ -4565,7 +4562,8 @@ mod tests {
         )
         .expect("fixture identifier is non-empty")
         .with_attribute("status", json!("Enabled"));
-        child_state.directives.provider_instance = child.id.provider_instance.clone();
+        child_state =
+            child_state.with_provider_instance_for_test(child.id.provider_instance.clone());
         state_file
             .upsert_resource(child_state)
             .expect("test state setup must be valid");
@@ -4764,8 +4762,8 @@ mod tests {
     fn find_resource_by_binding() {
         let state = load_fixture_state();
         let found = find_resource_by_query(&state, "vpc").unwrap();
-        assert_eq!(found.identity.as_str(), "my-vpc");
-        assert_eq!(found.resource_type, "ec2.Vpc");
+        assert_eq!(found.identity().as_str(), "my-vpc");
+        assert_eq!(found.resource_type(), "ec2.Vpc");
     }
 
     #[test]
@@ -4773,7 +4771,7 @@ mod tests {
         let state = load_fixture_state();
         // "main-rt" has no binding, so lookup by name should work
         let found = find_resource_by_query(&state, "main-rt").unwrap();
-        assert_eq!(found.resource_type, "ec2.RouteTable");
+        assert_eq!(found.resource_type(), "ec2.RouteTable");
     }
 
     #[test]
@@ -4798,7 +4796,7 @@ mod tests {
 
         let found = find_resource_by_query(&state, "my_vpc").unwrap();
         // Should find the one with binding="my_vpc", not name="my_vpc"
-        assert_eq!(found.resource_type, "ec2.Vpc");
+        assert_eq!(found.resource_type(), "ec2.Vpc");
     }
 
     // --- format_state_list fixture tests ---
@@ -5055,6 +5053,7 @@ mod tests {
         );
         let mut row = ResourceState::from_in_flight(
             carina_state::CreateRowResources::new([&resource])
+                .unwrap()
                 .in_flight(&pending)
                 .unwrap(),
             None,
@@ -5997,19 +5996,23 @@ mod tests {
         let mut row = ResourceState::try_applied("ec2.Subnet", "main", "awscc", "subnet-current")
             .expect("fixture identifier is non-empty")
             .with_attribute("token", json!("old-token"));
-        row.directives = carina_core::resource::PersistedDirectives::from_resolved(
-            &carina_core::resource::Directives::default()
-                .with_force_delete(true)
-                .with_create_before_destroy(true)
-                .with_provider_instance("west")
-                .with_prevent_destroy(true),
-            crate::test_support::persisted([ResolvedResourceId::with_provider_identity(
-                "awscc",
-                "ec2.SecurityGroup",
-                "security_group",
-                None,
-            )]),
-        );
+        {
+            let directives = carina_core::resource::PersistedDirectives::from_resolved(
+                &carina_core::resource::Directives::default()
+                    .with_force_delete(true)
+                    .with_create_before_destroy(true)
+                    .with_provider_instance("west")
+                    .with_prevent_destroy(true),
+                crate::test_support::persisted([ResolvedResourceId::with_provider_identity(
+                    "awscc",
+                    "ec2.SecurityGroup",
+                    "security_group",
+                    None,
+                )]),
+            );
+            row = row.with_provider_instance_for_test(directives.provider_instance.clone());
+            row.update_directives(directives);
+        }
         row =
             row.into_writable()
                 .unwrap()
@@ -6099,8 +6102,8 @@ mod tests {
             )])
         );
         assert_eq!(
-            refreshed.directives,
-            carina_core::resource::PersistedDirectives::from_resolved(
+            refreshed.directives(),
+            &carina_core::resource::PersistedDirectives::from_resolved(
                 &carina_core::resource::Directives::default()
                     .with_force_delete(true)
                     .with_create_before_destroy(true)
@@ -7627,7 +7630,7 @@ mod tests {
     fn find_resource_by_module_prefixed_binding() {
         let state = load_fixture("state_lookup_modules_exports");
         let found = find_resource_by_query(&state, "r.distribution").unwrap();
-        assert_eq!(found.resource_type, "cloudfront.Distribution");
+        assert_eq!(found.resource_type(), "cloudfront.Distribution");
     }
 
     #[test]

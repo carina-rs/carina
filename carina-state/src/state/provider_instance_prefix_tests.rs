@@ -164,8 +164,8 @@ fn issued_names_create_row_witness_selects_address_and_keeps_recorded_prefixes()
                     .remove(0)
             })
             .collect();
-        let index = CreateRowResources::new(resources.iter());
-        let wrong_route = CreateRowResources::new([&resources[0]]);
+        let index = CreateRowResources::new(resources.iter()).unwrap();
+        let wrong_route = CreateRowResources::new([&resources[0]]).unwrap();
         let comparison = carina_core::differ::exact_comparison_context_for_tests();
         let result = match row.current() {
             CurrentInstance::CreateInFlight { pending } => {
@@ -205,5 +205,126 @@ fn issued_names_create_row_witness_selects_address_and_keeps_recorded_prefixes()
         );
         assert_eq!(result.prefixes(), row.prefixes());
         assert_eq!(serde_json::to_value(result.current()).unwrap(), current);
+    }
+}
+
+#[test]
+fn issued_names_create_row_resources_reject_duplicate_ids_in_either_order() {
+    let make = |value: &str| {
+        let resource = Resource::with_provider("mock", "test.resource", "r", Some("second".into()))
+            .with_attribute("name", Value::Concrete(ConcreteValue::String(value.into())));
+        ResolvedResource::collect_resolved([resource])
+            .unwrap()
+            .remove(0)
+    };
+    let first = make("first");
+    let second = make("second");
+    for resources in [[&first, &second], [&second, &first], [&first, &first]] {
+        let error = match CreateRowResources::new(resources) {
+            Ok(_) => panic!("duplicate ids must not silently replace desired metadata"),
+            Err(error) => error,
+        };
+        assert_eq!(*error.id, first.resolved_id());
+        assert!(error.to_string().contains(&first.id.to_string()));
+    }
+}
+
+#[test]
+fn issued_names_directive_updates_preserve_row_and_record_provider_instance() {
+    for kind in ["create_in_flight", "create_outcome_unknown"] {
+        let mut current = json!({"kind": kind, "started_at": "2026-10-23T08:00:00Z"});
+        if kind == "create_in_flight" {
+            current["envelope"] = json!({"token": "pending", "identifier": null, "write_only": {}, "secrets": {},
+                "issued_names": {"name": "issued-second"}});
+        } else {
+            current["issued_names"] = json!({"name": "issued-second"});
+        }
+        let mut row: ResourceState = serde_json::from_value(json!({
+            "provider": "mock", "resource_type": "test.resource", "identity": "r",
+            "directives": {"provider_instance": "second"},
+            "prefixes": {"name": "issued-"}, "current": current,
+        }))
+        .unwrap();
+        let id = row.id();
+        let mut directives = PersistedDirectives::default();
+        directives.force_delete = true;
+        directives.create_before_destroy = true;
+        directives.provider_instance = Some("wrong".into());
+        row.update_directives(directives.clone());
+        let mut state = StateFile::new();
+        state.upsert_resource(row).unwrap();
+        assert!(state.update_resource_directives(&id, directives));
+        let row = state.find_resource_for_id(id.as_inner()).unwrap();
+        assert_eq!(row.id(), id);
+        assert!(row.directives().force_delete);
+        assert!(row.directives().create_before_destroy);
+        match row.current() {
+            CurrentInstance::CreateInFlight { pending } => assert_eq!(pending.id(), id.as_inner()),
+            CurrentInstance::CreateOutcomeUnknown { unknown } => {
+                assert_eq!(unknown.id(), id.as_inner())
+            }
+            _ => panic!("create lifecycle must be retained"),
+        }
+        assert_eq!(serde_json::to_value(row.current()).unwrap(), current);
+    }
+}
+
+#[test]
+fn issued_names_canonicalization_and_moves_keep_record_with_its_row() {
+    for kind in ["create_in_flight", "create_outcome_unknown"] {
+        let mut current = json!({"kind": kind, "started_at": "2026-10-23T08:00:00Z"});
+        if kind == "create_in_flight" {
+            current["envelope"] = json!({"token": "pending", "identifier": null, "write_only": {}, "secrets": {},
+                "issued_names": {"name": "issued-second"}});
+        } else {
+            current["issued_names"] = json!({"name": "issued-second"});
+        }
+        let mut document = serde_json::to_value(StateFile::new()).unwrap();
+        document["resources"] = json!([{
+            "provider": "mock", "resource_type": "test.resource", "identity": "items[\"key\"]",
+            "directives": {"provider_instance": "second"},
+            "prefixes": {"name": "issued-"}, "current": current,
+        }]);
+        let state = load_state(&document.to_string()).unwrap();
+        let row = &state.resources()[0];
+        assert_eq!(row.identity().as_str(), "items.key");
+        let to = ResolvedResourceId::with_provider_identity(
+            "mock",
+            "test.resource",
+            "renamed",
+            Some("second".into()),
+        );
+        let effect: carina_core::effect::Effect = carina_core::effect::Effect::Move {
+            from: row.id(),
+            to: to.clone(),
+            origin: None,
+        };
+        let moved = row.clone().moved(&effect.move_authority().unwrap());
+        for row in [row, &moved] {
+            match row.current() {
+                CurrentInstance::CreateInFlight { pending } => {
+                    assert_eq!(pending.id(), row.id().as_inner())
+                }
+                CurrentInstance::CreateOutcomeUnknown { unknown } => {
+                    assert_eq!(unknown.id(), row.id().as_inner())
+                }
+                _ => panic!("create lifecycle must be retained"),
+            }
+            assert_eq!(serde_json::to_value(row.current()).unwrap(), current);
+            assert_eq!(
+                row.prefixes(),
+                &BTreeMap::from([("name".into(), "issued-".into())])
+            );
+        }
+        assert_eq!(moved.id(), to);
+        let mut next = state.clone();
+        next.remove_resource_row(row.provider(), row.resource_type(), row.identity().as_str());
+        next.upsert_resource(moved).unwrap();
+        let reloaded = load_state(&serde_json::to_string(&next).unwrap()).unwrap();
+        assert_eq!(reloaded.resources()[0].id(), to);
+        assert_eq!(
+            serde_json::to_value(reloaded.resources()[0].current()).unwrap(),
+            current
+        );
     }
 }

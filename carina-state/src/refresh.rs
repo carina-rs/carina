@@ -31,10 +31,10 @@ impl ResolvedRemovedClaims {
                     };
                     let row = state?.find_resource_by_state_block_address(from)?;
                     Some(ResolvedResourceId::with_provider_identity(
-                        row.provider.clone(),
-                        row.resource_type.clone(),
-                        row.identity.clone(),
-                        row.directives.provider_instance.clone(),
+                        row.provider().to_owned(),
+                        row.resource_type().to_owned(),
+                        row.identity().clone(),
+                        row.directives().provider_instance.clone(),
                     ))
                 })
                 .collect(),
@@ -159,7 +159,7 @@ impl PreparedRows {
                             .collect(),
                         current,
                         binding: row.binding.clone(),
-                        directives: row.directives.clone(),
+                        directives: row.directives().clone(),
                         dependencies: Some(row.dependency_bindings.clone()),
                     },
                 )
@@ -210,9 +210,9 @@ impl RefreshRows {
             Some(RefreshableDeposed {
                 row_id: row_id.clone(),
                 id: ResolvedResourceId::with_provider_identity(
-                    row.provider.clone(),
-                    row.resource_type.clone(),
-                    row.identity.clone(),
+                    row.provider().to_owned(),
+                    row.resource_type().to_owned(),
+                    row.identity().clone(),
                     generation.provider_instance.clone(),
                 ),
                 generation,
@@ -435,7 +435,7 @@ mod tests {
         let mut state = StateFile::new();
         let mut removed =
             ResourceState::try_applied("test.resource", "removed", "mock", "current").unwrap();
-        removed.directives.provider_instance = Some("alias".into());
+        removed = removed.with_provider_instance_for_test(Some("alias".into()));
         state.upsert_resource(removed).unwrap();
         state
             .upsert_resource(
@@ -711,7 +711,11 @@ mod ordering_tests {
             )
             .unwrap();
             if name == "beta" {
-                row.directives.depends_on = dependencies;
+                {
+                    let mut directives = row.directives().clone();
+                    directives.depends_on = dependencies;
+                    row.update_directives(directives);
+                }
             } else {
                 row.dependency_bindings = dependencies;
             }

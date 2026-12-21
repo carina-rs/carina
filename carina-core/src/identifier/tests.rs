@@ -2984,7 +2984,7 @@ fn test_reconcile_prefixed_names_reuses_state_name_when_prefix_matches() {
                 },
             }))
             .unwrap();
-        PrefixReconciliation::from_state_rows([row], std::iter::empty())
+        PrefixReconciliation::from_state_rows([&row], std::iter::empty())
     };
     reconcile_prefixed_names(&mut resources, &state);
 
@@ -3026,7 +3026,7 @@ fn test_reconcile_prefixed_names_keeps_pending_when_prefix_changes() {
                 },
             }))
             .unwrap();
-        PrefixReconciliation::from_state_rows([row], std::iter::empty())
+        PrefixReconciliation::from_state_rows([&row], std::iter::empty())
     };
     reconcile_prefixed_names(&mut resources, &state);
 
@@ -3086,7 +3086,7 @@ fn test_reconcile_prefixed_names_issued_names() {
             .to_snapshot()
         });
         let mut resources = vec![resource];
-        let state = PrefixReconciliation::from_state_rows([row], current.iter());
+        let state = PrefixReconciliation::from_state_rows([&row], current.iter());
         reconcile_prefixed_names(&mut resources, &state);
         if let Some(expected) = expected {
             crate::assert_differ_eq!(

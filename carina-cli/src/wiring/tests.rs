@@ -5469,7 +5469,7 @@ fn moved_block_resolves_routed_instance_on_from_and_to() {
     // State has the source resource under a routed id.
     let mut state_file = StateFile::new();
     let mut rs = ResourceState::new("route53.RecordSet", "old_record", "aws");
-    rs.directives.provider_instance = Some("management".to_string());
+    rs = rs.with_provider_instance_for_test(Some("management".to_string()));
     state_file
         .upsert_resource(rs)
         .expect("test state setup must be valid");
@@ -5635,6 +5635,7 @@ fn moved_in_flight_rebinds_resume_to_destination() {
         crate::fixture_in_flight_create(&from, "opaque-token", None, Sent::AllRequestAttributes);
     let row = ResourceState::from_in_flight(
         carina_state::CreateRowResources::new([&old_resource])
+            .unwrap()
             .in_flight(&pending)
             .unwrap(),
         None,
@@ -5802,7 +5803,7 @@ fn removed_block_suppresses_delete_when_state_resource_is_routed_to_named_instan
     // Some("management")`.
     let mut state_file = StateFile::new();
     let mut rs = ResourceState::new("route53.RecordSet", "r.delegation_ns", "aws");
-    rs.directives.provider_instance = Some("management".to_string());
+    rs = rs.with_provider_instance_for_test(Some("management".to_string()));
     state_file
         .upsert_resource(rs)
         .expect("test state setup must be valid");
@@ -5995,6 +5996,7 @@ fn removed_suppresses_in_flight_orphan_error_and_keeps_deposed() {
     );
     let mut row = ResourceState::from_in_flight(
         carina_state::CreateRowResources::new([&resource])
+            .unwrap()
             .in_flight(&pending)
             .unwrap(),
         None,
@@ -6247,6 +6249,7 @@ fn deposed_delete_waits_for_the_rows_in_flight_create() {
         crate::fixture_in_flight_create(&resource.id, "opaque", None, Sent::AllRequestAttributes);
     let mut row = ResourceState::from_in_flight(
         carina_state::CreateRowResources::new([&resource])
+            .unwrap()
             .in_flight(&pending)
             .unwrap(),
         None,
@@ -7375,7 +7378,7 @@ fn test_plan_removed_deferred_child_collision_matches_binding_and_route() {
             }];
             let mut state = StateFile::new();
             let mut row = ResourceState::new(resource_type, address, provider);
-            row.directives.provider_instance = instance.map(str::to_string);
+            row = row.with_provider_instance_for_test(instance.map(str::to_string));
             state.upsert_resource(row).expect("valid fixture state");
             let state_file = Some(state);
             let targets =
@@ -8614,7 +8617,7 @@ fn resource_move_invariants_anonymous_match_uses_state_row_routing() {
         .upsert_resource(route_table_state("private_rtb", "rtb-private"))
         .expect("test state setup must be valid");
     let mut prior = association_state(old_name, "rtb-private", "subnet-a");
-    prior.directives.provider_instance = Some("persisted-route".to_string());
+    prior = prior.with_provider_instance_for_test(Some("persisted-route".to_string()));
     state_file
         .upsert_resource(prior)
         .expect("test state setup must be valid");
@@ -8658,7 +8661,7 @@ fn resource_move_invariants_named_match_uses_state_row_routing() {
     );
     let old_name = "awscc_s3_bucket_11111111";
     let mut prior = ResourceState::new("s3.Bucket", test_identity(old_name), "awscc");
-    prior.directives.provider_instance = Some("persisted-route".to_string());
+    prior = prior.with_provider_instance_for_test(Some("persisted-route".to_string()));
     prior.set_persisted_attribute("bucket_name", serde_json::json!("logs"));
     let mut state_file = StateFile::new();
     state_file
@@ -8795,6 +8798,7 @@ fn resource_move_invariants_unprojected_in_flight_target_blocks_orphan_match() {
     );
     let in_flight = ResourceState::from_in_flight(
         carina_state::CreateRowResources::new([&resolved_persisted_target])
+            .unwrap()
             .in_flight(&pending)
             .unwrap(),
         None,

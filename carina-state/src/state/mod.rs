@@ -3,7 +3,9 @@
 use std::borrow::Cow;
 
 mod create_rows;
-pub use create_rows::{CreateRowResources, InFlightResource, UnknownCreateResource};
+pub use create_rows::{
+    CreateRowResources, DuplicateCreateResource, InFlightResource, UnknownCreateResource,
+};
 
 use carina_core::binding_index::SecretPreservingAttributes;
 use carina_core::differ::{ComparisonContext, Orphan, ReferenceEquality};
@@ -538,6 +540,8 @@ pub enum ResourceStateEncodingError {
     MissingCreateResource { id: Box<ResourceId> },
     #[error("could not project the complete state row")] // error-chain: caller-renders-sources
     StateRowProjection(#[from] serde_json::Error),
+    #[error("could not decode state row projection")] // error-chain: caller-renders-sources
+    StateDocumentProjection(#[source] Box<BackendError>),
     #[error(transparent)]
     Serialization(#[from] SerializationError),
     #[error(transparent)]
@@ -546,6 +550,14 @@ pub enum ResourceStateEncodingError {
     UnavailableSecret(#[from] UnavailableSecretError),
     #[error("sent attributes are outside the desired resource: {attributes:?}")]
     InvalidSentAttributes { attributes: Vec<String> },
+}
+
+/// A complete state row could not supply its prefix reconciliation inputs.
+#[derive(Debug, thiserror::Error)]
+#[error("could not reconcile prefixes for resource {resource_id}")] // error-chain: caller-renders-sources
+pub struct PrefixReconciliationError {
+    pub resource_id: Box<ResourceId>,
+    pub source: ResourceStateEncodingError,
 }
 
 /// Provenance for all desired-backed metadata while rebuilding a provider row.
@@ -916,15 +928,17 @@ impl StateFile {
         let (document, authority) =
             carina_core::value::ObservationState::read_state_file(content.as_bytes())?
                 .into_document_and_authority();
+        let resources = document
+            .resources()
+            .iter()
+            .cloned()
+            .map(ResourceState::from_decoded)
+            .collect();
         Ok(Self {
             serial: document.serial,
             lineage: document.lineage,
             carina_version: document.carina_version,
-            resources: document
-                .resources
-                .into_iter()
-                .map(ResourceState::from_decoded)
-                .collect(),
+            resources,
             exports: document.exports,
             wire_order: Some(document.wire_order),
             loaded_observation: Some(ObservationStateAuthority {
@@ -1111,7 +1125,7 @@ impl StateFile {
         }) else {
             return false;
         };
-        row.directives = directives;
+        row.update_directives(directives);
         true
     }
 
@@ -1199,14 +1213,42 @@ impl StateFile {
         &self,
         resources: impl IntoIterator<Item = &'a carina_core::resource::Resource>,
         current: impl IntoIterator<Item = &'a SnapshotState>,
-    ) -> Result<carina_core::identifier::PrefixReconciliation, ResourceStateEncodingError> {
-        let rows = resources
+    ) -> Result<carina_core::identifier::PrefixReconciliation, PrefixReconciliationError> {
+        let mut documents = Vec::new();
+        for row in resources
             .into_iter()
             .filter(|resource| !resource.prefixes.is_empty())
             .filter_map(|resource| self.find_resource_for_id(&resource.id))
-            .map(ResourceState::decoded_for_projection)
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(carina_core::identifier::PrefixReconciliation::from_state_rows(rows, current))
+        {
+            let project = || -> Result<_, ResourceStateEncodingError> {
+                let wire = WritableStateFile {
+                    version: Self::CURRENT_VERSION,
+                    exports_version: PublishedExports::CURRENT_VERSION,
+                    serial: self.serial,
+                    lineage: &self.lineage,
+                    carina_version: &self.carina_version,
+                    resources: std::slice::from_ref(row),
+                    exports: &HashMap::new(),
+                };
+                let bytes = serde_json::to_vec(&wire)?;
+                carina_core::value::ObservationState::read_state_file(&bytes)
+                    .map(|state| state.into_document())
+                    .map_err(map_state_file_decode_error)
+                    .map_err(|error| {
+                        ResourceStateEncodingError::StateDocumentProjection(Box::new(error))
+                    })
+            };
+            let document = project().map_err(|source| PrefixReconciliationError {
+                resource_id: Box::new(row.id().into_inner()),
+                source,
+            })?;
+            documents.push(document);
+        }
+        Ok(
+            carina_core::identifier::PrefixReconciliation::from_state_documents(
+                &documents, current,
+            ),
+        )
     }
 
     /// Find all resources matching a provider and resource type
@@ -1269,10 +1311,12 @@ impl StateFile {
             .find_resource(provider, resource_type, identity.as_str())
             .cloned()
             .unwrap_or_else(|| {
-                let mut row =
-                    ResourceState::new(resource_type.to_string(), identity.clone(), provider);
-                row.directives.provider_instance = row_provider_instance;
-                row
+                ResourceState::for_id(&ResolvedResourceId::with_provider_identity(
+                    provider,
+                    resource_type,
+                    identity.clone(),
+                    row_provider_instance,
+                ))
             });
 
         let key_position = row
@@ -1348,12 +1392,7 @@ impl StateFile {
     }
 
     fn id_for_resource_state(rs: &ResourceState) -> ResourceId {
-        ResourceId::with_provider_identity(
-            rs.provider.clone(),
-            rs.resource_type.clone(),
-            rs.identity.clone(),
-            rs.directives.provider_instance.clone(),
-        )
+        rs.id().into_inner()
     }
 
     /// Build a map of saved attributes, converting JSON values to DSL values.
@@ -1542,15 +1581,9 @@ impl StateFile {
         }
     }
 
-    /// Bind a persisted current payload to its containing row, just as decoding
-    /// the complete row does. In-memory continuations may retain an older ID.
+    /// Project a row whose private address and create record move together.
     pub(crate) fn orphan_row(&self, row: &ResourceState) -> (ResolvedResourceId, Current) {
-        let id = ResolvedResourceId::with_provider_identity(
-            row.provider.clone(),
-            row.resource_type.clone(),
-            row.identity.clone(),
-            row.directives.provider_instance.clone(),
-        );
+        let id = row.id();
         let current = carina_core::state_document::current_from_state_row(
             &id,
             row.current(),
@@ -1612,7 +1645,7 @@ impl StateFile {
         }
 
         for r in &mut self.resources {
-            r.identity =
+            let identity =
                 ResourceIdentity::try_from(canonicalize_map_key_address(r.identity.as_str()))
                     .map_err(|error| BackendError::InvalidStateIdentity {
                         context: format!(
@@ -1623,6 +1656,14 @@ impl StateFile {
                         ),
                         error,
                     })?;
+            let mut id = r.id().into_inner();
+            id = ResourceId::with_provider_identity(
+                id.provider,
+                id.resource_type,
+                identity,
+                id.provider_instance,
+            );
+            r.rebind_for_move(&ResolvedResourceId::new(id));
             if let Some(binding) = r.binding.take() {
                 r.binding = Some(canonicalize_binding(binding)?);
             }
@@ -1668,13 +1709,7 @@ impl StateFile {
         } else {
             let removed = self.resources[pos].clone();
             let deposed = std::mem::take(&mut self.resources[pos].deposed);
-            self.resources[pos] = ResourceState::new(
-                removed.resource_type.clone(),
-                removed.identity.clone(),
-                removed.provider.clone(),
-            );
-            self.resources[pos].directives.provider_instance =
-                removed.directives.provider_instance.clone();
+            self.resources[pos] = ResourceState::for_id(&removed.id());
             self.resources[pos].deposed = deposed;
             removed
         }
@@ -1739,10 +1774,7 @@ impl StateFile {
                 .cloned()
                 .unwrap_or_else(|| {
                     let mut shell = source.clone();
-                    shell.provider = to.provider.clone();
-                    shell.resource_type = to.resource_type.clone();
-                    shell.identity = to_identity.clone();
-                    shell.directives.provider_instance = to.provider_instance.clone();
+                    shell.rebind_for_move(&ResolvedResourceId::new(to.clone()));
                     shell.current = CurrentInstance::None;
                     shell.deposed.clear();
                     shell
@@ -2131,15 +2163,57 @@ impl DeposedInstance {
 /// use carina_state::ResourceState;
 /// fn replace(row: &mut ResourceState) { row.prefixes = Default::default(); }
 /// ```
+/// Address and routing fields are read-only outside the state owner.
+///
+/// ```compile_fail,E0616
+/// use carina_state::ResourceState;
+/// fn read(row: &mut ResourceState) { let _ = &row.provider; }
+/// ```
+///
+/// ```compile_fail,E0616
+/// use carina_state::ResourceState;
+/// fn replace(row: &mut ResourceState) { row.provider = Default::default(); }
+/// ```
+///
+/// ```compile_fail,E0616
+/// use carina_state::ResourceState;
+/// fn read(row: &mut ResourceState) { let _ = &row.resource_type; }
+/// ```
+///
+/// ```compile_fail,E0616
+/// use carina_state::ResourceState;
+/// fn replace(row: &mut ResourceState) { row.resource_type = Default::default(); }
+/// ```
+///
+/// ```compile_fail,E0616
+/// use carina_state::ResourceState;
+/// fn read(row: &mut ResourceState) { let _ = &row.identity; }
+/// ```
+///
+/// ```compile_fail,E0616
+/// use carina_state::ResourceState;
+/// fn replace(row: &mut ResourceState) { row.identity = "other".into(); }
+/// ```
+///
+/// ```compile_fail,E0616
+/// use carina_state::ResourceState;
+/// fn read(row: &mut ResourceState) { let _ = &row.directives; }
+/// ```
+///
+/// ```compile_fail,E0616
+/// use carina_state::ResourceState;
+/// fn replace(row: &mut ResourceState) { row.directives = Default::default(); }
+/// ```
+///
 #[derive(Debug, Clone, Serialize)]
 pub struct ResourceState {
     /// Resource type (e.g., "s3.Bucket", "ec2.Vpc")
-    pub resource_type: String,
+    resource_type: String,
     /// Resource identity (from the DSL resource address identity)
     #[serde(alias = "name")]
-    pub identity: ResourceIdentity,
+    identity: ResourceIdentity,
     /// Provider name (e.g., "aws")
-    pub provider: String,
+    provider: String,
     /// The current resource instance, if any.
     current: CurrentInstance,
     /// Old replacement generations that still need a successful Delete.
@@ -2151,7 +2225,7 @@ pub struct ResourceState {
     pub protected: bool,
     /// Carina-side directives persisted from the DSL `directives` block.
     #[serde(default)]
-    pub directives: PersistedDirectives,
+    directives: PersistedDirectives,
     /// Attribute prefixes used to generate names (e.g., {"bucket_name": "my-app-"})
     #[serde(default)]
     prefixes: std::collections::BTreeMap<String, String>,
@@ -2209,18 +2283,73 @@ impl<'de> Deserialize<'de> for ResourceState {
     }
 }
 impl ResourceState {
-    /// Build prefix reconciliation inputs from this complete state row.
-    pub fn prefix_state_info(
-        &self,
-        current: Option<&SnapshotState>,
-    ) -> Result<Option<carina_core::identifier::PrefixStateInfo>, ResourceStateEncodingError> {
-        Ok(self.decoded_for_projection()?.prefix_state_info(current))
+    pub fn provider(&self) -> &str {
+        &self.provider
+    }
+    pub fn resource_type(&self) -> &str {
+        &self.resource_type
+    }
+    pub fn identity(&self) -> &ResourceIdentity {
+        &self.identity
+    }
+    pub fn directives(&self) -> &PersistedDirectives {
+        &self.directives
+    }
+    pub fn provider_instance(&self) -> Option<&str> {
+        self.directives.provider_instance.as_deref()
     }
 
-    fn decoded_for_projection(
-        &self,
-    ) -> Result<carina_core::state_document::DecodedResourceState, ResourceStateEncodingError> {
-        Ok(serde_json::from_value(serde_json::to_value(self)?)?)
+    /// Read the complete address owned by this row.
+    pub fn id(&self) -> ResolvedResourceId {
+        ResolvedResourceId::with_provider_identity(
+            self.provider.clone(),
+            self.resource_type.clone(),
+            self.identity.clone(),
+            self.directives.provider_instance.clone(),
+        )
+    }
+
+    /// Update lifecycle directives without changing the row's provider route.
+    pub fn update_directives(&mut self, mut directives: PersistedDirectives) {
+        directives.provider_instance = self.directives.provider_instance.clone();
+        self.directives = directives;
+    }
+
+    /// Rebind a complete row and its protected create record together.
+    /// In-flight records retain their issuing provider instance.
+    fn rebind_for_move(&mut self, to: &ResolvedResourceId) {
+        let id = self.current.rebind_for_move(to);
+        self.provider = id.provider.clone();
+        self.resource_type = id.resource_type.clone();
+        self.identity = id.identity().clone();
+        self.directives.provider_instance = id.provider_instance.clone();
+    }
+
+    /// Construct an empty row at a complete, resolved address.
+    pub fn for_id(id: &ResolvedResourceId) -> Self {
+        let mut row = Self::new(&id.resource_type, id.identity().clone(), &id.provider);
+        row.rebind_for_move(id);
+        row
+    }
+
+    /// Route a fixture through the same row-and-record rebind path as moves.
+    #[cfg(any(test, feature = "test-utils"))]
+    #[doc(hidden)]
+    pub fn with_provider_instance_for_test(mut self, provider_instance: Option<String>) -> Self {
+        let id = ResolvedResourceId::with_provider_identity(
+            self.provider.clone(),
+            self.resource_type.clone(),
+            self.identity.clone(),
+            provider_instance,
+        );
+        self.rebind_for_move(&id);
+        self
+    }
+
+    /// Move this row through the same authority used by current-state projection.
+    pub fn moved(mut self, authority: &MoveAuthority<'_>) -> Self {
+        self.rebind_for_move(&ResolvedResourceId::new(authority.to().clone()));
+        self
     }
 
     pub fn prefixes(&self) -> &BTreeMap<String, String> {
@@ -2259,11 +2388,11 @@ impl ResourceState {
         Self {
             current: row.current().clone(),
             prefixes: row.prefixes().clone(),
-            resource_type: row.resource_type,
-            identity: row.identity,
-            provider: row.provider,
+            resource_type: row.resource_type().to_owned(),
+            identity: row.identity().clone(),
+            provider: row.provider().to_owned(),
             protected: row.protected,
-            directives: row.directives,
+            directives: row.directives().clone(),
             name_overrides: row.name_overrides,
             stored_explicit: row.stored_explicit,
             binding: row.binding,
@@ -2903,7 +3032,8 @@ impl ResourceState {
             self.protected = existing.protected;
             self.name_overrides = existing.name_overrides.clone();
         }
-        self.directives = PersistedDirectives::desired_for(resource);
+        self.rebind_for_move(&resource.resolved_id());
+        self.update_directives(PersistedDirectives::desired_for(resource));
         self.prefixes = resource.prefixes.clone();
         let prior_stored_attributes = existing.map(|existing| {
             existing
@@ -3168,19 +3298,11 @@ impl ResourceState {
                     // that owns it. Write the cloned metadata under the
                     // desired/pending address so Move cleanup cannot delete
                     // the continuation we just preserved.
-                    row.provider = pending.id().provider.clone();
-                    row.resource_type = pending.id().resource_type.clone();
-                    row.identity = id.identity().clone();
-                    row.prefixes = pending.prefixes().clone();
-                    // A persisted envelope intentionally contains no route.
-                    // Persist the route carried by the rebound continuation,
-                    // which is also the route ResumeCreate just used, so the
-                    // next load cannot silently bind it back to stale row
-                    // directives after a move.
-                    row.directives.provider_instance = pending.id().provider_instance.clone();
                     row.current = CurrentInstance::CreateInFlight {
                         pending: pending.clone(),
                     };
+                    row.rebind_for_move(&id);
+                    row.prefixes = pending.prefixes().clone();
                     // A persisted continuation has no fresh provider
                     // attributes with which to reconcile completed versus
                     // pending removals, so preserve every known prior field.
@@ -3239,7 +3361,7 @@ impl ResourceState {
             authoring_basis,
             comparison,
         );
-        row.directives.provider_instance = pending.id().provider_instance.clone();
+        row.rebind_for_move(&id);
         row.prefixes = pending.prefixes().clone();
         Ok(row)
     }
@@ -3272,12 +3394,10 @@ impl ResourceState {
                 unknown.id().provider.clone(),
             )
         });
-        row.provider = unknown.id().provider.clone();
-        row.resource_type = unknown.id().resource_type.clone();
-        row.identity = id.identity().clone();
         row.current = CurrentInstance::CreateOutcomeUnknown {
             unknown: unknown.clone(),
         };
+        row.rebind_for_move(&id);
         row.populate_desired_metadata(
             resource,
             existing,
@@ -3286,7 +3406,7 @@ impl ResourceState {
             DesiredAuthoringBasis::DesiredRead,
             comparison,
         );
-        row.directives.provider_instance = unknown.id().provider_instance.clone();
+        row.rebind_for_move(&id);
         row.prefixes = unknown.prefixes().clone();
         row
     }
