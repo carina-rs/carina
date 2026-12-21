@@ -2175,6 +2175,20 @@ impl<'de> Deserialize<'de> for ResourceState {
     }
 }
 impl ResourceState {
+    /// Build prefix reconciliation inputs from this complete state row.
+    pub fn prefix_state_info(
+        &self,
+        current: Option<&SnapshotState>,
+    ) -> Option<carina_core::identifier::PrefixStateInfo> {
+        // Use the existing complete-row decoder; callers cannot construct the
+        // core row's private prefix/current pair from independent parts.
+        let row: carina_core::state_document::DecodedResourceState = serde_json::from_value(
+            serde_json::to_value(self).expect("state rows are serializable"),
+        )
+        .expect("persisted state row has a valid complete-row encoding");
+        row.prefix_state_info(current)
+    }
+
     /// Read authored fields and pending removals as one comparison view.
     pub fn explicit_view(&self) -> ExplicitFieldsView {
         self.stored_explicit.view()
@@ -2205,13 +2219,13 @@ impl ResourceState {
 
     fn from_decoded(row: carina_core::state_document::DecodedResourceState) -> Self {
         Self {
+            current: row.current().clone(),
+            prefixes: row.prefixes().clone(),
             resource_type: row.resource_type,
             identity: row.identity,
             provider: row.provider,
-            current: row.current,
             protected: row.protected,
             directives: row.directives,
-            prefixes: row.prefixes,
             name_overrides: row.name_overrides,
             stored_explicit: row.stored_explicit,
             binding: row.binding,

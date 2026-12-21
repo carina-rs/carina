@@ -809,6 +809,7 @@ fn create_outcome_unknown_row_retains_recorded_issued_names() {
             None,
             &exact_comparison_context(),
         );
+        assert!(row.prefix_state_info(None).is_none());
         let current = serde_json::to_value(row.current()).unwrap();
         assert_eq!(current, document["resources"][0]["current"]);
         let encoded = serde_json::to_value(&state).unwrap();

@@ -139,17 +139,6 @@ pub enum CreateBeforeDestroyError {
     ReplacementCannotCoexist(#[from] ReplacementCannotCoexistError),
 }
 
-/// Structured plan failures cannot be supplied caller-made issued names.
-///
-/// ```compile_fail,E0559
-/// use carina_core::{plan::PlanErrorKind, provider::IssuedNames, resource::ResourceId};
-/// fn forge(resource: ResourceId) {
-///     let _ = PlanErrorKind::CreateOutcomeUnknown {
-///         resource,
-///         issued_names: IssuedNames::NotRecorded,
-///     };
-/// }
-/// ```
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum PlanErrorKind {
     InputRule {
@@ -335,15 +324,15 @@ impl PlanError {
     ///     let _ = PlanError::create_outcome_unknown(id, IssuedNames::NotRecorded);
     /// }
     /// ```
+    ///
+    /// ```compile_fail,E0599
+    /// use carina_core::{plan::PlanError, provider::UnknownCreateOutcome, resource::ResourceId};
+    /// fn substitute_address(id: ResourceId, unknown: &UnknownCreateOutcome) {
+    ///     let _ = PlanError::create_outcome_unknown_at(id, unknown);
+    /// }
+    /// ```
     pub fn create_outcome_unknown(unknown: &UnknownCreateOutcome) -> Self {
-        Self::create_outcome_unknown_at(unknown.id().clone(), unknown)
-    }
-
-    /// Use the locked row's address when it differs from the outcome's address.
-    pub fn create_outcome_unknown_at(
-        resource_id: ResourceId,
-        unknown: &UnknownCreateOutcome,
-    ) -> Self {
+        let resource_id = unknown.id().clone();
         Self::new(
             resource_id.clone(),
             PlanErrorKind::CreateOutcomeUnknown(UnknownCreateRecovery {
@@ -3051,7 +3040,7 @@ mod tests {
     }
 
     #[test]
-    fn create_outcome_unknown_error_keeps_locked_address_and_outcome_issued_names() {
+    fn create_outcome_unknown_error_keeps_outcome_address_and_issued_names() {
         let unknown = serde_json::from_value::<crate::provider::StateRowUnknownCreateOutcome>(
             serde_json::json!({
                 "provider": "mock",
@@ -3066,13 +3055,12 @@ mod tests {
         )
         .unwrap()
         .into_inner();
-        let locked_id = ResourceId::with_provider_identity("mock", "test.resource", "locked", None);
-        let error = PlanError::create_outcome_unknown_at(locked_id.clone(), &unknown);
-        assert_eq!(error.resource_id, locked_id);
+        let error = PlanError::create_outcome_unknown(&unknown);
+        assert_eq!(&error.resource_id, unknown.id());
         let PlanErrorKind::CreateOutcomeUnknown(recovery) = &error.kind else {
             panic!("recovery must retain the outcome-unknown classification");
         };
-        assert_eq!(recovery.resource(), &locked_id);
+        assert_eq!(recovery.resource(), unknown.id());
         assert_eq!(recovery.issued_names(), unknown.issued_names());
         let rendered = error.display_with_project_dir(Path::new(".")).to_string();
         assert!(
@@ -3080,7 +3068,7 @@ mod tests {
             "{rendered}"
         );
         assert!(
-            rendered.contains("import { to = mock.test.resource \"locked\""),
+            rendered.contains("import { to = mock.test.resource \"original\""),
             "{rendered}"
         );
     }

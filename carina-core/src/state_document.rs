@@ -308,6 +308,22 @@ enum EncodedCurrentInstance {
     },
 }
 
+/// A complete decoded resource row. Prefixes and the current instance cannot
+/// be substituted independently before building a prefix reconciliation view.
+///
+/// ```compile_fail,E0616
+/// use carina_core::state_document::DecodedResourceState;
+/// fn substitute_prefixes(row: &mut DecodedResourceState) {
+///     row.prefixes = Default::default();
+/// }
+/// ```
+///
+/// ```compile_fail,E0616
+/// use carina_core::state_document::{CurrentInstance, DecodedResourceState};
+/// fn substitute_current(row: &mut DecodedResourceState, current: CurrentInstance) {
+///     row.current = current;
+/// }
+/// ```
 #[derive(Debug, Clone)]
 pub struct DecodedResourceState {
     /// Resource type (e.g., "s3.Bucket", "ec2.Vpc")
@@ -317,7 +333,7 @@ pub struct DecodedResourceState {
     /// Provider name (e.g., "aws")
     pub provider: String,
     /// The current resource instance, if any.
-    pub current: CurrentInstance,
+    pub(crate) current: CurrentInstance,
     /// Old replacement generations that still need a successful Delete.
     pub deposed: Vec<DecodedDeposedInstance>,
     /// Legacy flag carried forward for state-file compatibility.
@@ -326,7 +342,7 @@ pub struct DecodedResourceState {
     /// Carina-side directives persisted from the DSL `directives` block.
     pub directives: PersistedDirectives,
     /// Attribute prefixes used to generate names (e.g., {"bucket_name": "my-app-"})
-    pub prefixes: std::collections::BTreeMap<String, String>,
+    pub(crate) prefixes: std::collections::BTreeMap<String, String>,
     /// Compatibility records left by automatic naming in earlier versions.
     /// Retained until configuration admission authorizes their cleanup.
     pub name_overrides: HashMap<String, NameOverride>,
@@ -341,6 +357,28 @@ pub struct DecodedResourceState {
     /// Set semantics are provided by
     /// [`crate::resource::ResolvedDependencies`].
     pub dependency_bindings: PersistedDestroyDependencies,
+}
+
+impl DecodedResourceState {
+    /// Borrow the current instance decoded together with this row's prefixes.
+    pub fn current(&self) -> &CurrentInstance {
+        &self.current
+    }
+
+    /// Borrow the prefixes decoded together with this row's current instance.
+    pub fn prefixes(&self) -> &BTreeMap<String, String> {
+        &self.prefixes
+    }
+
+    /// Read prefixes, persisted values, and issued names from this complete row.
+    /// Refreshed values and their pending re-read marker take precedence over
+    /// persisted values; the overlay cannot replace prefixes or issued names.
+    pub fn prefix_state_info(
+        &self,
+        current: Option<&crate::resource::SnapshotState>,
+    ) -> Option<crate::identifier::PrefixStateInfo> {
+        crate::identifier::PrefixStateInfo::from_state_row(self, current)
+    }
 }
 
 #[derive(Debug, Clone)]

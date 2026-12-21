@@ -79,6 +79,7 @@ use carina_core::effect::{AddressedMoves, ResolvedExplicitMove, ResolvedMovePair
 use carina_core::paths::ResolvedPath;
 use carina_core::provider::{MetadataComparisonResolver, ResourceComparisonResolver};
 use carina_core::resource::PersistedDirectives;
+#[cfg(test)]
 use carina_core::state_document::CurrentInstance;
 use carina_core::validation::admission::configuration::provider::{
     construction as prepare_provider_construction, empty_construction,
@@ -146,13 +147,13 @@ use carina_core::provider::{
 };
 use carina_core::provider_source::ProviderSource;
 use carina_core::resolved_graph::DataSourceReadGraphMetadata;
-#[cfg(test)]
-use carina_core::resource::DeferredValue;
 use carina_core::resource::{
-    AbsoluteBindingAddress, BindingAddress, ConcreteValue, Current, DataSource, LiveComposition,
-    ModuleSource, NoPlaceholder, ParserPlaceholder, PartialReadMarker, PlaceholderKind,
-    ResolvedResource, ResolvedResourceId, Resource, ResourceId, SnapshotState as State, Value,
+    AbsoluteBindingAddress, BindingAddress, Current, DataSource, LiveComposition, ModuleSource,
+    NoPlaceholder, ParserPlaceholder, PartialReadMarker, PlaceholderKind, ResolvedResource,
+    ResolvedResourceId, Resource, ResourceId, SnapshotState as State, Value,
 };
+#[cfg(test)]
+use carina_core::resource::{ConcreteValue, DeferredValue};
 #[cfg(any(test, feature = "test-utils"))]
 use carina_core::schema::ValidatedResourceSchema;
 use carina_core::schema::{
@@ -162,9 +163,11 @@ use carina_core::schema::{
 use carina_core::shutdown::{ShutdownPhase, ShutdownToken};
 use carina_core::validation;
 use carina_provider_mock::{BUILTIN_PROVIDER_NAME, ConfiguredBuiltinMock};
+#[cfg(test)]
+use carina_state::ResourceState;
 use carina_state::{
     LoadedOrphans, PreparedRows, RefreshRows, RefreshTarget, RefreshableCurrent, RefreshableOrphan,
-    RefreshableOrphans, ResolvedRemovedClaims, ResourceState, StateFile,
+    RefreshableOrphans, ResolvedRemovedClaims, StateFile,
 };
 
 #[cfg(test)]
@@ -4174,7 +4177,7 @@ pub fn reconcile_prefixed_names(resources: &mut [Resource], state_file: &Option<
 
     identifier::reconcile_prefixed_names(resources, &|provider, resource_type, name| {
         let persisted = state_file.find_resource(provider, resource_type, name)?;
-        prefix_state_info(persisted, None)
+        persisted.prefix_state_info(None)
     });
 }
 
@@ -4188,77 +4191,8 @@ pub(crate) fn reconcile_canonical_prefixed_names<E>(
 
     resources.reconcile_prefixed_names(&|provider, resource_type, name| {
         let persisted = state_file.find_resource(provider, resource_type, name)?;
-        prefix_state_info(persisted, None)
+        persisted.prefix_state_info(None)
     });
-}
-
-/// Build the one prefix-reconciliation view used before and after refresh.
-///
-/// `current == None` means no attribute-bearing refresh is available, so
-/// persisted values, issued names, and pending re-read markers are authoritative.
-/// Once a refreshed state is supplied, its concrete strings and marker take
-/// precedence; persisted concrete strings remain only as the read-omission/out-of-band-deletion
-/// fallback, and a persisted marker is deliberately ignored.
-fn prefix_state_info(
-    persisted: &ResourceState,
-    current: Option<&State>,
-) -> Option<PrefixStateInfo> {
-    let (persisted_values, pending) = match persisted.current() {
-        CurrentInstance::Applied { attributes, .. }
-        | CurrentInstance::MissingIdentifier { attributes, .. } => {
-            (attributes.plain_string_values(), None)
-        }
-        CurrentInstance::CreateInFlight { pending } => (BTreeMap::new(), Some(pending)),
-        CurrentInstance::None | CurrentInstance::CreateOutcomeUnknown { .. } => return None,
-    };
-    let mut attribute_values = BTreeMap::new();
-
-    if let Some(current) = current {
-        attribute_values.extend(current.attributes.iter().filter_map(|(name, value)| {
-            let Value::Concrete(ConcreteValue::String(value)) = value else {
-                return None;
-            };
-            Some((
-                name.clone(),
-                identifier::PrefixStateValue::Known(value.expose_plaintext().to_string()),
-            ))
-        }));
-        if let Some(marker) = current.partial_read.as_ref() {
-            for attribute in marker.missing_attributes() {
-                attribute_values
-                    .entry(attribute.clone())
-                    .or_insert_with(|| {
-                        identifier::PrefixStateValue::PendingReRead(marker.pending().clone())
-                    });
-            }
-        }
-        for (name, value) in persisted_values {
-            attribute_values
-                .entry(name)
-                .or_insert(identifier::PrefixStateValue::Known(value));
-        }
-    } else {
-        attribute_values.extend(
-            persisted_values
-                .into_iter()
-                .map(|(name, value)| (name, identifier::PrefixStateValue::Known(value))),
-        );
-        if let Some(marker) = persisted.partial_read() {
-            for attribute in marker.missing_attributes() {
-                attribute_values
-                    .entry(attribute.clone())
-                    .or_insert_with(|| {
-                        identifier::PrefixStateValue::PendingReRead(marker.pending().clone())
-                    });
-            }
-        }
-    }
-
-    Some(PrefixStateInfo::new(
-        persisted.prefixes.clone(),
-        attribute_values,
-        pending,
-    ))
 }
 
 type PrefixStateKey = (String, String, String);
@@ -4321,7 +4255,7 @@ fn refreshed_prefix_state_info(
                     Current::CreateOutcomeUnknown(_unknown) => return None,
                     Current::MissingIdentifier(state) => Some(state.state()),
                 };
-                let state_info = prefix_state_info(persisted, current_state)?;
+                let state_info = persisted.prefix_state_info(current_state)?;
                 Some((
                     prefix_state_key(&resource.id.provider, &resource.id.resource_type, identity),
                     state_info,

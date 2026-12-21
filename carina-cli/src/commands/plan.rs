@@ -2122,9 +2122,15 @@ impl DecodedPlanFile {
                 let row_in_flight = match row.current() {
                     carina_state::CurrentInstance::CreateInFlight { pending: _pending } => true,
                     carina_state::CurrentInstance::CreateOutcomeUnknown { unknown } => {
+                        if &locked_id != unknown.id() {
+                            return Err(LockedStateReloadError::Config(format!(
+                                "locked state row {locked_id} contains an outcome-unknown create for {}; cannot pair recovery names with a different address",
+                                unknown.id(),
+                            )));
+                        }
                         if planned_unknown_origins.get(&locked_id) != Some(unknown.started_at()) {
-                            return Err(carina_core::plan::PlanError::create_outcome_unknown_at(
-                                locked_id, unknown,
+                            return Err(carina_core::plan::PlanError::create_outcome_unknown(
+                                unknown,
                             )
                             .into());
                         }

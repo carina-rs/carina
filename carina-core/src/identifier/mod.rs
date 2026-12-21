@@ -32,8 +32,7 @@ use crate::effect::ResolvedMove;
 use crate::name_override::NameOverride;
 use crate::parser::{SourceSpan, StateBlock, StateBlockAddress};
 use crate::provider::{
-    ComparisonResolutionError, InFlightCreate, IssuedNames, ProviderFactory,
-    ResourceComparisonResolver,
+    ComparisonResolutionError, IssuedNames, ProviderFactory, ResourceComparisonResolver,
 };
 use crate::resource::{
     AnonymousIdentityModuleSource, ApplyTimeUnknown, BindingAddress, ConcreteValue, DataSource,
@@ -1917,30 +1916,123 @@ pub fn resolve_attr_prefix_findings<
 /// use carina_core::{identifier::PrefixStateInfo, provider::IssuedNames};
 /// fn replace(info: &mut PrefixStateInfo) { info.issued_names = IssuedNames::NotRecorded; }
 /// ```
+///
+/// ```compile_fail,E0616
+/// use carina_core::identifier::PrefixStateInfo;
+/// fn read(info: &PrefixStateInfo) { let _ = &info.prefixes; }
+/// ```
+///
+/// ```compile_fail,E0616
+/// use carina_core::identifier::PrefixStateInfo;
+/// fn replace(info: &mut PrefixStateInfo) { info.prefixes = Default::default(); }
+/// ```
+///
+/// ```compile_fail,E0616
+/// use carina_core::identifier::PrefixStateInfo;
+/// fn read(info: &PrefixStateInfo) { let _ = &info.attribute_values; }
+/// ```
+///
+/// ```compile_fail,E0616
+/// use carina_core::identifier::PrefixStateInfo;
+/// fn replace(info: &mut PrefixStateInfo) { info.attribute_values = Default::default(); }
+/// ```
+///
+/// ```compile_fail,E0616
+/// use carina_core::identifier::PrefixStateInfo;
+/// fn read(info: &PrefixStateInfo) { let _ = &info.issued_names; }
+/// ```
+///
+/// Prefixes and pending names cannot be supplied separately:
+///
+/// ```compile_fail,E0599
+/// use carina_core::{identifier::PrefixStateInfo, provider::InFlightCreate};
+/// fn substitute_prefixes(pending: &InFlightCreate) {
+///     let _ = PrefixStateInfo::new(Default::default(), Default::default(), Some(pending));
+/// }
+/// ```
 #[derive(Clone)]
 pub struct PrefixStateInfo {
     /// Attribute prefixes stored in state (e.g., {"bucket_name": "my-app-"})
-    pub prefixes: std::collections::BTreeMap<String, String>,
+    prefixes: BTreeMap<String, String>,
     /// Attribute values available for prefix reconciliation.
-    pub attribute_values: BTreeMap<String, PrefixStateValue>,
+    attribute_values: BTreeMap<String, PrefixStateValue>,
     /// Prefix-generated names sent by an unfinished create, if recorded.
     issued_names: IssuedNames,
 }
 
 impl PrefixStateInfo {
-    /// Read issued names from the state row's pending create, if it has one.
-    pub fn new(
-        prefixes: BTreeMap<String, String>,
-        attribute_values: BTreeMap<String, PrefixStateValue>,
-        pending: Option<&InFlightCreate>,
-    ) -> Self {
-        Self {
-            prefixes,
-            attribute_values,
-            issued_names: pending.map_or(IssuedNames::NotRecorded, |pending| {
-                pending.issued_names().clone()
-            }),
+    pub(crate) fn from_state_row(
+        row: &crate::state_document::DecodedResourceState,
+        current: Option<&crate::resource::SnapshotState>,
+    ) -> Option<Self> {
+        use crate::state_document::CurrentInstance;
+
+        let (persisted_values, persisted_marker, issued_names) = match &row.current {
+            CurrentInstance::Applied {
+                attributes,
+                partial_read,
+                ..
+            }
+            | CurrentInstance::MissingIdentifier {
+                attributes,
+                partial_read,
+                ..
+            } => (
+                attributes.plain_string_values(),
+                partial_read.as_ref(),
+                IssuedNames::NotRecorded,
+            ),
+            CurrentInstance::CreateInFlight { pending } => {
+                (BTreeMap::new(), None, pending.issued_names().clone())
+            }
+            CurrentInstance::None | CurrentInstance::CreateOutcomeUnknown { .. } => return None,
+        };
+        let mut attribute_values = BTreeMap::new();
+        if let Some(current) = current {
+            attribute_values.extend(current.attributes.iter().filter_map(|(name, value)| {
+                let Value::Concrete(ConcreteValue::String(value)) = value else {
+                    return None;
+                };
+                Some((
+                    name.clone(),
+                    PrefixStateValue::Known(value.expose_plaintext().to_string()),
+                ))
+            }));
+            if let Some(marker) = current.partial_read.as_ref() {
+                for attribute in marker.missing_attributes() {
+                    attribute_values
+                        .entry(attribute.clone())
+                        .or_insert_with(|| {
+                            PrefixStateValue::PendingReRead(marker.pending().clone())
+                        });
+                }
+            }
+            for (name, value) in persisted_values {
+                attribute_values
+                    .entry(name)
+                    .or_insert(PrefixStateValue::Known(value));
+            }
+        } else {
+            attribute_values.extend(
+                persisted_values
+                    .into_iter()
+                    .map(|(name, value)| (name, PrefixStateValue::Known(value))),
+            );
+            if let Some(marker) = persisted_marker {
+                for attribute in marker.missing_attributes() {
+                    attribute_values
+                        .entry(attribute.clone())
+                        .or_insert_with(|| {
+                            PrefixStateValue::PendingReRead(marker.pending().clone())
+                        });
+                }
+            }
         }
+        Some(Self {
+            prefixes: row.prefixes.clone(),
+            attribute_values,
+            issued_names,
+        })
     }
 }
 
