@@ -6253,7 +6253,7 @@ impl<'state> ProjectedStateRead<'state> {
     fn saved_dependency_bindings(
         &self,
         resources: &[Resource],
-    ) -> HashMap<ResourceId, carina_core::resource::PersistedDestroyDependencies> {
+    ) -> HashMap<ResourceId, carina_core::resource::StateDestroyDependencies> {
         let Some(state_file) = self.state_file else {
             return HashMap::new();
         };
@@ -6767,7 +6767,7 @@ impl<'state> DetectedDeferredForExpansionPrelude<'state> {
 
     pub(crate) fn saved_dependency_bindings(
         &self,
-    ) -> HashMap<ResourceId, carina_core::resource::PersistedDestroyDependencies> {
+    ) -> HashMap<ResourceId, carina_core::resource::StateDestroyDependencies> {
         self.automatic_moves
             .state_read_projection(self.prelude.state_file.as_ref())
             .saved_dependency_bindings(&self.prelude.sorted_resources)
@@ -6974,7 +6974,7 @@ pub(crate) struct AddressedDataSourceReadInputs<'a, 'backend> {
     pub remote_bindings: &'a LoadedUpstreamBindings,
     pub schemas: &'a SchemaRegistry,
     pub saved_dep_bindings:
-        &'a HashMap<ResourceId, carina_core::resource::PersistedDestroyDependencies>,
+        &'a HashMap<ResourceId, carina_core::resource::StateDestroyDependencies>,
     pub cancel: Option<&'a ShutdownToken>,
 }
 
@@ -7448,8 +7448,7 @@ struct LiveExpandedChildrenInputs<'a, 'backend> {
     provider: &'a dyn HostProvider,
     normalizer: &'a dyn HostNormalizer,
     state_file: &'a StateFile,
-    saved_dep_bindings:
-        &'a HashMap<ResourceId, carina_core::resource::PersistedDestroyDependencies>,
+    saved_dep_bindings: &'a HashMap<ResourceId, carina_core::resource::StateDestroyDependencies>,
     refresh_phase: &'a RefreshPhase<'backend>,
     schemas: &'a SchemaRegistry,
 }
@@ -7552,7 +7551,7 @@ pub(crate) struct RefreshedDesiredInputs<'a, 'backend> {
     pub preread: &'a PreparedProviderSecrets,
     pub refresh_phase: &'a RefreshPhase<'backend>,
     pub saved_dependencies:
-        &'a HashMap<ResourceId, carina_core::resource::PersistedDestroyDependencies>,
+        &'a HashMap<ResourceId, carina_core::resource::StateDestroyDependencies>,
 }
 
 /// Re-enter the existing canonical expansion/preparation path using refreshed
@@ -8623,7 +8622,7 @@ pub(crate) struct ExpandRefreshAndLiftInputs<'a, 'backend, P: HostProvider + Hos
     pub remote_bindings: &'a LoadedUpstreamBindings,
     pub state_file: &'a Option<StateFile>,
     pub saved_dep_bindings:
-        &'a HashMap<ResourceId, carina_core::resource::PersistedDestroyDependencies>,
+        &'a HashMap<ResourceId, carina_core::resource::StateDestroyDependencies>,
     pub refresh_phase: &'a RefreshPhase<'backend>,
     pub schemas: &'a carina_core::schema::SchemaRegistry,
     pub identity_context: &'a WiringContext,
@@ -8644,7 +8643,7 @@ pub(crate) struct ValidatedExpandRefreshAndLiftInputs<
     pub remote_bindings: &'a LoadedUpstreamBindings,
     pub state_file: &'a Option<StateFile>,
     pub saved_dep_bindings:
-        &'a HashMap<ResourceId, carina_core::resource::PersistedDestroyDependencies>,
+        &'a HashMap<ResourceId, carina_core::resource::StateDestroyDependencies>,
     pub refresh_phase: &'a RefreshPhase<'backend>,
 }
 
@@ -8673,7 +8672,7 @@ async fn expand_refresh_and_lift_states<E: Clone, P: HostProvider + HostNormaliz
 pub(crate) struct LiveReplacementReadInputs<'a, 'backend> {
     pub reconciled: ReconciledDeferredForExpansion,
     pub saved_dep_bindings:
-        &'a HashMap<ResourceId, carina_core::resource::PersistedDestroyDependencies>,
+        &'a HashMap<ResourceId, carina_core::resource::StateDestroyDependencies>,
     pub refresh_phase: &'a RefreshPhase<'backend>,
     pub cancel: &'a ShutdownToken,
 }
@@ -10213,7 +10212,7 @@ pub(crate) struct RefreshResourceSetInputs<'a, 'backend> {
     pub state_file: Option<&'a StateFile>,
     pub schemas: &'a SchemaRegistry,
     pub saved_dep_bindings:
-        &'a HashMap<ResourceId, carina_core::resource::PersistedDestroyDependencies>,
+        &'a HashMap<ResourceId, carina_core::resource::StateDestroyDependencies>,
 }
 
 /// Refresh resources at their own addresses. Post-expansion children use this
@@ -10343,7 +10342,7 @@ pub(crate) struct ReadDataSourcesInputs<'a, 'backend> {
     pub schemas: &'a SchemaRegistry,
     pub wait_aliases: &'a [WaitAliasSpec],
     pub saved_dep_bindings:
-        &'a HashMap<ResourceId, carina_core::resource::PersistedDestroyDependencies>,
+        &'a HashMap<ResourceId, carina_core::resource::StateDestroyDependencies>,
     /// When present, stop dispatching new provider reads as soon as the
     /// command enters graceful shutdown. Reads already in flight are drained.
     pub cancel: Option<&'a ShutdownToken>,
@@ -10477,7 +10476,7 @@ pub(crate) struct ExpandedDataSourceReadInputs<'a, 'backend> {
     pub schemas: &'a SchemaRegistry,
     pub wait_aliases: &'a [WaitAliasSpec],
     pub saved_dep_bindings:
-        &'a HashMap<ResourceId, carina_core::resource::PersistedDestroyDependencies>,
+        &'a HashMap<ResourceId, carina_core::resource::StateDestroyDependencies>,
     pub cancel: Option<&'a ShutdownToken>,
 }
 

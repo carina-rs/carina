@@ -77,13 +77,13 @@ fn cascade_source_carries_prefix_values_and_uncarried_dependency_provenance() {
         &[explicit_id.clone()].into_iter().collect()
     );
     assert_eq!(
-        source.persisted_value_destroy_dependencies(),
+        &source.persisted_value_destroy_dependencies(),
         &crate::resource::PersistedDestroyDependencies::from_graph_projection([
             prefix_id, other_id
         ])
     );
     assert_eq!(
-        source.persisted_explicit_destroy_dependencies(),
+        &source.persisted_explicit_destroy_dependencies(),
         &crate::resource::PersistedDestroyDependencies::from_graph_projection([explicit_id])
     );
 }

@@ -1119,7 +1119,7 @@ against v21 state can still apply after conversion.
 
 State format 21 stores current and deposed dependencies and persisted
 `depends_on` directives as complete managed resource addresses. Full-state reads
-accept v22 and convert v21 on read; see [State format upgrades](../site/src/content/guides/state-management.md#state-format-upgrades)
+accept v23 and convert v21/v22 on read; see [State format upgrades](../site/src/content/guides/state-management.md#state-format-upgrades)
 for rewriting older state. Saved plans from earlier formats must be regenerated.
 Exports-only reads check `exports_version` without inspecting the state body
 version, so v17 and later bodies, including future versions, remain readable

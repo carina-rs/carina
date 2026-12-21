@@ -88,7 +88,7 @@ let distribution = mock.test.resource {{
                 .with_attribute("web_acl_arn", serde_json::json!("web-acl-old-id"));
         distribution.binding = Some(absolute_binding("distribution"));
         distribution.dependency_bindings =
-            carina_core::resource::PersistedDestroyDependencies::decode_persisted(
+            carina_core::resource::StateDestroyDependencies::decode_persisted(
                 [
                     carina_core::resource::ResolvedResourceId::with_provider_identity(
                         "mock",

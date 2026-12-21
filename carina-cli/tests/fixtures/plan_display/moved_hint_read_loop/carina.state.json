@@ -70,7 +70,8 @@
         {
           "identity": "cert",
           "provider": "aws",
-          "resource_type": "acm.Certificate"
+          "resource_type": "acm.Certificate",
+          "kind": "Value"
         }
       ],
       "directives": {
@@ -109,5 +110,5 @@
     }
   ],
   "serial": 1,
-  "version": 22
+  "version": 23
 }

@@ -1903,10 +1903,8 @@ mod tests {
             );
             let decoded: Directives = serde_json::from_value(encoded).unwrap();
             assert_eq!(decoded, resolved);
-            let persisted = PersistedDirectives::from_resolved(
-                &decoded,
-                PersistedDestroyDependencies::default(),
-            );
+            let persisted =
+                PersistedDirectives::from_resolved(&decoded, StateDestroyDependencies::default());
             assert_eq!(
                 serde_json::to_value(&persisted).unwrap(),
                 serde_json::to_value(&decoded).unwrap()

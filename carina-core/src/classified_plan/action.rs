@@ -4,8 +4,8 @@ use crate::effect::{Effect, EffectGeneration, EffectResourceRef};
 use crate::provider::AppliedIdentifier;
 use crate::resource::{
     AbsoluteBindingAddress, Directives, LoopElementOrigin, ModuleSource, NoPlaceholder,
-    PersistedDestroyDependencies, PlanValueKind, ResolvedDataSource, ResolvedDependencies,
-    ResolvedResource, ResolvedResourceId, ResourceId, ResourceIdentity, Value,
+    PlanValueKind, ResolvedDataSource, ResolvedDependencies, ResolvedResource, ResolvedResourceId,
+    ResourceId, ResourceIdentity, StateDestroyDependencies, Value,
 };
 
 /// Evidence that this query remains pending after final planning. A raw read
@@ -59,7 +59,7 @@ pub enum PlanAction<S = ModuleSource, V: PlanValueKind = NoPlaceholder> {
         generation: EffectGeneration,
         directives: Directives,
         binding: Option<AbsoluteBindingAddress>,
-        dependencies: PersistedDestroyDependencies,
+        dependencies: StateDestroyDependencies,
         explicit_dependencies: ResolvedDependencies,
         blocked_by_updates: ResolvedDependencies,
     },

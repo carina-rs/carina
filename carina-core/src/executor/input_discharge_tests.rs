@@ -272,7 +272,7 @@ fn replacement_with_delete_dependencies(
     plan: &mut Plan,
     create: ResolvedResource,
     cbd: bool,
-    dependencies: crate::resource::PersistedDestroyDependencies,
+    dependencies: crate::resource::StateDestroyDependencies,
 ) {
     let old = DeferredReplaceDelete {
         id: create.resolved_id(),
@@ -489,7 +489,7 @@ async fn input_discharge_cascade_preparation_excludes_teardown_and_dispatch_orde
         &mut plan,
         resources[2].clone(),
         false,
-        crate::resource::PersistedDestroyDependencies::from_test_dependencies([
+        crate::resource::StateDestroyDependencies::from_test_dependencies([
             resources[1].resolved_id()
         ]),
     );
@@ -1738,7 +1738,8 @@ fn round1_rule_bearing_template_keeps_unrelated_delete_and_non_input_edges() {
         (unrelated, BTreeSet::new()),
         (non_input, BTreeSet::new()),
     ]);
-    nodes.dependencies(&effects, &mut deps);
+    let prerequisites = crate::effect::deps::PreparationPrerequisites::from_plan(&effects, &deps);
+    nodes.dependencies(&prerequisites, &mut deps);
     assert_eq!(deps[&template], BTreeSet::from([unrelated, non_input]));
     assert!(deps[&own_deletes[0]].contains(&template));
     assert!(deps[&own_deletes[1]].contains(&template));

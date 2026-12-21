@@ -15,7 +15,7 @@ By default, state is stored locally as `carina.state.json`. Use `backend local {
 
 ### State format upgrades
 
-Carina's full-state commands write state format v22 and convert v21 on read. State at v20 or older must be
+Carina's full-state commands write state format v23 and convert v21/v22 on read. State at v20 or older must be
 rewritten once with carina v0.15.0: run `carina apply` or `carina state refresh`
 with that release, then retry with the current binary. The state body version
 is checked before exports-version validation and resource-row decoding.
@@ -28,7 +28,15 @@ is checked before exports-version validation and resource-row decoding.
 `pending_removals`, prefixed by the node's path.
 
 Current and deposed dependency metadata and persisted `depends_on` directives
-store complete managed resource IDs. Current instances distinguish applied
+store complete managed resource IDs and a required dependency kind: `Value`,
+`OrderOnlyThroughWait`, or `NotRecorded`. Dependencies decoded from v21/v22 or
+written by a saved-plan apply are `NotRecorded` and retain conservative ordering.
+A live apply rewrites affected rows with the graph-derived kinds; `carina state refresh`
+rewrites the kinds even when remote values have not changed. If a replacement
+is blocked by unrecorded wait dependencies, run `carina state refresh` to enable
+the new ordering before planning again. The saved-plan format is unchanged.
+
+Current instances distinguish applied
 resources, resumable creates, missing identifiers, deposed-only rows, and
 `create_outcome_unknown` recovery rows. A token-less unknown create may have
 reached the cloud; Carina does not refresh, destroy, or re-create it automatically.
@@ -66,7 +74,7 @@ and user map keys beginning with `$` are escaped with one additional `$`.
 For example, a user `$secret` key is stored as `$$secret`.
 
 Self-contained `argon2-legacy:<salt-hex>:<hash-hex>` digests remain valid in
-v22 `$secret` objects. Verification needs no original resource address. A state
+v23 `$secret` objects. Verification needs no original resource address. A state
 write with matching plaintext replaces this digest with a standard
 `$argon2id$...` PHC digest containing a fresh random salt and explicit Argon2
 parameters.
@@ -504,7 +512,7 @@ Use the original element values to pair old indices with new keys. When the list
 
 When the iterable is still unknown at plan time, the loop's existing children are replaced. To preserve the old addresses, keep `for (i, x) in list`. Materialize and inspect the collection, then switch to value keys and author moves when the list is known at plan time.
 
-Regenerate saved plans after upgrading. The current saved-plan format is 55; plans from earlier formats, including 54, are rejected. Recreate them with `carina plan --out`. State uses version 22 and converts v21 on read without requiring a new format 55 plan.
+Regenerate saved plans after upgrading. The current saved-plan format is 55; plans from earlier formats, including 54, are rejected. Recreate them with `carina plan --out`. State uses version 23 and converts v21 and v22 on read without requiring a new format 55 plan.
 
 ## Removing resources from state
 

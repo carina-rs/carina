@@ -314,15 +314,14 @@ fn deferred_replace_plan_file(project: &Path, state: &StateFile) -> PlanFile {
                     .expect("fixture identifier is non-empty"),
                 directives: Directives::default(),
                 binding: Some(absolute_binding("validation_records[0]")),
-                dependencies:
-                    carina_core::resource::PersistedDestroyDependencies::decode_persisted(
-                        [carina_core::resource::ResolvedResourceId::new(
-                            cert.id.clone(),
-                        )]
-                        .into_iter()
-                        .collect(),
-                    )
-                    .unwrap(),
+                dependencies: carina_core::resource::StateDestroyDependencies::decode_persisted(
+                    [carina_core::resource::ResolvedResourceId::new(
+                        cert.id.clone(),
+                    )]
+                    .into_iter()
+                    .collect(),
+                )
+                .unwrap(),
                 explicit_dependencies: Default::default(),
                 blocked_by_updates: Default::default(),
             }])

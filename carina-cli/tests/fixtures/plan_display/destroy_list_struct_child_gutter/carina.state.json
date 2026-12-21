@@ -69,7 +69,8 @@
         {
           "identity": "role",
           "provider": "awscc",
-          "resource_type": "iam.Role"
+          "resource_type": "iam.Role",
+          "kind": "Value"
         }
       ],
       "directives": {
@@ -114,7 +115,8 @@
         {
           "identity": "role",
           "provider": "awscc",
-          "resource_type": "iam.Role"
+          "resource_type": "iam.Role",
+          "kind": "Value"
         }
       ],
       "directives": {
@@ -141,5 +143,5 @@
     }
   ],
   "serial": 1,
-  "version": 22
+  "version": 23
 }

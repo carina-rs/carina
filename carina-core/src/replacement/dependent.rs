@@ -1,9 +1,11 @@
 //! Replacement reasons ordered by system identity, independently of display text.
 
 use std::collections::BTreeSet;
+use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+use crate::hint::ProjectCommand;
 use crate::non_empty::NonEmptyVec;
 use crate::provider_text::{DiagnosticText, DiagnosticTextBuilder};
 use crate::resource::ResolvedResourceId;
@@ -19,6 +21,10 @@ impl Dependent {
         Self(id)
     }
 
+    pub(crate) fn resource_id(&self) -> &ResolvedResourceId {
+        &self.0
+    }
+
     /// The sole diagnostic spelling for both concrete and deferred dependents.
     pub fn render(&self) -> String {
         self.0.to_string()
@@ -30,7 +36,17 @@ impl Dependent {
 /// Decoding requires that sequence to already be strictly increasing.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "Vec<Dependent>", into = "Vec<Dependent>")]
-pub struct Dependents(NonEmptyVec<Dependent>);
+pub struct Dependents {
+    dependents: NonEmptyVec<Dependent>,
+    // Runtime evidence is omitted by the existing Vec<Dependent> wire conversion.
+    prior_not_recorded: BTreeSet<PriorNotRecordedDependency>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct PriorNotRecordedDependency {
+    consumer: ResolvedResourceId,
+    resource: ResolvedResourceId,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[error("empty ordered set of replacement dependents")]
@@ -52,12 +68,38 @@ impl Dependents {
     }
 
     pub fn iter(&self) -> impl ExactSizeIterator<Item = &Dependent> {
-        self.0.iter()
+        self.dependents.iter()
     }
 
     pub(crate) fn extend(&mut self, dependents: impl IntoIterator<Item = Dependent>) {
-        *self = Self::try_from_iter(self.iter().cloned().chain(dependents))
-            .expect("union retains the existing non-empty set");
+        self.dependents = Self::try_from_iter(self.iter().cloned().chain(dependents))
+            .expect("union retains the existing non-empty set")
+            .dependents;
+    }
+
+    pub(crate) fn record_prior_not_recorded(
+        &mut self,
+        consumer: ResolvedResourceId,
+        resource: ResolvedResourceId,
+    ) {
+        self.prior_not_recorded
+            .insert(PriorNotRecordedDependency { consumer, resource });
+    }
+
+    pub(crate) fn push_prior_not_recorded_hints(
+        &self,
+        text: &mut DiagnosticTextBuilder,
+        project_dir: &Path,
+    ) {
+        for dependency in &self.prior_not_recorded {
+            text.push_str("\n  The dependency of ");
+            text.push_inline_str(&dependency.consumer.to_string());
+            text.push_str(" on ");
+            text.push_inline_str(&dependency.resource.to_string());
+            text.push_str(" was recorded before dependency kinds existed; run `");
+            text.push_inline_str(&ProjectCommand::new("state refresh", project_dir).to_string());
+            text.push_str("` to record them, then plan again.");
+        }
     }
 
     /// The full set is persisted. Diagnostics can grow with the number of
@@ -100,7 +142,10 @@ impl Dependents {
 
 impl From<Dependent> for Dependents {
     fn from(dependent: Dependent) -> Self {
-        Self(NonEmptyVec::from_vec(vec![dependent]).expect("singleton is non-empty"))
+        Self {
+            dependents: NonEmptyVec::from_vec(vec![dependent]).expect("singleton is non-empty"),
+            prior_not_recorded: BTreeSet::new(),
+        }
     }
 }
 
@@ -109,7 +154,10 @@ impl TryFrom<BTreeSet<Dependent>> for Dependents {
 
     fn try_from(dependents: BTreeSet<Dependent>) -> Result<Self, Self::Error> {
         NonEmptyVec::from_vec(dependents.into_iter().collect())
-            .map(Self)
+            .map(|dependents| Self {
+                dependents,
+                prior_not_recorded: BTreeSet::new(),
+            })
             .ok_or(EmptyDependents)
     }
 }
@@ -126,13 +174,16 @@ impl TryFrom<Vec<Dependent>> for Dependents {
         {
             return Err(DependentsDecodeError::NotStrictlyIncreasing);
         }
-        Ok(Self(dependents))
+        Ok(Self {
+            dependents,
+            prior_not_recorded: BTreeSet::new(),
+        })
     }
 }
 
 impl From<Dependents> for Vec<Dependent> {
     fn from(dependents: Dependents) -> Self {
-        dependents.0.into_vec()
+        dependents.dependents.into_vec()
     }
 }
 

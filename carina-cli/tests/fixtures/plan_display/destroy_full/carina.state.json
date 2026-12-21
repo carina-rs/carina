@@ -71,7 +71,8 @@
         {
           "identity": "ec2_vpc_fb75c929",
           "provider": "awscc",
-          "resource_type": "ec2.Vpc"
+          "resource_type": "ec2.Vpc",
+          "kind": "Value"
         }
       ],
       "directives": {
@@ -107,5 +108,5 @@
     }
   ],
   "serial": 1,
-  "version": 22
+  "version": 23
 }

@@ -14,7 +14,7 @@ use crate::parser::DeferredForExpression;
 use crate::parser::ResolvedDeferredForExpressions;
 use crate::plan::{
     CreateBeforeDestroyError, Plan, PlanError, PlanErrorKind, PreventDestroyAction,
-    ReplacementGroup, SatisfiedWait,
+    PriorConsumerUpdateBlock, ReplacementGroup, SatisfiedWait,
 };
 use crate::provider::{LiftedSavedAttrs, ProviderRouter};
 use crate::replacement::{Dependent, Dependents, ReplacementRequest, resolve_replacement};
@@ -1584,21 +1584,27 @@ pub fn block_deletes_on_prior_consumer_updates(
 ) {
     let consumers: Vec<(
         ResolvedResourceId,
+        crate::resource::StateDestroyDependencies,
         ResolvedDependencies,
-        ResolvedDependencies,
+        crate::resource::StateDestroyDependencies,
     )> = plan
         .effects()
         .iter()
         .filter_map(|effect| match effect {
             Effect::Update { from, to, .. } => {
-                let mut prior_dependencies = from.dependency_bindings.to_resolved_dependencies();
+                let mut prior_dependencies = from.dependency_bindings.clone();
                 if let Some(directives) = prior_directives.get(&from.id) {
-                    prior_dependencies.extend(directives.depends_on.iter().cloned());
+                    prior_dependencies.extend_projected(&directives.depends_on);
                 }
                 Some((
                     to.resolved_id(),
                     prior_dependencies,
                     to.all_dependencies().cloned().collect(),
+                    {
+                        let mut closure = to.state_value_destroy_dependencies().clone();
+                        closure.extend_projected(to.state_explicit_destroy_dependencies());
+                        closure
+                    },
                 ))
             }
             Effect::Read { .. }
@@ -1615,6 +1621,7 @@ pub fn block_deletes_on_prior_consumer_updates(
         })
         .collect();
 
+    let mut blocks = BTreeMap::new();
     for effect in plan.effects_mut() {
         let Effect::Delete {
             id,
@@ -1625,17 +1632,39 @@ pub fn block_deletes_on_prior_consumer_updates(
         else {
             continue;
         };
-        for (consumer_id, prior_dependencies, desired_dependencies) in &consumers {
+        for (consumer_id, prior_dependencies, desired_dependencies, desired_closure) in &consumers {
             if consumer_id == id {
                 continue;
             }
-            let should_add_inverse_edge =
-                prior_dependencies.contains(id) && !desired_dependencies.contains(id);
-            if should_add_inverse_edge {
+            let cause = match prior_dependencies.kind(id) {
+                Some(crate::resource::StateDependencyKind::OrderOnlyThroughWait)
+                    if !desired_closure.contains(id) =>
+                {
+                    Some(PriorConsumerUpdateBlock::DependencyRemoved)
+                }
+                Some(crate::resource::StateDependencyKind::Value)
+                    if !desired_dependencies.contains(id) =>
+                {
+                    Some(PriorConsumerUpdateBlock::PriorValue)
+                }
+                Some(crate::resource::StateDependencyKind::NotRecorded)
+                    if !desired_dependencies.contains(id) =>
+                {
+                    Some(if desired_closure.contains(id) {
+                        PriorConsumerUpdateBlock::PriorNotRecorded
+                    } else {
+                        PriorConsumerUpdateBlock::DependencyRemoved
+                    })
+                }
+                _ => None,
+            };
+            if let Some(cause) = cause {
                 blocked_by_updates.insert(consumer_id.clone());
+                blocks.insert((id.clone(), consumer_id.clone()), cause);
             }
         }
     }
+    plan.prior_consumer_update_blocks.extend(blocks);
 }
 
 fn pending_replace_from_parts(
@@ -1817,7 +1846,7 @@ impl PendingWaitPlan {
             }
             // The finished-plan read loop reclassifies completed readers and
             // replans before apply. This pass lowers only scheduled readers.
-            let wait_has_work = match wait_has_work(&plan, &current_states, target_id, &until) {
+            let wait_has_work = match wait_has_work(&plan, &current_states, &wb, &until) {
                 Ok(work) => work,
                 Err(error) => {
                     plan.add_error(PlanError::new(
@@ -1873,14 +1902,16 @@ impl PendingWaitPlan {
 }
 
 /// The shared work predicate for finished-plan read deferral and wait lowering
-/// (#3358 / #4706). Missing state, a pending remote mutation, or an unsatisfied
-/// cached predicate requires work. Secret evaluation failures remain typed.
+/// (#3358 / #4706 / #4708). Missing state, a pending remote mutation of the
+/// target or an explicit dependency, or an unsatisfied cached predicate requires
+/// work. Secret evaluation failures remain typed.
 pub fn wait_has_work(
     plan: &Plan,
     current_states: &HashMap<ResourceId, PlanInputCurrent>,
-    target_id: &ResolvedResourceId,
+    wait: &ResolvedWaitBinding,
     until: &WaitPredicate,
 ) -> Result<bool, crate::resource::UnavailableSecretError> {
+    let target_id = wait.target_id.id();
     let cached_state = current_states
         .get(target_id.as_inner())
         .and_then(|current| match current.current() {
@@ -1896,30 +1927,15 @@ pub fn wait_has_work(
     Ok(cached_inputs
         .as_ref()
         .map(|inputs| {
-            let target_attributes_may_change = plan.effects().iter().any(|effect| {
-                effect.resource_id() == target_id.as_inner() && can_change_remote_attributes(effect)
+            let prerequisites_may_change = plan.effects().iter().any(|effect| {
+                effect.can_change_remote_attributes()
+                    && (effect.resource_id() == target_id.as_inner()
+                        || wait.explicit_dependencies.contains(&effect.scheduler_id()))
             });
             let target_needs_wait = !until.evaluate(inputs);
-            target_attributes_may_change || target_needs_wait
+            prerequisites_may_change || target_needs_wait
         })
         .unwrap_or(true))
-}
-
-fn can_change_remote_attributes(effect: &Effect) -> bool {
-    match effect {
-        Effect::Read { .. } => false,            // Observes a data source.
-        Effect::Create(_) => true,               // Creates the remote object.
-        Effect::ResumeCreate { .. } => true,     // Continues an unfinished provider create.
-        Effect::Update { .. } => true,           // Writes remote attributes.
-        Effect::Delete { .. } => true,           // Removes the remote object.
-        Effect::Import { .. } => false,          // Reads and adopts an existing object into state.
-        Effect::Remove { .. } => false,          // Forgets local state without deleting the object.
-        Effect::Move { .. } => false,            // Changes only the local address.
-        Effect::ReleaseListKeys { .. } => false, // Changes only local ownership metadata.
-        Effect::Wait { .. } => false,            // Polls without writing remote attributes.
-        Effect::DeferredCreate(_) => true,       // Expands into provider creates.
-        Effect::DeferredReplace(_) => true,      // Expands into provider deletes and creates.
-    }
 }
 
 fn known_binding_names(

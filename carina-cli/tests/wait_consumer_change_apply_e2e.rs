@@ -185,7 +185,7 @@ fn wait_consumer_cascaded_update_from_direct_dependency_replacement() {
 }
 
 #[test]
-fn satisfied_wait_is_omitted_when_depends_on_target_is_replaced() {
+fn satisfied_wait_reruns_when_depends_on_target_is_replaced() {
     let initial = format!(
         "let v = mock.test.resource {{\n  name = \"v\"\n}}\n\n{}",
         INITIAL_CONFIG.replace(
@@ -206,10 +206,9 @@ fn satisfied_wait_is_omitted_when_depends_on_target_is_replaced() {
     let plan = scenario.carina(&["plan", "."]);
     assert_success("carina plan with replaced wait depends_on target", &plan);
     let stdout = String::from_utf8_lossy(&plan.stdout);
-    // carina#4708 tracks whether changing depends_on should rerun a satisfied wait.
     assert!(
-        !stdout.contains("> ready"),
-        "the satisfied wait with an unchanged target must be omitted; stdout:\n{stdout}",
+        stdout.contains("> ready"),
+        "the changed depends_on target must rerun the wait; stdout:\n{stdout}",
     );
 
     let apply = scenario.apply();
@@ -223,8 +222,8 @@ fn satisfied_wait_is_omitted_when_depends_on_target_is_replaced() {
         "the consumer update must complete; stdout:\n{stdout}",
     );
     assert!(
-        !stdout.contains("✓ Wait ready"),
-        "the omitted wait must not execute; stdout:\n{stdout}",
+        stdout.contains("✓ Wait ready"),
+        "the changed depends_on target must rerun the wait; stdout:\n{stdout}",
     );
     scenario.assert_no_changes();
 }

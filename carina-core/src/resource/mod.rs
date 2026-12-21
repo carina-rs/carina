@@ -15,11 +15,14 @@ pub(crate) use binding_map::BindingMapper;
 mod dependencies;
 pub use dependencies::{
     DeferredDependencyPhase, DeferredDependencyTemplate, NotAManagedRow,
-    PersistedDestroyDependencies, ResolvedDependencies, UnexpandedDependencyFields,
+    PersistedDestroyDependencies, ResolvedDependencies, StateDependencyKind,
+    StateDestroyDependencies, UnexpandedDependencyFields,
 };
 pub(crate) use dependencies::{
     DependencyRoute, ResolvedDependencyReads, SYNTHETIC_TYPE_PREFIX,
-    deserialize_persisted_destroy_dependencies, retain_deferred_iterable_dependencies,
+    deserialize_persisted_destroy_dependencies, deserialize_saved_state_destroy_dependencies,
+    deserialize_state_destroy_dependencies, retain_deferred_iterable_dependencies,
+    serialize_saved_state_destroy_dependencies,
 };
 pub(crate) mod directive_expr;
 pub(crate) use directive_expr::Substituted;
@@ -902,8 +905,8 @@ pub struct ResolvedResource<S = ModuleSource, P: ValueKind = NoPlaceholder> {
     resource: Resource<S, P, AbsoluteBindingAddress, ()>,
     value_dependencies: ResolvedDependencies,
     explicit_dependencies: ResolvedDependencies,
-    persisted_value_destroy_dependencies: PersistedDestroyDependencies,
-    persisted_explicit_destroy_dependencies: PersistedDestroyDependencies,
+    persisted_value_destroy_dependencies: StateDestroyDependencies,
+    persisted_explicit_destroy_dependencies: StateDestroyDependencies,
     value_dependency_reads: ResolvedDependencyReads,
 }
 
@@ -1118,8 +1121,10 @@ impl<S, P: ValueKind> From<ResolvedResource<S, P>> for SchemaUnresolvedResource<
             resource,
             value_dependencies,
             explicit_dependencies,
-            persisted_value_destroy_dependencies,
-            persisted_explicit_destroy_dependencies,
+            persisted_value_destroy_dependencies: persisted_value_destroy_dependencies
+                .to_persisted(),
+            persisted_explicit_destroy_dependencies: persisted_explicit_destroy_dependencies
+                .to_persisted(),
             value_dependency_reads,
         }
     }
@@ -1161,8 +1166,8 @@ impl<S, P: ValueKind> SchemaUnresolvedResource<S, P> {
             self.value_dependency_reads,
         )
         .with_persisted_destroy_dependencies(
-            self.persisted_value_destroy_dependencies,
-            self.persisted_explicit_destroy_dependencies,
+            self.persisted_value_destroy_dependencies.into(),
+            self.persisted_explicit_destroy_dependencies.into(),
         ))
     }
 }
@@ -1344,8 +1349,8 @@ impl<S, P: ValueKind> ResolvedResource<S, P> {
             resource,
             value_dependencies: ResolvedDependencies::default(),
             explicit_dependencies: ResolvedDependencies::default(),
-            persisted_value_destroy_dependencies: PersistedDestroyDependencies::default(),
-            persisted_explicit_destroy_dependencies: PersistedDestroyDependencies::default(),
+            persisted_value_destroy_dependencies: StateDestroyDependencies::default(),
+            persisted_explicit_destroy_dependencies: StateDestroyDependencies::default(),
             value_dependency_reads: ResolvedDependencyReads::default(),
         }
     }
@@ -1386,32 +1391,33 @@ impl<S, P: ValueKind> ResolvedResource<S, P> {
             resource,
             value_dependencies,
             explicit_dependencies,
-            persisted_value_destroy_dependencies: PersistedDestroyDependencies::default(),
-            persisted_explicit_destroy_dependencies: PersistedDestroyDependencies::default(),
+            persisted_value_destroy_dependencies: StateDestroyDependencies::default(),
+            persisted_explicit_destroy_dependencies: StateDestroyDependencies::default(),
             value_dependency_reads,
         }
     }
 
     pub(crate) fn with_persisted_destroy_dependencies(
         mut self,
-        value_dependencies: PersistedDestroyDependencies,
-        explicit_dependencies: PersistedDestroyDependencies,
+        value_dependencies: StateDestroyDependencies,
+        explicit_dependencies: StateDestroyDependencies,
     ) -> Self {
         self.persisted_value_destroy_dependencies = value_dependencies;
         self.persisted_explicit_destroy_dependencies = explicit_dependencies;
         self
     }
 
-    /// Restore graph-projected destroy edges from a current-format saved
-    /// plan. The opaque dependency values cannot be populated by ordinary
-    /// callers; this only reattaches projections previously minted by the
-    /// expanded graph and serialized alongside the resource.
+    /// Restore the address-only saved projection. Its state provenance is
+    /// always NotRecorded: the saved format cannot prove dependency kinds.
     pub fn with_saved_destroy_dependencies(
         self,
         value_dependencies: PersistedDestroyDependencies,
         explicit_dependencies: PersistedDestroyDependencies,
     ) -> Self {
-        self.with_persisted_destroy_dependencies(value_dependencies, explicit_dependencies)
+        self.with_persisted_destroy_dependencies(
+            value_dependencies.into(),
+            explicit_dependencies.into(),
+        )
     }
 
     /// Try to construct; returns `None` if identity is pending.
@@ -1474,8 +1480,8 @@ impl<S, P: ValueKind> ResolvedResource<S, P> {
         Resource<S, P, AbsoluteBindingAddress, ()>,
         ResolvedDependencies,
         ResolvedDependencies,
-        PersistedDestroyDependencies,
-        PersistedDestroyDependencies,
+        StateDestroyDependencies,
+        StateDestroyDependencies,
         ResolvedDependencyReads,
     ) {
         (
@@ -1519,16 +1525,24 @@ impl<S, P: ValueKind> ResolvedResource<S, P> {
         &self.explicit_dependencies
     }
 
-    pub fn persisted_value_destroy_dependencies(&self) -> &PersistedDestroyDependencies {
+    pub fn persisted_value_destroy_dependencies(&self) -> PersistedDestroyDependencies {
+        self.persisted_value_destroy_dependencies.to_persisted()
+    }
+
+    pub fn state_value_destroy_dependencies(&self) -> &StateDestroyDependencies {
         &self.persisted_value_destroy_dependencies
     }
 
-    pub fn persisted_explicit_destroy_dependencies(&self) -> &PersistedDestroyDependencies {
+    pub fn persisted_explicit_destroy_dependencies(&self) -> PersistedDestroyDependencies {
+        self.persisted_explicit_destroy_dependencies.to_persisted()
+    }
+
+    pub fn state_explicit_destroy_dependencies(&self) -> &StateDestroyDependencies {
         &self.persisted_explicit_destroy_dependencies
     }
 
     #[cfg(any(test, feature = "test-utils"))]
-    pub fn persisted_destroy_dependencies(&self) -> PersistedDestroyDependencies {
+    pub fn persisted_destroy_dependencies(&self) -> StateDestroyDependencies {
         let mut dependencies = self.persisted_value_destroy_dependencies.clone();
         dependencies.extend_projected(&self.persisted_explicit_destroy_dependencies);
         dependencies
@@ -1634,8 +1648,10 @@ impl<S, P: ValueKind> TryFrom<ResolvedResourceWire<S, P>> for ResolvedResource<S
             resource: wire.resource,
             value_dependencies: wire.value_dependencies,
             explicit_dependencies: wire.explicit_dependencies,
-            persisted_value_destroy_dependencies: wire.persisted_value_destroy_dependencies,
-            persisted_explicit_destroy_dependencies: wire.persisted_explicit_destroy_dependencies,
+            persisted_value_destroy_dependencies: wire.persisted_value_destroy_dependencies.into(),
+            persisted_explicit_destroy_dependencies: wire
+                .persisted_explicit_destroy_dependencies
+                .into(),
             value_dependency_reads: wire.value_dependency_reads,
         })
     }
@@ -1647,9 +1663,12 @@ impl<S, P: ValueKind> From<ResolvedResource<S, P>> for ResolvedResourceWire<S, P
             resource: resource.resource,
             value_dependencies: resource.value_dependencies,
             explicit_dependencies: resource.explicit_dependencies,
-            persisted_value_destroy_dependencies: resource.persisted_value_destroy_dependencies,
+            persisted_value_destroy_dependencies: resource
+                .persisted_value_destroy_dependencies
+                .to_persisted(),
             persisted_explicit_destroy_dependencies: resource
-                .persisted_explicit_destroy_dependencies,
+                .persisted_explicit_destroy_dependencies
+                .to_persisted(),
             value_dependency_reads: resource.value_dependency_reads,
         }
     }
@@ -8475,10 +8494,10 @@ pub struct PersistedDirectives {
     prevent_destroy: PreventDestroy,
     #[serde(
         default,
-        skip_serializing_if = "PersistedDestroyDependencies::is_empty",
-        deserialize_with = "deserialize_persisted_destroy_dependencies"
+        skip_serializing_if = "StateDestroyDependencies::is_empty",
+        deserialize_with = "deserialize_state_destroy_dependencies"
     )]
-    pub depends_on: PersistedDestroyDependencies,
+    pub depends_on: StateDestroyDependencies,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_instance: Option<String>,
 }
@@ -8607,7 +8626,7 @@ impl PersistedDirectives {
     pub fn desired_for<S>(resource: &ResolvedResource<S>) -> Self {
         let mut desired = Self::from_resolved(
             &resource.directives,
-            resource.persisted_explicit_destroy_dependencies().clone(),
+            resource.state_explicit_destroy_dependencies().clone(),
         );
         if desired.provider_instance.is_none() {
             desired.provider_instance = resource.id.provider_instance.clone();
@@ -8660,11 +8679,11 @@ impl PersistedDirectives {
             });
         }
 
-        if current_depends_on != desired_depends_on {
+        if current_depends_on.to_persisted() != desired_depends_on.to_persisted() {
             fields.push(PersistedDirectiveFieldChange {
                 name: PersistedDirectiveField::DependsOn,
-                from: PersistedDirectiveFieldValue::DependsOn(current_depends_on.clone()),
-                to: PersistedDirectiveFieldValue::DependsOn(desired_depends_on.clone()),
+                from: PersistedDirectiveFieldValue::DependsOn(current_depends_on.to_persisted()),
+                to: PersistedDirectiveFieldValue::DependsOn(desired_depends_on.to_persisted()),
             });
         }
         if current_provider_instance != desired_provider_instance {
@@ -8727,10 +8746,7 @@ fn provider_instance_label(provider_instance: Option<&str>) -> String {
 }
 
 impl PersistedDirectives {
-    pub fn from_resolved(
-        directives: &Directives,
-        depends_on: PersistedDestroyDependencies,
-    ) -> Self {
+    pub fn from_resolved(directives: &Directives, depends_on: StateDestroyDependencies) -> Self {
         let Directives {
             force_delete,
             create_before_destroy,
@@ -11560,7 +11576,7 @@ impl Current {
         }
     }
 
-    pub fn set_dependency_bindings(&mut self, dependency_bindings: PersistedDestroyDependencies) {
+    pub fn set_dependency_bindings(&mut self, dependency_bindings: StateDestroyDependencies) {
         match self {
             Self::Absent(state) => state.0.dependency_bindings = dependency_bindings,
             Self::Present(present) => {
@@ -11946,8 +11962,11 @@ pub struct State<P: ValueKind = NoPlaceholder> {
     /// Used by the executor to determine delete ordering during replace operations.
     ///
     /// Set semantics (BTreeSet) — see Resource::dependency_bindings (#2228).
-    #[serde(deserialize_with = "deserialize_persisted_destroy_dependencies")]
-    pub dependency_bindings: PersistedDestroyDependencies,
+    #[serde(
+        serialize_with = "serialize_saved_state_destroy_dependencies",
+        deserialize_with = "deserialize_saved_state_destroy_dependencies"
+    )]
+    pub dependency_bindings: StateDestroyDependencies,
     /// Present when this state came from a partial-success create.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub partial_read: Option<PartialReadMarker>,
@@ -11987,7 +12006,7 @@ impl<P: ValueKind> State<P> {
             identifier: None,
             attributes: BTreeMap::new(),
             exists: false,
-            dependency_bindings: PersistedDestroyDependencies::default(),
+            dependency_bindings: StateDestroyDependencies::default(),
             partial_read: None,
         }
     }
@@ -12001,7 +12020,7 @@ impl<P: ValueKind> State<P> {
             identifier: None,
             attributes: attributes.into_iter().collect(),
             exists: true,
-            dependency_bindings: PersistedDestroyDependencies::default(),
+            dependency_bindings: StateDestroyDependencies::default(),
             partial_read: None,
         }
     }
@@ -12011,8 +12030,8 @@ impl<P: ValueKind> State<P> {
         self
     }
 
-    pub fn with_dependency_bindings(mut self, deps: PersistedDestroyDependencies) -> Self {
-        self.dependency_bindings = deps;
+    pub fn with_dependency_bindings(mut self, deps: impl Into<StateDestroyDependencies>) -> Self {
+        self.dependency_bindings = deps.into();
         self
     }
 

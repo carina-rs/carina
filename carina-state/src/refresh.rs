@@ -106,7 +106,7 @@ struct RefreshRow {
     current: Current,
     binding: Option<AbsoluteBindingAddress>,
     directives: PersistedDirectives,
-    dependencies: Option<carina_core::resource::PersistedDestroyDependencies>,
+    dependencies: Option<carina_core::resource::StateDestroyDependencies>,
 }
 
 impl RefreshRow {
@@ -620,9 +620,11 @@ mod tests {
         state.upsert_resource(row.clone()).unwrap();
         let rows =
             PreparedRows::from_state(Some(&state), &ResolvedRemovedClaims::resolve(&[], None));
-        let updated = carina_core::resource::PersistedDestroyDependencies::from_test_dependencies(
-            [id("dependency", None)],
-        );
+        let updated =
+            carina_core::resource::StateDestroyDependencies::from_test_dependencies([id(
+                "dependency",
+                None,
+            )]);
         row.deposed[0].dependency_bindings = updated.clone();
         state.upsert_resource(row).unwrap();
         let target = rows.refreshable.deposed_targets(&state).next().unwrap();
@@ -686,7 +688,7 @@ mod tests {
 mod ordering_tests {
     use super::*;
     use crate::{LoadedOrphans, ResourceState};
-    use carina_core::resource::{PersistedDestroyDependencies, ResourceIdentity};
+    use carina_core::resource::{ResourceIdentity, StateDestroyDependencies};
 
     #[test]
     fn issue_4491_refresh_and_loaded_orphans_share_delete_order() {
@@ -706,10 +708,9 @@ mod ordering_tests {
                 "beta" => Some("alpha"),
                 _ => None,
             };
-            let dependencies = PersistedDestroyDependencies::decode_persisted(
-                parent.map(id).into_iter().collect(),
-            )
-            .unwrap();
+            let dependencies =
+                StateDestroyDependencies::decode_persisted(parent.map(id).into_iter().collect())
+                    .unwrap();
             if name == "beta" {
                 row.directives.depends_on = dependencies;
             } else {

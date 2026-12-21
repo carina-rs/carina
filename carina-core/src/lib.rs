@@ -225,8 +225,8 @@ pub(crate) mod test_support {
     }
     pub fn persisted(
         rows: impl IntoIterator<Item = crate::resource::ResolvedResourceId>,
-    ) -> crate::resource::PersistedDestroyDependencies {
-        crate::resource::PersistedDestroyDependencies::from_test_dependencies(rows)
+    ) -> crate::resource::StateDestroyDependencies {
+        crate::resource::StateDestroyDependencies::from_test_dependencies(rows)
     }
     pub fn resolved_targets(
         targets: crate::differ::DeferredCreateTargets,

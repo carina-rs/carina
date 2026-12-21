@@ -7706,7 +7706,7 @@ fn resolve_exports_resolves_cross_file_resource_refs() {
     // Build a state file with a resource that has a binding and attributes
     let state = {
         let json = serde_json::json!({
-            "version": 22,
+            "version": 23,
             "exports_version": 1,
             "serial": 1,
             "lineage": "test",
@@ -7797,7 +7797,7 @@ fn resolve_exports_resolves_module_call_attribute_via_composition() {
 
     let state = {
         let json = serde_json::json!({
-            "version": 22,
+            "version": 23,
             "exports_version": 1,
             "serial": 1,
             "lineage": "test",
@@ -7923,7 +7923,7 @@ fn resolve_exports_resolves_chained_module_call_attribute_via_two_compositions()
 
     let state = {
         let json = serde_json::json!({
-            "version": 22,
+            "version": 23,
             "exports_version": 1,
             "serial": 1,
             "lineage": "test",
@@ -8105,7 +8105,7 @@ fn resolve_exports_picks_post_apply_role_arn_after_replace_3169() {
     // what `resolve_export_values_post_apply` sees as its `state` argument.
     let post_apply_state_file = {
         let json = serde_json::json!({
-            "version": 22,
+            "version": 23,
             "exports_version": 1,
             "serial": 2,
             "lineage": "test",
@@ -8299,7 +8299,7 @@ fn resolve_exports_resolves_data_source_attribute_after_apply_3266() {
     // to `state.resources`.
     let post_apply_state_file = {
         let json = serde_json::json!({
-            "version": 22,
+            "version": 23,
             "exports_version": 1,
             "serial": 2,
             "lineage": "test",

@@ -486,7 +486,7 @@ fn cycle_promotions<S: Clone, P: PlanValueKind>(
     promotions
 }
 
-fn dependency_reaches(
+pub(crate) fn dependency_reaches(
     edges: &HashMap<usize, BTreeSet<usize>>,
     start: usize,
     target: usize,
@@ -1110,8 +1110,9 @@ impl<'plan, S: Clone, P: PlanValueKind> EffectGraph<'plan, S, P> {
     pub(crate) fn order_edges(
         &self,
         deps: &mut HashMap<usize, BTreeSet<usize>>,
+        wait_edges: &crate::effect::deps::WaitDependencyEdges,
     ) -> HashSet<(usize, usize)> {
-        let pairs = self.scheduling.order_edges(self.effects, deps);
+        let pairs = self.scheduling.order_edges(self.effects, deps, wait_edges);
         for gate in 0..self.effects.len() {
             for delete in self.deferred_delete_candidates(gate) {
                 deps.entry(delete).or_default().insert(gate);
@@ -1358,6 +1359,7 @@ impl ReplacementScheduling {
         &self,
         effects: &[impl AsRef<Effect<S, P>>],
         deps: &mut HashMap<usize, BTreeSet<usize>>,
+        wait_edges: &crate::effect::deps::WaitDependencyEdges,
     ) -> HashSet<(usize, usize)> {
         #[allow(clippy::iter_over_hash_type)]
         // keyed rebuild: each gate independently unions its prerequisite set
@@ -1374,6 +1376,16 @@ impl ReplacementScheduling {
                     continue;
                 }
                 deps.entry(delete).or_default().insert(create);
+                // A wait forwards an ordering dependency without forwarding its
+                // input value. Its managed readers still keep a coexisting
+                // parent's old generation alive through their writes.
+                for dependent in wait_edges.managed_consumers(&replacement.order.target) {
+                    if effects[dependent].as_ref().resource_id()
+                        != replacement.order.target.as_inner()
+                    {
+                        deps.entry(delete).or_default().insert(dependent);
+                    }
+                }
                 // Parent lifetime windows use the same bound endpoints as pair
                 // ordering. Each child's own admitted order stays independent.
                 for (dependent, effect) in effects.iter().enumerate() {

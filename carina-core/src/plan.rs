@@ -120,6 +120,7 @@ impl UnchangedUniqueNameError {
         &self,
         f: &mut std::fmt::Formatter<'_>,
         dependents: Option<&crate::replacement::Dependents>,
+        project_dir: &Path,
     ) -> std::fmt::Result {
         let mut text = crate::provider_text::DiagnosticTextBuilder::default();
         text.push_str("must be replaced before it is deleted (create before destroy),\n  because ");
@@ -129,6 +130,9 @@ impl UnchangedUniqueNameError {
         }
         text.push_str("; but ");
         self.push_conflict(&mut text);
+        if let Some(dependents) = dependents {
+            dependents.push_prior_not_recorded_hints(&mut text, project_dir);
+        }
         write!(f, "{}", text.finish())
     }
 }
@@ -449,10 +453,10 @@ impl PlanErrorKind {
             },
             Self::SchemaNotRegistered(err) => write!(f, "{err}"),
             Self::ReplacementCannotCoexist(err) => write!(f, "{err}"),
-            Self::UnchangedUniqueName(err) => err.fmt_replacement(f, None),
+            Self::UnchangedUniqueName(err) => err.fmt_replacement(f, None, project_dir),
             Self::CreateBeforeDestroyRequiredByDependent { dependents, cause } => match cause {
                 CreateBeforeDestroyError::UnchangedUniqueName(err) => {
-                    err.fmt_replacement(f, Some(dependents))
+                    err.fmt_replacement(f, Some(dependents), project_dir)
                 }
                 CreateBeforeDestroyError::SchemaNotRegistered(_)
                 | CreateBeforeDestroyError::ReplacementCannotCoexist(_) => {
@@ -843,6 +847,16 @@ where
         .collect()
 }
 
+/// Why S2 keeps an inverse edge from a delete to a prior consumer update.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PriorConsumerUpdateBlock {
+    DependencyRemoved,
+    PriorValue,
+    /// The desired destroy closure retains this edge, so recording it as
+    /// OrderOnlyThroughWait would remove the inverse edge.
+    PriorNotRecorded,
+}
+
 /// Mutable plan inputs. Rendering and execution require [`AdmittedPlan`].
 /// Decode [`UnresolvedSavedPlan`] and resolve it with schemas to load a plan.
 ///
@@ -867,6 +881,10 @@ pub struct Plan<S = ModuleSource, V: PlanValueKind = NoPlaceholder> {
     >,
     #[serde(skip)]
     replacements: ReplacementScheduling,
+    /// Runtime S2 evidence, keyed by deleted resource and blocking consumer.
+    #[serde(skip)]
+    pub(crate) prior_consumer_update_blocks:
+        BTreeMap<(ResolvedResourceId, ResolvedResourceId), PriorConsumerUpdateBlock>,
     #[serde(default, skip_serializing_if = "ReplacementInputs::is_empty")]
     pub(crate) replacement_inputs: Box<ReplacementInputs>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -894,6 +912,7 @@ impl<S, V: PlanValueKind> Default for Plan<S, V> {
             observation_identity: std::sync::Arc::new(()),
             observation_desired: HashMap::new(),
             replacements: ReplacementScheduling::default(),
+            prior_consumer_update_blocks: BTreeMap::new(),
             replacement_inputs: Box::default(),
             ignored_change_summaries: Vec::new(),
             replace_display: Vec::new(),
@@ -1021,6 +1040,7 @@ impl UnresolvedSavedPlan {
     pub(crate) fn from_recorded_snapshot(plan: SavedPlan) -> Self {
         let Plan {
             replacements: _replacements,
+            prior_consumer_update_blocks: _,
             observation_identity: _,
             observation_desired: _,
             effects,
@@ -1131,6 +1151,7 @@ impl UnresolvedSavedPlan {
         // approved targets until final admission after historical restoration.
         Ok(Plan {
             replacements: ReplacementScheduling::default(),
+            prior_consumer_update_blocks: BTreeMap::new(),
             observation_identity: std::sync::Arc::new(()),
             observation_desired: HashMap::new(),
             effects,
@@ -1149,6 +1170,7 @@ impl<V: PlanValueKind> From<Plan<ModuleSource, V>> for Plan<SavedModuleSource, V
     fn from(plan: Plan<ModuleSource, V>) -> Self {
         let Plan {
             replacements,
+            prior_consumer_update_blocks,
             effects,
             observation_identity,
             observation_desired,
@@ -1162,6 +1184,7 @@ impl<V: PlanValueKind> From<Plan<ModuleSource, V>> for Plan<SavedModuleSource, V
         } = plan;
         Self {
             replacements,
+            prior_consumer_update_blocks,
             observation_identity,
             observation_desired,
             effects: effects.into_iter().map(EffectWithSource::from).collect(),
@@ -1259,6 +1282,7 @@ impl<S, V: PlanValueKind> Plan<S, V> {
     ) -> Plan<S, Q> {
         let Plan {
             replacements: _replacements,
+            prior_consumer_update_blocks,
             effects: _,
             observation_identity: _,
             observation_desired,
@@ -1274,6 +1298,7 @@ impl<S, V: PlanValueKind> Plan<S, V> {
             // The replacement vector was mapped by a caller. Execution must
             // re-admit its prepared endpoints rather than inherit a proof.
             replacements: ReplacementScheduling::default(),
+            prior_consumer_update_blocks,
             effects,
             observation_identity: std::sync::Arc::new(()),
             observation_desired,
@@ -1481,6 +1506,30 @@ impl<S, V: PlanValueKind> Plan<S, V> {
             &associations,
             &self.satisfied_waits,
         )
+        .map_err(|mut error| {
+            if let Some(dependents) = &mut error.required_by {
+                let target = ResolvedResourceId::new((*error.resource_id).clone());
+                for ((resource, consumer), cause) in &self.prior_consumer_update_blocks {
+                    if *cause == PriorConsumerUpdateBlock::PriorNotRecorded
+                        && (resource == &target
+                            || associations
+                                .get(&target)
+                                .is_some_and(|sources| sources.contains(resource)))
+                        && dependents
+                            .iter()
+                            .any(|dependent| dependent.resource_id() == consumer)
+                        && effects.iter().any(|effect| {
+                            matches!(effect,
+                            Effect::Delete { id, blocked_by_updates, .. }
+                                if id == resource && blocked_by_updates.contains(consumer))
+                        })
+                    {
+                        dependents.record_prior_not_recorded(consumer.clone(), resource.clone());
+                    }
+                }
+            }
+            error
+        })
     }
 
     pub fn satisfied_waits(&self) -> &[SatisfiedWait] {
@@ -1738,6 +1787,7 @@ impl<S, V: PlanValueKind> Plan<S, V> {
     pub fn contains_redacted_secret_placeholders(&self) -> bool {
         let Plan {
             replacements: _replacements,
+            prior_consumer_update_blocks: _,
             observation_identity: _,
             observation_desired: _,
             effects,
@@ -2179,6 +2229,57 @@ mod tests {
             .strip_prefix(&prefix)
             .expect("ordinary plan errors include their resource address")
             .to_string()
+    }
+
+    fn unique_name_error_with_dependents(dependents: crate::replacement::Dependents) -> PlanError {
+        PlanError::new(
+            ResourceId::with_provider_identity("mock", "test.resource", "v", None),
+            PlanErrorKind::CreateBeforeDestroyRequiredByDependent {
+                dependents,
+                cause: UnchangedUniqueNameError {
+                    attribute: "name".into(),
+                    value: "v".into(),
+                }
+                .into(),
+            },
+        )
+    }
+
+    #[test]
+    fn unique_name_error_with_dependents_without_not_recorded_has_no_refresh_hint() {
+        let dependents = crate::replacement::Dependent::new(
+            ResolvedResourceId::with_provider_identity("mock", "test.resource", "e", None),
+        )
+        .into();
+        let error = unique_name_error_with_dependents(dependents);
+        let rendered = error.display_with_project_dir(Path::new(".")).to_string();
+        assert!(
+            rendered.contains("because mock.test.resource.e refers to it"),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("state refresh"), "{rendered}");
+    }
+
+    #[test]
+    fn unique_name_refresh_hint_keeps_project_dir_without_changing_saved_dependents() {
+        let consumer =
+            ResolvedResourceId::with_provider_identity("mock", "test.resource", "e", None);
+        let resource =
+            ResolvedResourceId::with_provider_identity("mock", "test.resource", "v", None);
+        let mut dependents = crate::replacement::Dependents::from(
+            crate::replacement::Dependent::new(consumer.clone()),
+        );
+        let wire = serde_json::to_value(&dependents).unwrap();
+        dependents.record_prior_not_recorded(consumer, resource);
+        assert_eq!(serde_json::to_value(&dependents).unwrap(), wire);
+        let error = unique_name_error_with_dependents(dependents);
+        let rendered = error
+            .display_with_project_dir(Path::new("infra/production project"))
+            .to_string();
+        assert_eq!(
+            rendered.lines().last().unwrap(),
+            "  The dependency of mock.test.resource.e on mock.test.resource.v was recorded before dependency kinds existed; run `carina state refresh 'infra/production project'` to record them, then plan again."
+        );
     }
 
     #[test]

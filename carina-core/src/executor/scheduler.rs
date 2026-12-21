@@ -452,6 +452,7 @@ pub(crate) fn release_basic_for_test<S: Clone>(
 }
 
 pub(super) struct SchedulerDeps {
+    pub(super) preparation: crate::effect::deps::PreparationPrerequisites,
     pub(super) deps_of: HashMap<usize, BTreeSet<usize>>,
     pub(super) unresolved: Vec<UnresolvedRequiredDependency>,
 }
@@ -513,9 +514,9 @@ impl PreparationNodes {
         self.writes.get(&node).copied()
     }
 
-    pub(super) fn dependencies<S>(
+    pub(super) fn dependencies(
         &self,
-        effects: &[Effect<S>],
+        prerequisites: &crate::effect::deps::PreparationPrerequisites,
         deps: &mut HashMap<usize, BTreeSet<usize>>,
     ) {
         #[allow(clippy::iter_over_hash_type)]
@@ -531,25 +532,7 @@ impl PreparationNodes {
         for (preparation, write, deletes) in &self.pairs {
             // A request's value prerequisites do not include teardown/order
             // edges. Inheriting the paired Delete here creates a false cycle.
-            let inputs = deps
-                .get(write)
-                .into_iter()
-                .flatten()
-                .copied()
-                .filter(|&index| {
-                    let (Effect::Create(resource) | Effect::ResumeCreate { resource, .. }) =
-                        &effects[*write]
-                    else {
-                        unreachable!("preparation write")
-                    };
-                    !matches!(effects[index], Effect::Delete { .. })
-                        && resource
-                            .value_dependencies()
-                            .iter()
-                            .any(|id| id.as_inner() == effects[index].resource_id())
-                })
-                .collect();
-            deps.insert(*preparation, inputs);
+            deps.insert(*preparation, prerequisites.of(*write));
             deps.entry(*write).or_default().insert(*preparation);
             for delete in deletes {
                 deps.entry(*delete).or_default().insert(*preparation);
@@ -581,13 +564,14 @@ impl PreparationNodes {
     }
     pub(super) fn rebuild<'a, S: Clone>(
         &self,
-        effects: &[Effect<S>],
+        _effects: &[Effect<S>],
         admitted: &crate::replacement::AdmittedReplacementEffects<S>,
         origins: impl IntoIterator<Item = &'a ResolvedResourceId>,
         apply_inputs: &crate::effect::deps::ApplyGraphInputs,
     ) -> SchedulerDeps {
         let SchedulerDeps {
             deps_of,
+            preparation,
             mut unresolved,
         } = build_scheduler_deps(admitted, origins, apply_inputs);
         let mut deps = deps_of
@@ -605,9 +589,11 @@ impl PreparationNodes {
         for dependency in &mut unresolved {
             dependency.remap_effect_index(self.runtime_index(dependency.effect_index()));
         }
-        self.dependencies(effects, &mut deps);
+        let preparation = preparation.remap(|index| self.runtime_index(index));
+        self.dependencies(&preparation, &mut deps);
         SchedulerDeps {
             deps_of: deps,
+            preparation,
             unresolved,
         }
     }
@@ -702,9 +688,11 @@ pub(super) fn build_scheduler_deps<'a, S: Clone>(
             Ok(analysis) => (analysis, Vec::new()),
             Err(failure) => failure.into_parts(),
         };
+    let preparation = analysis.preparation_prerequisites(admitted.effects());
     let deps_of = analysis.into_deps_of();
     SchedulerDeps {
         deps_of,
+        preparation,
         unresolved,
     }
 }
@@ -838,6 +826,65 @@ mod tests {
     use super::*;
     use crate::effect::EffectGeneration;
     use crate::resource::ResourceId;
+
+    #[test]
+    fn wait_preparation_inherits_only_values_needed_at_apply() {
+        use crate::resource::{ResolvedResource, Resource, State};
+        for target_changes in [false, true] {
+            let target = ResolvedResource::from_resolved_parts(
+                Resource::new("test.Resource", "r").into_value_snapshot(),
+                Default::default(),
+                Default::default(),
+            );
+            let wait_id = ResolvedResourceId::with_identity("__wait", "ready");
+            let reader = ResolvedResource::from_resolved_parts(
+                Resource::new("test.Resource", "e").into_value_snapshot(),
+                [wait_id.clone()].into_iter().collect(),
+                Default::default(),
+            );
+            let mut effects: Vec<Effect> = vec![Effect::Create(reader)];
+            effects.push(Effect::Wait {
+                id: wait_id,
+                target_id: crate::wait::ManagedWaitTarget::for_test(&target),
+                until: crate::wait::predicate::WaitPredicate::equals(
+                    crate::wait::predicate::AttrPath::single("status"),
+                    serde_json::from_value::<crate::wait::WaitRhs>(
+                        serde_json::json!({"String": "'ready'"}),
+                    )
+                    .unwrap(),
+                )
+                .unwrap(),
+                until_surface: "r.status == 'ready'".into(),
+                timeout: std::time::Duration::from_secs(1),
+                interval: std::time::Duration::from_millis(1),
+                explicit_dependencies: Default::default(),
+            });
+            effects.push(effects[0].clone());
+            if target_changes {
+                effects.push(Effect::Update {
+                    from: Box::new(State::existing(target.id.clone(), []).with_identifier("r-id")),
+                    identifier: crate::effect::fixture_applied_identifier("r-id"),
+                    to: target,
+                    changed_attributes: vec!["status".into()],
+                });
+            }
+            let nodes = PreparationNodes {
+                pairs: vec![(2, 0, vec![])],
+                ..Default::default()
+            };
+            let mut dependencies = HashMap::from([(0, BTreeSet::from([1]))]);
+            let prerequisites =
+                crate::effect::deps::PreparationPrerequisites::from_plan(&effects, &dependencies);
+            nodes.dependencies(&prerequisites, &mut dependencies);
+            assert_eq!(
+                dependencies[&2].contains(&1),
+                target_changes,
+                "an ordering-only wait cannot gate request preparation: {dependencies:?}"
+            );
+            assert!(dependencies[&0].contains(&1));
+            assert!(dependencies[&0].contains(&2));
+        }
+    }
 
     #[test]
     fn issue_4491_skipped_child_names_lowest_plan_index_of_four_failed_dependencies() {

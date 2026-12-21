@@ -1,4 +1,58 @@
 use super::*;
+
+#[test]
+fn state_unchanged_update_preserves_newer_observation_without_accepted_request() {
+    let id = ResourceId::with_provider_identity("mock", "test.resource", "c", None);
+    let prior = State::existing(
+        id.clone(),
+        [(
+            "comment".into(),
+            Value::Concrete(ConcreteValue::String("a".into())).to_snapshot(),
+        )],
+    )
+    .with_identifier("c-id");
+    let mut observed = prior.clone();
+    observed.attributes.insert(
+        "server_added".into(),
+        Value::Concrete(ConcreteValue::String("newer".into())).to_snapshot(),
+    );
+    observed.partial_read = crate::resource::PartialReadMarker::new(
+        crate::resource::PendingReRead::incomplete("computed is still unavailable"),
+        ["computed".to_string()].into_iter().collect(),
+    );
+    let mut result = ExecutionResult::<ModuleSource>::empty();
+    result
+        .managed_current
+        .insert(id.clone(), Current::from_snapshot(observed.clone()));
+    let (mut accumulator, _) = ExecutionAccumulator::new(result);
+    let retained = accumulator
+        .retain_unchanged_update(&id, Some("c"), prior, &crate::schema::SchemaRegistry::new())
+        .unwrap();
+    crate::assert_differ_eq!(retained, observed);
+    assert!(
+        accumulator.applied_states().is_empty(),
+        "no provider request was accepted"
+    );
+    let Current::Present(current) = &accumulator.result().managed_current[&id] else {
+        panic!("present observation");
+    };
+    crate::assert_differ_eq!(current.state(), &observed);
+    assert!(matches!(
+        accumulator
+            .result()
+            .bindings
+            .get("c")
+            .unwrap()
+            .get("computed"),
+        Some(crate::resource::Value::Deferred(
+            crate::resource::DeferredValue::Unknown(
+                crate::resource::ApplyTimeUnknown::PendingReRead(_)
+            )
+        ))
+    ));
+    assert_eq!(accumulator.result().success_count, 1);
+}
+
 use crate::provider::Provider;
 #[path = "admission_resolution_tests.rs"]
 mod admission_resolution_tests;
@@ -480,7 +534,7 @@ fn exported_plan_scheduler_edges_match_the_real_executor_scheduler() {
                 generation: EffectGeneration::Current,
                 directives: Directives::default(),
                 binding: c.binding.clone(),
-                dependencies: resolved_c.persisted_value_destroy_dependencies().clone(),
+                dependencies: resolved_c.state_value_destroy_dependencies().clone(),
                 explicit_dependencies: Default::default(),
                 blocked_by_updates: Default::default(),
             },
@@ -626,7 +680,7 @@ fn delete_schedule_chain() -> crate::plan::AdmittedPlan {
             generation: EffectGeneration::Current,
             directives: Default::default(),
             binding: Some(absolute_binding(name)),
-            dependencies: crate::resource::PersistedDestroyDependencies::from_test_dependencies(
+            dependencies: crate::resource::StateDestroyDependencies::from_test_dependencies(
                 dependency.map(|name| ResolvedResourceId::with_identity("test.resource", name)),
             ),
             explicit_dependencies: Default::default(),

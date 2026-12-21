@@ -92,12 +92,12 @@ async fn saved_plan_unknown_role_arn_is_checked_before_schedule_dispatch() {
             sorted_value_destroy_dependencies: planned
                 .desired_resources
                 .iter()
-                .map(|resource| resource.persisted_value_destroy_dependencies().clone())
+                .map(|resource| resource.persisted_value_destroy_dependencies())
                 .collect(),
             sorted_explicit_destroy_dependencies: planned
                 .desired_resources
                 .iter()
-                .map(|resource| resource.persisted_explicit_destroy_dependencies().clone())
+                .map(|resource| resource.persisted_explicit_destroy_dependencies())
                 .collect(),
             unresolved_resources: planned
                 .unresolved_resources

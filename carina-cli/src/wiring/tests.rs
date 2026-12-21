@@ -6429,7 +6429,7 @@ fn import_replaces_only_a_create_outcome_unknown_row() {
     let address = StateBlockAddress::new("mock", "test.Resource", "unknown");
     let state = carina_state::load_state(
         &serde_json::json!({
-            "version": 22,
+            "version": 23,
             "exports_version": carina_state::PublishedExports::CURRENT_VERSION,
             "serial": 1,
             "lineage": "import-unknown",
@@ -6549,7 +6549,7 @@ fn import_does_not_suppress_unknown_outcome_from_another_provider_instance() {
     );
     let state = carina_state::load_state(
         &serde_json::json!({
-            "version": 22,
+            "version": 23,
             "exports_version": carina_state::PublishedExports::CURRENT_VERSION,
             "serial": 1,
             "lineage": "import-other-instance",

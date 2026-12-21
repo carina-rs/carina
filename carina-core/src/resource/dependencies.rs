@@ -115,10 +115,10 @@ impl IntoIterator for ResolvedDependencies {
 
 pub(crate) const SYNTHETIC_TYPE_PREFIX: &str = "__";
 
-/// Managed-resource rows that may be persisted as destroy-ordering edges.
+/// Managed-resource destroy-ordering addresses in the saved-plan format.
 ///
 /// Unlike [`ResolvedDependencies`], this set can never contain plan-scoped
-/// nodes such as data sources or waits. Non-empty values are minted only by
+/// nodes such as data sources or waits. Live projections are minted only by
 /// the expanded-graph projection in [`crate::resolved_graph`]. Persisted data
 /// must cross [`Self::decode_persisted`]; no public insertion, direct
 /// deserialization, or `FromIterator` route exists.
@@ -234,6 +234,172 @@ where
 {
     let dependencies = BTreeSet::<ResolvedResourceId>::deserialize(deserializer)?;
     PersistedDestroyDependencies::decode_persisted(dependencies).map_err(serde::de::Error::custom)
+}
+
+/// Provenance of a managed-row dependency in state v23.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StateDependencyKind {
+    Value,
+    OrderOnlyThroughWait,
+    NotRecorded,
+}
+
+impl StateDependencyKind {
+    fn merge(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Value, _) | (_, Self::Value) => Self::Value,
+            (Self::NotRecorded, _) | (_, Self::NotRecorded) => Self::NotRecorded,
+            (Self::OrderOnlyThroughWait, Self::OrderOnlyThroughWait) => Self::OrderOnlyThroughWait,
+        }
+    }
+}
+
+/// State-only destroy edges. Saved plans retain [`PersistedDestroyDependencies`].
+/// Only the live graph projection can construct edges with known provenance;
+/// converting a saved projection cannot supply a kind.
+///
+/// ```compile_fail,E0624
+/// use carina_core::resource::{StateDestroyDependencies, StateDependencyKind};
+/// let _ = StateDestroyDependencies::from_graph_projection(
+///     std::iter::empty(), StateDependencyKind::Value);
+/// ```
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StateDestroyDependencies(BTreeMap<ResolvedResourceId, StateDependencyKind>);
+
+#[derive(Serialize, Deserialize)]
+struct StateDependencyEntry {
+    #[serde(flatten)]
+    id: ResolvedResourceId,
+    kind: StateDependencyKind,
+}
+
+impl Serialize for StateDestroyDependencies {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.0.iter().map(|(id, kind)| StateDependencyEntry {
+            id: id.clone(),
+            kind: *kind,
+        }))
+    }
+}
+
+impl From<PersistedDestroyDependencies> for StateDestroyDependencies {
+    fn from(dependencies: PersistedDestroyDependencies) -> Self {
+        Self(
+            dependencies
+                .0
+                .into_iter()
+                .map(|id| (id, StateDependencyKind::NotRecorded))
+                .collect(),
+        )
+    }
+}
+
+impl StateDestroyDependencies {
+    pub(crate) fn from_graph_projection(
+        dependencies: impl IntoIterator<Item = ResolvedResourceId>,
+        kind: StateDependencyKind,
+    ) -> Self {
+        Self(dependencies.into_iter().map(|id| (id, kind)).collect())
+    }
+
+    pub fn decode_persisted(
+        dependencies: BTreeSet<ResolvedResourceId>,
+    ) -> Result<Self, NotAManagedRow> {
+        PersistedDestroyDependencies::decode_persisted(dependencies).map(Self::from)
+    }
+
+    pub fn to_persisted(&self) -> PersistedDestroyDependencies {
+        PersistedDestroyDependencies(self.0.keys().cloned().collect())
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &ResolvedResourceId> {
+        self.0.keys()
+    }
+
+    pub fn kind(&self, dependency: &ResolvedResourceId) -> Option<StateDependencyKind> {
+        self.0.get(dependency).copied()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+    pub fn contains(&self, dependency: &ResolvedResourceId) -> bool {
+        self.0.contains_key(dependency)
+    }
+
+    pub fn extend_projected(&mut self, dependencies: &Self) {
+        for (id, kind) in &dependencies.0 {
+            self.0
+                .entry(id.clone())
+                .and_modify(|existing| *existing = existing.merge(*kind))
+                .or_insert(*kind);
+        }
+    }
+
+    pub fn to_resolved_dependencies(&self) -> ResolvedDependencies {
+        self.iter().cloned().collect()
+    }
+
+    pub fn try_map_addresses<E: From<NotAManagedRow>>(
+        self,
+        mut map: impl FnMut(ResolvedResourceId) -> Result<ResolvedResourceId, E>,
+    ) -> Result<Self, E> {
+        let mut mapped = Self::default();
+        for (id, kind) in self.0 {
+            let id = map(id)?;
+            if !PersistedDestroyDependencies::is_managed_row_address(&id) {
+                return Err(NotAManagedRow(id).into());
+            }
+            mapped
+                .0
+                .entry(id)
+                .and_modify(|existing| *existing = existing.merge(kind))
+                .or_insert(kind);
+        }
+        Ok(mapped)
+    }
+
+    #[cfg(any(test, feature = "test-utils"))]
+    #[doc(hidden)]
+    pub fn from_test_dependencies(
+        dependencies: impl IntoIterator<Item = ResolvedResourceId>,
+    ) -> Self {
+        PersistedDestroyDependencies::from_test_dependencies(dependencies).into()
+    }
+}
+
+pub(crate) fn deserialize_state_destroy_dependencies<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<StateDestroyDependencies, D::Error> {
+    let entries = Vec::<StateDependencyEntry>::deserialize(deserializer)?;
+    let mut dependencies = StateDestroyDependencies::default();
+    for StateDependencyEntry { id, kind } in entries {
+        if !PersistedDestroyDependencies::is_managed_row_address(&id) {
+            return Err(serde::de::Error::custom(NotAManagedRow(id)));
+        }
+        dependencies
+            .0
+            .entry(id)
+            .and_modify(|existing| *existing = existing.merge(kind))
+            .or_insert(kind);
+    }
+    Ok(dependencies)
+}
+
+pub(crate) fn deserialize_saved_state_destroy_dependencies<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<StateDestroyDependencies, D::Error> {
+    deserialize_persisted_destroy_dependencies(deserializer).map(StateDestroyDependencies::from)
+}
+
+pub(crate) fn serialize_saved_state_destroy_dependencies<S: serde::Serializer>(
+    dependencies: &StateDestroyDependencies,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    dependencies.to_persisted().serialize(serializer)
 }
 
 /// Producer attributes read by a value-reference dependency edge.
@@ -540,18 +706,24 @@ pub(crate) fn retain_deferred_iterable_dependencies<
 pub struct DeferredDependencyTemplate {
     value: ResolvedDependencies,
     explicit: ResolvedDependencies,
-    #[serde(deserialize_with = "deserialize_persisted_destroy_dependencies")]
-    persisted_value: PersistedDestroyDependencies,
-    #[serde(deserialize_with = "deserialize_persisted_destroy_dependencies")]
-    persisted_explicit: PersistedDestroyDependencies,
+    #[serde(
+        serialize_with = "serialize_saved_state_destroy_dependencies",
+        deserialize_with = "deserialize_saved_state_destroy_dependencies"
+    )]
+    persisted_value: StateDestroyDependencies,
+    #[serde(
+        serialize_with = "serialize_saved_state_destroy_dependencies",
+        deserialize_with = "deserialize_saved_state_destroy_dependencies"
+    )]
+    persisted_explicit: StateDestroyDependencies,
     reads: ResolvedDependencyReads,
 }
 impl DeferredDependencyTemplate {
     pub(crate) fn from_graph(
         value: ResolvedDependencies,
         explicit: ResolvedDependencies,
-        persisted_value: PersistedDestroyDependencies,
-        persisted_explicit: PersistedDestroyDependencies,
+        persisted_value: StateDestroyDependencies,
+        persisted_explicit: StateDestroyDependencies,
         reads: ResolvedDependencyReads,
     ) -> Self {
         Self {

@@ -143,7 +143,7 @@ let lst = mock.test.resource {{
             .with_attribute("upstream", serde_json::json!("cert-id"));
         lst.binding = Some(absolute_binding("lst"));
         lst.dependency_bindings =
-            carina_core::resource::PersistedDestroyDependencies::decode_persisted(
+            carina_core::resource::StateDestroyDependencies::decode_persisted(
                 [
                     carina_core::resource::ResolvedResourceId::with_provider_identity(
                         "mock",
@@ -436,7 +436,8 @@ fn apply_persists_wait_dependency_as_managed_target_and_destroy_uses_it() {
         serde_json::json!([{
             "provider": "mock",
             "resource_type": "test.resource",
-            "identity": "cert"
+            "identity": "cert",
+            "kind": "Value"
         }]),
         "the wait must be flattened to its managed certificate row"
     );

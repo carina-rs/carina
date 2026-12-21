@@ -4,9 +4,9 @@ use crate::effect::{Effect, EffectGeneration};
 use crate::plan::{AdmittedPlan, Plan, PlanError};
 use crate::provider::AppliedIdentifier;
 use crate::resource::{
-    AbsoluteBindingAddress, Current, DeposedKey, ModuleSource, PersistedDestroyDependencies,
-    PersistedDirectives, ResolvedDependencies, ResolvedResource, ResolvedResourceId, Resource,
-    ResourceId, SnapshotValue,
+    AbsoluteBindingAddress, Current, DeposedKey, ModuleSource, PersistedDirectives,
+    ResolvedDependencies, ResolvedResource, ResolvedResourceId, Resource, ResourceId,
+    SnapshotValue, StateDestroyDependencies,
 };
 use crate::schema::SchemaRegistry;
 use crate::wait::ResolvedWaitBinding;
@@ -21,7 +21,7 @@ pub struct PlanningStateRow {
     current_kind: PlanningCurrentKind,
     binding: Option<AbsoluteBindingAddress>,
     directives: PersistedDirectives,
-    dependency_bindings: PersistedDestroyDependencies,
+    dependency_bindings: StateDestroyDependencies,
     deposed: Vec<PlanningDeposedRow>,
 }
 
@@ -40,7 +40,7 @@ pub struct PlanningDeposedRow {
     key: DeposedKey,
     identifier: String,
     provider_instance: Option<String>,
-    dependency_bindings: PersistedDestroyDependencies,
+    dependency_bindings: StateDestroyDependencies,
     attributes: BTreeMap<String, SnapshotValue>,
 }
 
@@ -82,7 +82,7 @@ impl PlanningStateRow {
         current_kind: PlanningCurrentKind,
         binding: Option<AbsoluteBindingAddress>,
         directives: PersistedDirectives,
-        dependency_bindings: PersistedDestroyDependencies,
+        dependency_bindings: StateDestroyDependencies,
         deposed: Vec<PlanningDeposedRow>,
     ) -> Self {
         Self {
@@ -118,7 +118,7 @@ impl PlanningDeposedRow {
         key: DeposedKey,
         identifier: String,
         provider_instance: Option<String>,
-        dependency_bindings: PersistedDestroyDependencies,
+        dependency_bindings: StateDestroyDependencies,
         attributes: BTreeMap<String, SnapshotValue>,
     ) -> Self {
         Self {
@@ -387,8 +387,8 @@ pub fn build_destroy_delete_effects(
                 continue;
             }
         };
-        let mut dependencies = resource.persisted_value_destroy_dependencies().clone();
-        dependencies.extend_projected(resource.persisted_explicit_destroy_dependencies());
+        let mut dependencies = resource.state_value_destroy_dependencies().clone();
+        dependencies.extend_projected(resource.state_explicit_destroy_dependencies());
         let mut explicit_dependencies = resource.explicit_dependencies().clone();
         dependencies.extend_projected(&row.dependency_bindings);
         dependencies.extend_projected(&row.directives.depends_on);

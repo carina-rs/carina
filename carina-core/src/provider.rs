@@ -3936,7 +3936,7 @@ pub struct InFlightCreate<W = PreparedCreateWriteback> {
     pending: PendingRecord<W>,
     started_at: Timestamp,
     // Host-owned destroy metadata; the containing state row persists it.
-    pub(crate) dependency_bindings: Box<crate::resource::PersistedDestroyDependencies>,
+    pub(crate) dependency_bindings: Box<crate::resource::StateDestroyDependencies>,
 }
 
 impl<W: crate::resource::DifferEq> crate::resource::DifferEq for InFlightCreate<W> {
@@ -4479,7 +4479,7 @@ pub struct UnknownCreateOutcome {
     id: ResourceId,
     started_at: Timestamp,
     // Host-owned destroy metadata; the containing state row persists it.
-    pub(crate) dependency_bindings: Box<crate::resource::PersistedDestroyDependencies>,
+    pub(crate) dependency_bindings: Box<crate::resource::StateDestroyDependencies>,
 }
 
 impl Serialize for UnknownCreateOutcome {

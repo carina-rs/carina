@@ -115,7 +115,7 @@ impl DeferralsByPlan {
                 // The differ owns the located WaitPredicateInvalid error.
                 continue;
             };
-            let Ok(has_work) = carina_core::differ::wait_has_work(plan, current, target, &until)
+            let Ok(has_work) = carina_core::differ::wait_has_work(plan, current, wait, &until)
             else {
                 // The differ owns the located UnavailableSecret error.
                 continue;

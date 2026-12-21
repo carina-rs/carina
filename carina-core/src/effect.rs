@@ -33,9 +33,9 @@ use crate::provider::AppliedIdentifier;
 use crate::resource::DataSource;
 use crate::resource::{
     AbsoluteBindingAddress, DeposedKey, Directives, LoopElementOrigin, ModuleSource, NoPlaceholder,
-    PersistedDestroyDependencies, PlanValueKind, ResolvedDataSource, ResolvedDependencies,
-    ResolvedResource, ResolvedResourceId, ResourceId, ResourceIdentity, SavedModuleSource,
-    SchemaUnresolvedResource, SnapshotLeaf, SnapshotValue, State, Value,
+    PlanValueKind, ResolvedDataSource, ResolvedDependencies, ResolvedResource, ResolvedResourceId,
+    ResourceId, ResourceIdentity, SavedModuleSource, SchemaUnresolvedResource, SnapshotLeaf,
+    SnapshotValue, State, StateDestroyDependencies, Value,
 };
 use crate::schema::FieldName;
 use crate::wait::ManagedWaitTarget;
@@ -211,9 +211,10 @@ pub struct DeferredReplaceDelete {
     pub binding: Option<AbsoluteBindingAddress>,
     #[serde(
         default,
-        deserialize_with = "crate::resource::deserialize_persisted_destroy_dependencies"
+        serialize_with = "crate::resource::serialize_saved_state_destroy_dependencies",
+        deserialize_with = "crate::resource::deserialize_saved_state_destroy_dependencies"
     )]
-    pub dependencies: PersistedDestroyDependencies,
+    pub dependencies: StateDestroyDependencies,
     #[serde(default)]
     pub explicit_dependencies: ResolvedDependencies,
     /// Consumer effects that must complete before this delete may run.
@@ -270,14 +271,33 @@ impl crate::resource::DifferEq for DeferredReplaceDelete {
 /// Non-empty values can only be recovered from refreshed prior state or a
 /// planned Delete, both of which already carry projected state-row edges.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct PriorInstanceDestroyDependencies(PersistedDestroyDependencies);
+pub struct PriorInstanceDestroyDependencies(StateDestroyDependencies);
 
 impl PriorInstanceDestroyDependencies {
     pub fn from_refreshed_state<P: crate::resource::StateValueLeaf>(state: &State<P>) -> Self {
         Self(state.dependency_bindings.clone())
     }
-    pub fn into_persisted(self) -> PersistedDestroyDependencies {
+    pub fn into_persisted(self) -> StateDestroyDependencies {
         self.0
+    }
+}
+
+impl<S, P: PlanValueKind> Effect<S, P> {
+    pub(crate) fn can_change_remote_attributes(&self) -> bool {
+        match self {
+            Effect::Read { .. } => false,            // Observes a data source.
+            Effect::Create(_) => true,               // Creates the remote object.
+            Effect::ResumeCreate { .. } => true,     // Continues an unfinished provider create.
+            Effect::Update { .. } => true,           // Writes remote attributes.
+            Effect::Delete { .. } => true,           // Removes the remote object.
+            Effect::Import { .. } => false, // Reads and adopts an existing object into state.
+            Effect::Remove { .. } => false, // Forgets local state without deleting the object.
+            Effect::Move { .. } => false,   // Changes only the local address.
+            Effect::ReleaseListKeys { .. } => false, // Changes only local ownership metadata.
+            Effect::Wait { .. } => false,   // Polls without writing remote attributes.
+            Effect::DeferredCreate(_) => true, // Expands into provider creates.
+            Effect::DeferredReplace(_) => true, // Expands into provider deletes and creates.
+        }
     }
 }
 
@@ -1648,9 +1668,10 @@ pub enum EffectWithSource<S, V: PlanValueKind = NoPlaceholder> {
         /// edges — the union the executor needs for ordering.
         #[serde(
             default,
-            deserialize_with = "crate::resource::deserialize_persisted_destroy_dependencies"
+            serialize_with = "crate::resource::serialize_saved_state_destroy_dependencies",
+            deserialize_with = "crate::resource::deserialize_saved_state_destroy_dependencies"
         )]
-        dependencies: PersistedDestroyDependencies,
+        dependencies: StateDestroyDependencies,
         /// Subset of `dependencies` that came from
         /// `directives { depends_on = [...] }` rather than value
         /// references. Captured at Delete construction time because the
@@ -2056,9 +2077,10 @@ pub enum UnresolvedSavedEffect {
         binding: Option<AbsoluteBindingAddress>,
         #[serde(
             default,
-            deserialize_with = "crate::resource::deserialize_persisted_destroy_dependencies"
+            serialize_with = "crate::resource::serialize_saved_state_destroy_dependencies",
+            deserialize_with = "crate::resource::deserialize_saved_state_destroy_dependencies"
         )]
-        dependencies: PersistedDestroyDependencies,
+        dependencies: StateDestroyDependencies,
         #[serde(default)]
         explicit_dependencies: ResolvedDependencies,
         #[serde(default, skip_serializing_if = "ResolvedDependencies::is_empty")]
@@ -4038,7 +4060,7 @@ mod tests {
             Some(&BTreeSet::from(["identifier".to_string()]))
         );
         assert_eq!(
-            target.persisted_value_destroy_dependencies(),
+            target.state_value_destroy_dependencies(),
             &crate::test_support::persisted([producer])
         );
     }

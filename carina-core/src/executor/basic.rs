@@ -51,6 +51,11 @@ pub(super) struct CompletedEffect {
 /// This is the shared result type used by `execute_basic_effect` to avoid
 /// duplicating effect dispatch logic across sequential and phased paths.
 pub(super) enum BasicEffectResult {
+    Unchanged {
+        current: Box<State>,
+        resource_id: ResourceId,
+        binding: Option<AbsoluteBindingAddress>,
+    },
     Success {
         completed: CompletedEffect,
         resource_id: ResourceId,
@@ -798,6 +803,28 @@ pub(super) fn process_basic_result<S: Clone>(
     let failed_indices = &mut *exec.failed_indices;
     let pending_refreshes = &mut *exec.pending_refreshes;
     match outcome {
+        BasicEffectResult::Unchanged {
+            current,
+            resource_id,
+            binding,
+        } => {
+            match exec.accumulator.retain_unchanged_update(
+                &resource_id,
+                binding.as_ref().map(|binding| binding.as_str()),
+                *current,
+                schemas,
+            ) {
+                Ok(observed) => {
+                    started.succeeded(Some(&observed), duration);
+                    BasicEffectCompletion::Succeeded
+                }
+                Err(failure) => {
+                    started.failed(exec.accumulator, failure, duration);
+                    failed_indices.insert(idx);
+                    BasicEffectCompletion::Failed
+                }
+            }
+        }
         BasicEffectResult::Success {
             completed,
             resource_id,
@@ -985,15 +1012,24 @@ pub(super) struct BasicEffectCtx<'a, S> {
 pub(super) enum PreparedBasicRequest {
     Create(super::PreparedWrite<CreateRequest>),
     Resume(super::PreparedWrite<CreateRequest>),
-    Update(super::PreparedWrite<UpdateRequest>),
+    Update(PreparedUpdate),
     Delete(super::DeletePermit),
+}
+
+/// A predicted update can disappear after its inputs become concrete. Only
+/// the write arm carries dispatch authority; the unchanged arm keeps an
+/// observation and cannot manufacture an accepted provider request.
+pub(super) enum PreparedUpdate {
+    Write(super::PreparedWrite<UpdateRequest>),
+    Unchanged(Box<State>),
 }
 
 impl PreparedBasicRequest {
     pub(super) fn delete_receipts(&self) -> Vec<super::input_discharge::DeleteDischargeReceipt> {
         match self {
             Self::Create(write) | Self::Resume(write) => write.delete_receipts(),
-            Self::Update(write) => write.delete_receipts(),
+            Self::Update(PreparedUpdate::Write(write)) => write.delete_receipts(),
+            Self::Update(PreparedUpdate::Unchanged(_)) => Vec::new(),
             Self::Delete(_) => Vec::new(),
         }
     }
@@ -1053,7 +1089,7 @@ async fn prepare_update_request_for_dispatch<S: Clone>(
     changed_attributes: &[String],
     ctx: &BasicEffectCtx<'_, S>,
     check: super::input_discharge::WriteCheck,
-) -> Result<super::PreparedWrite<UpdateRequest>, EffectFailureKind> {
+) -> Result<PreparedUpdate, EffectFailureKind> {
     let preparation = ctx.preparation;
     let check_input = ctx
         .provider_check_inputs
@@ -1068,9 +1104,9 @@ async fn prepare_update_request_for_dispatch<S: Clone>(
         .unwrap_or_else(|| to.attributes.clone());
     let (resolved_to, resolved_desired_attributes) =
         Box::pin(resolve_resource(check_input, preparation)).await?;
-    // Augment plan-time `changed_attributes` with any
-    // ResourceRef-derived attributes whose resolved value at
-    // apply time differs from `from`. This catches the case
+    // Reconcile plan-time `changed_attributes` with any
+    // ResourceRef-derived attributes. Predicted differences that resolve to
+    // the current value disappear; newly changed values are included. This catches the case
     // where a dependency was just replaced (and the binding
     // map flipped to a new computed value) but the plan-time
     // diff did not see the change because both the old and
@@ -1086,11 +1122,9 @@ async fn prepare_update_request_for_dispatch<S: Clone>(
         .schemas()
         .get_for(resolved_resource)
         .expect("managed_update_schema proved that the owner-bound schema exists");
-    let mut candidates = HashMap::new();
+    let mut candidates = std::collections::BTreeMap::new();
     for (key, new_value) in &resolved_resource.attributes {
-        if effective_changed.contains(key)
-            || resolution_preserved_value(resolve_source_attributes.get(key), new_value)
-        {
+        if resolution_preserved_value(resolve_source_attributes.get(key), new_value) {
             continue;
         }
         if let Some(value) = secret_grafted_comparison_view(
@@ -1104,6 +1138,7 @@ async fn prepare_update_request_for_dispatch<S: Clone>(
         }
     }
     if !candidates.is_empty() {
+        let reconsidered: std::collections::HashSet<_> = candidates.keys().cloned().collect();
         // A concrete plan value can be re-resolved from its authored
         // ResourceRef at apply (PlanNormalized retains that origin).
         // Patch membership is a planning decision, so compare fresh
@@ -1140,15 +1175,28 @@ async fn prepare_update_request_for_dispatch<S: Clone>(
                     EffectFailureKind::provider(error)
                 }
             })?;
-        effective_changed.extend(additional.value);
+        effective_changed
+            .retain(|key| !reconsidered.contains(key) || additional.value.contains(key));
+        for key in additional.value {
+            if !effective_changed.contains(&key) {
+                effective_changed.push(key);
+            }
+        }
     }
-    check.prepare_update(
-        from.clone(),
-        &effective_changed,
-        resolved_to,
-        resolved_desired_attributes,
-        preparation,
-    )
+    // An explicit empty update remains an explicit request. A nonempty
+    // prediction eliminated by exact apply-time comparison has no mutation.
+    if !changed_attributes.is_empty() && effective_changed.is_empty() {
+        return Ok(PreparedUpdate::Unchanged(Box::new(from.clone())));
+    }
+    check
+        .prepare_update(
+            from.clone(),
+            &effective_changed,
+            resolved_to,
+            resolved_desired_attributes,
+            preparation,
+        )
+        .map(PreparedUpdate::Write)
 }
 
 /// Execute a single Create, Update, or Delete effect.
@@ -1381,41 +1429,50 @@ pub(super) async fn execute_basic_effect<'observer, S: Clone>(
             ..
         } => {
             let id = &to.id;
-            let PreparedBasicRequest::Update(write) = prepared else {
+            let PreparedBasicRequest::Update(prepared) = prepared else {
                 unreachable!("prepared update variant")
             };
-            let accepted_request = AcceptedRequest::from_update_request(&write);
-            match super::dispatch_update(provider, update.authorize(write)).await {
-                Ok(outcome) => {
-                    let diagnostic = outcome.diagnostic().cloned();
-                    let read_back_end = outcome.read_back_end();
-                    let state = outcome.into_state_for_writeback();
-                    if let Some(diagnostic) = diagnostic {
-                        BasicEffectResult::PartialSuccess {
-                            completed: CompletedEffect {
-                                state: Box::new(state),
-                                request: accepted_request,
-                            },
-                            resource_id: id.clone(),
-                            diagnostic,
-                            read_back_end,
-                            binding: to.binding.clone(),
+            match prepared {
+                PreparedUpdate::Unchanged(current) => BasicEffectResult::Unchanged {
+                    current,
+                    resource_id: id.clone(),
+                    binding: to.binding.clone(),
+                },
+                PreparedUpdate::Write(write) => {
+                    let accepted_request = AcceptedRequest::from_update_request(&write);
+                    match super::dispatch_update(provider, update.authorize(write)).await {
+                        Ok(outcome) => {
+                            let diagnostic = outcome.diagnostic().cloned();
+                            let read_back_end = outcome.read_back_end();
+                            let state = outcome.into_state_for_writeback();
+                            if let Some(diagnostic) = diagnostic {
+                                BasicEffectResult::PartialSuccess {
+                                    completed: CompletedEffect {
+                                        state: Box::new(state),
+                                        request: accepted_request,
+                                    },
+                                    resource_id: id.clone(),
+                                    diagnostic,
+                                    read_back_end,
+                                    binding: to.binding.clone(),
+                                }
+                            } else {
+                                BasicEffectResult::Success {
+                                    completed: CompletedEffect {
+                                        state: Box::new(state),
+                                        request: accepted_request,
+                                    },
+                                    resource_id: id.clone(),
+                                    binding: to.binding.clone(),
+                                }
+                            }
                         }
-                    } else {
-                        BasicEffectResult::Success {
-                            completed: CompletedEffect {
-                                state: Box::new(state),
-                                request: accepted_request,
-                            },
-                            resource_id: id.clone(),
-                            binding: to.binding.clone(),
-                        }
+                        Err(error) => BasicEffectResult::Failure {
+                            failure: EffectFailureKind::provider(error),
+                            refresh: Some((id.clone(), identifier.clone())),
+                        },
                     }
                 }
-                Err(error) => BasicEffectResult::Failure {
-                    failure: EffectFailureKind::provider(error),
-                    refresh: Some((id.clone(), identifier.clone())),
-                },
             }
         }
         ScheduledBasicEffect::Delete { .. } => {

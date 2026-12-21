@@ -26,8 +26,8 @@ use carina_core::resource::Resource;
 use carina_core::resource::knowledge::is_known_public;
 use carina_core::resource::{
     AbsoluteBindingAddress, ConcreteValue, Current, DataSource, PartialReadMarker, PendingReRead,
-    PersistedDestroyDependencies, PersistedDirectives, ResolvedResource, ResolvedResourceId,
-    ResourceId, ResourceIdentity, SnapshotState, SnapshotValue, State, StateValueLeaf,
+    PersistedDirectives, ResolvedResource, ResolvedResourceId, ResourceId, ResourceIdentity,
+    SnapshotState, SnapshotValue, State, StateDestroyDependencies, StateValueLeaf,
     UnavailableSecretError, Value,
 };
 use carina_core::schema::{
@@ -1822,9 +1822,9 @@ impl StateFile {
 }
 
 fn canonicalize_resolved_dependencies(
-    dependencies: PersistedDestroyDependencies,
+    dependencies: StateDestroyDependencies,
     context: &str,
-) -> Result<PersistedDestroyDependencies, BackendError> {
+) -> Result<StateDestroyDependencies, BackendError> {
     use carina_core::utils::canonicalize_map_key_address;
 
     dependencies.try_map_addresses(|dependency| {
@@ -1960,7 +1960,7 @@ pub struct DeposedInstance {
     /// Last known attributes of the old instance.
     attributes: PersistedAttributes,
     /// Binding dependencies inherited from the old row.
-    pub dependency_bindings: PersistedDestroyDependencies,
+    pub dependency_bindings: StateDestroyDependencies,
 }
 
 /// Attributes admitted to a deposed generation by a state-owned writeback
@@ -2006,7 +2006,7 @@ impl DeposedInstance {
         identifier: String,
         provider_instance: Option<String>,
         attributes: DeposedAttributes,
-        dependency_bindings: PersistedDestroyDependencies,
+        dependency_bindings: StateDestroyDependencies,
     ) -> Self {
         Self {
             key,
@@ -2025,7 +2025,7 @@ impl DeposedInstance {
         identifier: String,
         provider_instance: Option<String>,
         attributes: impl IntoIterator<Item = (String, serde_json::Value)>,
-        dependency_bindings: PersistedDestroyDependencies,
+        dependency_bindings: StateDestroyDependencies,
     ) -> Self {
         Self::from_persisted_attributes(
             key,
@@ -2139,7 +2139,7 @@ pub struct ResourceState {
     /// Set semantics are provided by
     /// [`carina_core::resource::ResolvedDependencies`].
     #[serde(default)]
-    pub dependency_bindings: PersistedDestroyDependencies,
+    pub dependency_bindings: StateDestroyDependencies,
 }
 
 /// Owned resource row proven not to contain a create continuation.
@@ -2620,7 +2620,7 @@ impl ResourceState {
             name_overrides: HashMap::new(),
             stored_explicit: StoredExplicit::for_new_row(),
             binding: None,
-            dependency_bindings: PersistedDestroyDependencies::default(),
+            dependency_bindings: StateDestroyDependencies::default(),
         }
     }
 
@@ -2871,7 +2871,7 @@ impl ResourceState {
         );
         self.set_stored_explicit(authoring);
         self.binding = resource.binding.clone();
-        self.dependency_bindings = resource.persisted_value_destroy_dependencies().clone();
+        self.dependency_bindings = resource.state_value_destroy_dependencies().clone();
     }
 
     /// Build an applied row for a create whose provider reported an identifier

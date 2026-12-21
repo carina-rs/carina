@@ -14,10 +14,10 @@ use crate::parser::{
 use crate::resource::{
     AbsoluteBindingAddress, AccessMissPolicy, AccessPath, BindingAddress, ConcreteValue,
     DataSource, DeferredValue, DependencyRoute, InterpolationPart, LiveCompositionAttribute,
-    LoopSlot, NoPlaceholder, PathSegment, PersistedDestroyDependencies, PlaceholderKind,
-    ResolvedDataSource, ResolvedDependencies, ResolvedDependencyReads, ResolvedResource,
-    ResolvedResourceId, Resource, ResourceId, ResourceIdentity, SYNTHETIC_TYPE_PREFIX, Value,
-    resolve_resource_ignore_changes,
+    LoopSlot, NoPlaceholder, PathSegment, PlaceholderKind, ResolvedDataSource,
+    ResolvedDependencies, ResolvedDependencyReads, ResolvedResource, ResolvedResourceId, Resource,
+    ResourceId, ResourceIdentity, SYNTHETIC_TYPE_PREFIX, StateDependencyKind,
+    StateDestroyDependencies, Value, resolve_resource_ignore_changes,
 };
 use crate::schema::SchemaRegistry;
 use crate::wait::{ManagedWaitTarget, ResolvedWaitBinding};
@@ -334,7 +334,7 @@ pub struct ExpandedBindingIndex {
     handle_outputs: HashMap<AbsoluteBindingAddress, ResolvedHandleTarget>,
     composition_dependencies: HashMap<ValueDependencyTarget, ValueDependencyTargets>,
     /// Managed-row closure for every plan-scoped data-source and wait ID.
-    destroy_closures: HashMap<ResolvedResourceId, PersistedDestroyDependencies>,
+    destroy_closures: HashMap<ResolvedResourceId, StateDestroyDependencies>,
     managed_ids: HashSet<ResolvedResourceId>,
     /// Declared upstream-state bindings are value sources, not scheduler
     /// nodes. They are classified here so value-reference provenance can be
@@ -622,12 +622,13 @@ impl ExpandedBindingIndex {
         &self,
         dependencies: &ResolvedDependencies,
         owner: &str,
-    ) -> Result<PersistedDestroyDependencies, ExpandedGraphResolutionError> {
-        let mut projected = PersistedDestroyDependencies::default();
+    ) -> Result<StateDestroyDependencies, ExpandedGraphResolutionError> {
+        let mut projected = StateDestroyDependencies::default();
         for dependency in dependencies.iter() {
             if self.managed_ids.contains(dependency) {
-                projected.extend_projected(&PersistedDestroyDependencies::from_graph_projection(
+                projected.extend_projected(&StateDestroyDependencies::from_graph_projection(
                     std::iter::once(dependency.clone()),
+                    StateDependencyKind::Value,
                 ));
                 continue;
             }
@@ -1561,16 +1562,22 @@ fn composition_value_dependencies(
     Ok(composition_dependencies)
 }
 
+struct DestroyProjectionInputs {
+    value: ResolvedDependencies,
+    order_only: ResolvedDependencies,
+}
+
 fn project_destroy_closure(
     id: &ResolvedResourceId,
     managed_ids: &HashSet<ResolvedResourceId>,
-    ephemeral_dependencies: &HashMap<ResolvedResourceId, ResolvedDependencies>,
-    projected: &mut HashMap<ResolvedResourceId, PersistedDestroyDependencies>,
+    ephemeral_dependencies: &HashMap<ResolvedResourceId, DestroyProjectionInputs>,
+    projected: &mut HashMap<ResolvedResourceId, StateDestroyDependencies>,
     visiting: &mut Vec<ResolvedResourceId>,
-) -> Result<PersistedDestroyDependencies, ExpandedGraphResolutionError> {
+) -> Result<StateDestroyDependencies, ExpandedGraphResolutionError> {
     if managed_ids.contains(id) {
-        return Ok(PersistedDestroyDependencies::from_graph_projection(
+        return Ok(StateDestroyDependencies::from_graph_projection(
             std::iter::once(id.clone()),
+            StateDependencyKind::Value,
         ));
     }
     if let Some(existing) = projected.get(id) {
@@ -1593,8 +1600,8 @@ fn project_destroy_closure(
         }
     })?;
     visiting.push(id.clone());
-    let mut closure = PersistedDestroyDependencies::default();
-    for dependency in dependencies.iter() {
+    let mut closure = StateDestroyDependencies::default();
+    for dependency in dependencies.value.iter() {
         closure.extend_projected(&project_destroy_closure(
             dependency,
             managed_ids,
@@ -1602,6 +1609,19 @@ fn project_destroy_closure(
             projected,
             visiting,
         )?);
+    }
+    for dependency in dependencies.order_only.iter() {
+        let ordering = project_destroy_closure(
+            dependency,
+            managed_ids,
+            ephemeral_dependencies,
+            projected,
+            visiting,
+        )?;
+        closure.extend_projected(&StateDestroyDependencies::from_graph_projection(
+            ordering.iter().cloned(),
+            StateDependencyKind::OrderOnlyThroughWait,
+        ));
     }
     visiting.pop();
     projected.insert(id.clone(), closure.clone());
@@ -1815,7 +1835,13 @@ where
         dependencies
             .extend(index.resolve_explicit_operands(&data_source.dependencies.depends_on, &owner)?);
         let id = require_resolved_id(&data_source.id)?;
-        ephemeral_dependencies.insert(id, dependencies);
+        ephemeral_dependencies.insert(
+            id,
+            DestroyProjectionInputs {
+                value: dependencies,
+                order_only: Default::default(),
+            },
+        );
     }
     let mut invalid_ephemeral_ids = HashSet::new();
     let mut wait_error = None;
@@ -1824,9 +1850,10 @@ where
         let id = wait_scheduler_id(&wait.binding);
         let dependencies = (|| {
             let target = index.targets.managed(&wait.target, &owner)?;
-            let mut dependencies: ResolvedDependencies = std::iter::once(target.id).collect();
-            dependencies.extend(index.resolve_explicit_operands(&wait.depends_on, &owner)?);
-            Ok(dependencies)
+            Ok(DestroyProjectionInputs {
+                value: std::iter::once(target.id).collect(),
+                order_only: index.resolve_explicit_operands(&wait.depends_on, &owner)?,
+            })
         })();
         match dependencies {
             Ok(dependencies) => {
@@ -1845,7 +1872,9 @@ where
                 .filter(|(id, dependencies)| {
                     !invalid_ephemeral_ids.contains(*id)
                         && dependencies
+                            .value
                             .iter()
+                            .chain(dependencies.order_only.iter())
                             .any(|dependency| invalid_ephemeral_ids.contains(dependency))
                 })
                 .map(|(id, _dependencies)| id.clone())
@@ -2389,6 +2418,68 @@ mod tests {
         }
         assert!(consumer.is_through_wait_only(&target_id));
         assert!(!consumer.is_through_wait_only(&wait_id));
+    }
+
+    #[test]
+    fn wait_dependency_state_projection_preserves_value_precedence_and_saved_boundary() {
+        let r = Resource::with_provider("mock", "test.Managed", "r", None)
+            .with_absolute_binding(absolute("r"));
+        let v = Resource::with_provider("mock", "test.Managed", "v", None)
+            .with_absolute_binding(absolute("v"));
+        let r_id = ResolvedResourceId::new(r.id.clone());
+        let v_id = ResolvedResourceId::new(v.id.clone());
+        let mut parsed =
+            crate::parser::ExpandedInferredFile::default().with_resources_for_test(vec![r, v]);
+        let mut ready = wait("ready", "r");
+        ready.depends_on =
+            UnexpandedDependencies::new_for_test(vec![UnexpandedDependencyOperand::BareBinding(
+                absolute("v"),
+            )]);
+        parsed.wait_bindings.push(ready);
+        let graph = resolve_expanded_graph(parsed.into()).unwrap();
+
+        for direct_value in [false, true] {
+            let mut resource = Resource::with_provider("mock", "test.Consumer", "e", None)
+                .with_attribute(
+                    "comment",
+                    Value::root_resource_ref("ready", "identifier", vec![]),
+                );
+            if direct_value {
+                resource = resource
+                    .with_attribute("other", Value::root_resource_ref("v", "identifier", vec![]));
+            }
+            let live: ResolvedResource = graph
+                .resolve_resource(resource, &SchemaRegistry::new())
+                .unwrap();
+            assert_eq!(
+                live.state_value_destroy_dependencies().kind(&r_id),
+                Some(StateDependencyKind::Value)
+            );
+            assert_eq!(
+                live.state_value_destroy_dependencies().kind(&v_id),
+                Some(if direct_value {
+                    StateDependencyKind::Value
+                } else {
+                    StateDependencyKind::OrderOnlyThroughWait
+                })
+            );
+            let wire = serde_json::to_value(&live).unwrap();
+            assert_eq!(
+                wire["persisted_value_destroy_dependencies"],
+                serde_json::json!([
+                    {"provider": "mock", "resource_type": "test.Managed", "identity": "r"},
+                    {"provider": "mock", "resource_type": "test.Managed", "identity": "v"}
+                ])
+            );
+            let restored: crate::resource::SavedResolvedResource =
+                serde_json::from_value(wire).unwrap();
+            for id in [&r_id, &v_id] {
+                assert_eq!(
+                    restored.state_value_destroy_dependencies().kind(id),
+                    Some(StateDependencyKind::NotRecorded)
+                );
+            }
+        }
     }
 
     #[test]

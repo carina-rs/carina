@@ -159,7 +159,7 @@ provider mock {}
         .with_attribute("identifier", serde_json::json!("old-validation-id"));
         validation.binding = Some(absolute_binding("validation_records[0]"));
         validation.dependency_bindings =
-            carina_core::resource::PersistedDestroyDependencies::decode_persisted(
+            carina_core::resource::StateDestroyDependencies::decode_persisted(
                 [
                     carina_core::resource::ResolvedResourceId::with_provider_identity(
                         "mock",
@@ -184,7 +184,7 @@ provider mock {}
                 .with_attribute("web_acl_arn", serde_json::json!("old-validation-id"));
         consumer.binding = Some(absolute_binding("consumer"));
         consumer.dependency_bindings =
-            carina_core::resource::PersistedDestroyDependencies::decode_persisted(
+            carina_core::resource::StateDestroyDependencies::decode_persisted(
                 [
                     carina_core::resource::ResolvedResourceId::with_provider_identity(
                         "mock",
@@ -379,15 +379,14 @@ fn deferred_replace_consumer_ordering_plan_file(project: &Path, state: &StateFil
                     .expect("fixture identifier is non-empty"),
                 directives: Directives::default(),
                 binding: Some(absolute_binding("validation_records[0]")),
-                dependencies:
-                    carina_core::resource::PersistedDestroyDependencies::decode_persisted(
-                        [carina_core::resource::ResolvedResourceId::new(
-                            cert.id.clone(),
-                        )]
-                        .into_iter()
-                        .collect(),
-                    )
-                    .unwrap(),
+                dependencies: carina_core::resource::StateDestroyDependencies::decode_persisted(
+                    [carina_core::resource::ResolvedResourceId::new(
+                        cert.id.clone(),
+                    )]
+                    .into_iter()
+                    .collect(),
+                )
+                .unwrap(),
                 explicit_dependencies: Default::default(),
                 blocked_by_updates: std::iter::once(
                     carina_core::resource::ResolvedResourceId::new(consumer.id.clone()),

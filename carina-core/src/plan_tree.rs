@@ -1480,7 +1480,7 @@ mod tests {
                 ),
                 directives: Directives::default(),
                 binding: Some(absolute("x")),
-                dependencies: crate::resource::PersistedDestroyDependencies::decode_persisted(
+                dependencies: crate::resource::StateDestroyDependencies::decode_persisted(
                     [id("b"), id("c")].into_iter().collect(),
                 )
                 .unwrap(),

@@ -65,7 +65,7 @@ let child = query_module { pattern = "origin" }
     );
     let state_path = project.join("carina.state.json");
     let mut state: Value = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
-    assert_eq!(state["version"], 22);
+    assert_eq!(state["version"], 23);
     let origin = state["resources"]
         .as_array()
         .unwrap()
@@ -75,7 +75,8 @@ let child = query_module { pattern = "origin" }
     let origin_dependency = json!({
         "provider": origin["provider"],
         "resource_type": origin["resource_type"],
-        "identity": origin["identity"]
+        "identity": origin["identity"],
+        "kind": "NotRecorded"
     });
     state["resources"].as_array_mut().unwrap().push(json!({
         "provider": "mock", "resource_type": "iam.Roles", "identity": "child.roles",
@@ -119,7 +120,7 @@ let child = query_module { pattern = next.name }
         run(&["apply", "--auto-approve", "--lock=false", "plan.json"]),
     );
     let state: Value = serde_json::from_slice(&fs::read(state_path).unwrap()).unwrap();
-    assert_eq!(state["version"], 22);
+    assert_eq!(state["version"], 23);
     assert!(
         state["resources"]
             .as_array()

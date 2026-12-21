@@ -146,10 +146,223 @@ impl ApplyGraphInputs {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
 enum DependencyRequirement {
-    Required,
+    Required(ValueRequirement),
     OrderingOnly,
+}
+
+/// Whether a dependency supplies a value during apply or merely orders work
+/// whose input values are already known from this plan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ValueRequirement {
+    ValueKnownAtPlan,
+    ValueAtApply,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum WaitReaderRole {
+    Managed,
+    Observation,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct WaitReaderEdge {
+    reader: usize,
+    wait: usize,
+    requirement: ValueRequirement,
+    role: WaitReaderRole,
+}
+
+/// Reader-to-wait contracts and their terminal prerequisite addresses, compiled
+/// once from the same plan that owns replacement ordering. No saved fields are
+/// needed: a saved plan already retains its effects and resolved wait inputs.
+#[derive(Debug, Default)]
+pub(crate) struct WaitDependencyEdges {
+    readers: Vec<WaitReaderEdge>,
+    prerequisites: HashMap<usize, ResolvedDependencies>,
+}
+
+impl WaitDependencyEdges {
+    pub(crate) fn from_effects<S, P: PlanValueKind, E: AsRef<Effect<S, P>>>(effects: &[E]) -> Self {
+        let waits: HashMap<_, _> = effects
+            .iter()
+            .enumerate()
+            .filter_map(|(index, effect)| match effect.as_ref() {
+                Effect::Wait { id, target_id, .. } => Some((id.clone(), (index, target_id.id()))),
+                _ => None,
+            })
+            .collect();
+        let mut result = Self::default();
+        for (reader, effect) in effects.iter().enumerate() {
+            let effect = effect.as_ref();
+            let (role, values) = match effect {
+                Effect::Create(resource)
+                | Effect::ResumeCreate { resource, .. }
+                | Effect::Update { to: resource, .. } => {
+                    (WaitReaderRole::Managed, resource.value_dependencies())
+                }
+                Effect::Read { resource } => {
+                    (WaitReaderRole::Observation, resource.value_dependencies())
+                }
+                Effect::Delete { .. }
+                | Effect::Import { .. }
+                | Effect::Remove { .. }
+                | Effect::Move { .. }
+                | Effect::ReleaseListKeys { .. }
+                | Effect::Wait { .. }
+                | Effect::DeferredCreate(_)
+                | Effect::DeferredReplace(_) => continue,
+            };
+            for dependency in effect.blocking_keys() {
+                let Some(&(wait, target_id)) = waits.get(&dependency) else {
+                    continue;
+                };
+                let requirement = if values.contains(&dependency)
+                    && effects.iter().any(|effect| {
+                        effect.as_ref().resource_id() == target_id.as_inner()
+                            && effect.as_ref().can_change_remote_attributes()
+                    }) {
+                    ValueRequirement::ValueAtApply
+                } else {
+                    ValueRequirement::ValueKnownAtPlan
+                };
+                result.readers.push(WaitReaderEdge {
+                    reader,
+                    wait,
+                    requirement,
+                    role,
+                });
+            }
+        }
+        for (index, effect) in effects.iter().enumerate() {
+            if !matches!(effect.as_ref(), Effect::Wait { .. }) {
+                continue;
+            }
+            let mut pending: Vec<_> = effect.as_ref().blocking_keys().into_iter().collect();
+            let mut visited = HashSet::new();
+            let mut prerequisites = ResolvedDependencies::default();
+            while let Some(dependency) = pending.pop() {
+                if !visited.insert(dependency.clone()) {
+                    continue;
+                }
+                match waits.get(&dependency) {
+                    Some((wait, _target)) => {
+                        pending.extend(effects[*wait].as_ref().blocking_keys())
+                    }
+                    None => {
+                        prerequisites.insert(dependency);
+                    }
+                }
+            }
+            result.prerequisites.insert(index, prerequisites);
+        }
+        result
+    }
+
+    fn requirement(&self, reader: usize, dependency: usize) -> ValueRequirement {
+        self.readers
+            .iter()
+            .find(|edge| edge.reader == reader && edge.wait == dependency)
+            .map_or(ValueRequirement::ValueAtApply, |edge| edge.requirement)
+    }
+
+    /// Managed readers keep an explicitly coexisting parent's lifetime open
+    /// through their write. Observations have no generation to keep alive.
+    pub(crate) fn managed_consumers<'a>(
+        &'a self,
+        target: &'a ResolvedResourceId,
+    ) -> impl Iterator<Item = usize> + 'a {
+        self.readers
+            .iter()
+            .filter(move |edge| {
+                let managed = match edge.role {
+                    WaitReaderRole::Managed => true,
+                    WaitReaderRole::Observation => false,
+                };
+                managed
+                    && self
+                        .prerequisites
+                        .get(&edge.wait)
+                        .is_some_and(|dependencies| dependencies.contains(target))
+            })
+            .map(|edge| edge.reader)
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum WaitTeardownOrder {
+    WaitBeforeDelete,
+    DeleteBeforeWait,
+}
+
+/// Value prerequisites compiled from a plan's dependency edges. Preparation
+/// nodes accept only this projection, so ordering edges cannot leak into them.
+#[derive(Debug)]
+pub(crate) struct PreparationPrerequisites(HashMap<usize, BTreeSet<usize>>);
+
+impl PreparationPrerequisites {
+    #[cfg(test)]
+    pub(crate) fn from_plan<S>(
+        effects: &[Effect<S>],
+        dependencies: &HashMap<usize, BTreeSet<usize>>,
+    ) -> Self {
+        Self::from_dependencies(
+            effects,
+            dependencies,
+            &WaitDependencyEdges::from_effects(effects),
+        )
+    }
+
+    fn from_dependencies<S>(
+        effects: &[Effect<S>],
+        dependencies: &HashMap<usize, BTreeSet<usize>>,
+        waits: &WaitDependencyEdges,
+    ) -> Self {
+        Self(
+            effects
+                .iter()
+                .enumerate()
+                .filter_map(|(write, effect)| {
+                    let (Effect::Create(resource) | Effect::ResumeCreate { resource, .. }) = effect
+                    else {
+                        return None;
+                    };
+                    let inputs = dependencies
+                        .get(&write)
+                        .into_iter()
+                        .flatten()
+                        .copied()
+                        .filter(|&parent| {
+                            let dependency = &effects[parent];
+                            !matches!(dependency, Effect::Delete { .. })
+                                && resource
+                                    .value_dependencies()
+                                    .contains(&dependency.scheduler_id())
+                                && waits.requirement(write, parent)
+                                    == ValueRequirement::ValueAtApply
+                        })
+                        .collect();
+                    Some((write, inputs))
+                })
+                .collect(),
+        )
+    }
+
+    pub(crate) fn of(&self, write: usize) -> BTreeSet<usize> {
+        self.0.get(&write).cloned().unwrap_or_default()
+    }
+
+    pub(crate) fn remap(self, index: impl Fn(usize) -> usize) -> Self {
+        #[allow(clippy::iter_over_hash_type)]
+        // keyed rebuild: each remapped prerequisite set is independent
+        Self(
+            self.0
+                .into_iter()
+                .map(|(write, parents)| (index(write), parents.into_iter().map(&index).collect()))
+                .collect(),
+        )
+    }
 }
 
 pub(crate) struct DependencyEdges {
@@ -161,7 +374,7 @@ impl DependencyEdges {
     fn required(edges: Vec<ScheduleEdge>) -> Self {
         Self {
             edges,
-            requirement: DependencyRequirement::Required,
+            requirement: DependencyRequirement::Required(ValueRequirement::ValueAtApply),
         }
     }
 
@@ -174,7 +387,9 @@ impl DependencyEdges {
 
     pub(crate) fn wait_gating_edges(&self) -> &[ScheduleEdge] {
         match self.requirement {
-            DependencyRequirement::Required => &self.edges,
+            DependencyRequirement::Required(
+                ValueRequirement::ValueAtApply | ValueRequirement::ValueKnownAtPlan,
+            ) => &self.edges,
             DependencyRequirement::OrderingOnly => &[],
         }
     }
@@ -363,12 +578,13 @@ pub struct DependencyAnalysis {
     deps_of: HashMap<usize, BTreeSet<usize>>,
     dependents_of: HashMap<usize, BTreeSet<usize>>,
     reads_by_edge: HashMap<usize, HashMap<usize, ReadsSet>>,
+    wait_edges: WaitDependencyEdges,
     unresolved_required: Vec<UnresolvedRequiredDependency>,
     unresolved_delete_ordering: Vec<UnresolvedDeleteOrderingDependency>,
 }
 
 impl DependencyAnalysis {
-    fn new(effect_count: usize) -> Self {
+    fn new(effect_count: usize, wait_edges: WaitDependencyEdges) -> Self {
         let deps_of = (0..effect_count)
             .map(|idx| (idx, BTreeSet::new()))
             .collect();
@@ -379,6 +595,7 @@ impl DependencyAnalysis {
             deps_of,
             dependents_of,
             reads_by_edge: HashMap::new(),
+            wait_edges,
             unresolved_required: Vec::new(),
             unresolved_delete_ordering: Vec::new(),
         }
@@ -404,6 +621,54 @@ impl DependencyAnalysis {
         }
         if let Some(dependents) = self.dependents_of.get_mut(&parent) {
             dependents.remove(&child);
+        }
+    }
+
+    pub(crate) fn preparation_prerequisites<S>(
+        &self,
+        effects: &[Effect<S>],
+    ) -> PreparationPrerequisites {
+        PreparationPrerequisites::from_dependencies(effects, &self.deps_of, &self.wait_edges)
+    }
+
+    fn order_wait_reader_teardowns(&mut self, pairs: &HashSet<(usize, usize)>) {
+        let mut pairs: Vec<_> = pairs.iter().copied().collect();
+        pairs.sort_unstable();
+        for (reader, delete) in pairs {
+            if !self
+                .deps_of(reader)
+                .is_some_and(|dependencies| dependencies.contains(&delete))
+            {
+                continue;
+            }
+            let edges: Vec<_> = self
+                .wait_edges
+                .readers
+                .iter()
+                .filter(|edge| edge.reader == reader)
+                .copied()
+                .collect();
+            for edge in edges {
+                // Apply-time inputs must be prepared before teardown. Known
+                // values can cross teardown when an upstream delete-first
+                // replacement needs it; the write remains gated by the wait.
+                let order = match edge.requirement {
+                    ValueRequirement::ValueAtApply => WaitTeardownOrder::WaitBeforeDelete,
+                    ValueRequirement::ValueKnownAtPlan => {
+                        if crate::replacement::dependency_reaches(&self.deps_of, edge.wait, delete)
+                        {
+                            WaitTeardownOrder::DeleteBeforeWait
+                        } else {
+                            WaitTeardownOrder::WaitBeforeDelete
+                        }
+                    }
+                };
+                let (child, parent) = match order {
+                    WaitTeardownOrder::WaitBeforeDelete => (delete, edge.wait),
+                    WaitTeardownOrder::DeleteBeforeWait => (edge.wait, delete),
+                };
+                self.add_edge(child, parent, ReadsSet::unknown());
+            }
         }
     }
 
@@ -614,7 +879,7 @@ impl DependencyAnalyzer {
         id: ResolvedResourceId,
         requirement: DependencyRequirement,
     ) {
-        if let DependencyRequirement::Required = requirement {
+        if matches!(requirement, DependencyRequirement::Required(_)) {
             analysis
                 .unresolved_required
                 .push(UnresolvedRequiredDependency { effect_index, id });
@@ -769,8 +1034,9 @@ where
         effects,
         unresolved_resource_ids,
         inputs.into(),
+        WaitDependencyEdges::from_effects(effects),
         HashMap::new(),
-        HashSet::new(),
+        &HashSet::new(),
         &[],
     )
 }
@@ -804,13 +1070,15 @@ fn build_effect_graph_analysis<'a, S: Clone, P: PlanValueKind>(
     inputs: GraphInputs<'_>,
 ) -> Result<DependencyAnalysis, DependencyAnalysisFailure> {
     let mut edges = HashMap::new();
-    let pairs = admitted.order_edges(&mut edges);
+    let wait_edges = WaitDependencyEdges::from_effects(admitted.effects());
+    let pairs = admitted.order_edges(&mut edges, &wait_edges);
     let mut result = build_effect_dependency_analysis_impl(
         admitted.effects(),
         unresolved_resource_ids,
         inputs,
+        wait_edges,
         edges,
-        pairs,
+        &pairs,
         admitted.satisfied_waits(),
     );
     let analysis = match &mut result {
@@ -818,6 +1086,7 @@ fn build_effect_graph_analysis<'a, S: Clone, P: PlanValueKind>(
         Err(failure) => failure.0.as_mut(),
     };
     relax_update_update_edges(admitted.effects(), analysis);
+    analysis.order_wait_reader_teardowns(&pairs);
     result
 }
 
@@ -825,8 +1094,9 @@ fn build_effect_dependency_analysis_impl<'a, S, P: PlanValueKind, E>(
     effects: &[E],
     unresolved_resource_ids: impl IntoIterator<Item = &'a ResolvedResourceId>,
     inputs: GraphInputs<'_>,
+    wait_edges: WaitDependencyEdges,
     replacement_edges: HashMap<usize, BTreeSet<usize>>,
-    admitted_pairs: HashSet<(usize, usize)>,
+    admitted_pairs: &HashSet<(usize, usize)>,
     satisfied_waits: &[crate::plan::SatisfiedWait],
 ) -> Result<DependencyAnalysis, DependencyAnalysisFailure>
 where
@@ -908,7 +1178,7 @@ where
         known_graph_ids,
         satisfied_waits,
     );
-    let mut analysis = DependencyAnalysis::new(effects.len() + aliases.len());
+    let mut analysis = DependencyAnalysis::new(effects.len() + aliases.len(), wait_edges);
     if matches!(inputs, GraphInputs::Apply(_) | GraphInputs::Ordering) {
         #[allow(clippy::iter_over_hash_type)]
         // keyed rebuild: replacement edges union independent prerequisite sets
@@ -1566,7 +1836,8 @@ mod tests {
         let mut foo_targets = IdentityTargets::default();
         foo_targets.insert_delete(0);
         let analyzer = analyzer_from_targets(HashMap::from([(test_id("foo"), foo_targets)]));
-        let mut analysis = DependencyAnalysis::new(effects.len());
+        let mut analysis =
+            DependencyAnalysis::new(effects.len(), WaitDependencyEdges::from_effects(&effects));
 
         analyzer.collect_from_schedule_edges(
             &effects,
@@ -2038,7 +2309,8 @@ mod tests {
             crate::effect::EffectInstanceKey::current(test_id("foo")),
             foo_targets,
         )]));
-        let mut analysis = DependencyAnalysis::new(effects.len());
+        let mut analysis =
+            DependencyAnalysis::new(effects.len(), WaitDependencyEdges::from_effects(&effects));
 
         analyzer.collect_from_schedule_edges(
             &effects,

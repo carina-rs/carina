@@ -1,5 +1,5 @@
 {
-  "version": 22,
+  "version": 23,
   "exports_version": 1,
   "serial": 1,
   "lineage": "test-lineage-deferred-for-with-dependent-wait",
@@ -32,7 +32,8 @@
         {
           "provider": "aws",
           "resource_type": "acm.Certificate",
-          "identity": "cert"
+          "identity": "cert",
+          "kind": "Value"
         }
       ],
       "explicit": {

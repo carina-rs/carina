@@ -2204,7 +2204,7 @@ mod tests {
             (parent.clone(), Default::default()),
             (
                 child.clone(),
-                carina_core::resource::PersistedDestroyDependencies::from_test_dependencies(
+                carina_core::resource::StateDestroyDependencies::from_test_dependencies(
                     std::iter::once(parent),
                 ),
             ),
@@ -3357,7 +3357,7 @@ mod tests {
             "vpc-old".to_string(),
             Some("deposed".to_string()),
             HashMap::new(),
-            carina_core::resource::PersistedDestroyDependencies::from_test_dependencies([
+            carina_core::resource::StateDestroyDependencies::from_test_dependencies([
                 ResolvedResourceId::with_provider_identity("awscc", "ec2.Subnet", "subnet", None),
             ]),
         ));
@@ -3847,7 +3847,7 @@ mod tests {
             "vpc-old".to_string(),
             None,
             HashMap::from([("cidr_block".to_string(), serde_json::json!("10.0.0.0/16"))]),
-            carina_core::resource::PersistedDestroyDependencies::from_test_dependencies([
+            carina_core::resource::StateDestroyDependencies::from_test_dependencies([
                 ResolvedResourceId::with_provider_identity("awscc", "ec2.Vpc", "network", None),
             ]),
         ));
@@ -3856,7 +3856,7 @@ mod tests {
             "vpc-older".to_string(),
             None,
             HashMap::from([("cidr_block".to_string(), serde_json::json!("10.2.0.0/16"))]),
-            carina_core::resource::PersistedDestroyDependencies::from_test_dependencies([
+            carina_core::resource::StateDestroyDependencies::from_test_dependencies([
                 ResolvedResourceId::with_provider_identity("awscc", "ec2.Vpc", "network", None),
             ]),
         ));

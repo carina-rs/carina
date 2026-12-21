@@ -1635,26 +1635,24 @@ pub(crate) async fn run_state_refresh_locked(
         state_file.as_ref(),
     )
     .await?;
-    let saved_dep_bindings: HashMap<
-        ResourceId,
-        carina_core::resource::PersistedDestroyDependencies,
-    > = state_file
-        .as_ref()
-        .map(|sf| {
-            sorted_resources
-                .iter()
-                .filter_map(|r| {
-                    let identity = r.id.identity_str()?;
-                    let rs = sf.find_resource(&r.id.provider, &r.id.resource_type, identity)?;
-                    if rs.dependency_bindings.is_empty() {
-                        None
-                    } else {
-                        Some((r.id.clone(), rs.dependency_bindings.clone()))
-                    }
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+    let saved_dep_bindings: HashMap<ResourceId, carina_core::resource::StateDestroyDependencies> =
+        state_file
+            .as_ref()
+            .map(|sf| {
+                sorted_resources
+                    .iter()
+                    .filter_map(|r| {
+                        let identity = r.id.identity_str()?;
+                        let rs = sf.find_resource(&r.id.provider, &r.id.resource_type, identity)?;
+                        if rs.dependency_bindings.is_empty() {
+                            None
+                        } else {
+                            Some((r.id.clone(), rs.dependency_bindings.clone()))
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
     let addressed_expansion =
         expansion_prelude.preserve_addresses(crate::wiring::PreserveDeferredForExpansionInputs {
             managed_current,

@@ -1846,6 +1846,53 @@ impl<S: Clone> ExecutionAccumulator<S> {
         mutation(&mut self.fields)
     }
 
+    /// Complete a late-resolved update without a provider mutation or an
+    /// accepted-request record. A newer current observation always wins over
+    /// the historical snapshot carried by the plan.
+    pub(super) fn retain_unchanged_update(
+        &mut self,
+        id: &ResourceId,
+        binding: Option<&str>,
+        prior: State,
+        schemas: &crate::schema::SchemaRegistry,
+    ) -> Result<State, EffectFailureKind> {
+        let observed = match self.fields.managed_current.get(id) {
+            Some(Current::Present(present)) => present.state().clone(),
+            None => prior,
+            Some(
+                Current::Absent(_)
+                | Current::MissingIdentifier(_)
+                | Current::CreateInFlight(_)
+                | Current::CreateOutcomeUnknown(_),
+            ) => {
+                return Err(EffectFailureKind::message(
+                    "current state is unavailable for an unchanged update",
+                ));
+            }
+        };
+        self.mutate(|result| {
+            result.success_count += 1;
+            result
+                .bindings
+                .record_unchanged_update(binding, &observed, schemas);
+            result
+                .managed_current
+                .entry(id.clone())
+                .or_insert_with(|| Current::from_snapshot(observed.clone()));
+        });
+        self.wait_identifiers
+            .lock()
+            .expect("wait identifier map poisoned")
+            .insert(
+                id.clone(),
+                observed
+                    .identifier
+                    .as_deref()
+                    .and_then(|identifier| AppliedIdentifier::new(identifier).ok()),
+            );
+        Ok(observed)
+    }
+
     pub(super) fn record_replacement_metadata(
         &mut self,
         admitted: &crate::replacement::AdmittedReplacementEffects<S>,

@@ -555,7 +555,7 @@ mod graph_fixtures {
     use carina_core::{
         effect::{DeferredCreatePayload, DeferredReplacePayload, NonEmptyDeletes},
         parser::{ExpandedDeferredForExpression, ExpandedParsedFile},
-        resource::{PersistedDestroyDependencies, ResolvedResourceId, Resource},
+        resource::{ResolvedResourceId, Resource, StateDestroyDependencies},
     };
     pub fn compiled_loop(template: Box<ExpandedDeferredForExpression>) -> DeferredCreatePayload {
         let mut configuration = ExpandedParsedFile::default();
@@ -589,8 +589,8 @@ mod graph_fixtures {
     }
     pub fn persisted(
         rows: impl IntoIterator<Item = ResolvedResourceId>,
-    ) -> PersistedDestroyDependencies {
-        PersistedDestroyDependencies::from_test_dependencies(rows)
+    ) -> StateDestroyDependencies {
+        StateDestroyDependencies::from_test_dependencies(rows)
     }
     pub fn resolved(resource: Resource) -> carina_core::resource::ResolvedResource {
         carina_core::resource::ResolvedResource::collect_resolved([resource])

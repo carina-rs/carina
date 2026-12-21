@@ -58,7 +58,8 @@
         {
           "identity": "network",
           "provider": "test",
-          "resource_type": "test.Widget"
+          "resource_type": "test.Widget",
+          "kind": "Value"
         }
       ],
       "directives": {
@@ -106,7 +107,8 @@
         {
           "identity": "subnet",
           "provider": "test",
-          "resource_type": "test.Widget"
+          "resource_type": "test.Widget",
+          "kind": "Value"
         }
       ],
       "directives": {
@@ -153,7 +155,8 @@
         {
           "identity": "subnet",
           "provider": "test",
-          "resource_type": "test.Widget"
+          "resource_type": "test.Widget",
+          "kind": "Value"
         }
       ],
       "directives": {
@@ -198,7 +201,8 @@
         {
           "identity": "app.server",
           "provider": "test",
-          "resource_type": "test.Widget"
+          "resource_type": "test.Widget",
+          "kind": "Value"
         }
       ],
       "directives": {
@@ -279,7 +283,8 @@
         {
           "identity": "legacy",
           "provider": "test",
-          "resource_type": "test.Widget"
+          "resource_type": "test.Widget",
+          "kind": "Value"
         }
       ],
       "directives": {
@@ -309,5 +314,5 @@
     }
   ],
   "serial": 12,
-  "version": 22
+  "version": 23
 }
