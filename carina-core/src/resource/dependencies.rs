@@ -232,10 +232,11 @@ where
 }
 
 /// Provenance of a managed-row dependency in state v23.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum StateDependencyKind {
     Value,
     OrderOnlyThroughWait,
+    #[default]
     NotRecorded,
 }
 
@@ -265,6 +266,8 @@ pub struct StateDestroyDependencies(BTreeMap<ResolvedResourceId, StateDependency
 struct StateDependencyEntry {
     #[serde(flatten)]
     id: ResolvedResourceId,
+    // Earlier v23 writers did not record dependency kinds.
+    #[serde(default)]
     kind: StateDependencyKind,
 }
 

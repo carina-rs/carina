@@ -2228,6 +2228,109 @@ async fn pending_prefix_initial_create_is_materialized_before_input_discharge() 
 }
 
 #[tokio::test]
+async fn issued_names_record_the_post_normalization_prefix_name() {
+    struct PrefixNormalizer(std::sync::Mutex<Vec<String>>);
+
+    impl crate::provider::ProviderNormalizer for PrefixNormalizer {
+        fn normalize_desired<'a>(
+            &'a self,
+            resources: &'a mut [crate::resource::ProviderResource],
+        ) -> BoxFuture<'a, ProviderResult<()>> {
+            Box::pin(async move {
+                for resource in resources {
+                    let Some(Value::Concrete(ConcreteValue::String(name))) =
+                        resource.get_attr("name")
+                    else {
+                        panic!("prefix names must be materialized before normalization");
+                    };
+                    let generated = name.expose_plaintext().to_string();
+                    self.0.lock().unwrap().push(generated.clone());
+                    resource.set_attr("name", string(&generated.to_uppercase()));
+                }
+                Ok(())
+            })
+        }
+
+        fn normalize_state<'a>(
+            &'a self,
+            _current_states: &'a mut crate::provider::StateTransformMap,
+        ) -> BoxFuture<'a, ProviderResult<()>> {
+            crate::provider::ready_noop()
+        }
+
+        fn hydrate_read_state<'a>(
+            &'a self,
+            _current_states: &'a mut crate::provider::StateTransformMap,
+            _saved_attrs: &'a crate::provider::SavedAttrs,
+        ) -> BoxFuture<'a, ProviderResult<()>> {
+            crate::provider::ready_noop()
+        }
+    }
+
+    for fixture in [
+        ClassifiedCreateFixture::InFlight,
+        ClassifiedCreateFixture::OutcomeUnknown,
+    ] {
+        let schemas = schemas(InputRuleScope::CreateOnly);
+        let resource = resolved_fixture_resources(vec![pending_prefix_resource()]).remove(0);
+        let id = resource.id.clone();
+        let mut plan = Plan::new();
+        plan.add(Effect::Create(resource));
+        let provider = MockProvider::new();
+        provider.push_classified_create(fixture);
+        let normalizer = PrefixNormalizer(Default::default());
+        let (result, events) = run(
+            &provider,
+            plan,
+            &schemas,
+            HashMap::new(),
+            Default::default(),
+            &normalizer,
+        )
+        .await;
+        assert_eq!(
+            (result.success_count, result.failure_count()),
+            (0, 1),
+            "{events:?}"
+        );
+        let generated = normalizer.0.lock().unwrap();
+        let [generated] = generated.as_slice() else {
+            panic!("create must normalize exactly once")
+        };
+        assert!(
+            generated.starts_with("a-") && generated.len() == 10,
+            "{generated}"
+        );
+        let sent = generated.to_uppercase();
+        assert_ne!(generated, &sent);
+        let requests = provider.captured_create_resources();
+        crate::assert_differ_eq!(requests[0].get_attr("name"), Some(&string(&sent)));
+        let names = match result
+            .applied_states
+            .get(&id)
+            .expect("create classification must be retained")
+        {
+            Applied::CreateInFlight(pending) => {
+                let crate::provider::InFlightPersistence::Fresh(fresh) = pending.persistence()
+                else {
+                    panic!("fresh create")
+                };
+                fresh
+                    .persist(Default::default(), Default::default())
+                    .issued_names()
+                    .clone()
+            }
+            Applied::CreateOutcomeUnknown(unknown) => unknown.issued_names().clone(),
+            _ => panic!("unfinished create classification"),
+        };
+        assert_eq!(
+            serde_json::to_value(names).unwrap(),
+            serde_json::json!({"name": sent})
+        );
+    }
+}
+
+#[tokio::test]
 async fn prefix_request_retry_and_resume_reuse_value() {
     let permit = crate::test_utils::prepared_write::create_permit_with_schemas(
         &pending_prefix_resource(),

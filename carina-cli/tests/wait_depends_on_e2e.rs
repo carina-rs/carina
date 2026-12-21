@@ -681,12 +681,54 @@ fn wait_depends_on_v22_requires_refresh_before_new_ordering() {
         }
     }
     scenario.write("carina.state.json", &state.to_string());
+    assert_unrecorded_state_requires_refresh(scenario);
+}
+
+#[test]
+fn wait_depends_on_main_v23_without_kinds_requires_refresh_before_new_ordering() {
+    let scenario = Scenario::new();
+    scenario.configure(Target::DestroyBeforeCreate, Reader::Update, false);
+    scenario.run(&["init", "."]);
+    // Captured by applying this configuration with the mock provider using
+    // main 8e374c8d7. Keep its address-only dependencies exactly as written.
+    let fixture = include_str!("fixtures/wait_depends_on/main_8e374c8d7_v23.state.json");
+    let state: Value = serde_json::from_str(fixture).unwrap();
+    assert_eq!(state["version"], 23);
+    let mut remote = scenario.json("mock.json");
+    let mut dependency_count = 0;
+    for row in state["resources"].as_array().unwrap() {
+        let current = &row["current"];
+        assert_eq!(current["kind"], "applied");
+        remote["states"][current["identifier"].as_str().unwrap()] = current["attributes"].clone();
+        for dependency in row["dependency_bindings"].as_array().unwrap() {
+            assert!(dependency.get("kind").is_none());
+            dependency_count += 1;
+        }
+    }
+    assert_eq!(dependency_count, 2);
+    scenario.write("mock.json", &remote.to_string());
+    scenario.write("carina.state.json", fixture);
+    let output = scenario.run(&["apply", "--auto-approve", "."]);
+    assert!(
+        text(&output).contains("No changes needed."),
+        "{}",
+        text(&output)
+    );
+    assert_eq!(
+        fs::read_to_string(scenario.0.path().join("carina.state.json")).unwrap(),
+        fixture,
+        "a no-op apply must not rewrite an earlier v23 document"
+    );
+    assert_unrecorded_state_requires_refresh(scenario);
+}
+
+fn assert_unrecorded_state_requires_refresh(scenario: Scenario) {
     scenario.configure(Target::DestroyBeforeCreate, Reader::Update, true);
     let project_dir = scenario.0.path().to_str().unwrap();
     let output = scenario.output(&["plan", project_dir]);
     assert!(
         !output.status.success(),
-        "v22 must keep the conservative prior-consumer edge: {}",
+        "unrecorded dependencies must keep the conservative prior-consumer edge: {}",
         text(&output)
     );
     assert_refresh_hint(&output, &format!("carina state refresh {project_dir}"));

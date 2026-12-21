@@ -5629,7 +5629,7 @@ fn moved_block_resolves_routed_instance_on_from_and_to() {
     // State has the source resource under a routed id.
     let mut state_file = StateFile::new();
     let mut rs = ResourceState::new("route53.RecordSet", "old_record", "aws");
-    rs.directives.provider_instance = Some("management".to_string());
+    rs = rs.with_provider_instance_for_test(Some("management".to_string()));
     state_file
         .upsert_resource(rs)
         .expect("test state setup must be valid");
@@ -5794,8 +5794,10 @@ fn moved_in_flight_rebinds_resume_to_destination() {
     let pending =
         crate::fixture_in_flight_create(&from, "opaque-token", None, Sent::AllRequestAttributes);
     let row = ResourceState::from_in_flight(
-        &old_resource,
-        &pending,
+        carina_state::CreateRowResources::new([&old_resource])
+            .unwrap()
+            .in_flight(&pending)
+            .unwrap(),
         None,
         None,
         None,
@@ -5961,7 +5963,7 @@ fn removed_block_suppresses_delete_when_state_resource_is_routed_to_named_instan
     // Some("management")`.
     let mut state_file = StateFile::new();
     let mut rs = ResourceState::new("route53.RecordSet", "r.delegation_ns", "aws");
-    rs.directives.provider_instance = Some("management".to_string());
+    rs = rs.with_provider_instance_for_test(Some("management".to_string()));
     state_file
         .upsert_resource(rs)
         .expect("test state setup must be valid");
@@ -6153,8 +6155,10 @@ fn removed_suppresses_in_flight_orphan_error_and_keeps_deposed() {
         Sent::AllRequestAttributes,
     );
     let mut row = ResourceState::from_in_flight(
-        &resource,
-        &pending,
+        carina_state::CreateRowResources::new([&resource])
+            .unwrap()
+            .in_flight(&pending)
+            .unwrap(),
         None,
         None,
         None,
@@ -6405,8 +6409,10 @@ fn deposed_delete_waits_for_the_rows_in_flight_create() {
     let pending =
         crate::fixture_in_flight_create(&resource.id, "opaque", None, Sent::AllRequestAttributes);
     let mut row = ResourceState::from_in_flight(
-        &resource,
-        &pending,
+        carina_state::CreateRowResources::new([&resource])
+            .unwrap()
+            .in_flight(&pending)
+            .unwrap(),
         None,
         None,
         None,
@@ -6604,7 +6610,16 @@ fn import_replaces_only_a_create_outcome_unknown_row() {
 
     let removed_blocks = vec![StateBlock::Removed { from: address }];
     let mut removed_plan = Plan::new();
-    removed_plan.add_error(PlanError::create_outcome_unknown(resource.id.clone()));
+    let CurrentInstance::CreateOutcomeUnknown { unknown } = state_file
+        .as_ref()
+        .unwrap()
+        .find_resource_for_id(&resource.id)
+        .unwrap()
+        .current()
+    else {
+        panic!("fixture must retain an unknown outcome");
+    };
+    removed_plan.add_error(PlanError::create_outcome_unknown(unknown));
     carina_core::validation::deferred_types::with_session_for_test(
         &carina_core::parser::LoadedProviderContext::empty_for_test(),
         |session| {
@@ -6627,7 +6642,7 @@ fn import_replaces_only_a_create_outcome_unknown_row() {
     assert!(matches!(
         removed_plan.errors(),
         [PlanError {
-            kind: carina_core::plan::PlanErrorKind::CreateOutcomeUnknown { .. },
+            kind: carina_core::plan::PlanErrorKind::CreateOutcomeUnknown(_),
             ..
         }]
     ));
@@ -6692,7 +6707,16 @@ fn import_does_not_suppress_unknown_outcome_from_another_provider_instance() {
 
     let mut plan = Plan::new();
     plan.add(Effect::Create(resolved(imported.clone())));
-    plan.add_error(PlanError::create_outcome_unknown(unknown_id.clone()));
+    let CurrentInstance::CreateOutcomeUnknown { unknown } = state_file
+        .as_ref()
+        .unwrap()
+        .find_resource_for_id(&unknown_id)
+        .unwrap()
+        .current()
+    else {
+        panic!("fixture must retain an unknown outcome");
+    };
+    plan.add_error(PlanError::create_outcome_unknown(unknown));
     carina_core::validation::deferred_types::with_session_for_test(
         &carina_core::parser::LoadedProviderContext::empty_for_test(),
         |session| {
@@ -6717,8 +6741,9 @@ fn import_does_not_suppress_unknown_outcome_from_another_provider_instance() {
         plan.errors(),
         [PlanError {
             resource_id,
-            kind: PlanErrorKind::CreateOutcomeUnknown { resource },
-        }] if resource_id == &unknown_id && resource == &unknown_id
+            kind: PlanErrorKind::CreateOutcomeUnknown(recovery),
+        }] if resource_id == &unknown_id && recovery.resource() == &unknown_id
+            && matches!(recovery.issued_names(), carina_core::provider::IssuedNames::NotRecorded)
     ));
 }
 
@@ -7522,7 +7547,7 @@ fn test_plan_removed_deferred_child_collision_matches_binding_and_route() {
             }];
             let mut state = StateFile::new();
             let mut row = ResourceState::new(resource_type, address, provider);
-            row.directives.provider_instance = instance.map(str::to_string);
+            row = row.with_provider_instance_for_test(instance.map(str::to_string));
             state.upsert_resource(row).expect("valid fixture state");
             let state_file = Some(state);
             let targets =
@@ -8790,7 +8815,7 @@ fn resource_move_invariants_anonymous_match_uses_state_row_routing() {
         .upsert_resource(route_table_state("private_rtb", "rtb-private"))
         .expect("test state setup must be valid");
     let mut prior = association_state(old_name, "rtb-private", "subnet-a");
-    prior.directives.provider_instance = Some("persisted-route".to_string());
+    prior = prior.with_provider_instance_for_test(Some("persisted-route".to_string()));
     state_file
         .upsert_resource(prior)
         .expect("test state setup must be valid");
@@ -8837,7 +8862,7 @@ fn resource_move_invariants_named_match_uses_state_row_routing() {
     );
     let old_name = "awscc_s3_bucket_11111111";
     let mut prior = ResourceState::new("s3.Bucket", test_identity(old_name), "awscc");
-    prior.directives.provider_instance = Some("persisted-route".to_string());
+    prior = prior.with_provider_instance_for_test(Some("persisted-route".to_string()));
     prior.set_persisted_attribute("bucket_name", serde_json::json!("logs"));
     let mut state_file = StateFile::new();
     state_file
@@ -8988,8 +9013,10 @@ fn resource_move_invariants_unprojected_in_flight_target_blocks_orphan_match() {
         Sent::AllRequestAttributes,
     );
     let in_flight = ResourceState::from_in_flight(
-        &resolved_persisted_target,
-        &pending,
+        carina_state::CreateRowResources::new([&resolved_persisted_target])
+            .unwrap()
+            .in_flight(&pending)
+            .unwrap(),
         None,
         None,
         None,
@@ -9273,7 +9300,9 @@ fn destroy_and_state_refresh_identity_preparation_preserve_anonymous_addresses()
 
     let mut destroy_config = config();
     let destroy_state = state();
-    destroy_config.reconcile_for_destroy(&destroy_state);
+    destroy_config
+        .reconcile_for_destroy(&destroy_state)
+        .unwrap();
     assert!(
         destroy_state
             .as_ref()
@@ -9292,7 +9321,9 @@ fn destroy_and_state_refresh_identity_preparation_preserve_anonymous_addresses()
 
     let mut refresh_config = config();
     let refresh_state = state();
-    refresh_config.reconcile_for_state_refresh(&refresh_state);
+    refresh_config
+        .reconcile_for_state_refresh(&refresh_state)
+        .unwrap();
     assert!(
         refresh_state
             .as_ref()
@@ -11790,10 +11821,12 @@ fn prefix_reconciliation_state_file(
         &provider_state,
     )
     .expect("prefix fixture state is persistable");
-    for attribute in prefixes {
-        row.prefixes
-            .insert((*attribute).to_string(), format!("{attribute}-prefix-"));
-    }
+    row = row.into_writable().unwrap().with_prefixes_for_test(
+        prefixes
+            .iter()
+            .map(|attribute| ((*attribute).to_string(), format!("{attribute}-prefix-")))
+            .collect(),
+    );
     let mut state_file = StateFile::new();
     state_file
         .upsert_resource(row)
@@ -11811,15 +11844,12 @@ fn reconcile_prefixes_from_refreshed_current(
         std::slice::from_ref(resource),
         &Some(state_file.clone()),
         &managed_current,
-    );
-    identifier::reconcile_prefixed_names(
-        std::slice::from_mut(resource),
-        &|provider, resource_type, identity| {
-            prefix_state_info
-                .get(&prefix_state_key(provider, resource_type, identity))
-                .cloned()
-        },
-    );
+    )
+    .unwrap();
+    let RefreshedPrefixStateInfo::Computed(prefixes) = prefix_state_info else {
+        panic!("fixture has a state file");
+    };
+    identifier::reconcile_prefixed_names(std::slice::from_mut(resource), &prefixes);
 }
 
 fn assert_plain_prefix_value(resource: &Resource, attribute: &str, expected: &str) {
@@ -11832,6 +11862,29 @@ fn assert_plain_prefix_value(resource: &Resource, attribute: &str, expected: &st
         "expected {attribute:?} to be {expected:?}, got {:?}",
         resource.attributes.get(attribute),
     );
+}
+
+#[test]
+fn refreshed_prefix_reconciliation_does_not_overlay_a_missing_current_route() {
+    let mut resource = prefix_reconciliation_resource(&["name"]);
+    let state = prefix_reconciliation_state_file(
+        HashMap::from([(
+            "name".into(),
+            Value::Concrete(ConcreteValue::String("stored-name".into())),
+        )]),
+        None,
+        &["name"],
+    );
+    let RefreshedPrefixStateInfo::Computed(prefixes) = refreshed_prefix_state_info(
+        std::slice::from_ref(&resource),
+        &Some(state),
+        &HashMap::new(),
+    )
+    .unwrap() else {
+        panic!("fixture has a state file")
+    };
+    identifier::reconcile_prefixed_names(std::slice::from_mut(&mut resource), &prefixes);
+    assert_plain_prefix_value(&resource, "name", "generated-name-fallback");
 }
 
 #[test]
@@ -11957,7 +12010,7 @@ fn pre_refresh_prefix_reconciliation_uses_persisted_value_and_marker() {
     );
     let mut resources = vec![prefix_reconciliation_resource(&["name", "alias"])];
 
-    reconcile_prefixed_names(&mut resources, &Some(state_file));
+    reconcile_prefixed_names(&mut resources, &Some(state_file)).unwrap();
 
     assert_plain_prefix_value(&resources[0], "name", "stored-name");
     assert!(matches!(

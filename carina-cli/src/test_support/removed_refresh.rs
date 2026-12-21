@@ -35,7 +35,7 @@ impl Fixture {
         );
         let mut state = StateFile::new();
         let mut row = ResourceState::try_applied("test.resource", "old", "mock", "old-id").unwrap();
-        row.directives.provider_instance = routed.then(|| "alias".to_owned());
+        row = row.with_provider_instance_for_test(routed.then(|| "alias".to_owned()));
         row.set_persisted_attribute("name", serde_json::json!("old"));
         state.upsert_resource(row).unwrap();
         fs::write(

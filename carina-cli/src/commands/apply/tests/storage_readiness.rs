@@ -223,13 +223,13 @@ async fn state_bucket_apply_bootstrap_without_provider_preserves_multifile_confi
         state
             .resources()
             .iter()
-            .any(|row| row.resource_type == "test.resource")
+            .any(|row| row.resource_type() == "test.resource")
     );
     assert!(
         state
             .resources()
             .iter()
-            .all(|row| row.resource_type != "s3.Bucket")
+            .all(|row| row.resource_type() != "s3.Bucket")
     );
     assert_eq!(
         std::fs::read(temp.path().join("backend.crn")).unwrap(),

@@ -1,0 +1,48 @@
+{
+  "version": 22,
+  "serial": 4,
+  "lineage": "issue-4700-v22-unrecorded",
+  "carina_version": "0.4.0",
+  "resources": [
+    {
+      "resource_type": "test.resource",
+      "identity": "r",
+      "provider": "mock",
+      "current": {
+        "kind": "create_in_flight",
+        "envelope": {
+          "token": "builtin-mock-pending",
+          "identifier": null,
+          "write_only": {},
+          "secrets": {}
+        },
+        "started_at": "2026-12-20T00:00:00Z"
+      },
+      "prefixes": { "name": "a-" },
+      "binding": "r",
+      "dependency_bindings": [
+        { "provider": "mock", "resource_type": "test.resource", "identity": "dependency" }
+      ],
+      "deposed": [{
+        "key": "old-r",
+        "identifier": "old-r-id",
+        "attributes": {},
+        "dependency_bindings": [
+          { "provider": "mock", "resource_type": "test.resource", "identity": "dependency" }
+        ]
+      }]
+    },
+    {
+      "resource_type": "test.resource",
+      "identity": "unknown",
+      "provider": "mock",
+      "current": {
+        "kind": "create_outcome_unknown",
+        "started_at": "2026-12-20T00:00:00Z"
+      },
+      "prefixes": { "name": "a-" },
+      "binding": "unknown"
+    }
+  ],
+  "exports_version": 1
+}

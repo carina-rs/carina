@@ -380,7 +380,7 @@ impl<E> CanonicalResourcePair<E> {
     /// resolver-owned evaluated file.
     pub fn reconcile_prefixed_names(
         &mut self,
-        find_state: &dyn Fn(&str, &str, &str) -> Option<carina_core::identifier::PrefixStateInfo>,
+        state: &carina_core::identifier::PrefixReconciliation,
     ) {
         let resource_count = self.parsed.resources.len(); // allow: direct — plan-time reconciliation
         if self.prefix_fallbacks.len() != resource_count {
@@ -403,7 +403,7 @@ impl<E> CanonicalResourcePair<E> {
                 })
                 .collect();
         }
-        carina_core::identifier::reconcile_prefixed_names(&mut self.parsed.resources, find_state);
+        carina_core::identifier::reconcile_prefixed_names(&mut self.parsed.resources, state);
     }
 
     /// Rebuild prefix-owned desired values from the post-hydration current
@@ -413,7 +413,7 @@ impl<E> CanonicalResourcePair<E> {
     /// readback still reuses the stored generated name.
     pub fn reconcile_refreshed_prefixed_names(
         &mut self,
-        find_state: &dyn Fn(&str, &str, &str) -> Option<carina_core::identifier::PrefixStateInfo>,
+        state: &carina_core::identifier::PrefixReconciliation,
     ) {
         let resources = &mut self.parsed.resources; // allow: direct — plan-time reconciliation
         for (resource, fallbacks) in resources.iter_mut().zip(&self.prefix_fallbacks) {
@@ -421,7 +421,7 @@ impl<E> CanonicalResourcePair<E> {
                 resource.set_attr(attribute.clone(), value.clone());
             }
         }
-        carina_core::identifier::reconcile_prefixed_names(&mut self.parsed.resources, find_state);
+        carina_core::identifier::reconcile_prefixed_names(&mut self.parsed.resources, state);
     }
 
     /// Reconcile anonymous module-instance addresses against state without

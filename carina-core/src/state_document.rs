@@ -15,6 +15,7 @@ use serde::de::IntoDeserializer;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
+/// State format for this release. Do not bump this constant again within the release.
 pub const CURRENT_STATE_VERSION: u32 = 23;
 const MIN_READABLE_STATE_VERSION: u32 = 21;
 pub const CURRENT_EXPORTS_VERSION: u32 = 1;
@@ -51,9 +52,16 @@ pub struct DecodedStateDocument {
     pub serial: u64,
     pub lineage: String,
     pub carina_version: String,
-    pub resources: Vec<DecodedResourceState>,
+    pub(crate) resources: Vec<DecodedResourceState>,
     pub exports: HashMap<String, PersistedExportValue>,
     pub wire_order: std::sync::Arc<crate::json_field_order::JsonFieldOrder>,
+}
+
+impl DecodedStateDocument {
+    /// Rows minted by the complete document decoder.
+    pub fn resources(&self) -> &[DecodedResourceState] {
+        &self.resources
+    }
 }
 
 #[derive(Deserialize)]
@@ -227,11 +235,67 @@ pub enum CurrentInstance {
     },
 }
 
-/// Project a row's typed address, stored current payload, and destroy metadata
-/// into planner state. The containing row supplies the complete provider route,
-/// matching complete-row decoding even when an in-memory payload has an older
-/// address. The caller must pass the row's own address: this function cannot
-/// check that `id` belongs to the row that stored `stored` (carina#4519).
+impl CurrentInstance {
+    /// Rebind the current payload and return the address it actually owns.
+    /// An in-flight create retains its issuing provider instance.
+    /// The destination must come from a validated move edge.
+    ///
+    /// ```compile_fail,E0308
+    /// use carina_core::{resource::ResolvedResourceId, state_document::CurrentInstance};
+    /// fn bypass(mut current: CurrentInstance, other: &ResolvedResourceId) {
+    ///     current.rebind_for_move(other);
+    /// }
+    /// ```
+    pub fn rebind_for_move(
+        &mut self,
+        authority: &crate::effect::MoveAuthority<'_>,
+    ) -> ResolvedResourceId {
+        self.rebind_to(&ResolvedResourceId::new(authority.to().clone()))
+    }
+
+    /// Normalize a create record's own map-key address without accepting a
+    /// replacement address or changing its issuing provider instance.
+    pub fn canonicalize_address(&mut self) {
+        let id = match self {
+            Self::CreateInFlight { pending } => pending.id(),
+            Self::CreateOutcomeUnknown { unknown } => unknown.id(),
+            Self::None | Self::Applied { .. } | Self::MissingIdentifier { .. } => return,
+        };
+        let id = ResolvedResourceId::new(id.clone());
+        let identity = ResourceIdentity::new(crate::utils::canonicalize_map_key_address(
+            id.identity().as_str(),
+        ));
+        self.rebind_to(&ResolvedResourceId::with_provider_identity(
+            id.provider.clone(),
+            id.resource_type.clone(),
+            identity,
+            id.provider_instance.clone(),
+        ));
+    }
+
+    fn rebind_to(&mut self, to: &ResolvedResourceId) -> ResolvedResourceId {
+        match self {
+            Self::CreateInFlight { pending } => {
+                *pending = pending
+                    .clone()
+                    .rebind_for_move(crate::parser::StateBlockAddress {
+                        provider: to.provider.clone(),
+                        resource_type: to.resource_type.clone(),
+                        name: to.identity().clone(),
+                    });
+                ResolvedResourceId::new(pending.id().clone())
+            }
+            Self::CreateOutcomeUnknown { unknown } => {
+                unknown.rebind_for_move(to.as_inner().clone());
+                ResolvedResourceId::new(unknown.id().clone())
+            }
+            Self::None | Self::Applied { .. } | Self::MissingIdentifier { .. } => to.clone(),
+        }
+    }
+}
+
+/// Project stored current values. Create records retain their own address;
+/// the supplied row address is used only for non-create snapshots.
 pub fn current_from_state_row(
     id: &ResolvedResourceId,
     stored: &CurrentInstance,
@@ -250,14 +314,10 @@ pub fn current_from_state_row(
             partial_read,
         ),
         CurrentInstance::CreateInFlight { pending } => {
-            return Current::create_in_flight(
-                StateRowInFlightCreate::bind(id, pending.clone()).into_inner(),
-            );
+            return Current::create_in_flight(pending.clone());
         }
         CurrentInstance::CreateOutcomeUnknown { unknown } => {
-            return Current::create_outcome_unknown(
-                StateRowUnknownCreateOutcome::bind(id, unknown.clone()).into_inner(),
-            );
+            return Current::create_outcome_unknown(unknown.clone());
         }
         CurrentInstance::MissingIdentifier {
             attributes,
@@ -294,6 +354,8 @@ enum EncodedCurrentInstance {
     },
     CreateOutcomeUnknown {
         started_at: serde_json::Value,
+        #[serde(default = "crate::provider::issued_names_not_recorded")]
+        issued_names: crate::provider::IssuedNames,
     },
     MissingIdentifier {
         attributes: BTreeMap<String, serde_json::Value>,
@@ -305,25 +367,83 @@ enum EncodedCurrentInstance {
     },
 }
 
+/// A complete decoded resource row. Prefixes and the current instance cannot
+/// be substituted independently before building a prefix reconciliation view.
+///
+/// ```compile_fail,E0616
+/// use carina_core::state_document::DecodedResourceState;
+/// fn substitute_prefixes(row: &mut DecodedResourceState) {
+///     row.prefixes = Default::default();
+/// }
+/// ```
+///
+/// ```compile_fail,E0616
+/// use carina_core::state_document::{CurrentInstance, DecodedResourceState};
+/// fn substitute_current(row: &mut DecodedResourceState, current: CurrentInstance) {
+///     row.current = current;
+/// }
+/// ```
+/// The row address is immutable outside its owner.
+///
+/// ```compile_fail,E0616
+/// use carina_core::state_document::DecodedResourceState;
+/// fn read(row: &mut DecodedResourceState) { let _ = &row.provider; }
+/// ```
+///
+/// ```compile_fail,E0616
+/// use carina_core::state_document::DecodedResourceState;
+/// fn replace(row: &mut DecodedResourceState) { row.provider = Default::default(); }
+/// ```
+///
+/// ```compile_fail,E0616
+/// use carina_core::state_document::DecodedResourceState;
+/// fn read(row: &mut DecodedResourceState) { let _ = &row.resource_type; }
+/// ```
+///
+/// ```compile_fail,E0616
+/// use carina_core::state_document::DecodedResourceState;
+/// fn replace(row: &mut DecodedResourceState) { row.resource_type = Default::default(); }
+/// ```
+///
+/// ```compile_fail,E0616
+/// use carina_core::state_document::DecodedResourceState;
+/// fn read(row: &mut DecodedResourceState) { let _ = &row.identity; }
+/// ```
+///
+/// ```compile_fail,E0616
+/// use carina_core::state_document::DecodedResourceState;
+/// fn replace(row: &mut DecodedResourceState) { row.identity = "other".into(); }
+/// ```
+///
+/// ```compile_fail,E0616
+/// use carina_core::state_document::DecodedResourceState;
+/// fn read(row: &mut DecodedResourceState) { let _ = &row.directives; }
+/// ```
+///
+/// ```compile_fail,E0616
+/// use carina_core::state_document::DecodedResourceState;
+/// fn replace(row: &mut DecodedResourceState) { row.directives = Default::default(); }
+/// ```
+///
 #[derive(Debug, Clone)]
 pub struct DecodedResourceState {
     /// Resource type (e.g., "s3.Bucket", "ec2.Vpc")
-    pub resource_type: String,
+    resource_type: String,
     /// Resource identity (from the DSL resource address identity)
-    pub identity: ResourceIdentity,
+    identity: ResourceIdentity,
     /// Provider name (e.g., "aws")
-    pub provider: String,
+    provider: String,
     /// The current resource instance, if any.
-    pub current: CurrentInstance,
+    current: CurrentInstance,
     /// Old replacement generations that still need a successful Delete.
     pub deposed: Vec<DecodedDeposedInstance>,
     /// Legacy flag carried forward for state-file compatibility.
     /// Carina no longer sets it, and destroy does not honour it.
     pub protected: bool,
     /// Carina-side directives persisted from the DSL `directives` block.
-    pub directives: PersistedDirectives,
+    directives: PersistedDirectives,
     /// Attribute prefixes used to generate names (e.g., {"bucket_name": "my-app-"})
-    pub prefixes: std::collections::BTreeMap<String, String>,
+    prefixes: std::collections::BTreeMap<String, String>,
     /// Compatibility records left by automatic naming in earlier versions.
     /// Retained until configuration admission authorizes their cleanup.
     pub name_overrides: HashMap<String, NameOverride>,
@@ -338,6 +458,54 @@ pub struct DecodedResourceState {
     /// Set semantics are provided by
     /// [`crate::resource::ResolvedDependencies`].
     pub dependency_bindings: StateDestroyDependencies,
+}
+
+impl DecodedResourceState {
+    pub fn provider(&self) -> &str {
+        &self.provider
+    }
+    pub fn resource_type(&self) -> &str {
+        &self.resource_type
+    }
+    pub fn identity(&self) -> &ResourceIdentity {
+        &self.identity
+    }
+    pub fn directives(&self) -> &PersistedDirectives {
+        &self.directives
+    }
+    pub fn provider_instance(&self) -> Option<&str> {
+        self.directives.provider_instance.as_deref()
+    }
+
+    /// The complete address decoded together with this row's current instance.
+    pub fn id(&self) -> ResolvedResourceId {
+        ResolvedResourceId::with_provider_identity(
+            self.provider.clone(),
+            self.resource_type.clone(),
+            self.identity.clone(),
+            self.directives.provider_instance.clone(),
+        )
+    }
+
+    /// Borrow the current instance decoded together with this row's prefixes.
+    pub fn current(&self) -> &CurrentInstance {
+        &self.current
+    }
+
+    /// Borrow the prefixes decoded together with this row's current instance.
+    pub fn prefixes(&self) -> &BTreeMap<String, String> {
+        &self.prefixes
+    }
+
+    /// Read prefixes, persisted values, and issued names from this complete row.
+    /// Refreshed values and their pending re-read marker take precedence over
+    /// persisted values; the overlay cannot replace prefixes or issued names.
+    pub(crate) fn prefix_state_info(
+        &self,
+        current: Option<&crate::resource::SnapshotState>,
+    ) -> Option<crate::identifier::PrefixStateInfo> {
+        crate::identifier::PrefixStateInfo::from_state_row(self, current)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -426,6 +594,7 @@ impl<'de> Deserialize<'de> for DecodedResourceState {
             }
             EncodedCurrentInstance::CreateOutcomeUnknown {
                 started_at: _started_at,
+                issued_names: _issued_names,
             } => {
                 let unknown = serde_json::from_value::<StateRowUnknownCreateOutcome>(row)
                     .map_err(serde::de::Error::custom)?
@@ -637,8 +806,31 @@ fn convert_legacy_dependency_kinds(row: &mut serde_json::Value) {
     }
 }
 
-fn convert_v22_row(row: &mut serde_json::Value) {
-    convert_legacy_dependency_kinds(row);
+/// Upgrade each row through every intervening state format before typed decoding.
+///
+/// Every v23 addition must decode a missing value to an explicit not-recorded
+/// variant, never to a value that claims something was recorded; the version is
+/// bumped once per release.
+fn upgrade_row(
+    from_version: u32,
+    row: &mut serde_json::Value,
+    index: usize,
+) -> Result<(), StateDocumentDecodeError> {
+    for version in from_version..CURRENT_STATE_VERSION {
+        match version {
+            21 => convert_v21_row(row, index)?,
+            22 => {
+                // v22 -> v23: missing create_in_flight envelope.issued_names
+                // and create_outcome_unknown issued_names both decode as
+                // IssuedNames::NotRecorded, so no JSON rewrite is needed.
+                // Legacy dependency entries carry no trustworthy provenance.
+                convert_legacy_dependency_kinds(row);
+                // Add later v23 additions to this step without another bump.
+            }
+            _ => unreachable!("state header admitted an unsupported upgrade source"),
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn decode_state_document(
@@ -665,12 +857,7 @@ pub(crate) fn decode_state_document(
         .into_iter()
         .enumerate()
         .map(|(index, mut value)| {
-            if version == 21 {
-                convert_v21_row(&mut value, index)?;
-            }
-            if version < 23 {
-                convert_v22_row(&mut value);
-            }
+            upgrade_row(version, &mut value, index)?;
             let identity = value
                 .get("identity")
                 .or_else(|| value.get("name"))
@@ -748,6 +935,44 @@ mod tests {
     use super::*;
 
     #[test]
+    fn issued_names_current_projection_keeps_record_address() {
+        for kind in ["create_in_flight", "create_outcome_unknown"] {
+            let mut current =
+                serde_json::json!({"kind": kind, "started_at": "2026-10-23T08:00:00Z"});
+            if kind == "create_in_flight" {
+                current["envelope"] = serde_json::json!({"token": "pending", "write_only": {}, "secrets": {},
+                    "issued_names": {"name": "issued-second"}});
+            } else {
+                current["issued_names"] = serde_json::json!({"name": "issued-second"});
+            }
+            let row: DecodedResourceState = serde_json::from_value(serde_json::json!({
+                "provider": "mock", "resource_type": "test.resource", "identity": "owner",
+                "directives": {"provider_instance": "second"},
+                "prefixes": {"name": "issued-"}, "current": current,
+            }))
+            .unwrap();
+            let unrelated = ResolvedResourceId::with_provider_identity(
+                "other",
+                "other.Resource",
+                "unrelated",
+                Some("wrong".into()),
+            );
+            let projected =
+                current_from_state_row(&unrelated, row.current(), &row.dependency_bindings);
+            assert_eq!(projected.id(), row.id().as_inner());
+            let names = match projected {
+                Current::CreateInFlight(pending) => pending.issued_names().clone(),
+                Current::CreateOutcomeUnknown(unknown) => unknown.issued_names().clone(),
+                _ => panic!("create lifecycle must be retained"),
+            };
+            assert_eq!(
+                serde_json::to_value(names).unwrap(),
+                serde_json::json!({"name": "issued-second"})
+            );
+        }
+    }
+
+    #[test]
     fn v24_is_rejected_before_exports_and_row_decoding() {
         let error =
             decode_state_document(br#"{"version":24,"resources":[{"invalid":true}]}"#).unwrap_err();
@@ -758,6 +983,171 @@ mod tests {
                 supported: 23
             }
         ));
+    }
+
+    #[test]
+    fn v23_additions_decode_v22_as_not_recorded() {
+        let fixture = include_bytes!("../tests/fixtures/state_document/v22_pending_prefix.json");
+        let document = decode_state_document(fixture).expect("v22 remains readable");
+        let current = serde_json::to_value(&document.resources[0].current).unwrap();
+        let CurrentInstance::CreateInFlight { pending } = &document.resources[0].current else {
+            panic!("fixture must contain a pending create");
+        };
+        let unknown_current = serde_json::to_value(&document.resources[1].current).unwrap();
+        let CurrentInstance::CreateOutcomeUnknown { unknown } = &document.resources[1].current
+        else {
+            panic!("fixture must contain an outcome-unknown create");
+        };
+        let dependency =
+            ResolvedResourceId::with_provider_identity("mock", "test.resource", "dependency", None);
+
+        // List every v23 addition here. Missing data must never claim a record.
+        let v23_additions = [
+            (
+                "create_in_flight.envelope.issued_names",
+                matches!(
+                    pending.issued_names(),
+                    crate::provider::IssuedNames::NotRecorded
+                ),
+            ),
+            (
+                "create_outcome_unknown.issued_names",
+                matches!(
+                    unknown.issued_names(),
+                    crate::provider::IssuedNames::NotRecorded
+                ),
+            ),
+            (
+                "dependency_bindings[].kind",
+                document.resources[0].dependency_bindings.kind(&dependency)
+                    == Some(crate::resource::StateDependencyKind::NotRecorded),
+            ),
+            (
+                "deposed[].dependency_bindings[].kind",
+                document.resources[0].deposed[0]
+                    .dependency_bindings
+                    .kind(&dependency)
+                    == Some(crate::resource::StateDependencyKind::NotRecorded),
+            ),
+        ];
+        for (addition, not_recorded) in v23_additions {
+            assert!(
+                not_recorded,
+                "{addition} must remain not recorded: {current:#}"
+            );
+        }
+        assert!(current["envelope"].get("issued_names").is_none());
+        assert!(unknown_current.get("issued_names").is_none());
+
+        let mut reencoded: serde_json::Value = serde_json::from_slice(fixture).unwrap();
+        reencoded["version"] = serde_json::json!(CURRENT_STATE_VERSION);
+        reencoded["resources"][0]["current"] = current;
+        reencoded["resources"][1]["current"] = unknown_current;
+        assert_eq!(reencoded["version"], 23);
+        let reloaded = decode_state_document(&serde_json::to_vec(&reencoded).unwrap()).unwrap();
+        assert_eq!(
+            serde_json::to_value(&reloaded.resources[0].current).unwrap(),
+            reencoded["resources"][0]["current"]
+        );
+        assert_eq!(
+            serde_json::to_value(&reloaded.resources[1].current).unwrap(),
+            reencoded["resources"][1]["current"]
+        );
+    }
+
+    #[test]
+    fn v23_main_without_dependency_kinds_preserves_issued_names() {
+        // Captured from main 8e374c8d7 using the mock provider, including a
+        // create paused with CARINA_MOCK_CREATE_MODE=pending.
+        let fixture = include_bytes!("../tests/fixtures/state_document/v23_main_8e374c8d7.json");
+        let original: serde_json::Value = serde_json::from_slice(fixture).unwrap();
+        let document = decode_state_document(fixture).expect("earlier v23 writers remain readable");
+        let mut dependency_count = 0;
+        for row in &document.resources {
+            for dependency in row.dependency_bindings.iter() {
+                assert_eq!(
+                    row.dependency_bindings.kind(dependency),
+                    Some(crate::resource::StateDependencyKind::NotRecorded)
+                );
+                dependency_count += 1;
+            }
+            let encoded = serde_json::to_value(&row.dependency_bindings).unwrap();
+            assert!(
+                encoded
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|entry| entry["kind"] == "NotRecorded")
+            );
+        }
+        assert_eq!(
+            dependency_count, 3,
+            "fixture must exercise kind-less entries"
+        );
+        let pending_row = document
+            .resources
+            .iter()
+            .find(|row| row.identity().as_str() == "pending")
+            .unwrap();
+        let original_row = original["resources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["identity"] == "pending")
+            .unwrap();
+        let CurrentInstance::CreateInFlight { pending } = pending_row.current() else {
+            panic!("fixture must contain an in-flight create");
+        };
+        assert_eq!(
+            serde_json::to_value(pending.issued_names()).unwrap(),
+            original_row["current"]["envelope"]["issued_names"]
+        );
+        assert_eq!(
+            serde_json::to_value(pending_row.current()).unwrap(),
+            original_row["current"]
+        );
+    }
+
+    #[test]
+    fn v23_recorded_issued_names_round_trip() {
+        let mut fixture: serde_json::Value = serde_json::from_slice(include_bytes!(
+            "../tests/fixtures/state_document/v22_pending_prefix.json"
+        ))
+        .unwrap();
+        fixture["version"] = serde_json::json!(23);
+        let secret_name = "secret-prefix-issued12";
+        let hash = crate::resource::RedactedSecretHash::generate(secret_name.as_bytes());
+        for names in [
+            serde_json::json!({}),
+            serde_json::json!({"name": "a-issued12"}),
+            serde_json::json!({"name": {"$secret": hash.encoded_digest()}}),
+        ] {
+            fixture["resources"][0]["current"]["envelope"]["issued_names"] = names.clone();
+            fixture["resources"][1]["current"]["issued_names"] = names;
+            let document = decode_state_document(&serde_json::to_vec(&fixture).unwrap())
+                .expect("v23 issued names load");
+            let CurrentInstance::CreateInFlight { pending } = &document.resources[0].current else {
+                panic!("fixture must contain a pending create");
+            };
+            assert!(matches!(
+                pending.issued_names(),
+                crate::provider::IssuedNames::Recorded(_)
+            ));
+            let CurrentInstance::CreateOutcomeUnknown { unknown } = &document.resources[1].current
+            else {
+                panic!("fixture must contain an outcome-unknown create");
+            };
+            assert!(matches!(
+                unknown.issued_names(),
+                crate::provider::IssuedNames::Recorded(_)
+            ));
+            let current = serde_json::to_value(&document.resources[0].current).unwrap();
+            assert_eq!(current, fixture["resources"][0]["current"]);
+            assert!(!current.to_string().contains(secret_name));
+            let unknown_current = serde_json::to_value(&document.resources[1].current).unwrap();
+            assert_eq!(unknown_current, fixture["resources"][1]["current"]);
+            assert!(!unknown_current.to_string().contains(secret_name));
+        }
     }
 
     #[test]

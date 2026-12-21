@@ -16,9 +16,17 @@ with `carina-backend.lock`. While a backend migration is pending, `list`,
 An explicit `--state-url` bypasses project backend resolution and reads exactly
 the supplied URL.
 
-Full-state commands accept state v23 and convert v21/v22 on read; see
+Full-state commands write state v23 and accept v21 through v23, upgrading older readable versions on read; see
 [State format upgrades](/guides/state-management/#state-format-upgrades) for
 rewriting older state.
+
+State v23 records issued create names (`envelope.issued_names` / `issued_names`)
+and per-edge kinds in current and deposed `dependency_bindings`. Missing names
+or dependency kinds in v23 remain explicitly not recorded, as they do after
+upgrading v21/v22. Current writes include dependency kinds;
+`directives.depends_on` and saved plans keep addresses only.
+`carina state refresh` records graph-derived kinds even without remote drift.
+A no-op apply writes nothing and does not migrate the state file.
 
 ## Subcommands
 

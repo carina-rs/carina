@@ -89,7 +89,7 @@ fn confirm_not_found(
     let instance = match instance {
         ObservedInstance::Current => {
             let row = state.find_resource_for_id(id)?;
-            if row.directives.provider_instance != id.provider_instance
+            if row.directives().provider_instance != id.provider_instance
                 || row.identifier() != Some(identifier)
             {
                 return None;
@@ -220,7 +220,7 @@ fn confirmed_current_is_unchanged(
     if !row.has_current_instance() {
         return Ok(false);
     }
-    if row.directives.provider_instance != id.provider_instance
+    if row.directives().provider_instance != id.provider_instance
         || row.identifier() != Some(&evidence.identifier)
         || serde_json::to_value(row.current()).expect("persisted current instance serializes")
             != *current
@@ -348,7 +348,7 @@ fn retired_row_was_protected(
 ) -> bool {
     let persisted_directives: Option<Directives> = state
         .find_resource_for_id(id)
-        .map(|row| (&row.directives).into());
+        .map(|row| row.directives().into());
     configured_directives
         .or(persisted_directives.as_ref())
         .is_some_and(|directives| {
@@ -687,12 +687,7 @@ mod tests {
 
     fn target(state: &StateFile) -> RefreshTarget {
         let row = &state.resources()[0];
-        let id = ResourceId::with_provider_identity(
-            &row.provider,
-            &row.resource_type,
-            row.identity.clone(),
-            row.directives.provider_instance.clone(),
-        );
+        let id = row.id().into_inner();
         PreparedRows::from_state(Some(state), &ResolvedRemovedClaims::resolve(&[], None))
             .refreshable
             .current(&id)
@@ -743,7 +738,9 @@ mod tests {
                 ResourceState::try_applied("test.default_prevent_destroy", "r", "mock", "r-id")
                     .unwrap();
             if let Some(prevent_destroy) = persisted {
-                row.directives.set_prevent_destroy(prevent_destroy);
+                let mut directives = row.directives().clone();
+                directives.set_prevent_destroy(prevent_destroy);
+                row.update_directives(directives);
             }
             let mut state = StateFile::new();
             state.upsert_resource(row).unwrap();
@@ -819,8 +816,9 @@ mod tests {
             assert!(!retire_confirmed_deposed(&mut other_key, &evidence).unwrap());
             assert_eq!(other_key.resources()[0].deposed.len(), 2);
             let mut other_row = StateFile::new();
-            let mut row = original.resources()[0].clone();
-            row.identity = "other".into();
+            let mut row =
+                ResourceState::try_applied("test.resource", "other", "mock", "r-id").unwrap();
+            row.deposed = original.resources()[0].deposed.clone();
             other_row.upsert_resource(row).unwrap();
             assert!(!retire_confirmed_deposed(&mut other_row, &evidence).unwrap());
             assert_eq!(other_row.resources()[0].deposed.len(), 2);
@@ -928,7 +926,7 @@ mod tests {
                     row =
                         ResourceState::try_applied("test.resource", "r", "mock", "new-id").unwrap();
                 } else if change == "route" {
-                    row.directives.provider_instance = Some("other".into());
+                    row = row.with_provider_instance_for_test(Some("other".into()));
                 } else {
                     row = row.with_attribute("name", serde_json::json!("changed"));
                 }
@@ -1049,7 +1047,7 @@ mod tests {
                         row = ResourceState::try_applied("test.resource", "r", "mock", "new-id")
                             .unwrap();
                     }
-                    "route" => row.directives.provider_instance = Some("other".into()),
+                    "route" => row = row.with_provider_instance_for_test(Some("other".into())),
                     _ => row = row.with_attribute("name", serde_json::json!("changed")),
                 }
                 let expected_row = serde_json::to_value(&row).unwrap();
@@ -1122,9 +1120,9 @@ mod tests {
             assert!(read.not_found.is_some());
             for (identifier, route) in [("other-id", None), ("r-id", Some("other"))] {
                 let mut different = StateFile::new();
-                let mut row =
-                    ResourceState::try_applied("test.resource", "r", "mock", identifier).unwrap();
-                row.directives.provider_instance = route.map(str::to_owned);
+                let row = ResourceState::try_applied("test.resource", "r", "mock", identifier)
+                    .unwrap()
+                    .with_provider_instance_for_test(route.map(str::to_owned));
                 different.upsert_resource(row).unwrap();
                 let read = read_managed_observation(&provider, &target, Some(&different))
                     .await
@@ -1236,9 +1234,9 @@ mod tests {
             ("r", Some("west"), "new-id"),
         ] {
             let mut state = StateFile::new();
-            let mut row =
-                ResourceState::try_applied("test.resource", identity, "mock", identifier).unwrap();
-            row.directives.provider_instance = route.map(str::to_owned);
+            let row = ResourceState::try_applied("test.resource", identity, "mock", identifier)
+                .unwrap()
+                .with_provider_instance_for_test(route.map(str::to_owned));
             state.upsert_resource(row).unwrap();
             missing.record(
                 read_managed_observation(&provider, &target(&state), Some(&state))
@@ -1275,9 +1273,9 @@ mod tests {
             .unwrap();
         for (identifier, route) in [("replacement-id", None), ("r-id", Some("alias".to_owned()))] {
             let mut next = StateFile::new();
-            let mut row =
-                ResourceState::try_applied("test.resource", "r", "mock", identifier).unwrap();
-            row.directives.provider_instance = route;
+            let row = ResourceState::try_applied("test.resource", "r", "mock", identifier)
+                .unwrap()
+                .with_provider_instance_for_test(route);
             next.upsert_resource(row).unwrap();
             let before = serde_json::to_value(&next).unwrap();
             assert!(retire_confirmed_missing(&mut next, &evidence).is_err());

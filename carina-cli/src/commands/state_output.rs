@@ -95,7 +95,7 @@ impl StateShowResource {
             .binding
             .as_ref()
             .map(|binding| binding.as_str())
-            .unwrap_or(row.identity.as_str());
+            .unwrap_or(row.identity().as_str());
         let current = match row.current() {
             CurrentInstance::None => StateShowCurrent {
                 kind: StateShowCurrentKind::None,
@@ -149,9 +149,9 @@ impl StateShowResource {
 
         Ok(Self {
             binding: row.binding.as_ref().map(ToString::to_string),
-            identity: row.identity.as_str().to_string(),
-            provider: row.provider.clone(),
-            resource_type: row.resource_type.clone(),
+            identity: row.identity().as_str().to_string(),
+            provider: row.provider().to_owned(),
+            resource_type: row.resource_type().to_owned(),
             protected: row.protected,
             current,
             deposed: row
@@ -430,8 +430,10 @@ mod tests {
             Sent::AllRequestAttributes,
         );
         let mut pending = ResourceState::from_in_flight(
-            &pending_resource,
-            &pending,
+            carina_state::CreateRowResources::new([&pending_resource])
+                .unwrap()
+                .in_flight(&pending)
+                .unwrap(),
             None,
             None,
             None,
@@ -449,8 +451,10 @@ mod tests {
             ProviderError::api_error("guest trapped"),
         );
         let mut unknown = ResourceState::from_unknown_create_outcome(
-            &unknown_resource,
-            &unknown,
+            carina_state::CreateRowResources::new([&unknown_resource])
+                .unwrap()
+                .outcome_unknown(&unknown)
+                .unwrap(),
             None,
             None,
             &carina_core::differ::exact_comparison_context_for_tests(),

@@ -101,7 +101,11 @@ async fn orphan_command_output(mode: &str, test_name: &str) {
     for name in ["alpha", "theta", "beta", "delta", "zulu", "gamma"] {
         let mut row = ResourceState::try_applied("test.resource", name, "mock", name).unwrap();
         row.set_persisted_attribute("name", serde_json::json!(name));
-        row.directives.set_prevent_destroy(mode != "state-refresh");
+        {
+            let mut directives = row.directives().clone();
+            directives.set_prevent_destroy(mode != "state-refresh");
+            row.update_directives(directives);
+        }
         let dependency = match name {
             "zulu" => Some("beta"),
             "beta" => Some("alpha"),
@@ -111,7 +115,11 @@ async fn orphan_command_output(mode: &str, test_name: &str) {
             StateDestroyDependencies::decode_persisted(dependency.map(id).into_iter().collect())
                 .unwrap();
         if name == "beta" {
-            row.directives.depends_on = dependencies.to_persisted();
+            {
+                let mut directives = row.directives().clone();
+                directives.depends_on = dependencies.to_persisted();
+                row.update_directives(directives);
+            }
         } else {
             row.dependency_bindings = dependencies;
         }

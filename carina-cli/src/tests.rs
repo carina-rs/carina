@@ -1326,14 +1326,19 @@ fn test_reconcile_prefixed_names_reuses_state_name_when_prefix_matches() {
         "bucket_name".to_string(),
         serde_json::json!("my-app-existing1"),
     );
-    rs.prefixes
-        .insert("bucket_name".to_string(), "my-app-".to_string());
+    rs = rs
+        .into_writable()
+        .unwrap()
+        .with_prefixes_for_test(std::collections::BTreeMap::from([(
+            "bucket_name".to_string(),
+            "my-app-".to_string(),
+        )]));
     state_file
         .upsert_resource(rs)
         .expect("test state setup must be valid");
 
     let mut resources = vec![resource];
-    reconcile_prefixed_names(&mut resources, &Some(state_file));
+    reconcile_prefixed_names(&mut resources, &Some(state_file)).unwrap();
 
     // Matching prefix provenance fixes the pending name to the existing value.
     carina_core::assert_differ_eq!(
@@ -1364,14 +1369,19 @@ fn test_reconcile_prefixed_names_keeps_pending_when_prefix_changes() {
         "bucket_name".to_string(),
         serde_json::json!("old-prefix-existing1"),
     );
-    rs.prefixes
-        .insert("bucket_name".to_string(), "old-prefix-".to_string());
+    rs = rs
+        .into_writable()
+        .unwrap()
+        .with_prefixes_for_test(std::collections::BTreeMap::from([(
+            "bucket_name".to_string(),
+            "old-prefix-".to_string(),
+        )]));
     state_file
         .upsert_resource(rs)
         .expect("test state setup must be valid");
 
     let mut resources = vec![resource];
-    reconcile_prefixed_names(&mut resources, &Some(state_file));
+    reconcile_prefixed_names(&mut resources, &Some(state_file)).unwrap();
 
     assert!(matches!(resources[0].get_attr("bucket_name"),
         Some(Value::Deferred(DeferredValue::Unknown(ApplyTimeUnknown::PendingPrefixName(pending))))
@@ -1391,7 +1401,7 @@ fn test_reconcile_prefixed_names_keeps_pending_when_no_state() {
     );
 
     let mut resources = vec![resource];
-    reconcile_prefixed_names(&mut resources, &None);
+    reconcile_prefixed_names(&mut resources, &None).unwrap();
 
     assert!(matches!(resources[0].get_attr("bucket_name"),
         Some(Value::Deferred(DeferredValue::Unknown(ApplyTimeUnknown::PendingPrefixName(pending))))
@@ -1768,7 +1778,7 @@ fn test_plan_verify_idempotency_anonymous_resource_with_prefix() {
     );
 
     // 4. reconcile_prefixed_names - should restore original bucket_name from state
-    reconcile_prefixed_names(&mut resources_run2, &Some(state_file.clone()));
+    reconcile_prefixed_names(&mut resources_run2, &Some(state_file.clone())).unwrap();
 
     let reconciled_bucket_name = match resources_run2[0].get_attr("bucket_name") {
         Some(Value::Concrete(ConcreteValue::String(s))) => s.clone(),
@@ -1909,7 +1919,7 @@ fn test_plan_verify_idempotency_iam_role_with_prefix_and_path() {
         "IAM role anonymous identifier should be stable across runs"
     );
 
-    reconcile_prefixed_names(&mut resources_run2, &Some(state_file.clone()));
+    reconcile_prefixed_names(&mut resources_run2, &Some(state_file.clone())).unwrap();
 
     let identifier = match state_file.build_state_for_resource(&resources_run2[0].id) {
         carina_core::resource::Current::Present(present) => {
@@ -3562,11 +3572,11 @@ fn import_effect_preserves_resource_metadata_in_state() {
 
     // Metadata must survive the import
     assert!(
-        saved_resource.directives.force_delete,
+        saved_resource.directives().force_delete,
         "directives.force_delete should be preserved after import"
     );
     assert_eq!(
-        saved_resource.prefixes.get("vpc_name"),
+        saved_resource.prefixes().get("vpc_name"),
         Some(&"prod-".to_string()),
         "prefixes should be preserved after import"
     );

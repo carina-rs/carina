@@ -132,7 +132,7 @@ pub(crate) fn persisted_directive_changes<S>(
             }
             let row = state_file.find_resource_for_id(&resource.id)?;
             let desired = PersistedDirectives::desired_for(resource);
-            let fields = row.directives.field_changes_to(&desired);
+            let fields = row.directives().field_changes_to(&desired);
 
             (!fields.is_empty()).then(|| PersistedDirectiveChange {
                 resource_id: resource.resolved_id(),
@@ -247,12 +247,7 @@ mod managed_observations {
         ) -> Self {
             let mut current = observations.clone();
             for row in state.resources() {
-                let id = ResourceId::with_provider_identity(
-                    row.provider.clone(),
-                    row.resource_type.clone(),
-                    row.identity.clone(),
-                    row.directives.provider_instance.clone(),
-                );
+                let id = row.id().into_inner();
                 let Some(observation) = current.get_mut(&id) else {
                     continue;
                 };
@@ -277,12 +272,7 @@ mod managed_observations {
 
         fn overlay_state_rows(current: &mut HashMap<ResourceId, Current>, state: &StateFile) {
             for row in state.resources() {
-                let id = ResourceId::with_provider_identity(
-                    row.provider.clone(),
-                    row.resource_type.clone(),
-                    row.identity.clone(),
-                    row.directives.provider_instance.clone(),
-                );
+                let id = row.id().into_inner();
                 let observation = state.build_state_for_resource(&id);
                 current.insert(id, observation);
             }
@@ -1592,7 +1582,7 @@ fn plan_displaced_identifier_deposes<S>(
         if identifier_was_successfully_deleted(
             input.successfully_deleted,
             &id,
-            &existing.directives.provider_instance,
+            &existing.directives().provider_instance,
             displaced_identifier,
         ) {
             continue;
@@ -1600,7 +1590,7 @@ fn plan_displaced_identifier_deposes<S>(
         if wb.deposes.iter().any(|depose| {
             depose.id == id
                 && depose.instance.identifier == displaced_identifier
-                && depose.instance.provider_instance == existing.directives.provider_instance
+                && depose.instance.provider_instance == existing.directives().provider_instance
         }) {
             continue;
         }
@@ -1609,7 +1599,7 @@ fn plan_displaced_identifier_deposes<S>(
             ReplacementDeleteInput {
                 id: &id,
                 identifier: displaced_identifier,
-                provider_instance: existing.directives.provider_instance.clone(),
+                provider_instance: existing.directives().provider_instance.clone(),
                 generation: &EffectGeneration::Current,
                 previous_attributes: None,
                 prior_dependencies: PriorInstanceDestroyDependencies::default(),
@@ -1976,6 +1966,11 @@ fn build_state_after_apply_with_comparisons<S: Clone>(
         runtime_replacements,
         removals,
     )?;
+    let create_resources = carina_state::CreateRowResources::new(
+        sorted_resources
+            .iter()
+            .chain(runtime_synthesized_resources.iter()),
+    )?;
     for (id, planned) in &writeback.upserts {
         let resource = planned.resource;
         let existing = moved_origins.find_persisted_row(&state, id);
@@ -2058,8 +2053,9 @@ fn build_state_after_apply_with_comparisons<S: Clone>(
                     UpsertSource::CreateInFlight(pending)
                     | UpsertSource::CurrentCreateInFlight(pending) => {
                         ResourceState::from_in_flight(
-                            resource,
-                            pending,
+                            create_resources.in_flight(pending).map_err(|source| {
+                                AppError::from_resource_state_encoding(id.clone(), source)
+                            })?,
                             existing,
                             schema,
                             preferred_hashes,
@@ -2072,7 +2068,14 @@ fn build_state_after_apply_with_comparisons<S: Clone>(
                     UpsertSource::CreateOutcomeUnknown(unknown)
                     | UpsertSource::CurrentCreateOutcomeUnknown(unknown) => {
                         ResourceState::from_unknown_create_outcome(
-                            resource, unknown, existing, schema, comparison,
+                            create_resources
+                                .outcome_unknown(unknown)
+                                .map_err(|source| {
+                                    AppError::from_resource_state_encoding(id.clone(), source)
+                                })?,
+                            existing,
+                            schema,
+                            comparison,
                         )
                     }
                 })
@@ -2229,8 +2232,8 @@ pub(crate) fn build_orphan_resource(
         .find_resource(&id.provider, &id.resource_type, id.identity_str())
         .expect("orphan must exist in state file");
     let mut resource = Resource::from_id(id.as_inner().clone());
-    resource.directives = rs.directives.clone().into();
-    resource.prefixes = rs.prefixes.clone();
+    resource.directives = rs.directives().clone().into();
+    resource.prefixes = rs.prefixes().clone();
     resource.binding = rs.binding.clone();
     resource
 }
@@ -2856,8 +2859,12 @@ mod apply_state_save_tests {
             ResolvedResourceId::with_provider_identity("mock", "test.Dependency", "first", None);
         let second =
             ResolvedResourceId::with_provider_identity("mock", "test.Dependency", "second", None);
-        row.directives.depends_on =
-            crate::test_support::persisted([first.clone(), second.clone()]).to_persisted();
+        {
+            let mut directives = row.directives().clone();
+            directives.depends_on =
+                crate::test_support::persisted([first.clone(), second.clone()]).to_persisted();
+            row.update_directives(directives);
+        }
         let mut state = StateFile::new();
         state.upsert_resource(row).expect("fixture row is unique");
 
@@ -5344,8 +5351,10 @@ mod apply_state_save_tests {
             &resolved_resource.attributes,
         );
         let mut existing = ResourceState::from_in_flight(
-            &resolved_resource,
-            &fresh,
+            carina_state::CreateRowResources::new([&resolved_resource])
+                .unwrap()
+                .in_flight(&fresh)
+                .unwrap(),
             None,
             None,
             None,
@@ -5371,8 +5380,10 @@ mod apply_state_save_tests {
         );
 
         let seeded_without_prior = ResourceState::from_in_flight(
-            &resolved_resource,
-            &repended,
+            carina_state::CreateRowResources::new([&resolved_resource])
+                .unwrap()
+                .in_flight(&repended)
+                .unwrap(),
             None,
             None,
             None,
@@ -5389,8 +5400,10 @@ mod apply_state_save_tests {
         );
 
         let repaired = ResourceState::from_in_flight(
-            &resolved_resource,
-            &repended,
+            carina_state::CreateRowResources::new([&resolved_resource])
+                .unwrap()
+                .in_flight(&repended)
+                .unwrap(),
             Some(&existing),
             None,
             None,
@@ -5430,8 +5443,10 @@ mod apply_state_save_tests {
             &source_resource.attributes,
         );
         let source_row = ResourceState::from_in_flight(
-            &source_resource,
-            &source_pending,
+            carina_state::CreateRowResources::new([&source_resource])
+                .unwrap()
+                .in_flight(&source_pending)
+                .unwrap(),
             None,
             None,
             None,
@@ -5453,8 +5468,10 @@ mod apply_state_save_tests {
             &destination_resource.attributes,
         );
         let destination_row = ResourceState::from_in_flight(
-            &destination_resource,
-            &destination_pending,
+            carina_state::CreateRowResources::new([&destination_resource])
+                .unwrap()
+                .in_flight(&destination_pending)
+                .unwrap(),
             None,
             None,
             None,
@@ -5504,7 +5521,7 @@ mod apply_state_save_tests {
         let row = saved
             .find_resource_for_id(&destination)
             .expect("the destination route must own the persisted continuation");
-        assert_eq!(row.directives.provider_instance.as_deref(), Some("west"));
+        assert_eq!(row.directives().provider_instance.as_deref(), Some("west"));
     }
 
     #[test]
@@ -5593,8 +5610,8 @@ mod apply_state_save_tests {
         );
         assert_eq!(row.binding, before.binding);
         assert_eq!(row.dependency_bindings, before.dependency_bindings);
-        assert_eq!(row.directives, before.directives);
-        assert_eq!(row.prefixes, before.prefixes);
+        assert_eq!(row.directives(), before.directives());
+        assert_eq!(row.prefixes(), before.prefixes());
         assert_eq!(row.name_overrides, before.name_overrides);
         assert_eq!(
             row.stored_explicit_for_test().authored_for_assertion(),
@@ -5934,9 +5951,9 @@ mod apply_state_save_tests {
             state
                 .resources()
                 .iter()
-                .any(|row| row.provider == child_id.provider
-                    && row.resource_type == child_id.resource_type
-                    && row.identity.as_str() == "validation_records[0]"),
+                .any(|row| row.provider() == child_id.provider
+                    && row.resource_type() == child_id.resource_type
+                    && row.identity().as_str() == "validation_records[0]"),
             "runtime-synthesized child must be persisted in state"
         );
     }
@@ -6221,7 +6238,7 @@ mod apply_state_save_tests {
         )
         .expect("fixture identifier is non-empty")
         .with_attribute("name", serde_json::json!("old.example.com"));
-        existing.directives.provider_instance = Some("west".to_string());
+        existing = existing.with_provider_instance_for_test(Some("west".to_string()));
         existing.dependency_bindings =
             crate::test_support::persisted([ResolvedResourceId::with_provider_identity(
                 "aws",
@@ -6264,7 +6281,10 @@ mod apply_state_save_tests {
             saved.identifier().map(|value| value.as_str()),
             Some("new-record-id")
         );
-        assert_eq!(saved.directives.provider_instance.as_deref(), Some("west"));
+        assert_eq!(
+            saved.directives().provider_instance.as_deref(),
+            Some("west")
+        );
         let saved_json = serde_json::to_value(saved).expect("resource state should serialize");
         let deposed = saved_json
             .get("deposed")
@@ -6589,7 +6609,7 @@ mod apply_state_save_tests {
         let mut existing = ResourceState::try_applied("ec2.Vpc", "main", "awscc", "vpc-old")
             .expect("fixture identifier is non-empty")
             .with_attribute("cidr_block", serde_json::json!("10.0.0.0/16"));
-        existing.directives.provider_instance = Some("old-provider".to_string());
+        existing = existing.with_provider_instance_for_test(Some("old-provider".to_string()));
         let mut state_file = StateFile::new();
         state_file
             .upsert_resource(existing)
@@ -6659,7 +6679,7 @@ mod apply_state_save_tests {
         let mut existing = ResourceState::try_applied("ec2.Vpc", "main", "awscc", "vpc-old")
             .expect("fixture identifier is non-empty")
             .with_attribute("cidr_block", serde_json::json!("10.0.0.0/16"));
-        existing.directives.provider_instance = Some("old-provider".to_string());
+        existing = existing.with_provider_instance_for_test(Some("old-provider".to_string()));
         let mut state_file = StateFile::new();
         state_file
             .upsert_resource(existing)
@@ -6764,7 +6784,7 @@ mod apply_state_save_tests {
         let mut existing = ResourceState::try_applied("ec2.Vpc", "main", "awscc", "shared-name")
             .expect("fixture identifier is non-empty")
             .with_attribute("cidr_block", serde_json::json!("10.0.0.0/16"));
-        existing.directives.provider_instance = Some("old-provider".to_string());
+        existing = existing.with_provider_instance_for_test(Some("old-provider".to_string()));
         let mut state_file = StateFile::new();
         state_file
             .upsert_resource(existing)
@@ -6841,7 +6861,7 @@ mod apply_state_save_tests {
         )
         .expect("fixture identifier is non-empty")
         .with_attribute("name", serde_json::json!("new-1.example.com"));
-        existing.directives.provider_instance = Some("west".to_string());
+        existing = existing.with_provider_instance_for_test(Some("west".to_string()));
         existing.deposed.push(DeposedInstance::from_persisted_json(
             DeposedKey::new_unique(),
             "old-record-id".to_string(),
@@ -6977,7 +6997,7 @@ mod apply_state_save_tests {
         )
         .expect("fixture identifier is non-empty")
         .with_attribute("name", serde_json::json!("new-1.example.com"));
-        existing.directives.provider_instance = Some("west".to_string());
+        existing = existing.with_provider_instance_for_test(Some("west".to_string()));
         existing.deposed.push(DeposedInstance::from_persisted_json(
             DeposedKey::new_unique(),
             "old-record-id".to_string(),
@@ -8008,7 +8028,7 @@ mod apply_state_save_tests {
             .expect("missing row should be created for deposed instance");
         assert_eq!(row.identifier(), None);
         assert!(row.persisted_attributes().is_none());
-        assert_eq!(row.directives.provider_instance.as_deref(), Some("west"));
+        assert_eq!(row.directives().provider_instance.as_deref(), Some("west"));
         assert_eq!(row.deposed.len(), 1);
         assert_eq!(row.deposed[0].identifier, "old-record-id");
         assert_eq!(row.deposed[0].provider_instance.as_deref(), Some("west"));
@@ -8026,7 +8046,7 @@ mod apply_state_save_tests {
         let west_key = DeposedKey::new_unique();
         let replacement_west_key = DeposedKey::new_unique();
         let mut row = ResourceState::new("route53.Record", "validation_records[0]", "aws");
-        row.directives.provider_instance = Some("west".to_string());
+        row = row.with_provider_instance_for_test(Some("west".to_string()));
         row.deposed.push(DeposedInstance::from_persisted_json(
             east_key.clone(),
             "old-record-id".to_string(),

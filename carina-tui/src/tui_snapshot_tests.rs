@@ -351,20 +351,19 @@ fn build_deferred_replace_plan() -> Plan {
                 identifier: crate::fixture_applied_identifier("record-0"),
                 directives: Directives::default(),
                 binding: Some(absolute("validation_records[0]")),
-                dependencies:
-                    carina_core::resource::PersistedDestroyDependencies::decode_persisted(
-                        [
-                            carina_core::resource::ResolvedResourceId::with_provider_identity(
-                                "aws",
-                                "acm.Certificate",
-                                "cert",
-                                None,
-                            ),
-                        ]
-                        .into_iter()
-                        .collect(),
-                    )
-                    .unwrap(),
+                dependencies: carina_core::resource::StateDestroyDependencies::decode_persisted(
+                    [
+                        carina_core::resource::ResolvedResourceId::with_provider_identity(
+                            "aws",
+                            "acm.Certificate",
+                            "cert",
+                            None,
+                        ),
+                    ]
+                    .into_iter()
+                    .collect(),
+                )
+                .unwrap(),
                 explicit_dependencies: Default::default(),
                 blocked_by_updates: Default::default(),
             }])

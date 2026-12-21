@@ -1249,7 +1249,7 @@ pub(super) async fn execute_basic_effect<'observer, S: Clone>(
                         BasicEffectResult::ClassifiedFailure {
                             failure: EffectFailureKind::provider(error),
                             recovery: Some(Box::new(
-                                crate::plan::PlanError::create_outcome_unknown(resource.id.clone()),
+                                crate::plan::PlanError::create_outcome_unknown(&unknown),
                             )),
                             resource_id: resource.id.clone(),
                             applied: Applied::CreateOutcomeUnknown(unknown),

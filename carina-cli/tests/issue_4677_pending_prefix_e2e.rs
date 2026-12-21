@@ -123,6 +123,13 @@ impl Scenario {
         success(&out);
         (out, self.read("change.plan.json"))
     }
+    fn preview(&self) -> (Output, Value) {
+        let out = self.run(&["plan", "."]);
+        success(&out);
+        let json = self.run(&["plan", "--json", "."]);
+        success(&json);
+        (out, serde_json::from_slice(&json.stdout).unwrap())
+    }
     fn assert_clean(&self, reads: bool) {
         let out = self.run(&["plan", "--json", "."]);
         success(&out);
@@ -168,6 +175,17 @@ fn create<'a>(plan: &'a Value, identity: &str) -> &'a Value {
         .iter()
         .find_map(|e| e.get("Create").filter(|r| r["id"]["identity"] == identity))
         .unwrap_or_else(|| panic!("missing create {identity}: {plan:#}"))["attributes"]
+}
+fn resume<'a>(plan: &'a Value, identity: &str) -> &'a Value {
+    &plan["plan"]["effects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find_map(|e| {
+            e.get("ResumeCreate")
+                .filter(|r| r["resource"]["id"]["identity"] == identity)
+        })
+        .unwrap_or_else(|| panic!("missing resume {identity}: {plan:#}"))["resource"]["attributes"]
 }
 fn mutations(ops: &str) -> Vec<&str> {
     ops.lines()
@@ -561,47 +579,134 @@ fn pending_display_all_surfaces() {
     successful_case("d3_first_create_name_consumer");
 }
 #[test]
-fn prefix_name_cross_process_resend_materializes_once_known_limitation() {
-    // An ID-less in-flight create retains no public request attributes today.
-    // A fresh process therefore prepares a new name; no durable record is added.
+fn prefix_name_cross_process_resend_reuses_issued_name() {
     for saved in [false, true] {
-        let s = Scenario::new("prefix_name_cross_process_resend_known_limitation");
-        s.save();
-        let failed = s
-            .command(&[
-                "apply",
-                "--auto-approve",
-                if saved { "change.plan.json" } else { "." },
-            ])
-            .env("CARINA_MOCK_CREATE_MODE", "pending")
-            .output()
-            .unwrap();
-        assert!(!failed.status.success(), "{}", render(&failed));
-        let state = s.read("carina.state.json");
-        let producer = state["resources"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|row| row["identity"] == "r")
-            .unwrap();
-        assert_eq!(producer["current"]["kind"], "create_in_flight");
-        assert!(producer["current"]["envelope"]["identifier"].is_null());
+        let s = Scenario::new("issued_names_cross_process_resend");
+        let (producer, _) = begin_pending_prefix_create(&s, saved);
+        let issued = &producer["current"]["envelope"]["issued_names"];
+        let name = issued["name"]
+            .as_str()
+            .expect("persist the sent prefix name");
+        assert!(name.starts_with("a-") && name.len() == 10, "{issued:#}");
+        assert_eq!(issued.as_object().unwrap().len(), 1, "{issued:#}");
+        assert_eq!(producer["prefixes"], json!({"name": "a-"}));
+
+        let (preview, plan) = s.preview();
+        assert_eq!(resume(&plan, "r")["name"], json!({"String": name}));
+        assert_eq!(plan["version"], PlanFile::CURRENT_VERSION);
+        assert!(plan.to_string().contains("create_in_flight"), "{plan:#}");
+        assert_eq!(
+            serde_json::to_value(serde_json::from_value::<PlanFile>(plan.clone()).unwrap())
+                .unwrap(),
+            plan,
+            "saved-plan encoding must remain unchanged"
+        );
+        let out = resend_prefix_create(&s);
+        for text in [render(&preview), render(&out)] {
+            assert!(text.contains(name), "{text}");
+            assert!(!text.contains("name: (known after apply)"), "{text}");
+        }
+        assert_resend_prefix_name(&s, &out, name);
+    }
+}
+
+fn begin_pending_prefix_create(s: &Scenario, saved: bool) -> (Value, Output) {
+    s.save();
+    let failed = s
+        .command(&[
+            "apply",
+            "--auto-approve",
+            if saved { "change.plan.json" } else { "." },
+        ])
+        .env("CARINA_MOCK_CREATE_MODE", "pending")
+        .output()
+        .unwrap();
+    assert!(!failed.status.success(), "{}", render(&failed));
+    assert!(
+        render(&failed).contains("remains in progress"),
+        "{}",
+        render(&failed)
+    );
+    // The mock logs only completed mutations, so an ID-less pending create has no log row.
+    assert!(mutations(&s.operations()).is_empty());
+    let state = s.read("carina.state.json");
+    let producer = state["resources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["identity"] == "r")
+        .unwrap();
+    assert_eq!(producer["current"]["kind"], "create_in_flight");
+    assert!(producer["current"]["envelope"]["identifier"].is_null());
+    assert!(
+        !state.to_string().contains("PendingPrefixName"),
+        "{state:#}"
+    );
+    assert!(producer["current"].get("attributes").is_none(), "{state:#}");
+    (producer.clone(), failed)
+}
+
+fn resend_prefix_create(s: &Scenario) -> Output {
+    s.clear_operations();
+    // Reuse under `apply <saved plan>` is blocked by carina#4805.
+    let out = s
+        .command(&["apply", "--auto-approve", "."])
+        .env("CARINA_MOCK_RESUME_MODE", "resend")
+        .output()
+        .unwrap();
+    success(&out);
+    out
+}
+
+fn assert_resend_prefix_name(s: &Scenario, out: &Output, name: &str) {
+    assert_eq!(s.attrs("r")["name"], name);
+    assert_eq!(s.attrs("d")["comment"], name);
+    let provider = s.read("mock-provider-state.json");
+    // Built-in resume_create persists the resend without a create log row.
+    // Exactly one producer object and one consumer exist after that apply.
+    let states = provider["states"].as_object().unwrap();
+    assert_eq!(states.len(), 2, "{provider:#}");
+    assert_eq!(
+        states
+            .values()
+            .filter(|attrs| attrs["name"] == name)
+            .count(),
+        1,
+        "{provider:#}"
+    );
+    assert!(
+        states
+            .values()
+            .any(|attrs| attrs["name"] == "consumer" && attrs["comment"] == name),
+        "{provider:#}"
+    );
+    assert_eq!(mutations(&s.operations()), ["create test.resource.d"]);
+    assert_eq!(
+        render(out)
+            .matches("✓ Resume create mock.test.resource r")
+            .count(),
+        1
+    );
+    s.assert_clean(false);
+}
+
+#[test]
+fn prefix_name_cross_process_resend_changed_prefix_generates_new_name() {
+    for saved in [false, true] {
+        let s = Scenario::new("issued_names_cross_process_resend");
+        let (producer, _) = begin_pending_prefix_create(&s, saved);
+        let old = producer["current"]["envelope"]["issued_names"]["name"]
+            .as_str()
+            .expect("persist the first sent prefix name");
+        fs::copy(s.project.join("main.crn.v2"), s.project.join("main.crn")).unwrap();
+        let (preview, plan) = s.preview();
+        assert_eq!(resume(&plan, "r")["name"], pending("b-"));
         assert!(
-            !state.to_string().contains("PendingPrefixName"),
-            "{state:#}"
+            render(&preview).contains("name: (known after apply)"),
+            "{}",
+            render(&preview)
         );
-        assert!(producer["current"].get("attributes").is_none(), "{state:#}");
-        s.clear_operations();
-        let out = s
-            .command(&["apply", "--auto-approve", "."])
-            .env("CARINA_MOCK_RESUME_MODE", "resend")
-            .output()
-            .unwrap();
-        success(&out);
-        eprintln!(
-            "MEASURE cross-process resend saved={saved}\n{}",
-            render(&out)
-        );
+        let out = resend_prefix_create(&s);
         assert!(
             render(&out).contains("name: (known after apply)"),
             "{}",
@@ -609,44 +714,114 @@ fn prefix_name_cross_process_resend_materializes_once_known_limitation() {
         );
         let attrs = s.attrs("r");
         let name = attrs["name"].as_str().unwrap();
-        assert!(name.starts_with("a-") && name.len() == 10, "{attrs:#}");
-        assert_eq!(s.attrs("d")["comment"], name);
-        let provider = s.read("mock-provider-state.json");
-        assert!(
-            provider["states"]
-                .as_object()
-                .unwrap()
-                .values()
-                .any(|attrs| attrs["name"] == name),
-            "{provider:#}"
-        );
-        let ops = s.operations();
-        // Built-in resume_create persists the resend without a create log row.
-        // Exactly one producer object and one consumer exist after that apply.
-        assert_eq!(
-            provider["states"].as_object().unwrap().len(),
-            2,
-            "{provider:#}"
-        );
-        assert_eq!(
-            provider["states"]
-                .as_object()
-                .unwrap()
-                .values()
-                .filter(|attrs| attrs["name"] == name)
-                .count(),
-            1,
-            "{provider:#}"
-        );
-        assert_eq!(mutations(&ops), ["create test.resource.d"]);
-        assert_eq!(
-            render(&out)
-                .matches("✓ Resume create mock.test.resource r")
-                .count(),
-            1
-        );
-        s.assert_clean(false);
+        assert_ne!(name, old);
+        assert!(name.starts_with("b-") && name.len() == 10, "{attrs:#}");
+        assert_resend_prefix_name(&s, &out, name);
     }
+}
+
+#[test]
+fn prefix_name_cross_process_resend_keeps_secret_sibling_protected() {
+    const SECRET: &str = "issue-4700-secret-plaintext";
+    for saved in [false, true] {
+        let s = Scenario::new("issued_names_secret_sibling");
+        let (producer, failed) = begin_pending_prefix_create(&s, saved);
+        assert!(!render(&failed).contains(SECRET), "{}", render(&failed));
+        let issued = &producer["current"]["envelope"]["issued_names"];
+        let name = issued["name"]
+            .as_str()
+            .expect("persist the public generated name");
+        assert_eq!(issued.as_object().unwrap().len(), 1, "{issued:#}");
+        assert!(
+            !fs::read_to_string(s.project.join("carina.state.json"))
+                .unwrap()
+                .contains(SECRET)
+        );
+        let (preview, plan) = s.preview();
+        assert_eq!(resume(&plan, "r")["name"], json!({"String": name}));
+        assert!(!plan.to_string().contains(SECRET), "{plan:#}");
+        let out = resend_prefix_create(&s);
+        for text in [render(&preview), render(&out)] {
+            assert!(text.contains(name), "{text}");
+            assert!(!text.contains("name: (known after apply)"), "{text}");
+            assert!(!text.contains(SECRET), "{text}");
+            assert!(text.contains("(secret)"), "{text}");
+        }
+        assert_resend_prefix_name(&s, &out, name);
+        assert!(
+            !fs::read_to_string(s.project.join("carina.state.json"))
+                .unwrap()
+                .contains(SECRET)
+        );
+    }
+}
+
+#[test]
+fn prefix_name_cross_process_resend_records_only_sent_names() {
+    for sent in ["name", "replacement_key"] {
+        let s = Scenario::new("issued_names_cross_process_resend");
+        let failed = s
+            .command(&["apply", "--auto-approve", "."])
+            .env("CARINA_MOCK_CREATE_MODE", "pending")
+            .env("CARINA_MOCK_CREATE_SENT", sent)
+            .output()
+            .unwrap();
+        assert!(!failed.status.success(), "{}", render(&failed));
+        assert!(
+            render(&failed).contains("remains in progress"),
+            "{}",
+            render(&failed)
+        );
+        let state = s.read("carina.state.json");
+        let issued = &state["resources"][0]["current"]["envelope"]["issued_names"];
+        let names = issued
+            .as_object()
+            .expect("fresh pending creates record even an empty set");
+        if sent == "name" {
+            let name = names["name"].as_str().expect("sent name");
+            assert!(name.starts_with("a-") && name.len() == 10, "{issued:#}");
+            assert_eq!(names.len(), 1, "{issued:#}");
+        } else {
+            assert!(
+                names.is_empty(),
+                "unsent prefix names must not be recorded: {issued:#}"
+            );
+        }
+    }
+}
+
+#[test]
+fn prefix_name_cross_process_resend_v22_not_recorded_upgrades_to_v23() {
+    let s = Scenario::new("issued_names_cross_process_resend");
+    fs::copy(
+        s.project.join("v22.state.json"),
+        s.project.join("carina.state.json"),
+    )
+    .unwrap();
+    let legacy = s.read("carina.state.json");
+    assert_eq!(legacy["version"], 22);
+    assert!(
+        legacy["resources"][0]["current"]["envelope"]
+            .get("issued_names")
+            .is_none()
+    );
+    let (preview, plan) = s.preview();
+    assert_eq!(resume(&plan, "r")["name"], pending("a-"));
+    assert!(
+        render(&preview).contains("name: (known after apply)"),
+        "{}",
+        render(&preview)
+    );
+    let out = resend_prefix_create(&s);
+    assert!(
+        render(&out).contains("name: (known after apply)"),
+        "{}",
+        render(&out)
+    );
+    let attrs = s.attrs("r");
+    let name = attrs["name"].as_str().unwrap();
+    assert!(name.starts_with("a-") && name.len() == 10, "{attrs:#}");
+    assert_resend_prefix_name(&s, &out, name);
 }
 
 #[test]

@@ -229,7 +229,7 @@ async fn saved_plan_unknown_role_arn_is_checked_before_schedule_dispatch() {
             persisted
                 .resources()
                 .iter()
-                .filter(|resource| resource.resource_type == "scheduler.Schedule")
+                .filter(|resource| resource.resource_type() == "scheduler.Schedule")
                 .count(),
             usize::from(fits)
         );

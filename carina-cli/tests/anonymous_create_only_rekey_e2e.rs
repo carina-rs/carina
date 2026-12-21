@@ -150,8 +150,8 @@ mock.compute.Instance {{
             .resources()
             .iter()
             .filter(|row| {
-                row.provider == "mock"
-                    && row.resource_type == "compute.Instance"
+                row.provider() == "mock"
+                    && row.resource_type() == "compute.Instance"
                     && row.binding.is_none()
             })
             .collect();
@@ -161,9 +161,9 @@ mock.compute.Instance {{
             .map(|row| {
                 format!(
                     "{}.{} {}",
-                    row.provider,
-                    row.resource_type,
-                    row.identity.as_str()
+                    row.provider(),
+                    row.resource_type(),
+                    row.identity().as_str()
                 )
             })
             .collect();
@@ -184,10 +184,10 @@ mock.compute.Instance {{
             .find(|row| row.binding.as_ref().map(|binding| binding.as_str()) == Some("cluster"))
             .expect("state must contain the bound cluster resource");
         ResolvedResourceId::with_provider_identity(
-            row.provider.clone(),
-            row.resource_type.clone(),
-            row.identity.clone(),
-            row.directives.provider_instance.clone(),
+            row.provider().to_owned(),
+            row.resource_type().to_owned(),
+            row.identity().clone(),
+            row.directives().provider_instance.clone(),
         )
     }
 
@@ -197,8 +197,8 @@ mock.compute.Instance {{
             .resources()
             .iter()
             .filter(|row| {
-                row.provider == "mock"
-                    && row.resource_type == "test.resource"
+                row.provider() == "mock"
+                    && row.resource_type() == "test.resource"
                     && row.binding.is_none()
             })
             .collect();
@@ -208,9 +208,9 @@ mock.compute.Instance {{
             .map(|row| {
                 format!(
                     "{}.{} {}",
-                    row.provider,
-                    row.resource_type,
-                    row.identity.as_str()
+                    row.provider(),
+                    row.resource_type(),
+                    row.identity().as_str()
                 )
             })
             .collect();
@@ -239,7 +239,7 @@ fn saved_plan_replays_late_anonymous_move_before_secret_verification() {
     );
     let initial_identity = scenario
         .anonymous_test_resource()
-        .identity
+        .identity()
         .as_str()
         .to_string();
 
@@ -255,7 +255,7 @@ fn saved_plan_replays_late_anonymous_move_before_secret_verification() {
     ]);
     assert_success("saved late-move apply", &apply);
     assert_ne!(
-        scenario.anonymous_test_resource().identity.as_str(),
+        scenario.anonymous_test_resource().identity().as_str(),
         initial_identity,
         "saved-plan apply must persist the late-recomputed anonymous identity"
     );
@@ -274,7 +274,7 @@ fn destroy_honors_new_prevent_destroy_on_moved_anonymous_source() {
     );
     let initial_identity = scenario
         .anonymous_compute_instance()
-        .identity
+        .identity()
         .as_str()
         .to_string();
 
@@ -291,7 +291,7 @@ fn destroy_honors_new_prevent_destroy_on_moved_anonymous_source() {
         "destroy must report the desired directive\noutput:\n{rendered}"
     );
     assert_eq!(
-        scenario.anonymous_compute_instance().identity.as_str(),
+        scenario.anonymous_compute_instance().identity().as_str(),
         initial_identity,
         "the protected persisted source row must remain at its original address"
     );
@@ -322,7 +322,7 @@ fn anonymous_create_only_replacement_rekeys_state_to_the_new_identity() {
     let initial_apply = changed.carina(&["apply", "--auto-approve"]);
     assert_success("initial carina apply", &initial_apply);
     let initial_row = changed.anonymous_compute_instance();
-    let initial_identity = initial_row.identity.as_str().to_string();
+    let initial_identity = initial_row.identity().as_str().to_string();
     assert_eq!(
         initial_row.dependency_bindings.to_persisted(),
         PersistedDestroyDependencies::decode_persisted(
@@ -337,7 +337,7 @@ fn anonymous_create_only_replacement_rekeys_state_to_the_new_identity() {
     assert_success("state refresh with changed desired identity", &refresh);
     let refreshed_row = changed.anonymous_compute_instance();
     assert_eq!(
-        refreshed_row.identity.as_str(),
+        refreshed_row.identity().as_str(),
         initial_identity,
         "state refresh must preserve the persisted anonymous address"
     );
@@ -375,7 +375,7 @@ fn anonymous_create_only_replacement_rekeys_state_to_the_new_identity() {
         "apply must retain the move annotation\noutput:\n{replacement_output}",
     );
     let replaced_row = changed.anonymous_compute_instance();
-    let replaced_identity = replaced_row.identity.as_str().to_string();
+    let replaced_identity = replaced_row.identity().as_str().to_string();
     assert_eq!(
         replaced_row.dependency_bindings.to_persisted(),
         PersistedDestroyDependencies::decode_persisted(
@@ -399,7 +399,7 @@ fn anonymous_create_only_replacement_rekeys_state_to_the_new_identity() {
     let fresh_apply = fresh.carina(&["apply", "--auto-approve"]);
     assert_success("fresh c2 carina apply", &fresh_apply);
     let fresh_row = fresh.anonymous_compute_instance();
-    let fresh_identity = fresh_row.identity.as_str().to_string();
+    let fresh_identity = fresh_row.identity().as_str().to_string();
     assert_eq!(
         fresh_row.dependency_bindings.to_persisted(),
         PersistedDestroyDependencies::decode_persisted(

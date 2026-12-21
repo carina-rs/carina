@@ -59,10 +59,10 @@ impl Scenario {
         let rows = state
             .resources()
             .iter()
-            .filter(|row| row.provider == "mock" && row.resource_type == "budgets.Budget")
+            .filter(|row| row.provider() == "mock" && row.resource_type() == "budgets.Budget")
             .collect::<Vec<_>>();
         assert_eq!(rows.len(), 1, "expected one Budget row: {rows:#?}");
-        rows[0].identity.as_str().to_string()
+        rows[0].identity().as_str().to_string()
     }
 
     fn write_threshold(&self, threshold: f64) {

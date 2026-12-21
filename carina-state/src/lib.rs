@@ -98,11 +98,12 @@ pub use backends::{local_backend_for_test, s3_backend_for_test};
 pub use heartbeat::{HeartbeatGuard, LockHeartbeat, LockLost, LockedStateWriter};
 pub use lock::{HeldLock, LockInfo};
 pub use state::{
-    CurrentInstance, DeposedAttributes, DeposedInstance, DeposedKey, ImportTargetDisposition,
-    LoadedOrphans, NameOverride, NotOutcomeUnknown, NotOutcomeUnknownKind,
-    ObservationStateAuthority, ObservedStateFile, OutcomeUnknownRow, PublishedExports,
-    ResourceState, ResourceStateEncodingError, ResourceStateWrite, RowBasis, StateFile, load_state,
-    load_state_bytes,
+    CreateRowResources, CurrentInstance, DeposedAttributes, DeposedInstance, DeposedKey,
+    DuplicateCreateResource, ImportTargetDisposition, InFlightResource, LoadedOrphans,
+    NameOverride, NotOutcomeUnknown, NotOutcomeUnknownKind, ObservationStateAuthority,
+    ObservedStateFile, OutcomeUnknownRow, PrefixReconciliationError, PublishedExports,
+    ResourceState, ResourceStateEncodingError, ResourceStateWrite, RowBasis, StateFile,
+    UnknownCreateResource, load_state, load_state_bytes,
 };
 
 #[cfg(any(test, feature = "test-utils"))]

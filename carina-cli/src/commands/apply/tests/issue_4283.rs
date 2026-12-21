@@ -423,7 +423,7 @@ async fn convergence_with_binding(saved: bool, bound: bool) {
     let children: Vec<_> = state
         .resources()
         .iter()
-        .filter(|r| r.resource_type == "test.Child")
+        .filter(|r| r.resource_type() == "test.Child")
         .collect();
     assert_eq!(children.len(), 1);
     assert!(children[0].deposed.is_empty());
@@ -528,7 +528,7 @@ async fn review2_4283_unbound_create_first_delete_failure_preserves_old() {
     let child = state
         .resources()
         .iter()
-        .find(|row| row.resource_type == "test.Child")
+        .find(|row| row.resource_type() == "test.Child")
         .unwrap();
     assert_eq!(
         child.identifier().map(AppliedIdentifier::as_str),
@@ -553,16 +553,26 @@ async fn review2_4283_legacy_unbound_runtime_writeback_retires_old_address() {
     let mut child = state
         .resources()
         .iter()
-        .find(|row| row.resource_type == "test.Child")
+        .find(|row| row.resource_type() == "test.Child")
         .unwrap()
         .clone();
     state.remove_resource(
-        &child.provider,
-        &child.resource_type,
-        child.identity.as_str(),
+        child.provider(),
+        child.resource_type(),
+        child.identity().as_str(),
     );
-    child.identity =
-        carina_core::resource::ResourceIdentity::try_from("_options[0]".to_owned()).unwrap();
+    let target = carina_core::resource::ResolvedResourceId::with_provider_identity(
+        child.provider(),
+        child.resource_type(),
+        "_options[0]",
+        child.provider_instance().map(str::to_owned),
+    );
+    let moved: carina_core::effect::Effect = carina_core::effect::Effect::Move {
+        from: child.id(),
+        to: target,
+        origin: None,
+    };
+    child = child.moved(&moved.move_authority().unwrap());
     child.binding = Some(carina_core::resource::absolute_binding_address_for_test(
         "_options[0]",
     ));
@@ -575,14 +585,14 @@ async fn review2_4283_legacy_unbound_runtime_writeback_retires_old_address() {
     let children: Vec<_> = state
         .resources()
         .iter()
-        .filter(|row| row.resource_type == "test.Child")
+        .filter(|row| row.resource_type() == "test.Child")
         .collect();
     assert_eq!(
         children.len(),
         1,
         "successful replacement must retire its distinct legacy address: {children:?}"
     );
-    assert_ne!(children[0].identity.as_str(), "_options[0]");
+    assert_ne!(children[0].identity().as_str(), "_options[0]");
     assert!(plan(&fixture, &cloud).await.plan.effects().is_empty());
 }
 
@@ -716,10 +726,11 @@ async fn attribute_child_with_deposed_name(saved: bool) {
     let old = state
         .resources()
         .iter()
-        .find(|row| row.resource_type == "test.Child")
+        .find(|row| row.resource_type() == "test.Child")
         .unwrap()
         .clone();
-    let id = ResourceId::with_provider_identity("awscc", "test.Child", old.identity.clone(), None);
+    let id =
+        ResourceId::with_provider_identity("awscc", "test.Child", old.identity().clone(), None);
     let mut attributes = cloud.0.lock().unwrap().live["dns:_validation.example"].clone();
     attributes.insert("name".into(), string_value("current-B"));
     cloud
@@ -730,7 +741,7 @@ async fn attribute_child_with_deposed_name(saved: bool) {
         .insert("dns:current-B".into(), attributes.clone());
     let mut child = carina_state::ResourceState::from_provider_state(
         "test.Child",
-        old.identity.clone(),
+        old.identity().clone(),
         "awscc",
         &State::<NoPlaceholder>::existing(id, attributes).with_identifier("dns:current-B"),
     )
@@ -738,7 +749,8 @@ async fn attribute_child_with_deposed_name(saved: bool) {
     child.binding = old.binding.clone();
     child.set_stored_explicit_for_test(old.stored_explicit_for_test());
     child.dependency_bindings = old.dependency_bindings.clone();
-    child.directives = old.directives.clone();
+    child = child.with_provider_instance_for_test(old.provider_instance().map(str::to_owned));
+    child.update_directives(old.directives().clone());
     child
         .deposed
         .push(carina_state::DeposedInstance::from_persisted_json(
@@ -768,7 +780,7 @@ async fn attribute_child_with_deposed_name(saved: bool) {
     let child = state
         .resources()
         .iter()
-        .find(|row| row.resource_type == "test.Child")
+        .find(|row| row.resource_type() == "test.Child")
         .unwrap();
     let identifier = child.identifier().unwrap().as_str();
     assert_ne!(

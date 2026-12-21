@@ -38,6 +38,8 @@ pub use delete::{
     dispatch_delete,
 };
 pub use import::{ImportOutcome, execute_import};
+#[doc(hidden)]
+pub use input_discharge::PreparedRequest;
 pub use input_discharge::{DeletePermit, PreparedCreateWriteback, PreparedWrite};
 pub use parallel::classify_stalled_effects;
 pub use wait::StartMarker;
@@ -170,9 +172,12 @@ mod create_dispatch {
         impl std::future::Future<Output = Result<HostCreateOutcome, HostCreateFailure>> + 'a,
         crate::provider::CreateCallCancellationReceiver,
     ) {
-        let (attempt, cancellation) = crate::provider::CreateAttempt::new(permit.target().clone());
+        let (reporter, cancellation) = crate::provider::CreateCallCancellationReporter::channel();
         (
-            dispatch_create_with_attempt(provider, permit, attempt),
+            async move {
+                let attempt = crate::provider::CreateAttempt::from_permit(&permit, reporter);
+                dispatch_create_with_attempt(provider, permit, attempt).await
+            },
             cancellation,
         )
     }

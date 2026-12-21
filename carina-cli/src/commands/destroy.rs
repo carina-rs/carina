@@ -475,7 +475,7 @@ async fn run_destroy_locked_owned(
         lock,
         cancel,
         async |cancel, mid_run_writer| {
-    let state_blocks = validated_config.reconcile_for_destroy(&state_file);
+    let state_blocks = validated_config.reconcile_for_destroy(&state_file)?;
     let state_block_claims = &state_blocks.claims;
     let (ctx, parsed) = validated_config.context_and_resources();
 
@@ -1883,11 +1883,11 @@ fn build_destroy_delete_effects(
             ),
         };
         if let Some(stored) = stored {
+            row.update_directives(stored.directives().clone());
             row.deposed = stored.deposed;
-            row.directives = stored.directives;
             row.dependency_bindings = stored.dependency_bindings;
         }
-        row.directives.provider_instance = resource.id.provider_instance.clone();
+        row = row.with_provider_instance_for_test(resource.id.provider_instance.clone());
         row.binding = resource.binding.clone();
         source.upsert_resource(row).unwrap();
     }
@@ -3603,7 +3603,7 @@ mod tests {
         assert!(matches!(
             errors.as_slice(),
             [carina_core::plan::PlanError {
-                kind: carina_core::plan::PlanErrorKind::CreateOutcomeUnknown { .. },
+                kind: carina_core::plan::PlanErrorKind::CreateOutcomeUnknown(_),
                 ..
             }]
         ));
@@ -3628,8 +3628,9 @@ mod tests {
             ResolvedResourceId::with_provider_identity("mock", "test.Parent", "parent", None);
         let network_id =
             ResolvedResourceId::with_provider_identity("mock", "test.Network", "network", None);
-        child.directives.depends_on =
-            crate::test_support::persisted([parent_id.clone()]).to_persisted();
+        let mut directives = child.directives().clone();
+        directives.depends_on = crate::test_support::persisted([parent_id.clone()]).to_persisted();
+        child.update_directives(directives);
         child.dependency_bindings = crate::test_support::persisted([network_id.clone()]);
 
         let mut state_file = StateFile::new();
@@ -3703,7 +3704,11 @@ mod tests {
 
         let mut row = ResourceState::new("ec2.Vpc", "main", "awscc");
         row.binding = Some(absolute_binding("main"));
-        row.directives.set_prevent_destroy(true);
+        {
+            let mut directives = row.directives().clone();
+            directives.set_prevent_destroy(true);
+            row.update_directives(directives);
+        }
         let deposed_key = DeposedKey::new_unique();
         row.deposed.push(DeposedInstance::from_persisted_json(
             deposed_key.clone(),
