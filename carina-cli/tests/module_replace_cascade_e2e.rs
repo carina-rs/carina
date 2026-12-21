@@ -334,13 +334,21 @@ fn check_apply(checks: &mut Checks, scenario: &Scenario, label: &str) {
     for consumer in scenario.consumers.keys() {
         let delete_c = position("delete", consumer);
         let create_c = position("create", consumer);
-        let ordered = [create_r, delete_c, create_c, delete_r]
-            .into_iter()
-            .collect::<Option<Vec<_>>>()
-            .is_some_and(|order| order.windows(2).all(|pair| pair[0] < pair[1]));
+        let ordered = create_r
+            .zip(delete_c)
+            .zip(create_c.zip(delete_r))
+            .is_some_and(|((create_r, delete_c), (create_c, delete_r))| {
+                create_r < delete_c
+                    && delete_c < create_c
+                    && delete_c < delete_r
+                    // With a deferred read, the old consumer's deletion
+                    // releases upstream cleanup. The new consumer uses the
+                    // new upstream and can still be awaiting its intent write.
+                    && (scenario.read || create_c < delete_r)
+            });
         checks.check(
             if scenario.replacement { ordered } else { delete_c.is_none() && create_c.is_none() },
-            format!("{label}: expected create upstream, delete/create {consumer}, delete upstream (constant output keeps consumer):\n{operations}"),
+            format!("{label}: replacement must create upstream before replacing {consumer}, and delete the old consumer before upstream cleanup (constant output keeps consumer):\n{operations}"),
         );
         if scenario.read {
             let read = lines.iter().rposition(|line| *line == "read iam.Roles.q");

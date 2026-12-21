@@ -536,7 +536,8 @@ where
             request,
             &fixture_schemas(),
         );
-        let (create, cancellation) = dispatch_create_for_writeback(self, prepared);
+        let durable_intent = carina_core::executor::durable_create_for_test(prepared);
+        let (create, cancellation) = dispatch_create_for_writeback(self, durable_intent);
         Box::pin(async move {
             let _cancellation = cancellation;
             create.await

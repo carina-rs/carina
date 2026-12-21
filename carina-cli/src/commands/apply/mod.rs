@@ -2490,9 +2490,12 @@ async fn run_apply_locked_owned(
                 Arc::clone(&state_save_inputs),
             );
             let publisher = saver.publisher();
-            let checkpoint_sink = ExecutionCheckpointSink::new(move |snapshot| {
-                publisher.send_replace(Some(snapshot));
-            });
+            let checkpoint_sink = ExecutionCheckpointSink::with_durability(
+                move |snapshot| {
+                    publisher.send_replace(Some(snapshot));
+                },
+                saver.durability(),
+            );
             let outcome = execute_effects_with_observer(
                 plan.checked(),
                 &pre_resolve_compositions,
@@ -4036,9 +4039,9 @@ async fn run_apply_from_plan_locked_owned(
             let saver =
                 start_apply_state_saver(state_file, mid_run_writer, Arc::clone(&state_save_inputs));
             let publisher = saver.publisher();
-            let checkpoint_sink = ExecutionCheckpointSink::new(move |snapshot| {
+            let checkpoint_sink = ExecutionCheckpointSink::with_durability(move |snapshot| {
                 publisher.send_replace(Some(snapshot));
-            });
+            }, saver.durability());
             let outcome = execute_rehydrated_saved_plan(
                 &checked_plan_file,
                 plan_compositions,

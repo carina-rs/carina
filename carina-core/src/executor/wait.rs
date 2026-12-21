@@ -324,6 +324,7 @@ struct InterruptedRegistry<S> {
     abandoning: bool,
     effects: Vec<InterruptedEffect<S>>,
     create_cancellations: HashMap<usize, CreateCallCancellationReceiver>,
+    create_intents: HashMap<usize, ResourceId>,
     create_reports: Vec<CancelledCreateReport>,
     fail_safe_count: usize,
 }
@@ -334,6 +335,7 @@ impl<S> Default for InterruptedRegistry<S> {
             abandoning: false,
             effects: Vec::new(),
             create_cancellations: HashMap::new(),
+            create_intents: HashMap::new(),
             create_reports: Vec::new(),
             fail_safe_count: 0,
         }
@@ -351,12 +353,33 @@ impl<S> InterruptedRegistry<S> {
 
     fn retain_create_cancellation_report(&mut self, idx: usize) {
         let receiver = self.create_cancellations.remove(&idx);
+        let dispatched = receiver.is_some();
+        let id = self.create_intents.remove(&idx);
+        let previous_count = self.create_reports.len();
         self.retain_create_cancellation_reports(receiver);
+        // Only a create still awaiting its barrier is known to be unsent.
+        // A dispatched provider that reports nothing leaves the intent unknown.
+        if !dispatched
+            && self.create_reports.len() == previous_count
+            && let Some(id) = id
+        {
+            self.create_reports
+                .push(CancelledCreateReport::NotCreated(id));
+        }
     }
 
     fn retain_all_create_cancellation_reports(&mut self) {
-        let receivers = std::mem::take(&mut self.create_cancellations).into_values();
-        self.retain_create_cancellation_reports(receivers);
+        let mut indices = self
+            .create_cancellations
+            .keys()
+            .chain(self.create_intents.keys())
+            .copied()
+            .collect::<Vec<_>>();
+        indices.sort_unstable();
+        indices.dedup();
+        for idx in indices {
+            self.retain_create_cancellation_report(idx);
+        }
     }
 }
 
@@ -368,6 +391,13 @@ pub(super) struct InFlightStart<S> {
 }
 
 impl<S: Clone> InFlightStart<S> {
+    pub(super) fn track_create_intent(&mut self, id: ResourceId) {
+        self.interrupted
+            .lock()
+            .expect("interrupted effect registry poisoned")
+            .create_intents
+            .insert(self.idx, id);
+    }
     pub(super) fn emit_started<'a>(
         self,
         observer: &'a dyn ExecutionObserver<S>,
@@ -421,11 +451,12 @@ pub(super) fn started_effect_for_test<'a, S: Clone>(
 
 impl<S> StartedEffect<'_, S> {
     fn finish(&mut self) -> ProgressInfo {
-        self.interrupted
+        let mut registry = self
+            .interrupted
             .lock()
-            .expect("interrupted effect registry poisoned")
-            .create_cancellations
-            .remove(&self.idx);
+            .expect("interrupted effect registry poisoned");
+        registry.create_cancellations.remove(&self.idx);
+        registry.create_intents.remove(&self.idx);
         self.terminal_emitted = true;
         self.progress
     }

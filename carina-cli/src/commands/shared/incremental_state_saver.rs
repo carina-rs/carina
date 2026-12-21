@@ -1,6 +1,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use carina_core::executor::{CheckpointAcknowledger, CheckpointDurability, ExecutionResult};
 use carina_core::shutdown::{CleanupInterrupted, LoopStep, ShutdownToken};
 use carina_state::{BackendError, LockedStateWriter, StateBackend, StateFile};
 use tokio::sync::{oneshot, watch};
@@ -101,15 +102,20 @@ pub(crate) struct IncrementalStateSaver<S> {
     task: Option<JoinHandle<()>>,
     base_state: StateFile,
     latest_attempted_serial: Arc<AtomicU64>,
+    durability: CheckpointDurability,
 }
 
-impl<S: Send + Sync + 'static> IncrementalStateSaver<S> {
+impl<S: Send + Sync + 'static> IncrementalStateSaver<ExecutionResult<S>> {
     pub(crate) fn start(
         base_state: StateFile,
         writer: MidRunStateWriter,
-        build_state: impl Fn(StateFile, &S) -> Result<StateFile, AppError> + Send + Sync + 'static,
+        build_state: impl Fn(StateFile, &ExecutionResult<S>) -> Result<StateFile, AppError>
+        + Send
+        + Sync
+        + 'static,
     ) -> Self {
-        let (sender, mut receiver) = watch::channel::<Option<Arc<S>>>(None);
+        let (sender, mut receiver) = watch::channel::<Option<Arc<ExecutionResult<S>>>>(None);
+        let (acknowledger, durability) = CheckpointAcknowledger::channel();
         let (stop_tx, mut stop_rx) = oneshot::channel();
         let latest_attempted_serial = Arc::new(AtomicU64::new(base_state.serial));
         let task_serial = Arc::clone(&latest_attempted_serial);
@@ -130,9 +136,16 @@ impl<S: Send + Sync + 'static> IncrementalStateSaver<S> {
                 let Some(snapshot) = receiver.borrow_and_update().clone() else {
                     continue;
                 };
+                let generation = snapshot.checkpoint_generation();
                 let mut state = match build_state(task_base.clone(), snapshot.as_ref()) {
                     Ok(state) => state,
                     Err(error) => {
+                        acknowledger.failed(
+                            receiver
+                                .borrow()
+                                .as_ref()
+                                .map_or(generation, |snapshot| snapshot.checkpoint_generation()),
+                        );
                         if !warned_for_failure_streak {
                             log::warn!(
                                 "Incremental state checkpoint failed; retrying with the next snapshot: {error}"
@@ -146,9 +159,26 @@ impl<S: Send + Sync + 'static> IncrementalStateSaver<S> {
                 let previous_serial = task_serial.fetch_add(1, Ordering::SeqCst);
                 state.serial = previous_serial;
                 match writer.write_state(&mut state).await {
-                    Ok(()) => warned_for_failure_streak = false,
-                    Err(AppError::Backend(BackendError::LockNotHeld(_))) => break,
+                    Ok(()) => {
+                        acknowledger.durable(generation);
+                        warned_for_failure_streak = false;
+                    }
+                    Err(AppError::Backend(BackendError::LockNotHeld(_))) => {
+                        acknowledger.failed(
+                            receiver
+                                .borrow()
+                                .as_ref()
+                                .map_or(generation, |snapshot| snapshot.checkpoint_generation()),
+                        );
+                        break;
+                    }
                     Err(error) => {
+                        acknowledger.failed(
+                            receiver
+                                .borrow()
+                                .as_ref()
+                                .map_or(generation, |snapshot| snapshot.checkpoint_generation()),
+                        );
                         if !warned_for_failure_streak {
                             log::warn!(
                                 "Incremental state checkpoint failed; retrying with the next snapshot: {error}"
@@ -171,11 +201,16 @@ impl<S: Send + Sync + 'static> IncrementalStateSaver<S> {
             task: Some(task),
             base_state,
             latest_attempted_serial,
+            durability,
         }
     }
 
-    pub(crate) fn publisher(&self) -> watch::Sender<Option<Arc<S>>> {
+    pub(crate) fn publisher(&self) -> watch::Sender<Option<Arc<ExecutionResult<S>>>> {
         self.publisher.clone()
+    }
+
+    pub(crate) fn durability(&self) -> CheckpointDurability {
+        self.durability.clone()
     }
 
     pub(crate) async fn stop(mut self, shutdown: &ShutdownToken) -> FinalStateBase {
@@ -226,6 +261,7 @@ mod tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use async_trait::async_trait;
+    use carina_core::executor::{CheckpointGeneration, ExecutionCheckpointSink, ExecutionResult};
     use carina_core::shutdown::ShutdownToken;
     use carina_state::{BackendError, BackendResult, LockInfo, StateBackend, StateFile};
     use tokio::sync::{Notify, Semaphore};
@@ -243,6 +279,7 @@ mod tests {
         release_first: Semaphore,
         write_completed: Notify,
         lose_lock: AtomicBool,
+        fail_next_write: AtomicBool,
     }
 
     impl RecordingBackend {
@@ -256,6 +293,7 @@ mod tests {
                 release_first: Semaphore::new(0),
                 write_completed: Notify::new(),
                 lose_lock: AtomicBool::new(false),
+                fail_next_write: AtomicBool::new(false),
             }
         }
 
@@ -318,6 +356,10 @@ mod tests {
                     .expect("release semaphore")
                     .forget();
             }
+            if self.fail_next_write.swap(false, Ordering::SeqCst) {
+                self.write_completed.notify_one();
+                return Err(BackendError::LockNotFound("injected write failure".into()));
+            }
             self.writes
                 .lock()
                 .expect("writes lock")
@@ -372,27 +414,90 @@ mod tests {
         }
     }
 
-    fn start_saver(backend: Arc<RecordingBackend>) -> IncrementalStateSaver<u64> {
+    fn start_saver(backend: Arc<RecordingBackend>) -> IncrementalStateSaver<ExecutionResult> {
         IncrementalStateSaver::start(
             StateFile::new(),
             MidRunStateWriter::unlocked_for_test(backend),
-            |mut state, checkpoint| {
-                state.insert_export_json_for_test("checkpoint", serde_json::json!(checkpoint));
+            |mut state, checkpoint: &ExecutionResult| {
+                state.insert_export_json_for_test(
+                    "checkpoint",
+                    serde_json::json!(checkpoint.success_count),
+                );
                 Ok(state)
             },
         )
+    }
+
+    fn checkpoint_publisher(
+        saver: &IncrementalStateSaver<ExecutionResult>,
+    ) -> impl Fn(usize) + use<> {
+        let publisher = saver.publisher();
+        let sink = ExecutionCheckpointSink::with_durability(
+            move |snapshot| {
+                publisher.send_replace(Some(snapshot));
+            },
+            saver.durability(),
+        );
+        move |checkpoint| {
+            let mut result = ExecutionResult::empty();
+            result.success_count = checkpoint;
+            sink.publish(&result);
+        }
+    }
+
+    #[tokio::test]
+    async fn saver_acknowledges_the_execution_snapshot_it_wrote() {
+        let backend = Arc::new(RecordingBackend::slow_first());
+        let saver = IncrementalStateSaver::start(
+            StateFile::new(),
+            MidRunStateWriter::unlocked_for_test(backend.clone()),
+            |mut state, _: &ExecutionResult| {
+                state.insert_export_json_for_test("checkpoint", serde_json::json!(1));
+                Ok(state)
+            },
+        );
+        let durability = saver.durability();
+        let publisher = saver.publisher();
+        let (sent, mut snapshots) = tokio::sync::mpsc::unbounded_channel();
+        let sink = ExecutionCheckpointSink::with_durability(
+            move |snapshot| {
+                sent.send(snapshot.clone()).unwrap();
+                publisher.send_replace(Some(snapshot));
+            },
+            durability.clone(),
+        );
+        sink.publish(&ExecutionResult::empty());
+        let snapshot = snapshots.recv().await.unwrap();
+        backend.first_started.notified().await;
+        assert_eq!(
+            durability.status_for_test().0,
+            CheckpointGeneration::default()
+        );
+        backend.release_first.add_permits(1);
+        backend.write_completed.notified().await;
+        assert_eq!(
+            durability.status_for_test().0,
+            snapshot.checkpoint_generation(),
+            "every saver must acknowledge the generation of the snapshot it wrote"
+        );
+        saver.stop(&ShutdownToken::running()).await;
     }
 
     #[tokio::test]
     async fn slow_write_coalesces_queued_snapshots_to_the_newest() {
         let backend = Arc::new(RecordingBackend::slow_first());
         let saver = start_saver(backend.clone());
-        let publisher = saver.publisher();
+        let publisher = checkpoint_publisher(&saver);
+        let durability = saver.durability();
 
-        publisher.send_replace(Some(Arc::new(1)));
+        publisher(1);
         backend.first_started.notified().await;
-        publisher.send_replace(Some(Arc::new(2)));
-        publisher.send_replace(Some(Arc::new(3)));
+        assert_eq!(
+            durability.status_for_test().0,
+            CheckpointGeneration::default()
+        );
+        publisher(2);
+        publisher(3);
         backend.release_first.add_permits(1);
         while backend.writes().len() < 2 {
             backend.write_completed.notified().await;
@@ -401,14 +506,18 @@ mod tests {
         let _final_base = saver.stop(&ShutdownToken::running()).await;
         assert_eq!(backend.writes(), [1, 3]);
         assert_eq!(backend.serials(), [1, 2]);
+        assert_eq!(
+            durability.status_for_test().0,
+            CheckpointGeneration::for_test(3)
+        );
     }
 
     #[tokio::test]
     async fn stopping_saver_before_final_write_makes_final_write_last() {
         let backend = Arc::new(RecordingBackend::immediate());
         let saver = start_saver(backend.clone());
-        let publisher = saver.publisher();
-        publisher.send_replace(Some(Arc::new(1)));
+        let publisher = checkpoint_publisher(&saver);
+        publisher(1);
         backend.write_completed.notified().await;
 
         let final_base = saver.stop(&ShutdownToken::running()).await;
@@ -431,7 +540,8 @@ mod tests {
     async fn cleanup_stop_aborts_an_in_flight_checkpoint_before_final_write() {
         let backend = Arc::new(RecordingBackend::slow_first());
         let saver = start_saver(backend.clone());
-        saver.publisher().send_replace(Some(Arc::new(1)));
+        let publisher = checkpoint_publisher(&saver);
+        publisher(1);
         backend.first_started.notified().await;
         let (trigger, shutdown) = carina_core::shutdown::testing::shutdown_channel();
         trigger.prioritize_cleanup();
@@ -459,7 +569,8 @@ mod tests {
     async fn normal_stop_escalates_to_cleanup_while_a_checkpoint_is_hung() {
         let backend = Arc::new(RecordingBackend::slow_first());
         let saver = start_saver(backend.clone());
-        saver.publisher().send_replace(Some(Arc::new(1)));
+        let publisher = checkpoint_publisher(&saver);
+        publisher(1);
         backend.first_started.notified().await;
         let (trigger, shutdown) = carina_core::shutdown::testing::shutdown_channel();
 
@@ -487,13 +598,129 @@ mod tests {
         let backend = Arc::new(RecordingBackend::immediate());
         backend.lose_lock.store(true, Ordering::SeqCst);
         let saver = start_saver(backend.clone());
-        let publisher = saver.publisher();
-        publisher.send_replace(Some(Arc::new(1)));
+        let durability = saver.durability();
+        let publisher = checkpoint_publisher(&saver);
+        publisher(1);
         backend.write_completed.notified().await;
-        publisher.send_replace(Some(Arc::new(2)));
+        publisher(2);
 
         let _final_base = saver.stop(&ShutdownToken::running()).await;
         assert_eq!(backend.attempts.load(Ordering::SeqCst), 1);
         assert!(backend.writes().is_empty());
+        assert_eq!(
+            durability.status_for_test(),
+            (
+                CheckpointGeneration::default(),
+                CheckpointGeneration::for_test(1),
+                true
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn create_intent_failed_write_marks_every_queued_generation_and_keeps_failure_after_success()
+     {
+        let backend = Arc::new(RecordingBackend::slow_first());
+        backend.fail_next_write.store(true, Ordering::SeqCst);
+        let saver = start_saver(backend.clone());
+        let durability = saver.durability();
+        let publisher = checkpoint_publisher(&saver);
+        publisher(1);
+        backend.first_started.notified().await;
+        publisher(2);
+        backend.release_first.add_permits(1);
+        while backend.writes().is_empty() {
+            backend.write_completed.notified().await;
+        }
+        assert_eq!(backend.writes(), [2]);
+        assert_eq!(
+            durability.status_for_test(),
+            (
+                CheckpointGeneration::for_test(2),
+                CheckpointGeneration::for_test(2),
+                false
+            )
+        );
+        publisher(3);
+        while backend.writes().len() < 2 {
+            backend.write_completed.notified().await;
+        }
+        assert_eq!(
+            durability.status_for_test(),
+            (
+                CheckpointGeneration::for_test(3),
+                CheckpointGeneration::for_test(2),
+                false
+            )
+        );
+        saver.stop(&ShutdownToken::running()).await;
+    }
+
+    #[tokio::test]
+    async fn create_intent_build_failure_is_acknowledged_without_backend_write() {
+        let backend = Arc::new(RecordingBackend::immediate());
+        let build_failed = Arc::new(Notify::new());
+        let build_notify = build_failed.clone();
+        let saver = IncrementalStateSaver::start(
+            StateFile::new(),
+            MidRunStateWriter::unlocked_for_test(backend.clone()),
+            move |_, _: &ExecutionResult| {
+                build_notify.notify_one();
+                Err(crate::error::AppError::Backend(BackendError::LockNotFound(
+                    "injected build failure".into(),
+                )))
+            },
+        );
+        let durability = saver.durability();
+        let publisher = checkpoint_publisher(&saver);
+        publisher(1);
+        build_failed.notified().await;
+        assert_eq!(
+            durability.status_for_test(),
+            (
+                CheckpointGeneration::default(),
+                CheckpointGeneration::for_test(1),
+                false
+            )
+        );
+        assert_eq!(backend.attempts.load(Ordering::SeqCst), 0);
+        saver.stop(&ShutdownToken::running()).await;
+    }
+
+    #[tokio::test]
+    async fn create_intent_locked_writer_acknowledges_only_completed_writes() {
+        let backend = Arc::new(RecordingBackend::slow_first());
+        let lock = backend
+            .acquire_lock("apply", carina_core::shutdown::testing::cleanup_section())
+            .await
+            .unwrap();
+        let heartbeat = carina_state::LockHeartbeat::start(backend.clone(), lock, || {});
+        let saver = IncrementalStateSaver::start(
+            StateFile::new(),
+            MidRunStateWriter::locked(heartbeat.writer()),
+            |mut state, checkpoint: &ExecutionResult| {
+                state.insert_export_json_for_test(
+                    "checkpoint",
+                    serde_json::json!(checkpoint.success_count),
+                );
+                Ok(state)
+            },
+        );
+        let durability = saver.durability();
+        let publisher = checkpoint_publisher(&saver);
+        publisher(1);
+        backend.first_started.notified().await;
+        assert_eq!(
+            durability.status_for_test().0,
+            CheckpointGeneration::default()
+        );
+        backend.release_first.add_permits(1);
+        backend.write_completed.notified().await;
+        assert_eq!(
+            durability.status_for_test().0,
+            CheckpointGeneration::for_test(1)
+        );
+        saver.stop(&ShutdownToken::running()).await;
+        heartbeat.stop().await.unwrap();
     }
 }

@@ -12,6 +12,14 @@
 //! - `replace`: Shared update patch helpers
 
 pub(crate) mod basic;
+mod create_intent;
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub use create_intent::durable_create_for_test;
+pub use create_intent::{
+    CheckpointAcknowledger, CheckpointDurability, CheckpointGeneration, CreateIntentError,
+    DurableCreate,
+};
 mod deferred_dispatch;
 mod delete;
 mod import;
@@ -167,15 +175,17 @@ mod create_dispatch {
     /// Dispatch a permitted create with its cancellation receiver and raw host outcome.
     pub fn dispatch_create<'a, P: HostProvider + ?Sized>(
         provider: &'a P,
-        permit: crate::replacement::CreatePermit,
+        durable: super::DurableCreate,
     ) -> (
         impl std::future::Future<Output = Result<HostCreateOutcome, HostCreateFailure>> + 'a,
         crate::provider::CreateCallCancellationReceiver,
     ) {
+        let (permit, unknown) = durable.into_parts();
         let (reporter, cancellation) = crate::provider::CreateCallCancellationReporter::channel();
         (
             async move {
-                let attempt = crate::provider::CreateAttempt::from_permit(&permit, reporter);
+                let attempt =
+                    crate::provider::CreateAttempt::from_recorded_create(unknown, reporter);
                 dispatch_create_with_attempt(provider, permit, attempt).await
             },
             cancellation,
@@ -201,16 +211,17 @@ pub struct CreateWriteback {
 
 /// Dispatch a prepared create and retain its desired values for every writeback result.
 ///
-/// Core mints the initial-attempt witness and cancellation receiver during
-/// dispatch. The supervising caller must retain the receiver until the returned
+/// The core barrier returns the recorded request and its receipt as one value. Dispatch builds
+/// the attempt from that receipt and creates a cancellation receiver.
+/// The supervising caller must retain the receiver until the returned
 /// future settles. Executor-owned abandonment paths drain it before saving
 /// the cancellation classification.
 /// A caller cannot replace the admitted request, even at the same identity:
 ///
 /// ```compile_fail,E0061
-/// use carina_core::{executor::dispatch_create_for_writeback, provider::{CreateRequest, HostProvider}, replacement::CreatePermit};
-/// fn create_dispatch_rejects_a_permit_for_another_target(provider: &dyn HostProvider, permit: CreatePermit, other: CreateRequest) {
-///     let _ = dispatch_create_for_writeback(provider, permit, other);
+/// use carina_core::{executor::{dispatch_create_for_writeback, DurableCreate}, provider::{CreateRequest, HostProvider}};
+/// fn create_dispatch_rejects_another_request(provider: &dyn HostProvider, durable: DurableCreate, other: CreateRequest) {
+///     let _ = dispatch_create_for_writeback(provider, durable, other);
 /// }
 /// ```
 ///
@@ -254,13 +265,13 @@ pub struct CreateWriteback {
 /// ```
 pub fn dispatch_create_for_writeback<'a, P: HostProvider + ?Sized>(
     provider: &'a P,
-    permit: crate::replacement::CreatePermit,
+    durable: DurableCreate,
 ) -> (
     impl std::future::Future<Output = Result<CreateWriteback, HostCreateFailure>> + 'a,
     crate::provider::CreateCallCancellationReceiver,
 ) {
-    let request = AcceptedRequest::from_prepared_create(permit.prepared_write());
-    let (create, cancellation) = dispatch_create(provider, permit);
+    let request = AcceptedRequest::from_prepared_create(durable.prepared_write());
+    let (create, cancellation) = dispatch_create(provider, durable);
     (
         async move {
             create.await.map(|outcome| {
@@ -979,13 +990,35 @@ pub async fn read_data_source_with_retry_observed(
 #[derive(Clone)]
 pub struct ExecutionCheckpointSink<S = ModuleSource> {
     publish: Arc<dyn Fn(Arc<ExecutionResult<S>>) + Send + Sync>,
+    generation: Arc<std::sync::atomic::AtomicU64>,
+    durability: CheckpointDurability,
 }
 
 impl<S: Clone> ExecutionCheckpointSink<S> {
-    pub fn new(publish: impl Fn(Arc<ExecutionResult<S>>) + Send + Sync + 'static) -> Self {
+    pub fn with_durability(
+        publish: impl Fn(Arc<ExecutionResult<S>>) + Send + Sync + 'static,
+        durability: CheckpointDurability,
+    ) -> Self {
         Self {
             publish: Arc::new(publish),
+            generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            durability,
         }
+    }
+
+    /// Tests that do not persist state explicitly simulate successful writes.
+    #[cfg(any(test, feature = "test-utils"))]
+    #[doc(hidden)]
+    pub fn new(publish: impl Fn(Arc<ExecutionResult<S>>) + Send + Sync + 'static) -> Self {
+        let (acknowledger, durability) = CheckpointAcknowledger::channel();
+        Self::with_durability(
+            move |snapshot| {
+                let generation = snapshot.checkpoint_generation();
+                publish(snapshot);
+                acknowledger.durable(generation);
+            },
+            durability,
+        )
     }
 
     /// Explicit sink for callers that do not persist executor results.
@@ -999,11 +1032,14 @@ impl<S: Clone> ExecutionCheckpointSink<S> {
     }
 
     pub fn publish(&self, result: &ExecutionResult<S>) {
-        (self.publish)(Arc::new(result.clone()));
+        self.publish_owned(result.clone());
     }
 
-    fn publish_owned(&self, result: ExecutionResult<S>) {
+    fn publish_owned(&self, mut result: ExecutionResult<S>) -> CheckpointGeneration {
+        result.checkpoint_generation = CheckpointGeneration::next(&self.generation);
+        let generation = result.checkpoint_generation;
         (self.publish)(Arc::new(result));
+        generation
     }
 }
 
@@ -1665,6 +1701,7 @@ impl FailureSink {
 /// Result of executing a plan's effects.
 #[derive(Clone)]
 pub struct ExecutionResult<S = ModuleSource> {
+    checkpoint_generation: CheckpointGeneration,
     pub success_count: usize,
     failures: FailureSink,
     pub partial_count: usize,
@@ -1686,6 +1723,7 @@ pub struct ExecutionResult<S = ModuleSource> {
 impl<S> ExecutionResult<S> {
     pub fn empty() -> Self {
         Self {
+            checkpoint_generation: CheckpointGeneration::default(),
             success_count: 0,
             failures: FailureSink::default(),
             partial_count: 0,
@@ -1706,6 +1744,10 @@ impl<S> ExecutionResult<S> {
 
     pub fn failure_count(&self) -> usize {
         self.failures().len()
+    }
+
+    pub fn checkpoint_generation(&self) -> CheckpointGeneration {
+        self.checkpoint_generation
     }
 
     pub fn failures(&self) -> &[EffectFailure] {
@@ -1766,6 +1808,7 @@ impl<S> ExecutionResultFields<S> {
             failed_refreshes,
         } = self;
         ExecutionResult {
+            checkpoint_generation: CheckpointGeneration::default(),
             success_count,
             failures,
             partial_count,
@@ -1790,6 +1833,7 @@ impl<S> ExecutionResultFields<S> {
 pub(super) struct ExecutionAccumulator<S = ModuleSource> {
     fields: ExecutionResultFields<S>,
     applied_states: std::collections::HashMap<ResourceId, Applied>,
+    pending_create_intents: HashMap<ResourceId, create_intent::PendingCreateIntent>,
     wait_identifiers: wait::SharedWaitIdentifiers,
     dirty: bool,
 }
@@ -1797,6 +1841,7 @@ pub(super) struct ExecutionAccumulator<S = ModuleSource> {
 impl<S: Clone> ExecutionAccumulator<S> {
     pub(super) fn new(result: ExecutionResult<S>) -> (Self, wait::SharedWaitIdentifiers) {
         let ExecutionResult {
+            checkpoint_generation: _,
             success_count,
             failures,
             partial_count,
@@ -1836,6 +1881,7 @@ impl<S: Clone> ExecutionAccumulator<S> {
                 failed_refreshes,
             },
             applied_states,
+            pending_create_intents: HashMap::new(),
             wait_identifiers: wait_identifiers.clone(),
             dirty: false,
         };
@@ -1869,6 +1915,7 @@ impl<S: Clone> ExecutionAccumulator<S> {
     }
 
     pub(super) fn insert_published(&mut self, id: ResourceId, applied: Applied, state: &State) {
+        self.pending_create_intents.remove(&id);
         match &applied {
             Applied::Complete {
                 state: _,
@@ -1899,8 +1946,16 @@ impl<S: Clone> ExecutionAccumulator<S> {
     }
 
     pub(super) fn insert_unpublished(&mut self, id: ResourceId, applied: Applied) {
+        self.pending_create_intents.remove(&id);
         self.applied_states.insert(id, applied);
         self.dirty = true;
+    }
+
+    fn insert_create_intent(&mut self, intent: create_intent::PendingCreateIntent) {
+        let unknown = intent.unknown().clone();
+        let id = unknown.id().clone();
+        self.insert_unpublished(id.clone(), Applied::CreateOutcomeUnknown(unknown));
+        self.pending_create_intents.insert(id, intent);
     }
 
     pub(super) fn mark_dirty(&mut self) {
@@ -1914,7 +1969,13 @@ impl<S: Clone> ExecutionAccumulator<S> {
         // ponytail: this still clones the full cumulative result once per
         // executor iteration; use delta checkpoints if very large plans make
         // that remaining ceiling material.
-        sink.publish_owned(self.fields.clone().into_result(self.applied_states.clone()));
+        let generation =
+            sink.publish_owned(self.fields.clone().into_result(self.applied_states.clone()));
+        // Only this publication contains these intents. An unrelated sink
+        // publication cannot supply their barriers with a generation.
+        for intent in std::mem::take(&mut self.pending_create_intents).into_values() {
+            intent.published(generation);
+        }
     }
 
     pub(super) fn finish(mut self, sink: &ExecutionCheckpointSink<S>) -> ExecutionResult<S> {

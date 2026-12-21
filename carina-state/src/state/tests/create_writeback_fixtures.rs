@@ -178,7 +178,8 @@ pub(super) fn create_attempt_for_test(id: ResourceId) -> CreateAttempt {
     );
     let prepared = carina_core::replacement::create_permit_for_test(request);
     let boundary = crate::provider_text_fixtures::boundary(Box::new(provider));
-    let (create, _cancellation) = carina_core::executor::dispatch_create(&boundary, prepared);
+    let durable_intent = carina_core::executor::durable_create_for_test(prepared);
+    let (create, _cancellation) = carina_core::executor::dispatch_create(&boundary, durable_intent);
     let mut create = std::pin::pin!(create);
     assert!(
         create
@@ -209,7 +210,8 @@ pub(super) fn dispatched_create_failure_for_test<S, D>(
     .into_boundary();
     let request = request_for_resource(resource, schema);
     let permit = carina_core::replacement::create_permit_for_test(request);
-    let (create, _cancellation) = carina_core::executor::dispatch_create(&boundary, permit);
+    let durable_intent = carina_core::executor::durable_create_for_test(permit);
+    let (create, _cancellation) = carina_core::executor::dispatch_create(&boundary, durable_intent);
     let Err(failure) = ready_for_test(create) else {
         panic!("fixture must return a classified create failure")
     };

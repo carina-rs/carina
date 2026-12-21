@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use async_trait::async_trait;
 use carina_core::shutdown::ShutdownToken;
@@ -14,7 +14,7 @@ use tempfile::TempDir;
 /// the lock after the test confirms its provider call is blocked.
 pub(crate) struct LockLossBackend {
     inner: Arc<dyn StateBackend>,
-    fail_renewal: tokio::sync::Notify,
+    lose_lock: AtomicBool,
     renewal_failed: tokio::sync::Notify,
     locked_writes: AtomicUsize,
     releases: AtomicUsize,
@@ -24,7 +24,7 @@ impl LockLossBackend {
     fn new(inner: Arc<dyn StateBackend>) -> Self {
         Self {
             inner,
-            fail_renewal: tokio::sync::Notify::new(),
+            lose_lock: AtomicBool::new(false),
             renewal_failed: tokio::sync::Notify::new(),
             locked_writes: AtomicUsize::new(0),
             releases: AtomicUsize::new(0),
@@ -32,7 +32,7 @@ impl LockLossBackend {
     }
 
     pub(crate) fn provider_is_blocked(&self) {
-        self.fail_renewal.notify_one();
+        self.lose_lock.store(true, Ordering::SeqCst);
     }
 
     pub(crate) async fn wait_for_renewal_failure(&self) {
@@ -91,9 +91,13 @@ impl StateBackend for LockLossBackend {
 
     async fn renew_lock(
         &self,
-        _lock: &carina_state::HeldLock,
+        lock: &carina_state::HeldLock,
     ) -> BackendResult<carina_state::HeldLock> {
-        self.fail_renewal.notified().await;
+        // Renew promptly until the provider starts: an intent write also
+        // needs the heartbeat's lock slot before the provider can be called.
+        if !self.lose_lock.load(Ordering::SeqCst) {
+            return Ok(lock.renewed_for_test());
+        }
         self.renewal_failed.notify_one();
         Err(BackendError::LockNotHeld(
             "test heartbeat lock was replaced".to_string(),
@@ -103,22 +107,27 @@ impl StateBackend for LockLossBackend {
     async fn write_state_locked(
         &self,
         state: &StateFile,
-        lock: &carina_state::HeldLock,
+        _lock: &carina_state::HeldLock,
     ) -> BackendResult<()> {
         self.locked_writes.fetch_add(1, Ordering::SeqCst);
-        self.inner.write_state_locked(state, lock).await
+        if self.lose_lock.load(Ordering::SeqCst) {
+            return Err(BackendError::LockNotHeld(
+                "test heartbeat lock was replaced".into(),
+            ));
+        }
+        // This backend owns a simulated lease, rather than a local lock file.
+        self.inner
+            .write_state(state, &carina_core::shutdown::testing::cleanup_section())
+            .await
     }
 
     async fn write_state_locked_for_cleanup(
         &self,
         state: &StateFile,
         lock: &carina_state::HeldLock,
-        permit: &carina_state::CleanupPermit<'_>,
+        _permit: &carina_state::CleanupPermit<'_>,
     ) -> BackendResult<()> {
-        self.locked_writes.fetch_add(1, Ordering::SeqCst);
-        self.inner
-            .write_state_locked_for_cleanup(state, lock, permit)
-            .await
+        self.write_state_locked(state, lock).await
     }
 
     async fn force_unlock(&self, lock_id: &str) -> BackendResult<()> {

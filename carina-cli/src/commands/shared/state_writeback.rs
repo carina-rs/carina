@@ -1093,6 +1093,7 @@ struct PlannedRemoveDeposed {
 
 enum ReplacementOutcome {
     CurrentRowOnly,
+    KeepOldCurrentAfterCreateEnded(ResolvedResourceId),
     CurrentRowRetireOldAddress(ResolvedResourceId),
     CreateAppliedDeposeOld(PlannedDepose),
     DeleteSucceededCreateAbsent(ResolvedResourceId),
@@ -1102,7 +1103,7 @@ enum ReplacementOutcome {
 
 enum ReplacementCreateResult<'upsert, 'resource, S = ModuleSource> {
     Upsert(&'upsert PlannedUpsert<'resource, S>),
-    Ended,
+    Ended(ResolvedResourceId),
     Absent,
 }
 
@@ -1220,6 +1221,10 @@ impl<'a, S> WritebackPlan<'a, S> {
     ) -> Result<(), WritebackConflict> {
         match outcome {
             ReplacementOutcome::CurrentRowOnly | ReplacementOutcome::KeepOld => Ok(()),
+            ReplacementOutcome::KeepOldCurrentAfterCreateEnded(id) => {
+                self.clear_currents.remove(&id);
+                Ok(())
+            }
             ReplacementOutcome::CurrentRowRetireOldAddress(id) => self.add_cleanup(id),
             ReplacementOutcome::CreateAppliedDeposeOld(depose) => {
                 self.deposes.push(depose);
@@ -1316,7 +1321,43 @@ fn classify_replacement_outcome<S>(
     }
     let create_upsert = match create_result {
         ReplacementCreateResult::Upsert(upsert) => Some(upsert),
-        ReplacementCreateResult::Ended => return Ok(ReplacementOutcome::CurrentRowOnly),
+        ReplacementCreateResult::Ended(target) => {
+            // A fresh intent temporarily displaces the old current. If the
+            // create made no resource and teardown never succeeded, the base
+            // row still owns that old object. Clear only the new create slot,
+            // never the surviving old current. An already in-flight base has
+            // no applied current to preserve; its deposed generations remain.
+            let old_is_current = moved_origins
+                .find_persisted_row(state_file, delete.id.as_inner())
+                .and_then(ResourceState::identifier)
+                .is_some_and(|identifier| identifier.as_str() == delete.identifier);
+            let old_address = StateBlockAddress::new(
+                delete.id.provider.clone(),
+                delete.id.resource_type.clone(),
+                delete.id.identity().clone(),
+            );
+            let old_was_deleted = delete_succeeded(
+                successfully_deleted,
+                delete.id,
+                delete.generation,
+                delete.identifier,
+            );
+            if old_was_deleted && !old_address.matches_resource_id(target.as_inner()) {
+                return Ok(ReplacementOutcome::DeleteSucceededCreateAbsent(
+                    delete.id.clone(),
+                ));
+            }
+            return Ok(
+                if old_is_current
+                    && old_address.matches_resource_id(target.as_inner())
+                    && !old_was_deleted
+                {
+                    ReplacementOutcome::KeepOldCurrentAfterCreateEnded(target)
+                } else {
+                    ReplacementOutcome::CurrentRowOnly
+                },
+            );
+        }
         ReplacementCreateResult::Absent => None,
     };
     let create_result = create_upsert.filter(|upsert| upsert.source.is_create_result());
@@ -1393,7 +1434,9 @@ fn replacement_create_result<'upsert, 'resource, S>(
         return ReplacementCreateResult::Upsert(upsert);
     }
     match applied_states.get(id) {
-        Some(Applied::CreateEnded) => ReplacementCreateResult::Ended,
+        Some(Applied::CreateEnded) => {
+            ReplacementCreateResult::Ended(ResolvedResourceId::new(id.clone()))
+        }
         Some(
             Applied::Complete { .. }
             | Applied::Observed(_)

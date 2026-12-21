@@ -20,13 +20,14 @@ use futures::stream::{FuturesUnordered, StreamExt};
 #[cfg(test)]
 use carina_core::config_loader::load_configuration_with_config;
 use carina_core::data_source_value::DataSourceValues;
-use carina_core::effect::Effect;
 #[cfg(test)]
 use carina_core::effect::EffectGeneration;
+use carina_core::effect::{DeletedInstanceKey, Effect};
 use carina_core::executor::{
     DeleteRelease, DeleteScheduleError, DeleteScheduler, EffectFailure, EffectFailureKind,
-    ExecutionEvent, ExecutionObserver, FailureEventContext, FailureReport, FailureSink,
-    ProgressInfo, classify_stalled_effects as classify_destroy_stall,
+    ExecutionCheckpointSink, ExecutionEvent, ExecutionObserver, ExecutionResult,
+    FailureEventContext, FailureReport, FailureSink, ProgressInfo,
+    classify_stalled_effects as classify_destroy_stall,
 };
 use carina_core::plan::Plan;
 #[cfg(test)]
@@ -404,24 +405,36 @@ fn destroy_execution_error(
 
 struct DestroyedInstances {
     instances: Vec<DestroyedInstance>,
-    publisher: tokio::sync::watch::Sender<Option<Arc<Vec<DestroyedInstance>>>>,
+    checkpoint: ExecutionResult,
+    sink: ExecutionCheckpointSink,
 }
 
 impl DestroyedInstances {
-    fn new(publisher: tokio::sync::watch::Sender<Option<Arc<Vec<DestroyedInstance>>>>) -> Self {
+    fn new(sink: ExecutionCheckpointSink) -> Self {
         Self {
             instances: Vec::new(),
-            publisher,
+            checkpoint: ExecutionResult::empty(),
+            sink,
         }
     }
 
-    fn record(&mut self, destroyed: DestroyedInstance) {
+    fn record(
+        &mut self,
+        destroyed: DestroyedInstance,
+        identifier: &carina_core::provider::AppliedIdentifier,
+    ) {
+        self.checkpoint
+            .successfully_deleted
+            .insert(DeletedInstanceKey::new(
+                destroyed.id.clone().into_inner(),
+                destroyed.generation.clone(),
+                identifier.to_string(),
+            ));
         self.instances.push(destroyed);
-        // ponytail: this clones the cumulative destroyed-instance list once
+        // ponytail: this clones the cumulative execution result once
         // per completion; use delta checkpoints if very large plans make that
         // remaining ceiling material.
-        self.publisher
-            .send_replace(Some(Arc::new(self.instances.clone())));
+        self.sink.publish(&self.checkpoint);
     }
 
     fn into_instances(self) -> Vec<DestroyedInstance> {
@@ -1079,16 +1092,27 @@ validated_config.provider_plan())
     let saver = IncrementalStateSaver::start(
         state_file.into_file().unwrap_or_default(),
         mid_run_writer,
-        |mut state, checkpoint: &Vec<DestroyedInstance>| {
+        |mut state, checkpoint: &ExecutionResult| {
+            let destroyed: Vec<_> = checkpoint.successfully_deleted.iter().map(|instance| DestroyedInstance {
+                id: ResolvedResourceId::new(instance.id().clone()),
+                generation: instance.generation().clone(),
+            }).collect();
             apply_destroy_to_state(
                 &mut state,
-                checkpoint,
+                &destroyed,
                 DestroyStateWrite::Checkpoint,
             );
             Ok(state)
         },
     );
-    let mut destroyed_instances = DestroyedInstances::new(saver.publisher());
+    let publisher = saver.publisher();
+    let sink = ExecutionCheckpointSink::with_durability(
+        move |snapshot| {
+            publisher.send_replace(Some(snapshot));
+        },
+        saver.durability(),
+    );
+    let mut destroyed_instances = DestroyedInstances::new(sink);
     let mut cancelled = false;
 
     let destroy_total = delete_effects.len();
@@ -1349,7 +1373,10 @@ validated_config.provider_plan())
                     id: resource_id,
                     generation,
                 };
-                destroyed_instances.record(destroyed);
+                let Effect::Delete { identifier, .. } = effect else {
+                    unreachable!("destroy dispatch only contains delete effects");
+                };
+                destroyed_instances.record(destroyed, identifier);
             }
             Err(e) => {
                 let retries = active_retries.remove(&finished_idx).map_or(0, |retry| retry.attempts);
@@ -2559,17 +2586,39 @@ mod tests {
             generation: EffectGeneration::Current,
         };
         let (publisher, receiver) = tokio::sync::watch::channel(None);
-        let mut completed = DestroyedInstances::new(publisher);
+        let sink = ExecutionCheckpointSink::new(move |snapshot| {
+            publisher.send_replace(Some(snapshot));
+        });
+        let mut completed = DestroyedInstances::new(sink);
 
-        completed.record(first.clone());
+        completed.record(
+            first.clone(),
+            &carina_core::provider::AppliedIdentifier::new("first-id").unwrap(),
+        );
         let checkpoint = receiver
             .borrow()
             .clone()
             .expect("recording a destroy must publish its checkpoint");
-        completed.record(second.clone());
+        completed.record(
+            second.clone(),
+            &carina_core::provider::AppliedIdentifier::new("second-id").unwrap(),
+        );
 
-        assert_eq!(checkpoint.len(), 1);
-        assert_eq!(checkpoint[0].id, first.id);
+        assert_eq!(
+            checkpoint.successfully_deleted,
+            HashSet::from([DeletedInstanceKey::current(
+                first.id.clone().into_inner(),
+                "first-id"
+            )])
+        );
+        assert!(
+            checkpoint.checkpoint_generation()
+                > carina_core::executor::CheckpointGeneration::default()
+        );
+        assert!(
+            receiver.borrow().as_ref().unwrap().checkpoint_generation()
+                > checkpoint.checkpoint_generation()
+        );
 
         let final_instances = completed.into_instances();
         assert_eq!(final_instances.len(), 2);

@@ -685,21 +685,25 @@ fn check_consumer_replacement_order(checks: &mut Checks, scenario: &Scenario, la
         let read = lines
             .iter()
             .rposition(|line| *line == format!("read iam.Roles.{identity}"));
-        let mut order = Vec::new();
-        if scenario.case.has_new_upstream() {
-            order.push(
-                lines
-                    .iter()
-                    .position(|line| *line == "create test.resource.n"),
-            );
-        }
-        order.extend([create_r, read, delete_c, create_c, delete_r]);
+        let create_n = lines
+            .iter()
+            .position(|line| *line == "create test.resource.n");
+        let order = [create_r, read, delete_c];
+        // The independent upstream creates may dispatch in either order;
+        // the deferred read must follow both.
+        // Once the old consumer is deleted, upstream cleanup and the new
+        // consumer's create have no dependency on each other. Its durability
+        // barrier can let cleanup finish before that create is sent.
         checks.check(
             order
                 .into_iter()
                 .collect::<Option<Vec<_>>>()
-                .is_some_and(|order| order.windows(2).all(|pair| pair[0] < pair[1])),
-            format!("{label}: expected {}create r, LAST read {identity}, delete c, create c, delete r:\n{operations}", if scenario.case.has_new_upstream() { "create n, " } else { "" }),
+                .is_some_and(|order| order.windows(2).all(|pair| pair[0] < pair[1]))
+                && (!scenario.case.has_new_upstream()
+                    || create_n.zip(read).is_some_and(|(create, read)| create < read))
+                && delete_c.zip(create_c).is_some_and(|(delete, create)| delete < create)
+                && delete_c.zip(delete_r).is_some_and(|(consumer, upstream)| consumer < upstream),
+            format!("{label}: expected create r{} before LAST read {identity}, delete c, then create c and delete r:\n{operations}", if scenario.case.has_new_upstream() { " and create n" } else { "" }),
         );
     }
 }

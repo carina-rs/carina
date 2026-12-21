@@ -986,6 +986,7 @@ pub(super) struct BasicEffectCtx<'a, S> {
 /// enter the execution path; construction and discharge happen in preparation.
 pub(super) enum PreparedBasicRequest {
     Create(super::PreparedWrite<CreateRequest>),
+    CreateIntent(Box<super::create_intent::CreateIntentBarrier>),
     Resume(super::PreparedWrite<CreateRequest>),
     Update(super::PreparedWrite<UpdateRequest>),
     Delete(super::DeletePermit),
@@ -995,6 +996,7 @@ impl PreparedBasicRequest {
     pub(super) fn delete_receipts(&self) -> Vec<super::input_discharge::DeleteDischargeReceipt> {
         match self {
             Self::Create(write) | Self::Resume(write) => write.delete_receipts(),
+            Self::CreateIntent(intent) => intent.prepared_write().delete_receipts(),
             Self::Update(write) => write.delete_receipts(),
             Self::Delete(_) => Vec::new(),
         }
@@ -1170,6 +1172,7 @@ pub(super) async fn execute_basic_effect<'observer, S: Clone>(
     basic: ScheduledBasicEffect<S>,
     prepared: Result<PreparedBasicRequest, EffectFailureKind>,
     ctx: &BasicEffectCtx<'_, S>,
+    shutdown: &crate::shutdown::ShutdownToken,
     in_flight_start: InFlightStart<S>,
     observer: &'observer dyn ExecutionObserver<S>,
 ) -> StartedBasicEffectResult<'observer, S> {
@@ -1204,11 +1207,27 @@ pub(super) async fn execute_basic_effect<'observer, S: Clone>(
         ScheduledBasicEffect::Create {
             resource, create, ..
         } => {
-            let PreparedBasicRequest::Create(write) = prepared else {
+            let PreparedBasicRequest::CreateIntent(intent) = prepared else {
                 unreachable!("prepared create variant")
             };
-            let (create, cancellation) =
-                super::dispatch_create_for_writeback(provider, create.authorize(write));
+            let durable = match (*intent).authorize(create).wait(shutdown).await {
+                Ok(durable) => durable,
+                Err(error) => {
+                    return StartedBasicEffectResult::new(
+                        started_effect,
+                        started,
+                        BasicEffectResult::ClassifiedFailure {
+                            failure: EffectFailureKind::Execution {
+                                error: super::ReportedError::new(error),
+                            },
+                            recovery: None,
+                            resource_id: resource.id.clone(),
+                            applied: Applied::CreateEnded,
+                        },
+                    );
+                }
+            };
+            let (create, cancellation) = super::dispatch_create_for_writeback(provider, durable);
             started_effect.track_create_cancellation(cancellation);
             match create.await {
                 Ok(super::CreateWriteback {
@@ -1241,10 +1260,14 @@ pub(super) async fn execute_basic_effect<'observer, S: Clone>(
                     }
                 }
                 Err(failure) => match failure.into_kind() {
-                    HostCreateFailureKind::NoResource(error) => BasicEffectResult::Failure {
-                        failure: EffectFailureKind::provider(error),
-                        refresh: None,
-                    },
+                    HostCreateFailureKind::NoResource(error) => {
+                        BasicEffectResult::ClassifiedFailure {
+                            failure: EffectFailureKind::provider(error),
+                            recovery: None,
+                            resource_id: resource.id.clone(),
+                            applied: Applied::CreateEnded,
+                        }
+                    }
                     HostCreateFailureKind::OutcomeUnknown { unknown, error } => {
                         BasicEffectResult::ClassifiedFailure {
                             failure: EffectFailureKind::provider(error),

@@ -364,6 +364,7 @@ pub(super) async fn execute_effects_sequential<
     shutdown: &ShutdownToken,
 ) -> (ExecutionResult<S>, bool) {
     let result = ExecutionResult {
+        checkpoint_generation: super::CheckpointGeneration::default(),
         success_count: input.precompleted_success_count,
         failures: super::FailureSink::default(),
         partial_count: 0,
@@ -960,7 +961,6 @@ pub(super) async fn execute_effects_sequential<
             let normalizer = input.normalizer;
             let provider_configs = input.provider_configs;
             let schemas = input.schemas;
-            let preparation_write = preparation_nodes.write(idx);
             let basic = ready.and_then(|ready| ready.into_basic());
             let authorized_delete = match &basic {
                 Some(crate::replacement::ScheduledBasicEffect::Delete { permit, .. }) => {
@@ -968,10 +968,36 @@ pub(super) async fn execute_effects_sequential<
                 }
                 _ => Ok(None),
             };
-            let check = input_checks.take_write(preparation_write.unwrap_or(idx));
             let prepared_request = prepared_requests.remove(&idx);
+            // Prepare ordinary creates in a separate scheduler turn too, so
+            // the loop can checkpoint the exact request before dispatch.
+            let preparation_write = preparation_nodes.write(idx).or_else(|| {
+                (matches!(
+                    &basic,
+                    Some(crate::replacement::ScheduledBasicEffect::Create { .. })
+                ) && prepared_request.is_none())
+                .then_some(idx)
+            });
+            let check = input_checks.take_write(preparation_write.unwrap_or(idx));
+            let prepared_request = match (&basic, prepared_request) {
+                (
+                    Some(crate::replacement::ScheduledBasicEffect::Create { .. }),
+                    Some(PreparedBasicRequest::Create(write)),
+                ) if preparation_write.is_none() => {
+                    let (barrier, pending) = input.checkpoint_sink.create_intent(write);
+                    accumulated.insert_create_intent(pending);
+                    Some(PreparedBasicRequest::CreateIntent(Box::new(barrier)))
+                }
+                (_, prepared) => prepared,
+            };
             let completed_ref = &completed;
             let effect_for_future = effect.clone();
+            let create_intent_id = match &prepared_request {
+                Some(PreparedBasicRequest::CreateIntent(intent)) => {
+                    Some(intent.unknown().id().clone())
+                }
+                _ => None,
+            };
             let make_future = move |wait_cancel_rx: Option<
                 tokio::sync::watch::Receiver<WaitSignal>,
             >,
@@ -1028,6 +1054,7 @@ pub(super) async fn execute_effects_sequential<
                             basic,
                             prepare.await,
                             &context,
+                            shutdown,
                             in_flight_start,
                             observer,
                         ))
@@ -1200,12 +1227,19 @@ pub(super) async fn execute_effects_sequential<
                     Box::pin(make_future(Some(cancel_rx), start))
                 });
             } else {
-                in_flight.push_non_wait(idx, |start| make_future(None, start));
+                in_flight.push_non_wait(idx, |mut start| {
+                    if let Some(id) = create_intent_id {
+                        start.track_create_intent(id);
+                    }
+                    make_future(None, start)
+                });
             }
         }
 
+        // Publish completions and newly queued intents together before any
+        // create future can wait on their durable generation.
+        accumulated.publish_if_dirty(&input.checkpoint_sink);
         if completed_synchronous_dispatch {
-            accumulated.publish_if_dirty(&input.checkpoint_sink);
             continue;
         }
 
@@ -1318,6 +1352,12 @@ pub(super) async fn execute_effects_sequential<
                 break 'execution;
             }
         };
+        // A barrier can observe shutdown and finish the last create before
+        // the next loop iteration has any remaining work to cancel.
+        if matches!(shutdown.phase(), crate::shutdown::ShutdownPhase::Graceful) {
+            cancelled = true;
+            in_flight.signal_in_flight_waits();
+        }
         completed_indices.insert(finished_idx);
 
         let mut fail_preparation = |preparation, write, failure| {
@@ -1349,6 +1389,10 @@ pub(super) async fn execute_effects_sequential<
                 }) {
                     Ok(prepared) => {
                         prepared_requests.insert(write, prepared);
+                        if write == finished_idx {
+                            dispatched.remove(&write);
+                            completed_indices.remove(&write);
+                        }
                     }
                     Err(failure) => fail_preparation(finished_idx, write, failure),
                 }
@@ -1550,7 +1594,6 @@ pub(super) async fn execute_effects_sequential<
                 }
             },
         }
-        accumulated.publish_if_dirty(&input.checkpoint_sink);
         in_flight
             .check_terminal(count_undispatched(&dispatched, &failed_indices))
             .cancel_if_terminal()
@@ -1570,7 +1613,9 @@ pub(super) async fn execute_effects_sequential<
     }
     for report in abandonment.create_reports {
         match report {
-            CancelledCreateReport::NotCreated => {}
+            CancelledCreateReport::NotCreated(id) => {
+                accumulated.insert_unpublished(id, Applied::CreateEnded);
+            }
             CancelledCreateReport::OutcomeUnknown(unknown) => {
                 accumulated.insert_unpublished(
                     unknown.id().clone(),

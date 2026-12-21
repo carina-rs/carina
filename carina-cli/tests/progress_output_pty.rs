@@ -423,7 +423,7 @@ fn assert_many_outcomes_once(output: &str, operation: &str) {
     }
 
     let counter_suffix = format!("/{MANY_RESOURCES}");
-    let counters: Vec<usize> = output
+    let mut counters: Vec<usize> = output
         .split_whitespace()
         .filter_map(|token| {
             token
@@ -431,10 +431,13 @@ fn assert_many_outcomes_once(output: &str, operation: &str) {
                 .and_then(|completed| completed.parse().ok())
         })
         .collect();
+    // The executor allocates progress ordinals when operations start. State
+    // durability waits can make independent creates finish in another order.
+    counters.sort_unstable();
     assert_eq!(
         counters,
         (1..=MANY_RESOURCES).collect::<Vec<_>>(),
-        "operation counters must render in completion order\noutput:\n{output}",
+        "every operation counter must render exactly once\noutput:\n{output}",
     );
 }
 

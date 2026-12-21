@@ -45,19 +45,22 @@ fn apply_persists_a_completed_create_before_sigkill() {
     )
     .unwrap();
     assert!(provider["states"][identifier.as_str()].is_object());
-    assert!(
-        state
-            .find_resource("mock", "test.resource", BLOCKED)
-            .is_none(),
-        "the provider operation that never returned must not be persisted"
-    );
+    let blocked = state
+        .find_resource("mock", "test.resource", BLOCKED)
+        .expect("the active create must have a durable intent before dispatch");
+    let blocked = serde_json::to_value(blocked).unwrap();
+    assert_eq!(blocked["current"]["kind"], "create_outcome_unknown");
+    assert!(blocked["current"]["started_at"].as_str().is_some());
 
     let plan = fixture.output(&["plan", "."], &[]);
-    assert!(plan.status.success(), "plan failed: {}", output_text(&plan));
-    let stdout = String::from_utf8_lossy(&plan.stdout);
     assert!(
-        stdout.contains("Plan: 1 to add, 0 to change, 0 to destroy."),
-        "the follow-up plan must create only the unfinished resource:\n{stdout}"
+        !plan.status.success(),
+        "plan must stop for the active create"
+    );
+    let text = output_text(&plan);
+    assert!(
+        text.contains("outcome") && text.contains("unknown") && text.contains(BLOCKED),
+        "the follow-up plan must require resolution of the killed create:\n{text}"
     );
 }
 

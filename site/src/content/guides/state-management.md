@@ -32,15 +32,21 @@ In-flight creates record the prefix-generated names sent to the provider in
 still match. Older state without that record keeps its earlier behavior and
 generates new names on resend.
 
-Outcome-unknown creates retain the same sent names in `issued_names`, including
-when the provider call was cancelled. The recovery hint includes those names
+Before sending an initial create, Carina durably records a `create_outcome_unknown`
+intent with `started_at` and the prepared prefix-generated names in
+`issued_names`. This covers replacements, saved-plan applies, and `--lock=false`.
+If state cannot record the intent, the create is not sent. The provider result
+then replaces the intent; a confirmed not-created result or cancellation before
+send clears it. An ambiguous outcome retains the same timestamp and names.
+The recovery hint includes those names
 and redacts secret values. Older rows without a record keep the earlier hint.
 
 Current and deposed dependency metadata and persisted `depends_on` directives
 store complete managed resource IDs. Current instances distinguish applied
 resources, resumable creates, missing identifiers, deposed-only rows, and
-`create_outcome_unknown` recovery rows. A token-less unknown create may have
-reached the cloud; Carina does not refresh, destroy, or re-create it automatically.
+`create_outcome_unknown` recovery rows. After a hard interruption, an intent
+recorded before send is indistinguishable from a create that reached the cloud
+without a persisted result. Carina does not refresh, destroy, or re-create it automatically.
 If the resource exists, add the import block shown by `carina plan`. If it does
 not exist, use `carina state forget <TYPE> <IDENTITY>` and plan again.
 `prevent_destroy` distinguishes an unspecified directive from explicit `false`,

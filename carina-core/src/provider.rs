@@ -4683,6 +4683,16 @@ impl Serialize for UnknownCreateOutcome {
 }
 
 impl UnknownCreateOutcome {
+    pub(crate) fn from_prepared_create(
+        write: &crate::executor::PreparedWrite<CreateRequest>,
+    ) -> Self {
+        Self::new(
+            write.request().resource().id.clone(),
+            Timestamp::now(),
+            write.create_writeback().issued_names().clone(),
+            write.request().resource().prefixes.clone(),
+        )
+    }
     /// Prefix provenance captured with this record's issued names and address.
     pub fn prefixes(&self) -> &BTreeMap<String, String> {
         &self.prefixes
@@ -4735,7 +4745,7 @@ impl CreateCallCancellationReporter {
 /// The only two states a dropped started guest create can report.
 #[derive(Debug)]
 pub(crate) enum CancelledCreateReport {
-    NotCreated,
+    NotCreated(ResourceId),
     OutcomeUnknown(UnknownCreateOutcome),
 }
 
@@ -4908,7 +4918,10 @@ fn report_cancelled_guest_create(attempt: CreateAttempt, may_have_dispatched: bo
         let (unknown, cancellation) = attempt.into_unknown_outcome();
         (CancelledCreateReport::OutcomeUnknown(unknown), cancellation)
     } else {
-        (CancelledCreateReport::NotCreated, attempt.cancellation)
+        (
+            CancelledCreateReport::NotCreated(attempt.id),
+            attempt.cancellation,
+        )
     };
     let _send_result = cancellation.sender.send(report);
 }
@@ -5508,19 +5521,22 @@ pub struct CreateAttempt {
 }
 
 impl CreateAttempt {
-    pub(crate) fn from_permit(
-        permit: &crate::replacement::CreatePermit,
+    pub(crate) fn from_recorded_create(
+        unknown: UnknownCreateOutcome,
         cancellation: CreateCallCancellationReporter,
     ) -> Self {
+        let UnknownCreateOutcome {
+            prefixes,
+            id,
+            started_at,
+            issued_names,
+            ..
+        } = unknown;
         Self {
-            prefixes: permit.request().resource().prefixes.clone(),
-            id: permit.target().clone(),
-            started_at: Timestamp::now(),
-            issued_names: permit
-                .prepared_write()
-                .create_writeback()
-                .issued_names()
-                .clone(),
+            prefixes,
+            id,
+            started_at,
+            issued_names,
             cancellation,
         }
     }
@@ -12811,7 +12827,7 @@ mod tests {
         drop(attempt.start_guest_call());
         assert!(matches!(
             receiver.drain().as_slice(),
-            [CancelledCreateReport::NotCreated]
+            [CancelledCreateReport::NotCreated(_)]
         ));
     }
 
@@ -14997,8 +15013,9 @@ mod tests {
         let prepared = crate::replacement::create_permit_for_test(CreateRequest::checked(
             resolved_for_test(resource),
         ));
+        let durable_intent = crate::executor::durable_create_for_test(prepared);
         let (create, _cancellation) =
-            crate::executor::dispatch_create(&provider_boundary, prepared);
+            crate::executor::dispatch_create(&provider_boundary, durable_intent);
         let state = create.await.unwrap().into_state_for_writeback();
         assert!(state.exists);
         assert_eq!(state.identifier, Some("mock-id-123".to_string()));
@@ -15075,7 +15092,8 @@ mod tests {
         let prepared = crate::replacement::create_permit_for_test(CreateRequest::checked(
             resolved_for_test(resource),
         ));
-        let (create, _cancellation) = crate::executor::dispatch_create(&router, prepared);
+        let durable_intent = crate::executor::durable_create_for_test(prepared);
+        let (create, _cancellation) = crate::executor::dispatch_create(&router, durable_intent);
         let state = create.await.unwrap().into_state_for_writeback();
         assert!(state.exists);
         assert_eq!(state.identifier, Some("mock-id-123".to_string()));

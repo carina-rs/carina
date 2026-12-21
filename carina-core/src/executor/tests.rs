@@ -2,6 +2,8 @@ use super::*;
 use crate::provider::Provider;
 #[path = "admission_resolution_tests.rs"]
 mod admission_resolution_tests;
+#[path = "create_intent_tests.rs"]
+mod create_intent_tests;
 #[path = "deferred_child_tests.rs"]
 mod deferred_child_tests;
 #[path = "input_discharge_tests.rs"]
@@ -1865,6 +1867,7 @@ struct DelayedCountingProvider {
     delays: HashMap<String, std::time::Duration>,
     guest_egress: HashSet<String>,
     started: Arc<Mutex<Vec<String>>>,
+    shutdown_on_start: Option<(String, ShutdownTrigger, bool)>,
 }
 
 impl DelayedCountingProvider {
@@ -1874,6 +1877,7 @@ impl DelayedCountingProvider {
             delays: HashMap::new(),
             guest_egress: HashSet::new(),
             started: Arc::new(Mutex::new(Vec::new())),
+            shutdown_on_start: None,
         }
     }
 
@@ -1884,6 +1888,16 @@ impl DelayedCountingProvider {
 
     fn with_guest_egress(mut self, name: &str) -> Self {
         self.guest_egress.insert(name.to_string());
+        self
+    }
+
+    fn with_shutdown_on_start(
+        mut self,
+        name: &str,
+        trigger: ShutdownTrigger,
+        cleanup: bool,
+    ) -> Self {
+        self.shutdown_on_start = Some((name.to_string(), trigger, cleanup));
         self
     }
 
@@ -1932,6 +1946,10 @@ impl Provider for DelayedCountingProvider {
             .guest_egress
             .contains(id.identity_str().expect("resolved identity"));
         let started = self.started.clone();
+        let shutdown_on_start = self
+            .shutdown_on_start
+            .as_ref()
+            .filter(|(name, _, _)| Some(name.as_str()) == id.identity_str());
         Box::pin(async move {
             started
                 .lock()
@@ -1942,6 +1960,12 @@ impl Provider for DelayedCountingProvider {
                 call.egress_recorder().begin_request().dispatched();
                 call
             });
+            if let Some((_, trigger, cleanup)) = shutdown_on_start {
+                trigger.request_graceful_shutdown();
+                if *cleanup {
+                    trigger.prioritize_cleanup();
+                }
+            }
             tokio::time::sleep(delay).await;
             if let Some(call) = guest_call {
                 let decoded = call
@@ -2647,28 +2671,50 @@ async fn checkpoint_sink_receives_each_completed_effect_before_execution_ends() 
     let execution = execute_plan(&provider, input, &observer, uncancelled_shutdown());
     tokio::pin!(execution);
 
-    let first_snapshot = tokio::select! {
-        snapshot = checkpoint_rx.recv() => snapshot.expect("first checkpoint"),
-        _ = &mut execution => panic!("execution ended before publishing the first checkpoint"),
+    let first_snapshot = loop {
+        let snapshot = tokio::select! {
+            biased;
+            snapshot = checkpoint_rx.recv() => snapshot.expect("first checkpoint"),
+            _ = &mut execution => panic!("execution ended before publishing the first checkpoint"),
+        };
+        if snapshot.success_count == 1 {
+            break snapshot;
+        }
     };
     assert_eq!(first_snapshot.success_count, 1);
     assert!(first_snapshot.applied_states.contains_key(&first_id));
-    assert!(!first_snapshot.applied_states.contains_key(&second_id));
+    assert!(!matches!(
+        first_snapshot.applied_states.get(&second_id),
+        Some(Applied::Complete { .. })
+    ));
 
     provider.release_second.notify_one();
-    let second_snapshot = tokio::select! {
-        biased;
-        snapshot = checkpoint_rx.recv() => snapshot.expect("second checkpoint"),
-        _ = &mut execution => panic!("execution ended before publishing the second checkpoint"),
+    let second_snapshot = loop {
+        let snapshot = tokio::select! {
+            biased;
+            snapshot = checkpoint_rx.recv() => snapshot.expect("second checkpoint"),
+            _ = &mut execution => panic!("execution ended before publishing the second checkpoint"),
+        };
+        if snapshot.success_count == 2 {
+            break snapshot;
+        }
     };
     assert_eq!(second_snapshot.success_count, 2);
     assert!(second_snapshot.applied_states.contains_key(&first_id));
     assert!(second_snapshot.applied_states.contains_key(&second_id));
-    assert!(!second_snapshot.applied_states.contains_key(&third_id));
+    assert!(!matches!(
+        second_snapshot.applied_states.get(&third_id),
+        Some(Applied::Complete { .. })
+    ));
 
     provider.release_third.notify_one();
     assert!(matches!(execution.await, ExecutionOutcome::Completed(_)));
-    let third_snapshot = checkpoint_rx.recv().await.expect("third checkpoint");
+    let third_snapshot = loop {
+        let snapshot = checkpoint_rx.recv().await.expect("third checkpoint");
+        if snapshot.success_count == 3 {
+            break snapshot;
+        }
+    };
     assert_eq!(third_snapshot.success_count, 3);
     assert!(third_snapshot.applied_states.contains_key(&third_id));
 }
@@ -2716,7 +2762,12 @@ async fn precompleted_state_only_result_is_checkpointed_before_provider_completi
 
     provider.complete();
     assert!(matches!(execution.await, ExecutionOutcome::Completed(_)));
-    let provider_snapshot = checkpoint_rx.recv().await.expect("provider checkpoint");
+    let provider_snapshot = loop {
+        let snapshot = checkpoint_rx.recv().await.expect("provider checkpoint");
+        if snapshot.success_count == 2 {
+            break snapshot;
+        }
+    };
     assert_eq!(provider_snapshot.success_count, 2);
     assert!(provider_snapshot.applied_states.contains_key(&resource_id));
 }
@@ -3444,7 +3495,7 @@ async fn resume_dispatch_validates_resent_sent_against_checked_request() {
 }
 
 #[tokio::test]
-async fn create_not_created_skips_dependents_and_writes_nothing() {
+async fn create_not_created_skips_dependents_and_records_create_ended() {
     let provider = MockProvider::new();
     let source = make_resource("source", &[]);
     let dependent = make_resource("dependent", &["source"]);
@@ -3463,7 +3514,10 @@ async fn create_not_created_skips_dependents_and_writes_nothing() {
         ),
         (0, 1, 1)
     );
-    assert!(!result.applied_states.contains_key(&source_id));
+    assert!(matches!(
+        result.applied_states.get(&source_id),
+        Some(Applied::CreateEnded)
+    ));
     assert!(!result.applied_states.contains_key(&dependent_id));
 }
 
@@ -3506,7 +3560,8 @@ async fn create_in_flight_persists_prepared_issued_names_without_caller_prefixes
         .issued_names()
         .clone();
     let boundary = crate::provider::ProviderBoundary::fixture(&provider);
-    let (create, cancellation) = dispatch_create(&boundary, permit);
+    let durable_intent = crate::executor::durable_create_for_test(permit);
+    let (create, cancellation) = dispatch_create(&boundary, durable_intent);
 
     let failure = create.await.expect_err("fixture returns a pending create");
     let crate::provider::HostCreateFailureKind::InFlight { pending, .. } = failure.into_kind()
@@ -3541,7 +3596,8 @@ async fn create_dispatch_outcome_unknown_records_prepared_issued_names() {
         .clone();
     let id = permit.target().clone();
     let boundary = crate::provider::ProviderBoundary::fixture(&provider);
-    let (create, cancellation) = dispatch_create(&boundary, permit);
+    let durable_intent = crate::executor::durable_create_for_test(permit);
+    let (create, cancellation) = dispatch_create(&boundary, durable_intent);
 
     let failure = create
         .await
@@ -3588,7 +3644,8 @@ async fn cancelled_create_outcome_unknown_records_prepared_issued_names() {
         .clone();
     let id = permit.target().clone();
     let boundary = crate::provider::ProviderBoundary::fixture(&provider);
-    let (create, cancellation) = dispatch_create(&boundary, permit);
+    let durable_intent = crate::executor::durable_create_for_test(permit);
+    let (create, cancellation) = dispatch_create(&boundary, durable_intent);
     let mut create = Box::pin(create);
     assert!(futures::poll!(create.as_mut()).is_pending());
     drop(create);
@@ -3993,7 +4050,10 @@ async fn skipped_or_cancelled_resume_has_no_applied_entry() {
         ),
         (0, 1, 1)
     );
-    assert!(!result.applied_states.contains_key(&failed_id));
+    assert!(matches!(
+        result.applied_states.get(&failed_id),
+        Some(Applied::CreateEnded)
+    ));
     assert!(!result.applied_states.contains_key(&resume_id));
 }
 
@@ -6890,10 +6950,11 @@ async fn execute_plan_cancelled_wait_emits_cancelled_skip_not_unsatisfiable() {
 
 #[tokio::test(start_paused = true)]
 async fn execute_plan_cancelled_while_effect_in_flight_records_that_effect() {
+    let (trigger, cancel) = shutdown_channel();
     let provider = DelayedCountingProvider::new(std::time::Duration::ZERO)
-        .with_delay("r2", std::time::Duration::from_millis(10));
-    let observer = CancelsWhenStarted::new("r2");
-    let cancel = observer.token();
+        .with_delay("r2", std::time::Duration::from_millis(10))
+        .with_shutdown_on_start("r2", trigger, false);
+    let observer = MockObserver::new();
     let plan = create_independent_create_plan(["r1", "r2", "r3"]);
     let input = ExecutionInput {
         provider_context: crate::parser::ProviderContext::clone(
@@ -6930,11 +6991,12 @@ async fn execute_plan_cancelled_while_effect_in_flight_records_that_effect() {
 
 #[tokio::test(start_paused = true)]
 async fn execute_plan_cleanup_priority_abandons_in_flight_and_keeps_completed_effects() {
+    let (trigger, shutdown) = shutdown_channel();
     let provider = DelayedCountingProvider::new(std::time::Duration::ZERO)
         .with_delay("r2", std::time::Duration::from_secs(60))
-        .with_delay("r3", std::time::Duration::from_secs(60));
-    let observer = CancelsWhenStarted::with_cleanup_priority("r3");
-    let shutdown = observer.token();
+        .with_delay("r3", std::time::Duration::from_secs(60))
+        .with_shutdown_on_start("r3", trigger, true);
+    let observer = MockObserver::new();
     let plan = create_independent_create_plan(["r1", "r2", "r3"]);
     let input = ExecutionInput {
         provider_context: crate::parser::ProviderContext::clone(
@@ -6968,16 +7030,22 @@ async fn execute_plan_cleanup_priority_abandons_in_flight_and_keeps_completed_ef
         "the effect completed before escalation must remain available for state writeback"
     );
     assert!(
-        !result
-            .applied_states
-            .contains_key(&ResourceId::with_identity("test", "r2")),
-        "the abandoned in-flight effect has no trustworthy completion result"
+        matches!(
+            result
+                .applied_states
+                .get(&ResourceId::with_identity("test", "r2")),
+            Some(Applied::CreateOutcomeUnknown(_))
+        ),
+        "an abandoned dispatched create without a verdict retains its intent"
     );
     assert!(
-        !result
-            .applied_states
-            .contains_key(&ResourceId::with_identity("test", "r3")),
-        "the second abandoned in-flight effect has no trustworthy completion result"
+        matches!(
+            result
+                .applied_states
+                .get(&ResourceId::with_identity("test", "r3")),
+            Some(Applied::CreateOutcomeUnknown(_))
+        ),
+        "an abandoned dispatched create without a verdict retains its intent"
     );
     assert_eq!(provider.started_names(), vec!["r1", "r2", "r3"]);
     assert_eq!(result.interrupted_count, 2);
@@ -6995,10 +7063,11 @@ async fn execute_plan_cleanup_priority_abandons_in_flight_and_keeps_completed_ef
 
 #[tokio::test(start_paused = true)]
 async fn cleanup_abandonment_checkpoints_unknown_outcome_after_guest_egress() {
+    let (trigger, shutdown) = shutdown_channel();
     let provider = DelayedCountingProvider::new(std::time::Duration::from_secs(60))
-        .with_guest_egress("unknown");
-    let observer = CancelsWhenStarted::with_cleanup_priority("unknown");
-    let shutdown = observer.token();
+        .with_guest_egress("unknown")
+        .with_shutdown_on_start("unknown", trigger, true);
+    let observer = MockObserver::new();
     let plan = create_independent_create_plan(["unknown"]);
     let input = ExecutionInput {
         provider_context: crate::parser::ProviderContext::clone(
@@ -14777,7 +14846,12 @@ async fn review_4283_runtime_authored_name_reaches_checkpoints() {
     let snapshots = snapshots.lock().unwrap();
     let checkpoint = snapshots
         .iter()
-        .find(|snapshot| snapshot.applied_states.contains_key(&child_id))
+        .find(|snapshot| {
+            matches!(
+                snapshot.applied_states.get(&child_id),
+                Some(Applied::Complete { .. })
+            )
+        })
         .expect("created child must be checkpointed");
     for saved in [&result, checkpoint] {
         let Applied::Complete { request, .. } = &saved.applied_states[&child_id] else {

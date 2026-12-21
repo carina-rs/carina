@@ -495,8 +495,9 @@ fn dispatch_fixture_create_for_resource(
         result: std::sync::Mutex::new(Some(result)),
     };
     let provider_boundary = crate::provider_text_fixtures::boundary(Box::new(provider));
+    let durable_intent = carina_core::executor::durable_create_for_test(prepared);
     let (create, _cancellation) =
-        carina_core::executor::dispatch_create(&provider_boundary, prepared);
+        carina_core::executor::dispatch_create(&provider_boundary, durable_intent);
     block_on_ready(create).expect_err("fixture create returns a classified failure")
 }
 

@@ -1034,11 +1034,19 @@ the field fails to load instead of silently disabling protection. This is a
 JSON schema-record change only; the WIT world and protocol version remain 13.
 
 State format 20 adds `create_outcome_unknown`, a token-less current instance
-containing only the create's UTC `started_at` timestamp. The host writes this
-row when an initial guest create fails after at least one host-approved request
-was dispatched and no identifier or continuation was returned. Plan, apply,
-and destroy block on the row. Refresh carries it forward unchanged without a
-provider read. Recovery is explicit: import replaces it when the resource
+with the create's UTC `started_at` timestamp; format 23 also records prepared
+prefix-generated names in `issued_names`. Before sending any initial create,
+including a replacement, the executor records this row and waits for the
+existing state saver to acknowledge a successful write containing it. This
+also applies with `--lock=false` and when applying a saved plan. A failed
+intent write prevents the create from being sent. The provider result replaces
+the intent; a confirmed not-created result or cancellation before send clears it.
+An ambiguous outcome retains the original timestamp and names.
+
+After a hard interruption, the row can mean that a create was recorded before
+send or that it reached the provider without a persisted result. Plan, apply,
+and destroy block on either case. Refresh carries the row forward unchanged
+without a provider read. Recovery is explicit: import replaces it when the resource
 exists, while `carina state forget` clears only the current instance after the
 operator confirms the resource is absent; any deposed generations remain
 tracked for deletion.

@@ -4796,9 +4796,9 @@ async fn run_apply_cancelled_after_partial_execution_persists_state_and_releases
         1,
         "state must contain exactly the completed resource"
     );
-    assert_eq!(
-        state.serial, 1,
-        "state serial should advance once from the initial empty state"
+    assert!(
+        state.serial >= 2,
+        "the durable intent and final state must both advance the serial"
     );
     assert!(
         state
@@ -4864,6 +4864,11 @@ async fn apply_reports_heartbeat_lock_loss_instead_of_user_interrupt() {
         () = fixture.wait_for_blocked_create() => {},
         outcome = &mut apply => panic!("apply returned before the mock create blocked: {outcome:?}"),
     }
+    let writes_before_loss = backend.locked_writes();
+    assert!(
+        writes_before_loss >= 1,
+        "the create intent must be durable before provider readiness"
+    );
     backend.provider_is_blocked();
     backend.wait_for_renewal_failure().await;
     fixture.release_blocked_create();
@@ -4880,7 +4885,17 @@ async fn apply_reports_heartbeat_lock_loss_instead_of_user_interrupt() {
         "{rendered}"
     );
     assert!(std::error::Error::source(&error).is_none());
-    assert_eq!(backend.locked_writes(), 0, "lost lock must not save state");
+    let recorded: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(fixture.state_path()).unwrap()).unwrap();
+    assert_eq!(
+        recorded["resources"][0]["current"]["kind"], "create_outcome_unknown",
+        "the durable intent must survive lock loss after dispatch"
+    );
+    assert_eq!(
+        backend.locked_writes(),
+        writes_before_loss,
+        "lost lock must not save any additional state"
+    );
     assert_eq!(backend.releases(), 0, "lost lock must not be released");
 }
 
@@ -4967,6 +4982,11 @@ async fn saved_plan_apply_does_not_save_or_release_after_heartbeat_lock_loss() {
         () = fixture.wait_for_blocked_create() => {},
         outcome = &mut apply => panic!("apply returned before the mock create blocked: {outcome:?}"),
     }
+    let writes_before_loss = backend.locked_writes();
+    assert!(
+        writes_before_loss >= 1,
+        "the create intent must be durable before provider readiness"
+    );
     backend.provider_is_blocked();
     backend.wait_for_renewal_failure().await;
     fixture.release_blocked_create();
@@ -4975,7 +4995,17 @@ async fn saved_plan_apply_does_not_save_or_release_after_heartbeat_lock_loss() {
         .expect_err("heartbeat lock loss must fail saved-plan apply");
 
     assert!(matches!(error, AppError::StateLockLost { .. }));
-    assert_eq!(backend.locked_writes(), 0, "lost lock must not save state");
+    let recorded: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(fixture.state_path()).unwrap()).unwrap();
+    assert_eq!(
+        recorded["resources"][0]["current"]["kind"], "create_outcome_unknown",
+        "the durable intent must survive lock loss after dispatch"
+    );
+    assert_eq!(
+        backend.locked_writes(),
+        writes_before_loss,
+        "lost lock must not save any additional state"
+    );
     assert_eq!(backend.releases(), 0, "lost lock must not be released");
 }
 
@@ -5147,7 +5177,10 @@ async fn run_apply_locked_with_create_failure_persists_resolved_export_only() {
         Some(&serde_json::json!("a"))
     );
     assert!(!state.exports.contains_key("bx"));
-    assert_eq!(state.serial, 1);
+    assert!(
+        state.serial >= 2,
+        "the intent and final state must both be written"
+    );
 }
 
 #[tokio::test]

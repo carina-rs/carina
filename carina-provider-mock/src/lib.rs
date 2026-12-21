@@ -1529,7 +1529,7 @@ impl MockProvider {
             None
         };
 
-        if let Some(delay) = self
+        let attempt = if let Some(delay) = self
             .behavior
             .create_delay
             .as_ref()
@@ -1538,6 +1538,9 @@ impl MockProvider {
             if let Err(error) = Self::signal_ready(&self.behavior.observations.create_ready) {
                 return Err(attempt.not_created(error));
             }
+            // The delayed mock has not mutated its local store yet. Model
+            // the same explicit no-egress cancellation verdict as a guest.
+            let call = attempt.start_guest_call();
             if let Some(release) = &self.behavior.create_release {
                 // Readiness/release files order tests without a finite sleep.
                 while !release.exists() {
@@ -1546,7 +1549,10 @@ impl MockProvider {
             } else {
                 tokio::time::sleep(delay).await;
             }
-        }
+            call.finish().decode((), Ok).await?.into_parts().0
+        } else {
+            attempt
+        };
 
         let state_guard = match self.lock_state_file() {
             Ok(guard) => guard,
@@ -2885,8 +2891,9 @@ mod tests {
                 let prepared = carina_core::replacement::create_permit_with_schemas_for_test(
                     request, &schemas,
                 );
+                let durable_intent = carina_core::executor::durable_create_for_test(prepared);
                 let (create, _cancellation) =
-                    carina_core::executor::dispatch_create(boundary.provider(), prepared);
+                    carina_core::executor::dispatch_create(boundary.provider(), durable_intent);
                 create.await
             },
         )
