@@ -1,0 +1,5 @@
+let r = mock.test.resource {
+  name = "r"
+  non_removable_value = "a"
+  comment = "old"
+}

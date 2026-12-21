@@ -36,6 +36,8 @@ pub use scope::MockScope;
 pub const BUILTIN_PROVIDER_NAME: &str = "mock";
 pub const VALUE_KINDS_DEFAULT: &str = "schema-default";
 const WRITE_ONLY_PASSWORD_ATTRIBUTE: &str = "password";
+const WRITE_ONLY_CREATE_SECRET_ATTRIBUTE: &str = "create_secret";
+const WRITE_ONLY_PINNED_SECRET_ATTRIBUTE: &str = "pinned_secret";
 const NESTED_WRITE_ONLY_ATTRIBUTE: &str = "oidc_config";
 const NESTED_WRITE_ONLY_FIELD: &str = "client_secret";
 const SERVER_ADDED_LIST_RESOURCE_TYPE: &str = "test.server_added_list";
@@ -258,8 +260,31 @@ pub fn builtin_schemas() -> Vec<ValidatedResourceSchema> {
                     .build(),
             )
             .attribute(
+                AttributeSchema::optional(
+                    WRITE_ONLY_CREATE_SECRET_ATTRIBUTE,
+                    AttributeType::string(),
+                )
+                .create_only()
+                .write_only()
+                .build(),
+            )
+            .attribute(
+                AttributeSchema::optional(
+                    WRITE_ONLY_PINNED_SECRET_ATTRIBUTE,
+                    AttributeType::string(),
+                )
+                .non_removable()
+                .write_only()
+                .build(),
+            )
+            .attribute(
                 AttributeSchema::optional("replacement_key", AttributeType::string())
                     .create_only()
+                    .build(),
+            )
+            .attribute(
+                AttributeSchema::optional("non_removable_value", AttributeType::string())
+                    .non_removable()
                     .build(),
             )
             .attribute(
@@ -1763,7 +1788,14 @@ impl MockProvider {
         let attributes = stored.map(|attrs| {
             let mut attributes: BTreeMap<_, _> = attrs
                 .iter()
-                .filter(|(key, _value)| key.as_str() != WRITE_ONLY_PASSWORD_ATTRIBUTE)
+                .filter(|(key, _value)| {
+                    ![
+                        WRITE_ONLY_PASSWORD_ATTRIBUTE,
+                        WRITE_ONLY_CREATE_SECRET_ATTRIBUTE,
+                        WRITE_ONLY_PINNED_SECRET_ATTRIBUTE,
+                    ]
+                    .contains(&key.as_str())
+                })
                 .filter_map(|(key, value)| value.decode().map(|value| (key.clone(), value)))
                 .collect();
             Self::strip_unobservable_nested_write_only(
@@ -3756,7 +3788,7 @@ mod tests {
     }
 
     #[test]
-    fn read_omits_write_only_password() {
+    fn read_omits_top_level_write_only_attributes() {
         let tmp = tempfile::tempdir().unwrap();
         let state_file = tmp.path().join("mock-state.json");
         let provider = ConfiguredBuiltinMock::new(
@@ -3767,7 +3799,9 @@ mod tests {
         let id = ResourceId::with_provider_identity("mock", "test.resource", "hidden", None);
         let resource = Resource::with_provider("mock", "test.resource", "hidden", None)
             .with_attribute("name", string_value("hidden"))
-            .with_attribute("password", string_value("not-returned"));
+            .with_attribute("password", string_value("not-returned"))
+            .with_attribute("create_secret", string_value("not-returned"))
+            .with_attribute("pinned_secret", string_value("not-returned"));
         let runtime = tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap();
@@ -3782,10 +3816,16 @@ mod tests {
             .into_state();
 
         assert!(state.exists, "read must find the created object");
-        assert!(
-            !state.attributes.contains_key(WRITE_ONLY_PASSWORD_ATTRIBUTE),
-            "provider reads must model a non-echoing write-only attribute"
-        );
+        for key in [
+            WRITE_ONLY_PASSWORD_ATTRIBUTE,
+            WRITE_ONLY_CREATE_SECRET_ATTRIBUTE,
+            WRITE_ONLY_PINNED_SECRET_ATTRIBUTE,
+        ] {
+            assert!(
+                !state.attributes.contains_key(key),
+                "provider reads must omit write-only attribute {key}"
+            );
+        }
     }
 
     #[test]
