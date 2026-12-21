@@ -271,8 +271,8 @@ impl<T> CheckedReplacement<T> {
                 .get(old.id.as_inner())
                 .map(|directives| directives.depends_on.clone())
                 .unwrap_or_default();
-            old.dependencies.extend_projected(&dependencies);
             old.explicit_dependencies = dependencies.to_resolved_dependencies();
+            old.dependencies.extend_projected(&dependencies.into());
         }
     }
 }

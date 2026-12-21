@@ -1184,7 +1184,7 @@ fn build_plan_from_state(state: &StateFile) -> carina_core::plan::SnapshotPlan {
                 rs.directives.clone().into(),
                 rs.binding.clone(),
                 rs.dependency_bindings.clone(),
-                rs.directives.depends_on.clone(),
+                rs.directives.depends_on.clone().into(),
             ),
         });
     }
@@ -6057,7 +6057,8 @@ mod tests {
                 "ec2.SecurityGroup",
                 "security_group",
                 None,
-            )]),
+            )])
+            .to_persisted(),
         );
         row.prefixes =
             std::collections::BTreeMap::from([("name".to_string(), "prod-".to_string())]);
@@ -6156,6 +6157,7 @@ mod tests {
                     "security_group",
                     None
                 )])
+                .to_persisted()
             )
         );
         assert_eq!(

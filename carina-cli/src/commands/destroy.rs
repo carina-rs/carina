@@ -3628,7 +3628,8 @@ mod tests {
             ResolvedResourceId::with_provider_identity("mock", "test.Parent", "parent", None);
         let network_id =
             ResolvedResourceId::with_provider_identity("mock", "test.Network", "network", None);
-        child.directives.depends_on = crate::test_support::persisted([parent_id.clone()]);
+        child.directives.depends_on =
+            crate::test_support::persisted([parent_id.clone()]).to_persisted();
         child.dependency_bindings = crate::test_support::persisted([network_id.clone()]);
 
         let mut state_file = StateFile::new();

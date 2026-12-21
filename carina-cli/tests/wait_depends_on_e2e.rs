@@ -52,7 +52,7 @@ fn assert_refresh_hint(output: &Output, command: &str) {
 }
 
 impl Scenario {
-    fn applied(target: Target, reader: Reader) -> Self {
+    fn new() -> Self {
         let scenario = Self(tempfile::tempdir().unwrap());
         scenario.write(
             "providers.crn",
@@ -66,6 +66,11 @@ impl Scenario {
             })
             .to_string(),
         );
+        scenario
+    }
+
+    fn applied(target: Target, reader: Reader) -> Self {
+        let scenario = Self::new();
         scenario.configure(target, reader, false);
         scenario.run(&["init", "."]);
         scenario.run(&["apply", "--auto-approve", "."]);
@@ -270,6 +275,84 @@ managed_case!(wait_depends_on_dbc_upd, DestroyBeforeCreate, Update);
 managed_case!(wait_depends_on_dbc_rep, DestroyBeforeCreate, Replace);
 managed_case!(wait_depends_on_move_upd, Move, Update);
 
+fn remove_explicit_dependency(wait_reference: bool) -> Scenario {
+    let scenario = Scenario::new();
+    scenario.configure(Target::DestroyBeforeCreate, Reader::Update, false);
+    let config = fs::read_to_string(scenario.0.path().join("main.crn")).unwrap();
+    let config = config.replace(
+        "replacement_key = 'x1'",
+        "replacement_key = 'x1' directives { depends_on = [v] }",
+    );
+    let config = if wait_reference {
+        config
+    } else {
+        config.replace("comment = ready.identifier", "comment = 'literal'")
+    };
+    scenario.write("main.crn", &config);
+    scenario.run(&["init", "."]);
+    scenario.run(&["apply", "--auto-approve", "."]);
+    scenario.configure(Target::DestroyBeforeCreate, Reader::Update, true);
+    if !wait_reference {
+        let config = fs::read_to_string(scenario.0.path().join("main.crn")).unwrap();
+        scenario.write(
+            "main.crn",
+            &config.replace("comment = ready.identifier", "comment = 'literal'"),
+        );
+    }
+    scenario
+}
+
+#[test]
+fn wait_depends_on_removed_explicit_dependency_still_covered_by_wait() {
+    let scenario = remove_explicit_dependency(true);
+    let state = scenario.json("carina.state.json");
+    let e = state["resources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["identity"] == "e")
+        .unwrap();
+    let v = e["dependency_bindings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|dependency| dependency["identity"] == "v")
+        .unwrap();
+    assert_eq!(v["kind"], "OrderOnlyThroughWait", "{state:#}");
+    assert_eq!(e["directives"]["depends_on"][0]["identity"], "v");
+    assert!(e["directives"]["depends_on"][0].get("kind").is_none());
+
+    scenario.run(&["plan", "."]);
+    scenario.clear();
+    scenario.run(&["apply", "--auto-approve", "."]);
+    scenario.assert_order(Target::DestroyBeforeCreate, Reader::Update, false);
+    scenario.clean();
+}
+
+#[test]
+fn wait_depends_on_removed_explicit_dependency_without_wait_keeps_delete_block() {
+    let scenario = remove_explicit_dependency(false);
+    scenario.run(&["plan", "."]);
+    scenario.clear();
+    scenario.run(&["apply", "--auto-approve", "."]);
+    let operations = scenario.operations();
+    let all: Vec<_> = operations.lines().collect();
+    let first = all
+        .iter()
+        .position(|line| !line.starts_with("read "))
+        .unwrap();
+    assert_eq!(
+        &all[first..],
+        [
+            "update test.resource.e",
+            "delete test.resource.v",
+            "create test.resource.v"
+        ],
+        "main orders the consumer update before deleting its former dependency:\n{operations}"
+    );
+    scenario.clean();
+}
+
 fn data_source(target: Target) {
     for saved in [false, true] {
         for changed_read in [false, true] {
@@ -376,15 +459,6 @@ fn wait_depends_on_v22_requires_refresh_before_new_ordering() {
     for row in state["resources"].as_array_mut().unwrap() {
         if let Some(deps) = row
             .get_mut("dependency_bindings")
-            .and_then(Value::as_array_mut)
-        {
-            for dependency in deps {
-                dependency.as_object_mut().unwrap().remove("kind");
-            }
-        }
-        if let Some(deps) = row
-            .get_mut("directives")
-            .and_then(|directives| directives.get_mut("depends_on"))
             .and_then(Value::as_array_mut)
         {
             for dependency in deps {

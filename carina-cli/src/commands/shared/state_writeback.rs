@@ -2856,7 +2856,8 @@ mod apply_state_save_tests {
             ResolvedResourceId::with_provider_identity("mock", "test.Dependency", "first", None);
         let second =
             ResolvedResourceId::with_provider_identity("mock", "test.Dependency", "second", None);
-        row.directives.depends_on = crate::test_support::persisted([first.clone(), second.clone()]);
+        row.directives.depends_on =
+            crate::test_support::persisted([first.clone(), second.clone()]).to_persisted();
         let mut state = StateFile::new();
         state.upsert_resource(row).expect("fixture row is unique");
 

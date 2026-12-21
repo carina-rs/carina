@@ -1607,10 +1607,10 @@ impl StateFile {
                 std::mem::take(&mut r.dependency_bindings),
                 "current resource",
             )?;
-            r.directives.depends_on = canonicalize_resolved_dependencies(
-                std::mem::take(&mut r.directives.depends_on),
-                "current directives",
-            )?;
+            r.directives.depends_on = std::mem::take(&mut r.directives.depends_on)
+                .try_map_addresses(|dependency| {
+                    canonicalize_resolved_dependency(dependency, "current directives")
+                })?;
             for generation in &mut r.deposed {
                 generation.dependency_bindings = canonicalize_resolved_dependencies(
                     std::mem::take(&mut generation.dependency_bindings),
@@ -1825,23 +1825,27 @@ fn canonicalize_resolved_dependencies(
     dependencies: StateDestroyDependencies,
     context: &str,
 ) -> Result<StateDestroyDependencies, BackendError> {
-    use carina_core::utils::canonicalize_map_key_address;
+    dependencies
+        .try_map_addresses(|dependency| canonicalize_resolved_dependency(dependency, context))
+}
 
-    dependencies.try_map_addresses(|dependency| {
-        let mut id = dependency.into_inner();
-        let canonical = canonicalize_map_key_address(
-            id.identity_str()
-                .expect("resolved dependency identity is always present"),
-        );
-        let identity = ResourceIdentity::try_from(canonical).map_err(|error| {
-            BackendError::InvalidStateIdentity {
-                context: format!("cannot canonicalize dependency for {context}"),
-                error,
-            }
-        })?;
-        id.set_identity(identity);
-        Ok(ResolvedResourceId::new(id))
-    })
+fn canonicalize_resolved_dependency(
+    dependency: ResolvedResourceId,
+    context: &str,
+) -> Result<ResolvedResourceId, BackendError> {
+    let mut id = dependency.into_inner();
+    let canonical = carina_core::utils::canonicalize_map_key_address(
+        id.identity_str()
+            .expect("resolved dependency identity is always present"),
+    );
+    let identity = ResourceIdentity::try_from(canonical).map_err(|error| {
+        BackendError::InvalidStateIdentity {
+            context: format!("cannot canonicalize dependency for {context}"),
+            error,
+        }
+    })?;
+    id.set_identity(identity);
+    Ok(ResolvedResourceId::new(id))
 }
 
 impl Default for StateFile {

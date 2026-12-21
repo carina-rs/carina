@@ -149,7 +149,7 @@ impl Orphans {
         self.order.get_or_init(|| {
             CanonicalOrphanRows::new(self.by_id.iter().map(|(id, orphan)| {
                 let mut dependencies = orphan.destroy_dependencies().clone();
-                dependencies.extend_projected(&orphan.directives().depends_on);
+                dependencies.extend_projected(&orphan.directives().depends_on.clone().into());
                 (id.clone(), dependencies, ())
             }))
         })

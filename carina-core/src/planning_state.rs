@@ -391,7 +391,7 @@ pub fn build_destroy_delete_effects(
         dependencies.extend_projected(resource.state_explicit_destroy_dependencies());
         let mut explicit_dependencies = resource.explicit_dependencies().clone();
         dependencies.extend_projected(&row.dependency_bindings);
-        dependencies.extend_projected(&row.directives.depends_on);
+        dependencies.extend_projected(&row.directives.depends_on.clone().into());
         explicit_dependencies.extend(row.directives.depends_on.iter().cloned());
         delete_effects.push(Effect::Delete {
             id: row.id.clone(),

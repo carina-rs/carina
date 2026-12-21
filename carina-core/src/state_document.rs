@@ -630,15 +630,15 @@ fn convert_legacy_dependency_kinds(row: &mut serde_json::Value) {
         }
     }
     convert(row.get_mut("dependency_bindings"));
-    convert(
-        row.get_mut("directives")
-            .and_then(|directives| directives.get_mut("depends_on")),
-    );
     if let Some(serde_json::Value::Array(deposed)) = row.get_mut("deposed") {
         for instance in deposed {
             convert(instance.get_mut("dependency_bindings"));
         }
     }
+}
+
+fn convert_v22_row(row: &mut serde_json::Value) {
+    convert_legacy_dependency_kinds(row);
 }
 
 pub(crate) fn decode_state_document(
@@ -669,7 +669,7 @@ pub(crate) fn decode_state_document(
                 convert_v21_row(&mut value, index)?;
             }
             if version < 23 {
-                convert_legacy_dependency_kinds(&mut value);
+                convert_v22_row(&mut value);
             }
             let identity = value
                 .get("identity")

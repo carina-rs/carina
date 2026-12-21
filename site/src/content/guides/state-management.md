@@ -27,12 +27,18 @@ is checked before exports-version validation and resource-row decoding.
 `whole-value` authoring node becomes `leaf` and its pending paths move to
 `pending_removals`, prefixed by the node's path.
 
-Current and deposed dependency metadata and persisted `depends_on` directives
-store complete managed resource IDs and a required dependency kind: `Value`,
+Current and deposed `dependency_bindings` store complete managed resource IDs
+and a required dependency kind: `Value`,
 `OrderOnlyThroughWait`, or `NotRecorded`. Dependencies decoded from v21/v22 or
 written by a saved-plan apply are `NotRecorded` and retain conservative ordering.
-A live apply rewrites affected rows with the graph-derived kinds; `carina state refresh`
-rewrites the kinds even when remote values have not changed. If a replacement
+Persisted `directives.depends_on` stores addresses only, with no kind, because
+explicit dependencies only control ordering.
+
+An apply that changes something rewrites every state row in v23. An apply with
+no changes writes nothing, so it does not migrate the state file. Run
+`carina state refresh` to migrate in that case.
+A live apply records graph-derived dependency kinds; `carina state refresh`
+rewrites those kinds even when remote values have not changed. If a replacement
 is blocked by unrecorded wait dependencies, run `carina state refresh` to enable
 the new ordering before planning again. The saved-plan format is unchanged.
 

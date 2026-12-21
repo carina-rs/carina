@@ -8484,6 +8484,7 @@ impl<B: BindingAddress, P: ValueKind> Directives<B, P> {
 /// `ignore_changes` is deliberately absent: it is configuration and saved-plan
 /// metadata, never persistent resource state. Keeping a separate type makes it
 /// impossible for a state row to retain an ignore path accidentally.
+/// `depends_on` stores addresses only because explicit edges carry no values.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct PersistedDirectives {
     #[serde(default)]
@@ -8494,10 +8495,10 @@ pub struct PersistedDirectives {
     prevent_destroy: PreventDestroy,
     #[serde(
         default,
-        skip_serializing_if = "StateDestroyDependencies::is_empty",
-        deserialize_with = "deserialize_state_destroy_dependencies"
+        skip_serializing_if = "PersistedDestroyDependencies::is_empty",
+        deserialize_with = "deserialize_persisted_destroy_dependencies"
     )]
-    pub depends_on: StateDestroyDependencies,
+    pub depends_on: PersistedDestroyDependencies,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_instance: Option<String>,
 }
@@ -8626,7 +8627,9 @@ impl PersistedDirectives {
     pub fn desired_for<S>(resource: &ResolvedResource<S>) -> Self {
         let mut desired = Self::from_resolved(
             &resource.directives,
-            resource.state_explicit_destroy_dependencies().clone(),
+            resource
+                .state_explicit_destroy_dependencies()
+                .to_persisted(),
         );
         if desired.provider_instance.is_none() {
             desired.provider_instance = resource.id.provider_instance.clone();
@@ -8679,11 +8682,11 @@ impl PersistedDirectives {
             });
         }
 
-        if current_depends_on.to_persisted() != desired_depends_on.to_persisted() {
+        if current_depends_on != desired_depends_on {
             fields.push(PersistedDirectiveFieldChange {
                 name: PersistedDirectiveField::DependsOn,
-                from: PersistedDirectiveFieldValue::DependsOn(current_depends_on.to_persisted()),
-                to: PersistedDirectiveFieldValue::DependsOn(desired_depends_on.to_persisted()),
+                from: PersistedDirectiveFieldValue::DependsOn(current_depends_on.clone()),
+                to: PersistedDirectiveFieldValue::DependsOn(desired_depends_on.clone()),
             });
         }
         if current_provider_instance != desired_provider_instance {
@@ -8746,7 +8749,10 @@ fn provider_instance_label(provider_instance: Option<&str>) -> String {
 }
 
 impl PersistedDirectives {
-    pub fn from_resolved(directives: &Directives, depends_on: StateDestroyDependencies) -> Self {
+    pub fn from_resolved(
+        directives: &Directives,
+        depends_on: PersistedDestroyDependencies,
+    ) -> Self {
         let Directives {
             force_delete,
             create_before_destroy,

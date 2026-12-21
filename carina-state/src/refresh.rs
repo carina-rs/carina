@@ -88,7 +88,7 @@ impl ResolvedRemovedClaims {
             } else {
                 let orphan = row.into_orphan();
                 let mut dependencies = orphan.destroy_dependencies().clone();
-                dependencies.extend_projected(&orphan.directives().depends_on);
+                dependencies.extend_projected(&orphan.directives().depends_on.clone().into());
                 rows_in_order.push((id, dependencies, orphan));
             }
         }
@@ -236,7 +236,7 @@ impl RefreshRows {
                 })
                 .map(|(id, orphan)| {
                     let mut dependencies = orphan.destroy_dependencies().clone();
-                    dependencies.extend_projected(&orphan.directives().depends_on);
+                    dependencies.extend_projected(&orphan.directives().depends_on.clone().into());
                     (id.clone(), dependencies, orphan.clone())
                 }),
         ))
@@ -712,7 +712,7 @@ mod ordering_tests {
                 StateDestroyDependencies::decode_persisted(parent.map(id).into_iter().collect())
                     .unwrap();
             if name == "beta" {
-                row.directives.depends_on = dependencies;
+                row.directives.depends_on = dependencies.to_persisted();
             } else {
                 row.dependency_bindings = dependencies;
             }

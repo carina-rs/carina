@@ -111,7 +111,7 @@ async fn orphan_command_output(mode: &str, test_name: &str) {
             StateDestroyDependencies::decode_persisted(dependency.map(id).into_iter().collect())
                 .unwrap();
         if name == "beta" {
-            row.directives.depends_on = dependencies;
+            row.directives.depends_on = dependencies.to_persisted();
         } else {
             row.dependency_bindings = dependencies;
         }

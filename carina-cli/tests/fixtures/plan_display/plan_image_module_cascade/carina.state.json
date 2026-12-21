@@ -61,8 +61,7 @@
           {
             "identity": "source",
             "provider": "test",
-            "resource_type": "test.Widget",
-            "kind": "Value"
+            "resource_type": "test.Widget"
           }
         ],
         "prevent_destroy": {
@@ -113,8 +112,7 @@
           {
             "identity": "connector",
             "provider": "test",
-            "resource_type": "test.Widget",
-            "kind": "Value"
+            "resource_type": "test.Widget"
           }
         ],
         "prevent_destroy": {

@@ -34,7 +34,7 @@ fn orphans(guarded: bool) -> Orphans {
             // Exercise both persisted dependency sources in the same chain.
             let mut state: State = State::existing(id(name), HashMap::new()).with_identifier(name);
             if name == "beta" {
-                directives.depends_on = dependencies;
+                directives.depends_on = dependencies.to_persisted();
             } else {
                 state.dependency_bindings = dependencies;
             }

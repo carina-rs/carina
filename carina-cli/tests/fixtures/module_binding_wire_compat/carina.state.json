@@ -131,14 +131,12 @@
           {
             "provider": "mock",
             "resource_type": "test.resource",
-            "identity": "direct.seed",
-            "kind": "Value"
+            "identity": "direct.seed"
           },
           {
             "provider": "mock",
             "resource_type": "test.resource",
-            "identity": "root",
-            "kind": "Value"
+            "identity": "root"
           }
         ]
       },
@@ -194,8 +192,7 @@
           {
             "provider": "mock",
             "resource_type": "test.resource",
-            "identity": "direct.consumer",
-            "kind": "Value"
+            "identity": "direct.consumer"
           }
         ]
       },
@@ -311,14 +308,12 @@
           {
             "provider": "mock",
             "resource_type": "test.resource",
-            "identity": "looped[0].seed",
-            "kind": "Value"
+            "identity": "looped[0].seed"
           },
           {
             "provider": "mock",
             "resource_type": "test.resource",
-            "identity": "root",
-            "kind": "Value"
+            "identity": "root"
           }
         ]
       },
@@ -374,8 +369,7 @@
           {
             "provider": "mock",
             "resource_type": "test.resource",
-            "identity": "looped[0].consumer",
-            "kind": "Value"
+            "identity": "looped[0].consumer"
           }
         ]
       },

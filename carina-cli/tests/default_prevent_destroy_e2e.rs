@@ -629,7 +629,8 @@ fn export_only_apply_preserves_resource_rows_byte_for_byte() {
     row["dependency_bindings"] = json!([{
         "provider": "mock",
         "resource_type": "test.resource",
-        "identity": "historical-only"
+        "identity": "historical-only",
+        "kind": "NotRecorded"
     }]);
     fs::write(
         scenario.project.join("carina.state.json"),
@@ -682,7 +683,8 @@ fn directive_only_apply_changes_only_directives_on_selected_rows() {
         row["dependency_bindings"] = json!([{
             "provider": "mock",
             "resource_type": "test.resource",
-            "identity": "historical-only"
+            "identity": "historical-only",
+            "kind": "NotRecorded"
         }]);
     }
     fs::write(

@@ -1544,7 +1544,7 @@ fn create_plan_parts(
         let binding = orphan.binding_address().cloned();
         let explicit_dependencies = persisted_directives.depends_on.to_resolved_dependencies();
         let mut dependencies = orphan.destroy_dependencies().clone();
-        dependencies.extend_projected(&persisted_directives.depends_on);
+        dependencies.extend_projected(&persisted_directives.depends_on.clone().into());
         plan.add_delete(DeferredReplaceDelete {
             id: ResolvedResourceId::new(id.clone()),
             identifier,
@@ -1569,9 +1569,10 @@ fn create_plan_parts(
 ///
 /// The reference is absent from the new desired resource when a user removes it, so the desired
 /// dependency graph cannot recover this edge. `Effect::Update::from` preserves prior value-ref
-/// bindings, while `prior_directives` restores prior `depends_on`-only bindings. Matching their
-/// union against each delete's old binding gives the inverse edge needed by
-/// `Effect::Delete::blocked_by_updates`.
+/// bindings, while `prior_directives` restores prior ordering-only `depends_on` bindings.
+/// Value dependencies must remain in the desired dependencies; ordering-only edges may also
+/// remain in the desired destroy closure through a wait. Removed dependencies give the inverse
+/// edge needed by `Effect::Delete::blocked_by_updates`.
 ///
 /// A new inverse edge is skipped when the desired consumer still depends on the delete binding.
 /// The guard is required because:
@@ -1588,31 +1589,32 @@ pub fn block_deletes_on_prior_consumer_updates(
     plan: &mut Plan,
     prior_directives: &HashMap<ResourceId, PersistedDirectives>,
 ) {
-    let consumers: Vec<(
-        ResolvedResourceId,
-        crate::resource::StateDestroyDependencies,
-        ResolvedDependencies,
-        crate::resource::StateDestroyDependencies,
-    )> = plan
+    struct PriorConsumer {
+        id: ResolvedResourceId,
+        value_dependencies: crate::resource::StateDestroyDependencies,
+        explicit_dependencies: crate::resource::PersistedDestroyDependencies,
+        desired_dependencies: ResolvedDependencies,
+        desired_closure: crate::resource::StateDestroyDependencies,
+    }
+
+    let consumers: Vec<_> = plan
         .effects()
         .iter()
         .filter_map(|effect| match effect {
-            Effect::Update { from, to, .. } => {
-                let mut prior_dependencies = from.dependency_bindings.clone();
-                if let Some(directives) = prior_directives.get(&from.id) {
-                    prior_dependencies.extend_projected(&directives.depends_on);
-                }
-                Some((
-                    to.resolved_id(),
-                    prior_dependencies,
-                    to.all_dependencies().cloned().collect(),
-                    {
-                        let mut closure = to.state_value_destroy_dependencies().clone();
-                        closure.extend_projected(to.state_explicit_destroy_dependencies());
-                        closure
-                    },
-                ))
-            }
+            Effect::Update { from, to, .. } => Some(PriorConsumer {
+                id: to.resolved_id(),
+                value_dependencies: from.dependency_bindings.clone(),
+                explicit_dependencies: prior_directives
+                    .get(&from.id)
+                    .map(|directives| directives.depends_on.clone())
+                    .unwrap_or_default(),
+                desired_dependencies: to.all_dependencies().cloned().collect(),
+                desired_closure: {
+                    let mut closure = to.state_value_destroy_dependencies().clone();
+                    closure.extend_projected(to.state_explicit_destroy_dependencies());
+                    closure
+                },
+            }),
             Effect::Read { .. }
             | Effect::Create(_)
             | Effect::ResumeCreate { .. }
@@ -1638,25 +1640,29 @@ pub fn block_deletes_on_prior_consumer_updates(
         else {
             continue;
         };
-        for (consumer_id, prior_dependencies, desired_dependencies, desired_closure) in &consumers {
-            if consumer_id == id {
+        for consumer in &consumers {
+            if consumer.id == *id {
                 continue;
             }
-            let cause = match prior_dependencies.kind(id) {
-                Some(crate::resource::StateDependencyKind::OrderOnlyThroughWait)
-                    if !desired_closure.contains(id) =>
+            let cause = match (
+                consumer.value_dependencies.kind(id),
+                consumer.explicit_dependencies.contains(id),
+            ) {
+                (Some(crate::resource::StateDependencyKind::OrderOnlyThroughWait), _)
+                | (None, true)
+                    if !consumer.desired_closure.contains(id) =>
                 {
                     Some(PriorConsumerUpdateBlock::DependencyRemoved)
                 }
-                Some(crate::resource::StateDependencyKind::Value)
-                    if !desired_dependencies.contains(id) =>
+                (Some(crate::resource::StateDependencyKind::Value), _)
+                    if !consumer.desired_dependencies.contains(id) =>
                 {
                     Some(PriorConsumerUpdateBlock::PriorValue)
                 }
-                Some(crate::resource::StateDependencyKind::NotRecorded)
-                    if !desired_dependencies.contains(id) =>
+                (Some(crate::resource::StateDependencyKind::NotRecorded), _)
+                    if !consumer.desired_dependencies.contains(id) =>
                 {
-                    Some(if desired_closure.contains(id) {
+                    Some(if consumer.desired_closure.contains(id) {
                         PriorConsumerUpdateBlock::PriorNotRecorded
                     } else {
                         PriorConsumerUpdateBlock::DependencyRemoved
@@ -1665,8 +1671,8 @@ pub fn block_deletes_on_prior_consumer_updates(
                 _ => None,
             };
             if let Some(cause) = cause {
-                blocked_by_updates.insert(consumer_id.clone());
-                blocks.insert((id.clone(), consumer_id.clone()), cause);
+                blocked_by_updates.insert(consumer.id.clone());
+                blocks.insert((id.clone(), consumer.id.clone()), cause);
             }
         }
     }
