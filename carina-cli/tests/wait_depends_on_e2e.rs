@@ -152,7 +152,7 @@ impl Scenario {
         );
     }
 
-    fn assert_order(&self, target: Target, reader: Reader, changed_read: bool, saved: bool) {
+    fn assert_order(&self, target: Target, reader: Reader, saved: bool) {
         let operations = self.operations();
         let mut expected = match (target, reader) {
             (Target::Update, _) => vec!["update test.resource.v"],
@@ -184,9 +184,7 @@ impl Scenario {
             }
             Reader::Read => {
                 expected.push("read iam.Roles.q");
-                if changed_read {
-                    expected.push("update test.resource.c");
-                }
+                expected.push("update test.resource.c");
             }
         }
         if matches!(target, Target::CreateBeforeDestroy) && !matches!(reader, Reader::Read) {
@@ -248,7 +246,7 @@ fn managed(target: Target, reader: Reader) {
             "{}",
             text(&output)
         );
-        scenario.assert_order(target, reader, false, saved);
+        scenario.assert_order(target, reader, saved);
         scenario.clean();
     }
 }
@@ -276,6 +274,13 @@ fn data_source(target: Target) {
     for saved in [false, true] {
         for changed_read in [false, true] {
             let scenario = Scenario::applied(target, Reader::Read);
+            let before_state = scenario.json("carina.state.json");
+            let before_attributes = &before_state["resources"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["identity"] == "c")
+                .unwrap()["current"]["attributes"];
             scenario.configure(target, Reader::Read, true);
             if changed_read {
                 let mut seed = scenario.json("mock.json");
@@ -300,7 +305,21 @@ fn data_source(target: Target) {
                 "--auto-approve",
                 if saved { "change.plan" } else { "." },
             ]);
-            scenario.assert_order(target, Reader::Read, changed_read, saved);
+            scenario.assert_order(target, Reader::Read, saved);
+            if !changed_read {
+                let after_state = scenario.json("carina.state.json");
+                let after_attributes = &after_state["resources"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|row| row["identity"] == "c")
+                    .unwrap()["current"]["attributes"];
+                assert!(before_attributes.is_object(), "{before_state:#}");
+                assert_eq!(
+                    after_attributes, before_attributes,
+                    "same-value update must preserve c's attributes: {target:?}, saved={saved}"
+                );
+            }
             scenario.clean();
         }
     }
@@ -406,7 +425,7 @@ fn wait_depends_on_v22_requires_refresh_before_new_ordering() {
     scenario.run(&["plan", "."]);
     scenario.clear();
     scenario.run(&["apply", "--auto-approve", "."]);
-    scenario.assert_order(Target::DestroyBeforeCreate, Reader::Update, false, false);
+    scenario.assert_order(Target::DestroyBeforeCreate, Reader::Update, false);
     scenario.clean();
 }
 
@@ -487,7 +506,7 @@ fn apply_reader_update_before_replacement(saved: bool) {
     scenario.run(&["plan", "."]);
     scenario.clear();
     scenario.run(&["apply", "--auto-approve", "."]);
-    scenario.assert_order(Target::DestroyBeforeCreate, Reader::Update, false, false);
+    scenario.assert_order(Target::DestroyBeforeCreate, Reader::Update, false);
     scenario.clean();
 }
 

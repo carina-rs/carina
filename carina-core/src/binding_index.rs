@@ -3880,30 +3880,6 @@ impl ResolvedBindings {
         self.record_observation(binding, resource_attrs, state, completeness, source, modes);
     }
 
-    /// Publish an unchanged update from its current observation. No desired
-    /// value was sent, so it cannot supply new attributes or secret shapes.
-    pub(crate) fn record_unchanged_update(
-        &mut self,
-        binding: Option<&str>,
-        state: &crate::resource::SnapshotState,
-        schemas: &crate::schema::SchemaRegistry,
-    ) {
-        let mut state = state.clone();
-        state.materialize_partial_read_unknowns();
-        let observed = SecretPreservingAttributes::from_provider_values(
-            state.attributes.iter(),
-            state.attributes.iter(),
-        );
-        self.record_applied(
-            binding,
-            &observed,
-            &state,
-            BindingCompleteness::Complete,
-            BindingValueSource::Managed,
-            schemas,
-        );
-    }
-
     pub(crate) fn record_data_source_read<S, D, P: crate::resource::StateValueLeaf>(
         &mut self,
         data_source: &crate::resource::DataSource<
