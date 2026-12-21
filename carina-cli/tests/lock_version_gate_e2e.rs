@@ -21,23 +21,14 @@ fn init_plan_and_validate_reject_format5_locks_without_rewriting() {
     }
     let lock_path = project.path().join("carina-providers.lock");
     let init = ProjectCommand::new("init", project.path()).to_string();
-    let prefix = "uses format version 5, but this Carina reads only version 6. Carina v0.21.0 is the last release that reads format 5.";
-    for (before, recovery) in [
-        (
-            "version = 5\n",
-            format!(
-                "This lock has no provider entries. If the project declares no providers to install, `{init}` with Carina v0.21.0 does not rewrite it; a lock with no provider entries can be deleted, and `{init}` re-creates it."
-            ),
-        ),
-        (
-            "version = 5\n[[provider]]\nname = 'unused'\nsource = 'file://unused.wasm'\nmode = 'file'\nsha256 = 'abc'\n",
-            format!(
-                "Run `{init}` with Carina v0.21.0 to rewrite the lock as format 6; it does so when the project declares at least one provider to install (pins and egress consent are carried over)."
-            ),
-        ),
+    let expected = format!(
+        "uses format version 5, but this Carina reads only version 6. Carina v0.21.0 is the last release that reads format 5. Run `{init}` with Carina v0.21.0 to rewrite it as format 6, then upgrade. If the project declares no provider to install, v0.21.0 leaves the file unchanged; delete the lock file instead, and `{init}` writes a new one once the project declares a provider to install."
+    );
+    for before in [
+        "version = 5\n",
+        "version = 5\n[[provider]]\nname = 'unused'\nsource = 'file://unused.wasm'\nmode = 'file'\nsha256 = 'abc'\n",
     ] {
         fs::write(&lock_path, before).unwrap();
-        let expected = format!("{prefix} {recovery}");
         for command in ["init", "plan", "validate"] {
             let output = command_output::output(
                 Command::new(env!("CARGO_BIN_EXE_carina"))

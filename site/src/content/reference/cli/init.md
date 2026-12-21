@@ -48,9 +48,9 @@ Require the lock file to match `providers.crn` exactly. Errors if any declared p
 
 Carina reads and writes only provider lock format 6. Formats 1–5, GitHub entries without an exact release tag and asset ID or revision artifact ID, and legacy signer pins are rejected in every mode.
 
-For a format-5 lock, run `carina init [path]` with Carina v0.21.0, the last release that reads format 5. This init saves the lock as format 6 when it resolves at least one provider. Pins and egress consent are carried over.
+For a format-5 lock, run `carina init [path]` with Carina v0.21.0, the last release that reads format 5, to rewrite it as format 6, then upgrade. It rewrites the lock when the project declares a provider that init resolves.
 
-If the lock has no provider entries and the project declares no providers to install, that init does not rewrite it. A lock with no provider entries can be deleted, and `carina init [path]` re-creates it.
+If the project declares no provider to install, v0.21.0 leaves the file unchanged; delete the lock file instead. `carina init [path]` writes a new lock once the project declares a provider to install.
 
 For formats 1–4, first run `carina init [path]` with Carina v0.15.0. If it requires a recovery command such as `providers repin-discovery` or `providers repin-identity`, run that command with v0.15.0 first, then run `carina init [path]` again. This writes format 5, so next run `carina init [path]` with Carina v0.21.0 to rewrite it as format 6 before using the current Carina.
 

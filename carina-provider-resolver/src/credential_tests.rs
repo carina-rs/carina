@@ -167,9 +167,17 @@ fn format5_lock_with_declared_credentials_is_rejected() {
     std::fs::write(&path, &encoded).unwrap();
     let error = crate::LockFile::load(&project).unwrap_err();
     assert!(matches!(
-        error,
+        &error,
         crate::LockFileError::UnsupportedVersion { found: 5, .. }
     ));
+    let init = carina_core::hint::ProjectCommand::new("init", directory.path());
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "Lock file {} uses format version 5, but this Carina reads only version 6. Carina v0.21.0 is the last release that reads format 5. Run `{init}` with Carina v0.21.0 to rewrite it as format 6, then upgrade. If the project declares no provider to install, v0.21.0 leaves the file unchanged; delete the lock file instead, and `{init}` writes a new one once the project declares a provider to install.",
+            path.display()
+        )
+    );
     assert_eq!(std::fs::read_to_string(path).unwrap(), encoded);
 }
 #[test]

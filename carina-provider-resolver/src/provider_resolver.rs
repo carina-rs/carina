@@ -2215,15 +2215,6 @@ enum PreparedRegistryDiscoveryRepinState {
 #[derive(Deserialize)]
 struct LockFileVersion {
     version: Option<u32>,
-    // Observe presence without requiring any provider-body shape.
-    provider: Option<toml::Value>,
-}
-
-/// Whether a lock-file header contains any provider entries.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LockFileProviderEntries {
-    Present,
-    Absent,
 }
 
 #[derive(Deserialize)]
@@ -2381,13 +2372,11 @@ define_lock_file_error! {
         project_dir: PathBuf,
         found: u32,
         supported: u32,
-        provider_entries: LockFileProviderEntries,
     } => Self::UnsupportedVersion {
         path: PathBuf::from("project/carina-providers.lock"),
         project_dir: PathBuf::from("project"),
-        found: 5,
+        found: 4,
         supported: LockFile::CURRENT_VERSION,
-        provider_entries: LockFileProviderEntries::Present,
     },
     InvalidVersion {
         found: u32,
@@ -2492,7 +2481,6 @@ impl fmt::Display for LockFileError {
                 project_dir,
                 found,
                 supported,
-                provider_entries,
             } => {
                 let init = ProjectCommand::new("init", project_dir);
                 write!(
@@ -2503,18 +2491,8 @@ impl fmt::Display for LockFileError {
                 if *found == 5 {
                     write!(
                         f,
-                        "Carina v0.21.0 is the last release that reads format 5. "
-                    )?;
-                    match provider_entries {
-                        LockFileProviderEntries::Present => write!(
-                            f,
-                            "Run `{init}` with Carina v0.21.0 to rewrite the lock as format 6; it does so when the project declares at least one provider to install (pins and egress consent are carried over)."
-                        ),
-                        LockFileProviderEntries::Absent => write!(
-                            f,
-                            "This lock has no provider entries. If the project declares no providers to install, `{init}` with Carina v0.21.0 does not rewrite it; a lock with no provider entries can be deleted, and `{init}` re-creates it."
-                        ),
-                    }
+                        "Carina v0.21.0 is the last release that reads format 5. Run `{init}` with Carina v0.21.0 to rewrite it as format 6, then upgrade. If the project declares no provider to install, v0.21.0 leaves the file unchanged; delete the lock file instead, and `{init}` writes a new one once the project declares a provider to install."
+                    )
                 } else {
                     write!(
                         f,
@@ -2823,13 +2801,6 @@ impl LockFile {
                 project_dir: project_dir.source_label(),
                 found: version,
                 supported: Self::CURRENT_VERSION,
-                provider_entries: match header.provider {
-                    None => LockFileProviderEntries::Absent,
-                    Some(toml::Value::Array(entries)) if entries.is_empty() => {
-                        LockFileProviderEntries::Absent
-                    }
-                    Some(_) => LockFileProviderEntries::Present,
-                },
             }),
             found if found > Self::CURRENT_VERSION => Err(LockFileError::VersionTooNew {
                 found,
@@ -13090,7 +13061,6 @@ sha256 = "abc"
                     LockFileError::UnsupportedVersion {
                         found: actual,
                         supported: 6,
-                        provider_entries: LockFileProviderEntries::Present,
                         ..
                     } if *actual == found
                 ),
@@ -13124,49 +13094,27 @@ sha256 = "abc"
     }
 
     #[test]
-    fn lock_load_rejects_format5_with_provider_entries() {
+    fn lock_load_rejects_format5_with_one_migration_message() {
         let path = Path::new("project/carina-providers.lock");
-        for entry in [
-            "name = 'widget'\nsource = 'file://widget.wasm'\nmode = 'file'\nsha256 = 'abc'\n",
-            "mode = 'an-old-mode'\ncredentials = 'not-a-current-credential-record'\n",
+        for content in [
+            "version = 5\n",
+            "version = 5\nprovider = []\n",
+            "version = 5\n[[provider]]\nname = 'widget'\nsource = 'file://widget.wasm'\nmode = 'file'\nsha256 = 'abc'\n",
+            "version = 5\n[[provider]]\nmode = 'an-old-mode'\ncredentials = 'not-a-current-credential-record'\n",
         ] {
-            let error =
-                LockFile::from_toml_str(&format!("version = 5\n[[provider]]\n{entry}"), path)
-                    .expect_err("format 5 must be rejected before decoding provider records");
-            assert!(matches!(
-                &error,
-                LockFileError::UnsupportedVersion {
-                    found: 5,
-                    supported: 6,
-                    provider_entries: LockFileProviderEntries::Present,
-                    ..
-                }
-            ));
-            assert_eq!(
-                error.to_string(),
-                "Lock file project/carina-providers.lock uses format version 5, but this Carina reads only version 6. Carina v0.21.0 is the last release that reads format 5. Run `carina init project` with Carina v0.21.0 to rewrite the lock as format 6; it does so when the project declares at least one provider to install (pins and egress consent are carried over)."
-            );
-        }
-    }
-
-    #[test]
-    fn lock_load_rejects_format5_without_provider_entries() {
-        let path = Path::new("project/carina-providers.lock");
-        for content in ["version = 5\n", "version = 5\nprovider = []\n"] {
             let error = LockFile::from_toml_str(content, path)
-                .expect_err("an empty format-5 lock must also be rejected");
+                .expect_err("format 5 must be rejected before decoding provider records");
             assert!(matches!(
                 &error,
                 LockFileError::UnsupportedVersion {
                     found: 5,
                     supported: 6,
-                    provider_entries: LockFileProviderEntries::Absent,
                     ..
                 }
             ));
             assert_eq!(
                 error.to_string(),
-                "Lock file project/carina-providers.lock uses format version 5, but this Carina reads only version 6. Carina v0.21.0 is the last release that reads format 5. This lock has no provider entries. If the project declares no providers to install, `carina init project` with Carina v0.21.0 does not rewrite it; a lock with no provider entries can be deleted, and `carina init project` re-creates it."
+                "Lock file project/carina-providers.lock uses format version 5, but this Carina reads only version 6. Carina v0.21.0 is the last release that reads format 5. Run `carina init project` with Carina v0.21.0 to rewrite it as format 6, then upgrade. If the project declares no provider to install, v0.21.0 leaves the file unchanged; delete the lock file instead, and `carina init project` writes a new one once the project declares a provider to install."
             );
         }
     }
@@ -14132,25 +14080,17 @@ transparency_log_present = false
     #[test]
     fn lock_file_error_messages_never_instruct_wholesale_deletion() {
         let mut errors = LockFileError::display_test_samples();
-        errors.extend(
-            [
-                (4, LockFileProviderEntries::Present),
-                (5, LockFileProviderEntries::Present),
-                (5, LockFileProviderEntries::Absent),
-            ]
-            .map(|(found, provider_entries)| {
-                (
-                    "UnsupportedVersion",
-                    LockFileError::UnsupportedVersion {
-                        path: PathBuf::from("project/carina-providers.lock"),
-                        project_dir: PathBuf::from("project"),
-                        found,
-                        supported: LockFile::CURRENT_VERSION,
-                        provider_entries,
-                    },
-                )
-            }),
-        );
+        errors.extend([4, 5].map(|found| {
+            (
+                "UnsupportedVersion",
+                LockFileError::UnsupportedVersion {
+                    path: PathBuf::from("project/carina-providers.lock"),
+                    project_dir: PathBuf::from("project"),
+                    found,
+                    supported: LockFile::CURRENT_VERSION,
+                },
+            )
+        }));
 
         let forbidden = [
             "delete",
@@ -14166,18 +14106,17 @@ transparency_log_present = false
             let mut rendered = error.to_string().to_ascii_lowercase();
             if let LockFileError::UnsupportedVersion {
                 found: 5,
-                provider_entries: LockFileProviderEntries::Absent,
                 project_dir,
                 ..
             } = error
             {
                 let init = ProjectCommand::new("init", project_dir);
+                let allowed_deletion = "if the project declares no provider to install, v0.21.0 leaves the file unchanged; delete the lock file instead";
                 let conditional = format!(
-                    "This lock has no provider entries. If the project declares no providers to install, `{init}` with Carina v0.21.0 does not rewrite it; a lock with no provider entries can be deleted, and `{init}` re-creates it."
+                    "{allowed_deletion}, and `{init}` writes a new one once the project declares a provider to install."
                 )
                 .to_ascii_lowercase();
                 assert!(rendered.contains(&conditional), "{rendered}");
-                let allowed_deletion = "a lock with no provider entries can be deleted";
                 assert_eq!(rendered.matches(allowed_deletion).count(), 1, "{rendered}");
                 // Exempt only this bounded clause; scan all remaining text below.
                 rendered = rendered.replacen(allowed_deletion, "", 1);
