@@ -24,7 +24,7 @@ fn init_and_plan_reject_format5_lock_without_rewriting() {
     fs::write(&lock_path, before).unwrap();
     let init = ProjectCommand::new("init", project.path()).to_string();
     let expected = format!(
-        "uses format version 5, but this Carina reads only version 6. Carina v0.21.0 is the last release that reads format 5. This lock has no provider entries, so `{init}` with Carina v0.21.0 does not rewrite it. A lock with no provider entries can be deleted; `{init}` re-creates it."
+        "uses format version 5, but this Carina reads only version 6. Carina v0.21.0 is the last release that reads format 5. This lock has no provider entries. If the project declares no providers to install, `{init}` with Carina v0.21.0 does not rewrite it; a lock with no provider entries can be deleted, and `{init}` re-creates it."
     );
     for command in ["init", "plan"] {
         let output = command_output::output(

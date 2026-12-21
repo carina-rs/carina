@@ -2216,7 +2216,6 @@ enum PreparedRegistryDiscoveryRepinState {
 struct LockFileVersion {
     version: Option<u32>,
     // Observe presence without requiring any provider-body shape.
-    #[serde(default)]
     provider: Option<toml::Value>,
 }
 
@@ -2509,11 +2508,11 @@ impl fmt::Display for LockFileError {
                     match provider_entries {
                         LockFileProviderEntries::Present => write!(
                             f,
-                            "Run `{init}` with Carina v0.21.0 to rewrite the lock as format 6 (pins and consent are carried over)."
+                            "Run `{init}` with Carina v0.21.0 to rewrite the lock as format 6 (pins and egress consent are carried over)."
                         ),
                         LockFileProviderEntries::Absent => write!(
                             f,
-                            "This lock has no provider entries, so `{init}` with Carina v0.21.0 does not rewrite it. A lock with no provider entries can be deleted; `{init}` re-creates it."
+                            "This lock has no provider entries. If the project declares no providers to install, `{init}` with Carina v0.21.0 does not rewrite it; a lock with no provider entries can be deleted, and `{init}` re-creates it."
                         ),
                     }
                 } else {
@@ -13145,7 +13144,7 @@ sha256 = "abc"
             ));
             assert_eq!(
                 error.to_string(),
-                "Lock file project/carina-providers.lock uses format version 5, but this Carina reads only version 6. Carina v0.21.0 is the last release that reads format 5. Run `carina init project` with Carina v0.21.0 to rewrite the lock as format 6 (pins and consent are carried over)."
+                "Lock file project/carina-providers.lock uses format version 5, but this Carina reads only version 6. Carina v0.21.0 is the last release that reads format 5. Run `carina init project` with Carina v0.21.0 to rewrite the lock as format 6 (pins and egress consent are carried over)."
             );
         }
     }
@@ -13167,7 +13166,7 @@ sha256 = "abc"
             ));
             assert_eq!(
                 error.to_string(),
-                "Lock file project/carina-providers.lock uses format version 5, but this Carina reads only version 6. Carina v0.21.0 is the last release that reads format 5. This lock has no provider entries, so `carina init project` with Carina v0.21.0 does not rewrite it. A lock with no provider entries can be deleted; `carina init project` re-creates it."
+                "Lock file project/carina-providers.lock uses format version 5, but this Carina reads only version 6. Carina v0.21.0 is the last release that reads format 5. This lock has no provider entries. If the project declares no providers to install, `carina init project` with Carina v0.21.0 does not rewrite it; a lock with no provider entries can be deleted, and `carina init project` re-creates it."
             );
         }
     }

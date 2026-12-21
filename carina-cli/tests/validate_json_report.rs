@@ -1214,14 +1214,13 @@ fn validate_reports_unsupported_lock_versions_in_human_and_json() {
         } else if providers.is_empty() {
             expected.extend([
                 "the last release that reads format 5".into(),
-                format!("This lock has no provider entries, so `{init}` with Carina v0.21.0 does not rewrite it"),
-                format!("A lock with no provider entries can be deleted; `{init}` re-creates it"),
+                format!("This lock has no provider entries. If the project declares no providers to install, `{init}` with Carina v0.21.0 does not rewrite it; a lock with no provider entries can be deleted, and `{init}` re-creates it."),
             ]);
         } else {
             expected.extend([
                 "the last release that reads format 5".into(),
                 format!("Run `{init}` with Carina v0.21.0 to rewrite the lock as format 6"),
-                "pins and consent are carried over".into(),
+                "pins and egress consent are carried over".into(),
             ]);
             assert!(!message.contains("deleted"), "{json}");
         }
