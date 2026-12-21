@@ -138,8 +138,13 @@ Consent belongs to the canonical source and exact ordered declaration. Lock form
 stores only the consent kind and attribute-to-name lists under `[provider.credentials]`.
 Init prompts, accepts `--accept-credentials` / `CARINA_ACCEPT_CREDENTIALS`, or records
 verified carina-rs signature evidence. Credential and egress consent are independent.
-Format 5 temporarily reads as format 6 with no credential consent (carina#4741);
-older formats remain rejected. Init writes format 6.
+Provider lock formats older than 6 are rejected (carina#4741). Init writes format 6.
+Carina v0.21.0 is the last release that reads format 5. Run its init to rewrite
+the lock as format 6, then upgrade. It rewrites the lock when the project declares
+a provider that init resolves. If the project declares no provider to install,
+v0.21.0 leaves the file unchanged; delete the lock file instead. Init writes a
+new lock once the project declares a provider to install. Formats 1–4 must first be rewritten
+with Carina v0.15.0 init as format 5, then with Carina v0.21.0 init as format 6.
 
 Resolver/CLI retain concrete source-bound consent witnesses. Only the resolver's
 `read_declared_secret` can read declared defaults; it selects the first nonempty

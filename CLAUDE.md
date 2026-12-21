@@ -767,7 +767,7 @@ type each bullet names; read that type's rustdoc for the details.
   authority. ReadOnlyProviderConfigs carries the same payloads without desired
   projections. Agreed defaults come from the version-1 carina:credentials section;
   init reads bytes only and records source/ordered-declaration consent in lock 6.
-  Format 5 temporarily reads without credential records (carina#4741).
+  Provider lock formats older than 6 are rejected (carina#4741).
   ProviderConfigDeclaration keeps schemas and agreed default descriptions together
   across context copies.
   Resolver/CLI alone hold concrete consent witnesses. The resolver's sole declared
