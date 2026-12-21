@@ -376,10 +376,7 @@ pub fn build_destroy_delete_effects(
                 continue;
             }
             Some(Current::CreateOutcomeUnknown(unknown)) => {
-                errors.push(PlanError::create_outcome_unknown(
-                    unknown.id().clone(),
-                    unknown.issued_names().clone(),
-                ));
+                errors.push(PlanError::create_outcome_unknown(unknown));
                 continue;
             }
             None => {

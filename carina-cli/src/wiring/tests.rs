@@ -6443,10 +6443,16 @@ fn import_replaces_only_a_create_outcome_unknown_row() {
 
     let removed_blocks = vec![StateBlock::Removed { from: address }];
     let mut removed_plan = Plan::new();
-    removed_plan.add_error(PlanError::create_outcome_unknown(
-        resource.id.clone(),
-        carina_core::provider::IssuedNames::NotRecorded,
-    ));
+    let CurrentInstance::CreateOutcomeUnknown { unknown } = state_file
+        .as_ref()
+        .unwrap()
+        .find_resource_for_id(&resource.id)
+        .unwrap()
+        .current()
+    else {
+        panic!("fixture must retain an unknown outcome");
+    };
+    removed_plan.add_error(PlanError::create_outcome_unknown(unknown));
     carina_core::validation::deferred_types::with_session_for_test(
         &carina_core::parser::LoadedProviderContext::empty_for_test(),
         |session| {
@@ -6469,7 +6475,7 @@ fn import_replaces_only_a_create_outcome_unknown_row() {
     assert!(matches!(
         removed_plan.errors(),
         [PlanError {
-            kind: carina_core::plan::PlanErrorKind::CreateOutcomeUnknown { .. },
+            kind: carina_core::plan::PlanErrorKind::CreateOutcomeUnknown(_),
             ..
         }]
     ));
@@ -6534,10 +6540,16 @@ fn import_does_not_suppress_unknown_outcome_from_another_provider_instance() {
 
     let mut plan = Plan::new();
     plan.add(Effect::Create(resolved(imported.clone())));
-    plan.add_error(PlanError::create_outcome_unknown(
-        unknown_id.clone(),
-        carina_core::provider::IssuedNames::NotRecorded,
-    ));
+    let CurrentInstance::CreateOutcomeUnknown { unknown } = state_file
+        .as_ref()
+        .unwrap()
+        .find_resource_for_id(&unknown_id)
+        .unwrap()
+        .current()
+    else {
+        panic!("fixture must retain an unknown outcome");
+    };
+    plan.add_error(PlanError::create_outcome_unknown(unknown));
     carina_core::validation::deferred_types::with_session_for_test(
         &carina_core::parser::LoadedProviderContext::empty_for_test(),
         |session| {
@@ -6562,8 +6574,9 @@ fn import_does_not_suppress_unknown_outcome_from_another_provider_instance() {
         plan.errors(),
         [PlanError {
             resource_id,
-            kind: PlanErrorKind::CreateOutcomeUnknown { resource, issued_names: carina_core::provider::IssuedNames::NotRecorded },
-        }] if resource_id == &unknown_id && resource == &unknown_id
+            kind: PlanErrorKind::CreateOutcomeUnknown(recovery),
+        }] if resource_id == &unknown_id && recovery.resource() == &unknown_id
+            && matches!(recovery.issued_names(), carina_core::provider::IssuedNames::NotRecorded)
     ));
 }
 

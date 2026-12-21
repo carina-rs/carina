@@ -3275,11 +3275,19 @@ impl FreshPendingCreate {
                 self.identifier().cloned(),
                 write_only,
                 secrets,
-                self.writeback.issued_names().clone(),
+                self.persisted_issued_names(),
             )),
             started_at: self.started_at.clone(),
             dependency_bindings: Default::default(),
         }
+    }
+
+    fn persisted_issued_names(&self) -> IssuedNames {
+        let mut issued_names = self.writeback.issued_names().clone();
+        if let (IssuedNames::Recorded(names), Sent::Only(sent)) = (&mut issued_names, &self.sent) {
+            names.0.retain_keys(|key| sent.contains(key));
+        }
+        issued_names
     }
 }
 
@@ -3489,6 +3497,13 @@ impl PollAttempt {
 /// ]).unwrap();
 /// let _ = IssuedNames::Recorded(attributes);
 /// ```
+///
+/// Sent membership is applied by the pending record during persistence:
+///
+/// ```compile_fail,E0599
+/// use carina_core::provider::{IssuedNames, Sent};
+/// fn restrict(names: &mut IssuedNames, sent: &Sent) { names.retain_sent(sent); }
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(untagged)]
 pub enum IssuedNames {
@@ -3542,12 +3557,6 @@ impl IssuedNames {
             .map(|names| Self::Recorded(RecordedNames(names)))
     }
 
-    pub(crate) fn retain_sent(&mut self, sent: &Sent) {
-        if let (Self::Recorded(names), Sent::Only(sent)) = (self, sent) {
-            names.0.retain_keys(|key| sent.contains(key));
-        }
-    }
-
     pub(crate) fn is_not_recorded(&self) -> bool {
         matches!(self, Self::NotRecorded)
     }
@@ -3582,7 +3591,7 @@ pub struct PendingEnvelope {
 }
 
 impl PendingEnvelope {
-    pub(crate) fn new(
+    fn new(
         token: PendingToken,
         identifier: Option<AppliedIdentifier>,
         write_only: PersistedAttributes,
@@ -4173,10 +4182,6 @@ impl InFlightCreate<ProviderCreateRecord> {
     }
 
     pub(crate) fn into_writeback(self, attributes: PreparedCreateWriteback) -> InFlightCreate {
-        let attributes = match &self.pending {
-            PendingRecord::Fresh(fresh) => attributes.with_sent(fresh.sent()),
-            PendingRecord::Persisted(_) => attributes,
-        };
         self.map_writeback(|ProviderCreateRecord| attributes)
     }
 }
@@ -5341,7 +5346,7 @@ impl DeleteAttempt {
 ///
 /// A provider cannot mint a fresh attempt after consuming the real one:
 ///
-/// ```compile_fail
+/// ```compile_fail,E0599
 /// use carina_core::provider::{
 ///     AppliedIdentifier, CreateAttempt, CreateFailure, ProviderError, Sent,
 /// };
@@ -5363,6 +5368,15 @@ impl DeleteAttempt {
 /// use carina_core::{provider::CreateAttempt, resource::ResourceId};
 /// let attempt = CreateAttempt::for_test(ResourceId::with_provider_identity("p", "t", "n", None));
 /// ```
+///
+/// Callers cannot supply names when constructing an attempt:
+///
+/// ```compile_fail,E0599
+/// use carina_core::{provider::{CreateAttempt, IssuedNames}, resource::ResourceId};
+/// fn forge(id: ResourceId, names: IssuedNames) {
+///     let _ = CreateAttempt::from_prepared_request(id, names, todo!());
+/// }
+/// ```
 #[derive(Debug)]
 pub struct CreateAttempt {
     id: ResourceId,
@@ -5372,15 +5386,18 @@ pub struct CreateAttempt {
 }
 
 impl CreateAttempt {
-    pub(crate) fn from_prepared_request(
-        id: ResourceId,
-        issued_names: IssuedNames,
+    pub(crate) fn from_permit(
+        permit: &crate::replacement::CreatePermit,
         cancellation: CreateCallCancellationReporter,
     ) -> Self {
         Self {
-            id,
+            id: permit.target().clone(),
             started_at: Timestamp::now(),
-            issued_names,
+            issued_names: permit
+                .prepared_write()
+                .create_writeback()
+                .issued_names()
+                .clone(),
             cancellation,
         }
     }
@@ -5389,11 +5406,13 @@ impl CreateAttempt {
     pub(crate) fn new(id: ResourceId) -> (Self, CreateCallCancellationReceiver) {
         let (reporter, receiver) = CreateCallCancellationReporter::channel();
         (
-            Self::from_prepared_request(
+            Self {
                 id,
-                serde_json::from_str("{}").expect("empty issued-name fixture must decode"),
-                reporter,
-            ),
+                started_at: Timestamp::now(),
+                issued_names: serde_json::from_str("{}")
+                    .expect("empty issued-name fixture must decode"),
+                cancellation: reporter,
+            },
             receiver,
         )
     }
@@ -12383,6 +12402,53 @@ mod tests {
             Some(&original),
             "an issued continuation must keep the identifier it was issued with"
         );
+    }
+
+    #[test]
+    fn fresh_pending_persist_restricts_issued_names_using_its_own_sent_record() {
+        let mut resource: Resource =
+            Resource::with_provider("test", "widget", "issued-names", None);
+        resource.prefixes = BTreeMap::from([
+            ("name".into(), "a-".into()),
+            ("other_name".into(), "b-".into()),
+        ]);
+        resource.set_attr(
+            "name",
+            Value::Concrete(ConcreteValue::String("a-issued12".into())),
+        );
+        resource.set_attr(
+            "other_name",
+            Value::Concrete(ConcreteValue::String("b-issued34".into())),
+        );
+        let permit = crate::test_utils::prepared_write::create_permit(&resource);
+        let writeback = permit.prepared_write().create_writeback().clone();
+        for (sent, expected) in [
+            (
+                Sent::AllRequestAttributes,
+                serde_json::json!({"name": "a-issued12", "other_name": "b-issued34"}),
+            ),
+            (
+                Sent::only(["name"]),
+                serde_json::json!({"name": "a-issued12"}),
+            ),
+            (Sent::only(Vec::<String>::new()), serde_json::json!({})),
+        ] {
+            let fresh = FreshPendingCreate {
+                id: resource.id.clone(),
+                writeback: Box::new(writeback.clone()),
+                token: PendingToken::new("pending"),
+                progress: CreateProgress::Operating { identifier: None },
+                sent,
+                poll_after_secs: 1,
+                started_at: Timestamp::now(),
+            };
+            let persisted = fresh.persist(Default::default(), Default::default());
+            assert_eq!(
+                serde_json::to_value(persisted.issued_names()).unwrap(),
+                expected
+            );
+            assert_eq!(fresh.writeback().issued_names(), writeback.issued_names());
+        }
     }
 
     #[test]

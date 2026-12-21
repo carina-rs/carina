@@ -38,6 +38,8 @@ pub use delete::{
     dispatch_delete,
 };
 pub use import::{ImportOutcome, execute_import};
+#[doc(hidden)]
+pub use input_discharge::PreparedRequest;
 pub use input_discharge::{DeletePermit, PreparedCreateWriteback, PreparedWrite};
 pub use parallel::classify_stalled_effects;
 pub use wait::StartMarker;
@@ -172,12 +174,7 @@ mod create_dispatch {
         let (reporter, cancellation) = crate::provider::CreateCallCancellationReporter::channel();
         (
             async move {
-                let write = permit.prepared_write();
-                let attempt = crate::provider::CreateAttempt::from_prepared_request(
-                    permit.target().clone(),
-                    write.create_writeback().issued_names().clone(),
-                    reporter,
-                );
+                let attempt = crate::provider::CreateAttempt::from_permit(&permit, reporter);
                 dispatch_create_with_attempt(provider, permit, attempt).await
             },
             cancellation,

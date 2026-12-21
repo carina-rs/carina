@@ -77,7 +77,7 @@ pub(crate) use release_witness::{ReleaseWitness, write_resource_state};
 
 use carina_core::effect::{AddressedMoves, ResolvedExplicitMove, ResolvedMovePairs};
 use carina_core::paths::ResolvedPath;
-use carina_core::provider::{IssuedNames, MetadataComparisonResolver, ResourceComparisonResolver};
+use carina_core::provider::{MetadataComparisonResolver, ResourceComparisonResolver};
 use carina_core::resource::PersistedDirectives;
 use carina_core::state_document::CurrentInstance;
 use carina_core::validation::admission::configuration::provider::{
@@ -4203,14 +4203,12 @@ fn prefix_state_info(
     persisted: &ResourceState,
     current: Option<&State>,
 ) -> Option<PrefixStateInfo> {
-    let (persisted_values, issued_names) = match persisted.current() {
+    let (persisted_values, pending) = match persisted.current() {
         CurrentInstance::Applied { attributes, .. }
         | CurrentInstance::MissingIdentifier { attributes, .. } => {
-            (attributes.plain_string_values(), IssuedNames::NotRecorded)
+            (attributes.plain_string_values(), None)
         }
-        CurrentInstance::CreateInFlight { pending } => {
-            (BTreeMap::new(), pending.issued_names().clone())
-        }
+        CurrentInstance::CreateInFlight { pending } => (BTreeMap::new(), Some(pending)),
         CurrentInstance::None | CurrentInstance::CreateOutcomeUnknown { .. } => return None,
     };
     let mut attribute_values = BTreeMap::new();
@@ -4256,11 +4254,11 @@ fn prefix_state_info(
         }
     }
 
-    Some(PrefixStateInfo {
-        prefixes: persisted.prefixes.clone(),
+    Some(PrefixStateInfo::new(
+        persisted.prefixes.clone(),
         attribute_values,
-        issued_names,
-    })
+        pending,
+    ))
 }
 
 type PrefixStateKey = (String, String, String);

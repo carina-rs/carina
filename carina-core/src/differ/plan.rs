@@ -2255,10 +2255,7 @@ fn add_outcome_unknown_error(
         .iter()
         .any(|replacement| replacement.resource_id() == unknown.id())
     {
-        plan.add_error(PlanError::create_outcome_unknown(
-            unknown.id().clone(),
-            unknown.issued_names().clone(),
-        ));
+        plan.add_error(PlanError::create_outcome_unknown(unknown));
     }
 }
 

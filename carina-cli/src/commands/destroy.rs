@@ -3557,7 +3557,7 @@ mod tests {
         assert!(matches!(
             errors.as_slice(),
             [carina_core::plan::PlanError {
-                kind: carina_core::plan::PlanErrorKind::CreateOutcomeUnknown { .. },
+                kind: carina_core::plan::PlanErrorKind::CreateOutcomeUnknown(_),
                 ..
             }]
         ));

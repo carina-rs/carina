@@ -32,7 +32,8 @@ use crate::effect::ResolvedMove;
 use crate::name_override::NameOverride;
 use crate::parser::{SourceSpan, StateBlock, StateBlockAddress};
 use crate::provider::{
-    ComparisonResolutionError, IssuedNames, ProviderFactory, ResourceComparisonResolver,
+    ComparisonResolutionError, InFlightCreate, IssuedNames, ProviderFactory,
+    ResourceComparisonResolver,
 };
 use crate::resource::{
     AnonymousIdentityModuleSource, ApplyTimeUnknown, BindingAddress, ConcreteValue, DataSource,
@@ -1900,6 +1901,22 @@ pub fn resolve_attr_prefix_findings<
 }
 
 /// State information needed for prefix reconciliation.
+///
+/// Issued names can only be read from a persisted pending record:
+///
+/// ```compile_fail,E0451
+/// use carina_core::{identifier::PrefixStateInfo, provider::IssuedNames};
+/// let info = PrefixStateInfo {
+///     prefixes: Default::default(),
+///     attribute_values: Default::default(),
+///     issued_names: IssuedNames::NotRecorded,
+/// };
+/// ```
+///
+/// ```compile_fail,E0616
+/// use carina_core::{identifier::PrefixStateInfo, provider::IssuedNames};
+/// fn replace(info: &mut PrefixStateInfo) { info.issued_names = IssuedNames::NotRecorded; }
+/// ```
 #[derive(Clone)]
 pub struct PrefixStateInfo {
     /// Attribute prefixes stored in state (e.g., {"bucket_name": "my-app-"})
@@ -1907,7 +1924,24 @@ pub struct PrefixStateInfo {
     /// Attribute values available for prefix reconciliation.
     pub attribute_values: BTreeMap<String, PrefixStateValue>,
     /// Prefix-generated names sent by an unfinished create, if recorded.
-    pub issued_names: IssuedNames,
+    issued_names: IssuedNames,
+}
+
+impl PrefixStateInfo {
+    /// Read issued names from the state row's pending create, if it has one.
+    pub fn new(
+        prefixes: BTreeMap<String, String>,
+        attribute_values: BTreeMap<String, PrefixStateValue>,
+        pending: Option<&InFlightCreate>,
+    ) -> Self {
+        Self {
+            prefixes,
+            attribute_values,
+            issued_names: pending.map_or(IssuedNames::NotRecorded, |pending| {
+                pending.issued_names().clone()
+            }),
+        }
+    }
 }
 
 /// Persisted prefix value, including the typed case where a completed create

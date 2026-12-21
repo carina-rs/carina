@@ -20,7 +20,7 @@ use crate::effect::{
 };
 use crate::hint::ProjectCommand;
 use crate::module_resolver::ModuleConstraintDiagnostic;
-use crate::provider::{AppliedIdentifier, IssuedNames, Timestamp};
+use crate::provider::{AppliedIdentifier, IssuedNames, Timestamp, UnknownCreateOutcome};
 use crate::replacement::{CheckedReplacement, ReplacementInputs, ReplacementScheduling};
 use crate::resolved_graph::WaitSchedulerId;
 #[cfg(test)]
@@ -40,17 +40,13 @@ const SCHEMA_DEFAULT_PREVENT_DESTROY_OPT_OUT: &str =
 /// Rendering requires the project directory because some variants contain a
 /// project-scoped recovery command:
 ///
-/// ```compile_fail
-/// use carina_core::plan::PlanError;
-/// use carina_core::resource::ResourceId;
+/// ```compile_fail,E0599
+/// use carina_core::{plan::PlanError, provider::UnknownCreateOutcome};
 ///
-/// let error = PlanError::create_outcome_unknown(ResourceId::with_provider_identity(
-///     "awscc",
-///     "ec2.Vpc",
-///     "main",
-///     None,
-/// ), carina_core::provider::IssuedNames::NotRecorded);
-/// let _ = error.to_string();
+/// fn render_without_project(unknown: &UnknownCreateOutcome) {
+///     let error = PlanError::create_outcome_unknown(unknown);
+///     let _ = error.to_string();
+/// }
 /// ```
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PlanError {
@@ -143,6 +139,17 @@ pub enum CreateBeforeDestroyError {
     ReplacementCannotCoexist(#[from] ReplacementCannotCoexistError),
 }
 
+/// Structured plan failures cannot be supplied caller-made issued names.
+///
+/// ```compile_fail,E0559
+/// use carina_core::{plan::PlanErrorKind, provider::IssuedNames, resource::ResourceId};
+/// fn forge(resource: ResourceId) {
+///     let _ = PlanErrorKind::CreateOutcomeUnknown {
+///         resource,
+///         issued_names: IssuedNames::NotRecorded,
+///     };
+/// }
+/// ```
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum PlanErrorKind {
     InputRule {
@@ -175,14 +182,7 @@ pub enum PlanErrorKind {
     DestroyCreateInFlight,
     /// The initial create may have reached the provider, but returned neither
     /// an identifier nor a continuation that could classify its outcome.
-    CreateOutcomeUnknown {
-        resource: ResourceId,
-        #[serde(
-            default = "crate::provider::issued_names_not_recorded",
-            skip_serializing_if = "IssuedNames::is_not_recorded"
-        )]
-        issued_names: IssuedNames,
-    },
+    CreateOutcomeUnknown(UnknownCreateRecovery),
     /// Desired provider routing no longer matches the route that issued the
     /// persisted create.
     ResumeCreateRoutingMismatch {
@@ -243,6 +243,42 @@ pub enum PlanErrorKind {
     UnavailableSecret(crate::resource::UnavailableSecretError),
 }
 
+/// Read-only recovery details retained from an outcome-unknown create.
+/// Saved plans keep the same resource and issued-name encoding.
+///
+/// ```compile_fail,E0451
+/// use carina_core::{plan::UnknownCreateRecovery, provider::IssuedNames, resource::ResourceId};
+/// fn forge(resource: ResourceId) -> UnknownCreateRecovery {
+///     UnknownCreateRecovery { resource, issued_names: IssuedNames::NotRecorded }
+/// }
+/// ```
+///
+/// ```compile_fail,E0616
+/// use carina_core::{plan::UnknownCreateRecovery, provider::IssuedNames};
+/// fn replace(recovery: &mut UnknownCreateRecovery) {
+///     recovery.issued_names = IssuedNames::NotRecorded;
+/// }
+/// ```
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UnknownCreateRecovery {
+    resource: ResourceId,
+    #[serde(
+        default = "crate::provider::issued_names_not_recorded",
+        skip_serializing_if = "IssuedNames::is_not_recorded"
+    )]
+    issued_names: IssuedNames,
+}
+
+impl UnknownCreateRecovery {
+    pub fn resource(&self) -> &ResourceId {
+        &self.resource
+    }
+
+    pub fn issued_names(&self) -> &IssuedNames {
+        &self.issued_names
+    }
+}
+
 /// The sole resolution seam for a resource that is confirmed absent after an
 /// outcome-unknown create.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -291,13 +327,29 @@ impl PlanError {
         )
     }
 
-    pub fn create_outcome_unknown(resource_id: ResourceId, issued_names: IssuedNames) -> Self {
+    /// Recovery names must come from the outcome-unknown create itself.
+    ///
+    /// ```compile_fail,E0061
+    /// use carina_core::{plan::PlanError, provider::IssuedNames, resource::ResourceId};
+    /// fn forge(id: ResourceId) {
+    ///     let _ = PlanError::create_outcome_unknown(id, IssuedNames::NotRecorded);
+    /// }
+    /// ```
+    pub fn create_outcome_unknown(unknown: &UnknownCreateOutcome) -> Self {
+        Self::create_outcome_unknown_at(unknown.id().clone(), unknown)
+    }
+
+    /// Use the locked row's address when it differs from the outcome's address.
+    pub fn create_outcome_unknown_at(
+        resource_id: ResourceId,
+        unknown: &UnknownCreateOutcome,
+    ) -> Self {
         Self::new(
             resource_id.clone(),
-            PlanErrorKind::CreateOutcomeUnknown {
+            PlanErrorKind::CreateOutcomeUnknown(UnknownCreateRecovery {
                 resource: resource_id,
-                issued_names,
-            },
+                issued_names: unknown.issued_names().clone(),
+            }),
         )
     }
 
@@ -474,7 +526,7 @@ impl PlanErrorKind {
             Self::DestroyCreateInFlight => f.write_str(
                 "saved state contains a create still in progress; run apply first to resume it before destroying",
             ),
-            Self::CreateOutcomeUnknown { resource, issued_names } => {
+            Self::CreateOutcomeUnknown(UnknownCreateRecovery { resource, issued_names }) => {
                 let address = create_outcome_unknown_address(resource);
                 let absent =
                     create_outcome_unknown_absent_resolution().hint(resource, project_dir);
@@ -620,7 +672,7 @@ impl PlanError {
             | PlanErrorKind::MissingProviderIdentifier
             | PlanErrorKind::CreateInFlightOrphan
             | PlanErrorKind::DestroyCreateInFlight
-            | PlanErrorKind::CreateOutcomeUnknown { .. }
+            | PlanErrorKind::CreateOutcomeUnknown(_)
             | PlanErrorKind::ResumeCreateRoutingMismatch { .. }
             | PlanErrorKind::InvalidImportProviderIdentifier
             | PlanErrorKind::MissingDeposedProviderIdentifier { .. }
@@ -2908,7 +2960,18 @@ mod tests {
             "main-vpc",
             Some("management".to_string()),
         );
-        let error = PlanError::create_outcome_unknown(resource, IssuedNames::NotRecorded);
+        let failure = crate::provider::CreateAttempt::new(resource)
+            .0
+            .outcome_unknown(
+                crate::provider::EgressSent::for_test(),
+                crate::provider::ProviderError::api_error("guest trapped"),
+            );
+        let crate::provider::CreateFailureKind::OutcomeUnknown { unknown, .. } =
+            failure.into_kind()
+        else {
+            panic!("fixture must retain the unknown create outcome");
+        };
+        let error = PlanError::create_outcome_unknown(&unknown);
         let rendered = error.display_with_project_dir(Path::new(".")).to_string();
 
         assert_eq!(
@@ -2930,25 +2993,40 @@ mod tests {
 
     #[test]
     fn create_outcome_unknown_hint_renders_issued_names_and_redacts_secret_hashes() {
-        let resource = ResourceId::with_provider_identity("mock", "test.resource", "r", None);
         let secret = "secret-prefix-issued12";
         let hash = crate::resource::RedactedSecretHash::generate(secret.as_bytes());
         for (issued_names, sent) in [
-            (IssuedNames::NotRecorded, ""),
-            (serde_json::from_str("{}").unwrap(), ""),
+            (None, ""),
+            (Some(serde_json::json!({})), ""),
             (
-                serde_json::from_value(serde_json::json!({"name": "a-804a0f92"})).unwrap(),
+                Some(serde_json::json!({"name": "a-804a0f92"})),
                 "; sent name = \"a-804a0f92\"",
             ),
             (
-                serde_json::from_value(serde_json::json!({
+                Some(serde_json::json!({
                     "name": {"$secret": hash.encoded_digest()}
-                }))
-                .unwrap(),
+                })),
                 "; sent name = (secret)",
             ),
         ] {
-            let error = PlanError::create_outcome_unknown(resource.clone(), issued_names);
+            let mut current = serde_json::json!({
+                "kind": "create_outcome_unknown",
+                "started_at": "2026-10-23T08:00:00Z",
+            });
+            if let Some(names) = &issued_names {
+                current["issued_names"] = names.clone();
+            }
+            let unknown = serde_json::from_value::<crate::provider::StateRowUnknownCreateOutcome>(
+                serde_json::json!({
+                    "provider": "mock",
+                    "resource_type": "test.resource",
+                    "identity": "r",
+                    "current": current,
+                }),
+            )
+            .unwrap()
+            .into_inner();
+            let error = PlanError::create_outcome_unknown(&unknown);
             let rendered = error.display_with_project_dir(Path::new(".")).to_string();
             assert_eq!(
                 rendered,
@@ -2958,7 +3036,53 @@ mod tests {
             );
             assert!(!rendered.contains(&hash.encoded_digest()));
             assert!(!rendered.contains(secret));
+
+            // Changing the Rust variant shape must preserve saved-plan JSON,
+            // including omission of legacy missing issued-name records.
+            let mut expected =
+                serde_json::json!({"CreateOutcomeUnknown": {"resource": unknown.id()}});
+            if let Some(names) = issued_names {
+                expected["CreateOutcomeUnknown"]["issued_names"] = names;
+            }
+            assert_eq!(serde_json::to_value(&error.kind).unwrap(), expected);
+            let round_trip: PlanErrorKind = serde_json::from_value(expected).unwrap();
+            assert_eq!(round_trip, error.kind);
         }
+    }
+
+    #[test]
+    fn create_outcome_unknown_error_keeps_locked_address_and_outcome_issued_names() {
+        let unknown = serde_json::from_value::<crate::provider::StateRowUnknownCreateOutcome>(
+            serde_json::json!({
+                "provider": "mock",
+                "resource_type": "test.resource",
+                "identity": "original",
+                "current": {
+                    "kind": "create_outcome_unknown",
+                    "started_at": "2026-10-23T08:00:00Z",
+                    "issued_names": {"name": "a-issued12"},
+                },
+            }),
+        )
+        .unwrap()
+        .into_inner();
+        let locked_id = ResourceId::with_provider_identity("mock", "test.resource", "locked", None);
+        let error = PlanError::create_outcome_unknown_at(locked_id.clone(), &unknown);
+        assert_eq!(error.resource_id, locked_id);
+        let PlanErrorKind::CreateOutcomeUnknown(recovery) = &error.kind else {
+            panic!("recovery must retain the outcome-unknown classification");
+        };
+        assert_eq!(recovery.resource(), &locked_id);
+        assert_eq!(recovery.issued_names(), unknown.issued_names());
+        let rendered = error.display_with_project_dir(Path::new(".")).to_string();
+        assert!(
+            rendered.contains("sent name = \"a-issued12\""),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("import { to = mock.test.resource \"locked\""),
+            "{rendered}"
+        );
     }
 
     #[test]
@@ -2969,7 +3093,18 @@ mod tests {
             "main vpc",
             Some("management".to_string()),
         );
-        let error = PlanError::create_outcome_unknown(resource, IssuedNames::NotRecorded);
+        let failure = crate::provider::CreateAttempt::new(resource)
+            .0
+            .outcome_unknown(
+                crate::provider::EgressSent::for_test(),
+                crate::provider::ProviderError::api_error("guest trapped"),
+            );
+        let crate::provider::CreateFailureKind::OutcomeUnknown { unknown, .. } =
+            failure.into_kind()
+        else {
+            panic!("fixture must retain the unknown create outcome");
+        };
+        let error = PlanError::create_outcome_unknown(&unknown);
 
         assert!(
             error

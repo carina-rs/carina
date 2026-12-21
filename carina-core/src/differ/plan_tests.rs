@@ -587,10 +587,8 @@ fn outcome_unknown_blocks_both_desired_create_and_orphan_cleanup() {
     assert!(desired_plan.effects().is_empty());
     assert_eq!(
         desired_plan.errors()[0].kind,
-        PlanErrorKind::CreateOutcomeUnknown {
-            resource: desired_id.clone(),
-            issued_names: serde_json::from_str("{}").unwrap(),
-        }
+        crate::plan::PlanError::create_outcome_unknown(&unknown_create_outcome(desired_id.clone()))
+            .kind
     );
 
     let orphan_id = ResourceId::with_provider_identity("mock", "test.Resource", "orphan", None);
@@ -622,10 +620,7 @@ fn outcome_unknown_blocks_both_desired_create_and_orphan_cleanup() {
     assert!(orphan_plan.effects().is_empty());
     assert_eq!(
         orphan_plan.errors()[0].kind,
-        PlanErrorKind::CreateOutcomeUnknown {
-            resource: orphan_id,
-            issued_names: serde_json::from_str("{}").unwrap(),
-        }
+        crate::plan::PlanError::create_outcome_unknown(&unknown_create_outcome(orphan_id)).kind
     );
 }
 
@@ -703,7 +698,7 @@ fn import_replacement_suppresses_only_the_matching_provider_instance() {
     assert_eq!(plan.errors()[0].resource_id, other_id);
     assert!(matches!(
         plan.errors()[0].kind,
-        PlanErrorKind::CreateOutcomeUnknown { .. }
+        PlanErrorKind::CreateOutcomeUnknown(_)
     ));
 }
 

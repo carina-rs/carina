@@ -2123,9 +2123,8 @@ impl DecodedPlanFile {
                     carina_state::CurrentInstance::CreateInFlight { pending: _pending } => true,
                     carina_state::CurrentInstance::CreateOutcomeUnknown { unknown } => {
                         if planned_unknown_origins.get(&locked_id) != Some(unknown.started_at()) {
-                            return Err(carina_core::plan::PlanError::create_outcome_unknown(
-                                locked_id,
-                                unknown.issued_names().clone(),
+                            return Err(carina_core::plan::PlanError::create_outcome_unknown_at(
+                                locked_id, unknown,
                             )
                             .into());
                         }
@@ -2213,8 +2212,7 @@ impl DecodedPlanFile {
                             Current::CreateOutcomeUnknown(unknown),
                         ) => {
                             return Err(carina_core::plan::PlanError::create_outcome_unknown(
-                                unknown.id().clone(),
-                                unknown.issued_names().clone(),
+                                &unknown,
                             )
                             .into());
                         }

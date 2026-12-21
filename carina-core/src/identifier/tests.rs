@@ -2970,16 +2970,16 @@ fn test_reconcile_prefixed_names_reuses_state_name_when_prefix_matches() {
 
     let mut resources = vec![resource];
     reconcile_prefixed_names(&mut resources, &|_provider, _resource_type, _name| {
-        Some(PrefixStateInfo {
-            prefixes: vec![("bucket_name".to_string(), "my-app-".to_string())]
+        Some(PrefixStateInfo::new(
+            vec![("bucket_name".to_string(), "my-app-".to_string())]
                 .into_iter()
                 .collect(),
-            attribute_values: std::collections::BTreeMap::from([(
+            std::collections::BTreeMap::from([(
                 "bucket_name".to_string(),
                 PrefixStateValue::Known("my-app-existing1".to_string()),
             )]),
-            issued_names: crate::provider::IssuedNames::NotRecorded,
-        })
+            None,
+        ))
     });
 
     // Matching prefix provenance fixes the pending name to the existing value.
@@ -3006,16 +3006,16 @@ fn test_reconcile_prefixed_names_keeps_pending_when_prefix_changes() {
 
     let mut resources = vec![resource];
     reconcile_prefixed_names(&mut resources, &|_provider, _resource_type, _name| {
-        Some(PrefixStateInfo {
-            prefixes: vec![("bucket_name".to_string(), "old-prefix-".to_string())]
+        Some(PrefixStateInfo::new(
+            vec![("bucket_name".to_string(), "old-prefix-".to_string())]
                 .into_iter()
                 .collect(),
-            attribute_values: std::collections::BTreeMap::from([(
+            std::collections::BTreeMap::from([(
                 "bucket_name".to_string(),
                 PrefixStateValue::Known("old-prefix-existing1".to_string()),
             )]),
-            issued_names: crate::provider::IssuedNames::NotRecorded,
-        })
+            None,
+        ))
     });
 
     // The pending creation intent survives reconciliation.
@@ -3026,15 +3026,29 @@ fn test_reconcile_prefixed_names_keeps_pending_when_prefix_changes() {
 
 #[test]
 fn test_reconcile_prefixed_names_issued_names() {
-    use crate::provider::IssuedNames;
-
-    let recorded: IssuedNames =
-        serde_json::from_value(serde_json::json!({"name": "a-issued12"})).unwrap();
+    let recorded = serde_json::json!({"name": "a-issued12"});
     for (issued_names, configured_prefix, expected) in [
-        (recorded.clone(), "a-", Some("a-issued12")),
-        (recorded, "b-", None),
-        (IssuedNames::NotRecorded, "a-", None),
+        (Some(recorded.clone()), "a-", Some("a-issued12")),
+        (Some(recorded), "b-", None),
+        (None, "a-", None),
     ] {
+        let mut envelope = serde_json::json!({"token": "pending", "write_only": {}, "secrets": {}});
+        if let Some(names) = issued_names {
+            envelope["issued_names"] = names;
+        }
+        let pending =
+            serde_json::from_value::<crate::provider::StateRowInFlightCreate>(serde_json::json!({
+                "provider": "mock",
+                "resource_type": "test.resource",
+                "identity": "r",
+                "current": {
+                    "kind": "create_in_flight",
+                    "envelope": envelope,
+                    "started_at": "2026-10-23T08:00:00Z",
+                },
+            }))
+            .unwrap()
+            .into_inner();
         let mut resource = Resource::with_provider("mock", "test.resource", "r", None);
         resource
             .prefixes
@@ -3047,11 +3061,11 @@ fn test_reconcile_prefixed_names_issued_names() {
         );
         let mut resources = vec![resource];
         reconcile_prefixed_names(&mut resources, &|_, _, _| {
-            Some(PrefixStateInfo {
-                prefixes: BTreeMap::from([("name".to_string(), "a-".to_string())]),
-                attribute_values: BTreeMap::new(),
-                issued_names: issued_names.clone(),
-            })
+            Some(PrefixStateInfo::new(
+                BTreeMap::from([("name".to_string(), "a-".to_string())]),
+                BTreeMap::new(),
+                Some(&pending),
+            ))
         });
         if let Some(expected) = expected {
             crate::assert_differ_eq!(
