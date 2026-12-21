@@ -435,6 +435,7 @@ fn exported_plan_scheduler_edges_match_the_real_executor_scheduler() {
                 .unwrap()
                 .schedule(&Default::default()),
             &borrowed,
+            &crate::effect::deps::ApplyGraphInputs::before_reads(),
         );
 
         assert_eq!(actual, expected, "scheduler-edge export drifted for {case}");
@@ -1773,7 +1774,7 @@ impl ProviderFactory for AliasFactory {
     fn create_provider(
         &self,
         _config: &crate::provider::ProviderSession,
-    ) -> BoxFuture<'_, ProviderResult<Box<dyn crate::provider::Provider>>> {
+    ) -> BoxFuture<'_, ProviderResult<crate::provider::UnboundProvider>> {
         unreachable!("test factory does not create providers")
     }
     fn schema_witness(&self) -> crate::schema::ValidatedProviderSchemaWitness {
@@ -1833,22 +1834,7 @@ fn ok_state(id: &ResourceId) -> State {
 }
 
 fn empty_execution_result() -> ExecutionResult {
-    ExecutionResult {
-        success_count: 0,
-        failures: FailureSink::default(),
-        partial_count: 0,
-        partial_diagnostics: Vec::new(),
-        skip_count: 0,
-        interrupted_count: 0,
-        applied_states: Default::default(),
-        runtime_synthesized_resources: Vec::new(),
-        replacement_writeback: Vec::new(),
-        successfully_deleted: HashSet::new(),
-        managed_current: HashMap::new(),
-        data_source_states: HashMap::new(),
-        bindings: ResolvedBindings::default(),
-        failed_refreshes: HashSet::new(),
-    }
+    ExecutionResult::empty()
 }
 
 fn provider_config_with_default_tags(
@@ -4202,7 +4188,7 @@ async fn invalid_secret_create_value_is_masked_and_never_reaches_provider() {
                 )),
             )),
         )]),
-        BindingValueSource::Local,
+        BindingValueSource::Managed,
     );
     let mut plan = Plan::new();
     plan.add(create_effect(resource));
@@ -4377,7 +4363,7 @@ async fn runtime_integer_arithmetic_failures_abort_before_dependent_provider_cal
                 "value".to_string(),
                 Value::Concrete(ConcreteValue::Int(published_rhs)),
             )]),
-            BindingValueSource::Local,
+            BindingValueSource::Managed,
         );
         let observer = MockObserver::new();
         let input = ExecutionInput {
@@ -5723,7 +5709,7 @@ async fn nested_forwarded_module_constraint_blocks_provider_dispatch() {
             "value".to_string(),
             Value::Concrete(ConcreteValue::String("bad".into())),
         )]),
-        BindingValueSource::Local,
+        BindingValueSource::Managed,
     );
     let mut plan = Plan::new();
     plan.add(create_effect(resource));
@@ -5996,7 +5982,7 @@ async fn module_constraint_rechecks_after_binding_changes_in_same_apply() {
             "value".to_string(),
             Value::Concrete(ConcreteValue::String("good".into())),
         )]),
-        BindingValueSource::Local,
+        BindingValueSource::Managed,
     );
     provider.push_create(Ok(ok_state(&first_id)));
     provider.push_create(Ok(State::existing(
@@ -6192,7 +6178,7 @@ async fn terminal_module_constraint_sweep_rejects_unconsumed_violation() {
             "value".to_string(),
             Value::Concrete(ConcreteValue::String("bad".into())),
         )]),
-        BindingValueSource::Local,
+        BindingValueSource::Managed,
     );
     let plan = Plan::new();
     let observer = MockObserver::new();
@@ -6493,7 +6479,7 @@ fn module_constraint_resolution_keeps_unavailable_secret_typed() {
     bindings.set_historical_with_completeness(
         "history",
         std::collections::BTreeMap::from([("secret".into(), hash)]),
-        BindingValueSource::Local,
+        BindingValueSource::Managed,
         BindingCompleteness::Complete,
     );
     crate::validation::deferred_types::with_session_for_test(
@@ -7370,7 +7356,7 @@ async fn apply_gate_revalidates_plan_normalized_literal() {
             "value".to_string(),
             Value::Concrete(ConcreteValue::String("known-at-apply".into())),
         )]),
-        BindingValueSource::Local,
+        BindingValueSource::Managed,
     );
     let input = ExecutionInput {
         provider_context: crate::parser::ProviderContext::clone(
@@ -8248,7 +8234,7 @@ async fn test_apply_effective_changed_includes_resource_ref_changed_during_resol
             "description".to_string(),
             Value::Concrete(ConcreteValue::String("new".into())),
         )]),
-        BindingValueSource::Local,
+        BindingValueSource::Managed,
     );
     let input = ExecutionInput {
         provider_context: crate::parser::ProviderContext::clone(
@@ -10088,7 +10074,7 @@ fn test_build_dependency_levels_consistent_with_dependency_map() {
 
     let levels = build_dependency_levels(plan.effects(), &HashMap::new());
     let dep_map = plan
-        .dependency_analysis(std::iter::empty())
+        .dependency_analysis_for_test(std::iter::empty())
         .expect("dependency analysis must resolve")
         .into_deps_of();
 
@@ -10250,6 +10236,105 @@ async fn update_protocol_violation_preserves_identifier_for_recovery_refresh() {
     );
 }
 
+#[tokio::test]
+async fn failed_operation_refresh_classifies_both_absence_answers_and_keeps_read_failures() {
+    let id = ResourceId::with_identity("test", "refresh-recovery");
+    for (answer, failed) in [
+        (Ok(State::not_found(id.clone())), false),
+        (Err(ProviderError::not_found("missing")), false),
+        (Err(ProviderError::api_error("denied")), true),
+    ] {
+        let provider = MockProvider::new();
+        provider.push_read(answer);
+        let prior = Current::from_snapshot(
+            State::existing(id.clone(), HashMap::new()).with_identifier("r-id"),
+        );
+        let mut initial: ExecutionResult = ExecutionResult::empty();
+        initial.managed_current.insert(id.clone(), prior.clone());
+        let (mut accumulator, _) = ExecutionAccumulator::new(initial);
+        let pending = HashMap::from([(id.clone(), fixture_applied_identifier("r-id"))]);
+        let observer = MockObserver::new();
+        basic::refresh_pending_states(
+            &crate::provider::ProviderBoundary::fixture(&provider),
+            &mut accumulator,
+            &pending,
+            &observer,
+            &ExecutionCheckpointSink::noop(),
+        )
+        .await;
+        let result = accumulator.finish(&ExecutionCheckpointSink::noop());
+        assert_eq!(result.failed_refreshes.contains(&id), failed);
+        if failed {
+            assert!(result.recovery_reads.is_empty());
+            crate::assert_differ_eq!(result.managed_current[&id], prior);
+            assert!(
+                observer
+                    .events()
+                    .iter()
+                    .any(|event| event.contains("refresh_fail:"))
+            );
+        } else {
+            assert!(matches!(result.managed_current[&id], Current::Absent(_)));
+            let read = &result.recovery_reads[&id];
+            assert!(read.is_absent());
+            assert_eq!(read.id(), &id);
+            assert_eq!(read.identifier().as_str(), "r-id");
+            assert!(
+                observer
+                    .events()
+                    .iter()
+                    .any(|event| event.contains("refresh_ok:"))
+            );
+        }
+        assert_eq!(provider.calls(), vec![("read".to_owned(), id.to_string())]);
+    }
+}
+
+#[tokio::test]
+async fn import_not_found_answers_use_shared_absence_failure() {
+    let id = ResolvedResourceId::with_identity("test", "missing-import");
+    for (answer, source) in [
+        (Ok(State::not_found(id.as_inner().clone())), None),
+        (
+            Err(ProviderError::not_found("provider missing")),
+            Some("provider missing"),
+        ),
+        (
+            Err(ProviderError::api_error("provider denied")),
+            Some("provider denied"),
+        ),
+    ] {
+        let provider = MockProvider::new();
+        provider.push_read(answer);
+        let identifier = crate::resource::Value::Concrete(crate::resource::ConcreteValue::String(
+            "missing-id".into(),
+        ));
+        let outcome = import::execute_import(
+            &id,
+            &identifier,
+            &crate::provider::ProviderBoundary::fixture(&provider),
+            &ShutdownToken::running(),
+            |identifier| assert_eq!(identifier, "missing-id"),
+        )
+        .await;
+        let import::ImportOutcome::Failed(error) = outcome else {
+            panic!("a missing import must fail: {outcome:?}");
+        };
+        if let Some(source) = source {
+            assert_eq!(error.to_string(), format!("Import failed for {id}"));
+            let chain = render_error_chain(&error);
+            assert!(chain.contains(source), "{chain}");
+            assert!(matches!(error, EffectFailureKind::Provider { .. }));
+        } else {
+            assert_eq!(
+                error.to_string(),
+                format!("Import failed: resource {id} with id missing-id not found")
+            );
+        }
+        assert_eq!(provider.calls(), vec![("read".to_owned(), id.to_string())]);
+    }
+}
+
 /// Regression test for #1195: dependency analysis also respects delete dependencies.
 #[test]
 fn test_dependency_analysis_respects_delete_dependencies() {
@@ -10279,7 +10364,7 @@ fn test_dependency_analysis_respects_delete_dependencies() {
     });
 
     let deps = plan
-        .dependency_analysis(std::iter::empty())
+        .dependency_analysis_for_test(std::iter::empty())
         .expect("dependency analysis must resolve")
         .into_deps_of();
 
@@ -10750,7 +10835,7 @@ async fn cascading_replacement_child_create_uses_new_parent_binding() {
     let plan = create_plan_with_cascades(
         &desired,
         CascadeDependents::new(
-            &crate::differ::CascadeSource::collect_for_test(&unresolved),
+            &crate::differ::CascadeSource::from_resolved_provenance(&unresolved),
             crate::test_support::resolved_targets(
                 DeferredCreateTargets::partition_for_expansion(
                     crate::parser::ExpandedFile::<()>::default().into_deferred_for_expressions(),
@@ -10777,7 +10862,7 @@ async fn cascading_replacement_child_create_uses_new_parent_binding() {
     assert_eq!(plan.replace_display_info().count(), 2);
 
     let deps = plan
-        .dependency_analysis(unresolved_resources.keys())
+        .dependency_analysis_for_test(unresolved_resources.keys())
         .expect("dependency analysis must resolve")
         .into_deps_of();
     let vpc_create_idx = plan
@@ -11242,8 +11327,8 @@ async fn test_wait_state_writeback_skips_synthetic_wait_id() {
 }
 
 /// carina#3032 — when a chained `[idx].field` access cannot be
-/// resolved at apply time (because the upstream resource has not
-/// published the referenced attribute yet — e.g. ACM
+/// resolved at apply time (because the upstream resource did not
+/// return the referenced attribute — e.g. ACM
 /// `domain_validation_options` is populated asynchronously after
 /// RequestCertificate), the executor must fail with an actionable
 /// error that names the unresolved reference, **not** silently pass
@@ -11258,12 +11343,11 @@ async fn test_wait_state_writeback_skips_synthetic_wait_id() {
 /// and the WASM serializer's `core_to_wit_value` rejects it with
 /// the unhelpful contract message.
 ///
-/// Post-fix: the executor's `resolve_resource` rejects any value
-/// still containing a `ResourceRef` / `BindingRef` after resolution,
-/// with an error that points at the unresolved attribute path and
-/// suggests using `wait` to synchronize on the upstream attribute.
+/// carina#4601: a completed source missing the top-level attribute fails
+/// resolution before provider dispatch. The diagnostic names that source and
+/// suggests removing the reference or using a default, without a wait hint.
 #[tokio::test]
-async fn test_chained_index_then_field_unresolved_at_apply_fails_with_clear_error() {
+async fn test_chained_index_then_field_missing_after_create_reports_absence_without_wait_hint() {
     use crate::resource::{AccessPath, ConcreteValue, PathSegment, Subscript};
 
     let provider = MockProvider::new();
@@ -11368,9 +11452,8 @@ async fn test_chained_index_then_field_unresolved_at_apply_fails_with_clear_erro
         captured.iter().map(|r| r.id.clone()).collect::<Vec<_>>(),
     );
 
-    // The error message must name the unresolved reference path so
-    // the user can fix it (typically by adding a `wait` block on the
-    // upstream attribute).
+    // The source completed without returning this output, so the diagnostic
+    // must describe absence rather than suggest another wait block.
     let failed_event = observer
         .events()
         .iter()
@@ -11384,14 +11467,14 @@ async fn test_chained_index_then_field_unresolved_at_apply_fails_with_clear_erro
             )
         });
     assert!(
-        failed_event.contains("cert.domain_validation_options"),
-        "error must name the unresolved attribute path so the user \
-         knows what to wait on; got: {failed_event}",
+        failed_event.contains(
+            "`cert.domain_validation_options` refers to an attribute that `cert` does not have: the provider did not return it. Remove the reference, or use `cert.domain_validation_options ?? <default>`."
+        ),
+        "error must identify the completed source's missing output: {failed_event}",
     );
     assert!(
-        failed_event.contains("wait"),
-        "error must suggest `wait` as the synchronization mechanism; \
-         got: {failed_event}",
+        !failed_event.contains("wait"),
+        "a completed source's missing attribute must not suggest waiting: {failed_event}",
     );
 }
 
@@ -11444,7 +11527,7 @@ async fn test_apply_rejects_wrong_shape_access_without_wait_guidance() {
             "identifier".to_string(),
             Value::Concrete(ConcreteValue::String("q-123".into())),
         )]),
-        crate::binding_index::BindingValueSource::Local,
+        crate::binding_index::BindingValueSource::DataSource,
     );
 
     let input = ExecutionInput {
@@ -11495,7 +11578,7 @@ async fn test_apply_rejects_wrong_shape_access_without_wait_guidance() {
 
 /// Regression for carina#3046.
 ///
-/// Companion to `test_chained_index_then_field_unresolved_at_apply_fails_with_clear_error`
+/// Companion to `test_chained_index_then_field_missing_after_create_reports_absence_without_wait_hint`
 /// above: when the upstream's post-create state *does* publish the
 /// chained-access attribute (the AWS ACM case where the provider's
 /// `read_acm_certificate` returns `domain_validation_options` populated),
@@ -14515,7 +14598,7 @@ fn review_4283_deferred_requirements_apply_to_one_concrete_sibling() {
                 let children = &materialized.effects()[existing.effects().len()..];
                 assert_eq!(children.len(), 2);
                 let graph = materialized
-                    .dependency_analysis(std::iter::empty())
+                    .dependency_analysis_for_test(std::iter::empty())
                     .unwrap();
                 for (index, effect) in children.iter().enumerate() {
                     let Effect::Create(child) = effect else {
@@ -15088,7 +15171,7 @@ async fn plan_normalized_secret_reference_keeps_apply_constraint_checks() {
                 )),
             )),
         )]),
-        BindingValueSource::Local,
+        BindingValueSource::Managed,
     );
     let mut plan = Plan::new();
     plan.add(create_effect(resource));

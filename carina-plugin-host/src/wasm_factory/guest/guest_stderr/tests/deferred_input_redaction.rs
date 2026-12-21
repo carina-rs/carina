@@ -27,12 +27,13 @@ impl ProviderFactory for LateFactory {
     fn create_provider(
         &self,
         _: &ProviderSession,
-
-    ) -> BoxFuture<'_, ProviderResult<Box<dyn Provider>>> {
+    ) -> BoxFuture<'_, ProviderResult<carina_core::provider::UnboundProvider>> {
         let provider = LateProvider(self.0.clone());
-        Box::pin(
-            async move { Ok(Box::new(provider) as Box<dyn carina_core::provider::Provider>) },
-        )
+        Box::pin(async move {
+            Ok(carina_core::provider::UnboundProvider::new(
+                Box::new(provider) as Box<dyn carina_core::provider::Provider>,
+            ))
+        })
     }
 }
 struct LateProvider(HostOutput);
@@ -125,7 +126,7 @@ async fn guest_stderr_round5_deferred_ref_grows_during_and_after_create() {
             "computed".into(),
             Value::Concrete(ConcreteValue::String(SECRET.into())),
         )]),
-        carina_core::binding_index::BindingValueSource::Local,
+        carina_core::binding_index::BindingValueSource::Managed,
     );
     let mut plan = carina_core::plan::Plan::new();
     plan.add(carina_core::effect::Effect::Create(

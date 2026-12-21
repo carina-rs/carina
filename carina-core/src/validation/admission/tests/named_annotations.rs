@@ -68,7 +68,7 @@ fn wider_name_resource_reference_discharge_matches_the_destination_literal_error
         resolved.set(
             "source",
             HashMap::from([("value0".into(), literal)]),
-            BindingValueSource::Local,
+            BindingValueSource::Managed,
         );
         let error = pending.discharge(&resolved, session).unwrap_err();
         assert_eq!(error.resolution_error(), literal_error.resolution_error());
@@ -162,7 +162,7 @@ fn round12_unknown_function_return_rechecks_destination_member_at_resolution() {
                         "A".repeat(length).into(),
                     )),
                 )]),
-                BindingValueSource::Local,
+                BindingValueSource::Managed,
             );
             let result = pending.discharge(&resolved, session);
             assert_eq!(result.is_ok(), accepted, "{result:?}");

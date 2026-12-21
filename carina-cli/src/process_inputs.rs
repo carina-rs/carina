@@ -101,12 +101,13 @@ impl ProcessInputs {
         user_dirs: carina_core::UserDirs,
         consent: Option<(&Path, &[String], &[String])>,
     ) -> Result<CommandRuntime, Box<AppError>> {
-        let DecodedMockControls {
-            state_file,
-            behavior,
-        } = decode_controls(&self.environment);
+        let controls = decode_controls(&self.environment);
         let cwd = self.cwd.clone();
         let builtin_mock = BuiltinMockInputs::deferred(move || {
+            let DecodedMockControls {
+                state_file,
+                behavior,
+            } = controls.map_err(CommandInputError::MockControls)?;
             let state_file = state_file.unwrap_or_else(|| PathBuf::from(".carina/state.json"));
             let state_file = if state_file.is_absolute() {
                 state_file
@@ -389,6 +390,52 @@ mod tests {
                 "Invalid mock state storage path /: mock state path has no file name"
             );
             assert!(std::error::Error::source(&error).is_none());
+        }
+    }
+
+    #[test]
+    fn invalid_mock_controls_only_fail_when_builtin_mock_is_selected() {
+        for variable in [
+            "CARINA_MOCK_RECOVERY_READ_ANSWER",
+            "CARINA_MOCK_READ_FAIL_FOR",
+            "CARINA_MOCK_READ_NOT_FOUND_ERROR_FOR",
+        ] {
+            let project = tempfile::tempdir().unwrap();
+            let inputs = ProcessInputs::from_values(
+                [(variable.to_owned(), OsString::from("unknown"))].into(),
+                || panic!("invalid mock controls must fail before resolving storage"),
+                false,
+            );
+            let dirs = carina_core::TestUserDirs::new();
+            let runtime = inputs.runtime((*dirs).clone()).unwrap();
+            let source = project.path().join("main.crn");
+            for configuration in [
+                "provider other {}\n",
+                "provider mock {}\n",
+                "// implicit mock\n",
+            ] {
+                std::fs::write(&source, configuration).unwrap();
+                let error = carina_cli::commands::validate::run_validate(
+                    &runtime,
+                    project.path(),
+                    false,
+                    &carina_core::parser::ProviderContext::new(runtime.environment().clone()),
+                )
+                .unwrap_err();
+                if configuration.contains("other") {
+                    assert!(matches!(error, AppError::Validation(_)), "{error:?}");
+                    assert!(
+                        error
+                            .to_string()
+                            .contains("Provider 'other' has no source configured")
+                    );
+                } else {
+                    assert!(matches!(error, AppError::CommandInput(_)), "{error:?}");
+                    let message = error.to_string();
+                    assert!(message.contains(variable), "{message}");
+                    assert!(message.contains("accepted values"), "{message}");
+                }
+            }
         }
     }
 

@@ -32,7 +32,7 @@ impl ProviderFactory for SchemaFixtureFactory {
         _config: &crate::provider::ProviderSession,
     ) -> crate::provider::BoxFuture<
         '_,
-        crate::provider::ProviderResult<Box<dyn crate::provider::Provider>>,
+        crate::provider::ProviderResult<crate::provider::UnboundProvider>,
     > {
         unimplemented!("schema fixture factories do not construct providers")
     }
@@ -170,7 +170,7 @@ fn wider_same_identity_name_reference_discharge_reports_the_literal_error_once()
             resolved.set(
                 "source",
                 HashMap::from([("name".into(), literal)]),
-                BindingValueSource::Local,
+                BindingValueSource::Managed,
             );
             let error = pending.discharge(&resolved, session).unwrap_err();
             assert_eq!(error.resolution_error(), literal_error.resolution_error());
@@ -334,7 +334,7 @@ fn widening_member_obligation_discharge_parity(decoded: bool) {
                 resolved.set(
                     "producer",
                     HashMap::from([("arn".into(), literal.clone())]),
-                    BindingValueSource::Local,
+                    BindingValueSource::Managed,
                 );
                 if accepted {
                     assert!(pending.discharge(&resolved, session).is_ok());

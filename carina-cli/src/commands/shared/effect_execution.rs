@@ -187,16 +187,32 @@ fn format_state_only_effect_line<S>(
 /// state; this function only emits their user-facing output.
 pub(crate) fn execute_state_only_effects<S>(
     color_mode: crate::output_style::ColorMode,
-    plan: &carina_core::plan::AdmittedPlan<S>,
-) -> usize {
+    effects: &[Effect<S>],
+    removals: &super::managed_refresh::ApplyStateRemovals,
+) -> Result<usize, crate::error::AppError> {
+    removals.validate(effects)?;
     let mut completed = 0;
-    for effect in plan.effects().iter() {
+    for effect in effects {
+        if let Effect::Remove { id } = effect {
+            match removals.authority(id)? {
+                super::managed_refresh::RemovalAuthority::ConfirmedMissing(_) => {
+                    completed += 1;
+                    continue;
+                }
+                super::managed_refresh::RemovalAuthority::AlreadyRemoved => {
+                    println!("{}: already removed from state", id.human());
+                    continue;
+                }
+                super::managed_refresh::RemovalAuthority::Explicit
+                | super::managed_refresh::RemovalAuthority::RecordedInSavedPlan(_) => {}
+            }
+        }
         if let Some(line) = format_state_only_effect_line(color_mode, effect) {
             println!("{}", line);
             completed += 1;
         }
     }
-    completed
+    Ok(completed)
 }
 
 #[cfg(test)]

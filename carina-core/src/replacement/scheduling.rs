@@ -283,7 +283,9 @@ mod tests {
             panic!("the create must be released after all old generations finish");
         };
         assert_eq!(create.target(), target.as_inner());
-        let graph = scheduled.dependency_analysis(std::iter::empty()).unwrap();
+        let graph = scheduled
+            .dependency_analysis_for_test(std::iter::empty())
+            .unwrap();
         assert_eq!(graph.deps_of(0).unwrap(), &(1..=old.len()).collect());
         for (index, (id, generation)) in old.iter().enumerate() {
             let key = DeletedInstanceKey::new(
@@ -347,7 +349,9 @@ mod tests {
                 target.as_inner().clone(),
                 Current::CreateInFlight(pending),
             )]));
-            let graph = scheduled.dependency_analysis(std::iter::empty()).unwrap();
+            let graph = scheduled
+                .dependency_analysis_for_test(std::iter::empty())
+                .unwrap();
             assert_eq!(graph.deps_of(1).unwrap().contains(&0), identified);
             assert_eq!(graph.deps_of(0).unwrap().contains(&1), !identified);
             let completed = if identified {
@@ -382,7 +386,9 @@ mod tests {
                     target.as_inner().clone(),
                     Current::CreateInFlight(unissued),
                 )]));
-                let graph = rescheduled.dependency_analysis(std::iter::empty()).unwrap();
+                let graph = rescheduled
+                    .dependency_analysis_for_test(std::iter::empty())
+                    .unwrap();
                 assert!(graph.deps_of(0).unwrap().contains(&1));
                 assert!(!graph.deps_of(1).unwrap().contains(&0));
                 assert!(matches!(
@@ -485,7 +491,9 @@ mod tests {
         ];
         let plan = plan(&effects, &schemas());
         let scheduled = plan.schedule(&HashMap::new());
-        let graph = scheduled.dependency_analysis(std::iter::empty()).unwrap();
+        let graph = scheduled
+            .dependency_analysis_for_test(std::iter::empty())
+            .unwrap();
         assert!(graph.deps_of(1).unwrap().contains(&0));
         assert!(!graph.deps_of(0).unwrap().contains(&1));
         assert!(matches!(

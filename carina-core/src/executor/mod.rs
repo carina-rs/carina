@@ -85,7 +85,7 @@ pub struct PlanSchedulerEndpoint {
 /// ```compile_fail,E0308
 /// use carina_core::{executor::build_plan_scheduler_dependency_edges, plan::AdmittedPlan};
 /// fn unspecialized(plan: &AdmittedPlan) {
-///     build_plan_scheduler_dependency_edges(plan, &Default::default());
+///     build_plan_scheduler_dependency_edges(plan, &Default::default(), &carina_core::effect::deps::ApplyGraphInputs::before_reads());
 /// }
 /// ```
 ///
@@ -94,17 +94,18 @@ pub struct PlanSchedulerEndpoint {
 /// ```compile_fail,E0308
 /// use carina_core::{executor::build_plan_scheduler_dependency_edges, replacement::ScheduledEffects};
 /// fn unattached(scheduled: &ScheduledEffects) {
-///     build_plan_scheduler_dependency_edges(scheduled, &Default::default());
+///     build_plan_scheduler_dependency_edges(scheduled, &Default::default(), &carina_core::effect::deps::ApplyGraphInputs::before_reads());
 /// }
 /// ```
 pub fn build_plan_scheduler_dependency_edges(
     scheduled: &crate::replacement::ScheduledPlan<'_>,
     unresolved_resources: &HashMap<ResolvedResourceId, &UnresolvedResource>,
+    apply_inputs: &crate::effect::deps::ApplyGraphInputs,
 ) -> BTreeSet<(PlanSchedulerEndpoint, PlanSchedulerEndpoint)> {
     let (admitted, deferred_replace_teardowns, source_effect_indices) =
         scheduled.clone().expand_deferred_replacements();
     let scheduler::SchedulerDeps { deps_of, .. } =
-        scheduler::build_scheduler_deps(&admitted, unresolved_resources.keys());
+        scheduler::build_scheduler_deps(&admitted, unresolved_resources.keys(), apply_inputs);
 
     deps_of
         .into_iter()
@@ -1674,6 +1675,8 @@ pub struct ExecutionResult<S = ModuleSource> {
     pub runtime_synthesized_resources: Vec<ResolvedResource<S>>,
     pub replacement_writeback: Vec<crate::replacement::ReplacementWriteback>,
     pub successfully_deleted: HashSet<DeletedInstanceKey>,
+    /// Classified recovery reads, retained through checkpoint and final writeback.
+    pub recovery_reads: HashMap<ResourceId, crate::managed_read::ManagedObservation>,
     pub managed_current: HashMap<ResourceId, Current>,
     pub data_source_states: HashMap<ResourceId, State>,
     pub bindings: ResolvedBindings,
@@ -1693,6 +1696,7 @@ impl<S> ExecutionResult<S> {
             runtime_synthesized_resources: Vec::new(),
             replacement_writeback: Vec::new(),
             successfully_deleted: HashSet::new(),
+            recovery_reads: HashMap::new(),
             managed_current: HashMap::new(),
             data_source_states: HashMap::new(),
             bindings: ResolvedBindings::default(),
@@ -1729,6 +1733,7 @@ pub(super) struct ExecutionResultFields<S = ModuleSource> {
     pub(super) runtime_synthesized_resources: Vec<ResolvedResource<S>>,
     pub(super) replacement_writeback: Vec<crate::replacement::ReplacementWriteback>,
     pub(super) successfully_deleted: HashSet<DeletedInstanceKey>,
+    pub(super) recovery_reads: HashMap<ResourceId, crate::managed_read::ManagedObservation>,
     pub(super) managed_current: HashMap<ResourceId, Current>,
     pub(super) data_source_states: HashMap<ResourceId, State>,
     pub(super) bindings: ResolvedBindings,
@@ -1754,6 +1759,7 @@ impl<S> ExecutionResultFields<S> {
             runtime_synthesized_resources,
             replacement_writeback,
             successfully_deleted,
+            recovery_reads,
             managed_current,
             data_source_states,
             bindings,
@@ -1770,6 +1776,7 @@ impl<S> ExecutionResultFields<S> {
             runtime_synthesized_resources,
             replacement_writeback,
             successfully_deleted,
+            recovery_reads,
             managed_current,
             data_source_states,
             bindings,
@@ -1800,6 +1807,7 @@ impl<S: Clone> ExecutionAccumulator<S> {
             runtime_synthesized_resources,
             replacement_writeback,
             successfully_deleted,
+            recovery_reads,
             managed_current,
             data_source_states,
             bindings,
@@ -1821,6 +1829,7 @@ impl<S: Clone> ExecutionAccumulator<S> {
                 runtime_synthesized_resources,
                 replacement_writeback,
                 successfully_deleted,
+                recovery_reads,
                 managed_current,
                 data_source_states,
                 bindings,

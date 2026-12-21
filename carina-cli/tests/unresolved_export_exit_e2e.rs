@@ -1,8 +1,9 @@
 //! Process-level regressions for unresolved export writeback (carina#3710).
 //!
 //! The mock schema declares `web_acl_arn`, but the provider returns no value
-//! unless it was configured. Export resolution must therefore preserve state
-//! first and then make apply/refresh fail instead of printing a success lie.
+//! unless it was configured. A miss from an applied source fails planning
+//! without writing state; a miss first observed during apply/refresh preserves
+//! state before reporting the per-export failure (carina#4601).
 
 use std::fs;
 use std::path::PathBuf;
@@ -187,15 +188,6 @@ fn assert_apply_export_failure(output: &Output, expected_exit_code: i32) {
     );
 }
 
-fn assert_exports_only_failure(output: &Output) {
-    assert_unresolved_export_failure(output, 1);
-    let text = output_text(output);
-    assert!(
-        !text.contains("Exports updated"),
-        "a skipped export must not print the export success summary\nstdout/stderr:\n{text}",
-    );
-}
-
 fn assert_refresh_failure(output: &Output) {
     assert_unresolved_export_failure(output, 1);
 }
@@ -256,7 +248,7 @@ fn partial_apply_with_unresolved_export_preserves_exit_two() {
 }
 
 #[test]
-fn exports_only_apply_saves_state_then_fails_for_unresolved_export() {
+fn exports_only_apply_rejects_applied_source_absence_without_writing_state() {
     let scenario = Scenario::new();
     assert_success("carina init", &scenario.init());
     assert_success("initial carina apply", &scenario.apply());
@@ -265,11 +257,18 @@ fn exports_only_apply_saves_state_then_fails_for_unresolved_export() {
 
     let apply = scenario.apply();
 
-    assert_exports_only_failure(&apply);
-    let after = scenario.persisted_state();
+    let text = output_text(&apply);
+    assert_eq!(apply.status.code(), Some(1), "{text}");
     assert!(
-        serial(&after) > serial(&before),
-        "exports-only writeback must save state before failing: before={before:#}, after={after:#}",
+        text.contains("export 'role_arn':")
+            && text.contains("`role.web_acl_arn` refers to an attribute that `role` does not have"),
+        "the applied source's absent export must fail planning: {text}"
+    );
+    let after = scenario.persisted_state();
+    assert_eq!(
+        serial(&after),
+        serial(&before),
+        "a plan error must leave state unchanged: before={before:#}, after={after:#}",
     );
 }
 

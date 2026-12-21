@@ -2519,17 +2519,18 @@ child { values = [source] }
             _config: &carina_core::provider::ProviderSession,
         ) -> carina_core::provider::BoxFuture<
             '_,
-            carina_core::provider::ProviderResult<Box<dyn carina_core::provider::Provider>>,
+            carina_core::provider::ProviderResult<carina_core::provider::UnboundProvider>,
         > {
             Box::pin(async {
-                Ok(Box::new(
+                Ok(carina_core::provider::UnboundProvider::new(Box::new(
                     carina_provider_mock::ConfiguredBuiltinMock::new(
                         carina_provider_mock::MockBehavior::default(),
                         carina_provider_mock::MockScope::memory(),
                     )
-                    .create_provider(),
+                    .create_provider()
+                    .into_inner_for_test(),
                 )
-                    as Box<dyn carina_core::provider::Provider>)
+                    as Box<dyn carina_core::provider::Provider>))
             })
         }
 

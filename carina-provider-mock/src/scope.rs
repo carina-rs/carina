@@ -329,11 +329,11 @@ mod tests {
             ..Default::default()
         };
         let configured = ConfiguredBuiltinMock::new(behavior.clone(), MockScope::memory());
-        let mock_alias = configured.create_provider();
+        let mock_alias = configured.unbound_provider();
         let mock_active = mock_alias
             .telemetry
             .enter_update("mock".into(), &behavior.observations);
-        let default_alias = configured.clone().create_provider();
+        let default_alias = configured.clone().unbound_provider();
         assert_eq!(fs::read_to_string(&maximum).unwrap(), "1");
         assert_eq!(fs::read_to_string(&trace).unwrap(), "start mock 1\n");
 
@@ -375,7 +375,7 @@ mod tests {
         };
         let scope = MockScope::memory();
         let first_invocation = ConfiguredBuiltinMock::new(behavior.clone(), scope.clone());
-        let first = first_invocation.create_provider();
+        let first = first_invocation.unbound_provider();
         let a = first
             .telemetry
             .enter_update("first-a".into(), &behavior.observations);
@@ -389,7 +389,7 @@ mod tests {
         let second_invocation = ConfiguredBuiltinMock::new(behavior.clone(), scope);
         assert_eq!(fs::read_to_string(&maximum).unwrap(), "0");
         assert_eq!(fs::read_to_string(&trace).unwrap(), "");
-        let second = second_invocation.create_provider();
+        let second = second_invocation.unbound_provider();
         let active = second
             .telemetry
             .enter_update("second".into(), &behavior.observations);

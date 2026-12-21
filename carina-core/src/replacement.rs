@@ -447,13 +447,9 @@ pub(crate) fn create_first_requirements<S, P: PlanValueKind>(
 fn cycle_promotions<S: Clone, P: PlanValueKind>(
     admitted: &AdmittedReplacementEffects<S, P>,
 ) -> Vec<(ResolvedResourceId, Dependents)> {
-    // Admission and dispatch consume this same graph, including deferred gates,
-    // Reads, persisted dependencies, and the checked replacement windows.
-    let analysis = match admitted.dependency_analysis(std::iter::empty()) {
-        Ok(analysis) => analysis,
-        Err(failure) => failure.into_parts().0,
-    };
-    let edges = analysis.into_deps_of();
+    // Cycle detection needs only ordering among present endpoints. Missing
+    // producers and read timing are checked when building the apply schedule.
+    let edges = admitted.graph().ordering_dependencies();
     let mut promotions = Vec::new();
     for replacement in &admitted.scheduling.replacements {
         let create = replacement.create;
@@ -1018,11 +1014,26 @@ impl<S: Clone, P: PlanValueKind> AdmittedReplacementEffects<S, P> {
     pub fn dependency_analysis<'a>(
         &self,
         unresolved: impl IntoIterator<Item = &'a ResolvedResourceId>,
+        apply_inputs: &crate::effect::deps::ApplyGraphInputs,
     ) -> Result<
         crate::effect::deps::DependencyAnalysis,
         crate::effect::deps::DependencyAnalysisFailure,
     > {
-        self.graph().dependency_analysis(unresolved)
+        self.graph().dependency_analysis(unresolved, apply_inputs)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn dependency_analysis_for_test<'a>(
+        &self,
+        unresolved: impl IntoIterator<Item = &'a ResolvedResourceId>,
+    ) -> Result<
+        crate::effect::deps::DependencyAnalysis,
+        crate::effect::deps::DependencyAnalysisFailure,
+    > {
+        self.dependency_analysis(
+            unresolved,
+            &crate::effect::deps::ApplyGraphInputs::before_reads(),
+        )
     }
     pub(crate) fn expand_deferred_replacements(self) -> (Self, HashSet<usize>, Vec<usize>) {
         let mut effects = Vec::with_capacity(self.effects.len());
@@ -1085,11 +1096,16 @@ impl<'plan, S: Clone, P: PlanValueKind> EffectGraph<'plan, S, P> {
     pub(crate) fn dependency_analysis<'a>(
         &self,
         unresolved: impl IntoIterator<Item = &'a ResolvedResourceId>,
+        apply_inputs: &crate::effect::deps::ApplyGraphInputs,
     ) -> Result<
         crate::effect::deps::DependencyAnalysis,
         crate::effect::deps::DependencyAnalysisFailure,
     > {
-        crate::effect::deps::build_effect_graph_dependency_analysis(self, unresolved)
+        crate::effect::deps::build_effect_graph_dependency_analysis(self, unresolved, apply_inputs)
+    }
+
+    fn ordering_dependencies(&self) -> HashMap<usize, BTreeSet<usize>> {
+        crate::effect::deps::build_effect_graph_ordering_dependencies(self)
     }
     pub(crate) fn order_edges(
         &self,
@@ -1992,7 +2008,7 @@ mod tests {
                 .admit_replacement_effects(&schemas)
                 .expect("the aliased deposed replacement plan must be admitted");
             let graph = admitted
-                .dependency_analysis(std::iter::empty())
+                .dependency_analysis_for_test(std::iter::empty())
                 .expect("the replacement dependency graph must be acyclic");
             if !graph.deps_of(1).unwrap().contains(&0) {
                 unordered_cases.push(case);
@@ -2188,7 +2204,9 @@ mod tests {
             assert_eq!(admitted.writeback()[0].old_instances().len(), 2);
             crate::assert_differ_eq!(admitted.writeback()[0].old_instances()[1], deposed);
             crate::assert_differ_eq!(admitted.effects()[2], deposed.to_delete_effect());
-            let graph = admitted.dependency_analysis(std::iter::empty()).unwrap();
+            let graph = admitted
+                .dependency_analysis_for_test(std::iter::empty())
+                .unwrap();
             assert!(graph.deps_of(2).unwrap().contains(&3));
             let wire: crate::plan::UnresolvedSavedPlan =
                 serde_json::from_value(serde_json::to_value(plan.to_snapshot()).unwrap()).unwrap();
@@ -2274,7 +2292,9 @@ mod tests {
                             .scheduling
                             .is_create_first(conflicting_id.as_inner())
                     );
-                    let graph = admitted.dependency_analysis(std::iter::empty()).unwrap();
+                    let graph = admitted
+                        .dependency_analysis_for_test(std::iter::empty())
+                        .unwrap();
                     let edges = graph.into_deps_of();
                     #[allow(clippy::iter_over_hash_type)]
                     // commutative: cycle assertions are independent per dependency edge
@@ -2674,7 +2694,7 @@ mod tests {
                     |_| std::collections::BTreeMap::new(),
                 )
                 .unwrap()
-                .dependency_analysis(std::iter::empty())
+                .dependency_analysis_for_test(std::iter::empty())
                 .unwrap();
                 let (after, before) = if create_first {
                     (delete, create)
@@ -2741,7 +2761,7 @@ mod tests {
             let failure = build_effect_dependency_analysis(
                 &effects,
                 std::iter::empty(),
-                ScheduleInputs::Apply,
+                ScheduleInputs::Apply(&crate::effect::deps::ApplyGraphInputs::before_reads()),
             )
             .unwrap_err();
             assert_eq!(failure.unresolved().len(), 2);
@@ -2850,7 +2870,7 @@ mod tests {
             std::collections::BTreeMap::new()
         })
         .unwrap()
-        .dependency_analysis(std::iter::empty())
+        .dependency_analysis_for_test(std::iter::empty())
         .unwrap();
         assert!(
             graph
@@ -2930,13 +2950,18 @@ mod tests {
             |_| changed.old_instances()[0].previous_attributes.clone(),
         )
         .unwrap();
-        let analysis =
-            build_effect_dependency_analysis(&effects, std::iter::empty(), ScheduleInputs::Apply);
+        let analysis = build_effect_dependency_analysis(
+            &effects,
+            std::iter::empty(),
+            ScheduleInputs::Apply(&crate::effect::deps::ApplyGraphInputs::before_reads()),
+        );
         assert!(
             analysis.is_err(),
             "raw same-name endpoints must remain unadmitted: {analysis:?}"
         );
-        admitted.dependency_analysis(std::iter::empty()).unwrap();
+        admitted
+            .dependency_analysis_for_test(std::iter::empty())
+            .unwrap();
         let Effect::Create(prepared) = &admitted.effects()[0] else {
             unreachable!()
         };
@@ -2958,16 +2983,20 @@ mod tests {
             consumer_updates: Default::default(),
         });
         plan.retain(|effect| !matches!(effect, Effect::Remove { .. }));
-        plan.dependency_analysis(std::iter::empty()).unwrap();
+        plan.dependency_analysis_for_test(std::iter::empty())
+            .unwrap();
         let mapped = plan.clone().with_value_stage(effects);
         assert!(
-            mapped.dependency_analysis(std::iter::empty()).is_err(),
+            mapped
+                .dependency_analysis_for_test(std::iter::empty())
+                .is_err(),
             "mapping raw endpoints cannot inherit a scheduling proof"
         );
         plan.retain(|effect| !matches!(effect, Effect::Create(_)));
         plan.add(Effect::Create(request.target().clone()));
         assert!(
-            plan.dependency_analysis(std::iter::empty()).is_err(),
+            plan.dependency_analysis_for_test(std::iter::empty())
+                .is_err(),
             "retaining an old Delete cannot transfer admission to a raw Create"
         );
     }
@@ -3174,7 +3203,7 @@ mod tests {
                     Vec::new(),
                     satisfied_waits,
                 )
-                .dependency_analysis(std::iter::empty())
+                .dependency_analysis_for_test(std::iter::empty())
                 .unwrap();
                 let remaining = (0..effects.len()).collect();
                 let dependencies = graph.into_deps_of();
@@ -3362,7 +3391,9 @@ mod tests {
             )]));
             crate::assert_differ_eq!(admitted.effects()[0], effects[0]);
             assert_eq!(admitted.writeback()[0].old_instances().len(), 1);
-            let graph = admitted.dependency_analysis(std::iter::empty()).unwrap();
+            let graph = admitted
+                .dependency_analysis_for_test(std::iter::empty())
+                .unwrap();
             assert!(graph.deps_of(delete).unwrap().contains(&0));
             assert!(!graph.deps_of(0).is_some_and(|deps| deps.contains(&delete)));
             let mut plan = crate::plan::Plan::new();
@@ -3497,7 +3528,9 @@ mod tests {
                     build_effect_dependency_analysis(
                         &effects,
                         std::iter::empty(),
-                        ScheduleInputs::Apply
+                        ScheduleInputs::Apply(
+                            &crate::effect::deps::ApplyGraphInputs::before_reads()
+                        )
                     )
                     .is_err()
                 );
@@ -3515,7 +3548,9 @@ mod tests {
                 } else {
                     HashMap::new()
                 });
-                let graph = admitted.dependency_analysis(std::iter::empty()).unwrap();
+                let graph = admitted
+                    .dependency_analysis_for_test(std::iter::empty())
+                    .unwrap();
                 for delete in [0, 2, 3] {
                     // An issued create resumes before cleanup regardless of
                     // the policy for issuing a fresh replacement.

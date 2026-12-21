@@ -689,7 +689,7 @@ async fn input_discharge_consumes_admitted_rules_instead_of_replacing_them_from_
     bindings.set_with_completeness(
         "source",
         HashMap::from([("value".into(), string("192.168.123.234"))]),
-        crate::binding_index::BindingValueSource::Local,
+        crate::binding_index::BindingValueSource::Managed,
         crate::binding_index::BindingCompleteness::Complete,
     );
     let provider = MockProvider::new();
@@ -1249,7 +1249,7 @@ async fn input_discharge_deferred_cohort_is_checked_before_children_or_absorbed_
                         values.iter().map(|v| string(v)).collect(),
                     )),
                 )]),
-                crate::binding_index::BindingValueSource::Local,
+                crate::binding_index::BindingValueSource::Managed,
                 crate::binding_index::BindingCompleteness::Complete,
             );
             let mut plan = Plan::new();
@@ -1368,7 +1368,7 @@ async fn input_discharge_resume_unissued_checks_and_issued_skips() {
         bindings.set_with_completeness(
             "source",
             HashMap::from([("value".into(), string(value))]),
-            crate::binding_index::BindingValueSource::Local,
+            crate::binding_index::BindingValueSource::Managed,
             crate::binding_index::BindingCompleteness::Complete,
         );
         let resources = resolved_fixture_resources(vec![source(), resource]);
@@ -1575,7 +1575,7 @@ async fn input_discharge_failed_cohort_preparation_advances_progress() {
                 "items".into(),
                 Value::Concrete(ConcreteValue::List(vec![string("192.168.1.1")])),
             )]),
-            crate::binding_index::BindingValueSource::Local,
+            crate::binding_index::BindingValueSource::Managed,
             crate::binding_index::BindingCompleteness::Complete,
         );
         let origins = HashMap::from([(

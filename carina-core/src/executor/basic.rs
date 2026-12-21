@@ -18,14 +18,14 @@ use crate::executor::provider_ready::{
     CheckInput, DataSourceCheckInput, ProviderPreparationContext, ResolvedCheckInput,
     ResourceCheckInput, managed_update_schema, prepare_provider_ready_resource_after_resolution,
 };
+use crate::managed_read::read_managed_resource;
 use crate::provider::{
     AppliedIdentifier, CreateRequest, HostCompletedResume, HostCreateFailureKind,
     HostPartialReadDiagnostic, HostPartialResume, HostProvider, HostResumeFailureKind,
-    HostResumeOutcomeKind, ProviderReadyResource, ProviderRouter, ReadBackEnd, ReadRequest,
-    UpdateRequest,
+    HostResumeOutcomeKind, ProviderReadyResource, ProviderRouter, ReadBackEnd, UpdateRequest,
 };
 use crate::replacement::ScheduledBasicEffect;
-use crate::resolver::resolve_ref_value;
+use crate::resolver::resolve_required_ref_value;
 #[cfg(test)]
 use crate::resource::Resource;
 use crate::resource::SameContent;
@@ -123,6 +123,7 @@ impl<'a, S> StartedBasicEffectResult<'a, S> {
 /// Groups the counters, result maps, and binding state that are threaded
 /// through every call to `process_basic_result`, reducing parameter count.
 pub(super) struct ExecutionState<'a, S> {
+    pub(super) schemas: &'a crate::schema::SchemaRegistry,
     pub(super) idx: usize,
     pub(super) accumulator: &'a mut ExecutionAccumulator<S>,
     pub(super) failed_indices: &'a mut std::collections::HashSet<usize>,
@@ -155,13 +156,15 @@ pub(super) async fn refresh_pending_states<S: Clone>(
     let mut refreshes: Vec<_> = pending_refreshes.iter().collect();
     refreshes.sort_by_key(|(left_id, _)| left_id.to_string());
     for (id, identifier) in refreshes {
-        match provider.read(id, identifier, ReadRequest).await {
+        match read_managed_resource(provider, id, identifier).await {
             Ok(outcome) => {
                 observer.on_event(&ExecutionEvent::RefreshSucceeded { id });
                 accumulator.mutate(|result| {
-                    result
-                        .managed_current
-                        .insert(id.clone(), Current::from_snapshot(outcome.into_state()));
+                    result.managed_current.insert(
+                        id.clone(),
+                        Current::from_snapshot(outcome.clone().into_state()),
+                    );
+                    result.recovery_reads.insert(id.clone(), outcome);
                 });
             }
             Err(error) => {
@@ -217,8 +220,9 @@ pub(super) async fn resolve_resource<S: Clone>(
         CheckInput::Authored(source) => {
             let mut resolved = source.clone();
             for (key, expr) in &source.attributes {
-                let resolved_value = resolve_ref_value(expr, bindings, context.type_checks())
-                    .map_err(EffectFailureKind::execution)?;
+                let resolved_value =
+                    resolve_required_ref_value(expr, bindings, context.type_checks())
+                        .map_err(EffectFailureKind::execution)?;
                 assert_resolved_write_attribute(&resolved_value, key, bindings)
                     .map_err(|error| EffectFailureKind::Execution { error })?;
                 resolved.attributes.insert(key.clone(), resolved_value);
@@ -244,8 +248,9 @@ pub(super) async fn resolve_resource<S: Clone>(
                 let expr = source_expr
                     .filter(|_| resolves_at_apply)
                     .unwrap_or(target_expr);
-                let resolved_value = resolve_ref_value(expr, bindings, context.type_checks())
-                    .map_err(EffectFailureKind::execution)?;
+                let resolved_value =
+                    resolve_required_ref_value(expr, bindings, context.type_checks())
+                        .map_err(EffectFailureKind::execution)?;
                 assert_resolved_write_attribute(&resolved_value, key, bindings)
                     .map_err(|error| EffectFailureKind::Execution { error })?;
                 if resolves_at_apply {
@@ -259,7 +264,7 @@ pub(super) async fn resolve_resource<S: Clone>(
                     continue;
                 }
                 let resolved_value =
-                    resolve_ref_value(source_expr, bindings, context.type_checks())
+                    resolve_required_ref_value(source_expr, bindings, context.type_checks())
                         .map_err(EffectFailureKind::execution)?;
                 assert_resolved_write_attribute(&resolved_value, key, bindings)
                     .map_err(|error| EffectFailureKind::Execution { error })?;
@@ -304,8 +309,9 @@ pub(super) fn resolve_data_source<S: Clone>(
         CheckInput::Authored(source) => {
             let mut resolved = source.clone();
             for (key, expr) in &source.attributes {
-                let resolved_value = resolve_ref_value(expr, bindings, context.type_checks())
-                    .map_err(ReportedError::new)?;
+                let resolved_value =
+                    resolve_required_ref_value(expr, bindings, context.type_checks())
+                        .map_err(ReportedError::new)?;
                 assert_known_attribute(&resolved_value, key, bindings)?;
                 resolved.attributes.insert(key.clone(), resolved_value);
             }
@@ -330,8 +336,9 @@ pub(super) fn resolve_data_source<S: Clone>(
                 let expr = source_expr
                     .filter(|_| resolves_at_apply)
                     .unwrap_or(target_expr);
-                let resolved_value = resolve_ref_value(expr, bindings, context.type_checks())
-                    .map_err(ReportedError::new)?;
+                let resolved_value =
+                    resolve_required_ref_value(expr, bindings, context.type_checks())
+                        .map_err(ReportedError::new)?;
                 assert_known_attribute(&resolved_value, key, bindings)?;
                 if resolves_at_apply {
                     validation_attributes.insert(key.clone(), resolved_value.clone());
@@ -344,7 +351,7 @@ pub(super) fn resolve_data_source<S: Clone>(
                     continue;
                 }
                 let resolved_value =
-                    resolve_ref_value(source_expr, bindings, context.type_checks())
+                    resolve_required_ref_value(source_expr, bindings, context.type_checks())
                         .map_err(ReportedError::new)?;
                 assert_known_attribute(&resolved_value, key, bindings)?;
                 if authored_requires_resolution(
@@ -789,6 +796,7 @@ pub(super) fn process_basic_result<S: Clone>(
         outcome,
     } = result;
     let idx = exec.idx;
+    let schemas = exec.schemas;
     let failed_indices = &mut *exec.failed_indices;
     let pending_refreshes = &mut *exec.pending_refreshes;
     match outcome {
@@ -806,6 +814,8 @@ pub(super) fn process_basic_result<S: Clone>(
                     request.resolved_desired_attributes(),
                     &state,
                     BindingCompleteness::Complete,
+                    crate::binding_index::BindingValueSource::Managed,
+                    schemas,
                 );
             });
             let state = *state;
@@ -842,6 +852,8 @@ pub(super) fn process_basic_result<S: Clone>(
                     created.resolved_desired_attributes(),
                     &state,
                     BindingCompleteness::Complete,
+                    crate::binding_index::BindingValueSource::Managed,
+                    schemas,
                 );
             });
             exec.accumulator.insert_published(
@@ -871,6 +883,8 @@ pub(super) fn process_basic_result<S: Clone>(
                     created.resolved_desired_attributes(),
                     &state,
                     completeness,
+                    crate::binding_index::BindingValueSource::Managed,
+                    schemas,
                 );
                 accumulated
                     .partial_diagnostics
@@ -916,6 +930,8 @@ pub(super) fn process_basic_result<S: Clone>(
                     request.resolved_desired_attributes(),
                     &state,
                     completeness,
+                    crate::binding_index::BindingValueSource::Managed,
+                    schemas,
                 );
                 accumulated
                     .partial_diagnostics
@@ -1446,22 +1462,7 @@ mod process_basic_result_tests {
     }
 
     fn empty_execution_result() -> ExecutionResult {
-        ExecutionResult {
-            success_count: 0,
-            failures: super::super::FailureSink::default(),
-            partial_count: 0,
-            partial_diagnostics: Vec::new(),
-            skip_count: 0,
-            interrupted_count: 0,
-            applied_states: HashMap::new(),
-            runtime_synthesized_resources: Vec::new(),
-            replacement_writeback: Vec::new(),
-            successfully_deleted: HashSet::new(),
-            managed_current: HashMap::new(),
-            data_source_states: HashMap::new(),
-            bindings: ResolvedBindings::default(),
-            failed_refreshes: HashSet::new(),
-        }
+        ExecutionResult::empty()
     }
 
     #[test]
@@ -1529,6 +1530,7 @@ mod process_basic_result_tests {
         let mut failed_indices = HashSet::new();
         let mut pending_refreshes = HashMap::new();
         let mut exec = ExecutionState {
+            schemas: &crate::schema::SchemaRegistry::new(),
             idx: 7,
             accumulator: &mut accumulator,
             failed_indices: &mut failed_indices,
@@ -1639,6 +1641,7 @@ mod process_basic_result_tests {
         let mut failed_indices = HashSet::new();
         let mut pending_refreshes = HashMap::new();
         let mut exec = ExecutionState {
+            schemas: &crate::schema::SchemaRegistry::new(),
             idx: 0,
             accumulator: &mut accumulator,
             failed_indices: &mut failed_indices,
@@ -1697,6 +1700,7 @@ mod process_basic_result_tests {
         let mut failed_indices = HashSet::new();
         let mut pending_refreshes = HashMap::new();
         let mut exec = ExecutionState {
+            schemas: &crate::schema::SchemaRegistry::new(),
             idx: 0,
             accumulator: &mut accumulator,
             failed_indices: &mut failed_indices,
@@ -1727,7 +1731,11 @@ mod process_basic_result_tests {
         crate::assert_differ_eq!(
             crate::validation::deferred_types::with_session_for_test(
                 &crate::parser::LoadedProviderContext::empty_for_test(),
-                |session| crate::resolver::resolve_ref_value_status(&expression, bindings, session)
+                |session| crate::resolver::resolve_required_ref_value_status(
+                    &expression,
+                    bindings,
+                    session
+                )
             ),
             Ok(crate::resolver::ValueResolution::Present(fallback)),
             "an absent attribute not listed as missing is definitively absent",
@@ -1757,6 +1765,7 @@ mod process_basic_result_tests {
         let mut failed_indices = HashSet::new();
         let mut pending_refreshes = HashMap::new();
         let mut exec = ExecutionState {
+            schemas: &crate::schema::SchemaRegistry::new(),
             idx: 0,
             accumulator: &mut accumulator,
             failed_indices: &mut failed_indices,
@@ -1789,7 +1798,7 @@ mod assert_known_attribute_tests {
     //! the kind-aware diagnostic added for carina#3334 (upstream_state
     //! binding gets a remediation that is actually actionable, not
     //! `wait`). The end-to-end executor variant lives at
-    //! `executor::tests::test_chained_index_then_field_unresolved_at_apply_fails_with_clear_error`;
+    //! `executor::tests::test_chained_index_then_field_missing_after_create_reports_absence_without_wait_hint`;
     //! these tests cover the deferred-variant matrix without going
     //! through the executor + mock provider scaffolding.
     use super::*;
@@ -1957,7 +1966,7 @@ mod assert_known_attribute_tests {
             bindings.set_with_completeness(
                 "cert",
                 HashMap::new(),
-                BindingValueSource::Local,
+                BindingValueSource::Managed,
                 BindingCompleteness::PartialReadBack(
                     crate::binding_index::PartialReadBack::from_diagnostic(
                         crate::binding_index::AppliedOperation::Create,
@@ -2002,7 +2011,7 @@ mod assert_known_attribute_tests {
             bindings.set_with_completeness(
                 "cert",
                 HashMap::new(),
-                BindingValueSource::Local,
+                BindingValueSource::Managed,
                 crate::binding_index::BindingCompleteness::PartialReadBack(
                     crate::binding_index::PartialReadBack::from_diagnostic(
                         operation,
@@ -2044,7 +2053,7 @@ mod assert_known_attribute_tests {
         bindings.set_with_completeness(
             "cert",
             HashMap::new(),
-            BindingValueSource::Local,
+            BindingValueSource::Managed,
             crate::binding_index::BindingCompleteness::PartialReadBack(
                 crate::binding_index::PartialReadBack::from_diagnostic(
                     crate::binding_index::AppliedOperation::Create,
@@ -2160,7 +2169,7 @@ mod assert_known_attribute_tests {
             Value::Concrete(ConcreteValue::String("a-b-c".into())),
         );
         let mut bindings = ResolvedBindings::default();
-        bindings.set("q", attrs, BindingValueSource::Local);
+        bindings.set("q", attrs, BindingValueSource::Managed);
         let value = crate::resource::apply_postfix_access(
             Value::Deferred(DeferredValue::FunctionCall {
                 name: crate::builtins::BuiltinFunction::split,
@@ -2184,7 +2193,7 @@ mod assert_known_attribute_tests {
 
         let error = crate::validation::deferred_types::with_session_for_test(
             &crate::parser::LoadedProviderContext::empty_for_test(),
-            |session| resolve_ref_value(&value, &bindings, session),
+            |session| resolve_required_ref_value(&value, &bindings, session),
         )
         .map_err(ReportedError::new)
         .and_then(|resolved| assert_known_attribute(&resolved, "name", &bindings))
@@ -2352,7 +2361,7 @@ mod assert_known_attribute_tests {
         ]));
 
         let mut bindings = ResolvedBindings::default();
-        bindings.set("cert", HashMap::new(), BindingValueSource::Local);
+        bindings.set("cert", HashMap::new(), BindingValueSource::Managed);
         bindings.set("infra", HashMap::new(), BindingValueSource::Upstream);
 
         let err = assert_known_attribute(&v, "policy_document", &bindings)
@@ -2377,7 +2386,7 @@ mod assert_known_attribute_tests {
     fn local_binding_keeps_existing_wait_block_hint() {
         let path = AccessPath::root_with_segments("cert", "domain_validation_options", vec![]);
         let v = Value::Deferred(DeferredValue::ResourceRef { path });
-        let bindings = bindings_with("cert", BindingValueSource::Local);
+        let bindings = bindings_with("cert", BindingValueSource::Managed);
 
         let err = assert_known_attribute(&v, "resource_records", &bindings)
             .expect_err("Local ResourceRef must still be rejected with wait hint");

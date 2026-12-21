@@ -1900,7 +1900,7 @@ mod provider_config_tests {
         fn create_provider(
             &self,
             _config: &crate::provider::ProviderSession,
-        ) -> BoxFuture<'_, ProviderResult<Box<dyn crate::provider::Provider>>> {
+        ) -> BoxFuture<'_, ProviderResult<crate::provider::UnboundProvider>> {
             unreachable!("config preparation tests do not create providers")
         }
 
@@ -3292,7 +3292,7 @@ mod provider_config_tests {
         fn create_provider(
             &self,
             _config: &crate::provider::ProviderSession,
-        ) -> BoxFuture<'_, ProviderResult<Box<dyn crate::provider::Provider>>> {
+        ) -> BoxFuture<'_, ProviderResult<crate::provider::UnboundProvider>> {
             unreachable!("routing tests do not create providers")
         }
 
@@ -4174,7 +4174,7 @@ mod provider_config_tests {
         fn create_provider(
             &self,
             _config: &crate::provider::ProviderSession,
-        ) -> BoxFuture<'_, ProviderResult<Box<dyn crate::provider::Provider>>> {
+        ) -> BoxFuture<'_, ProviderResult<crate::provider::UnboundProvider>> {
             unreachable!("config preparation tests do not create providers")
         }
 
@@ -4296,7 +4296,7 @@ mod provider_config_tests {
         fn create_provider(
             &self,
             _config: &crate::provider::ProviderSession,
-        ) -> BoxFuture<'_, ProviderResult<Box<dyn crate::provider::Provider>>> {
+        ) -> BoxFuture<'_, ProviderResult<crate::provider::UnboundProvider>> {
             unreachable!("config preparation tests do not create providers")
         }
 
@@ -4417,7 +4417,7 @@ mod provider_config_tests {
             fn create_provider(
                 &self,
                 _config: &crate::provider::ProviderSession,
-            ) -> BoxFuture<'_, ProviderResult<Box<dyn crate::provider::Provider>>> {
+            ) -> BoxFuture<'_, ProviderResult<crate::provider::UnboundProvider>> {
                 unreachable!("config preparation tests do not create providers")
             }
 
@@ -4633,7 +4633,7 @@ mod provider_config_tests {
         bindings.set(
             "cycle",
             HashMap::from([("value".into(), value.clone())]),
-            crate::binding_index::BindingValueSource::Local,
+            crate::binding_index::BindingValueSource::Managed,
         );
         let module_gate = ModuleConstraintGate::from_live_compositions(&[]);
         let schemas = SchemaRegistry::new();

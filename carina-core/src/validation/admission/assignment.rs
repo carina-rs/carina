@@ -826,7 +826,7 @@ mod discharge_tests {
         resolved.set(
             "producer",
             HashMap::from([("output".into(), text("too long"))]),
-            BindingValueSource::Local,
+            BindingValueSource::Managed,
         );
         let error = pending.clone().discharge(&resolved, session).unwrap_err();
         let ResolutionError::AdmissionConstraints(findings) = error.resolution_error() else {
@@ -840,7 +840,7 @@ mod discharge_tests {
         resolved.set(
             "producer",
             HashMap::from([("output".into(), text("fits"))]),
-            BindingValueSource::Local,
+            BindingValueSource::Managed,
         );
         crate::assert_differ_eq!(
             pending.discharge(&resolved, session).unwrap().value(),

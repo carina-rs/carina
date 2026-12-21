@@ -133,7 +133,7 @@ impl ProviderFactory for SnapshotFactory {
     fn create_provider(
         &self,
         session: &ProviderSession,
-    ) -> BoxFuture<'_, ProviderResult<Box<dyn Provider>>> {
+    ) -> BoxFuture<'_, ProviderResult<carina_core::provider::UnboundProvider>> {
         self.inner()
             .expect("schema-only fixtures do not construct providers")
             .create_provider(session)

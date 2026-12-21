@@ -74,7 +74,7 @@ impl ProviderFactory for OmittedFactory {
     fn create_provider(
         &self,
         session: &ProviderSession,
-    ) -> BoxFuture<'_, ProviderResult<Box<dyn Provider>>> {
+    ) -> BoxFuture<'_, ProviderResult<carina_core::provider::UnboundProvider>> {
         self.inner.create_provider(session)
     }
 

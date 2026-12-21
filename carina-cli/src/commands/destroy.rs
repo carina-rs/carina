@@ -61,6 +61,9 @@ use crate::commands::shared::incremental_state_saver::{FinalStateBase, Increment
 use crate::commands::shared::lock_heartbeat::{
     HeartbeatOutcome, StateLock, StateLockMode, StateLockRef, with_lock_heartbeat,
 };
+use crate::commands::shared::managed_refresh::{
+    ApplyStateRemovals, ManagedRefreshRead, MissingStateRetirements, format_missing_removal_reasons,
+};
 use crate::commands::shared::plan_errors::render_plan_errors;
 use crate::commands::shared::progress::{
     FailedOutcome, NonFailureOutcome, ProgressBackend, ProgressGuard, ProgressSink, RefreshPhase,
@@ -76,7 +79,7 @@ use crate::display::{format_destroy_plan_with_delete_instances, format_effect};
 use crate::error::{AppError, DestroyDependencyAnalysisError};
 use crate::wiring::{
     ProviderLoad, ValidatedConfig, get_read_only_provider_with_ctx,
-    refresh_loaded_orphan_with_retry, refresh_loaded_resource_with_retry,
+    observe_loaded_orphan_with_retry, observe_loaded_resource_with_retry,
 };
 
 struct DestroyInFlight<'a, F> {
@@ -303,6 +306,7 @@ struct DestroyExecuted {
     state_base: FinalStateBase,
     destroyed_instances: Vec<DestroyedInstance>,
     success_count: usize,
+    removed_count: usize,
     failures: FailureSink,
     skip_count: usize,
     unknown_count: usize,
@@ -518,6 +522,10 @@ validated_config.provider_plan())
     let expansion_prelude = detected_resources.into_destroy_prelude(&moved_pairs);
     let prepared_rows = expansion_prelude.prepared_rows().clone();
     let mut all_resources = expansion_prelude.sorted_resources().to_vec();
+    let configured_directives: HashMap<_, _> = all_resources
+        .iter()
+        .map(|resource| (resource.id.clone(), resource.directives.clone()))
+        .collect();
 
     if !refresh {
         eprintln!(
@@ -529,6 +537,7 @@ validated_config.provider_plan())
     // Build managed current state -- either from the provider or the state file.
     let mut managed_current: HashMap<ResourceId, Current> = HashMap::new();
     let mut orphans = carina_core::differ::Orphans::new();
+    let mut missing_retirements = MissingStateRetirements::default();
 
     if refresh {
         let progress_backend = ProgressBackend::new(color_mode, ProgressSink::Human);
@@ -569,7 +578,7 @@ validated_config.provider_plan())
                 };
                 let progress = refresh_phase.begin(&resource.id);
                 refresh_in_flight.push(async move {
-                    let current = refresh_loaded_resource_with_retry(
+                    let current = observe_loaded_resource_with_retry(
                         provider_ref,
                         loaded,
                         persisted_state,
@@ -616,7 +625,7 @@ validated_config.provider_plan())
                     }
                 }
             };
-            let result: Result<(ResourceId, Current), AppError> = match next {
+            let result: Result<(ResourceId, ManagedRefreshRead<Current>), AppError> = match next {
                 CleanupInterrupted::Completed(Some(result)) => result,
                 CleanupInterrupted::Completed(None) => break,
                 CleanupInterrupted::Abandoned => {
@@ -628,8 +637,9 @@ validated_config.provider_plan())
             if refresh_cancelled {
                 continue;
             }
-            let (id, current) = result?;
-            managed_current.insert(id, current);
+            let (id, observed) = result?;
+            missing_retirements.record(observed.not_found);
+            managed_current.insert(id, observed.value);
         }
         drop(refresh_in_flight);
         drop(resource_iter);
@@ -667,7 +677,7 @@ validated_config.provider_plan())
                     };
                     let progress = refresh_phase.begin(&id);
                     orphan_in_flight.push(async move {
-                        let refreshed = refresh_loaded_orphan_with_retry(
+                        let refreshed = observe_loaded_orphan_with_retry(
                             provider_ref,
                             orphan,
                             persisted_state,
@@ -714,7 +724,7 @@ validated_config.provider_plan())
                         }
                     }
                 };
-                let result: Result<(ResolvedResourceId, carina_core::differ::Orphan), AppError> = match next {
+                let result: Result<(ResolvedResourceId, ManagedRefreshRead<carina_core::differ::Orphan>), AppError> = match next {
                     CleanupInterrupted::Completed(Some(result)) => result,
                     CleanupInterrupted::Completed(None) => break,
                     CleanupInterrupted::Abandoned => {
@@ -726,7 +736,9 @@ validated_config.provider_plan())
                 if refresh_cancelled {
                     continue;
                 }
-                let (id, loaded) = result?;
+                let (id, observed) = result?;
+                missing_retirements.record(observed.not_found);
+                let loaded = observed.value;
                 orphans.insert(id.clone(), loaded.clone());
                 let current = loaded.into_current();
                 let exists = match &current {
@@ -884,6 +896,7 @@ validated_config.provider_plan())
 
     if delete_effects.is_empty()
         && prepared_rows.removed.is_empty()
+        && missing_retirements.is_empty()
         && prevent_destroy_resources.is_empty()
     {
         println!("{}", "No resources to destroy.".green(color_mode));
@@ -892,6 +905,9 @@ validated_config.provider_plan())
 
     // Build a Plan from the delete effects for tree display
     let mut destroy_plan = Plan::new();
+    for id in missing_retirements.ids() {
+        destroy_plan.add(Effect::Remove { id });
+    }
     for id in prepared_rows.removed.ids() {
         destroy_plan.add(Effect::Remove { id: id.clone() });
     }
@@ -899,6 +915,11 @@ validated_config.provider_plan())
         destroy_plan.add(delete_effects[*idx].clone());
     }
     destroy_plan.record_unresolved_delete_ordering_analysis(delete_scheduler.analysis());
+    ApplyStateRemovals::new(
+        state_blocks.targets.removed_from.clone(),
+        missing_retirements.clone(),
+    )
+    .validate(destroy_plan.effects())?;
     let destroy_plan = destroy_plan.admit(ctx.schemas())?;
     let historical_display =
         collect_historical_display_attributes(&destroy_plan, &managed_current, &state_file)?;
@@ -955,16 +976,21 @@ validated_config.provider_plan())
         delete_effects.len(),
         prevent_destroy_resources.len(),
     );
-    if counts.guarded > 0 {
-        println!(
-            "Plan: {} to destroy, {} protected.",
-            counts.to_destroy.to_string().red(color_mode),
-            counts.guarded.to_string().yellow(color_mode)
-        );
-    } else {
-        println!("Plan: {} to destroy.", counts.to_destroy.to_string().red(color_mode));
+    let removed_count = missing_retirements.ids().count();
+    let mut summary = format!("Plan: {} to destroy", counts.to_destroy.to_string().red(color_mode));
+    if removed_count > 0 {
+        summary.push_str(&format!(", {} to remove from state", removed_count.to_string().yellow(color_mode)));
     }
+    if counts.guarded > 0 {
+        summary.push_str(&format!(", {} protected", counts.guarded.to_string().yellow(color_mode)));
+    }
+    println!("{summary}.");
     println!();
+    let missing_removal_reasons = format_missing_removal_reasons(destroy_plan.effects(), &managed_current);
+    if !missing_removal_reasons.is_empty() {
+        print!("{missing_removal_reasons}");
+        println!();
+    }
 
     // If there are prevent_destroy resources, refuse to proceed
     if !prevent_destroy_resources.is_empty() {
@@ -974,7 +1000,7 @@ validated_config.provider_plan())
         )));
     }
 
-    if should_skip_destroy_execution(delete_effects.len() + prepared_rows.removed.ids().count()) {
+    if should_skip_destroy_execution(delete_effects.len() + prepared_rows.removed.ids().count() + missing_retirements.ids().count()) {
         println!(
             "{}",
             "All resources are protected. Nothing to destroy.".yellow(color_mode)
@@ -1028,6 +1054,15 @@ validated_config.provider_plan())
         if delete_effects.is_empty() {
             println!("Removed {} resource(s) from state.", prepared_rows.removed.ids().count());
         }
+    }
+
+    if !missing_retirements.is_empty() {
+        missing_retirements.persist(
+            state_file.as_mut().expect("retirement came from persisted state"),
+            &mid_run_writer,
+            ctx.schemas(),
+            |id| configured_directives.get(id),
+        ).await?;
     }
 
     if !delete_effects.is_empty() {
@@ -1459,6 +1494,7 @@ validated_config.provider_plan())
         state_base,
         destroyed_instances,
         success_count,
+        removed_count,
         failures,
         skip_count,
         unknown_count,
@@ -1487,6 +1523,7 @@ validated_config.provider_plan())
                     state_base,
                     destroyed_instances,
                     success_count,
+                    removed_count,
                     failures,
                     skip_count,
                     unknown_count,
@@ -1550,11 +1587,19 @@ validated_config.provider_plan())
 
                 println!();
                 if failure_count == 0 && skip_count == 0 && unknown_count == 0 {
+                    let removed_summary = if removed_count > 0 {
+                        format!(", {removed_count} removed from state")
+                    } else {
+                        String::new()
+                    };
                     println!(
                         "{}",
-                        format!("Destroy complete! {} resources destroyed.", success_count)
-                            .green(color_mode)
-                            .bold(color_mode)
+                        format!(
+                            "Destroy complete! {} resources destroyed{removed_summary}.",
+                            success_count
+                        )
+                        .green(color_mode)
+                        .bold(color_mode)
                     );
                     Ok(())
                 } else {
@@ -2184,7 +2229,8 @@ mod tests {
             },
             MockScope::memory(),
         )
-        .create_provider();
+        .create_provider()
+        .into_inner_for_test();
         let parent = ResolvedResourceId::try_new(ResourceId::with_provider_identity(
             "mock",
             "test.resource",

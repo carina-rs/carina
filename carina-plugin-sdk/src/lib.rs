@@ -2001,7 +2001,7 @@ mod tests {
                 _: &carina_core::provider::ProviderSession,
             ) -> carina_core::provider::BoxFuture<
                 '_,
-                carina_core::provider::ProviderResult<Box<dyn carina_core::provider::Provider>>,
+                carina_core::provider::ProviderResult<carina_core::provider::UnboundProvider>,
             > {
                 Box::pin(async {
                     Err(carina_core::provider::ProviderError::internal(

@@ -1,4 +1,4 @@
-version = 5
+version = 6
 
 [unpinned_registry_ratchets."carina-rs/aws"]
 sequence_present = false

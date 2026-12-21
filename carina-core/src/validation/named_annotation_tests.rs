@@ -1,7 +1,7 @@
 use super::*;
 use crate::provider::{
-    BoxFuture, CanonicalProviderConfigAttributes, LoadedProviderSnapshot, Provider,
-    ProviderFactory, ProviderResult,
+    BoxFuture, CanonicalProviderConfigAttributes, LoadedProviderSnapshot, ProviderFactory,
+    ProviderResult,
 };
 use crate::schema::{
     AttributeSchema, AttributeType as DraftType, RawShape, ResourceSchema, SchemaKind,
@@ -36,7 +36,7 @@ impl ProviderFactory for Factory {
     fn create_provider(
         &self,
         _: &crate::provider::ProviderSession,
-    ) -> BoxFuture<'_, ProviderResult<Box<dyn Provider>>> {
+    ) -> BoxFuture<'_, ProviderResult<crate::provider::UnboundProvider>> {
         Box::pin(async { panic!("annotation fixtures only validate") })
     }
     fn schemas(&self) -> Vec<ValidatedResourceSchema> {
@@ -2448,7 +2448,7 @@ fn every_annotation_sink_admits_identity_before_member_containment() {
                     crate::resource::PublicValue::admit(text("A".repeat(length))).unwrap(),
                 )],
             );
-            let result = crate::resolver::resolve_ref_value(&value, &resolved, session);
+            let result = crate::resolver::resolve_required_ref_value(&value, &resolved, session);
             assert_eq!(result.is_ok(), valid, "{result:?}");
             if let Err(error) = result {
                 assert_eq!(
@@ -2458,8 +2458,12 @@ fn every_annotation_sink_admits_identity_before_member_containment() {
                 );
             }
         }
-        let error = crate::resolver::resolve_ref_value(&call("result", vec![]), &resolved, session)
-            .unwrap_err();
+        let error = crate::resolver::resolve_required_ref_value(
+            &call("result", vec![]),
+            &resolved,
+            session,
+        )
+        .unwrap_err();
         assert_eq!(
             error.to_string().matches("outside allowed range").count(),
             1,

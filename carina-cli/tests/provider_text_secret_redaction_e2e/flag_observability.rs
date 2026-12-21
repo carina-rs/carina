@@ -1,7 +1,7 @@
 use super::*;
 use carina_core::provider::{
-    CanonicalCustomTypeValue, CanonicalProviderConfigAttributes, Provider, ProviderFactory,
-    ProviderResult, ProviderSession, ProviderValidationInputs,
+    CanonicalCustomTypeValue, CanonicalProviderConfigAttributes, ProviderFactory, ProviderResult,
+    ProviderSession, ProviderValidationInputs,
 };
 use carina_core::provider_text::{EventLevel, ProviderDiagnostic, ProviderEvent};
 use carina_core::schema::{
@@ -162,10 +162,13 @@ impl ProviderFactory for ConstraintFactory {
     fn create_provider(
         &self,
         _config: &ProviderSession,
-    ) -> carina_core::provider::BoxFuture<'_, ProviderResult<Box<dyn Provider>>> {
+    ) -> carina_core::provider::BoxFuture<'_, ProviderResult<carina_core::provider::UnboundProvider>>
+    {
         Box::pin(async {
-            Ok(Box::new(EchoMock::new(Failure::CreateMessage))
-                as Box<dyn carina_core::provider::Provider>)
+            Ok(carina_core::provider::UnboundProvider::new(
+                Box::new(EchoMock::new(Failure::CreateMessage))
+                    as Box<dyn carina_core::provider::Provider>,
+            ))
         })
     }
 

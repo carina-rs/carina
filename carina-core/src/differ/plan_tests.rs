@@ -668,7 +668,7 @@ fn import_replacement_suppresses_only_the_matching_provider_instance() {
     let plan = create_plan_with_cascades(
         &desired,
         CascadeDependents::new(
-            &crate::differ::CascadeSource::collect_for_test(&managed),
+            &crate::differ::CascadeSource::from_resolved_provenance(&managed),
             crate::test_support::resolved_targets(
                 DeferredCreateTargets::partition_for_expansion(
                     crate::parser::ExpandedFile::<()>::default().into_deferred_for_expressions(),
@@ -4179,12 +4179,9 @@ fn create_plan_detects_attribute_removal() {
 
 #[test]
 fn create_plan_filters_non_removable_attribute_removal() {
-    // When schema is available, only removable attributes should trigger removal.
-    // "region" is not removable, "tags" is removable.
-    let resources = vec![Resource::new("s3.Bucket", "test").with_attribute(
-        "region",
-        Value::Concrete(ConcreteValue::String("ap-northeast-1".into())),
-    )];
+    // Removing a non-removable attribute rejects the update, even when a
+    // removable attribute is removed in the same edit.
+    let resources = vec![Resource::new("s3.Bucket", "test")];
 
     let mut current_states = HashMap::new();
     let mut attrs = HashMap::new();
@@ -4211,7 +4208,7 @@ fn create_plan_filters_non_removable_attribute_removal() {
     );
 
     // Schema: tags is auto-removable (optional, not create-only),
-    // region is explicitly non-removable (provider-inherited)
+    // region is explicitly non-removable
     let mut schemas = SchemaRegistry::new();
     schemas.insert(
         "",
@@ -4249,28 +4246,12 @@ fn create_plan_filters_non_removable_attribute_removal() {
         &[],
     );
 
-    assert_eq!(plan.effects().len(), 1);
-    match &plan.effects()[0] {
-        Effect::Update {
-            changed_attributes, ..
-        } => {
-            assert!(
-                changed_attributes.contains(&"tags".to_string()),
-                "Should detect removable 'tags' removal"
-            );
-            assert!(
-                !changed_attributes.contains(&"region".to_string()),
-                "Should NOT detect non-removable 'region' removal"
-            );
-        }
-        _ => panic!("Expected Update effect"),
-    }
+    assert_rejected_attribute_removal(&plan, "region", false);
 }
 
 #[test]
 fn create_plan_skips_update_when_only_non_removable_removal() {
-    // When the only "change" is a non-removable attribute removal,
-    // the plan should have no effects (no spurious Update).
+    // A removal on its own must be an error, not a successful empty plan.
     let resources = vec![Resource::new("s3.Bucket", "test").with_attribute(
         "bucket",
         Value::Concrete(ConcreteValue::String("my-bucket".into())),
@@ -4331,11 +4312,440 @@ fn create_plan_skips_update_when_only_non_removable_removal() {
         &[],
     );
 
+    assert_rejected_attribute_removal(&plan, "region", false);
+}
+
+fn assert_rejected_attribute_removal(plan: &crate::plan::Plan, attribute: &str, create_only: bool) {
+    assert_eq!(plan.errors().len(), 1, "expected removal error: {plan:?}");
     assert!(
         plan.effects().is_empty(),
-        "Should not generate spurious Update for non-removable attribute removal, got {:?}",
-        plan.effects()
+        "rejected update must not execute"
     );
+    let PlanErrorKind::AttributeRemoval(error) = &plan.errors()[0].kind else {
+        panic!(
+            "expected typed attribute removal error: {:?}",
+            plan.errors()
+        );
+    };
+    let [removal] = error.removals() else {
+        panic!("expected one rejected attribute: {error:?}");
+    };
+    assert_eq!(removal.attribute(), attribute);
+    assert_eq!(
+        removal.restriction(),
+        if create_only {
+            crate::plan::AttributeRemovalRestriction::CreateOnly
+        } else {
+            crate::plan::AttributeRemovalRestriction::NonRemovable
+        },
+    );
+    let message = plan.errors()[0]
+        .display_with_project_dir(std::path::Path::new("."))
+        .to_string();
+    assert!(message.contains(attribute), "{message}");
+    assert!(message.contains("put the line back"), "{message}");
+    assert_eq!(
+        message.contains("must be replaced"),
+        create_only,
+        "{message}"
+    );
+}
+
+struct AttributeRemovalFixture {
+    desired: Resource,
+    current: HashMap<ResourceId, PlanInputCurrent>,
+    schemas: SchemaRegistry,
+    previous: HashMap<ResourceId, ExplicitFieldsView>,
+}
+
+impl AttributeRemovalFixture {
+    fn new(attribute: &str, authored: bool, replace: bool, update_comment: bool) -> Self {
+        let string = |value: &str| Value::Concrete(ConcreteValue::String(value.into()));
+        let mut desired = Resource::with_provider("mock", "test.resource", "r", None)
+            .with_attribute("name", string(if replace { "r2" } else { "r" }));
+        if update_comment {
+            desired = desired.with_attribute("comment", string("new"));
+        }
+        let id = desired.id.clone();
+        let mut schemas = SchemaRegistry::new();
+        schemas.insert(
+            "mock",
+            PatternResourceSchema::new("test.resource")
+                .attribute(
+                    PatternAttributeSchema::required("name", PatternAttributeType::string())
+                        .create_only()
+                        .build(),
+                )
+                .attribute(
+                    PatternAttributeSchema::optional(
+                        "replacement_key",
+                        PatternAttributeType::string(),
+                    )
+                    .create_only()
+                    .build(),
+                )
+                .attribute(
+                    PatternAttributeSchema::optional(
+                        "non_removable_value",
+                        PatternAttributeType::string(),
+                    )
+                    .non_removable()
+                    .build(),
+                )
+                .attribute(
+                    PatternAttributeSchema::optional("comment", PatternAttributeType::string())
+                        .build(),
+                )
+                .validate()
+                .unwrap(),
+        );
+        let current = crate::resource::into_plan_input_current_map_from_states(
+            HashMap::from([(
+                id.clone(),
+                existing_state(
+                    id.clone(),
+                    HashMap::from([
+                        ("name".into(), string("r")),
+                        (attribute.into(), string("a")),
+                    ]),
+                ),
+            )]),
+            &schemas,
+            std::slice::from_ref(&desired),
+        );
+        let keys = if authored {
+            vec!["name", attribute]
+        } else {
+            vec!["name"]
+        };
+        Self {
+            desired,
+            current,
+            schemas,
+            previous: HashMap::from([(id, explicit_top_level(&keys))]),
+        }
+    }
+
+    fn plan(&self) -> crate::plan::Plan {
+        create_plan(
+            std::slice::from_ref(&self.desired),
+            &[],
+            &crate::provider::ProviderRouter::new(),
+            &self.current,
+            &HashMap::new(),
+            &self.schemas,
+            &empty_lifted_saved_attrs(),
+            &self.previous,
+            &Orphans::new(),
+            &[],
+        )
+    }
+
+    fn stability(&self) -> PlanComparisonResult<HashMap<ResourceId, ManagedBindingStability>> {
+        let (schemas, provider) = crate::provider::comparison_fixture_for_test(
+            &self.schemas,
+            std::iter::once(&self.desired.id),
+        );
+        pre_graph_managed_binding_stability(
+            std::slice::from_ref(&self.desired),
+            &self.current,
+            &schemas,
+            &empty_lifted_saved_attrs(),
+            &self.previous,
+            &provider,
+            &crate::references::prepare_empty_for_tests(),
+        )
+        .expect("fixture lifecycle must resolve")
+    }
+}
+
+#[test]
+fn create_plan_rejects_authored_create_only_removal() {
+    for update_comment in [false, true] {
+        let fixture = AttributeRemovalFixture::new("replacement_key", true, false, update_comment);
+        let plan = fixture.plan();
+        assert_rejected_attribute_removal(&plan, "replacement_key", true);
+        assert_eq!(plan.errors()[0].resource_id, fixture.desired.id);
+    }
+}
+
+#[test]
+fn create_plan_reports_all_rejected_attribute_removals_for_one_resource() {
+    for keys in [
+        ["name", "replacement_key", "non_removable_value"],
+        ["non_removable_value", "replacement_key", "name"],
+    ] {
+        let mut fixture = AttributeRemovalFixture::new("replacement_key", true, false, true);
+        let string = |value: &str| Value::Concrete(ConcreteValue::String(value.into()));
+        fixture.current = crate::resource::into_plan_input_current_map_from_states(
+            HashMap::from([(
+                fixture.desired.id.clone(),
+                existing_state(
+                    fixture.desired.id.clone(),
+                    HashMap::from([
+                        ("name".into(), string("r")),
+                        ("replacement_key".into(), string("a")),
+                        ("non_removable_value".into(), string("b")),
+                    ]),
+                ),
+            )]),
+            &fixture.schemas,
+            std::slice::from_ref(&fixture.desired),
+        );
+        fixture
+            .previous
+            .insert(fixture.desired.id.clone(), explicit_top_level(&keys));
+        let plan = fixture.plan();
+        assert_eq!(plan.errors().len(), 1, "{plan:?}");
+        assert!(plan.effects().is_empty(), "{plan:?}");
+        let PlanErrorKind::AttributeRemoval(error) = &plan.errors()[0].kind else {
+            panic!("expected one typed removal error: {plan:?}");
+        };
+        let removals: Vec<_> = error
+            .removals()
+            .iter()
+            .map(|removal| (removal.attribute(), removal.restriction()))
+            .collect();
+        assert_eq!(
+            removals,
+            vec![
+                (
+                    "non_removable_value",
+                    crate::plan::AttributeRemovalRestriction::NonRemovable,
+                ),
+                (
+                    "replacement_key",
+                    crate::plan::AttributeRemovalRestriction::CreateOnly,
+                ),
+            ],
+        );
+        let message = plan.errors()[0]
+            .display_with_project_dir(std::path::Path::new("."))
+            .to_string();
+        assert_eq!(
+            message,
+            concat!(
+                "mock.test.resource.r: cannot remove attributes: ",
+                "'non_removable_value': it is non-removable; put the line back; ",
+                "'replacement_key': it is create-only; put the line back, or the resource must be replaced",
+            ),
+        );
+        assert_eq!(
+            fixture.stability().unwrap().get(&fixture.desired.id),
+            Some(&ManagedBindingStability::Unavailable),
+        );
+    }
+}
+
+#[test]
+fn attribute_removal_error_json_requires_non_empty_sorted_rejections() {
+    let fixture = AttributeRemovalFixture::new("replacement_key", true, false, false);
+    assert!(crate::plan::AttributeRemovalError::new(&fixture.desired.id, Vec::new()).is_none());
+    let mut encoded = serde_json::json!({
+        "resource_id": fixture.desired.id,
+        "removals": [
+            { "attribute": "replacement_key", "restriction": "CreateOnly" },
+            { "attribute": "non_removable_value", "restriction": "NonRemovable" },
+        ],
+    });
+    let error: crate::plan::AttributeRemovalError =
+        serde_json::from_value(encoded.clone()).unwrap();
+    let canonical = serde_json::to_value(&error).unwrap();
+    assert_eq!(
+        canonical["removals"],
+        serde_json::json!([
+            { "attribute": "non_removable_value", "restriction": "NonRemovable" },
+            { "attribute": "replacement_key", "restriction": "CreateOnly" },
+        ]),
+    );
+    assert_eq!(
+        serde_json::from_value::<crate::plan::AttributeRemovalError>(canonical).unwrap(),
+        error,
+    );
+
+    encoded["removals"] = serde_json::json!([]);
+    let error = serde_json::from_value::<crate::plan::AttributeRemovalError>(encoded).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("at least one rejected attribute"),
+        "{error}",
+    );
+}
+
+#[test]
+fn create_plan_replaces_create_only_removal_declared_removable() {
+    for replace in [false, true] {
+        let mut fixture = AttributeRemovalFixture::new("replacement_key", true, replace, false);
+        fixture.schemas.insert(
+            "mock",
+            PatternResourceSchema::new("test.resource")
+                .attribute(
+                    PatternAttributeSchema::required("name", PatternAttributeType::string())
+                        .create_only()
+                        .build(),
+                )
+                .attribute(
+                    PatternAttributeSchema::optional(
+                        "replacement_key",
+                        PatternAttributeType::string(),
+                    )
+                    .create_only()
+                    .removable()
+                    .build(),
+                )
+                .validate()
+                .unwrap(),
+        );
+        let plan = fixture.plan();
+        assert!(!plan.has_errors(), "expected a replacement, got {plan:?}");
+        assert_eq!(plan.replace_display.len(), 1, "{plan:?}");
+        assert_eq!(plan.effects().len(), 2, "{plan:?}");
+        let forcing = &plan.replace_display[0].changed_create_only;
+        assert!(forcing.contains("replacement_key"), "{forcing:?}");
+        assert_eq!(forcing.contains("name"), replace, "{forcing:?}");
+        assert_eq!(forcing.len(), if replace { 2 } else { 1 }, "{forcing:?}");
+        assert_eq!(
+            fixture
+                .stability()
+                .expect("removable omission must plan")
+                .get(&fixture.desired.id),
+            Some(&ManagedBindingStability::Unavailable),
+        );
+    }
+}
+
+#[test]
+fn create_plan_keeps_provider_filled_unwritten_create_only_value() {
+    let fixture = AttributeRemovalFixture::new("replacement_key", false, false, false);
+    let plan = fixture.plan();
+    assert!(!plan.has_errors(), "{plan:?}");
+    assert!(plan.effects().is_empty(), "{plan:?}");
+    assert_eq!(
+        fixture.stability().unwrap().get(&fixture.desired.id),
+        Some(&ManagedBindingStability::NoPlannedEffect),
+    );
+}
+
+#[test]
+fn create_plan_allows_create_only_removal_during_replacement() {
+    let fixture = AttributeRemovalFixture::new("replacement_key", true, true, false);
+    let plan = fixture.plan();
+    assert!(!plan.has_errors(), "{plan:?}");
+    assert_eq!(plan.replace_display.len(), 1, "{plan:?}");
+    assert_eq!(plan.effects().len(), 2, "{plan:?}");
+    assert_eq!(
+        &*plan.replace_display[0].changed_create_only,
+        &["name".to_string()]
+    );
+    assert!(
+        plan.replace_display[0]
+            .previous_attributes
+            .contains_key("replacement_key")
+    );
+    assert_eq!(
+        fixture.stability().unwrap().get(&fixture.desired.id),
+        Some(&ManagedBindingStability::Unavailable),
+    );
+}
+
+#[test]
+fn create_plan_rejects_mutable_non_removable_removal() {
+    let fixture = AttributeRemovalFixture::new("non_removable_value", true, false, true);
+    assert_rejected_attribute_removal(&fixture.plan(), "non_removable_value", false);
+}
+
+#[test]
+fn create_plan_updates_mutable_non_removable_value() {
+    let mut fixture = AttributeRemovalFixture::new("non_removable_value", true, false, false);
+    fixture.desired = fixture.desired.with_attribute(
+        "non_removable_value",
+        Value::Concrete(ConcreteValue::String("b".into())),
+    );
+    let plan = fixture.plan();
+    assert!(!plan.has_errors(), "{plan:?}");
+    assert!(
+        matches!(plan.effects(), [Effect::Update { changed_attributes, .. }]
+        if changed_attributes == &["non_removable_value".to_string()])
+    );
+}
+
+#[test]
+fn create_plan_applies_removable_attribute_removal() {
+    let fixture = AttributeRemovalFixture::new("comment", true, false, false);
+    let plan = fixture.plan();
+    assert!(!plan.has_errors(), "{plan:?}");
+    assert!(
+        matches!(plan.effects(), [Effect::Update { changed_attributes, .. }]
+        if changed_attributes == &["comment".to_string()])
+    );
+    assert!(
+        matches!(fixture.stability().unwrap().get(&fixture.desired.id),
+        Some(ManagedBindingStability::Updating { changed_attributes, .. })
+        if changed_attributes == &HashSet::from(["comment".to_string()]))
+    );
+}
+
+#[test]
+fn diff_carries_rejected_authored_non_removable_removal() {
+    for attribute in ["replacement_key", "non_removable_value"] {
+        let fixture = AttributeRemovalFixture::new(attribute, true, false, true);
+        let Current::Present(current) = fixture.current[&fixture.desired.id].current() else {
+            panic!("fixture must have an applied resource");
+        };
+        let schema = fixture
+            .schemas
+            .get("mock", "test.resource", crate::schema::SchemaKind::Resource)
+            .expect("fixture schema");
+        let diff = diff_test(
+            &fixture.desired,
+            current.state(),
+            None,
+            fixture.previous.get(&fixture.desired.id),
+            Some(schema.schema().as_schema()),
+        );
+        let Diff::RejectedAttributeRemoval(error) = diff else {
+            panic!("low-level diff must retain the removal rejection: {diff:?}");
+        };
+        assert_eq!(error.resource_id(), &fixture.desired.id);
+        let [removal] = error.removals() else {
+            panic!("expected one rejected attribute: {error:?}");
+        };
+        assert_eq!(removal.attribute(), attribute);
+        assert_eq!(
+            removal.restriction(),
+            if attribute == "replacement_key" {
+                crate::plan::AttributeRemovalRestriction::CreateOnly
+            } else {
+                crate::plan::AttributeRemovalRestriction::NonRemovable
+            },
+        );
+    }
+}
+
+#[test]
+fn managed_binding_stability_defers_authored_non_removable_removal_to_plan() {
+    for attribute in ["replacement_key", "non_removable_value"] {
+        let fixture = AttributeRemovalFixture::new(attribute, true, false, true);
+        assert_eq!(
+            fixture
+                .stability()
+                .expect("plan generation must collect removal errors")
+                .get(&fixture.desired.id),
+            Some(&ManagedBindingStability::Unavailable),
+        );
+        let plan = fixture.plan();
+        assert_rejected_attribute_removal(&plan, attribute, attribute == "replacement_key");
+        let PlanErrorKind::AttributeRemoval(removal) = &plan.errors()[0].kind else {
+            panic!("plan must retain the removal error type");
+        };
+        assert_eq!(removal.resource_id(), &fixture.desired.id);
+        assert_eq!(removal.removals().len(), 1);
+        assert_eq!(removal.removals()[0].attribute(), attribute);
+        let message = removal.to_string();
+        assert!(message.contains("r"), "{message}");
+        assert!(message.contains(attribute), "{message}");
+    }
 }
 
 #[test]
@@ -5056,6 +5466,190 @@ fn wait_binding_lowers_to_wait_effect() {
     );
     assert_eq!(*timeout, std::time::Duration::from_secs(75 * 60));
     assert_eq!(until_surface, "cert.status == 'ready'");
+}
+
+#[test]
+fn wait_emitted_when_only_reader_is_a_data_source_read() {
+    use crate::parser::{UntilPredicateAst, WaitBinding};
+    use crate::resource::ExpandedDataSource;
+
+    let cert = Resource::new("acm.Certificate", "cert").with_root_binding("cert");
+    let mut lookup = ExpandedDataSource::new("iam.Roles", "lookup").with_attribute(
+        "name_regex",
+        Value::root_resource_ref("cert_issued", "identifier", Vec::new()),
+    );
+    lookup.binding = Some(absolute_binding("lookup"));
+    lookup
+        .dependencies
+        .value_bindings
+        .insert(absolute_binding("cert_issued"));
+    let wait = WaitBinding {
+        binding: absolute_binding("cert_issued"),
+        target: absolute_binding("cert"),
+        until_raw: "cert.status == 'ready'".into(),
+        until_predicate: UntilPredicateAst {
+            root: absolute_binding("cert"),
+            attribute_segments: vec!["status".into()],
+            rhs: serde_json::from_value(serde_json::json!({"String": "'ready'"})).unwrap(),
+        },
+        timeout_secs: None,
+        depends_on: Default::default(),
+        line: 1,
+        declaration: Default::default(),
+    };
+    let plan = create_plan(
+        &[cert],
+        &[lookup],
+        &crate::provider::ProviderBoundary::fixture(&HintProvider { hints: Vec::new() }),
+        &HashMap::new(),
+        &HashMap::new(),
+        &string_wait_schemas(""),
+        &empty_lifted_saved_attrs(),
+        &HashMap::new(),
+        &Orphans::new(),
+        &[wait],
+    );
+
+    assert!(!plan.has_errors(), "{plan:?}");
+    assert!(
+        plan.effects()
+            .iter()
+            .any(|effect| matches!(effect, Effect::Read { .. }))
+    );
+    assert!(
+        plan.effects().iter().any(|effect| matches!(
+            effect,
+            Effect::Wait { id, .. } if id.identity_str() == "cert_issued"
+        )),
+        "a data-source Read must retain its required Wait effect",
+    );
+    plan.dependency_analysis_for_test(std::iter::empty())
+        .expect("a wait read only by a data source must have no unresolved required dependency");
+}
+
+fn completed_read_wait_plan(
+    until_status: &str,
+    current_domain: &str,
+) -> (
+    crate::input_rules::FinalizedPlan,
+    crate::effect::deps::ApplyGraphInputs,
+) {
+    use crate::data_source_value::{DataSourceValue, DataSourceValues};
+
+    let schemas = string_wait_schemas("mock");
+    let context = crate::parser::ProviderContext::new(crate::EnvironmentSnapshot::empty());
+    let parsed = crate::parser::parse(
+        &format!(
+            r#"let cert = mock.acm.Certificate {{ status = "ready"  domain_name = "example.test" }}
+let cert_issued = wait cert {{ until = cert.status == "{until_status}" }}
+let lookup = read mock.iam.Roles {{ name_regex = cert_issued.domain_name }}
+"#
+        ),
+        &context,
+    )
+    .unwrap()
+    .into_expanded(&schemas, &context)
+    .unwrap();
+    let graph = crate::resolved_graph::resolve_expanded_graph(parsed.clone().into()).unwrap();
+    let managed = parsed
+        .resources
+        .iter()
+        .cloned()
+        .map(|resource| graph.resolve_resource(resource, &schemas))
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    let sources = parsed
+        .data_sources
+        .iter()
+        .cloned()
+        .map(|source| graph.resolve_data_source(source))
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    let waits = parsed
+        .wait_bindings
+        .iter()
+        .map(|wait| graph.resolve_wait_binding(wait))
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    let values = DataSourceValues::from_data_sources(&parsed.data_sources, |source| {
+        DataSourceValue::read(crate::resource::SnapshotState::existing(
+            source.id.clone(),
+            [],
+        ))
+    });
+    let (schemas, provider) = crate::provider::comparison_fixture_for_test(
+        &schemas,
+        managed.iter().map(|resource| &resource.id),
+    );
+    let cert = &parsed.resources[0];
+    let mut attributes = cert.attributes.clone();
+    attributes.insert(
+        "domain_name".into(),
+        Value::Concrete(ConcreteValue::String(current_domain.into())),
+    );
+    let state = existing_state(cert.id.clone(), attributes.into_iter().collect());
+    let current = crate::resource::into_plan_input_current_map_from_states(
+        HashMap::from([(cert.id.clone(), state)]),
+        &schemas,
+        &[],
+    );
+    let desired = crate::resource::plan_input_desired_resources(&managed, &schemas);
+    let cascade_sources = CascadeSource::from_resolved_provenance(&managed);
+    let plan = create_plan_with_cascades(
+        &desired,
+        CascadeDependents::new(
+            &cascade_sources,
+            ResolvedDeferredCreateTargets::default(),
+            &values,
+        ),
+        &sources,
+        &provider,
+        PlanPriorStates::new(&current, &Orphans::new()),
+        &HashMap::new(),
+        &schemas,
+        &empty_lifted_saved_attrs(),
+        &HashMap::new(),
+        &waits,
+        &HashSet::new(),
+        &crate::references::prepare_empty_for_tests(),
+    )
+    .unwrap()
+    .finish(std::iter::empty(), |_| {});
+    (plan, values.apply_graph_inputs())
+}
+
+#[test]
+fn wait_omitted_when_only_reader_completed_during_plan() {
+    let (plan, apply_inputs) = completed_read_wait_plan("ready", "example.test");
+    assert!(!plan.has_errors(), "{plan:?}");
+    assert!(
+        plan.effects()
+            .iter()
+            .any(|effect| matches!(effect, Effect::Read { .. }))
+    );
+    assert!(
+        !plan.effects().iter().any(Effect::is_wait),
+        "a read completed during plan must not retain its Wait effect",
+    );
+    assert!(plan.satisfied_waits().is_empty());
+    plan.dependency_analysis(std::iter::empty(), &apply_inputs)
+        .expect("an ordering-only completed read must not require an omitted wait");
+}
+
+#[test]
+fn completed_wait_read_with_pending_wait_is_provisional() {
+    for (until_status, current_domain) in [
+        ("notyet", "example.test"),
+        ("ready", "old.example.test"),
+        ("notyet", "old.example.test"),
+    ] {
+        let (plan, _) = completed_read_wait_plan(until_status, current_domain);
+        assert!(
+            !plan.has_errors(),
+            "the finished-plan read loop must defer this provisional read: {plan:?}"
+        );
+        assert!(!plan.effects().iter().any(Effect::is_wait));
+    }
 }
 
 #[test]
@@ -6048,7 +6642,7 @@ fn wait_satisfaction_recorded_for_replaced_consumer_and_unchanged_target() {
         crate::resolved_graph::wait_scheduler_id(&absolute_binding("ready")).as_resolved()
     );
     let target = resolved_id(&ResourceId::with_identity("test", "r"));
-    plan.dependency_analysis([&target]).unwrap();
+    plan.dependency_analysis_for_test([&target]).unwrap();
 }
 
 #[test]
@@ -6058,7 +6652,7 @@ fn wait_emitted_for_replaced_target_and_consumer_despite_satisfied_cached_state(
     assert!(plan.effects().iter().any(Effect::is_wait), "{plan:?}");
     assert!(plan.satisfied_waits().is_empty());
     let deps = plan
-        .dependency_analysis(std::iter::empty())
+        .dependency_analysis_for_test(std::iter::empty())
         .unwrap()
         .into_deps_of();
     let target = plan

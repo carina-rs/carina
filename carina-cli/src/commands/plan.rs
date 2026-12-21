@@ -430,7 +430,8 @@ mod provider_instance_evidence_tests {
                         carina_provider_mock::MockBehavior::default(),
                         carina_provider_mock::MockScope::memory(),
                     )
-                    .create_provider(),
+                    .create_provider()
+                    .into_inner_for_test(),
                 )),
             );
         }
@@ -506,7 +507,8 @@ mod provider_instance_evidence_tests {
                     carina_provider_mock::MockBehavior::default(),
                     carina_provider_mock::MockScope::memory(),
                 )
-                .create_provider(),
+                .create_provider()
+                .into_inner_for_test(),
             )),
         );
 
@@ -1846,7 +1848,8 @@ fn test_provider_router(instances: &BTreeSet<ProviderInstanceKey>) -> ProviderRo
                     carina_provider_mock::MockBehavior::default(),
                     carina_provider_mock::MockScope::memory(),
                 )
-                .create_provider(),
+                .create_provider()
+                .into_inner_for_test(),
             )),
         );
     }
@@ -3117,7 +3120,7 @@ mod historical_display_tests {
     }
 
     struct CountingReferences {
-        inner: carina_provider_mock::MockProvider,
+        inner: Box<dyn carina_core::provider::Provider>,
         calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     }
 
@@ -3253,7 +3256,11 @@ mod historical_display_tests {
                 "mock".into(),
                 crate::provider_text_fixtures::initialized(Box::new(CountingReferences {
                     calls: calls.clone(),
-                    inner: runtime.builtin_mock().unwrap().create_provider(),
+                    inner: runtime
+                        .builtin_mock()
+                        .unwrap()
+                        .create_provider()
+                        .into_inner_for_test(),
                 })),
             );
             let target = Resource::with_provider("mock", "test.reference", "example", None)
@@ -3453,7 +3460,11 @@ mod historical_display_tests {
         provider.add_provider(
             "mock".into(),
             crate::provider_text_fixtures::initialized(Box::new(
-                runtime.builtin_mock().unwrap().create_provider(),
+                runtime
+                    .builtin_mock()
+                    .unwrap()
+                    .create_provider()
+                    .into_inner_for_test(),
             )),
         );
         let target = Resource::with_provider("mock", "test.reference", "new", None)
@@ -5888,6 +5899,12 @@ pub(crate) async fn run_plan_using(
         }
     };
 
+    let missing_removal_reasons =
+        crate::commands::shared::managed_refresh::format_missing_removal_reasons(
+            planned.checked().effects(),
+            &ctx.managed_current,
+        );
+
     // Resolve exports against the same pre-apply binding view used for their
     // display and reject secrets that were hidden behind references during
     // the earlier syntax-level validation pass.
@@ -5983,6 +6000,7 @@ pub(crate) async fn run_plan_using(
                 format_persisted_directive_changes(color_mode, &directive_changes)
             );
         }
+        eprint!("{missing_removal_reasons}");
         eprint!("{}", ctx.name_override_cleanup);
         moved_hints.eprint(color_mode);
         Some(plan_file)
@@ -6009,6 +6027,11 @@ pub(crate) async fn run_plan_using(
                     &ctx.provider,
                 )?;
             }
+        }
+        if tui {
+            eprint!("{missing_removal_reasons}");
+        } else {
+            print!("{missing_removal_reasons}");
         }
         if tui {
             eprint!("{}", ctx.name_override_cleanup);
@@ -6217,11 +6240,10 @@ pub(crate) fn check_exports_pre_apply<D>(
         carina_core::validation::deferred_types::TypeCheckSession::run(
             input.provider_context,
             |session| {
-                // carina#3248: build the unified pre-apply bindings view so an
-                // export referencing `<module_instance>.<attr>` chains through the
-                // composition to the managed sibling literal (carina#3246).
+                // Export projection has its own type: observed ignored values
+                // must not enter resource inputs or module constraint checks.
                 let bindings =
-                    carina_core::binding_index::ResolvedBindings::pre_apply_live_from_state(
+                    carina_core::binding_index::ExportProjectionBindings::from_live_state(
                         carina_core::binding_index::LivePreApplyStateInputs {
                             managed: input.resources,
                             compositions: input.compositions,
@@ -6235,16 +6257,10 @@ pub(crate) fn check_exports_pre_apply<D>(
                         input
                             .state_file
                             .map(|file| file as &dyn carina_core::value::BindingState),
-                    );
+                    )
+                    .map_err(|error| error.to_string())?;
 
-                carina_core::validation::check_export_values_pre_apply(
-                    input.export_params,
-                    &bindings,
-                    session,
-                    carina_core::parser::retained::ProjectedPhase::plan_context(
-                        &carina_core::resource::knowledge::KnowledgeContext::plan(&bindings),
-                    ),
-                )
+                bindings.check_exports(input.export_params, session)
             },
         ),
         |message| message,
@@ -7674,7 +7690,7 @@ mod load_upstream_states_tests {
             _: &carina_core::provider::ProviderSession,
         ) -> carina_core::provider::BoxFuture<
             '_,
-            carina_core::provider::ProviderResult<Box<dyn carina_core::provider::Provider>>,
+            carina_core::provider::ProviderResult<carina_core::provider::UnboundProvider>,
         > {
             unreachable!(
                 "upstream admission uses installed metadata without provider initialization"

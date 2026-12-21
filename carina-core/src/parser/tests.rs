@@ -1167,7 +1167,7 @@ fn integer_arithmetic_in_a_for_body_resolves_after_its_deferred_iterable() {
                 ExpandedConcreteValue::Int(41),
             )])),
         )]),
-        crate::binding_index::BindingValueSource::Local,
+        crate::binding_index::BindingValueSource::Managed,
     );
     crate::validation::deferred_types::with_session_for_test(
         &crate::parser::ProviderContext::new(crate::EnvironmentSnapshot::empty()),
@@ -1238,7 +1238,7 @@ fn deferred_for_projection_evaluates_nested_env_from_the_caller_snapshot() {
             bindings.set(
                 "source",
                 HashMap::from([("list".to_string(), source.get_attr("list").unwrap().clone())]),
-                crate::binding_index::BindingValueSource::Local,
+                crate::binding_index::BindingValueSource::Managed,
             );
             bindings.set(
                 "upstream",
@@ -21850,7 +21850,11 @@ mod loop_var_field_access_matrix {
             ExpandedValue::Concrete(ExpandedConcreteValue::List(vec![item.clone()])),
         );
         let mut resolved = ResolvedBindings::default();
-        resolved.set("q", attrs, crate::binding_index::BindingValueSource::Local);
+        resolved.set(
+            "q",
+            attrs,
+            crate::binding_index::BindingValueSource::Managed,
+        );
 
         crate::validation::deferred_types::with_session_for_test(
             &crate::parser::ProviderContext::new(crate::EnvironmentSnapshot::empty()),

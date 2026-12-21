@@ -188,15 +188,17 @@ impl ProviderFactory for EvidenceTestFactory {
     fn create_provider(
         &self,
         _config: &carina_core::provider::ProviderSession,
-    ) -> BoxFuture<'_, ProviderResult<Box<dyn carina_core::provider::Provider>>> {
+    ) -> BoxFuture<'_, ProviderResult<carina_core::provider::UnboundProvider>> {
         Box::pin(async {
-            Ok(Box::new(
+            Ok(carina_core::provider::UnboundProvider::new(Box::new(
                 carina_provider_mock::ConfiguredBuiltinMock::new(
                     carina_provider_mock::MockBehavior::default(),
                     carina_provider_mock::MockScope::memory(),
                 )
-                .create_provider(),
-            ) as Box<dyn carina_core::provider::Provider>)
+                .create_provider()
+                .into_inner_for_test(),
+            )
+                as Box<dyn carina_core::provider::Provider>))
         })
     }
 
@@ -258,6 +260,10 @@ fn final_state_save_inputs(sorted_resources: &[ResolvedResource]) -> Arc<ApplySt
         Plan::new(),
         SchemaRegistry::new(),
         None,
+        crate::commands::shared::managed_refresh::ApplyStateRemovals::new(
+            carina_state::ResolvedRemovedClaims::resolve(&[], None),
+            crate::commands::shared::managed_refresh::MissingStateRetirements::default(),
+        ),
     ))
 }
 
@@ -674,7 +680,7 @@ async fn refresh_pending_states_updates_saved_state_from_provider_read() {
     let pending_identifier =
         AppliedIdentifier::new(identifier).expect("fixture identifier is non-empty");
     queue_state_refresh(&mut pending_refreshes, &id, &pending_identifier);
-    let failed_refreshes = refresh_pending_states(
+    let refresh = refresh_pending_states(
         color_mode,
         &crate::provider_text_fixtures::boundary(Box::new(std::sync::Arc::clone(&provider))),
         &mut current_states,
@@ -691,21 +697,21 @@ async fn refresh_pending_states_updates_saved_state_from_provider_read() {
         )
         .expect("test state setup must be valid");
 
-    let saved = build_state_after_apply(
-        ApplyStateSave {
-            state_file: existing_state,
-            sorted_resources: &[resolved(resource)],
-            runtime_synthesized_resources: &[],
-            managed_current: &current_states,
-            applied_states: &HashMap::new(),
-            plan: &Plan::new(),
-            successfully_deleted: &HashSet::new(),
-            failed_refreshes: &failed_refreshes,
-            schemas: &SchemaRegistry::new(),
-        },
+    let inputs = ApplyStateSaveInputs::new_for_test(
+        vec![resolved(resource)],
+        Plan::new(),
+        SchemaRegistry::new(),
         None,
+        crate::commands::shared::managed_refresh::ApplyStateRemovals::new(
+            carina_state::ResolvedRemovedClaims::resolve(&[], None),
+            Default::default(),
+        ),
     )
-    .unwrap();
+    .with_recovery_state(Some(&existing_state));
+    let saved = inputs
+        .build_state(existing_state, &refresh)
+        .unwrap()
+        .into_state();
 
     let saved_resource = saved.find_resource("aws", "s3.Bucket", "bucket").unwrap();
     carina_core::assert_differ_eq!(
@@ -750,7 +756,7 @@ async fn refresh_pending_states_removes_not_found_resource_from_saved_state() {
     let pending_identifier =
         AppliedIdentifier::new(identifier).expect("fixture identifier is non-empty");
     queue_state_refresh(&mut pending_refreshes, &id, &pending_identifier);
-    let failed_refreshes = refresh_pending_states(
+    let refresh = refresh_pending_states(
         color_mode,
         &crate::provider_text_fixtures::boundary(Box::new(std::sync::Arc::clone(&provider))),
         &mut current_states,
@@ -767,21 +773,21 @@ async fn refresh_pending_states_removes_not_found_resource_from_saved_state() {
         )
         .expect("test state setup must be valid");
 
-    let saved = build_state_after_apply(
-        ApplyStateSave {
-            state_file: existing_state,
-            sorted_resources: &[resolved(resource)],
-            runtime_synthesized_resources: &[],
-            managed_current: &current_states,
-            applied_states: &HashMap::new(),
-            plan: &Plan::new(),
-            successfully_deleted: &HashSet::new(),
-            failed_refreshes: &failed_refreshes,
-            schemas: &SchemaRegistry::new(),
-        },
+    let inputs = ApplyStateSaveInputs::new_for_test(
+        vec![resolved(resource)],
+        Plan::new(),
+        SchemaRegistry::new(),
         None,
+        crate::commands::shared::managed_refresh::ApplyStateRemovals::new(
+            carina_state::ResolvedRemovedClaims::resolve(&[], None),
+            Default::default(),
+        ),
     )
-    .unwrap();
+    .with_recovery_state(Some(&existing_state));
+    let saved = inputs
+        .build_state(existing_state, &refresh)
+        .unwrap()
+        .into_state();
 
     assert!(saved.find_resource("aws", "s3.Bucket", "bucket").is_none());
 }
@@ -813,7 +819,7 @@ async fn refresh_pending_states_does_not_overwrite_with_stale_snapshot_when_refr
     let pending_identifier =
         AppliedIdentifier::new(identifier).expect("fixture identifier is non-empty");
     queue_state_refresh(&mut pending_refreshes, &id, &pending_identifier);
-    let failed_refreshes = refresh_pending_states(
+    let refresh = refresh_pending_states(
         color_mode,
         &crate::provider_text_fixtures::boundary(Box::new(std::sync::Arc::clone(&provider))),
         &mut current_states,
@@ -830,21 +836,21 @@ async fn refresh_pending_states_does_not_overwrite_with_stale_snapshot_when_refr
         )
         .expect("test state setup must be valid");
 
-    let saved = build_state_after_apply(
-        ApplyStateSave {
-            state_file: existing_state,
-            sorted_resources: &[resolved(resource)],
-            runtime_synthesized_resources: &[],
-            managed_current: &current_states,
-            applied_states: &HashMap::new(),
-            plan: &Plan::new(),
-            successfully_deleted: &HashSet::new(),
-            failed_refreshes: &failed_refreshes,
-            schemas: &SchemaRegistry::new(),
-        },
+    let inputs = ApplyStateSaveInputs::new_for_test(
+        vec![resolved(resource)],
+        Plan::new(),
+        SchemaRegistry::new(),
         None,
+        crate::commands::shared::managed_refresh::ApplyStateRemovals::new(
+            carina_state::ResolvedRemovedClaims::resolve(&[], None),
+            Default::default(),
+        ),
     )
-    .unwrap();
+    .with_recovery_state(Some(&existing_state));
+    let saved = inputs
+        .build_state(existing_state, &refresh)
+        .unwrap()
+        .into_state();
 
     let saved_resource = saved.find_resource("aws", "s3.Bucket", "bucket").unwrap();
     carina_core::assert_differ_eq!(
@@ -3777,12 +3783,13 @@ fn write_only_canonical_enum_state_roundtrip_converges_without_diff() {
         None,
     )
     .unwrap();
-    let reloaded = PostApplyStates::without_mutations(
-        NoProviderWrites::for_test(),
+    let reloaded = PostApplyStates::from_execution(
         &[],
-        &HashMap::new(),
         &DataSourceValues::empty(),
-        &saved,
+        &crate::commands::shared::state_writeback::post_writeback_fixture(
+            (saved).clone(),
+            &carina_core::executor::ExecutionResult::<carina_core::resource::ModuleSource>::empty(),
+        ),
     );
 
     let resources = [resource];
@@ -5612,7 +5619,7 @@ async fn finalize_apply_persists_successful_state_when_one_export_is_unresolved(
     )
     .await;
 
-    let skipped =
+    let (skipped, _) =
         op_result.expect("unresolved export from failed resource must not abort state writeback");
     assert_eq!(
         skipped.len(),

@@ -237,6 +237,26 @@ impl DataSourceValue {
     }
 }
 
+/// Frozen read scheduling derived from the planner's total outcomes. Both wait
+/// lowering and action classification use this owner, so completed observations
+/// cannot independently be reinterpreted as apply-time work.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum DataSourceReadTiming {
+    #[cfg(any(test, feature = "test-utils"))]
+    BeforeReads,
+    Outcomes(HashSet<ResourceId>),
+}
+
+impl DataSourceReadTiming {
+    pub(crate) fn runs_at_apply(&self, id: &ResourceId) -> bool {
+        match self {
+            #[cfg(any(test, feature = "test-utils"))]
+            Self::BeforeReads => true,
+            Self::Outcomes(apply_reads) => apply_reads.contains(id),
+        }
+    }
+}
+
 /// One outcome for every data source in one configuration.
 ///
 /// The parallel vectors are private and every constructor evaluates its
@@ -420,6 +440,12 @@ impl<S: Clone, D: Clone> DataSourceValues<S, D> {
         })
     }
 
+    pub fn apply_graph_inputs(&self) -> crate::effect::deps::ApplyGraphInputs {
+        crate::effect::deps::ApplyGraphInputs::from_read_timing(DataSourceReadTiming::Outcomes(
+            self.deferred_reads().map(|(id, _)| id.clone()).collect(),
+        ))
+    }
+
     /// Merge successful executor reads into their existing typed outcomes.
     ///
     /// This is intentionally a partial update: a cancelled or failed apply can
@@ -452,6 +478,7 @@ impl<S: Clone, D: Clone> DataSourceValues<S, D> {
     pub fn into_executable(
         self,
     ) -> Result<ExecutableDataSourceValues<S>, BlockedDataSourceValuesError> {
+        let apply_inputs = self.apply_graph_inputs();
         let mut blocked = Vec::new();
         let values = self
             .data_sources
@@ -478,6 +505,7 @@ impl<S: Clone, D: Clone> DataSourceValues<S, D> {
                 .map(DataSource::into_value_snapshot)
                 .collect(),
             values,
+            apply_inputs,
         })
     }
 }
@@ -498,9 +526,14 @@ pub(crate) enum ExecutableDataSourceValue {
 pub struct ExecutableDataSourceValues<S = ModuleSource> {
     data_sources: Vec<DataSource<S, crate::resource::NoPlaceholder, AbsoluteBindingAddress, ()>>,
     values: Vec<ExecutableDataSourceValue>,
+    apply_inputs: crate::effect::deps::ApplyGraphInputs,
 }
 
 impl<S: Clone> ExecutableDataSourceValues<S> {
+    pub fn apply_graph_inputs(&self) -> &crate::effect::deps::ApplyGraphInputs {
+        &self.apply_inputs
+    }
+
     pub(crate) fn entries(
         &self,
     ) -> impl Iterator<
@@ -543,9 +576,9 @@ impl<S: Clone> ExecutableDataSourceValues<S> {
     }
 
     pub fn has_deferred_reads(&self) -> bool {
-        self.values
+        self.data_sources
             .iter()
-            .any(|value| matches!(value, ExecutableDataSourceValue::DeferredToApply(_)))
+            .any(|source| self.apply_inputs.read_runs_at_apply(&source.id))
     }
 }
 

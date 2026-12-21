@@ -120,6 +120,49 @@ fn resolved_ignored_resource(
 }
 
 #[test]
+fn removal_inventory_excludes_undeclared_stale_attributes_when_schema_is_known() {
+    let string = |value: &str| Value::Concrete(ConcreteValue::String(value.into()));
+    let desired = HashMap::from([("name".to_string(), string("r"))]);
+    let current = HashMap::from([
+        ("name".to_string(), string("r")),
+        ("dropped_attr".to_string(), string("old")),
+    ]);
+    let previous = ExplicitFieldsViewNode::Struct {
+        children: HashMap::from([
+            ("name".to_string(), ExplicitFieldsViewNode::Leaf),
+            ("dropped_attr".to_string(), ExplicitFieldsViewNode::Leaf),
+        ]),
+    };
+    let schema = PatternResourceSchema::new("test.Resource")
+        .attribute(PatternAttributeSchema::required("name", PatternAttributeType::string()).build())
+        .validate()
+        .unwrap();
+
+    let known_schema = find_changed_attributes(
+        &desired,
+        &current,
+        None,
+        &NestedWriteOnlyRecord::new(),
+        Some(&previous),
+        Some(schema.as_schema()),
+    );
+    assert!(
+        known_schema.is_empty(),
+        "stale key entered inventory: {known_schema:?}"
+    );
+
+    let no_schema = find_changed_attributes(
+        &desired,
+        &current,
+        None,
+        &NestedWriteOnlyRecord::new(),
+        Some(&previous),
+        None,
+    );
+    assert_eq!(no_schema, vec!["dropped_attr".to_string()]);
+}
+
+#[test]
 fn ignored_top_level_readable_and_create_only_attributes_do_not_diff() {
     let schema = PatternResourceSchema::new("Widget")
         .attribute(

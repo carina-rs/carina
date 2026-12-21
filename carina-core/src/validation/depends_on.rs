@@ -138,12 +138,6 @@ pub fn validate_depends_on<B: BindingAddress, D, E>(
 where
     D: crate::parser::DeferredForPhaseTraversal<ParserPlaceholder, ParserPlaceholder, B>,
 {
-    let resources_have_dependencies = tree
-        .project_resources()
-        .any(|resource| !resource.dependencies().is_empty());
-    if !resources_have_dependencies && tree.waits().all(|wait| wait.dependencies().is_empty()) {
-        return Vec::new();
-    }
     let bindings: HashMap<_, _> = tree
         .project_resources()
         .filter_map(|r| r.binding().map(|binding| (binding, r)))
@@ -255,7 +249,7 @@ where
             &HashSet::new(),
         );
     }
-    if resources_have_dependencies && let Some(cycle) = first_dependency_cycle(tree) {
+    if let Some(cycle) = first_dependency_cycle(tree) {
         out.push(Located::new(
             cycle.members[0].location.clone(),
             DependsOnDiagnostic {
@@ -268,43 +262,112 @@ where
     out
 }
 
-/// Use the ordering pass's node set, edges and first-cycle DFS. Each edge's
-/// origin was attached at the analysis boundary without changing membership.
+struct DependencyNode<'a, B: BindingAddress> {
+    binding: Option<&'a B>,
+    edges: HashMap<B, Located<DependencyEdgeOrigin>>,
+}
+
+/// Check the resolved value and explicit dependency graph with the ordering
+/// pass's DFS, including reads and the target/depends_on edges of each wait.
 fn first_dependency_cycle<B: BindingAddress, D, E>(
     tree: &AnalysisTree<'_, ParserPlaceholder, ParserPlaceholder, D, B, E>,
 ) -> Option<DependencyCycle>
 where
     D: crate::parser::DeferredForPhaseTraversal<ParserPlaceholder, ParserPlaceholder, B>,
 {
-    let resources: Vec<_> = tree
+    let mut nodes: Vec<_> = tree
         .top_level_resources()
-        .filter(|resource| resource.kind() == AnalysisItemKind::Resource)
+        .filter(|resource| {
+            matches!(
+                resource.kind(),
+                AnalysisItemKind::Resource | AnalysisItemKind::DataSource
+            )
+        })
+        .map(|resource| {
+            let mut edges = resource.dependency_edges().clone();
+            if resource.kind() == AnalysisItemKind::DataSource {
+                let mut bindings = HashSet::new();
+                for value in resource.attributes().values() {
+                    collect_dependencies(value, &mut bindings);
+                }
+                bindings.extend(resource.dependency_bindings().iter().cloned());
+                bindings.extend(
+                    resource
+                        .dependencies()
+                        .iter()
+                        .map(|dependency| dependency.operand().binding_reference()),
+                );
+                let mut bindings: Vec<_> = bindings.into_iter().collect();
+                bindings.sort();
+                for binding in bindings {
+                    let (origin, location) = if let Some(explicit) = resource
+                        .dependencies()
+                        .iter()
+                        .find(|dependency| dependency.operand().binding_reference() == binding)
+                    {
+                        (
+                            DependencyEdgeOrigin::ExplicitDependency,
+                            explicit.location(),
+                        )
+                    } else {
+                        // A retained resource-wide dependency can outlive a
+                        // folded input's reference. Its declaration still owns
+                        // the edge when there is no surviving precise use.
+                        let location = resource
+                            .references()
+                            .iter()
+                            .find(|reference| {
+                                reference.binding_matches(|key| key.matches(&binding))
+                            })
+                            .map_or(resource.location(), |reference| reference.location());
+                        (DependencyEdgeOrigin::ValueReference, location)
+                    };
+                    edges.insert(binding, Located::new(location.clone(), origin));
+                }
+            }
+            DependencyNode {
+                binding: resource.binding_address(),
+                edges,
+            }
+        })
         .collect();
-    let bindings: Vec<_> = resources
-        .iter()
-        .map(|resource| resource.binding_address())
-        .collect();
+    nodes.extend(tree.waits().map(|wait| {
+        let mut edges = HashMap::from([(
+            wait.target().clone(),
+            Located::new(
+                wait.target_location().clone(),
+                DependencyEdgeOrigin::ValueReference,
+            ),
+        )]);
+        for dependency in wait.dependencies() {
+            edges.insert(
+                dependency.operand().binding_reference(),
+                Located::new(
+                    dependency.location().clone(),
+                    DependencyEdgeOrigin::ExplicitDependency,
+                ),
+            );
+        }
+        DependencyNode {
+            binding: Some(wait.binding()),
+            edges,
+        }
+    }));
+    let bindings: Vec<_> = nodes.iter().map(|node| node.binding).collect();
     let cycle = crate::deps::dependency_order(&bindings, |index| {
-        resources[index]
-            .dependency_edges()
-            .keys()
-            .cloned()
-            .collect()
+        nodes[index].edges.keys().cloned().collect()
     })
     .err()?;
     let members = cycle
         .windows(2)
         .map(|edge| {
-            let source = resources[edge[0]];
-            let target = resources[edge[1]];
-            let binding = target
-                .binding_address()
-                .expect("cycle targets are named resources");
-            let origin = &source.dependency_edges()[binding];
+            let source = &nodes[edge[0]];
+            let binding = nodes[edge[1]].binding.expect("cycle targets have bindings");
+            let origin = &source.edges[binding];
             DependencyCycleMember {
                 binding: source
-                    .binding()
-                    .expect("cycle members are named resources")
+                    .binding
+                    .expect("cycle members have bindings")
                     .to_string(),
                 target: binding.to_string(),
                 origin: *origin.detail(),
@@ -353,6 +416,70 @@ mod tests {
             .filter(|d| d.severity == sev)
             .map(|d| d.message.clone())
             .collect()
+    }
+
+    #[test]
+    fn cycle_through_wait_and_read_without_explicit_depends_on() {
+        let parsed = parse_and_resolve(
+            r#"
+let cert = mock.test.resource { name = "c" comment = lookup.names[0] }
+let ready = wait cert { until = cert.name == "c" }
+let lookup = read mock.iam.Roles { name_regex = ready.identifier }
+"#,
+        )
+        .unwrap();
+        let diagnostics = check(&parsed).unwrap();
+        assert_eq!(
+            diag_messages(&diagnostics, Severity::Error),
+            ["Circular dependency detected: cert -> lookup -> ready -> cert"]
+        );
+        let DependsOnDiagnosticKind::Cycle { cycle } = &diagnostics[0].kind else {
+            panic!("expected a located cycle: {diagnostics:?}");
+        };
+        assert_eq!(cycle.members.len(), 3);
+        assert!(
+            cycle
+                .members
+                .iter()
+                .all(|member| member.origin == DependencyEdgeOrigin::ValueReference)
+        );
+    }
+
+    #[test]
+    fn cycle_through_wait_depends_on_read() {
+        let parsed = parse_and_resolve(
+            r#"
+let cert = mock.test.resource { name = "c" }
+let ready = wait cert { until = cert.name == "c" depends_on = [lookup] }
+let lookup = read mock.iam.Roles { name_regex = ready.identifier }
+"#,
+        )
+        .unwrap();
+        let diagnostics = check(&parsed).unwrap();
+        assert_eq!(
+            diag_messages(&diagnostics, Severity::Error),
+            ["Circular dependency detected: lookup -> ready -> lookup"]
+        );
+        let DependsOnDiagnosticKind::Cycle { cycle } = &diagnostics[0].kind else {
+            panic!("expected a located cycle: {diagnostics:?}");
+        };
+        assert_eq!(
+            cycle.members[1].origin,
+            DependencyEdgeOrigin::ExplicitDependency
+        );
+    }
+
+    #[test]
+    fn acyclic_read_through_wait_is_valid_without_explicit_depends_on() {
+        let parsed = parse_and_resolve(
+            r#"
+let cert = mock.test.resource { name = "c" }
+let ready = wait cert { until = cert.name == "c" }
+let lookup = read mock.iam.Roles { name_regex = ready.identifier }
+"#,
+        )
+        .unwrap();
+        assert!(check(&parsed).unwrap().is_empty());
     }
 
     #[test]
@@ -837,14 +964,13 @@ let other = wait cert { until = cert.status == "ISSUED" }
     }
 
     #[test]
-    fn read_template_depends_on_does_not_enable_cycle_checks() {
+    fn value_cycle_is_checked_independently_of_read_template_depends_on() {
         let parsed = parse_and_resolve("let a = mock.test.Resource { value = b.output }\nlet b = mock.test.Resource { value = a.output }\nlet up = upstream_state { source = './up' }\nlet copies = for item in up.items { read mock.test.Resource { name = item directives { depends_on = [a] } } }\n").unwrap();
         let diagnostics = check(&parsed).unwrap();
         assert!(
-            diagnostics.iter().all(|diagnostic| !matches!(
-                diagnostic.kind,
-                DependsOnDiagnosticKind::Cycle { .. }
-            )),
+            diagnostics
+                .iter()
+                .any(|diagnostic| matches!(diagnostic.kind, DependsOnDiagnosticKind::Cycle { .. })),
             "{diagnostics:#?}"
         );
     }

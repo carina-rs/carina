@@ -1,0 +1,7 @@
+Execution Plan:
+
+  -/+ mock.test.resource r (must be replaced)
+      name: 'r' → 'r2' (forces replacement)
+      create_secret: 'accepted' → (removed)
+
+Plan: 0 to add, 0 to change, 1 to replace, 0 to destroy.

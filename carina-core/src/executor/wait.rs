@@ -23,7 +23,7 @@ use crate::executor::scheduler::FailureView;
 use crate::executor::{ExecutionEvent, ExecutionObserver, ProgressInfo};
 use crate::provider::{
     AppliedIdentifier, CancelledCreateReport, CreateCallCancellationReceiver, HostError,
-    HostPartialReadDiagnostic, HostProvider, ReadRequest,
+    HostPartialReadDiagnostic, HostProvider,
 };
 #[cfg(test)]
 use crate::provider::{ReadOutcome, fixture_read_outcome_for_identifier};
@@ -736,8 +736,8 @@ impl<'a, 'fut, R, S> NextReady<'a, 'fut, R, S> {
 /// * `timeout` – maximum elapsed time before returning [`WaitOutcome::Timeout`].
 /// * `interval` – sleep duration between provider reads.
 ///
-/// A missing target or provider read error returns immediately rather than
-/// waiting for another interval.
+/// A missing target or failed read ends polling. Each poll makes one classified
+/// read attempt; typed transient errors fail immediately without inner retries.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn execute_wait_effect<S>(
     cleanup_loop: &CleanupAwareLoop<'_>,
@@ -797,25 +797,26 @@ pub(super) async fn execute_wait_effect_with_heartbeat_cadence<S>(
                     .for_resource(target_id.clone()),
                 ));
             };
-            let state = match provider
-                .read(target_id, &target_identifier, ReadRequest)
-                .await
+            let observation = match crate::managed_read::read_managed_resource_once(
+                provider,
+                target_id,
+                &target_identifier,
+            )
+            .await
             {
-                Ok(outcome) => outcome.into_state(),
-                Err(err @ HostError::NotFound(_)) => {
-                    return Some(WaitOutcome::NotFound(err));
-                }
+                Ok(observation) => observation,
                 Err(err) => return Some(WaitOutcome::ReadFailed(err)),
             };
-            if !state.exists {
-                return Some(WaitOutcome::NotFound(
-                    HostError::not_found(format!(
-                        "wait target {} not found (deleted out-of-band?)",
-                        target_id
-                    ))
-                    .for_resource(target_id.clone()),
-                ));
-            }
+            let state = match observation.into_present(|| {
+                HostError::not_found(format!(
+                    "wait target {} not found (deleted out-of-band?)",
+                    target_id
+                ))
+                .for_resource(target_id.clone())
+            }) {
+                Ok(state) => state,
+                Err(error) => return Some(WaitOutcome::NotFound(error)),
+            };
 
             // Sample `now` before the sleep deliberately: it timestamps this poll,
             // not the following wakeup. With `>=`, the cadence is a floor, not a
@@ -972,6 +973,8 @@ mod tests {
         reads: Mutex<usize>,
         read_started: tokio::sync::Notify,
         pending: bool,
+        not_found_error: bool,
+        transient_error: bool,
     }
 
     impl ReadSequenceProvider {
@@ -981,6 +984,8 @@ mod tests {
                 reads: Mutex::new(0),
                 read_started: tokio::sync::Notify::new(),
                 pending: false,
+                not_found_error: false,
+                transient_error: false,
             }
         }
 
@@ -990,6 +995,8 @@ mod tests {
                 reads: Mutex::new(0),
                 read_started: tokio::sync::Notify::new(),
                 pending: true,
+                not_found_error: false,
+                transient_error: false,
             }
         }
 
@@ -1018,6 +1025,13 @@ mod tests {
                 self.read_started.notify_one();
                 if self.pending {
                     return std::future::pending().await;
+                }
+                if self.not_found_error {
+                    return Err(ProviderError::not_found("poll target disappeared"));
+                }
+                if self.transient_error {
+                    return Err(ProviderError::timeout("poll temporarily unavailable")
+                        .with_retryability(crate::provider_text::Retryability::Transient));
                 }
                 let mut responses = self.responses.lock().unwrap();
                 if responses.len() > 1 {
@@ -1614,6 +1628,54 @@ mod tests {
             matches!(result, WaitOutcome::NotFound(_)),
             "expected NotFound, got {result:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn wait_not_found_error_uses_shared_absence_and_preserves_diagnostic() {
+        let mut provider = ReadSequenceProvider::new(vec![]);
+        provider.not_found_error = true;
+        let effect = wait_effect(Duration::from_secs(60), Duration::from_millis(1));
+        let (_cancel_tx, cancel_rx) = watch::channel(WaitSignal::Continue);
+        let shutdown = crate::shutdown::ShutdownToken::running();
+        let result = execute_wait_effect(
+            &shutdown.cleanup_aware_loop(),
+            &crate::provider::ProviderBoundary::fixture(&provider),
+            WaitEffectRef::from_effect(&effect).unwrap(),
+            &provider_identifier,
+            cancel_rx,
+            &NoopWaitObserver,
+        )
+        .await;
+        let WaitOutcome::NotFound(error) = result else {
+            panic!("expected classified absence, got {result:?}");
+        };
+        assert!(error.to_string().contains("poll target disappeared"));
+        assert_eq!(provider.read_count(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn wait_transient_read_error_has_no_inner_retries_or_backoff() {
+        let mut provider = ReadSequenceProvider::new(vec![]);
+        provider.transient_error = true;
+        let effect = wait_effect(Duration::from_millis(10), Duration::from_millis(1));
+        let (_cancel_tx, cancel_rx) = watch::channel(WaitSignal::Continue);
+        let shutdown = crate::shutdown::ShutdownToken::running();
+        let began = tokio::time::Instant::now();
+        let result = execute_wait_effect(
+            &shutdown.cleanup_aware_loop(),
+            &crate::provider::ProviderBoundary::fixture(&provider),
+            WaitEffectRef::from_effect(&effect).unwrap(),
+            &provider_identifier,
+            cancel_rx,
+            &NoopWaitObserver,
+        )
+        .await;
+        let WaitOutcome::ReadFailed(error) = result else {
+            panic!("a single transient poll must fail immediately: {result:?}");
+        };
+        assert!(error.is_transient());
+        assert_eq!(provider.read_count(), 1);
+        assert_eq!(began.elapsed(), Duration::ZERO);
     }
 
     #[tokio::test(start_paused = true)]

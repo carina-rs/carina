@@ -51,6 +51,7 @@ fn plan_error_summary(errors: &[PlanError]) -> String {
         match &err.kind {
             PlanErrorKind::PreventDestroy { .. } => prevent_destroy_count += 1,
             PlanErrorKind::SchemaNotRegistered(_)
+            | PlanErrorKind::AttributeRemoval(_)
             | PlanErrorKind::InputRule { .. }
             | PlanErrorKind::ReplacementCannotCoexist(_)
             | PlanErrorKind::UnchangedUniqueName(_)

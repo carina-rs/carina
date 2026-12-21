@@ -274,7 +274,7 @@ fn public_argument(
     let value = crate::parser::functions::try_evaluate_fn_value(value, ctx, line)?.canonicalize();
     // Syntax authority has already excluded every non-static input. Finish
     // ordinary public reductions (e.g. literal if/coalesce), never a secret call.
-    let value = match crate::resolver::project_ref_value_status(
+    let value = match crate::resolver::project_deferred_ref_value_status(
         &value,
         &crate::binding_index::ResolvedBindings::default(),
         ctx.config,

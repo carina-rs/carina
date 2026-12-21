@@ -71,6 +71,10 @@
 mod desired_addresses;
 mod plan_reads;
 mod release_witness;
+pub use crate::commands::shared::managed_refresh::ConfirmedNotFound;
+use crate::commands::shared::managed_refresh::{
+    ManagedRefreshRead, MissingStateRetirements, read_managed_observation,
+};
 pub use desired_addresses::ResolvedDesiredAddresses;
 use plan_reads::PostExpansionPlanInput;
 pub(crate) use release_witness::{ReleaseWitness, write_resource_state};
@@ -108,7 +112,10 @@ pub use credential_inputs::{PreparedProviderSecrets, RuntimeCredentialCatalog};
 
 use crate::commands::plan::LoadedUpstreamBindings;
 use crate::runtime::CommandRuntime;
-use carina_core::binding_index::{LivePreApplyInputs, ResolvedBindings, WaitAliasSpec};
+use carina_core::binding_index::{
+    LivePostObservationInputs, LivePreApplyInputs, ObservedManagedBindings, ResolvedBindings,
+    WaitAliasSpec,
+};
 use carina_core::data_source_value::{DataSourceValue, DataSourceValues};
 use carina_core::deps::{
     get_composition_dependencies, get_data_source_dependencies, get_resource_dependencies,
@@ -190,14 +197,23 @@ pub(crate) fn post_observation_live_bindings<D>(
     managed: &[Resource<ModuleSource, NoPlaceholder, AbsoluteBindingAddress, D>],
     compositions: &[LiveComposition],
     managed_current: &HashMap<ResourceId, carina_core::resource::PlanInputCurrent>,
+    accepted: &carina_core::provider::LiftedSavedAttrs,
     data_source_values: &DataSourceValues,
     remote_bindings: &LoadedUpstreamBindings,
     wait_aliases: &[WaitAliasSpec],
 ) -> ResolvedBindings {
-    ResolvedBindings::post_observation_live(LivePreApplyInputs {
-        managed,
+    ResolvedBindings::post_observation_live(LivePostObservationInputs {
+        managed: ObservedManagedBindings::from_current(
+            managed.iter().filter_map(|resource| {
+                resource
+                    .binding
+                    .as_ref()
+                    .map(|binding| (&resource.id, binding))
+            }),
+            managed_current,
+            accepted,
+        ),
         compositions,
-        managed_current,
         data_source_values,
         remote_bindings: remote_bindings.as_admitted(),
         wait_aliases,
@@ -4258,17 +4274,28 @@ impl AnonymousIdBindingViewEntry {
     }
 }
 
+#[derive(Clone, Copy)]
+struct AnonymousIdentityDeclarations<'a> {
+    managed: &'a [Resource],
+    data_sources: &'a [DataSource],
+}
+
 impl AnonymousReconciliationStateView {
     fn new(
         ctx: &WiringContext,
         state_file: &StateFile,
         moved_pairs: &[(ResolvedResourceId, ResolvedResourceId)],
-        resources: &[Resource],
+        declarations: AnonymousIdentityDeclarations<'_>,
     ) -> Self {
         let mut by_type = HashMap::<_, Vec<_>>::new();
         let mut existence_only_by_type = HashMap::<_, HashSet<_>>::new();
         let mut origins_by_projected_name = HashMap::<_, HashMap<String, Vec<ResourceId>>>::new();
         let mut by_binding = HashMap::<_, Vec<_>>::new();
+        let data_source_ids = declarations
+            .data_sources
+            .iter()
+            .map(|source| &source.id)
+            .collect::<HashSet<_>>();
         let moved_targets = moved_pairs
             .iter()
             .map(|(from, to)| (from.as_inner().clone(), to.clone()))
@@ -4276,6 +4303,24 @@ impl AnonymousReconciliationStateView {
         for state_resource in state_file.resources() {
             let state_row_id = state_resource.id();
             let projected_target = moved_targets.get(state_row_id.as_inner());
+            // Match the legacy-row distinction used by state cleanup: an
+            // identifier-bearing or in-flight row remains managed even if a
+            // read declaration now occupies its address.
+            let kind = match state_resource.current() {
+                carina_state::CurrentInstance::Applied { .. }
+                | carina_state::CurrentInstance::CreateInFlight { .. }
+                | carina_state::CurrentInstance::CreateOutcomeUnknown { .. } => {
+                    carina_core::schema::SchemaKind::Resource
+                }
+                carina_state::CurrentInstance::None
+                | carina_state::CurrentInstance::MissingIdentifier { .. } => {
+                    if data_source_ids.contains(state_row_id.as_inner()) {
+                        carina_core::schema::SchemaKind::DataSource
+                    } else {
+                        carina_core::schema::SchemaKind::Resource
+                    }
+                }
+            };
             let projected_id = projected_target
                 .cloned()
                 .unwrap_or_else(|| state_row_id.clone());
@@ -4324,7 +4369,8 @@ impl AnonymousReconciliationStateView {
                 by_type.entry(type_key).or_default().push(state_info);
             }
             let effective_binding = if let Some(projected_target) = projected_target {
-                resources
+                declarations
+                    .managed
                     .iter()
                     .find(|resource| &resource.id == projected_target.as_inner())
                     .and_then(|resource| resource.binding.clone())
@@ -4335,6 +4381,7 @@ impl AnonymousReconciliationStateView {
                 by_binding.entry(effective_binding).or_default().push(
                     AnonymousIdBindingViewEntry {
                         value: AnonymousIdBindingStateInfo {
+                            kind,
                             name: projected_name,
                             attribute_values,
                         },
@@ -4491,12 +4538,13 @@ fn detect_anonymous_to_named_moves_with_ctx(
 fn detect_anonymous_to_named_moves_to_fixed_point(
     ctx: &WiringContext,
     comparison_provider: &dyn ResourceComparisonResolver,
-    resources: &[Resource],
+    declarations: AnonymousIdentityDeclarations<'_>,
     providers: &[ExpandedProviderConfig],
     state_file: &StateFile,
     initial_moved_pairs: &[(ResolvedResourceId, ResolvedResourceId)],
     claims: &StateBlockClaims,
 ) -> Result<Vec<ResolvedMove>, AppError> {
+    let resources = declarations.managed;
     let mut contested_resources = HashSet::new();
 
     'recompute: loop {
@@ -4510,8 +4558,12 @@ fn detect_anonymous_to_named_moves_to_fixed_point(
             .collect::<HashSet<_>>();
 
         while !unsatisfied.is_empty() {
-            let state_view =
-                AnonymousReconciliationStateView::new(ctx, state_file, &projected_pairs, resources);
+            let state_view = AnonymousReconciliationStateView::new(
+                ctx,
+                state_file,
+                &projected_pairs,
+                declarations,
+            );
             let claimed_origins = identifier::AnonymousToNamedClaimedOrigins::from_moves(&detected);
             let detection = detect_anonymous_to_named_moves_with_ctx(
                 ctx,
@@ -4591,7 +4643,10 @@ pub(crate) fn reconcile_late_anonymous_identities<'d>(
             ctx,
             state_file,
             &inputs.addressed.moved_pairs,
-            inputs.resources.resources(),
+            AnonymousIdentityDeclarations {
+                managed: inputs.resources.resources(),
+                data_sources: inputs.data_sources,
+            },
         );
         moves = detect_legacy_loop_moves_with_ctx(
             ctx,
@@ -4611,7 +4666,10 @@ pub(crate) fn reconcile_late_anonymous_identities<'d>(
             ctx,
             state_file,
             &projected_pairs,
-            inputs.resources.resources(),
+            AnonymousIdentityDeclarations {
+                managed: inputs.resources.resources(),
+                data_sources: inputs.data_sources,
+            },
         );
         moves.extend(reconcile_anonymous_identifiers_with_ctx(
             ctx,
@@ -4630,7 +4688,10 @@ pub(crate) fn reconcile_late_anonymous_identities<'d>(
         moves.extend(detect_anonymous_to_named_moves_to_fixed_point(
             ctx,
             inputs.comparison_provider,
-            inputs.resources.resources(),
+            AnonymousIdentityDeclarations {
+                managed: inputs.resources.resources(),
+                data_sources: inputs.data_sources,
+            },
             inputs.providers,
             state_file,
             &projected_pairs,
@@ -5131,10 +5192,8 @@ fn validate_resolved_value_constraints(
         let attributes = resource
             .attributes
             .iter()
-            .filter_map(
-                |(name, value)| match carina_core::resolver::resolve_ref_value_with_config(
-                    value, bindings, session,
-                ) {
+            .filter_map(|(name, value)| {
+                match carina_core::resolver::resolve_required_ref_value(value, bindings, session) {
                     Ok(value) => Some((name.clone(), value)),
                     Err(error) => {
                         plan_errors.push(PlanError::new(
@@ -5146,8 +5205,8 @@ fn validate_resolved_value_constraints(
                         ));
                         None
                     }
-                },
-            )
+                }
+            })
             .collect();
         let classified =
             project_plan_attributes(&resource.id, &attributes, bindings, &mut plan_errors);
@@ -6515,8 +6574,15 @@ impl<'state> DeferredForExpansionPrelude<'state> {
         claims: &StateBlockClaims,
     ) -> Result<DetectedDeferredForExpansionPrelude<'state>, AppError> {
         let moves = if let Some(state_file) = self.state_file.as_ref() {
-            let state_view =
-                AnonymousReconciliationStateView::new(ctx, state_file, &[], &self.sorted_resources);
+            let state_view = AnonymousReconciliationStateView::new(
+                ctx,
+                state_file,
+                &[],
+                AnonymousIdentityDeclarations {
+                    managed: &self.sorted_resources,
+                    data_sources,
+                },
+            );
             let mut moves = detect_legacy_loop_moves_with_ctx(
                 ctx,
                 comparison_provider,
@@ -6533,7 +6599,10 @@ impl<'state> DeferredForExpansionPrelude<'state> {
                 ctx,
                 state_file,
                 &projected_pairs,
-                &self.sorted_resources,
+                AnonymousIdentityDeclarations {
+                    managed: &self.sorted_resources,
+                    data_sources,
+                },
             );
             moves.extend(reconcile_anonymous_identifiers_with_ctx(
                 ctx,
@@ -6550,7 +6619,10 @@ impl<'state> DeferredForExpansionPrelude<'state> {
             moves.extend(detect_anonymous_to_named_moves_to_fixed_point(
                 ctx,
                 comparison_provider,
-                &self.sorted_resources,
+                AnonymousIdentityDeclarations {
+                    managed: &self.sorted_resources,
+                    data_sources,
+                },
                 providers,
                 state_file,
                 &projected_pairs,
@@ -6681,7 +6753,7 @@ impl<'state> DetectedDeferredForExpansionPrelude<'state> {
         &self,
         inputs: ProjectedPhase1RefreshInputs<'_, '_>,
         managed_current: &mut HashMap<ResourceId, Current>,
-    ) -> Result<(), AppError> {
+    ) -> Result<MissingStateRetirements, AppError> {
         let saved_dep_bindings = self.saved_dependency_bindings();
         let projection = self
             .automatic_moves
@@ -7495,6 +7567,7 @@ pub(crate) async fn prepare_refreshed_desired(
             state_block_claims: &state_blocks.claims,
             resolved_state_block_targets: &state_blocks.targets,
             preparation_errors: None,
+            missing_retirements: None,
         },
     )
     .await
@@ -7586,6 +7659,7 @@ pub(crate) struct PostExpansionPlanEnvironment<'a> {
     pub state_block_claims: &'a StateBlockClaims,
     pub resolved_state_block_targets: &'a ResolvedStateBlockTargets,
     pub preparation_errors: Option<NonEmptyPlanErrors>,
+    pub missing_retirements: Option<&'a MissingStateRetirements>,
 }
 
 /// Successfully resolved resource views retained for plan consumers.
@@ -7662,6 +7736,9 @@ pub(crate) struct PostExpansionArtifacts<R> {
     pub moved_origins: HashMap<ResourceId, ResourceId>,
     pub prev_explicit: HashMap<ResourceId, carina_core::explicit::ExplicitFieldsView>,
     pub wait_aliases: Vec<WaitAliasSpec>,
+    /// Resolved declarations survive even when a provisional completed read
+    /// elides every Wait effect. Used only by the finished-plan deferral loop.
+    pub resolved_wait_bindings: Vec<carina_core::wait::ResolvedWaitBinding>,
 }
 
 impl<R> PostExpansionArtifacts<R> {
@@ -7676,6 +7753,7 @@ impl<R> PostExpansionArtifacts<R> {
             moved_origins,
             prev_explicit,
             wait_aliases,
+            resolved_wait_bindings,
         } = self;
         PostExpansionArtifacts {
             expanded_resources: map(expanded_resources),
@@ -7687,6 +7765,7 @@ impl<R> PostExpansionArtifacts<R> {
             moved_origins,
             prev_explicit,
             wait_aliases,
+            resolved_wait_bindings,
         }
     }
 }
@@ -8917,6 +8996,7 @@ async fn create_plan_from_parsed_with_upstream_with_ctx_inner<E: Clone>(
     // in `commands/apply/mod.rs`.
     let mut orphan_refreshed_ids: HashSet<ResourceId> = HashSet::new();
     let mut orphans = Orphans::new();
+    let mut missing_retirements = MissingStateRetirements::default();
 
     let progress_backend = ProgressBackend::new(color_mode, progress_sink);
     let refresh_phase = refresh.then(|| RefreshPhase::start(&progress_backend));
@@ -8934,7 +9014,7 @@ async fn create_plan_from_parsed_with_upstream_with_ctx_inner<E: Clone>(
         // from their dependencies (#1683). Phase 1: managed resources in
         // parallel. Phase 2: data sources whose input attributes have
         // been resolved against phase 1's `managed_current`.
-        expansion_prelude
+        missing_retirements = expansion_prelude
             .refresh_managed_resource_set(
                 ProjectedPhase1RefreshInputs {
                     provider: provider_ref,
@@ -8957,6 +9037,7 @@ async fn create_plan_from_parsed_with_upstream_with_ctx_inner<E: Clone>(
                 refresh_phase,
                 state_file.as_ref(),
                 ctx.schemas(),
+                &mut missing_retirements,
             )
             .await?;
             orphan_refreshed_ids.extend(
@@ -9057,6 +9138,7 @@ async fn create_plan_from_parsed_with_upstream_with_ctx_inner<E: Clone>(
             state_block_claims,
             resolved_state_block_targets,
             preparation_errors: None,
+            missing_retirements: Some(&missing_retirements),
         },
         row_request,
         |pending_expansion| async {
@@ -9127,6 +9209,7 @@ async fn create_plan_from_parsed_with_upstream_with_ctx_inner<E: Clone>(
         moved_origins,
         prev_explicit,
         wait_aliases: _,
+        resolved_wait_bindings: _,
     } = artifacts;
     let expansion_trace = expanded_resources.parsed().expansion_trace.clone();
     let result = ExpandedPlanContext::new(
@@ -9692,13 +9775,15 @@ pub fn add_state_block_effects<D>(
     for block in state_blocks {
         match block {
             StateBlock::Import { to, to_span: _, id } => {
-                // carina#3329: resolve any `${binding.attr}` segments in `id`
-                // against the same binding view as resource attributes.
-                // Managed-resource inputs may still wait for apply.
+                // Import identifiers retain pending reads until import dispatch.
                 let Some(import) = try_state_block_import(
                     resolve_import_target(to, desired_resources),
                     state_file.as_ref(),
-                    || carina_core::resolver::resolve_value_for_plan(id, bindings, session),
+                    || {
+                        carina_core::resolver::resolve_deferred_value_for_plan(
+                            id, bindings, session,
+                        )
+                    },
                 )?
                 else {
                     continue;
@@ -9909,36 +9994,9 @@ pub async fn read_with_retry(
     provider: &dyn HostProvider,
     target: &RefreshTarget,
 ) -> Result<State, HostError> {
-    let id = target.id();
-    let identifier = target.identifier();
-    let max_retries = 3;
-    for attempt in 0..=max_retries {
-        match provider
-            .read(id, identifier, carina_core::provider::ReadRequest)
-            .await
-        {
-            Ok(outcome) => return Ok(outcome.into_state()),
-            Err(HostError::NotFound(_)) => {
-                // carina-rs/carina-provider-aws#462: ProviderError::NotFound is
-                // the canonical drift signal — the resource is recorded in state
-                // but no longer exists in the cloud. Translate it into
-                // State::not_found(id) so the planner emits a Create-this-back
-                // plan instead of aborting.
-                return Ok(State::not_found(id.clone()));
-            }
-            Err(e) if attempt < max_retries && e.is_transient() => {
-                let delay = Duration::from_secs(1 << attempt); // 1s, 2s, 4s
-                eprintln!(
-                    "  Transient error reading {}, retrying in {}s...",
-                    id,
-                    delay.as_secs()
-                );
-                tokio::time::sleep(delay).await;
-            }
-            Err(e) => return Err(e),
-        }
-    }
-    unreachable!()
+    read_managed_observation(provider, target, None)
+        .await
+        .map(|read| read.value)
 }
 
 /// Read one managed instance and restore host-owned write-only comparison
@@ -9949,11 +10007,60 @@ pub(crate) async fn read_managed_state_with_retry(
     state_file: Option<&StateFile>,
     schemas: &SchemaRegistry,
 ) -> Result<State, HostError> {
-    let mut state = read_with_retry(provider, target).await?;
+    observe_managed_state_with_retry(provider, target, state_file, schemas)
+        .await
+        .map(|read| read.value)
+}
+
+async fn observe_managed_state_with_retry(
+    provider: &dyn HostProvider,
+    target: &RefreshTarget,
+    state_file: Option<&StateFile>,
+    schemas: &SchemaRegistry,
+) -> Result<ManagedRefreshRead, HostError> {
+    let mut read = read_managed_observation(provider, target, state_file).await?;
     if let Some(state_file) = state_file {
-        state_file.restore_recorded_write_only_attributes_in_state(&mut state, schemas);
+        state_file.restore_recorded_write_only_attributes_in_state(&mut read.value, schemas);
     }
-    Ok(state)
+    Ok(read)
+}
+
+pub(crate) async fn observe_loaded_resource_with_retry(
+    provider: &dyn HostProvider,
+    loaded: RefreshableCurrent,
+    state_file: Option<&StateFile>,
+    schemas: &SchemaRegistry,
+) -> Result<ManagedRefreshRead<Current>, HostError> {
+    match loaded.read_target() {
+        Some(target) => observe_managed_state_with_retry(provider, &target, state_file, schemas)
+            .await
+            .map(|read| read.map(Current::from_snapshot)),
+        None => Ok(ManagedRefreshRead {
+            value: loaded.into_current(),
+            not_found: None,
+        }),
+    }
+}
+
+/// Refresh an orphan minted from the refreshable partition.
+/// Missing identifiers remain typed planner errors without a provider read.
+pub(crate) async fn observe_loaded_orphan_with_retry(
+    provider: &dyn HostProvider,
+    loaded: RefreshableOrphan,
+    state_file: Option<&StateFile>,
+    schemas: &SchemaRegistry,
+) -> Result<ManagedRefreshRead<Orphan>, HostError> {
+    match loaded.read_target() {
+        Some(target) => {
+            let read =
+                observe_managed_state_with_retry(provider, &target, state_file, schemas).await?;
+            Ok(read.map(|state| loaded.into_orphan().with_refreshed_state(state)))
+        }
+        None => Ok(ManagedRefreshRead {
+            value: loaded.into_orphan(),
+            not_found: None,
+        }),
+    }
 }
 
 /// Refresh one managed state-file entry without erasing a malformed row.
@@ -9967,30 +10074,9 @@ pub async fn refresh_loaded_resource_with_retry(
     state_file: Option<&StateFile>,
     schemas: &SchemaRegistry,
 ) -> Result<Current, HostError> {
-    match loaded.read_target() {
-        Some(target) => read_managed_state_with_retry(provider, &target, state_file, schemas)
-            .await
-            .map(Current::from_snapshot),
-        None => Ok(loaded.into_current()),
-    }
-}
-
-/// Refresh an orphan minted from the refreshable partition.
-/// Missing identifiers remain typed planner errors without a provider read.
-pub async fn refresh_loaded_orphan_with_retry(
-    provider: &dyn HostProvider,
-    loaded: RefreshableOrphan,
-    state_file: Option<&StateFile>,
-    schemas: &SchemaRegistry,
-) -> Result<Orphan, HostError> {
-    match loaded.read_target() {
-        Some(target) => {
-            let fresh =
-                read_managed_state_with_retry(provider, &target, state_file, schemas).await?;
-            Ok(loaded.into_orphan().with_refreshed_state(fresh))
-        }
-        None => Ok(loaded.into_orphan()),
-    }
+    observe_loaded_resource_with_retry(provider, loaded, state_file, schemas)
+        .await
+        .map(|read| read.value)
 }
 
 async fn refresh_loaded_orphans(
@@ -9999,26 +10085,29 @@ async fn refresh_loaded_orphans(
     refresh_phase: &RefreshPhase<'_>,
     state_file: Option<&StateFile>,
     schemas: &SchemaRegistry,
+    missing_retirements: &mut MissingStateRetirements,
 ) -> Result<LoadedOrphans, AppError> {
-    let results: Vec<Result<(ResolvedResourceId, Orphan), AppError>> = stream::iter(loaded)
-        .map(|(key, loaded)| {
-            let progress = refresh_phase.begin(loaded.current().id());
-            async move {
-                let refreshed =
-                    refresh_loaded_orphan_with_retry(provider, loaded, state_file, schemas)
-                        .await
-                        .map_err(AppError::Provider)?;
-                progress.finish();
-                Ok((key, refreshed))
-            }
-        })
-        .buffer_unordered(5)
-        .collect()
-        .await;
+    let results: Vec<Result<(ResolvedResourceId, ManagedRefreshRead<Orphan>), AppError>> =
+        stream::iter(loaded)
+            .map(|(key, loaded)| {
+                let progress = refresh_phase.begin(loaded.current().id());
+                async move {
+                    let refreshed =
+                        observe_loaded_orphan_with_retry(provider, loaded, state_file, schemas)
+                            .await
+                            .map_err(AppError::Provider)?;
+                    progress.finish();
+                    Ok((key, refreshed))
+                }
+            })
+            .buffer_unordered(5)
+            .collect()
+            .await;
     let mut refreshed = LoadedOrphans::default();
     for result in results {
         let (id, orphan) = result?;
-        refreshed.insert(id, orphan);
+        missing_retirements.record(orphan.not_found);
+        refreshed.insert(id, orphan.value);
     }
     Ok(refreshed)
 }
@@ -10051,7 +10140,9 @@ pub(crate) async fn refresh_resource_set<'a>(
     resources: impl Iterator<Item = &'a Resource>,
     managed_current: &mut HashMap<ResourceId, Current>,
 ) -> Result<(), AppError> {
-    refresh_resource_set_with_state_reads(inputs, None, resources, managed_current).await
+    refresh_resource_set_with_state_reads(inputs, None, resources, managed_current)
+        .await
+        .map(|_| ())
 }
 
 async fn refresh_resource_set_with_state_reads<'a>(
@@ -10059,8 +10150,8 @@ async fn refresh_resource_set_with_state_reads<'a>(
     state_reads: Option<&ProjectedStateRead<'_>>,
     resources: impl Iterator<Item = &'a Resource>,
     managed_current: &mut HashMap<ResourceId, Current>,
-) -> Result<(), AppError> {
-    let results: Vec<Result<(ResourceId, Current), AppError>> =
+) -> Result<MissingStateRetirements, AppError> {
+    let results: Vec<Result<(ResourceId, ManagedRefreshRead<Current>), AppError>> =
         // carina#3181: `resources` is a managed-resource iterator —
         // data sources go through the data-source refresh path and
         // compositions carry no provider state.
@@ -10071,27 +10162,29 @@ async fn refresh_resource_set_with_state_reads<'a>(
                 let loaded = inputs.refresh_rows.current(&loaded_id);
                 let dep_bindings = inputs.saved_dep_bindings.get(&resource.id).cloned();
                 async move {
-                    let mut current = match loaded {
-                        Some(loaded) => refresh_loaded_resource_with_retry(
+                    let mut read = match loaded {
+                        Some(loaded) => observe_loaded_resource_with_retry(
                             inputs.provider, loaded, inputs.state_file, inputs.schemas,
                         ).await.map_err(AppError::Provider)?,
-                        None => Current::absent(loaded_id.clone()),
+                        None => ManagedRefreshRead { value: Current::absent(loaded_id.clone()), not_found: None },
                     };
                     if let Some(deps) = dep_bindings {
-                        current.set_dependency_bindings(deps);
+                        read.value.set_dependency_bindings(deps);
                     }
                     progress.finish();
-                    Ok((loaded_id, current))
+                    Ok((loaded_id, read))
                 }
             })
             .buffer_unordered(5)
             .collect()
             .await;
+    let mut missing = MissingStateRetirements::default();
     for result in results {
-        let (id, current) = result?;
-        managed_current.insert(id, current);
+        let (id, read) = result?;
+        missing.record(read.not_found);
+        managed_current.insert(id, read.value);
     }
-    Ok(())
+    Ok(missing)
 }
 
 /// Read a data source resource via the provider with retry on transient errors.
@@ -10278,14 +10371,15 @@ impl<'a> ManagedCurrentView<'a> {
 pub(crate) struct ReadDataSourcesPhase2 {
     pub values: DataSourceValues,
     pub module_constraint_error: Option<carina_core::executor::ModuleConstraintGateError>,
-    // Tentative unavailable outcomes are internal to planning, never serialized.
-    held_errors: Vec<(ResourceId, AppError)>,
+    // Retain the actual canonical input of tentative failed reads for the
+    // finished-plan comparison. This is internal to planning, never serialized.
+    held_errors: Vec<(DataSource, AppError)>,
 }
 
 struct Phase2DataSourceRead {
     id: ResourceId,
     value: DataSourceValue,
-    held_error: Option<AppError>,
+    held_error: Option<(DataSource, AppError)>,
 }
 
 /// Post-expansion inputs for resuming the shared phase-2 fixpoint. Existing
@@ -10523,7 +10617,9 @@ async fn read_data_sources_phase2_to_fixpoint(
                         .iter()
                         .filter_map(|(data_source, value)| {
                             (matches!(value, DataSourceValue::DeferredToApply(_))
-                                && !held_errors.iter().any(|(id, _)| id == &data_source.id))
+                                && !held_errors
+                                    .iter()
+                                    .any(|(input, _)| input.id == data_source.id))
                             .then_some(data_source.id.clone())
                         })
                         .collect::<HashSet<_>>();
@@ -10686,11 +10782,11 @@ async fn read_data_sources_phase2_pass(
                                     .find(|source| source.id == resource.id)
                                     .expect("phase-2 resolution retains configured id");
                                 return Ok(Some(Phase2DataSourceRead {
-                                    id: resource.id,
+                                    id: resource.id.clone(),
                                     value: DataSourceValue::deferred_to_apply(
                                         unresolved_data_source_inputs(source),
                                     ),
-                                    held_error: Some(error),
+                                    held_error: Some((resource, error)),
                                 }));
                             }
                             Err(error) => return Err(error),
@@ -10725,7 +10821,7 @@ async fn read_data_sources_phase2_pass(
         }) = result?
         {
             if let Some(error) = held_error {
-                held_errors.push((id.clone(), error));
+                held_errors.push(error);
             }
             values_by_id.insert(id, value);
         }
@@ -10848,6 +10944,38 @@ fn resolve_data_source_refs_for_refresh_from_refs(
     }
 
     Ok(resolutions)
+}
+
+/// Counterfactual read-input evaluation binds managed references to current
+/// snapshots only. No desired value may fill a missing state attribute. Use
+/// the settled candidate's resources/current map so refreshed expansion
+/// children participate in the same comparison as top-level managed rows.
+fn data_source_current_bindings_from_refs(
+    managed: &[&Resource],
+    compositions: &[carina_core::resource::LiveComposition],
+    data_source_bindings: Phase2DataSourceBindings<'_>,
+    managed_current: ManagedCurrentView<'_>,
+    remote_bindings: &LoadedUpstreamBindings,
+    schemas: &carina_core::schema::SchemaRegistry,
+    wait_aliases: &[WaitAliasSpec],
+) -> ResolvedBindings {
+    let state_only = managed
+        .iter()
+        .map(|resource| {
+            let mut resource = (**resource).clone();
+            resource.attributes.clear();
+            resource
+        })
+        .collect::<Vec<_>>();
+    data_source_refresh_bindings_from_refs(
+        &state_only.iter().collect::<Vec<_>>(),
+        compositions,
+        data_source_bindings,
+        managed_current,
+        remote_bindings,
+        schemas,
+        wait_aliases,
+    )
 }
 
 fn data_source_refresh_bindings_from_refs(
@@ -11001,7 +11129,8 @@ pub(crate) fn classify_apply_time_data_source_read_inputs<S: Clone>(
 /// handled by the ascending read/plan loop, using the differ's finished plan.
 /// Predicting replacements here duplicated provider/default/removal semantics
 /// and caused false deferrals (carina#3666). State refresh has no plan and uses
-/// only this existence rule; in-place updates keep plan-time reads.
+/// only this existence rule. Planning reclassifies wait/update inputs from
+/// the finished plan in the same ascending loop as replacements.
 fn managed_resource_is_missing_from_state(
     resource: &Resource,
     managed_current: ManagedCurrentView<'_>,
@@ -11270,7 +11399,10 @@ fn detect_late_anonymous_moves(
         inputs.ctx,
         state_file,
         inputs.initial_moved_pairs,
-        inputs.resources,
+        AnonymousIdentityDeclarations {
+            managed: inputs.resources,
+            data_sources: inputs.data_sources,
+        },
     );
     let mut moves = detect_legacy_loop_moves_with_ctx(
         inputs.ctx,
@@ -11290,7 +11422,10 @@ fn detect_late_anonymous_moves(
         inputs.ctx,
         state_file,
         &projected_pairs,
-        inputs.resources,
+        AnonymousIdentityDeclarations {
+            managed: inputs.resources,
+            data_sources: inputs.data_sources,
+        },
     );
     moves.extend(reconcile_anonymous_identifiers_with_ctx(
         inputs.ctx,
@@ -11309,7 +11444,10 @@ fn detect_late_anonymous_moves(
     moves.extend(detect_anonymous_to_named_moves_to_fixed_point(
         inputs.ctx,
         inputs.comparison,
-        inputs.resources,
+        AnonymousIdentityDeclarations {
+            managed: inputs.resources,
+            data_sources: inputs.data_sources,
+        },
         inputs.providers,
         state_file,
         &projected_pairs,

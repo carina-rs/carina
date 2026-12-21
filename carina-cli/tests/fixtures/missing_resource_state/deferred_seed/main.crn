@@ -1,0 +1,7 @@
+let src = mock.test.resource {
+  name = "s"
+  tags = { a = "A" }
+}
+let rs = for _, t in (src.tags ?? {}) {
+  mock.test.resource { name = "off-${t}" }
+}

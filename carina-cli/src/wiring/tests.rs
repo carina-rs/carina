@@ -17,6 +17,61 @@ fn test_github_source(value: &str) -> carina_core::provider_source::GithubSource
 use super::*;
 
 #[test]
+fn historical_binding_view_preserves_managed_and_legacy_data_source_kinds() {
+    use carina_core::schema::SchemaKind;
+    use carina_state::ResourceState;
+
+    let ctx = WiringContext::new_for_test(
+        &crate::test_support::TestCommandRuntime::new(),
+        Vec::new(),
+        &[],
+    );
+    let mut state = StateFile::new();
+    let mut data_sources = Vec::new();
+    for (binding, applied, attributes, declared_read, expected_kind) in [
+        ("legacy", false, true, true, SchemaKind::DataSource),
+        ("empty_legacy", false, false, true, SchemaKind::DataSource),
+        ("managed", true, true, true, SchemaKind::Resource),
+        ("unmatched", false, true, false, SchemaKind::Resource),
+    ] {
+        let mut row = if applied {
+            ResourceState::try_applied("test.Lookup", test_identity(binding), "mock", "managed-id")
+                .unwrap()
+        } else {
+            ResourceState::new("test.Lookup", test_identity(binding), "mock")
+        };
+        row.binding = Some(absolute_binding(binding));
+        if attributes {
+            row.set_persisted_attribute("value", serde_json::json!("historical"));
+        }
+        state.upsert_resource(row).unwrap();
+        if declared_read {
+            let mut query = DataSource::with_provider("mock", "test.Lookup", binding, None);
+            query.binding = Some(absolute_binding(binding));
+            data_sources.push(query);
+        }
+        let view = AnonymousReconciliationStateView::new(
+            &ctx,
+            &state,
+            &[],
+            AnonymousIdentityDeclarations {
+                managed: &[],
+                data_sources: &data_sources,
+            },
+        );
+        let entries = view.entries_by_binding(&StateBlockClaims::empty(), binding);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].kind, expected_kind, "{binding}");
+        assert_eq!(entries[0].attribute_values.is_empty(), !attributes);
+    }
+    assert_eq!(
+        state.resources().len(),
+        4,
+        "classification must not alter stored rows"
+    );
+}
+
+#[test]
 fn prefix_pair_resolution_cannot_drop_a_deferred_finding() {
     let mut schemas = SchemaRegistry::new();
     schemas.insert(
@@ -865,7 +920,10 @@ fn detect_anonymous_to_named_moves_to_fixed_point(
     super::detect_anonymous_to_named_moves_to_fixed_point(
         ctx,
         &comparison_provider,
-        resources,
+        AnonymousIdentityDeclarations {
+            managed: resources,
+            data_sources: &[],
+        },
         providers,
         state_file,
         initial_moved_pairs,
@@ -1003,6 +1061,7 @@ async fn post_expansion_seam_carries_non_empty_preparation_diagnostics() {
                 state_block_claims: &state_block_claims,
                 resolved_state_block_targets: &resolved_state_block_targets,
                 preparation_errors: Some(preparation_errors),
+                missing_retirements: None,
             },
         ),
         crate::wiring::RowRequest::Render(carina_core::detail_rows::DetailLevel::Full),
@@ -1041,9 +1100,11 @@ impl ProviderFactory for RawEnumStateFactory {
     fn create_provider(
         &self,
         _config: &carina_core::provider::ProviderSession,
-    ) -> BoxFuture<'_, ProviderResult<Box<dyn carina_core::provider::Provider>>> {
+    ) -> BoxFuture<'_, ProviderResult<carina_core::provider::UnboundProvider>> {
         Box::pin(async {
-            Ok(Box::new(RawEnumStateProvider) as Box<dyn carina_core::provider::Provider>)
+            Ok(carina_core::provider::UnboundProvider::new(
+                Box::new(RawEnumStateProvider) as Box<dyn carina_core::provider::Provider>,
+            ))
         })
     }
 
@@ -2527,6 +2588,8 @@ enum ReadBehavior {
     NotFound,
     ApiError,
     NotFoundThenSuccess,
+    TransientThenSuccess,
+    Transient,
 }
 
 fn resolved(resource: Resource) -> ResolvedResource {
@@ -2896,7 +2959,7 @@ async fn plan_desired_pipeline_rejects_unresolved_enums_at_every_schema_position
         fn create_provider(
             &self,
             _config: &carina_core::provider::ProviderSession,
-        ) -> BoxFuture<'_, ProviderResult<Box<dyn carina_core::provider::Provider>>> {
+        ) -> BoxFuture<'_, ProviderResult<carina_core::provider::UnboundProvider>> {
             unreachable!("plan canonicalization test does not create providers")
         }
 
@@ -3850,16 +3913,17 @@ async fn instantiate_provider_into_router_propagates_normalizer_creation_failure
         fn create_provider(
             &self,
             _config: &carina_core::provider::ProviderSession,
-        ) -> BoxFuture<'_, ProviderResult<Box<dyn carina_core::provider::Provider>>> {
+        ) -> BoxFuture<'_, ProviderResult<carina_core::provider::UnboundProvider>> {
             Box::pin(async {
-                Ok(Box::new(
+                Ok(carina_core::provider::UnboundProvider::new(Box::new(
                     ConfiguredBuiltinMock::new(
                         carina_provider_mock::MockBehavior::default(),
                         carina_provider_mock::MockScope::memory(),
                     )
-                    .create_provider(),
+                    .create_provider()
+                    .into_inner_for_test(),
                 )
-                    as Box<dyn carina_core::provider::Provider>)
+                    as Box<dyn carina_core::provider::Provider>))
             })
         }
 
@@ -3984,17 +4048,18 @@ async fn provider_progress_is_emitted_after_provider_initialization() {
         fn create_provider(
             &self,
             _config: &carina_core::provider::ProviderSession,
-        ) -> BoxFuture<'_, ProviderResult<Box<dyn carina_core::provider::Provider>>> {
+        ) -> BoxFuture<'_, ProviderResult<carina_core::provider::UnboundProvider>> {
             Box::pin(async move {
                 if self.lines.is_empty() {
-                    Ok(Box::new(
+                    Ok(carina_core::provider::UnboundProvider::new(Box::new(
                         ConfiguredBuiltinMock::new(
                             carina_provider_mock::MockBehavior::default(),
                             carina_provider_mock::MockScope::memory(),
                         )
-                        .create_provider(),
+                        .create_provider()
+                        .into_inner_for_test(),
                     )
-                        as Box<dyn carina_core::provider::Provider>)
+                        as Box<dyn carina_core::provider::Provider>))
                 } else {
                     Err(ProviderError::internal(
                         "provider progress was emitted before initialization",
@@ -4125,7 +4190,7 @@ async fn sourced_provider_initialization_error_keeps_provider_and_phase() {
         fn create_provider(
             &self,
             _config: &carina_core::provider::ProviderSession,
-        ) -> BoxFuture<'_, ProviderResult<Box<dyn carina_core::provider::Provider>>> {
+        ) -> BoxFuture<'_, ProviderResult<carina_core::provider::UnboundProvider>> {
             Box::pin(async {
                 Err(
                     carina_plugin_host::wasm_factory::decode_initialize_string_error_for_test(
@@ -4231,16 +4296,18 @@ impl ProviderFactory for ProviderConfigConstraintFactory {
     fn create_provider(
         &self,
         _config: &carina_core::provider::ProviderSession,
-    ) -> BoxFuture<'_, ProviderResult<Box<dyn carina_core::provider::Provider>>> {
+    ) -> BoxFuture<'_, ProviderResult<carina_core::provider::UnboundProvider>> {
         self.creates.fetch_add(1, Ordering::SeqCst);
         Box::pin(async {
-            Ok(Box::new(
+            Ok(carina_core::provider::UnboundProvider::new(Box::new(
                 ConfiguredBuiltinMock::new(
                     carina_provider_mock::MockBehavior::default(),
                     carina_provider_mock::MockScope::memory(),
                 )
-                .create_provider(),
-            ) as Box<dyn carina_core::provider::Provider>)
+                .create_provider()
+                .into_inner_for_test(),
+            )
+                as Box<dyn carina_core::provider::Provider>))
         })
     }
 
@@ -4431,10 +4498,12 @@ impl ProviderFactory for CascadeAwsccFactory {
     fn create_provider(
         &self,
         _config: &carina_core::provider::ProviderSession,
-    ) -> BoxFuture<'_, ProviderResult<Box<dyn carina_core::provider::Provider>>> {
+    ) -> BoxFuture<'_, ProviderResult<carina_core::provider::UnboundProvider>> {
         Box::pin(async {
-            Ok(Box::new(CascadeCreateProvider::default())
-                as Box<dyn carina_core::provider::Provider>)
+            Ok(carina_core::provider::UnboundProvider::new(
+                Box::new(CascadeCreateProvider::default())
+                    as Box<dyn carina_core::provider::Provider>,
+            ))
         })
     }
 
@@ -4656,6 +4725,13 @@ impl Provider for ReadWithRetryProvider {
                 )),
                 ReadBehavior::NotFound => Err(ProviderError::not_found("missing")),
                 ReadBehavior::ApiError => Err(ProviderError::api_error("boom")),
+                ReadBehavior::TransientThenSuccess if attempt >= 3 => Ok(ReadOutcome::found(
+                    AppliedState::new(id, identifier.as_str(), HashMap::new()).unwrap(),
+                )),
+                ReadBehavior::Transient | ReadBehavior::TransientThenSuccess => {
+                    Err(ProviderError::api_error("temporarily unavailable")
+                        .with_retryability(carina_core::provider_text::Retryability::Transient))
+                }
                 ReadBehavior::NotFoundThenSuccess if attempt == 0 => {
                     Err(ProviderError::not_found("missing"))
                 }
@@ -4782,10 +4858,12 @@ impl ProviderFactory for ManagedAndDataSourceFactory {
     fn create_provider(
         &self,
         _config: &carina_core::provider::ProviderSession,
-    ) -> BoxFuture<'_, ProviderResult<Box<dyn carina_core::provider::Provider>>> {
+    ) -> BoxFuture<'_, ProviderResult<carina_core::provider::UnboundProvider>> {
         Box::pin(async {
-            Ok(Box::new(ReadWithRetryProvider::new(ReadBehavior::Success))
-                as Box<dyn carina_core::provider::Provider>)
+            Ok(carina_core::provider::UnboundProvider::new(
+                Box::new(ReadWithRetryProvider::new(ReadBehavior::Success))
+                    as Box<dyn carina_core::provider::Provider>,
+            ))
         })
     }
 
@@ -4964,6 +5042,43 @@ async fn read_with_retry_translates_not_found_to_state_not_found() {
 }
 
 #[tokio::test]
+async fn confirmed_missing_canonical_not_found_mints_evidence_without_a_policy() {
+    use crate::commands::shared::managed_refresh::{
+        read_managed_observation, retire_confirmed_missing,
+    };
+    let provider = std::sync::Arc::new(ReadWithRetryProvider::new(ReadBehavior::NotFound));
+    let boundary =
+        crate::provider_text_fixtures::boundary(Box::new(std::sync::Arc::clone(&provider)));
+    let id = ResourceId::with_provider_identity("test", "test.Resource", "gone", None);
+    let mut state = carina_state::StateFile::new();
+    state
+        .upsert_resource(
+            carina_state::ResourceState::try_applied("test.Resource", "gone", "test", "gone-id")
+                .unwrap(),
+        )
+        .unwrap();
+    let target = carina_state::PreparedRows::from_state(
+        Some(&state),
+        &carina_state::ResolvedRemovedClaims::resolve(&[], None),
+    )
+    .refreshable
+    .current(&id)
+    .unwrap()
+    .read_target()
+    .unwrap();
+    let read = read_managed_observation(&boundary, &target, Some(&state))
+        .await
+        .unwrap();
+    assert!(!read.value.exists);
+    let evidence = read
+        .not_found
+        .expect("a live NotFound error mints evidence");
+    assert!(retire_confirmed_missing(&mut state, &evidence).unwrap());
+    assert!(state.resources().is_empty());
+    assert_eq!(provider.read_calls(), 1);
+}
+
+#[tokio::test]
 async fn read_with_retry_propagates_other_errors() {
     let provider = ReadWithRetryProvider::new(ReadBehavior::ApiError);
     let provider = std::sync::Arc::new(provider);
@@ -5000,6 +5115,50 @@ async fn read_with_retry_does_not_retry_not_found() {
     assert_eq!(state.id, id);
     assert_eq!(state.identifier, None);
     assert_eq!(provider.read_calls(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn managed_observation_uses_three_transient_retries_for_every_target() {
+    for deposed in [false, true] {
+        for succeeds in [false, true] {
+            let behavior = if succeeds {
+                ReadBehavior::TransientThenSuccess
+            } else {
+                ReadBehavior::Transient
+            };
+            let provider = std::sync::Arc::new(ReadWithRetryProvider::new(behavior));
+            let boundary =
+                crate::provider_text_fixtures::boundary(Box::new(std::sync::Arc::clone(&provider)));
+            let id = ResourceId::with_provider_identity("test", "test.Resource", "r", None);
+            let identifier = crate::fixture_applied_identifier("r-id");
+            let target = crate::test_support::refresh_target(&id, &identifier);
+            let started = tokio::time::Instant::now();
+            let result = if deposed {
+                carina_core::managed_read::read_managed_resource(&boundary, &id, &identifier)
+                    .await
+                    .map(|read| read.into_state())
+            } else {
+                crate::commands::shared::managed_refresh::read_managed_observation(
+                    &boundary, &target, None,
+                )
+                .await
+                .map(|read| {
+                    assert!(read.not_found.is_none());
+                    read.value
+                })
+            };
+            assert_eq!(provider.read_calls(), 4);
+            assert_eq!(started.elapsed(), std::time::Duration::from_secs(7));
+            if succeeds {
+                assert!(result.unwrap().exists);
+            } else {
+                assert!(matches!(
+                    result,
+                    Err(carina_core::provider::HostError::ApiError(_))
+                ));
+            }
+        }
+    }
 }
 
 #[tokio::test]
@@ -5041,7 +5200,7 @@ async fn outcome_unknown_refresh_preserves_managed_and_orphan_rows_without_provi
     .next()
     .unwrap()
     .1;
-    let refreshed_orphan = refresh_loaded_orphan_with_retry(
+    let refreshed_orphan = observe_loaded_orphan_with_retry(
         &crate::provider_text_fixtures::boundary(Box::new(std::sync::Arc::clone(&provider))),
         orphan,
         None,
@@ -5049,8 +5208,9 @@ async fn outcome_unknown_refresh_preserves_managed_and_orphan_rows_without_provi
     )
     .await
     .expect("an outcome-unknown orphan must be carried without a read");
+    assert!(refreshed_orphan.not_found.is_none());
     assert!(matches!(
-        refreshed_orphan.current(),
+        refreshed_orphan.value.current(),
         Current::CreateOutcomeUnknown(refreshed_unknown) if refreshed_unknown == &unknown
     ));
     assert_eq!(provider.read_calls(), 0);
@@ -5197,7 +5357,7 @@ fn normalize_state_with_ctx_prepares_config_inside_time_enabled_multithread_runt
         fn create_provider(
             &self,
             _config: &carina_core::provider::ProviderSession,
-        ) -> BoxFuture<'_, ProviderResult<Box<dyn carina_core::provider::Provider>>> {
+        ) -> BoxFuture<'_, ProviderResult<carina_core::provider::UnboundProvider>> {
             Box::pin(async { unreachable!("state normalization does not create providers") })
         }
 
@@ -7306,7 +7466,15 @@ fn test_plan_fails_on_removed_from_colliding_with_desired() {
         from: StateBlockAddress::new("awscc", "ec2.SubnetRouteTableAssociation", desired_name),
     }];
     let resolution = resolve_state_blocks(&blocks, &state_file, &desired, ctx.schemas());
-    let state_view = AnonymousReconciliationStateView::new(&ctx, &state, &[], &desired);
+    let state_view = AnonymousReconciliationStateView::new(
+        &ctx,
+        &state,
+        &[],
+        AnonymousIdentityDeclarations {
+            managed: &desired,
+            data_sources: &[],
+        },
+    );
     let moves = reconcile_anonymous_identifiers_with_ctx(
         &ctx,
         &desired,
@@ -7552,16 +7720,18 @@ impl ProviderFactory for DeferredForCollisionFactory {
         _config: &carina_core::provider::ProviderSession,
     ) -> carina_core::provider::BoxFuture<
         '_,
-        carina_core::provider::ProviderResult<Box<dyn carina_core::provider::Provider>>,
+        carina_core::provider::ProviderResult<carina_core::provider::UnboundProvider>,
     > {
         Box::pin(async {
-            Ok(Box::new(
+            Ok(carina_core::provider::UnboundProvider::new(Box::new(
                 ConfiguredBuiltinMock::new(
                     carina_provider_mock::MockBehavior::default(),
                     carina_provider_mock::MockScope::memory(),
                 )
-                .create_provider(),
-            ) as Box<dyn carina_core::provider::Provider>)
+                .create_provider()
+                .into_inner_for_test(),
+            )
+                as Box<dyn carina_core::provider::Provider>))
         })
     }
 
@@ -7680,16 +7850,18 @@ impl ProviderFactory for AssociationCreateOnlyFactory {
         _config: &carina_core::provider::ProviderSession,
     ) -> carina_core::provider::BoxFuture<
         '_,
-        carina_core::provider::ProviderResult<Box<dyn carina_core::provider::Provider>>,
+        carina_core::provider::ProviderResult<carina_core::provider::UnboundProvider>,
     > {
         Box::pin(async {
-            Ok(Box::new(
+            Ok(carina_core::provider::UnboundProvider::new(Box::new(
                 ConfiguredBuiltinMock::new(
                     carina_provider_mock::MockBehavior::default(),
                     carina_provider_mock::MockScope::memory(),
                 )
-                .create_provider(),
-            ) as Box<dyn carina_core::provider::Provider>)
+                .create_provider()
+                .into_inner_for_test(),
+            )
+                as Box<dyn carina_core::provider::Provider>))
         })
     }
 
@@ -7950,8 +8122,15 @@ fn legacy_loop_detector_resolves_ref_only_ambiguity_through_state_view() {
         )
         .expect("legacy route state row is unique");
     let claims = StateBlockClaims::empty();
-    let state_view =
-        AnonymousReconciliationStateView::new(&ctx, &state_file, &[], &parsed.resources);
+    let state_view = AnonymousReconciliationStateView::new(
+        &ctx,
+        &state_file,
+        &[],
+        AnonymousIdentityDeclarations {
+            managed: &parsed.resources,
+            data_sources: &parsed.data_sources,
+        },
+    );
 
     let moves =
         detect_legacy_loop_moves_with_ctx(&ctx, &parsed.resources, &state_view, &claims, &[]);
@@ -8460,8 +8639,15 @@ fn projected_moved_binding_resolves_for_anonymous_to_named_detection() {
         .iter()
         .map(|resource| resource.id.clone())
         .collect();
-    let state_view =
-        AnonymousReconciliationStateView::new(&ctx, &state_file, &[(source, target)], &resources);
+    let state_view = AnonymousReconciliationStateView::new(
+        &ctx,
+        &state_file,
+        &[(source, target)],
+        AnonymousIdentityDeclarations {
+            managed: &resources,
+            data_sources: &[],
+        },
+    );
     assert_eq!(
         state_view
             .entries_by_binding(&claims, projected_binding)
@@ -8534,7 +8720,10 @@ fn projected_removed_origin_is_hidden_from_type_candidates_and_binding_resolutio
         &ctx,
         &state_file,
         &[(origin, projected)],
-        &[declared_target],
+        AnonymousIdentityDeclarations {
+            managed: &[declared_target],
+            data_sources: &[],
+        },
     );
     assert_eq!(
         state_view
@@ -8585,7 +8774,15 @@ fn claimed_dependency_binding_is_hidden_from_anonymous_reconciliation() {
             .collect(),
         HashSet::new(),
     );
-    let state_view = AnonymousReconciliationStateView::new(&ctx, &state_file, &[], &[]);
+    let state_view = AnonymousReconciliationStateView::new(
+        &ctx,
+        &state_file,
+        &[],
+        AnonymousIdentityDeclarations {
+            managed: &[],
+            data_sources: &[],
+        },
+    );
 
     let moves = reconcile_anonymous_identifiers_with_ctx(
         &ctx,
@@ -8628,7 +8825,10 @@ fn resource_move_invariants_anonymous_match_uses_state_row_routing() {
         &ctx,
         &state_file,
         &[],
-        std::slice::from_ref(&desired),
+        AnonymousIdentityDeclarations {
+            managed: std::slice::from_ref(&desired),
+            data_sources: &[],
+        },
     );
     let moves = reconcile_anonymous_identifiers_with_ctx(
         &ctx,
@@ -8684,7 +8884,15 @@ fn resource_move_invariants_named_match_uses_state_row_routing() {
         .iter()
         .map(|resource| resource.id.clone())
         .collect();
-    let state_view = AnonymousReconciliationStateView::new(&ctx, &state_file, &[], &resources);
+    let state_view = AnonymousReconciliationStateView::new(
+        &ctx,
+        &state_file,
+        &[],
+        AnonymousIdentityDeclarations {
+            managed: &resources,
+            data_sources: &[],
+        },
+    );
     let detection = detect_anonymous_to_named_moves_with_ctx(
         &ctx,
         &resources,
@@ -8737,8 +8945,15 @@ fn resource_move_invariants_projected_attribute_less_row_is_not_a_candidate() {
         ))
         .expect("test state setup must be valid");
 
-    let state_view =
-        AnonymousReconciliationStateView::new(&ctx, &state_file, &[(source, target.clone())], &[]);
+    let state_view = AnonymousReconciliationStateView::new(
+        &ctx,
+        &state_file,
+        &[(source, target.clone())],
+        AnonymousIdentityDeclarations {
+            managed: &[],
+            data_sources: &[],
+        },
+    );
     assert!(
         state_view
             .entries_by_type(&StateBlockClaims::empty(), "awscc", "s3.Bucket")
@@ -8822,7 +9037,10 @@ fn resource_move_invariants_unprojected_in_flight_target_blocks_orphan_match() {
         &ctx,
         &state_file,
         &[],
-        std::slice::from_ref(&desired),
+        AnonymousIdentityDeclarations {
+            managed: std::slice::from_ref(&desired),
+            data_sources: &[],
+        },
     );
     let moves = reconcile_anonymous_identifiers_with_ctx(
         &ctx,
@@ -9003,7 +9221,15 @@ fn assert_claimed_association_stays_orphaned_after_reconcile() {
         "effective removed block must claim its state entry"
     );
 
-    let state_view = AnonymousReconciliationStateView::new(&ctx, &state_file, &[], &resources);
+    let state_view = AnonymousReconciliationStateView::new(
+        &ctx,
+        &state_file,
+        &[],
+        AnonymousIdentityDeclarations {
+            managed: &resources,
+            data_sources: &[],
+        },
+    );
     let moves =
         reconcile_anonymous_identifiers_with_ctx(&ctx, &resources, &[], &state_view, &claims);
 
@@ -9170,7 +9396,15 @@ fn reconcile_anonymous_identifiers_with_ctx_resolves_deferred_create_only_from_s
         ),
     ];
 
-    let state_view = AnonymousReconciliationStateView::new(&ctx, &state_file, &[], &resources);
+    let state_view = AnonymousReconciliationStateView::new(
+        &ctx,
+        &state_file,
+        &[],
+        AnonymousIdentityDeclarations {
+            managed: &resources,
+            data_sources: &[],
+        },
+    );
     let moves = reconcile_anonymous_identifiers_with_ctx(
         &ctx,
         &resources,
@@ -9268,7 +9502,15 @@ fn reconcile_anonymous_identifiers_reserves_same_type_data_source_binding() {
     data_source.binding = Some(absolute_binding("logs"));
     let data_sources = vec![data_source];
 
-    let state_view = AnonymousReconciliationStateView::new(&ctx, &state_file, &[], &managed);
+    let state_view = AnonymousReconciliationStateView::new(
+        &ctx,
+        &state_file,
+        &[],
+        AnonymousIdentityDeclarations {
+            managed: &managed,
+            data_sources: &data_sources,
+        },
+    );
     let moves = reconcile_anonymous_identifiers_with_ctx(
         &ctx,
         &managed,
@@ -9329,7 +9571,15 @@ fn test_stale_moved_block_releases_claims() {
         !claims.claims_to(&resources[0].id),
         "ineffective moved block must not pin its to address"
     );
-    let state_view = AnonymousReconciliationStateView::new(&ctx, &state_file, &[], &resources);
+    let state_view = AnonymousReconciliationStateView::new(
+        &ctx,
+        &state_file,
+        &[],
+        AnonymousIdentityDeclarations {
+            managed: &resources,
+            data_sources: &[],
+        },
+    );
     let moves =
         reconcile_anonymous_identifiers_with_ctx(&ctx, &resources, &[], &state_view, &claims);
 
@@ -9406,7 +9656,15 @@ fn moved_blocks_are_honored_before_heuristic_reconciliation_for_five_renames() {
         &resources,
         ctx.schemas(),
     );
-    let state_view = AnonymousReconciliationStateView::new(&ctx, &state_file, &[], &resources);
+    let state_view = AnonymousReconciliationStateView::new(
+        &ctx,
+        &state_file,
+        &[],
+        AnonymousIdentityDeclarations {
+            managed: &resources,
+            data_sources: &[],
+        },
+    );
     let moves =
         reconcile_anonymous_identifiers_with_ctx(&ctx, &resources, &[], &state_view, &claims);
     assert!(moves.is_empty());
@@ -10262,22 +10520,32 @@ async fn replacement_read_plan_with_provider_omissions(
         },
         carina_provider_mock::MockScope::file(mock_state).unwrap(),
     );
-    let parsed = parse(
-        source,
+    // The CLI loader captures read inputs during root reference resolution,
+    // before managed attributes are folded into their desired values.
+    std::fs::write(directory.path().join("main.crn"), source).unwrap();
+    let loaded = carina_core::config_loader::load_configuration_with_config(
+        &carina_core::paths::ResolvedPath::new(directory.path()).unwrap(),
         &carina_core::parser::ProviderContext::new(carina_core::EnvironmentSnapshot::empty()),
+        &SchemaRegistry::new(),
     )
     .unwrap();
+    let parsed = loaded.parsed.into_parsed();
     let configs = resolved_provider_configs(&parsed);
     let wiring = ValidatedWiring::from_factories_for_test_with_provider_phase(
         &runtime,
         vec![],
         configs.as_provider_configs(),
     );
-    let canonical = canonical_pair(
-        &parsed,
-        parsed.resources.clone(), // allow: direct — plan-time reconciliation
+    let canonical = resolve_config_block_names_for_test(
+        resolve_file_for_test(parsed),
+        loaded.unresolved_parsed,
         wiring.context().schemas(),
-    );
+    )
+    .expect("test block-name resolution must succeed");
+    let canonical =
+        ParserCanonicalResourcePair::from_block_pair(canonical, wiring.context().schemas())
+            .into_expanded_for_test()
+            .expect("test values must contain no leftover parser placeholders");
     let validated = ValidatedConfig::from_wiring_for_test(wiring, canonical);
     let planned = create_plan_from_parsed_with_upstream_with_ctx(
         validated,
@@ -10301,6 +10569,122 @@ async fn replacement_read_plan_with_provider_omissions(
 
 fn replacement_read_old_r() -> serde_json::Value {
     serde_json::json!({"name": "a", "replacement_key": "k1", "comment": "1", "identifier": "a-id"})
+}
+
+#[tokio::test]
+async fn data_source_update_loop_defers_changed_input_and_inherits_downstream() {
+    let observed = replacement_read_plan(
+        r#"
+provider mock {}
+let r = mock.test.resource { name = "a" replacement_key = "k1" comment = "2" }
+let rc = r.comment
+let q = read mock.iam.Roles { name_regex = rc }
+let q3 = read mock.iam.Roles { name_regex = q.names[0] }
+"#,
+        &[("r", replacement_read_old_r())],
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        observed.passes, 2,
+        "an update changing a read input must replan"
+    );
+    assert_eq!(
+        observed.context.data_source_values.deferred_reads().count(),
+        2
+    );
+    assert_eq!(observed.context.data_source_values.read_states().count(), 0);
+    for source in ["q", "q3"] {
+        assert_eq!(
+            observed
+                .operations
+                .lines()
+                .filter(|line| *line == format!("read iam.Roles.{source}"))
+                .count(),
+            1,
+            "pinned downstream reads must never run again: {}",
+            observed.operations
+        );
+    }
+}
+
+#[tokio::test]
+async fn data_source_update_loop_compares_builtin_results_instead_of_attribute_names() {
+    let observed = replacement_read_plan(
+        r#"
+provider mock {}
+let r = mock.test.resource { name = "a" replacement_key = "k1" comment = "2" }
+let q = read mock.iam.Roles { name_regex = "len-${length(r.comment)}" }
+"#,
+        &[("r", replacement_read_old_r())],
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(observed.passes, 1);
+    assert_eq!(observed.context.data_source_values.read_states().count(), 1);
+    assert_eq!(
+        observed.context.data_source_values.deferred_reads().count(),
+        0
+    );
+}
+
+#[tokio::test]
+async fn data_source_update_loop_compares_the_input_used_by_the_plan_time_read() {
+    let observed = replacement_read_plan(
+        r#"
+provider mock {}
+let r = mock.test.resource {
+  name = "a" replacement_key = "k1" comment = "2" tags = { t = "2" }
+  directives { ignore_changes = [comment] }
+}
+let q = read mock.iam.Roles { name_regex = r.comment }
+"#,
+        &[(
+            "r",
+            serde_json::json!({
+                "name": "a", "replacement_key": "k1", "comment": "1",
+                "tags": {"t": "1"}, "identifier": "a-id"
+            }),
+        )],
+        false,
+    )
+    .await
+    .expect("the actual plan-time input differs from current state even after ignore_changes");
+    assert_eq!(observed.passes, 2);
+    assert_eq!(
+        observed.context.data_source_values.deferred_reads().count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn data_source_update_loop_discards_a_premature_read_error() {
+    let observed = replacement_read_plan(
+        r#"
+provider mock {}
+let r = mock.test.resource { name = "a" replacement_key = "k1" comment = "2" }
+let q = read mock.iam.Roles { name_regex = r.comment }
+"#,
+        &[("r", replacement_read_old_r())],
+        true,
+    )
+    .await
+    .expect("a read that only succeeds after the update must defer its provisional error");
+    assert_eq!(observed.passes, 2);
+    assert_eq!(
+        observed.context.data_source_values.deferred_reads().count(),
+        1
+    );
+    assert_eq!(
+        observed
+            .operations
+            .lines()
+            .filter(|line| *line == "read iam.Roles.q")
+            .count(),
+        1
+    );
 }
 
 #[tokio::test]
@@ -10551,24 +10935,24 @@ let q = read mock.iam.Roles { name_regex = r.replacement_key }
 }
 
 #[tokio::test]
-async fn data_source_replacement_loop_reports_held_update_error_with_original_type() {
+async fn data_source_read_loop_reports_held_unchanged_input_error_with_original_type() {
     let error = replacement_read_plan(
         r#"
 provider mock {}
 let r = mock.test.resource { name = "a" replacement_key = "k1" comment = "2" }
-let q = read mock.iam.Roles { name_regex = r.comment }
+let q = read mock.iam.Roles { name_regex = "missing-${length(r.comment)}" }
 "#,
         &[("r", replacement_read_old_r())],
         true,
     )
     .await
     .err()
-    .expect("update read error must fail the plan");
+    .expect("an unchanged input must preserve the provisional read error");
     let immediate = replacement_read_plan(
         r#"
 provider mock {}
 let r = mock.test.resource { name = "a" replacement_key = "k1" comment = "2" }
-let q = read mock.iam.Roles { name_regex = "2" }
+let q = read mock.iam.Roles { name_regex = "missing-1" }
 "#,
         &[("r", replacement_read_old_r())],
         true,
@@ -11660,16 +12044,18 @@ impl carina_core::provider::ProviderFactory for RegionIdentityFactory {
         _config: &carina_core::provider::ProviderSession,
     ) -> carina_core::provider::BoxFuture<
         '_,
-        carina_core::provider::ProviderResult<Box<dyn carina_core::provider::Provider>>,
+        carina_core::provider::ProviderResult<carina_core::provider::UnboundProvider>,
     > {
         Box::pin(async {
-            Ok(Box::new(
+            Ok(carina_core::provider::UnboundProvider::new(Box::new(
                 ConfiguredBuiltinMock::new(
                     carina_provider_mock::MockBehavior::default(),
                     carina_provider_mock::MockScope::memory(),
                 )
-                .create_provider(),
-            ) as Box<dyn carina_core::provider::Provider>)
+                .create_provider()
+                .into_inner_for_test(),
+            )
+                as Box<dyn carina_core::provider::Provider>))
         })
     }
 
@@ -12050,8 +12436,15 @@ fn late_anonymous_reconciliation_sees_early_move_target_and_leaves_other_orphan(
         moved_pairs: resolved_move_pairs_for_test([]),
     };
     let claims = StateBlockClaims::empty();
-    let state_view =
-        AnonymousReconciliationStateView::new(&ctx, &state_file, &[], resources.resources());
+    let state_view = AnonymousReconciliationStateView::new(
+        &ctx,
+        &state_file,
+        &[],
+        AnonymousIdentityDeclarations {
+            managed: resources.resources(),
+            data_sources: &[],
+        },
+    );
     let early_moves = reconcile_anonymous_identifiers_with_ctx(
         &ctx,
         resources.resources(),
@@ -12173,8 +12566,15 @@ fn late_anonymous_reconciliation_composes_from_projected_source_to_new_hash() {
         moved_pairs: resolved_move_pairs_for_test([]),
     };
     let claims = StateBlockClaims::empty();
-    let state_view =
-        AnonymousReconciliationStateView::new(&ctx, &state_file, &[], resources.resources());
+    let state_view = AnonymousReconciliationStateView::new(
+        &ctx,
+        &state_file,
+        &[],
+        AnonymousIdentityDeclarations {
+            managed: resources.resources(),
+            data_sources: &[],
+        },
+    );
     let early_moves = reconcile_anonymous_identifiers_with_ctx(
         &ctx,
         resources.resources(),
@@ -12436,7 +12836,15 @@ fn detected_anonymous_to_named_moves_canonicalize_provider_config_identity_enums
         saved_attrs: crate::empty_lifted_saved_attrs(),
         moved_pairs: resolved_move_pairs_for_test([]),
     };
-    let state_view = AnonymousReconciliationStateView::new(&ctx, &state_file, &[], &resources);
+    let state_view = AnonymousReconciliationStateView::new(
+        &ctx,
+        &state_file,
+        &[],
+        AnonymousIdentityDeclarations {
+            managed: &resources,
+            data_sources: &[],
+        },
+    );
     let detection = detect_anonymous_to_named_moves_with_ctx(
         &ctx,
         &resources,
@@ -14925,16 +15333,17 @@ mod resolved_value_constraint_gate {
         fn create_provider(
             &self,
             _config: &carina_core::provider::ProviderSession,
-        ) -> BoxFuture<'_, ProviderResult<Box<dyn carina_core::provider::Provider>>> {
+        ) -> BoxFuture<'_, ProviderResult<carina_core::provider::UnboundProvider>> {
             Box::pin(async {
-                Ok(Box::new(
+                Ok(carina_core::provider::UnboundProvider::new(Box::new(
                     ConfiguredBuiltinMock::new(
                         carina_provider_mock::MockBehavior::default(),
                         carina_provider_mock::MockScope::memory(),
                     )
-                    .create_provider(),
+                    .create_provider()
+                    .into_inner_for_test(),
                 )
-                    as Box<dyn carina_core::provider::Provider>)
+                    as Box<dyn carina_core::provider::Provider>))
             })
         }
 
@@ -15047,11 +15456,13 @@ mod resolved_value_constraint_gate {
         fn create_provider(
             &self,
             _config: &carina_core::provider::ProviderSession,
-        ) -> BoxFuture<'_, ProviderResult<Box<dyn carina_core::provider::Provider>>> {
+        ) -> BoxFuture<'_, ProviderResult<carina_core::provider::UnboundProvider>> {
             let reads = self.reads.clone();
             Box::pin(async move {
-                Ok(Box::new(RecordingDataSourceProvider { reads })
-                    as Box<dyn carina_core::provider::Provider>)
+                Ok(carina_core::provider::UnboundProvider::new(Box::new(
+                    RecordingDataSourceProvider { reads },
+                )
+                    as Box<dyn carina_core::provider::Provider>))
             })
         }
 
@@ -16275,12 +16686,15 @@ async fn builtin_wiring_keeps_alias_storage_and_normalizer_observations_scoped()
                     legacy
                 };
                 assert!(
-                    provider
-                        .read(&read_id, &identifier, carina_core::provider::ReadRequest)
-                        .await
-                        .unwrap()
-                        .into_state()
-                        .exists
+                    carina_core::managed_read::read_managed_resource_once(
+                        &provider,
+                        &read_id,
+                        &identifier
+                    )
+                    .await
+                    .unwrap()
+                    .into_state()
+                    .exists
                 );
                 carina_core::executor::dispatch_delete(
                     &provider,
@@ -16294,12 +16708,15 @@ async fn builtin_wiring_keeps_alias_storage_and_normalizer_observations_scoped()
                 .await
                 .unwrap();
                 assert!(
-                    !provider
-                        .read(&id, &identifier, carina_core::provider::ReadRequest)
-                        .await
-                        .unwrap()
-                        .into_state()
-                        .exists
+                    !carina_core::managed_read::read_managed_resource_once(
+                        &provider,
+                        &id,
+                        &identifier
+                    )
+                    .await
+                    .unwrap()
+                    .into_state()
+                    .exists
                 );
                 assert_eq!(runtime.provider_load_count(), 1);
             }

@@ -63,7 +63,7 @@ use crate::wait::predicate::AttrPath;
 pub(crate) use crate::provider_text::boundary::prepare_provider_session;
 pub use crate::provider_text::boundary::{
     ProviderBoundary, ProviderPlan, ProviderSession, ProviderSessionBuilder,
-    ProviderValidationInputs,
+    ProviderValidationInputs, UnboundProvider,
 };
 
 pub use crate::executor::provider_ready::{
@@ -1094,14 +1094,7 @@ impl CreateRequest {
     }
 }
 
-/// Per-operation request record for [`Provider::read`].
-///
-/// Mirrors `read-request` in `wit/types.wit`. Has no operationally
-/// meaningful fields today; the record exists so future fields (e.g.
-/// a freshness hint or an attribute projection) can be added without
-/// breaking the `read` signature.
-#[derive(Debug, Clone, Default)]
-pub struct ReadRequest;
+pub use crate::managed_read::{HostReadRequest, ReadRequest};
 
 /// Protected desired evidence and its exact checked patch, minted together
 /// only by UpdateRequest::checked. No constructor accepts an existing request
@@ -2336,6 +2329,31 @@ impl NestedWriteOnlyRecord {
         self.0.get(key).map(Vec::as_slice)
     }
 
+    /// Restore accepted leaves without consulting the current configuration.
+    pub(crate) fn extend_observed_attributes(
+        &self,
+        attributes: &mut BTreeMap<String, SnapshotValue>,
+    ) {
+        for (key, leaves) in &self.0 {
+            for (path, accepted) in leaves {
+                let Some(accepted) = accepted.decode() else {
+                    continue;
+                };
+                match attributes.entry(key.clone()) {
+                    std::collections::btree_map::Entry::Occupied(mut entry) => {
+                        graft_accepted_leaf(entry.get_mut(), path.segments(), accepted);
+                    }
+                    std::collections::btree_map::Entry::Vacant(entry) => {
+                        let mut value = accepted_leaf_container(path.segments());
+                        if graft_accepted_leaf(&mut value, path.segments(), accepted) {
+                            entry.insert(value);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// Replace leaf records for write-only-bearing attributes that were sent
     /// to the provider. Ordinary keys and absent values are ignored. Taking
     /// the resource-owned `IndexMap` prevents an encoded persisted envelope
@@ -2375,6 +2393,75 @@ impl NestedWriteOnlyRecord {
 
     pub fn remove_attribute(&mut self, key: &str) {
         self.0.remove(key);
+    }
+}
+
+fn accepted_leaf_container(path: &[LeafPathSegment]) -> SnapshotValue {
+    match path.first() {
+        Some(LeafPathSegment::ListIndex(_)) => Value::Concrete(ConcreteValue::List(Vec::new())),
+        Some(LeafPathSegment::StructField(_) | LeafPathSegment::MapKey(_)) | None => {
+            Value::Concrete(ConcreteValue::Map(IndexMap::new()))
+        }
+    }
+}
+
+fn graft_accepted_leaf(
+    value: &mut SnapshotValue,
+    path: &[LeafPathSegment],
+    accepted: SnapshotValue,
+) -> bool {
+    let Some((segment, rest)) = path.split_first() else {
+        *value = accepted;
+        return true;
+    };
+    match segment {
+        LeafPathSegment::StructField(name) => graft_accepted_map_leaf(value, name, rest, accepted),
+        LeafPathSegment::MapKey(key) => {
+            graft_accepted_map_leaf(value, key.expose_plaintext(), rest, accepted)
+        }
+        LeafPathSegment::ListIndex(index) => {
+            let Value::Concrete(ConcreteValue::List(items)) = value else {
+                return false;
+            };
+            if let Some(child) = items.get_mut(*index) {
+                return graft_accepted_leaf(child, rest, accepted);
+            }
+            // A recorded index can extend a missing list, but cannot justify
+            // inventing values for gaps in the provider observation.
+            if *index != items.len() {
+                return false;
+            }
+            let mut child = accepted_leaf_container(rest);
+            if !graft_accepted_leaf(&mut child, rest, accepted) {
+                return false;
+            }
+            items.push(child);
+            true
+        }
+    }
+}
+
+fn graft_accepted_map_leaf(
+    value: &mut SnapshotValue,
+    key: &str,
+    path: &[LeafPathSegment],
+    accepted: SnapshotValue,
+) -> bool {
+    let Value::Concrete(ConcreteValue::Map(fields)) = value else {
+        return false;
+    };
+    match fields.entry(key.to_owned()) {
+        indexmap::map::Entry::Occupied(mut entry) => {
+            graft_accepted_leaf(entry.get_mut(), path, accepted)
+        }
+        indexmap::map::Entry::Vacant(entry) => {
+            let mut value = accepted_leaf_container(path);
+            if !graft_accepted_leaf(&mut value, path, accepted) {
+                return false;
+            }
+            entry.insert(value);
+            true
+        }
     }
 }
 
@@ -2887,9 +2974,9 @@ impl ReadOutcome {
         Self::Found { state }
     }
 
-    /// Convert the typed provider observation to the generic state consumed by
-    /// refresh, planning, and persistence. This is the only read-result seam
-    /// that constructs generic managed state.
+    /// Project a typed provider outcome to generic state. Live existence checks
+    /// go through [crate::managed_read::read_managed_resource], which also
+    /// classifies not-found errors.
     pub fn into_state(self) -> crate::resource::SnapshotState {
         match self {
             Self::NotFound { id } => State::not_found(id),
@@ -7117,14 +7204,25 @@ pub trait Provider<S: TextState = Unbound>: Send + Sync {
     /// boundary. The result distinguishes absence from a present observation,
     /// which itself also carries a validated identifier.
     ///
-    /// `request` carries no operationally meaningful fields today; it
-    /// exists so future fields (e.g. a freshness hint or an attribute
-    /// projection) can be added without breaking the signature.
+    /// Providers implement the default `Unbound` state and receive the public
+    /// [`ReadRequest`], including for their own internal read-back operations.
+    /// Host `Bound` calls require a [`HostReadRequest`] issued only by
+    /// [`crate::managed_read`], which classifies both NotFound answer forms.
+    /// Generic forwarding preserves the state's request type:
+    ///
+    /// ```
+    /// use carina_core::{provider::{AppliedIdentifier, BoxFuture, Provider, ProviderResult, ReadOutcome}, provider_text::TextState, resource::ResourceId};
+    /// fn forward<'a, S: TextState, P: Provider<S> + ?Sized>(
+    ///     provider: &'a P, id: &ResourceId, identifier: &AppliedIdentifier, request: S::ReadRequest,
+    /// ) -> BoxFuture<'a, ProviderResult<ReadOutcome, S>> {
+    ///     provider.read(id, identifier, request)
+    /// }
+    /// ```
     fn read(
         &self,
         id: &ResourceId,
         identifier: &AppliedIdentifier,
-        request: ReadRequest,
+        request: S::ReadRequest,
     ) -> BoxFuture<'_, ProviderResult<ReadOutcome, S>>;
 
     /// Read a data source resource.
@@ -7931,9 +8029,9 @@ impl InitializedProvider {
             fn create_provider(
                 &self,
                 _: &crate::provider::ProviderSession,
-            ) -> BoxFuture<'_, ProviderResult<Box<dyn Provider>>> {
+            ) -> BoxFuture<'_, ProviderResult<crate::provider::UnboundProvider>> {
                 let provider = self.provider.lock().unwrap().take().unwrap();
-                Box::pin(async move { Ok(provider) })
+                Box::pin(async move { Ok(crate::provider::UnboundProvider::new(provider)) })
             }
         }
         futures::executor::block_on(ProviderBoundary::initialize_for_test(
@@ -8736,7 +8834,7 @@ impl Provider<Bound> for ProviderRouter {
         &self,
         id: &ResourceId,
         identifier: &AppliedIdentifier,
-        request: ReadRequest,
+        request: HostReadRequest,
     ) -> BoxFuture<'_, HostResult<ReadOutcome>> {
         match self.get_provider_or_error(id) {
             Ok(provider) => provider.read(id, identifier, request),
@@ -9337,10 +9435,24 @@ pub trait ProviderFactory: Send + Sync {
     /// through the boundary, which redacts provider-derived text. The sealed
     /// [`ProviderReadyConfig`] proves that resolution, host-side schema
     /// validation, and [`ProviderFactory::validate_config`] already ran.
+    ///
+    /// The factory output is opaque until [`ProviderBoundary::initialize`]
+    /// opens it. Host code cannot issue a raw read or classify its result:
+    ///
+    /// ```compile_fail,E0599
+    /// use carina_core::provider::{AppliedIdentifier, Provider, ProviderFactory, ProviderSession, ReadRequest};
+    /// use carina_core::resource::ResourceId;
+    ///
+    /// async fn bypass(factory: &dyn ProviderFactory, session: &ProviderSession,
+    ///                 id: &ResourceId, identifier: &AppliedIdentifier) {
+    ///     let provider = factory.create_provider(session).await.unwrap();
+    ///     let _ = provider.read(id, identifier, ReadRequest).await;
+    /// }
+    /// ```
     fn create_provider(
         &self,
         config: &crate::provider::ProviderSession,
-    ) -> BoxFuture<'_, ProviderResult<Box<dyn Provider>>>;
+    ) -> BoxFuture<'_, ProviderResult<crate::provider::UnboundProvider>>;
 
     /// Create a normalizer instance from configuration attributes.
     ///
@@ -10862,7 +10974,7 @@ mod tests {
 
         use crate::parser::SchemaTypeOwner;
         use crate::provider::{
-            BoxFuture, CanonicalProviderConfigAttributes, Provider, ProviderError, ProviderFactory,
+            BoxFuture, CanonicalProviderConfigAttributes, ProviderError, ProviderFactory,
             ProviderResult, loaded_provider_snapshot_from_factories,
         };
         use crate::schema::{
@@ -10914,7 +11026,7 @@ mod tests {
             fn create_provider(
                 &self,
                 _: &crate::provider::ProviderSession,
-            ) -> BoxFuture<'_, ProviderResult<Box<dyn Provider>>> {
+            ) -> BoxFuture<'_, ProviderResult<crate::provider::UnboundProvider>> {
                 Box::pin(async { Err(ProviderError::internal("schema-only test")) })
             }
         }
@@ -11873,7 +11985,7 @@ mod tests {
         fn create_provider(
             &self,
             _config: &crate::provider::ProviderSession,
-        ) -> BoxFuture<'_, ProviderResult<Box<dyn Provider>>> {
+        ) -> BoxFuture<'_, ProviderResult<crate::provider::UnboundProvider>> {
             Box::pin(async { Err(ProviderError::internal("not used")) })
         }
     }
@@ -11921,7 +12033,7 @@ mod tests {
             fn create_provider(
                 &self,
                 _: &ProviderSession,
-            ) -> BoxFuture<'_, ProviderResult<Box<dyn Provider>>> {
+            ) -> BoxFuture<'_, ProviderResult<crate::provider::UnboundProvider>> {
                 Box::pin(async { Err(ProviderError::internal("not used")) })
             }
         }
@@ -12226,7 +12338,7 @@ mod tests {
         fn create_provider(
             &self,
             _config: &crate::provider::ProviderSession,
-        ) -> BoxFuture<'_, ProviderResult<Box<dyn Provider>>> {
+        ) -> BoxFuture<'_, ProviderResult<crate::provider::UnboundProvider>> {
             Box::pin(async { Err(ProviderError::internal("not used")) })
         }
     }
@@ -14186,10 +14298,13 @@ mod tests {
         ] {
             let (boundary, events) = captured_async_flood(emission);
             let id = ResourceId::with_provider_identity("mock", "test", "detached", None);
-            boundary
-                .read(&id, &fixture_applied_identifier("detached"), ReadRequest)
-                .await
-                .unwrap();
+            crate::managed_read::read_managed_resource_once(
+                &boundary,
+                &id,
+                &fixture_applied_identifier("detached"),
+            )
+            .await
+            .unwrap();
             let admitted = {
                 let captured = events.lock().unwrap();
                 assert!(captured.iter().all(|event| {
@@ -14251,8 +14366,8 @@ mod tests {
         let first = fixture_applied_identifier("first");
         let second = fixture_applied_identifier("second");
         let (first_result, second_result) = tokio::join!(
-            boundary.read(&id, &first, ReadRequest),
-            boundary.read(&id, &second, ReadRequest),
+            crate::managed_read::read_managed_resource_once(&boundary, &id, &first),
+            crate::managed_read::read_managed_resource_once(&boundary, &id, &second),
         );
         first_result.unwrap();
         second_result.unwrap();
@@ -14350,10 +14465,13 @@ mod tests {
         boundary.set_fixture_session(session, &SchemaRegistry::new());
         let id = ResourceId::with_provider_identity("mock", "test", "calls", None);
         for _ in 0..2 {
-            boundary
-                .read(&id, &fixture_applied_identifier("calls"), ReadRequest)
-                .await
-                .unwrap();
+            crate::managed_read::read_managed_resource_once(
+                &boundary,
+                &id,
+                &fixture_applied_identifier("calls"),
+            )
+            .await
+            .unwrap();
             let captured = std::mem::take(&mut *events.lock().unwrap());
             let rendered = captured
                 .iter()
@@ -14462,8 +14580,7 @@ mod tests {
         let provider = MockProvider;
         let id = ResourceId::with_identity("test", "example");
         let identifier = fixture_applied_identifier("mock-id");
-        let state = provider
-            .read(&id, &identifier, ReadRequest)
+        let state = crate::managed_read::read_provider_once_for_test(&provider, &id, &identifier)
             .await
             .unwrap()
             .into_state();
@@ -14894,8 +15011,7 @@ mod tests {
 
         let id = ResourceId::with_provider_identity("mock", "test", "example", None);
         let identifier = fixture_applied_identifier("mock-id");
-        let state = router
-            .read(&id, &identifier, ReadRequest)
+        let state = crate::managed_read::read_managed_resource_once(&router, &id, &identifier)
             .await
             .unwrap()
             .into_state();
@@ -16667,7 +16783,8 @@ mod tests {
         let router = ProviderRouter::new();
         let id = ResourceId::with_provider_identity("nonexistent", "test", "example", None);
         let identifier = fixture_applied_identifier("mock-id");
-        let result = router.read(&id, &identifier, ReadRequest).await;
+        let result =
+            crate::managed_read::read_managed_resource_once(&router, &id, &identifier).await;
         assert!(result.is_err());
         let err = result.unwrap_err();
         {
@@ -16761,11 +16878,11 @@ mod tests {
 
         let default_id = ResourceId::with_provider_identity("mock", "test", "a", None);
         let identifier = fixture_applied_identifier("mock-id");
-        let state = router
-            .read(&default_id, &identifier, ReadRequest)
-            .await
-            .unwrap()
-            .into_state();
+        let state =
+            crate::managed_read::read_managed_resource_once(&router, &default_id, &identifier)
+                .await
+                .unwrap()
+                .into_state();
         crate::assert_differ_eq!(
             state.attributes.get("tag"),
             Some(&(Value::Concrete(ConcreteValue::String("default".into()))).to_snapshot()),
@@ -16773,8 +16890,7 @@ mod tests {
         );
 
         let us_id = ResourceId::with_provider_identity("mock", "test", "b", Some("us".to_string()));
-        let state = router
-            .read(&us_id, &identifier, ReadRequest)
+        let state = crate::managed_read::read_managed_resource_once(&router, &us_id, &identifier)
             .await
             .unwrap()
             .into_state();
@@ -16948,8 +17064,7 @@ mod tests {
         let id =
             ResourceId::with_provider_identity("mock", "test", "x", Some("missing".to_string()));
         let identifier = fixture_applied_identifier("mock-id");
-        let err = router
-            .read(&id, &identifier, ReadRequest)
+        let err = crate::managed_read::read_managed_resource_once(&router, &id, &identifier)
             .await
             .unwrap_err();
         let msg = err.to_string();
@@ -16985,7 +17100,7 @@ mod tests {
             fn create_provider(
                 &self,
                 _config: &crate::provider::ProviderSession,
-            ) -> BoxFuture<'_, ProviderResult<Box<dyn Provider>>> {
+            ) -> BoxFuture<'_, ProviderResult<crate::provider::UnboundProvider>> {
                 Box::pin(async {
                     Err(ProviderError::invalid_input(
                         "AWS account ID '019115212452' is not in the provider's \
@@ -17081,14 +17196,16 @@ mod tests {
             fn create_provider(
                 &self,
                 _config: &crate::provider::ProviderSession,
-            ) -> BoxFuture<'_, ProviderResult<Box<dyn Provider>>> {
+            ) -> BoxFuture<'_, ProviderResult<crate::provider::UnboundProvider>> {
                 self.calls
                     .lock()
                     .unwrap()
                     .push(_config.binding().map(|s| s.to_string()));
                 Box::pin(async {
-                    Ok(Box::new(MockProvider) as Box<dyn Provider>
-                        as Box<dyn crate::provider::Provider>)
+                    Ok(crate::provider::UnboundProvider::new(
+                        Box::new(MockProvider) as Box<dyn Provider>
+                            as Box<dyn crate::provider::Provider>,
+                    ))
                 })
             }
             fn schema_witness(&self) -> crate::schema::ValidatedProviderSchemaWitness {

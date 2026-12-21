@@ -270,7 +270,7 @@ impl<'a, 'index, B: BindingAddress> Evidence<'a, 'index, B> {
         };
         // Use the resolver's validation view, just like ordinary value checks.
         // A configured literal remains known when reached through another resource.
-        let value = match crate::resolver::project_ref_value_status(
+        let value = match crate::resolver::project_deferred_ref_value_status(
             value,
             self.values,
             self.bindings.provider_context(),

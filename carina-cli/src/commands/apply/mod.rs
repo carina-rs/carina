@@ -54,9 +54,7 @@ use crate::commands::plan::{
     PlanFileDecodeError, ReloadedPlanFile, ResolvedProviderInputs, SavedDataSourceValue,
     load_and_resolve_provider_configs,
 };
-use crate::commands::shared::effect_execution::{
-    execute_import_effects, execute_state_only_effects,
-};
+use crate::commands::shared::effect_execution::execute_import_effects;
 use crate::commands::shared::finalize::{
     FinalizationContext, LockCommandOutcome, StatePersistence, finalize_after_execute,
     finish_lock_command,
@@ -68,13 +66,16 @@ use crate::commands::shared::lock_heartbeat::{
     HeartbeatOutcome, StateLock, StateLockMode, StateLockPreparation, StateLockRef,
     UnlockedStateLock, with_lock_heartbeat,
 };
+use crate::commands::shared::managed_refresh::{
+    ApplyStateRemovals, ManagedRefreshRead, SkippedRetirement, format_missing_removal_reasons,
+};
 use crate::commands::shared::observer::CliObserver;
 use crate::commands::shared::progress::{
     ProgressBackend, ProgressSink, RefreshPhase, emit_newline_on_interrupt, format_duration,
 };
 use crate::commands::shared::state_writeback::{
     ApplyStateSaveInputs, ExportResolutionInputs, FinalizeApplyInput, NoProviderWrites,
-    PostApplyStates, ResolveExportValuesPostApplyInput, SkippedExports,
+    PostApplyStates, PostWritebackState, ResolveExportValuesPostApplyInput, SkippedExports,
     apply_persisted_directive_changes, materialize_exports, persisted_directive_changes,
     resolve_export_values_post_apply,
 };
@@ -87,10 +88,10 @@ use crate::error::{
 use crate::plan_summary::PlanChangeSummary;
 use crate::wiring::{
     ProjectedPhase1RefreshInputs, ProviderLoad, ValidatedConfig, get_provider_with_ctx,
-    read_managed_state_with_retry, refresh_loaded_orphan_with_retry,
+    observe_loaded_orphan_with_retry, read_managed_state_with_retry,
 };
 #[cfg(test)]
-use crate::wiring::{ValidatedWiring, WiringContext, read_with_retry};
+use crate::wiring::{ValidatedWiring, WiringContext};
 use carina_core::hint::ProjectCommand;
 use saved_plan::{
     HistoricalResourceAddresses, InputCheckedExecutablePlanFile, InspectedPlanFile,
@@ -268,7 +269,11 @@ fn start_apply_state_saver<S: Clone + Send + Sync + 'static>(
     IncrementalStateSaver::start(
         state_file.unwrap_or_default(),
         writer,
-        move |state, result: &ExecutionResult<S>| state_save_inputs.build_state(state, result),
+        move |state, result: &ExecutionResult<S>| {
+            state_save_inputs
+                .build_state(state, result)
+                .map(PostWritebackState::into_state)
+        },
     )
 }
 
@@ -938,10 +943,8 @@ pub async fn refresh_pending_states(
     provider: &dyn HostProvider,
     managed_current: &mut HashMap<ResourceId, Current>,
     pending_refreshes: &HashMap<ResourceId, AppliedIdentifier>,
-) -> HashSet<ResourceId> {
-    if pending_refreshes.is_empty() {
-        return HashSet::new();
-    }
+) -> carina_core::executor::ExecutionResult {
+    let mut result = carina_core::executor::ExecutionResult::empty();
 
     println!();
     println!(
@@ -951,23 +954,26 @@ pub async fn refresh_pending_states(
 
     let mut refreshes: Vec<_> = pending_refreshes.iter().collect();
     refreshes.sort_by_key(|(left_id, _)| left_id.to_string());
-    let mut failed_refreshes = HashSet::new();
 
     for (id, identifier) in refreshes {
-        let target = crate::test_support::refresh_target(id, identifier);
-        match read_with_retry(provider, &target).await {
-            Ok(state) => {
+        match carina_core::managed_read::read_managed_resource(provider, id, identifier).await {
+            Ok(read) => {
                 println!("  {} Refresh {}", "✓".green(color_mode), id);
-                managed_current.insert(id.clone(), Current::from_snapshot(state));
+                managed_current.insert(
+                    id.clone(),
+                    Current::from_snapshot(read.clone().into_state()),
+                );
+                result.recovery_reads.insert(id.clone(), read);
             }
             Err(error) => {
                 println!("  {} Refresh {} - {}", "!".yellow(color_mode), id, error);
-                failed_refreshes.insert(id.clone());
+                result.failed_refreshes.insert(id.clone());
             }
         }
     }
 
-    failed_refreshes
+    result.managed_current = managed_current.clone();
+    result
 }
 
 /// Save state after apply. Does NOT release the lock -- caller is responsible.
@@ -975,19 +981,22 @@ pub async fn refresh_pending_states(
 /// When locking is explicitly disabled, state is written without lock
 /// validation via `save_state_unlocked` and its required witness.
 ///
-/// Returns the [`SkippedExports`] summary after state is saved. Callers must fold
-/// unresolved exports into the command's exit status (carina#3710).
+/// Returns the [`SkippedExports`] summary and the retirement warnings logged
+/// after state is saved. Callers must fold unresolved exports into the command's
+/// exit status (carina#3710).
 pub(crate) async fn finalize_apply<S: Clone>(
     color_mode: crate::output_style::ColorMode,
     input: FinalizeApplyInput<'_, S>,
     persistence: StatePersistence<'_>,
-) -> Result<SkippedExports, AppError> {
+) -> Result<(SkippedExports, Vec<SkippedRetirement>), AppError> {
     println!();
     println!("{}", "Saving state...".cyan(color_mode));
 
-    let mut state = input
+    let post_writeback = input
         .state_save_inputs
         .build_state(input.state_base.into_state(), input.result)?;
+    // Retain warnings until after persistence, when the witness has been consumed.
+    let skipped_retirements = post_writeback.skipped_retirements().to_vec();
 
     // `Some` with empty export params is meaningful: the user removed the `exports {}` block,
     // so stale entries the previous apply persisted must be cleared
@@ -995,13 +1004,12 @@ pub(crate) async fn finalize_apply<S: Clone>(
     // no source-side view of which exports the user intends — see the
     // `FinalizeApplyInput::export_resolution_inputs` doc-comment.
     let export_resolution = if let Some(export_inputs) = input.export_resolution_inputs {
-        PostApplyStates::from_execution(
-            input.result,
+        let post_apply_states = PostApplyStates::from_execution(
             export_inputs.resources,
             export_inputs.data_source_values,
-            &state,
-        )
-        .and_then(|post_apply_states| {
+            &post_writeback,
+        );
+        Some(
             resolve_export_values_post_apply(ResolveExportValuesPostApplyInput {
                 export_params: export_inputs.export_params,
                 pre_resolve_compositions: input.pre_resolve_compositions,
@@ -1011,11 +1019,17 @@ pub(crate) async fn finalize_apply<S: Clone>(
                 wait_aliases: input.wait_aliases,
                 provider_context: export_inputs.provider_context,
             })
-        })
-        .and_then(|values| materialize_exports(&values))
-        .map(|resolution| resolution.write_into(color_mode, &mut state))
+            .and_then(|values| materialize_exports(&values)),
+        )
     } else {
-        Ok(SkippedExports::default())
+        None
+    };
+    let mut state = post_writeback.into_state();
+    let export_resolution = match export_resolution {
+        Some(resolution) => {
+            resolution.map(|resolution| resolution.write_into(color_mode, &mut state))
+        }
+        None => Ok(SkippedExports::default()),
     };
 
     // A provider mutation has already happened. Export materialization is a
@@ -1031,13 +1045,16 @@ pub(crate) async fn finalize_apply<S: Clone>(
                 .await?;
         }
     }
+    for skipped in &skipped_retirements {
+        log::warn!("{skipped}");
+    }
     println!(
         "  {} State saved (serial: {})",
         "✓".green(color_mode),
         state.serial
     );
 
-    export_resolution
+    export_resolution.map(|skipped_exports| (skipped_exports, skipped_retirements))
 }
 
 /// Renew the lock and write state with lock validation.
@@ -1180,6 +1197,7 @@ pub(crate) async fn persist_exports_only(
         managed_current,
         data_source_values,
         &state,
+        schemas,
     );
     let values = resolve_export_values_post_apply(ResolveExportValuesPostApplyInput {
         export_params,
@@ -2064,7 +2082,7 @@ async fn run_apply_locked_owned(
             // phase 2 below.
             let persisted_state = state_file.as_ref();
             let schemas = ctx.schemas();
-            expansion_prelude
+            let mut missing_retirements = expansion_prelude
                 .refresh_managed_resource_set(
                     ProjectedPhase1RefreshInputs {
                         provider: provider_ref,
@@ -2090,10 +2108,16 @@ async fn run_apply_locked_owned(
             if persisted_state.is_some() {
                 let loaded_orphans = expansion_prelude.loaded_orphans(std::iter::empty());
                 let orphan_results: Vec<
-                    Result<(ResolvedResourceId, carina_core::differ::Orphan), AppError>,
+                    Result<
+                        (
+                            ResolvedResourceId,
+                            ManagedRefreshRead<carina_core::differ::Orphan>,
+                        ),
+                        AppError,
+                    >,
                 > = stream::iter(loaded_orphans)
                     .map(|(id, loaded)| async move {
-                        let refreshed = refresh_loaded_orphan_with_retry(
+                        let refreshed = observe_loaded_orphan_with_retry(
                             provider_ref,
                             loaded,
                             persisted_state,
@@ -2108,7 +2132,9 @@ async fn run_apply_locked_owned(
                     .await;
                 let mut refreshed_orphans = carina_state::LoadedOrphans::default();
                 for result in orphan_results {
-                    let (id, loaded) = result?;
+                    let (id, observed) = result?;
+                    missing_retirements.record(observed.not_found);
+                    let loaded = observed.value;
                     let exists = match loaded.current() {
                         Current::Absent(_state) => false,
                         Current::Present(_present) => true,
@@ -2162,6 +2188,7 @@ async fn run_apply_locked_owned(
                     state_block_claims: &state_block_claims,
                     resolved_state_block_targets: &resolved_state_block_targets,
                     preparation_errors: None,
+                    missing_retirements: Some(&missing_retirements),
                 },
                 crate::wiring::RowRequest::Render(carina_core::detail_rows::DetailLevel::Full),
             )
@@ -2187,6 +2214,7 @@ async fn run_apply_locked_owned(
                 moved_origins,
                 prev_explicit,
                 wait_aliases,
+                resolved_wait_bindings: _,
             } = artifacts;
             let execution_plan = plan.checked();
             #[cfg(any(test, feature = "test-utils"))]
@@ -2393,6 +2421,10 @@ async fn run_apply_locked_owned(
                 None,
                 &provider,
             )?;
+            print!(
+                "{}",
+                format_missing_removal_reasons(execution_plan.effects(), &managed_current)
+            );
             let moved_hints = crate::moved_hint::detect_moved_block_hints(
                 execution_plan,
                 &managed_current,
@@ -2423,6 +2455,11 @@ async fn run_apply_locked_owned(
             // `ProviderNormalizer`; the same object is passed in both positions
             // so apply re-normalizes with exactly the plan-time normalizer
             // (carina#3060). They must stay the same object.
+            let removals = ApplyStateRemovals::new(
+                resolved_state_block_targets.removed_from.clone(),
+                missing_retirements.for_effects(execution_plan.effects()),
+            )
+            .with_displaced_missing(missing_retirements.clone());
             let observer = observer_factory(color_mode, execution_plan, project_display);
             let provider = Arc::new(provider);
             let state_save_inputs = Arc::new(
@@ -2431,12 +2468,22 @@ async fn run_apply_locked_owned(
                     execution_plan.plan().clone().into_unadmitted(),
                     ctx.schemas().clone(),
                     None,
+                    removals,
                     provider.as_ref(),
                 )?
+                .with_recovery_state(state_file.as_ref())
                 .with_reference_evidence(Some(plan.references().clone()))
                 .with_final_desired(final_desired)
                 .with_name_override_cleanup(name_override_cleanup),
             );
+            let state_only_success_count = state_save_inputs
+                .execute_state_only_effects(
+                    color_mode,
+                    state_file.as_mut(),
+                    &mid_run_writer,
+                    &cancel,
+                )
+                .await?;
             let saver = start_apply_state_saver(
                 state_file.into_file(),
                 mid_run_writer,
@@ -2446,10 +2493,6 @@ async fn run_apply_locked_owned(
             let checkpoint_sink = ExecutionCheckpointSink::new(move |snapshot| {
                 publisher.send_replace(Some(snapshot));
             });
-            // Remove, Move, and keyed-list release need no provider call.
-            // Report them now; every checkpoint's state writeback materializes
-            // them from the plan.
-            let state_only_success_count = execute_state_only_effects(color_mode, execution_plan);
             let outcome = execute_effects_with_observer(
                 plan.checked(),
                 &pre_resolve_compositions,
@@ -2612,7 +2655,7 @@ async fn run_apply_locked_owned(
                 // provider-level default tags. Otherwise the next plan projects the
                 // tags out of `current` and surfaces a spurious `tags: (none) → ...`
                 // diff (refs awscc#206).
-                let skipped_exports = finalize_after_execute(
+                let (skipped_exports, _) = finalize_after_execute(
                     FinalizationContext::new(&backend, project_display),
                     |persistence| {
                         finalize_apply(
@@ -2869,6 +2912,7 @@ fn import_identifiers_from_current_config<S, V: PlanValueKind>(
     session: &dyn carina_core::validation::deferred_types::ProviderTypeCheckContext,
 ) -> Result<HashMap<ResourceId, Value>, carina_core::resolver::ResolutionError> {
     let mut identifiers = HashMap::new();
+    // Rehydrate import metadata with the same deferred projection as live planning.
     let bindings = pre_data_source_read_bindings(parsed);
     for (id, _) in plan.import_identifiers() {
         if let Some(value) = parsed.state_blocks.iter().find_map(|block| match block {
@@ -2877,7 +2921,7 @@ fn import_identifiers_from_current_config<S, V: PlanValueKind>(
                 to_span: _,
                 id: value,
             } if crate::wiring::resolve_import_target(to, &parsed.resources) == *id => Some(
-                carina_core::resolver::resolve_value_for_plan(value, &bindings, session),
+                carina_core::resolver::resolve_deferred_value_for_plan(value, &bindings, session),
             ),
             _ => None,
         }) {
@@ -3645,6 +3689,7 @@ async fn run_apply_from_plan_locked_owned(
 
             let validated_plan = validated_plan.verify_provider_instances(provider, apply_target)?;
             let wiring = validated_plan.context();
+            let removals = validated_plan.confirm_state_removals(state_file.as_ref()).await?;
 
             // Drift detection: re-read actual infrastructure state and compare against planned states
             println!(
@@ -3931,6 +3976,7 @@ async fn run_apply_from_plan_locked_owned(
                 &provider,
                 carina_core::detail_rows::DetailComparisons::RecordedEffects,
             )?;
+            print!("{}", format_missing_removal_reasons(plan.effects(), &managed_current));
             let moved_hints = crate::moved_hint::detect_moved_block_hints(
                 plan,
                 &managed_current,
@@ -3978,18 +4024,21 @@ async fn run_apply_from_plan_locked_owned(
                 plan.plan().clone().into_unadmitted(),
                 wiring.schemas().clone(),
                 Some(rehydrated_plan_file.planned_secret_hashes().clone()),
+                removals,
                 provider.as_ref(),
-            )?.with_name_override_cleanup(name_override_cleanup));
+            )?.with_recovery_state(state_file.as_ref()).with_name_override_cleanup(name_override_cleanup));
+            let state_only_success_count = state_save_inputs.execute_state_only_effects(
+                color_mode,
+                state_file.as_mut(),
+                &mid_run_writer,
+                &cancel,
+            ).await?;
             let saver =
                 start_apply_state_saver(state_file, mid_run_writer, Arc::clone(&state_save_inputs));
             let publisher = saver.publisher();
             let checkpoint_sink = ExecutionCheckpointSink::new(move |snapshot| {
                 publisher.send_replace(Some(snapshot));
             });
-            // Remove, Move, and keyed-list release need no provider call.
-            // Report them now; every checkpoint's state writeback materializes
-            // them from the plan.
-            let state_only_success_count = execute_state_only_effects(color_mode, plan);
             let outcome = execute_rehydrated_saved_plan(
                 &checked_plan_file,
                 plan_compositions,
@@ -4087,7 +4136,7 @@ async fn run_apply_from_plan_locked_owned(
                     state_save_inputs,
                     wait_aliases,
                 } = *context;
-                let skipped_exports = finalize_after_execute(
+                let (skipped_exports, _) = finalize_after_execute(
                     FinalizationContext::new(&backend, project_dir),
                     |persistence| {
                         finalize_apply(

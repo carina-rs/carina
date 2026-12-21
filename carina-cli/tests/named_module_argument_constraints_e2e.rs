@@ -7,7 +7,7 @@ use std::path::PathBuf;
 
 use carina_cli::wiring::LoadedProviderFactory;
 use carina_core::provider::{
-    BoxFuture, CanonicalProviderConfigAttributes, Provider, ProviderFactory, ProviderResult,
+    BoxFuture, CanonicalProviderConfigAttributes, ProviderFactory, ProviderResult,
 };
 use carina_core::schema::{
     AttributeSchema, AttributeType, ResourceSchema, TypeIdentity, ValidatedProviderSchemaWitness,
@@ -37,7 +37,7 @@ impl ProviderFactory for AwsTestFactory {
     fn create_provider(
         &self,
         _: &carina_core::provider::ProviderSession,
-    ) -> BoxFuture<'_, ProviderResult<Box<dyn Provider>>> {
+    ) -> BoxFuture<'_, ProviderResult<carina_core::provider::UnboundProvider>> {
         Box::pin(async { panic!("validation tests never instantiate providers") })
     }
 

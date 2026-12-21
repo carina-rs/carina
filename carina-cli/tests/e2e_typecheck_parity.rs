@@ -4103,11 +4103,13 @@ impl ProviderFactory for TestProviderFactory {
     fn create_provider(
         &self,
         _config: &carina_core::provider::ProviderSession,
-    ) -> BoxFuture<
-        '_,
-        carina_core::provider::ProviderResult<Box<dyn carina_core::provider::Provider>>,
-    > {
-        Box::pin(async { Ok(Box::new(NoopProvider) as Box<dyn carina_core::provider::Provider>) })
+    ) -> BoxFuture<'_, carina_core::provider::ProviderResult<carina_core::provider::UnboundProvider>>
+    {
+        Box::pin(async {
+            Ok(carina_core::provider::UnboundProvider::new(
+                Box::new(NoopProvider) as Box<dyn carina_core::provider::Provider>,
+            ))
+        })
     }
 
     fn create_normalizer(
@@ -6184,11 +6186,13 @@ impl ProviderFactory for WasmStyleProviderFactory {
     fn create_provider(
         &self,
         _config: &carina_core::provider::ProviderSession,
-    ) -> BoxFuture<
-        '_,
-        carina_core::provider::ProviderResult<Box<dyn carina_core::provider::Provider>>,
-    > {
-        Box::pin(async { Ok(Box::new(NoopProvider) as Box<dyn carina_core::provider::Provider>) })
+    ) -> BoxFuture<'_, carina_core::provider::ProviderResult<carina_core::provider::UnboundProvider>>
+    {
+        Box::pin(async {
+            Ok(carina_core::provider::UnboundProvider::new(
+                Box::new(NoopProvider) as Box<dyn carina_core::provider::Provider>,
+            ))
+        })
     }
     fn create_normalizer(
         &self,
@@ -7121,7 +7125,7 @@ impl ProviderFactory for Round1ConfigFactory {
     fn create_provider(
         &self,
         _: &carina_core::provider::ProviderSession,
-    ) -> BoxFuture<'_, ProviderResult<Box<dyn carina_core::provider::Provider>>> {
+    ) -> BoxFuture<'_, ProviderResult<carina_core::provider::UnboundProvider>> {
         unreachable!("validation does not create providers")
     }
     fn schemas(&self) -> Vec<ValidatedResourceSchema> {

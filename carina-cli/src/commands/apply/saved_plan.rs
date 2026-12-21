@@ -10,7 +10,7 @@ use carina_core::parser::{
 };
 type ExecutableSavedPlan = carina_core::saved_replay::AdmittedSavedPlanReplay;
 use carina_core::provider::{
-    HostProvider, PersistedAttributes, ProviderInstanceKey, ProviderRouter, ReadRequest,
+    HostProvider, PersistedAttributes, ProviderInstanceKey, ProviderRouter,
 };
 use carina_core::resource::{
     Current, DataSource, NoPlaceholder, ResolvedResourceId, Resource, ResourceId, SavedComposition,
@@ -25,6 +25,7 @@ use crate::commands::plan::{
     SavedPlanResource, UnresolvedReloadedPlanFile, UpstreamSource,
     prepare_plan_identity_and_provider_inputs, recorded_provider_artifacts,
 };
+use crate::commands::shared::managed_refresh::{ConfirmedNotFound, ManagedRefreshRead};
 use crate::error::{
     AppError, SavedPlanProviderArtifactDifference, SavedPlanProviderArtifactMismatchError,
     SavedPlanProviderInstanceMismatchError, SavedPlanSchemaMismatchError,
@@ -114,12 +115,9 @@ impl HistoricalStateVerifier<'_> {
                     "saved plan resource {id} has no valid provider identifier; create a new plan before applying"
                 ))
             })?;
-            let mut actual = self
-                .provider
-                .read(target.id(), target.identifier(), ReadRequest)
+            let mut actual = crate::wiring::read_with_retry(self.provider, &target)
                 .await
-                .map_err(AppError::Provider)?
-                .into_state();
+                .map_err(AppError::Provider)?;
             if !actual.exists {
                 return Err(super::saved_plan_secret_orphan_vanished_error(
                     id.to_string(),
@@ -1037,7 +1035,122 @@ pub(super) struct InitializedDesiredPlan {
     provider: ProviderRouter,
 }
 
+/// Authority for a Remove recorded without an absent current-state snapshot.
+/// Only the saved-plan removal decode below can mint this routed witness.
+pub(crate) struct RecordedSavedPlanRemoval {
+    id: ResolvedResourceId,
+}
+
+impl RecordedSavedPlanRemoval {
+    pub(crate) fn id(&self) -> &ResolvedResourceId {
+        &self.id
+    }
+}
+
+fn confirmed_saved_plan_absence(
+    observed: ManagedRefreshRead,
+    id: &ResourceId,
+) -> Result<ConfirmedNotFound, AppError> {
+    observed.not_found.ok_or_else(|| {
+        let reason = if observed.value.exists {
+            "the resource exists again"
+        } else {
+            "the state row changed since the plan: identifier or provider route differs"
+        };
+        AppError::Validation(format!(
+            "Infrastructure drift detected for {}: {reason}; create a new plan before applying",
+            id.human(),
+        ))
+    })
+}
+
 impl InitializedDesiredPlan {
+    /// Decode recorded removals once. A non-absent snapshot executes as
+    /// recorded; an absent snapshot needs a fresh read of the locked row.
+    pub(super) async fn confirm_state_removals(
+        &self,
+        state_file: Option<&StateFile>,
+    ) -> Result<crate::commands::shared::managed_refresh::ApplyStateRemovals, AppError> {
+        use crate::commands::shared::managed_refresh::{
+            ApplyStateRemovals, MissingStateRetirements, read_managed_observation,
+        };
+        let mut missing = MissingStateRetirements::default();
+        let mut displaced_missing = MissingStateRetirements::default();
+        let mut recorded = Vec::new();
+        let mut already_removed = Vec::new();
+        let rows = carina_state::PreparedRows::from_state(
+            state_file,
+            &carina_state::ResolvedRemovedClaims::resolve(&[], None),
+        )
+        .refreshable;
+        for effect in self.observation_plan().effects() {
+            if let carina_core::effect::Effect::Create(resource) = effect
+                && self.current_states().iter().any(|entry| {
+                    let ReloadedCurrentStateEntry::Managed { id, current } = entry;
+                    id == &resource.id && matches!(current.as_ref(), Current::Absent(_))
+                })
+                && let Some(target) = rows.current(&resource.id).and_then(|row| row.read_target())
+            {
+                let observed = read_managed_observation(self.provider(), &target, state_file)
+                    .await
+                    .map_err(AppError::Provider)?;
+                let evidence = confirmed_saved_plan_absence(observed, &resource.id)?;
+                displaced_missing.record(Some(evidence));
+            }
+            let carina_core::effect::Effect::Remove { id } = effect else {
+                continue;
+            };
+            let automatic = self.current_states().iter().any(|entry| {
+                let ReloadedCurrentStateEntry::Managed {
+                    id: saved_id,
+                    current,
+                } = entry;
+                saved_id == id.as_inner() && matches!(current.as_ref(), Current::Absent(_))
+            });
+            if !automatic {
+                recorded.push(RecordedSavedPlanRemoval { id: id.clone() });
+                continue;
+            }
+            if self
+                .sorted_resources()
+                .iter()
+                .any(|resource| &resource.id == id.as_inner())
+            {
+                return Err(AppError::Validation(format!(
+                    "Saved plan contains an automatic removal for configured resource {}; create a new plan before applying",
+                    id.human(),
+                )));
+            }
+            let row = state_file.and_then(|state| {
+                state.find_resource(&id.provider, &id.resource_type, id.identity_str())
+            });
+            if row.is_none_or(|row| !row.has_current_instance()) {
+                already_removed.push(id.clone());
+                continue;
+            }
+            let target = rows.current(id.as_inner()).and_then(|row| row.read_target()).ok_or_else(|| {
+                AppError::Validation(format!(
+                    "Cannot confirm saved removal for {}: persisted lifecycle or provider route changed; create a new plan before applying",
+                    id.human(),
+                ))
+            })?;
+            let observed = read_managed_observation(self.provider(), &target, state_file)
+                .await
+                .map_err(AppError::Provider)?;
+            let evidence = confirmed_saved_plan_absence(observed, id.as_inner())?;
+            missing.record(Some(evidence));
+        }
+        let removals = ApplyStateRemovals::new(
+            carina_state::ResolvedRemovedClaims::resolve(&[], None),
+            missing,
+        )
+        .with_displaced_missing(displaced_missing)
+        .with_recorded_saved_plan_removals(recorded)
+        .with_already_removed(already_removed);
+        removals.validate(self.observation_plan().effects())?;
+        Ok(removals)
+    }
+
     pub(super) fn observation_plan(&self) -> &carina_core::plan::Plan<SavedModuleSource> {
         self.plan.plan.observation_plan()
     }
@@ -1534,16 +1647,17 @@ mod tests {
         fn create_provider(
             &self,
             _config: &carina_core::provider::ProviderSession,
-        ) -> BoxFuture<'_, ProviderResult<Box<dyn carina_core::provider::Provider>>> {
+        ) -> BoxFuture<'_, ProviderResult<carina_core::provider::UnboundProvider>> {
             Box::pin(async {
-                Ok(Box::new(
+                Ok(carina_core::provider::UnboundProvider::new(Box::new(
                     carina_provider_mock::ConfiguredBuiltinMock::new(
                         carina_provider_mock::MockBehavior::default(),
                         carina_provider_mock::MockScope::memory(),
                     )
-                    .create_provider(),
+                    .create_provider()
+                    .into_inner_for_test(),
                 )
-                    as Box<dyn carina_core::provider::Provider>)
+                    as Box<dyn carina_core::provider::Provider>))
             })
         }
 
@@ -1727,6 +1841,79 @@ mod tests {
             );
         }
         router
+    }
+
+    #[tokio::test]
+    async fn saved_plan_absent_read_with_changed_row_reports_identifier_or_route_drift() {
+        let id = ResourceId::with_provider_identity("mock", "test.resource", "r", None);
+        let target = crate::test_support::refresh_target(
+            &id,
+            &carina_core::provider::AppliedIdentifier::new("r-id").unwrap(),
+        );
+        for behavior in [
+            carina_provider_mock::MockBehavior::default(),
+            carina_provider_mock::MockBehavior {
+                read_not_found_error_for: Some(carina_provider_mock::ResourceSelector::Any),
+                ..Default::default()
+            },
+        ] {
+            let provider = crate::provider_text_fixtures::boundary(Box::new(
+                carina_provider_mock::ConfiguredBuiltinMock::new(
+                    behavior,
+                    carina_provider_mock::MockScope::memory(),
+                )
+                .create_provider()
+                .into_inner_for_test(),
+            ));
+            for (identifier, route) in [("changed-id", None), ("r-id", Some("other"))] {
+                let mut state = StateFile::new();
+                let row = ResourceState::try_applied("test.resource", "r", "mock", identifier)
+                    .unwrap()
+                    .with_provider_instance_for_test(route.map(str::to_owned));
+                state.upsert_resource(row).unwrap();
+                let observed = crate::commands::shared::managed_refresh::read_managed_observation(
+                    &provider,
+                    &target,
+                    Some(&state),
+                )
+                .await
+                .unwrap();
+                assert!(!observed.value.exists);
+                assert!(observed.not_found.is_none());
+                let AppError::Validation(message) =
+                    super::confirmed_saved_plan_absence(observed, &id)
+                        .err()
+                        .unwrap()
+                else {
+                    panic!("changed state must require replanning")
+                };
+                assert_eq!(
+                    message,
+                    "Infrastructure drift detected for mock.test.resource r: the state row changed since the plan: identifier or provider route differs; create a new plan before applying",
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn saved_plan_present_read_reports_resource_exists_again() {
+        let id = ResourceId::with_provider_identity("mock", "test.resource", "r", None);
+        let observed = crate::commands::shared::managed_refresh::ManagedRefreshRead {
+            value: State::<NoPlaceholder>::existing(id.clone(), HashMap::new())
+                .with_identifier("r-id")
+                .to_snapshot(),
+            not_found: None,
+        };
+        let AppError::Validation(message) = super::confirmed_saved_plan_absence(observed, &id)
+            .err()
+            .unwrap()
+        else {
+            panic!("present resource must require replanning")
+        };
+        assert_eq!(
+            message,
+            "Infrastructure drift detected for mock.test.resource r: the resource exists again; create a new plan before applying",
+        );
     }
 
     #[test]
@@ -2411,7 +2598,8 @@ mod tests {
                         carina_provider_mock::MockBehavior::default(),
                         carina_provider_mock::MockScope::memory(),
                     )
-                    .create_provider(),
+                    .create_provider()
+                    .into_inner_for_test(),
                 )),
                 &mut actual_states,
                 &mut verified_planned_states,
@@ -2482,13 +2670,17 @@ mod tests {
         fn create_provider(
             &self,
             session: &carina_core::provider::ProviderSession,
-        ) -> BoxFuture<'_, ProviderResult<Box<dyn carina_core::provider::Provider>>> {
+        ) -> BoxFuture<'_, ProviderResult<carina_core::provider::UnboundProvider>> {
             self.received.lock().unwrap().push(ReceivedConfiguration {
                 phase: "provider",
                 binding: session.binding().map(str::to_owned),
                 attributes: session.configuration().attributes().clone(),
             });
-            Box::pin(async { Ok(carina_core::test_utils::provider_text::idle_provider()) })
+            Box::pin(async {
+                Ok(carina_core::provider::UnboundProvider::new(
+                    carina_core::test_utils::provider_text::idle_provider(),
+                ))
+            })
         }
         fn create_normalizer(
             &self,

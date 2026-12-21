@@ -48,7 +48,7 @@
 //! ```compile_fail,E0308
 //! use carina_core::{differ::PendingCascadePlan, plan::Plan};
 //! fn replace(builder: PendingCascadePlan, forged: Plan) {
-//!     let _ = builder.finish(std::iter::empty(), |plan| *plan = forged);
+//!     let _ = builder.try_finish(std::iter::empty(), |plan| *plan = forged);
 //! }
 //! ```
 //!
@@ -57,7 +57,7 @@
 //! ```compile_fail,E0596
 //! use carina_core::{differ::PendingCascadePlan, effect::Effect};
 //! fn append(builder: PendingCascadePlan, forged: Effect) {
-//!     let _ = builder.finish(std::iter::empty(), |plan| plan.add(forged));
+//!     let _ = builder.try_finish(std::iter::empty(), |plan| plan.add(forged));
 //! }
 //! ```
 //!

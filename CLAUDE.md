@@ -364,8 +364,10 @@ run. When in doubt, run `scripts/verify.sh` without `--local`.
    `bash scripts/core-cross-checks.sh` before pushing. It runs the core, CLI
    and LSP suites and the core doctests, which compare core output with
    recorded results or another route; these caught every test failure in PR
-   CI from 2026-11-16 to 11-23. The script skips itself when the diff is
-   narrower and, when a target directory is set, requires `target` to
+   CI from 2026-11-16 to 11-23. It also runs the provider-protocol and
+   provider-mock suites and the plugin-sdk doctests, where every failed PR CI
+   round of 2026-12-14 to 12-20 occurred. The script skips itself when the
+   diff is narrower and, when a target directory is set, requires `target` to
    resolve to it. Its filter is the one definition of the local selection
    and lists each excluded test with the reason; CI still runs everything.
    When CI fails, read the failed job's log, fix it, and re-run only the
@@ -765,7 +767,7 @@ type each bullet names; read that type's rustdoc for the details.
   authority. ReadOnlyProviderConfigs carries the same payloads without desired
   projections. Agreed defaults come from the version-1 carina:credentials section;
   init reads bytes only and records source/ordered-declaration consent in lock 6.
-  Format 5 temporarily reads without credential records (carina#4741).
+  Provider lock formats older than 6 are rejected (carina#4741).
   ProviderConfigDeclaration keeps schemas and agreed default descriptions together
   across context copies.
   Resolver/CLI alone hold concrete consent witnesses. The resolver's sole declared

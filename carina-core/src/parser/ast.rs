@@ -2034,6 +2034,7 @@ impl DeferredForExpansionError {
             | crate::resolver::ResolutionError::ProviderFunction(_)
             | crate::resolver::ResolutionError::CollectionPayload(_)
             | crate::resolver::ResolutionError::MissingUpstreamExport { .. }
+            | crate::resolver::ResolutionError::MissingManagedAttribute { .. }
             | crate::resolver::ResolutionError::DeferredForExpansion(_)
             | crate::resolver::ResolutionError::Context { .. }
             | crate::resolver::ResolutionError::AdmissionConstraints(_)) => Self::Evaluation {
@@ -10374,12 +10375,12 @@ pub(crate) fn resolve_loop_directive_value<B: BindingAddress>(
     let bindings = crate::binding_index::ResolvedBindings::default();
     match context {
         crate::resolver::RuntimeContext::Session(type_checks) => {
-            crate::resolver::resolve_ref_value(&expression, &bindings, type_checks)
+            crate::resolver::resolve_deferred_ref_value(&expression, &bindings, type_checks)
         }
         // A syntax preview cannot evaluate annotated calls. The real expansion
         // borrows its run session and checks them before returning children.
         crate::resolver::RuntimeContext::Projection(context) => {
-            crate::resolver::project_ref_value_status(&expression, &bindings, context).map(
+            crate::resolver::project_deferred_ref_value_status(&expression, &bindings, context).map(
                 |value| match value {
                     crate::resolver::ValueResolution::Present(value)
                     | crate::resolver::ValueResolution::Unknown(value) => value,

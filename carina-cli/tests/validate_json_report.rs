@@ -1183,10 +1183,13 @@ fn validate_reports_unsupported_lock_versions_in_human_and_json() {
     let fixture = tempfile::tempdir().unwrap();
     std::fs::write(fixture.path().join("providers.crn"), "provider mock {}\n").unwrap();
     let init = carina_core::hint::ProjectCommand::new("init", fixture.path()).to_string();
-    for version in 1..5 {
+    for (version, providers) in (1..=5)
+        .map(|version| (version, ""))
+        .chain([(5, "[[provider]]\nname = 'widget'\nsource = 'file://widget.wasm'\nmode = 'file'\nsha256 = 'abc'\n")])
+    {
         std::fs::write(
             fixture.path().join("carina-providers.lock"),
-            format!("version = {version}\n"),
+            format!("version = {version}\n{providers}"),
         )
         .unwrap();
         let human = validate(fixture.path(), false);
@@ -1194,14 +1197,27 @@ fn validate_reports_unsupported_lock_versions_in_human_and_json() {
         let stderr = String::from_utf8(human.stderr).unwrap();
         let json = report(&validate(fixture.path(), true), 1, 0);
         let message = json["errors"][0]["message"].as_str().unwrap();
-        for expected in [
+        let mut expected = vec![
             format!("uses format version {version}"),
-            "reads versions 5 and 6".into(),
-            "Carina v0.15.0".into(),
-            format!("run `{init}` with v0.15.0"),
-            "`providers repin-discovery` or `providers repin-identity`".into(),
-            format!("then `{init}` again"),
-        ] {
+            "reads only version 6".into(),
+            "Carina v0.21.0".into(),
+        ];
+        if version < 5 {
+            expected.extend([
+                "Carina v0.15.0".into(),
+                format!("run `{init}` with v0.15.0"),
+                "`providers repin-discovery` or `providers repin-identity`".into(),
+                format!("then `{init}` again"),
+                format!("then run `{init}` with Carina v0.21.0 to rewrite the lock as format 6"),
+                "this Carina no longer reads format 5".into(),
+            ]);
+        } else {
+            expected.extend([
+                "the last release that reads format 5".into(),
+                format!("Run `{init}` with Carina v0.21.0 to rewrite it as format 6, then upgrade. If the project declares no provider to install, v0.21.0 leaves the file unchanged; delete the lock file instead, and `{init}` writes a new one once the project declares a provider to install."),
+            ]);
+        }
+        for expected in expected {
             assert!(stderr.contains(&expected), "{stderr}");
             assert!(message.contains(&expected), "{json}");
         }

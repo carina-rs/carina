@@ -32,20 +32,20 @@ impl ProviderFactory for ProviderConfigCaptureFactory {
     fn create_provider(
         &self,
         config: &carina_core::provider::ProviderSession,
-    ) -> BoxFuture<
-        '_,
-        carina_core::provider::ProviderResult<Box<dyn carina_core::provider::Provider>>,
-    > {
+    ) -> BoxFuture<'_, carina_core::provider::ProviderResult<carina_core::provider::UnboundProvider>>
+    {
         *self.received_role_arn.lock().unwrap() =
             config.configuration().attributes().get("role_arn").cloned();
         Box::pin(async {
-            Ok(Box::new(
+            Ok(carina_core::provider::UnboundProvider::new(Box::new(
                 carina_provider_mock::ConfiguredBuiltinMock::new(
                     carina_provider_mock::MockBehavior::default(),
                     carina_provider_mock::MockScope::memory(),
                 )
-                .create_provider(),
-            ) as Box<dyn carina_core::provider::Provider>)
+                .create_provider()
+                .into_inner_for_test(),
+            )
+                as Box<dyn carina_core::provider::Provider>))
         })
     }
 
