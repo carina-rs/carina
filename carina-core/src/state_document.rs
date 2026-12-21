@@ -238,7 +238,42 @@ pub enum CurrentInstance {
 impl CurrentInstance {
     /// Rebind the current payload and return the address it actually owns.
     /// An in-flight create retains its issuing provider instance.
-    pub fn rebind_for_move(&mut self, to: &ResolvedResourceId) -> ResolvedResourceId {
+    /// The destination must come from a validated move edge.
+    ///
+    /// ```compile_fail,E0308
+    /// use carina_core::{resource::ResolvedResourceId, state_document::CurrentInstance};
+    /// fn bypass(mut current: CurrentInstance, other: &ResolvedResourceId) {
+    ///     current.rebind_for_move(other);
+    /// }
+    /// ```
+    pub fn rebind_for_move(
+        &mut self,
+        authority: &crate::effect::MoveAuthority<'_>,
+    ) -> ResolvedResourceId {
+        self.rebind_to(&ResolvedResourceId::new(authority.to().clone()))
+    }
+
+    /// Normalize a create record's own map-key address without accepting a
+    /// replacement address or changing its issuing provider instance.
+    pub fn canonicalize_address(&mut self) {
+        let id = match self {
+            Self::CreateInFlight { pending } => pending.id(),
+            Self::CreateOutcomeUnknown { unknown } => unknown.id(),
+            Self::None | Self::Applied { .. } | Self::MissingIdentifier { .. } => return,
+        };
+        let id = ResolvedResourceId::new(id.clone());
+        let identity = ResourceIdentity::new(crate::utils::canonicalize_map_key_address(
+            id.identity().as_str(),
+        ));
+        self.rebind_to(&ResolvedResourceId::with_provider_identity(
+            id.provider.clone(),
+            id.resource_type.clone(),
+            identity,
+            id.provider_instance.clone(),
+        ));
+    }
+
+    fn rebind_to(&mut self, to: &ResolvedResourceId) -> ResolvedResourceId {
         match self {
             Self::CreateInFlight { pending } => {
                 *pending = pending

@@ -149,7 +149,7 @@ fn moved_create_orphan_state(kind: &str) -> (StateFile, ResolvedResourceId, Curr
             "secrets": {}
         });
     }
-    let mut row: ResourceState = serde_json::from_value(serde_json::json!({
+    let row: ResourceState = serde_json::from_value(serde_json::json!({
         "resource_type": "test.Resource",
         "identity": "payload-address",
         "provider": "mock",
@@ -163,7 +163,12 @@ fn moved_create_orphan_state(kind: &str) -> (StateFile, ResolvedResourceId, Curr
         "row-address",
         Some("payload-route".to_owned()),
     );
-    row.rebind_for_move(&id);
+    let effect: carina_core::effect::Effect = carina_core::effect::Effect::Move {
+        from: row.id(),
+        to: id.clone(),
+        origin: None,
+    };
+    let row = row.moved(&effect.move_authority().unwrap());
     let decoded: ResourceState =
         serde_json::from_value(serde_json::to_value(&row).unwrap()).unwrap();
     let expected = match decoded.current() {

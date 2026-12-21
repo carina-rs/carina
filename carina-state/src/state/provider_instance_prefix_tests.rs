@@ -270,6 +270,71 @@ fn issued_names_directive_updates_preserve_row_and_record_provider_instance() {
 }
 
 #[test]
+fn complete_resource_move_deposed_shell_uses_destination_provider_instance() {
+    let source: ResourceState = serde_json::from_value(json!({
+        "provider": "mock", "resource_type": "test.resource", "identity": "source",
+        "directives": {"provider_instance": "source-route"},
+        "prefixes": {"name": "issued-"},
+        "current": {
+            "kind": "create_in_flight", "started_at": "2026-10-23T08:00:00Z",
+            "envelope": {
+                "token": "pending", "identifier": null, "write_only": {}, "secrets": {},
+                "issued_names": {"name": "issued-source"},
+            },
+        },
+        "deposed": [{
+            "key": "old-generation", "identifier": "old-id",
+            "provider_instance": "source-route", "attributes": {},
+            "dependency_bindings": [],
+        }],
+    }))
+    .unwrap();
+    let from = source.id();
+    let to = ResolvedResourceId::with_provider_identity(
+        "mock",
+        "test.resource",
+        "destination",
+        Some("destination-route".into()),
+    );
+    let source_alias = ResolvedResourceId::with_provider_identity(
+        "mock",
+        "test.resource",
+        "destination",
+        Some("source-route".into()),
+    );
+    let effect: carina_core::effect::Effect = carina_core::effect::Effect::Move {
+        from: from.clone(),
+        to: to.clone(),
+        origin: None,
+    };
+    let mut state = StateFile::new();
+    state.upsert_resource(source.clone()).unwrap();
+    assert!(state.find_resource_for_id(to.as_inner()).is_none());
+
+    state
+        .complete_resource_move(effect.move_authority().unwrap())
+        .unwrap();
+
+    let shell = state
+        .find_resource_for_id(to.as_inner())
+        .expect("deposed-only shell must use the full destination ID, including provider instance");
+    assert_eq!(shell.id(), to);
+    assert!(matches!(shell.current(), CurrentInstance::None));
+    assert_eq!(
+        serde_json::to_value(&shell.deposed).unwrap(),
+        serde_json::to_value(&source.deposed).unwrap(),
+    );
+    assert_eq!(shell.prefixes(), source.prefixes());
+    assert!(state.find_resource_for_id(from.as_inner()).is_none());
+    assert!(
+        state
+            .find_resource_for_id(source_alias.as_inner())
+            .is_none()
+    );
+    assert_eq!(state.resources().len(), 1);
+}
+
+#[test]
 fn issued_names_canonicalization_and_moves_keep_record_with_its_row() {
     for kind in ["create_in_flight", "create_outcome_unknown"] {
         let mut current = json!({"kind": kind, "started_at": "2026-10-23T08:00:00Z"});
@@ -293,6 +358,17 @@ fn issued_names_canonicalization_and_moves_keep_record_with_its_row() {
             "test.resource",
             "renamed",
             Some("second".into()),
+        );
+        let mut bound = row.clone();
+        bound.bind_to_id(&ResolvedResourceId::with_provider_identity(
+            "mock",
+            "test.resource",
+            "unrelated",
+            Some("unrelated-route".into()),
+        ));
+        assert_eq!(
+            serde_json::to_value(&bound).unwrap(),
+            serde_json::to_value(row).unwrap(),
         );
         let effect: carina_core::effect::Effect = carina_core::effect::Effect::Move {
             from: row.id(),

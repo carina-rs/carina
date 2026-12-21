@@ -1663,7 +1663,8 @@ impl StateFile {
                 identity,
                 id.provider_instance,
             );
-            r.rebind_for_move(&ResolvedResourceId::new(id));
+            r.current.canonicalize_address();
+            r.bind_to_id(&ResolvedResourceId::new(id));
             if let Some(binding) = r.binding.take() {
                 r.binding = Some(canonicalize_binding(binding)?);
             }
@@ -1773,10 +1774,14 @@ impl StateFile {
                 .find_resource(&to.provider, &to.resource_type, to_identity.as_str())
                 .cloned()
                 .unwrap_or_else(|| {
-                    let mut shell = source.clone();
-                    shell.rebind_for_move(&ResolvedResourceId::new(to.clone()));
-                    shell.current = CurrentInstance::None;
-                    shell.deposed.clear();
+                    let mut shell = ResourceState::for_id(&ResolvedResourceId::new(to.clone()));
+                    shell.protected = source.protected;
+                    shell.update_directives(source.directives.clone());
+                    shell.prefixes = source.prefixes.clone();
+                    shell.name_overrides = source.name_overrides.clone();
+                    shell.stored_explicit = source.stored_explicit.clone();
+                    shell.binding = source.binding.clone();
+                    shell.dependency_bindings = source.dependency_bindings.clone();
                     shell
                 });
             merge_deposed_generations(&mut destination, source.deposed.clone())
@@ -2315,10 +2320,20 @@ impl ResourceState {
         self.directives = directives;
     }
 
-    /// Rebind a complete row and its protected create record together.
-    /// In-flight records retain their issuing provider instance.
-    fn rebind_for_move(&mut self, to: &ResolvedResourceId) {
-        let id = self.current.rebind_for_move(to);
+    /// Bind row metadata without re-addressing a protected create record.
+    /// Create records always supply their own complete address.
+    fn bind_to_id(&mut self, to: &ResolvedResourceId) {
+        let id = match &self.current {
+            CurrentInstance::CreateInFlight { pending } => {
+                ResolvedResourceId::new(pending.id().clone())
+            }
+            CurrentInstance::CreateOutcomeUnknown { unknown } => {
+                ResolvedResourceId::new(unknown.id().clone())
+            }
+            CurrentInstance::None
+            | CurrentInstance::Applied { .. }
+            | CurrentInstance::MissingIdentifier { .. } => to.clone(),
+        };
         self.provider = id.provider.clone();
         self.resource_type = id.resource_type.clone();
         self.identity = id.identity().clone();
@@ -2328,11 +2343,11 @@ impl ResourceState {
     /// Construct an empty row at a complete, resolved address.
     pub fn for_id(id: &ResolvedResourceId) -> Self {
         let mut row = Self::new(&id.resource_type, id.identity().clone(), &id.provider);
-        row.rebind_for_move(id);
+        row.bind_to_id(id);
         row
     }
 
-    /// Route a fixture through the same row-and-record rebind path as moves.
+    /// Route fixture metadata without re-addressing a protected create record.
     #[cfg(any(test, feature = "test-utils"))]
     #[doc(hidden)]
     pub fn with_provider_instance_for_test(mut self, provider_instance: Option<String>) -> Self {
@@ -2342,13 +2357,14 @@ impl ResourceState {
             self.identity.clone(),
             provider_instance,
         );
-        self.rebind_for_move(&id);
+        self.bind_to_id(&id);
         self
     }
 
     /// Move this row through the same authority used by current-state projection.
     pub fn moved(mut self, authority: &MoveAuthority<'_>) -> Self {
-        self.rebind_for_move(&ResolvedResourceId::new(authority.to().clone()));
+        let id = self.current.rebind_for_move(authority);
+        self.bind_to_id(&id);
         self
     }
 
@@ -3032,7 +3048,7 @@ impl ResourceState {
             self.protected = existing.protected;
             self.name_overrides = existing.name_overrides.clone();
         }
-        self.rebind_for_move(&resource.resolved_id());
+        self.bind_to_id(&resource.resolved_id());
         self.update_directives(PersistedDirectives::desired_for(resource));
         self.prefixes = resource.prefixes.clone();
         let prior_stored_attributes = existing.map(|existing| {
@@ -3301,7 +3317,7 @@ impl ResourceState {
                     row.current = CurrentInstance::CreateInFlight {
                         pending: pending.clone(),
                     };
-                    row.rebind_for_move(&id);
+                    row.bind_to_id(&id);
                     row.prefixes = pending.prefixes().clone();
                     // A persisted continuation has no fresh provider
                     // attributes with which to reconcile completed versus
@@ -3361,7 +3377,7 @@ impl ResourceState {
             authoring_basis,
             comparison,
         );
-        row.rebind_for_move(&id);
+        row.bind_to_id(&id);
         row.prefixes = pending.prefixes().clone();
         Ok(row)
     }
@@ -3397,7 +3413,7 @@ impl ResourceState {
         row.current = CurrentInstance::CreateOutcomeUnknown {
             unknown: unknown.clone(),
         };
-        row.rebind_for_move(&id);
+        row.bind_to_id(&id);
         row.populate_desired_metadata(
             resource,
             existing,
@@ -3406,7 +3422,7 @@ impl ResourceState {
             DesiredAuthoringBasis::DesiredRead,
             comparison,
         );
-        row.rebind_for_move(&id);
+        row.bind_to_id(&id);
         row.prefixes = unknown.prefixes().clone();
         row
     }

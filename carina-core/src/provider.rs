@@ -3135,6 +3135,25 @@ fn validate_utc_rfc3339(value: &str) -> Result<(), InvalidTimestamp> {
 ///     let _second_authority = pending.clone();
 /// }
 /// ```
+///
+/// Callers cannot construct or re-address pending authority with an arbitrary ID.
+///
+/// ```compile_fail,E0624
+/// use carina_core::{
+///     provider::{CreateProgress, PendingCreate, PendingToken, Sent, Timestamp},
+///     resource::ResourceId,
+/// };
+/// fn forge(id: ResourceId, token: PendingToken, progress: CreateProgress, sent: Sent, started_at: Timestamp) {
+///     let _ = PendingCreate::new(id, token, progress, sent, 0, started_at);
+/// }
+/// ```
+///
+/// ```compile_fail,E0599
+/// use carina_core::{provider::PendingCreate, resource::ResolvedResourceId};
+/// fn readdress(mut pending: PendingCreate, other: &ResolvedResourceId) {
+///     pending.rebind_for_move(other);
+/// }
+/// ```
 #[derive(Debug, PartialEq, Eq)]
 pub struct PendingCreate {
     id: ResourceId,
@@ -3962,8 +3981,8 @@ pub enum InFlightPersistence<'a, W = PreparedCreateWriteback> {
 
 /// A create continuation bound to the exact resource route it was issued for.
 ///
-/// State loaders decode the complete row. The legacy orphan projection can
-/// rebind a current payload to a caller-supplied row address (carina#4519).
+/// State loaders decode the complete row. Rebinding is restricted to core's
+/// checked move seams.
 ///
 /// ```compile_fail
 /// use carina_core::provider::{InFlightCreate, PendingEnvelope, Timestamp};
@@ -4356,7 +4375,7 @@ impl<W> InFlightCreate<W> {
     /// is therefore preserved by construction while the persisted address is
     /// changed.
     ///
-    /// ```compile_fail
+    /// ```compile_fail,E0624
     /// use carina_core::provider::InFlightCreate;
     /// use carina_core::parser::StateBlockAddress;
     /// fn bypass_route_check(pending: InFlightCreate, to: StateBlockAddress) {
@@ -4528,6 +4547,26 @@ impl Drop for PendingCallEgress {
 /// ```compile_fail,E0603
 /// use carina_core::provider::StateRowUnknownCreateOutcome;
 /// let _: StateRowUnknownCreateOutcome = serde_json::from_str("{}").unwrap();
+/// ```
+///
+/// Neither construction nor rebinding accepts an arbitrary ID outside core.
+///
+/// ```compile_fail,E0624
+/// use std::collections::BTreeMap;
+/// use carina_core::{
+///     provider::{IssuedNames, Timestamp, UnknownCreateOutcome},
+///     resource::ResourceId,
+/// };
+/// fn forge(id: ResourceId, started_at: Timestamp, issued_names: IssuedNames) {
+///     let _ = UnknownCreateOutcome::new(id, started_at, issued_names, BTreeMap::new());
+/// }
+/// ```
+///
+/// ```compile_fail,E0624
+/// use carina_core::{provider::UnknownCreateOutcome, resource::ResourceId};
+/// fn readdress(mut unknown: UnknownCreateOutcome, other: ResourceId) {
+///     unknown.rebind_for_move(other);
+/// }
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnknownCreateOutcome {
