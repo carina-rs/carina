@@ -15,7 +15,7 @@ By default, state is stored locally as `carina.state.json`. Use `backend local {
 
 ### State format upgrades
 
-Carina's full-state commands write state format v22 and convert v21 on read. State at v20 or older must be
+Carina's full-state commands write state format v23 and upgrade v21 and v22 on read. State at v20 or older must be
 rewritten once with carina v0.15.0: run `carina apply` or `carina state refresh`
 with that release, then retry with the current binary. The state body version
 is checked before exports-version validation and resource-row decoding.
@@ -26,6 +26,15 @@ is checked before exports-version validation and resource-row decoding.
 `pending_removals` as field paths without list indices. When reading v21, each
 `whole-value` authoring node becomes `leaf` and its pending paths move to
 `pending_removals`, prefixed by the node's path.
+
+In-flight creates record the prefix-generated names sent to the provider in
+`envelope.issued_names`. A resend reuses those names when the configured prefixes
+still match. Older state without that record keeps its earlier behavior and
+generates new names on resend.
+
+Outcome-unknown creates retain the same sent names in `issued_names`, including
+when the provider call was cancelled. The recovery hint includes those names
+and redacts secret values. Older rows without a record keep the earlier hint.
 
 Current and deposed dependency metadata and persisted `depends_on` directives
 store complete managed resource IDs. Current instances distinguish applied
@@ -504,7 +513,7 @@ Use the original element values to pair old indices with new keys. When the list
 
 When the iterable is still unknown at plan time, the loop's existing children are replaced. To preserve the old addresses, keep `for (i, x) in list`. Materialize and inspect the collection, then switch to value keys and author moves when the list is known at plan time.
 
-Regenerate saved plans after upgrading. The current saved-plan format is 55; plans from earlier formats, including 54, are rejected. Recreate them with `carina plan --out`. State uses version 22 and converts v21 on read without requiring a new format 55 plan.
+Regenerate saved plans after upgrading. The current saved-plan format is 55; plans from earlier formats, including 54, are rejected. Recreate them with `carina plan --out`. State uses version 23 and upgrades v21 and v22 on read without requiring a new format 55 plan.
 
 ## Removing resources from state
 

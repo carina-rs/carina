@@ -83,6 +83,8 @@ use carina_core::effect::{AddressedMoves, ResolvedExplicitMove, ResolvedMovePair
 use carina_core::paths::ResolvedPath;
 use carina_core::provider::{MetadataComparisonResolver, ResourceComparisonResolver};
 use carina_core::resource::PersistedDirectives;
+#[cfg(test)]
+use carina_core::state_document::CurrentInstance;
 use carina_core::validation::admission::configuration::provider::{
     construction as prepare_provider_construction, empty_construction,
 };
@@ -132,7 +134,7 @@ use carina_core::executor::{
 };
 use carina_core::hint::ProjectCommand;
 use carina_core::identifier::{
-    self, AnonymousIdBindingStateInfo, AnonymousIdStateInfo, PrefixStateInfo, StateBlockClaims,
+    self, AnonymousIdBindingStateInfo, AnonymousIdStateInfo, StateBlockClaims,
 };
 use carina_core::module_resolver;
 use carina_core::name_override::{NameOverride, NameOverrideSource};
@@ -152,13 +154,13 @@ use carina_core::provider::{
 };
 use carina_core::provider_source::ProviderSource;
 use carina_core::resolved_graph::DataSourceReadGraphMetadata;
-#[cfg(test)]
-use carina_core::resource::DeferredValue;
 use carina_core::resource::{
-    AbsoluteBindingAddress, BindingAddress, ConcreteValue, Current, DataSource, LiveComposition,
-    ModuleSource, NoPlaceholder, ParserPlaceholder, PartialReadMarker, PlaceholderKind,
-    ResolvedResource, ResolvedResourceId, Resource, ResourceId, SnapshotState as State, Value,
+    AbsoluteBindingAddress, BindingAddress, Current, DataSource, LiveComposition, ModuleSource,
+    NoPlaceholder, ParserPlaceholder, PartialReadMarker, PlaceholderKind, ResolvedResource,
+    ResolvedResourceId, Resource, ResourceId, SnapshotState as State, Value,
 };
+#[cfg(test)]
+use carina_core::resource::{ConcreteValue, DeferredValue};
 #[cfg(any(test, feature = "test-utils"))]
 use carina_core::schema::ValidatedResourceSchema;
 use carina_core::schema::{
@@ -168,9 +170,11 @@ use carina_core::schema::{
 use carina_core::shutdown::{ShutdownPhase, ShutdownToken};
 use carina_core::validation;
 use carina_provider_mock::{BUILTIN_PROVIDER_NAME, ConfiguredBuiltinMock};
+#[cfg(test)]
+use carina_state::ResourceState;
 use carina_state::{
     LoadedOrphans, PreparedRows, RefreshRows, RefreshTarget, RefreshableCurrent, RefreshableOrphan,
-    RefreshableOrphans, ResolvedRemovedClaims, ResourceState, StateFile,
+    RefreshableOrphans, ResolvedRemovedClaims, StateFile,
 };
 
 #[cfg(test)]
@@ -2915,7 +2919,7 @@ impl<E> ValidatedConfig<CanonicalResourcePair<E>> {
     pub(crate) fn reconcile_identities_with_state(
         &mut self,
         state_file: &Option<StateFile>,
-    ) -> StateBlockResolution
+    ) -> Result<StateBlockResolution, AppError>
     where
         E: carina_core::parser::ExportParamLike<NoPlaceholder, AbsoluteBindingAddress>,
     {
@@ -2943,11 +2947,11 @@ fn reconcile_canonical_identities<E>(
     ctx: &WiringContext,
     resources: &mut CanonicalResourcePair<E>,
     state_file: &Option<StateFile>,
-) -> StateBlockResolution
+) -> Result<StateBlockResolution, AppError>
 where
     E: carina_core::parser::ExportParamLike<NoPlaceholder, AbsoluteBindingAddress>,
 {
-    reconcile_canonical_prefixed_names(resources, state_file);
+    reconcile_canonical_prefixed_names(resources, state_file)?;
     let parsed = resources.parsed();
     let state_blocks = resolve_state_blocks(
         &parsed.state_blocks,
@@ -2961,13 +2965,13 @@ where
                 state
                     .resources_by_type(provider, resource_type)
                     .into_iter()
-                    .map(|resource| resource.identity.to_string())
+                    .map(|resource| resource.identity().to_string())
                     .collect()
             },
             &state_blocks.claims,
         );
     }
-    state_blocks
+    Ok(state_blocks)
 }
 
 impl ValidatedConfig<ExpandedInferredFile> {
@@ -2983,7 +2987,7 @@ impl ValidatedConfig<ExpandedInferredFile> {
     pub(crate) fn reconcile_for_destroy(
         &mut self,
         state_file: &Option<StateFile>,
-    ) -> StateBlockResolution {
+    ) -> Result<StateBlockResolution, AppError> {
         self.reconcile_evaluated_identities(state_file, true)
     }
 
@@ -2993,7 +2997,7 @@ impl ValidatedConfig<ExpandedInferredFile> {
     pub(crate) fn reconcile_for_state_refresh(
         &mut self,
         state_file: &Option<StateFile>,
-    ) -> StateBlockResolution {
+    ) -> Result<StateBlockResolution, AppError> {
         self.reconcile_evaluated_identities(state_file, false)
     }
 
@@ -3001,13 +3005,13 @@ impl ValidatedConfig<ExpandedInferredFile> {
         &mut self,
         state_file: &Option<StateFile>,
         reconcile_modules: bool,
-    ) -> StateBlockResolution {
+    ) -> Result<StateBlockResolution, AppError> {
         let Self {
             wiring, resources, ..
         } = self;
         let ctx = wiring.context();
         let resources = &mut resources.inner;
-        reconcile_prefixed_names(&mut resources.resources, state_file);
+        reconcile_prefixed_names(&mut resources.resources, state_file)?;
         let state_blocks = resolve_state_blocks(
             &resources.state_blocks,
             state_file,
@@ -3021,13 +3025,13 @@ impl ValidatedConfig<ExpandedInferredFile> {
                     state
                         .resources_by_type(provider, resource_type)
                         .into_iter()
-                        .map(|resource| resource.identity.to_string())
+                        .map(|resource| resource.identity().to_string())
                         .collect()
                 },
                 &state_blocks.claims,
             );
         }
-        state_blocks
+        Ok(state_blocks)
     }
 }
 
@@ -4181,162 +4185,68 @@ pub fn resolve_attr_prefixes_with_ctx<
         .collect()
 }
 
-pub fn reconcile_prefixed_names(resources: &mut [Resource], state_file: &Option<StateFile>) {
-    let state_file = match state_file {
-        Some(sf) => sf,
-        None => return,
-    };
-
-    identifier::reconcile_prefixed_names(resources, &|provider, resource_type, name| {
-        let persisted = state_file.find_resource(provider, resource_type, name)?;
-        prefix_state_info(persisted, None)
-    });
+pub fn reconcile_prefixed_names(
+    resources: &mut [Resource],
+    state_file: &Option<StateFile>,
+) -> Result<(), AppError> {
+    if let Some(state) = state_file {
+        let prefixes = state
+            .prefix_reconciliation(resources.iter(), std::iter::empty())
+            .map_err(AppError::PrefixReconciliation)?;
+        identifier::reconcile_prefixed_names(resources, &prefixes);
+    }
+    Ok(())
 }
 
 pub(crate) fn reconcile_canonical_prefixed_names<E>(
     resources: &mut CanonicalResourcePair<E>,
     state_file: &Option<StateFile>,
-) {
-    let Some(state_file) = state_file else {
-        return;
-    };
-
-    resources.reconcile_prefixed_names(&|provider, resource_type, name| {
-        let persisted = state_file.find_resource(provider, resource_type, name)?;
-        prefix_state_info(persisted, None)
-    });
-}
-
-/// Build the one prefix-reconciliation view used before and after refresh.
-///
-/// `current == None` means no refresh has run yet, so both persisted values
-/// and its pending re-read marker are authoritative. Once a refreshed state
-/// is supplied, its concrete strings and marker take precedence; persisted
-/// concrete strings remain only as the read-omission/out-of-band-deletion
-/// fallback, and a persisted marker is deliberately ignored.
-fn prefix_state_info(
-    persisted: &ResourceState,
-    current: Option<&State>,
-) -> Option<PrefixStateInfo> {
-    let persisted_attributes = persisted.persisted_attributes()?;
-    let persisted_values = persisted_attributes.plain_string_values();
-    let mut attribute_values = BTreeMap::new();
-
-    if let Some(current) = current {
-        attribute_values.extend(current.attributes.iter().filter_map(|(name, value)| {
-            let Value::Concrete(ConcreteValue::String(value)) = value else {
-                return None;
-            };
-            Some((
-                name.clone(),
-                identifier::PrefixStateValue::Known(value.expose_plaintext().to_string()),
-            ))
-        }));
-        if let Some(marker) = current.partial_read.as_ref() {
-            for attribute in marker.missing_attributes() {
-                attribute_values
-                    .entry(attribute.clone())
-                    .or_insert_with(|| {
-                        identifier::PrefixStateValue::PendingReRead(marker.pending().clone())
-                    });
-            }
-        }
-        for (name, value) in persisted_values {
-            attribute_values
-                .entry(name)
-                .or_insert(identifier::PrefixStateValue::Known(value));
-        }
-    } else {
-        attribute_values.extend(
-            persisted_values
-                .into_iter()
-                .map(|(name, value)| (name, identifier::PrefixStateValue::Known(value))),
-        );
-        if let Some(marker) = persisted.partial_read() {
-            for attribute in marker.missing_attributes() {
-                attribute_values
-                    .entry(attribute.clone())
-                    .or_insert_with(|| {
-                        identifier::PrefixStateValue::PendingReRead(marker.pending().clone())
-                    });
-            }
-        }
+) -> Result<(), AppError> {
+    if let Some(state) = state_file {
+        let prefixes = state
+            .prefix_reconciliation(&resources.parsed().resources, std::iter::empty())
+            .map_err(AppError::PrefixReconciliation)?;
+        resources.reconcile_prefixed_names(&prefixes);
     }
-
-    Some(PrefixStateInfo {
-        prefixes: persisted.prefixes.clone(),
-        attribute_values,
-    })
+    Ok(())
 }
 
-type PrefixStateKey = (String, String, String);
-
-fn prefix_state_key(provider: &str, resource_type: &str, identity: &str) -> PrefixStateKey {
-    (
-        provider.to_string(),
-        resource_type.to_string(),
-        identity.to_string(),
-    )
-}
-
-/// Prefix inputs proven to have been computed after managed refresh/hydration.
-/// The private variants distinguish a legitimate no-state-file path from a
-/// computed map and prevent an empty "not computed" map from reaching
-/// canonical deferred-for expansion.
+/// Prefix inputs computed after managed refresh/hydration, including the
+/// legitimate path without a state file.
 #[derive(Clone)]
 enum RefreshedPrefixStateInfo {
     NoStateFile,
-    Computed(HashMap<PrefixStateKey, PrefixStateInfo>),
+    Computed(carina_core::identifier::PrefixReconciliation),
 }
 
-impl RefreshedPrefixStateInfo {
-    fn get(&self, key: &PrefixStateKey) -> Option<&PrefixStateInfo> {
-        match self {
-            Self::NoStateFile => None,
-            Self::Computed(values) => values.get(key),
-        }
-    }
-}
-
-/// Build prefix reconciliation inputs from the hydrated current snapshot.
-/// Refreshed values and markers take precedence, while a persisted generated
-/// value remains a fallback for keeping the desired name stable. This never
-/// writes the fallback into provider-read current state, so an omitted
-/// attribute remains observable as drift.
+/// Keep row selection and snapshot overlays on the complete provider route.
 fn refreshed_prefix_state_info(
     resources: &[Resource],
     state_file: &Option<StateFile>,
     managed_current: &HashMap<ResourceId, Current>,
-) -> RefreshedPrefixStateInfo {
+) -> Result<RefreshedPrefixStateInfo, AppError> {
     let Some(state_file) = state_file.as_ref() else {
-        return RefreshedPrefixStateInfo::NoStateFile;
+        return Ok(RefreshedPrefixStateInfo::NoStateFile);
     };
-    RefreshedPrefixStateInfo::Computed(
-        resources
-            .iter()
-            .filter(|resource| !resource.prefixes.is_empty())
-            .filter_map(|resource| {
-                let identity = resource.id.identity_str()?;
-                let persisted = state_file.find_resource(
-                    &resource.id.provider,
-                    &resource.id.resource_type,
-                    identity,
-                )?;
-                let current_state = match managed_current.get(&resource.id)? {
-                    Current::Absent(state) => state.state(),
-                    Current::Present(present) => present.state(),
-                    Current::CreateInFlight(_pending) => return None,
-                    Current::CreateOutcomeUnknown(_unknown) => return None,
-                    Current::MissingIdentifier(state) => state.state(),
-                };
-                let state_info = prefix_state_info(persisted, Some(current_state))?;
-                Some((
-                    prefix_state_key(&resource.id.provider, &resource.id.resource_type, identity),
-                    state_info,
-                ))
-            })
-            .collect(),
-    )
+    let current_by_id: HashMap<_, _> = managed_current
+        .values()
+        .map(|current| (current.id(), current))
+        .collect();
+    let resources = resources.iter().filter(|resource| {
+        current_by_id
+            .get(&resource.id)
+            .is_some_and(|current| !matches!(current, Current::CreateOutcomeUnknown(_)))
+    });
+    let current = current_by_id.values().filter_map(|current| match current {
+        Current::Absent(state) => Some(state.state()),
+        Current::MissingIdentifier(state) => Some(state.state()),
+        Current::Present(present) => Some(present.state()),
+        Current::CreateInFlight(_) | Current::CreateOutcomeUnknown(_) => None,
+    });
+    state_file
+        .prefix_reconciliation(resources, current)
+        .map(RefreshedPrefixStateInfo::Computed)
+        .map_err(AppError::PrefixReconciliation)
 }
 
 /// Persisted rows indexed at their effective addresses after every move that
@@ -4391,10 +4301,7 @@ impl AnonymousReconciliationStateView {
             .map(|(from, to)| (from.as_inner().clone(), to.clone()))
             .collect::<HashMap<_, _>>();
         for state_resource in state_file.resources() {
-            let state_row_id = resolved_state_row_id(
-                state_resource,
-                state_resource.directives.provider_instance.clone(),
-            );
+            let state_row_id = state_resource.id();
             let projected_target = moved_targets.get(state_row_id.as_inner());
             // Match the legacy-row distinction used by state cleanup: an
             // identifier-bearing or in-flight row remains managed even if a
@@ -6286,12 +6193,12 @@ impl<'state> ProjectedStateRead<'state> {
             .resources()
             .iter()
             .map(|row| {
-                let source = resolved_state_row_id(row, row.directives.provider_instance.clone());
+                let source = row.id();
                 let id = self
                     .target_by_source
                     .get(source.as_inner())
                     .map_or_else(|| source.into_inner(), |target| target.as_inner().clone());
-                (id, row.directives.clone())
+                (id, row.directives().clone())
             })
             .collect()
     }
@@ -6832,10 +6739,7 @@ impl<'state> DetectedDeferredForExpansionPrelude<'state> {
                 if let Some(row) =
                     state_file.find_resource_by_state_block_address(&addresses.from())
                 {
-                    explicit_origins.insert(
-                        resolved_state_row_id(row, row.directives.provider_instance.clone())
-                            .into_inner(),
-                    );
+                    explicit_origins.insert(row.id().into_inner());
                 }
             }
         }
@@ -6908,7 +6812,7 @@ impl ProjectedDeferredForExpansionPrelude<'_> {
             &prelude.sorted_resources,
             prelude.state_file,
             &managed_current,
-        );
+        )?;
         let mut print_warning = |warning: String| eprintln!("{}", warning.yellow(color_mode));
         let mut suppress_warning = |_: String| {};
         let warning_sink: &mut dyn FnMut(String) = match warning_policy {
@@ -7578,7 +7482,7 @@ pub(crate) async fn prepare_refreshed_desired(
         saved_dependencies,
     } = input;
     let mut source = source.inner;
-    let state_blocks = reconcile_canonical_identities(context, &mut source, state_file);
+    let state_blocks = reconcile_canonical_identities(context, &mut source, state_file)?;
     let configs = settle_type_checks_with_warning_policy(
         carina_core::validation::deferred_types::TypeCheckSession::run_async(
             context.provider_context(),
@@ -8081,11 +7985,11 @@ impl PreparedDeferredForExpansion {
         provider: &ProviderRouter,
         warnings: Option<&mut plan_reads::CandidateWarnings>,
     ) -> Result<(ExpandedCanonicalResources<E>, DeferredForExpansion), AppError> {
-        resources.reconcile_refreshed_prefixed_names(&|provider, resource_type, identity| {
-            self.1
-                .get(&prefix_state_key(provider, resource_type, identity))
-                .cloned()
-        });
+        let prefixes = match &self.1 {
+            RefreshedPrefixStateInfo::NoStateFile => &Default::default(),
+            RefreshedPrefixStateInfo::Computed(prefixes) => prefixes,
+        };
+        resources.reconcile_refreshed_prefixed_names(prefixes);
         let sorted_resources = resources.sorted_resources().map_err(AppError::Validation)?;
         let expansion = expand_same_config_deferred_for_target(
             &mut resources,
@@ -9348,9 +9252,9 @@ fn resolved_state_row_id(
     provider_instance: Option<String>,
 ) -> ResolvedResourceId {
     ResolvedResourceId::with_provider_identity(
-        row.provider.clone(),
-        row.resource_type.clone(),
-        row.identity.clone(),
+        row.provider().to_owned(),
+        row.resource_type().to_owned(),
+        row.identity().clone(),
         provider_instance,
     )
 }
@@ -9376,7 +9280,7 @@ fn resolve_explicit_moved_blocks(
         let resolved_from = state_file.as_ref().and_then(|state| {
             state
                 .find_resource_by_state_block_address(&from)
-                .map(|row| resolved_state_row_id(row, row.directives.provider_instance.clone()))
+                .map(|row| row.id())
         });
         let Some(resolved_from) = resolved_from else {
             let to_exists = state_file

@@ -16,7 +16,7 @@ use crate::plan::{
     CreateBeforeDestroyError, Plan, PlanError, PlanErrorKind, PreventDestroyAction,
     ReplacementGroup, SatisfiedWait,
 };
-use crate::provider::{LiftedSavedAttrs, ProviderRouter};
+use crate::provider::{LiftedSavedAttrs, ProviderRouter, UnknownCreateOutcome};
 use crate::replacement::{Dependent, Dependents, ReplacementRequest, resolve_replacement};
 use crate::resolved_graph::{ExpandedBindingIndex, ExpandedGraphResolutionError};
 #[cfg(any(test, feature = "test-utils"))]
@@ -1358,11 +1358,7 @@ fn create_plan_parts(
                 }
             }
             Current::CreateOutcomeUnknown(unknown) => {
-                add_outcome_unknown_error(
-                    &mut plan,
-                    unknown.id(),
-                    outcome_unknown_import_replacements,
-                );
+                add_outcome_unknown_error(&mut plan, unknown, outcome_unknown_import_replacements);
             }
             Current::MissingIdentifier(_unidentified) => {
                 plan.add_error(PlanError::new(
@@ -1513,11 +1509,7 @@ fn create_plan_parts(
                 continue;
             }
             Current::CreateOutcomeUnknown(unknown) => {
-                add_outcome_unknown_error(
-                    &mut plan,
-                    unknown.id(),
-                    outcome_unknown_import_replacements,
-                );
+                add_outcome_unknown_error(&mut plan, unknown, outcome_unknown_import_replacements);
                 continue;
             }
             Current::MissingIdentifier(_state) => {
@@ -2310,7 +2302,7 @@ fn promote_resource_to_pending_replace(
             ),
             Current::CreateInFlight(_pending) => return None,
             Current::CreateOutcomeUnknown(unknown) => {
-                add_outcome_unknown_error(plan, unknown.id(), outcome_unknown_import_replacements);
+                add_outcome_unknown_error(plan, unknown, outcome_unknown_import_replacements);
                 return None;
             }
             Current::MissingIdentifier(_state) => {
@@ -2404,7 +2396,7 @@ fn ensure_consumer_update(
         Current::Present(present) => (present.state().clone(), present.identifier().clone()),
         Current::CreateInFlight(_pending) => return false,
         Current::CreateOutcomeUnknown(unknown) => {
-            add_outcome_unknown_error(plan, unknown.id(), outcome_unknown_import_replacements);
+            add_outcome_unknown_error(plan, unknown, outcome_unknown_import_replacements);
             return false;
         }
         Current::MissingIdentifier(_state) => {
@@ -2427,14 +2419,14 @@ fn ensure_consumer_update(
 
 fn add_outcome_unknown_error(
     plan: &mut Plan,
-    resource: &ResourceId,
+    unknown: &UnknownCreateOutcome,
     outcome_unknown_import_replacements: &HashSet<OutcomeUnknownImportReplacement>,
 ) {
     if !outcome_unknown_import_replacements
         .iter()
-        .any(|replacement| replacement.resource_id() == resource)
+        .any(|replacement| replacement.resource_id() == unknown.id())
     {
-        plan.add_error(PlanError::create_outcome_unknown(resource.clone()));
+        plan.add_error(PlanError::create_outcome_unknown(unknown));
     }
 }
 

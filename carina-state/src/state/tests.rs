@@ -136,7 +136,7 @@ use carina_core::schema::{
 use indexmap::IndexMap;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-fn mismatched_create_orphan_state(kind: &str) -> (StateFile, ResolvedResourceId, Current) {
+fn moved_create_orphan_state(kind: &str) -> (StateFile, ResolvedResourceId, Current) {
     let mut current = serde_json::json!({
         "kind": kind,
         "started_at": "2026-10-23T08:00:00Z"
@@ -149,7 +149,7 @@ fn mismatched_create_orphan_state(kind: &str) -> (StateFile, ResolvedResourceId,
             "secrets": {}
         });
     }
-    let mut row: ResourceState = serde_json::from_value(serde_json::json!({
+    let row: ResourceState = serde_json::from_value(serde_json::json!({
         "resource_type": "test.Resource",
         "identity": "payload-address",
         "provider": "mock",
@@ -157,15 +157,18 @@ fn mismatched_create_orphan_state(kind: &str) -> (StateFile, ResolvedResourceId,
         "directives": {"provider_instance": "payload-route"}
     }))
     .unwrap();
-    // In-memory rows can retain a continuation from a different address.
-    row.identity = ResourceIdentity::try_from("row-address".to_owned()).unwrap();
-    row.directives.provider_instance = Some("row-route".to_owned());
     let id = ResolvedResourceId::with_provider_identity(
-        row.provider.clone(),
-        row.resource_type.clone(),
-        row.identity.clone(),
-        row.directives.provider_instance.clone(),
+        "mock",
+        "test.Resource",
+        "row-address",
+        Some("payload-route".to_owned()),
     );
+    let effect: carina_core::effect::Effect = carina_core::effect::Effect::Move {
+        from: row.id(),
+        to: id.clone(),
+        origin: None,
+    };
+    let row = row.moved(&effect.move_authority().unwrap());
     let decoded: ResourceState =
         serde_json::from_value(serde_json::to_value(&row).unwrap()).unwrap();
     let expected = match decoded.current() {
@@ -180,16 +183,16 @@ fn mismatched_create_orphan_state(kind: &str) -> (StateFile, ResolvedResourceId,
         CurrentInstance::CreateOutcomeUnknown { unknown } => unknown.id(),
         _ => panic!("expected in-memory create continuation"),
     };
-    assert_ne!(payload_id, id.as_inner());
+    assert_eq!(payload_id, id.as_inner());
     let mut state = StateFile::new();
     state.upsert_resource(row).unwrap();
     (state, id, expected)
 }
 
 #[test]
-fn issue_4491_cached_orphans_rebind_in_memory_create_payload_to_row_address() {
+fn issue_4491_cached_orphans_preserve_moved_create_row_address() {
     for kind in ["create_in_flight", "create_outcome_unknown"] {
-        let (state, id, expected) = mismatched_create_orphan_state(kind);
+        let (state, id, expected) = moved_create_orphan_state(kind);
         let orphans = state.build_orphans(&HashSet::new());
         let entries: Vec<_> = orphans.iter().collect();
         assert_eq!(entries.len(), 1);
@@ -199,10 +202,10 @@ fn issue_4491_cached_orphans_rebind_in_memory_create_payload_to_row_address() {
 }
 
 #[test]
-fn issue_4491_prepared_orphans_rebind_in_memory_create_payload_to_row_address() {
+fn issue_4491_prepared_orphans_preserve_moved_create_row_address() {
     use crate::{PreparedRows, ResolvedRemovedClaims};
     for kind in ["create_in_flight", "create_outcome_unknown"] {
-        let (state, id, expected) = mismatched_create_orphan_state(kind);
+        let (state, id, expected) = moved_create_orphan_state(kind);
         let prepared = PreparedRows::from_state(
             Some(&state),
             &ResolvedRemovedClaims::resolve(&[], Some(&state)),
@@ -311,7 +314,7 @@ fn destroy_refresh_projection_uses_the_stored_route_observation() {
     };
     let mut row =
         ResourceState::try_applied("test.Bucket", "stored", "mock", "persisted-id").unwrap();
-    row.directives.provider_instance = id.provider_instance.clone();
+    row = row.with_provider_instance_for_test(id.provider_instance.clone());
     let mut state = StateFile::new();
     state.upsert_resource(row).unwrap();
     let before = serde_json::to_value(&state).unwrap();
@@ -344,7 +347,7 @@ fn destroy_refresh_projection_rejects_an_observation_from_another_instance() {
 
     let mut row =
         ResourceState::try_applied("test.Bucket", "stored", "mock", "persisted-east").unwrap();
-    row.directives.provider_instance = Some("east".into());
+    row = row.with_provider_instance_for_test(Some("east".into()));
     let mut state = StateFile::new();
     state.upsert_resource(row).unwrap();
     let before = serde_json::to_value(&state).unwrap();
@@ -739,8 +742,8 @@ fn create_outcome_unknown_row_round_trips_without_identifier_or_token() {
     );
     assert_eq!(row.deposed.len(), 1);
 
-    let encoded = serde_json::to_value(&state).expect("v22 state must serialize");
-    assert_eq!(encoded["version"], serde_json::json!(22));
+    let encoded = serde_json::to_value(&state).expect("current state must serialize");
+    assert_eq!(encoded["version"], serde_json::json!(23));
     assert_eq!(
         encoded["resources"][0]["current"],
         serde_json::json!({
@@ -754,6 +757,70 @@ fn create_outcome_unknown_row_round_trips_without_identifier_or_token() {
         serde_json::to_value(&state).unwrap(),
         serde_json::to_value(&reloaded).unwrap()
     );
+}
+
+#[test]
+fn create_outcome_unknown_row_retains_recorded_issued_names() {
+    let secret_name = PersistedValue::encode_desired_value(
+        &Value::Deferred(DeferredValue::Secret(
+            carina_core::resource::SecretPayload::from_observation(Value::Concrete(
+                ConcreteValue::String("secret-prefix-issued12".into()),
+            )),
+        )),
+        None,
+    )
+    .unwrap();
+    for issued_names in [
+        serde_json::json!({}),
+        serde_json::json!({"name": "a-804a0f92"}),
+        serde_json::json!({"name": secret_name}),
+    ] {
+        let document = serde_json::json!({
+            "version": StateFile::CURRENT_VERSION,
+            "exports_version": PublishedExports::CURRENT_VERSION,
+            "serial": 1,
+            "lineage": "issued-names-unknown-create",
+            "carina_version": "test",
+            "resources": [{
+                "resource_type": "test.resource",
+                "identity": "r",
+                "provider": "mock",
+                "current": {
+                    "kind": "create_outcome_unknown",
+                    "started_at": "2026-12-20T00:00:00Z",
+                    "issued_names": issued_names
+                },
+                "prefixes": {"name": "a-"}
+            }],
+            "exports": {}
+        });
+        let state = load_state(&document.to_string()).unwrap();
+        let resource = Resource::with_provider("mock", "test.resource", "r", None);
+        let Current::CreateOutcomeUnknown(unknown) = state.build_state_for_resource(&resource.id)
+        else {
+            panic!("loaded row must retain the unknown create outcome");
+        };
+        assert!(matches!(
+            unknown.issued_names(),
+            carina_core::provider::IssuedNames::Recorded(_)
+        ));
+        let resolved = resolved(&resource);
+        let row = ResourceState::from_unknown_create_outcome(
+            crate::CreateRowResources::new([&resolved])
+                .unwrap()
+                .outcome_unknown(&unknown)
+                .unwrap(),
+            Some(&state.resources()[0]),
+            None,
+            &exact_comparison_context(),
+        );
+        let current = serde_json::to_value(row.current()).unwrap();
+        assert_eq!(current, document["resources"][0]["current"]);
+        let encoded = serde_json::to_value(&state).unwrap();
+        assert_eq!(encoded["resources"][0]["current"], current);
+        let reloaded = load_state(&encoded.to_string()).unwrap();
+        assert_eq!(serde_json::to_value(&reloaded).unwrap(), encoded);
+    }
 }
 
 #[test]
@@ -1348,7 +1415,7 @@ fn test_state_file_new() {
         serde_json::to_value(&state).unwrap()["version"],
         StateFile::CURRENT_VERSION
     );
-    assert_eq!(StateFile::CURRENT_VERSION, 22);
+    assert_eq!(StateFile::CURRENT_VERSION, 23);
     assert_eq!(state.serial, 0);
     assert!(!state.lineage.is_empty());
     assert!(state.resources.is_empty());
@@ -1382,7 +1449,7 @@ fn v21_nested_whole_values_convert_to_leaf_and_resource_rooted_pending_removals(
     document["resources"] = serde_json::json!([row]);
     let converted = load_state(&document.to_string()).expect("v21 converts on read");
     let encoded = serde_json::to_value(&converted).unwrap();
-    assert_eq!(encoded["version"], 22);
+    assert_eq!(encoded["version"], 23);
     assert_eq!(
         encoded["resources"][0]["explicit"],
         serde_json::json!({
@@ -1437,7 +1504,7 @@ fn v22_authored_fields_and_pending_removals_round_trip_independently() {
     ));
     state.upsert_resource(row.clone()).unwrap();
     let encoded = serde_json::to_value(&state).unwrap();
-    assert_eq!(encoded["version"], 22);
+    assert_eq!(encoded["version"], 23);
     assert_eq!(
         encoded["resources"][0]["pending_removals"],
         serde_json::json!([["rules", "description"]])
@@ -1472,7 +1539,7 @@ fn v22_authored_fields_and_pending_removals_round_trip_independently() {
 fn current_state_round_trip_keeps_user_and_provider_marker_strings_plain() {
     use carina_core::resource::{Resource, State as ProviderState};
 
-    assert_eq!(StateFile::CURRENT_VERSION, 22);
+    assert_eq!(StateFile::CURRENT_VERSION, 23);
     let marker = valid_legacy_marker_shaped_string("state-marker-collision");
     let plain = Value::Concrete(ConcreteValue::String(marker.clone().into()));
     let resource = Resource::with_provider("mock", "test.Resource", "main", None)
@@ -1883,7 +1950,7 @@ fn upsert_resource_drops_deposed_generation_matching_current_identifier() {
     let mut incoming = ResourceState::try_applied("ec2.Vpc", "main", "aws", "vpc-reused")
         .expect("fixture identifier is non-empty")
         .with_attribute("cidr_block", serde_json::json!("10.2.0.0/16"));
-    incoming.directives.provider_instance = Some("west".to_string());
+    incoming = incoming.with_provider_instance_for_test(Some("west".to_string()));
     state
         .upsert_resource(incoming)
         .expect("test state setup must be valid");
@@ -1924,7 +1991,7 @@ fn upsert_resource_keeps_deposed_generation_with_same_identifier_on_other_provid
     let mut incoming = ResourceState::try_applied("ec2.Vpc", "main", "aws", "vpc-reused")
         .expect("fixture identifier is non-empty")
         .with_attribute("cidr_block", serde_json::json!("10.2.0.0/16"));
-    incoming.directives.provider_instance = Some("east".to_string());
+    incoming = incoming.with_provider_instance_for_test(Some("east".to_string()));
     state
         .upsert_resource(incoming)
         .expect("test state setup must be valid");
@@ -1970,10 +2037,11 @@ fn remove_resource_clears_current_instance_and_keeps_deposed_generations() {
         .with_attribute("cidr_block", serde_json::json!("10.1.0.0/16"));
     resource.protected = true;
     resource.directives.create_before_destroy = true;
-    resource.directives.provider_instance = Some("west".to_string());
-    resource
-        .prefixes
-        .insert("name".to_string(), "main-".to_string());
+    resource = resource.with_provider_instance_for_test(Some("west".to_string()));
+    resource = resource
+        .into_writable()
+        .unwrap()
+        .with_prefixes_for_test(BTreeMap::from([("name".to_string(), "main-".to_string())]));
     resource.name_overrides.insert(
         "name".to_string(),
         NameOverride {
@@ -2037,7 +2105,7 @@ fn remove_resource_clears_current_instance_and_keeps_deposed_generations() {
         StateFile::id_for_resource_state(retained),
         ResourceId::with_provider_identity("aws", "ec2.Vpc", "main", Some("west".to_string()))
     );
-    assert!(retained.prefixes.is_empty());
+    assert!(retained.prefixes().is_empty());
     assert!(retained.name_overrides.is_empty());
     assert_eq!(
         retained.stored_explicit.authored_for_assertion(),
@@ -2084,15 +2152,19 @@ fn test_resource_state_prefixes_serialization() {
         "bucket_name".to_string(),
         serde_json::json!("my-app-abcd1234"),
     );
-    resource
-        .prefixes
-        .insert("bucket_name".to_string(), "my-app-".to_string());
+    resource = resource
+        .into_writable()
+        .unwrap()
+        .with_prefixes_for_test(BTreeMap::from([(
+            "bucket_name".to_string(),
+            "my-app-".to_string(),
+        )]));
 
     let json = serde_json::to_string_pretty(&resource).unwrap();
     let deserialized: ResourceState = serde_json::from_str(&json).unwrap();
 
     assert_eq!(
-        deserialized.prefixes.get("bucket_name"),
+        deserialized.prefixes().get("bucket_name"),
         Some(&"my-app-".to_string())
     );
 }
@@ -2449,7 +2521,10 @@ fn test_from_provider_state() {
     );
     assert!(rs.protected);
     assert!(rs.directives.force_delete);
-    assert_eq!(rs.prefixes.get("bucket_name"), Some(&"my-app-".to_string()));
+    assert_eq!(
+        rs.prefixes().get("bucket_name"),
+        Some(&"my-app-".to_string())
+    );
 }
 
 #[test]
@@ -4527,7 +4602,7 @@ fn state_block_address_lookup_ignores_provider_instance() {
 
     let mut state = StateFile::new();
     let mut resource = ResourceState::new("test.Resource", "target", "mock");
-    resource.directives.provider_instance = Some("secondary".to_string());
+    resource = resource.with_provider_instance_for_test(Some("secondary".to_string()));
     state
         .upsert_resource(resource)
         .expect("test state setup must be valid");
@@ -4551,7 +4626,7 @@ fn state_block_address_lookup_ignores_provider_instance() {
 fn directive_only_update_requires_the_exact_provider_route() {
     let mut state = StateFile::new();
     let mut resource = ResourceState::new("test.Resource", "target", "mock");
-    resource.directives.provider_instance = Some("secondary".to_string());
+    resource = resource.with_provider_instance_for_test(Some("secondary".to_string()));
     state
         .upsert_resource(resource)
         .expect("test state setup must be valid");
@@ -5294,7 +5369,10 @@ fn state_json_cannot_persist_ignore_changes_paths() {
     assert_eq!(runtime.ignore_changes.len(), 1);
 
     let mut row = ResourceState::new("test.Widget", "example", "mock");
-    row.directives = PersistedDirectives::from_resolved(&runtime, Default::default());
+    row.update_directives(PersistedDirectives::from_resolved(
+        &runtime,
+        Default::default(),
+    ));
     let encoded = serde_json::to_string(&row).expect("state row serializes");
 
     assert!(row.directives.explicitly_prevents_destroy());
@@ -5880,8 +5958,8 @@ fn v22_state_round_trips_enum_and_dollar_keys_in_current_and_deposed_attributes(
     });
 
     let state = load_state(&json.to_string()).expect("v22 attribute trees load");
-    let serialized = serde_json::to_value(&state).expect("v22 state serializes");
-    assert_eq!(serialized["version"], 22);
+    let serialized = serde_json::to_value(&state).expect("v22 state serializes as v23");
+    assert_eq!(serialized["version"], 23);
     assert_eq!(
         serialized["resources"][0]["current"]["attributes"]["tree"],
         encoded_tree
@@ -5890,7 +5968,7 @@ fn v22_state_round_trips_enum_and_dollar_keys_in_current_and_deposed_attributes(
         serialized["resources"][0]["deposed"][0]["attributes"]["tree"],
         encoded_tree
     );
-    let reloaded = load_state(&serialized.to_string()).expect("serialized v22 state reloads");
+    let reloaded = load_state(&serialized.to_string()).expect("serialized v23 state reloads");
     for state in [&state, &reloaded] {
         let row = &state.resources()[0];
         for attributes in [
@@ -5902,7 +5980,7 @@ fn v22_state_round_trips_enum_and_dollar_keys_in_current_and_deposed_attributes(
         }
     }
     assert_eq!(
-        serde_json::to_value(&reloaded).expect("reloaded v22 state serializes"),
+        serde_json::to_value(&reloaded).expect("reloaded v23 state serializes"),
         serialized
     );
 }
@@ -8790,8 +8868,10 @@ async fn dropped_key_create_rows(secret: bool, nested: bool) -> [ResourceState; 
     };
     let resource = graph.resolve_resource(transport, &schemas).unwrap();
     let in_flight = ResourceState::from_in_flight(
-        &resource,
-        &pending,
+        crate::CreateRowResources::new([&resource])
+            .unwrap()
+            .in_flight(&pending)
+            .unwrap(),
         None,
         Some(schema.as_schema()),
         None,
@@ -8905,6 +8985,121 @@ async fn create_rows_agree_on_sent_membership_after_normalizer_drops_attribute()
 }
 
 #[test]
+fn in_flight_create_records_only_prepared_sent_prefix_names() {
+    use carina_core::provider::{HostCreateFailureKind, IssuedNames, PendingToken, ProviderError};
+
+    let string = |value: &str| Value::Concrete(ConcreteValue::String(value.into()));
+    for (sent, has_prefixes, expected) in [
+        (
+            Sent::AllRequestAttributes,
+            true,
+            serde_json::json!({"name": "a-prepared12", "other_name": "b-prepared34"}),
+        ),
+        (
+            Sent::only(["name", "sibling", "ordinary"]),
+            true,
+            serde_json::json!({"name": "a-prepared12"}),
+        ),
+        (Sent::only(["sibling"]), true, serde_json::json!({})),
+        (
+            Sent::only(Vec::<String>::new()),
+            true,
+            serde_json::json!({}),
+        ),
+        (Sent::AllRequestAttributes, false, serde_json::json!({})),
+    ] {
+        let mut resource = Resource::with_provider("mock", "test.resource", "issued-names", None)
+            .with_attribute("name", string("a-prepared12"))
+            .with_attribute("other_name", string("b-prepared34"))
+            .with_attribute("ordinary", string("non-prefix-value"))
+            .with_attribute(
+                "sibling",
+                Value::Deferred(DeferredValue::Secret(
+                    carina_core::resource::SecretPayload::from_observation(string(
+                        "secret sibling",
+                    )),
+                )),
+            );
+        if has_prefixes {
+            resource.prefixes = BTreeMap::from([
+                ("name".into(), "a-".into()),
+                ("other_name".into(), "b-".into()),
+            ]);
+        }
+        let prepared_prefixes = resource.prefixes.clone();
+        let prepared = prepared_write::create_permit(&resource);
+        let provider = create_fixture_provider("mock", move |attempt| {
+            Box::pin(std::future::ready(Err(attempt
+                .pending(PendingToken::new("issued-names-token"), sent.clone(), 1)
+                .preserve(ProviderError::internal("create remains in flight")))))
+        });
+        let boundary = crate::provider_text_fixtures::boundary(Box::new(provider));
+        let (create, _cancellation) = carina_core::executor::dispatch_create(&boundary, prepared);
+        let Err(failure) = ready_for_test(create) else {
+            panic!("fixture create must remain in flight");
+        };
+        let HostCreateFailureKind::InFlight { pending, .. } = failure.into_kind() else {
+            panic!("fixture must retain a fresh create continuation");
+        };
+
+        let mut unpersisted = ResourceState::new("test.resource", "issued-names", "mock");
+        unpersisted.current = CurrentInstance::CreateInFlight {
+            pending: pending.clone(),
+        };
+        let mut selector = Resource::from_id(unpersisted.id().into_inner());
+        selector.prefixes.insert("name".into(), "select-".into());
+        let projected = StateFile::from_unchecked_resources_for_test(vec![unpersisted]);
+        let error = match projected.prefix_reconciliation([&selector], std::iter::empty()) {
+            Ok(_) => panic!("a fresh continuation cannot be projected before writeback"),
+            Err(error) => error,
+        };
+        assert_eq!(error.resource_id.as_ref(), &selector.id);
+        assert!(matches!(
+            error.source,
+            ResourceStateEncodingError::StateRowProjection(_)
+        ));
+
+        // The row's current desired values cannot replace what the prepared
+        // request actually sent.
+        resource.set_attr("name", string("a-not-sent"));
+        resource.set_attr("other_name", string("b-not-sent"));
+        for prefixes in [
+            resource.prefixes.clone(),
+            BTreeMap::new(),
+            BTreeMap::from([
+                ("ordinary".into(), "forged-".into()),
+                ("sibling".into(), "forged-secret-".into()),
+            ]),
+        ] {
+            // Caller-supplied prefix membership cannot remove issued names or
+            // record a non-prefix attribute, even when it is a secret.
+            resource.prefixes = prefixes;
+            let row = ResourceState::from_in_flight(
+                crate::CreateRowResources::new([&resolved(&resource)])
+                    .unwrap()
+                    .in_flight(&pending)
+                    .unwrap(),
+                None,
+                None,
+                None,
+                &exact_comparison_context(),
+            )
+            .unwrap();
+            assert_eq!(row.prefixes(), &prepared_prefixes);
+            let CurrentInstance::CreateInFlight { pending } = row.current() else {
+                panic!("row must retain its create continuation");
+            };
+            assert!(matches!(pending.issued_names(), IssuedNames::Recorded(_)));
+            let encoded = serde_json::to_value(&row).unwrap();
+            assert_eq!(encoded["current"]["envelope"]["issued_names"], expected);
+            assert!(!encoded.to_string().contains("secret sibling"));
+            let reloaded: ResourceState = serde_json::from_value(encoded.clone()).unwrap();
+            assert_eq!(serde_json::to_value(reloaded).unwrap(), encoded);
+        }
+    }
+}
+
+#[test]
 fn in_flight_create_explicit_matches_applied_after_request_canonicalization() {
     use carina_core::provider::{HostCreateFailureKind, PendingToken, ProviderError};
 
@@ -8988,8 +9183,10 @@ fn in_flight_create_explicit_matches_applied_after_request_canonicalization() {
     };
     let resource = resolved(&resource);
     let in_flight = ResourceState::from_in_flight(
-        &resource,
-        &pending,
+        crate::CreateRowResources::new([&resource])
+            .unwrap()
+            .in_flight(&pending)
+            .unwrap(),
         None,
         Some(schema.as_schema()),
         None,
@@ -11655,7 +11852,7 @@ fn build_directives_keys_include_provider_instance() {
 
     let mut state = StateFile::new();
     let mut rs = ResourceState::new("s3.Bucket", "shared-name", "aws");
-    rs.directives.provider_instance = Some("us".to_string());
+    rs = rs.with_provider_instance_for_test(Some("us".to_string()));
     state
         .upsert_resource(rs)
         .expect("test state setup must be valid");

@@ -1,6 +1,6 @@
 //! End-to-end recovery coverage for a create whose cloud outcome is unknown.
 //!
-//! Both scenarios use a directory-scoped four-file project so recovery is
+//! The scenarios use a directory-scoped four-file project so recovery is
 //! exercised through the same merged configuration path as a real project.
 
 use std::fs;
@@ -165,6 +165,64 @@ fn assert_plan_is_blocked(project: &OutcomeUnknownProject, identity: &str) {
     assert!(
         text.contains(&expected),
         "blocked plan must render the exact two recovery paths\nexpected: {expected}\n{text}"
+    );
+}
+
+#[test]
+fn unknown_row_plan_hint_shows_recorded_issued_name() {
+    let project = OutcomeUnknownProject::new("r");
+    project.initialize();
+    // Keep the four-file project path and seed the protected row directly:
+    // the built-in mock does not need to simulate an ambiguous cloud request.
+    fs::write(
+        project.root.join("main.crn"),
+        "let r = mock.test.resource { name_prefix = \"a-\" }\n",
+    )
+    .unwrap();
+    fs::write(
+        project.root.join("exports.crn"),
+        "exports { tracked_name: String = r.name }\n",
+    )
+    .unwrap();
+    seed_unknown_state(&project, "r");
+    let mut state = project.read_state_json();
+    state["resources"][0]["prefixes"] = serde_json::json!({"name": "a-"});
+    state["resources"][0]["current"]["issued_names"] = serde_json::json!({"name": "a-804a0f92"});
+    project.write_state_json(&state);
+
+    let plan = project.run(&["plan", "."]);
+    let text = output_text(&plan);
+    assert!(!plan.status.success(), "{text}");
+    assert!(text.contains(
+        "the create may have reached the cloud, but its outcome is unknown; sent name = \"a-804a0f92\"; if it exists: import { to = mock.test.resource \"r\" id = \"…\" }; if it doesn't: carina state forget mock.test.resource r"
+    ), "{text}");
+    assert_eq!(
+        project.read_state_json(),
+        state,
+        "plan must not write state"
+    );
+}
+
+#[test]
+fn v22_unknown_row_plan_hint_is_unchanged() {
+    let project = OutcomeUnknownProject::new("r");
+    project.initialize();
+    seed_unknown_state(&project, "r");
+    let mut state = project.read_state_json();
+    state["version"] = serde_json::json!(22);
+    project.write_state_json(&state);
+
+    let plan = project.run(&["plan", "."]);
+    let text = output_text(&plan);
+    assert!(!plan.status.success(), "{text}");
+    assert!(text.contains(
+        "the create may have reached the cloud, but its outcome is unknown; if it exists: import { to = mock.test.resource \"r\" id = \"…\" }; if it doesn't: carina state forget mock.test.resource r"
+    ), "{text}");
+    assert!(!text.contains("sent name"), "{text}");
+    assert_eq!(
+        project.read_state_json(),
+        state,
+        "plan must not write state"
     );
 }
 

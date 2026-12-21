@@ -517,16 +517,16 @@ fn review10_4283_promoted_deferred_child_keeps_authored_directives() {
         .find_resource("mock", "test.resource", "validation_records[0]")
         .unwrap();
     assert!(
-        !child.directives.create_before_destroy,
+        !child.directives().create_before_destroy,
         "dependency promotion must not persist as an authored directive"
     );
     assert!(
         child
-            .directives
+            .directives()
             .field_changes_to(&Default::default())
             .is_empty(),
         "an unchanged desired directive must not produce a replan change: {:?}",
-        child.directives
+        child.directives()
     );
 }
 

@@ -13,8 +13,8 @@ use crate::{
     effect::{DeletedInstanceKey, Effect, EffectGeneration},
     input_rules::{PendingInputObligation, executor_write_site},
     provider::{
-        AppliedIdentifier, CreateRequest, HostProvider, ProviderReadyResource, SentAttributes,
-        UpdateRequest,
+        AppliedIdentifier, CreateRequest, HostProvider, IssuedNames, ProviderReadyResource,
+        SentAttributes, UpdateRequest,
     },
     resource::{Directives, ResourceId, SnapshotState},
     schema::SchemaRegistry,
@@ -37,6 +37,41 @@ impl PartialEq for EffectSlot {
     }
 }
 impl Eq for EffectSlot {}
+
+mod prepared_request {
+    use super::{
+        CreateRequest, PreparedCreateWriteback, SecretPreservingAttributes, UpdateRequest,
+    };
+
+    pub trait Sealed {
+        type Writeback;
+
+        fn attributes(writeback: &Self::Writeback) -> &SecretPreservingAttributes;
+    }
+
+    impl Sealed for CreateRequest {
+        type Writeback = PreparedCreateWriteback;
+
+        fn attributes(writeback: &Self::Writeback) -> &SecretPreservingAttributes {
+            writeback.attributes()
+        }
+    }
+
+    impl Sealed for UpdateRequest {
+        type Writeback = SecretPreservingAttributes;
+
+        fn attributes(writeback: &Self::Writeback) -> &SecretPreservingAttributes {
+            writeback
+        }
+    }
+}
+
+/// The sealed request kinds supported by [`PreparedWrite`].
+#[doc(hidden)]
+pub trait PreparedRequest: prepared_request::Sealed {}
+
+impl PreparedRequest for CreateRequest {}
+impl PreparedRequest for UpdateRequest {}
 
 /// An immutable, nonserializable provider request. Only discharge constructs it.
 /// The request and secret-preserving writeback travel together until dispatch.
@@ -66,37 +101,56 @@ impl Eq for EffectSlot {}
 /// use carina_core::{executor::basic::execute_basic_effect, provider::ProviderReadyResource};
 /// fn bypass(request: ProviderReadyResource) { execute_basic_effect(request); }
 /// ```
-pub struct PreparedWrite<R> {
+pub struct PreparedWrite<R: PreparedRequest> {
     request: Arc<R>,
     resource_id: ResourceId,
-    writeback: SecretPreservingAttributes,
+    writeback: R::Writeback,
     receipt: Arc<PreparationReceipt>,
 }
 
-/// Host writeback values and request membership from one prepared create.
+/// Host writeback values, request membership, and issued names from one prepared create.
 /// Only [`PreparedWrite`] can construct this pairing.
+///
+/// ```compile_fail,E0599
+/// use carina_core::{executor::PreparedCreateWriteback, provider::Sent};
+/// fn restrict(writeback: PreparedCreateWriteback, sent: &Sent) {
+///     let _ = writeback.with_sent(sent);
+/// }
+/// ```
 #[derive(Debug, Clone)]
 pub struct PreparedCreateWriteback {
+    prefixes: std::collections::BTreeMap<String, String>,
     attributes: SecretPreservingAttributes,
     sent_attributes: SentAttributes,
+    issued_names: IssuedNames,
 }
 
 impl crate::resource::DifferEq for PreparedCreateWriteback {
     fn differ_eq(&self, other: &Self) -> bool {
         let Self {
+            prefixes: left_prefixes,
             attributes: left_attributes,
             sent_attributes: left_sent_attributes,
+            issued_names: left_issued_names,
         } = self;
         let Self {
+            prefixes: right_prefixes,
             attributes: right_attributes,
             sent_attributes: right_sent_attributes,
+            issued_names: right_issued_names,
         } = other;
         crate::resource::DifferEq::differ_eq(left_attributes, right_attributes)
             && left_sent_attributes == right_sent_attributes
+            && left_issued_names == right_issued_names
+            && left_prefixes == right_prefixes
     }
 }
 
 impl PreparedCreateWriteback {
+    pub(crate) fn prefixes(&self) -> &std::collections::BTreeMap<String, String> {
+        &self.prefixes
+    }
+
     pub(crate) fn attributes(&self) -> &SecretPreservingAttributes {
         &self.attributes
     }
@@ -104,6 +158,10 @@ impl PreparedCreateWriteback {
     /// Attributes carried by the normalized create request.
     pub fn sent_attributes(&self) -> &SentAttributes {
         &self.sent_attributes
+    }
+
+    pub(crate) fn issued_names(&self) -> &IssuedNames {
+        &self.issued_names
     }
 }
 
@@ -332,6 +390,19 @@ impl WriteCheck {
             self.discharge(input, schemas)?;
         }
         let resource_id = request.resource().id.clone();
+        let issued_names = IssuedNames::from_prepared_request_values(&request, &writeback)
+            .map_err(|error| {
+                EffectFailureKind::execution_with_context(
+                    "could not encode the prepared create's issued names",
+                    error,
+                )
+            })?;
+        let writeback = PreparedCreateWriteback {
+            prefixes: request.resource().prefixes.clone(),
+            attributes: writeback,
+            sent_attributes: request.sent_attributes(),
+            issued_names,
+        };
         let request = Arc::new(request);
         let retained_request = Arc::clone(&request);
         Ok(PreparedWrite {
@@ -404,7 +475,7 @@ impl WriteCheck {
         }
     }
 
-    pub(super) fn cohort_receipts<R>(
+    pub(super) fn cohort_receipts<R: PreparedRequest>(
         &self,
         writes: &[&PreparedWrite<R>],
     ) -> Vec<DeleteDischargeReceipt> {
@@ -434,14 +505,14 @@ impl WriteCheck {
     }
 }
 
-impl<R> PreparedWrite<R> {
+impl<R: PreparedRequest> PreparedWrite<R> {
     /// Inspect the exact request without permitting mutation or extracting it
     /// from its discharge witness.
     pub fn request(&self) -> &R {
         &self.request
     }
     pub(crate) fn writeback(&self) -> &SecretPreservingAttributes {
-        &self.writeback
+        R::attributes(&self.writeback)
     }
     pub(super) fn resource_id(&self) -> &ResourceId {
         &self.resource_id
@@ -459,19 +530,12 @@ impl<R> PreparedWrite<R> {
 }
 
 impl PreparedWrite<CreateRequest> {
-    pub(crate) fn create_writeback(&self) -> PreparedCreateWriteback {
-        PreparedCreateWriteback {
-            attributes: self.writeback.clone(),
-            sent_attributes: self.request.sent_attributes(),
-        }
+    pub(crate) fn create_writeback(&self) -> &PreparedCreateWriteback {
+        &self.writeback
     }
 
     pub(super) fn into_parts(self) -> (CreateRequest, PreparedCreateWriteback) {
-        let writeback = PreparedCreateWriteback {
-            sent_attributes: self.request.sent_attributes(),
-            attributes: self.writeback,
-        };
-        (Arc::unwrap_or_clone(self.request), writeback)
+        (Arc::unwrap_or_clone(self.request), self.writeback)
     }
 }
 

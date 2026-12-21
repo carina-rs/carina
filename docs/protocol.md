@@ -1122,9 +1122,20 @@ pending paths into `pending_removals`. The conversion keeps lineage and serial
 and does not change the saved-plan format (53), so a current-format plan made
 against v21 state can still apply after conversion.
 
+State format 23 records prefix-generated names sent by an in-flight create in
+`envelope.issued_names` and by an outcome-unknown create in `issued_names`, using
+the persisted-attribute encoding. Both failed and cancelled creates retain the
+names from the prepared request. Outcome-unknown recovery hints show recorded
+names with their attribute keys and redact secret values. Prefix
+reconciliation reuses a recorded name only while its recorded prefix matches
+the configured prefix. A missing record in v21 or v22 state remains explicitly
+not recorded, so a resend retains the earlier name-generation behavior and an
+outcome-unknown recovery hint retains its earlier text. This does not change
+the saved-plan format or provider protocol.
+
 State format 21 stores current and deposed dependencies and persisted
 `depends_on` directives as complete managed resource addresses. Full-state reads
-accept v22 and convert v21 on read; see [State format upgrades](../site/src/content/guides/state-management.md#state-format-upgrades)
+accept v21 through v23 and upgrade older readable versions on read; see [State format upgrades](../site/src/content/guides/state-management.md#state-format-upgrades)
 for rewriting older state. Saved plans from earlier formats must be regenerated.
 Exports-only reads check `exports_version` without inspecting the state body
 version, so v17 and later bodies, including future versions, remain readable

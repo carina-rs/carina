@@ -1,0 +1,6 @@
+let r = mock.test.resource {
+  name_prefix = "a-"
+  tags = { Purpose = "p", SecretTag = secret("issue-4700-secret-plaintext") }
+}
+
+let d = mock.test.resource { name = "consumer" comment = r.name }

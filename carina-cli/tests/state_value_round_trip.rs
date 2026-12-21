@@ -63,7 +63,9 @@ fn fixture_attributes_round_trip_through_value_codec() {
         for resource in state.resources() {
             let resource_id = format!(
                 "{}.{}.{}",
-                resource.provider, resource.resource_type, resource.identity,
+                resource.provider(),
+                resource.resource_type(),
+                resource.identity(),
             );
             let persisted = resource
                 .persisted_attributes()
@@ -133,7 +135,7 @@ fn fixture_attributes_round_trip_through_value_codec() {
 fn current_state_root_and_nested_hashes_round_trip_byte_for_byte() {
     use carina_core::resource::{ConcreteValue, DeferredValue, SnapshotLeaf, Value};
     use carina_state::StateFile;
-    assert_eq!(StateFile::CURRENT_VERSION, 22);
+    assert_eq!(StateFile::CURRENT_VERSION, 23);
     let fixture = include_str!("fixtures/module_binding_wire_compat/carina.state.json");
     let mut wire: serde_json::Value = serde_json::from_str(fixture).unwrap();
     let attributes = wire["resources"]

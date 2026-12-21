@@ -2111,12 +2111,7 @@ impl DecodedPlanFile {
 
         if let Some(state_file) = state_file {
             for row in state_file.resources() {
-                let locked_id = ResourceId::with_provider_identity(
-                    row.provider.clone(),
-                    row.resource_type.clone(),
-                    row.identity.clone(),
-                    row.directives.provider_instance.clone(),
-                );
+                let locked_id = row.id().into_inner();
                 // Removed rows have no saved refresh snapshot or continuation
                 // marker. Their recorded state-only effect needs neither.
                 if planned_removals.contains(&locked_id) {
@@ -2127,7 +2122,7 @@ impl DecodedPlanFile {
                     carina_state::CurrentInstance::CreateOutcomeUnknown { unknown } => {
                         if planned_unknown_origins.get(&locked_id) != Some(unknown.started_at()) {
                             return Err(carina_core::plan::PlanError::create_outcome_unknown(
-                                locked_id,
+                                unknown,
                             )
                             .into());
                         }
@@ -2215,7 +2210,7 @@ impl DecodedPlanFile {
                             Current::CreateOutcomeUnknown(unknown),
                         ) => {
                             return Err(carina_core::plan::PlanError::create_outcome_unknown(
-                                unknown.id().clone(),
+                                &unknown,
                             )
                             .into());
                         }
@@ -4576,8 +4571,10 @@ mod managed_current_serde_tests {
         assert!(encoded["current"].get("state").is_none());
 
         let row = ResourceState::from_unknown_create_outcome(
-            &resource,
-            &unknown,
+            carina_state::CreateRowResources::new([&resource])
+                .unwrap()
+                .outcome_unknown(&unknown)
+                .unwrap(),
             None,
             None,
             &carina_core::differ::exact_comparison_context_for_tests(),
@@ -4706,8 +4703,10 @@ mod managed_current_serde_tests {
             Sent::AllRequestAttributes,
         );
         let row = ResourceState::from_in_flight(
-            &resource,
-            &pending,
+            carina_state::CreateRowResources::new([&resource])
+                .unwrap()
+                .in_flight(&pending)
+                .unwrap(),
             None,
             None,
             None,
@@ -4761,8 +4760,10 @@ mod managed_current_serde_tests {
             Sent::AllRequestAttributes,
         );
         let row = ResourceState::from_in_flight(
-            &unexpected_resource,
-            &pending,
+            carina_state::CreateRowResources::new([&unexpected_resource])
+                .unwrap()
+                .in_flight(&pending)
+                .unwrap(),
             None,
             None,
             None,
@@ -4802,8 +4803,10 @@ mod managed_current_serde_tests {
             Sent::AllRequestAttributes,
         );
         let row = ResourceState::from_in_flight(
-            &source_resource,
-            &pending,
+            carina_state::CreateRowResources::new([&source_resource])
+                .unwrap()
+                .in_flight(&pending)
+                .unwrap(),
             None,
             None,
             None,
@@ -4866,8 +4869,10 @@ mod managed_current_serde_tests {
         let unknown = unknown_outcome(source.clone());
         let started_at = unknown.started_at().clone();
         let row = ResourceState::from_unknown_create_outcome(
-            &source_resource,
-            &unknown,
+            carina_state::CreateRowResources::new([&source_resource])
+                .unwrap()
+                .outcome_unknown(&unknown)
+                .unwrap(),
             None,
             None,
             &carina_core::differ::exact_comparison_context_for_tests(),
@@ -5087,10 +5092,10 @@ fn build_plan_file_contents<E>(
             .map(|resource| {
                 (
                     (
-                        resource.provider.as_str(),
-                        resource.resource_type.as_str(),
-                        resource.identity.as_str(),
-                        resource.directives.provider_instance.as_deref(),
+                        resource.provider(),
+                        resource.resource_type(),
+                        resource.identity().as_str(),
+                        resource.directives().provider_instance.as_deref(),
                     ),
                     resource,
                 )
@@ -5804,7 +5809,7 @@ pub(crate) async fn run_plan_using(
     let crate::wiring::StateBlockResolution {
         claims: state_block_claims,
         targets: resolved_state_block_targets,
-    } = validated_config.reconcile_identities_with_state(&state_file);
+    } = validated_config.reconcile_identities_with_state(&state_file)?;
     let catalog = validated_config
         .context()
         .provider_context()
@@ -6172,7 +6177,7 @@ pub(crate) async fn prepare_plan_identity_and_provider_inputs(
     base_dir: &ResolvedPath,
     provider_context: &ProviderContext,
 ) -> Result<PreparedPlanIdentityData, AppError> {
-    let state_blocks = validated_config.reconcile_identities_with_state(state_file);
+    let state_blocks = validated_config.reconcile_identities_with_state(state_file)?;
 
     let provider_inputs = load_and_resolve_provider_configs(
         validated_config.context().runtime(),
@@ -9490,9 +9495,9 @@ mod run_plan_out_tests {
         )
         .expect("fixture identifier is non-empty");
         bucket.set_persisted_attribute("name".to_string(), serde_json::json!("pref-existing"));
-        bucket
-            .prefixes
-            .insert("name".to_string(), "pref-".to_string());
+        bucket = bucket.into_writable().unwrap().with_prefixes_for_test(
+            std::collections::BTreeMap::from([("name".to_string(), "pref-".to_string())]),
+        );
         state.upsert_resource(bucket).unwrap();
         fs::write(
             dir.join("carina.state.json"),

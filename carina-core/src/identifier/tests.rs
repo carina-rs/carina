@@ -3002,17 +3002,24 @@ fn test_reconcile_prefixed_names_reuses_state_name_when_prefix_matches() {
     );
 
     let mut resources = vec![resource];
-    reconcile_prefixed_names(&mut resources, &|_provider, _resource_type, _name| {
-        Some(PrefixStateInfo {
-            prefixes: vec![("bucket_name".to_string(), "my-app-".to_string())]
-                .into_iter()
-                .collect(),
-            attribute_values: std::collections::BTreeMap::from([(
-                "bucket_name".to_string(),
-                PrefixStateValue::Known("my-app-existing1".to_string()),
-            )]),
-        })
-    });
+    let state = {
+        let row: crate::state_document::DecodedResourceState =
+            serde_json::from_value(serde_json::json!({
+                "provider": "awscc",
+                "resource_type": "s3.Bucket",
+                "identity": "test-bucket",
+                "prefixes": {"bucket_name": "my-app-"},
+                "current": {
+                    "kind": "applied",
+                    "identifier": "bucket-id",
+                    "attributes": {"bucket_name": "my-app-existing1"},
+                    "nested_write_only": {},
+                },
+            }))
+            .unwrap();
+        PrefixReconciliation::from_state_rows([&row], std::iter::empty())
+    };
+    reconcile_prefixed_names(&mut resources, &state);
 
     // Matching prefix provenance fixes the pending name to the existing value.
     crate::assert_differ_eq!(
@@ -3037,22 +3044,124 @@ fn test_reconcile_prefixed_names_keeps_pending_when_prefix_changes() {
     );
 
     let mut resources = vec![resource];
-    reconcile_prefixed_names(&mut resources, &|_provider, _resource_type, _name| {
-        Some(PrefixStateInfo {
-            prefixes: vec![("bucket_name".to_string(), "old-prefix-".to_string())]
-                .into_iter()
-                .collect(),
-            attribute_values: std::collections::BTreeMap::from([(
-                "bucket_name".to_string(),
-                PrefixStateValue::Known("old-prefix-existing1".to_string()),
-            )]),
-        })
-    });
+    let state = {
+        let row: crate::state_document::DecodedResourceState =
+            serde_json::from_value(serde_json::json!({
+                "provider": "awscc",
+                "resource_type": "s3.Bucket",
+                "identity": "test-bucket",
+                "prefixes": {"bucket_name": "old-prefix-"},
+                "current": {
+                    "kind": "applied",
+                    "identifier": "bucket-id",
+                    "attributes": {"bucket_name": "old-prefix-existing1"},
+                    "nested_write_only": {},
+                },
+            }))
+            .unwrap();
+        PrefixReconciliation::from_state_rows([&row], std::iter::empty())
+    };
+    reconcile_prefixed_names(&mut resources, &state);
 
     // The pending creation intent survives reconciliation.
     assert!(matches!(resources[0].get_attr("bucket_name"),
         Some(Value::Deferred(DeferredValue::Unknown(ApplyTimeUnknown::PendingPrefixName(pending))))
             if pending.prefix() == "new-prefix-"));
+}
+
+#[test]
+fn test_reconcile_prefixed_names_issued_names() {
+    let recorded = serde_json::json!({"name": "a-issued12"});
+    for (issued_names, configured_prefix, refreshed_name, expected) in [
+        (Some(recorded.clone()), "a-", None, Some("a-issued12")),
+        (Some(recorded.clone()), "b-", None, None),
+        (None, "a-", None, None),
+        (
+            Some(recorded.clone()),
+            "a-",
+            Some("a-refreshed"),
+            Some("a-refreshed"),
+        ),
+        (Some(recorded), "b-", Some("a-refreshed"), None),
+    ] {
+        let mut envelope = serde_json::json!({"token": "pending", "write_only": {}, "secrets": {}});
+        if let Some(names) = issued_names {
+            envelope["issued_names"] = names;
+        }
+        let row: crate::state_document::DecodedResourceState =
+            serde_json::from_value(serde_json::json!({
+                "provider": "mock",
+                "resource_type": "test.resource",
+                "identity": "r",
+                "prefixes": {"name": "a-"},
+                "current": {
+                    "kind": "create_in_flight",
+                    "envelope": envelope,
+                    "started_at": "2026-10-23T08:00:00Z",
+                },
+            }))
+            .unwrap();
+        let mut resource = Resource::with_provider("mock", "test.resource", "r", None);
+        resource
+            .prefixes
+            .insert("name".to_string(), configured_prefix.to_string());
+        resource.set_attr(
+            "name".to_string(),
+            Value::Deferred(DeferredValue::Unknown(ApplyTimeUnknown::PendingPrefixName(
+                crate::resource::PendingPrefixName::new(configured_prefix.into()),
+            ))),
+        );
+        let current = refreshed_name.map(|name| {
+            crate::resource::State::existing(
+                resource.id.clone(),
+                HashMap::from([("name".to_string(), concrete_string(name))]),
+            )
+            .to_snapshot()
+        });
+        let mut resources = vec![resource];
+        let state = PrefixReconciliation::from_state_rows([&row], current.iter());
+        reconcile_prefixed_names(&mut resources, &state);
+        if let Some(expected) = expected {
+            crate::assert_differ_eq!(
+                resources[0].get_attr("name"),
+                Some(&concrete_string(expected))
+            );
+        } else {
+            assert!(matches!(resources[0].get_attr("name"),
+                Some(Value::Deferred(DeferredValue::Unknown(ApplyTimeUnknown::PendingPrefixName(pending))))
+                if pending.prefix() == configured_prefix
+            ));
+        }
+    }
+}
+
+#[test]
+fn test_prefix_state_info_skips_absent_and_create_outcome_unknown_rows() {
+    for current in [
+        serde_json::json!({"kind": "none"}),
+        serde_json::json!({
+            "kind": "create_outcome_unknown",
+            "started_at": "2026-10-23T08:00:00Z",
+            "issued_names": {"name": "a-issued12"},
+        }),
+    ] {
+        let row: crate::state_document::DecodedResourceState =
+            serde_json::from_value(serde_json::json!({
+                "provider": "mock",
+                "resource_type": "test.resource",
+                "identity": "r",
+                "prefixes": {"name": "a-"},
+                "current": current,
+            }))
+            .unwrap();
+        let refreshed = crate::resource::State::existing(
+            ResourceId::with_provider_identity("mock", "test.resource", "r", None),
+            HashMap::from([("name".to_string(), concrete_string("a-refreshed"))]),
+        )
+        .to_snapshot();
+        assert!(row.prefix_state_info(None).is_none());
+        assert!(row.prefix_state_info(Some(&refreshed)).is_none());
+    }
 }
 
 #[test]
@@ -3069,7 +3178,7 @@ fn test_reconcile_prefixed_names_keeps_pending_when_no_state() {
     );
 
     let mut resources = vec![resource];
-    reconcile_prefixed_names(&mut resources, &|_provider, _resource_type, _name| None);
+    reconcile_prefixed_names(&mut resources, &PrefixReconciliation::default());
 
     // The pending creation intent survives reconciliation.
     assert!(matches!(resources[0].get_attr("bucket_name"),
