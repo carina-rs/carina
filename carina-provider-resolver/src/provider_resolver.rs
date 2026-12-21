@@ -2215,17 +2215,27 @@ enum PreparedRegistryDiscoveryRepinState {
 #[derive(Deserialize)]
 struct LockFileVersion {
     version: Option<u32>,
+    // Observe presence without requiring any provider-body shape.
+    #[serde(default)]
+    provider: Option<toml::Value>,
+}
+
+/// Whether a lock-file header contains any provider entries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LockFileProviderEntries {
+    Present,
+    Absent,
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields, bound(deserialize = "C: Deserialize<'de>"))]
-struct UncheckedLockFile<C = crate::CredentialLockRecord> {
+#[serde(deny_unknown_fields)]
+struct UncheckedLockFile {
     #[serde(rename = "version")]
     _version: u32,
     #[serde(default)]
     registry_host: BTreeMap<String, RegistryHostLock>,
     #[serde(default)]
-    provider: Vec<CurrentProviderEntry<C>>,
+    provider: Vec<CurrentProviderEntry>,
     #[serde(default)]
     unpinned_registry_ratchets: UnpinnedRegistryRatchets,
 }
@@ -2233,8 +2243,7 @@ struct UncheckedLockFile<C = crate::CredentialLockRecord> {
 /// Source and pin are decoded together: registry version pins cannot represent
 /// a GitHub artifact, and GitHub pins always contain an exact artifact ID.
 #[derive(Deserialize)]
-#[serde(bound(deserialize = "C: Deserialize<'de>"))]
-struct CurrentProviderEntry<C = crate::CredentialLockRecord> {
+struct CurrentProviderEntry {
     name: String,
     #[serde(flatten, deserialize_with = "CurrentProviderPin::deserialize")]
     pin: LockEntryKind,
@@ -2244,44 +2253,7 @@ struct CurrentProviderEntry<C = crate::CredentialLockRecord> {
     #[serde(default)]
     egress: Option<crate::EgressLockRecord>,
     #[serde(default)]
-    credentials: Option<C>,
-}
-
-impl UncheckedLockFile<serde::de::IgnoredAny> {
-    fn without_credentials(self) -> UncheckedLockFile {
-        let Self {
-            _version,
-            registry_host,
-            provider,
-            unpinned_registry_ratchets,
-        } = self;
-        UncheckedLockFile {
-            _version,
-            registry_host,
-            provider: provider
-                .into_iter()
-                .map(|entry| {
-                    let CurrentProviderEntry {
-                        name,
-                        pin,
-                        sha256,
-                        registry,
-                        egress,
-                        credentials: _,
-                    } = entry;
-                    CurrentProviderEntry {
-                        name,
-                        pin,
-                        sha256,
-                        registry,
-                        egress,
-                        credentials: None,
-                    }
-                })
-                .collect(),
-            unpinned_registry_ratchets,
-        }
-    }
+    credentials: Option<crate::CredentialLockRecord>,
 }
 
 fn decode_registry_source<'de, D>(deserializer: D) -> Result<RegistrySource, D::Error>
@@ -2410,11 +2382,13 @@ define_lock_file_error! {
         project_dir: PathBuf,
         found: u32,
         supported: u32,
+        provider_entries: LockFileProviderEntries,
     } => Self::UnsupportedVersion {
         path: PathBuf::from("project/carina-providers.lock"),
         project_dir: PathBuf::from("project"),
-        found: 4,
+        found: 5,
         supported: LockFile::CURRENT_VERSION,
+        provider_entries: LockFileProviderEntries::Present,
     },
     InvalidVersion {
         found: u32,
@@ -2519,13 +2493,35 @@ impl fmt::Display for LockFileError {
                 project_dir,
                 found,
                 supported,
+                provider_entries,
             } => {
                 let init = ProjectCommand::new("init", project_dir);
                 write!(
                     f,
-                    "Lock file {} uses format version {found}, but this Carina reads versions 5 and {supported}. Rewrite it with Carina v0.15.0, the last release that converts older lock formats: run `{init}` with v0.15.0, and if it reports a required recovery command (such as `providers repin-discovery` or `providers repin-identity`), run that first, then `{init}` again.",
+                    "Lock file {} uses format version {found}, but this Carina reads only version {supported}. ",
                     path.display()
-                )
+                )?;
+                if *found == 5 {
+                    write!(
+                        f,
+                        "Carina v0.21.0 is the last release that reads format 5. "
+                    )?;
+                    match provider_entries {
+                        LockFileProviderEntries::Present => write!(
+                            f,
+                            "Run `{init}` with Carina v0.21.0 to rewrite the lock as format 6 (pins and consent are carried over)."
+                        ),
+                        LockFileProviderEntries::Absent => write!(
+                            f,
+                            "This lock has no provider entries, so `{init}` with Carina v0.21.0 does not rewrite it. A lock with no provider entries can be deleted; `{init}` re-creates it."
+                        ),
+                    }
+                } else {
+                    write!(
+                        f,
+                        "Rewrite it with Carina v0.15.0, the last release that converts older lock formats: run `{init}` with v0.15.0, and if it reports a required recovery command (such as `providers repin-discovery` or `providers repin-identity`), run that first, then `{init}` again. This writes format 5; then run `{init}` with Carina v0.21.0 to rewrite the lock as format 6, since this Carina no longer reads format 5."
+                    )
+                }
             }
             Self::InvalidVersion { found } => write!(
                 f,
@@ -2738,7 +2734,7 @@ pub(crate) fn replace_lock_file_for_test(
 }
 
 impl LockFile {
-    /// The current written format; format 5 reads without credential consent.
+    /// The only supported format, used for both reads and writes.
     pub const CURRENT_VERSION: u32 = 6;
 
     fn registry_host_lock(&self, hostname: &str) -> Option<&RegistryHostLock> {
@@ -2806,28 +2802,19 @@ impl LockFile {
         .map(Some)
     }
 
-    /// The single decode seam: reject unsupported headers before reading the body.
+    /// Reject unsupported versions before decoding any provider records.
     fn parse_toml_str(
         content: &str,
         path: &Path,
         project_dir: &ResolvedPath,
     ) -> Result<LockFile, LockFileError> {
-        let version: LockFileVersion = parse_lock_toml(content, path)?;
-        let version = version
+        let header: LockFileVersion = parse_lock_toml(content, path)?;
+        let version = header
             .version
             .ok_or_else(|| LockFileError::MissingVersion {
                 path: path.to_path_buf(),
             })?;
         match version {
-            5 => {
-                // Temporary format-5 compatibility; remove in carina#4741.
-                // Format 5 carries no credential consent, even if a subtable was injected.
-                // Decode the original document so other records retain their
-                // original diagnostic order and spans.
-                let unchecked: UncheckedLockFile<serde::de::IgnoredAny> =
-                    parse_lock_toml(content, path)?;
-                Self::from_unchecked(unchecked.without_credentials(), path, project_dir)
-            }
             Self::CURRENT_VERSION => {
                 let unchecked: UncheckedLockFile = parse_lock_toml(content, path)?;
                 Self::from_unchecked(unchecked, path, project_dir)
@@ -2837,6 +2824,13 @@ impl LockFile {
                 project_dir: project_dir.source_label(),
                 found: version,
                 supported: Self::CURRENT_VERSION,
+                provider_entries: match header.provider {
+                    None => LockFileProviderEntries::Absent,
+                    Some(toml::Value::Array(entries)) if entries.is_empty() => {
+                        LockFileProviderEntries::Absent
+                    }
+                    Some(_) => LockFileProviderEntries::Present,
+                },
             }),
             found if found > Self::CURRENT_VERSION => Err(LockFileError::VersionTooNew {
                 found,
@@ -13083,6 +13077,118 @@ sha256 = "abc"
     }
 
     #[test]
+    fn lock_load_rejects_unsupported_version_before_decoding_provider_shape() {
+        let path = Path::new("project/carina-providers.lock");
+        for (found, content) in [
+            (4, "version = 4\n[provider]\nname = 'x'\n"),
+            (5, "version = 5\nprovider = 'x'\n"),
+            (5, "version = 5\nprovider = {}\n"),
+        ] {
+            let error = LockFile::from_toml_str(content, path).unwrap_err();
+            assert!(
+                matches!(
+                    &error,
+                    LockFileError::UnsupportedVersion {
+                        found: actual,
+                        supported: 6,
+                        provider_entries: LockFileProviderEntries::Present,
+                        ..
+                    } if *actual == found
+                ),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn lock_load_rejects_malformed_format6_provider_using_current_decoder() {
+        let path = Path::new("project/carina-providers.lock");
+        for content in [
+            "version = 6\n[provider]\nname = 'x'\n",
+            "version = 6\nprovider = 'x'\n",
+        ] {
+            let _: LockFileVersion =
+                parse_lock_toml(content, path).expect("the header must accept any provider shape");
+            let error = LockFile::from_toml_str(content, path).unwrap_err();
+            let LockFileError::Parse {
+                path: actual,
+                source,
+            } = error
+            else {
+                panic!("{error}");
+            };
+            assert_eq!(actual, path);
+            let expected = toml::from_str::<UncheckedLockFile>(content).err().unwrap();
+            assert_eq!(source.to_string(), expected.to_string());
+            assert_eq!(source.span(), expected.span());
+        }
+    }
+
+    #[test]
+    fn lock_load_rejects_format5_with_provider_entries() {
+        let path = Path::new("project/carina-providers.lock");
+        for entry in [
+            "name = 'widget'\nsource = 'file://widget.wasm'\nmode = 'file'\nsha256 = 'abc'\n",
+            "mode = 'an-old-mode'\ncredentials = 'not-a-current-credential-record'\n",
+        ] {
+            let error =
+                LockFile::from_toml_str(&format!("version = 5\n[[provider]]\n{entry}"), path)
+                    .expect_err("format 5 must be rejected before decoding provider records");
+            assert!(matches!(
+                &error,
+                LockFileError::UnsupportedVersion {
+                    found: 5,
+                    supported: 6,
+                    provider_entries: LockFileProviderEntries::Present,
+                    ..
+                }
+            ));
+            assert_eq!(
+                error.to_string(),
+                "Lock file project/carina-providers.lock uses format version 5, but this Carina reads only version 6. Carina v0.21.0 is the last release that reads format 5. Run `carina init project` with Carina v0.21.0 to rewrite the lock as format 6 (pins and consent are carried over)."
+            );
+        }
+    }
+
+    #[test]
+    fn lock_load_rejects_format5_without_provider_entries() {
+        let path = Path::new("project/carina-providers.lock");
+        for content in ["version = 5\n", "version = 5\nprovider = []\n"] {
+            let error = LockFile::from_toml_str(content, path)
+                .expect_err("an empty format-5 lock must also be rejected");
+            assert!(matches!(
+                &error,
+                LockFileError::UnsupportedVersion {
+                    found: 5,
+                    supported: 6,
+                    provider_entries: LockFileProviderEntries::Absent,
+                    ..
+                }
+            ));
+            assert_eq!(
+                error.to_string(),
+                "Lock file project/carina-providers.lock uses format version 5, but this Carina reads only version 6. Carina v0.21.0 is the last release that reads format 5. This lock has no provider entries, so `carina init project` with Carina v0.21.0 does not rewrite it. A lock with no provider entries can be deleted; `carina init project` re-creates it."
+            );
+        }
+    }
+
+    #[test]
+    fn lock_load_accepts_format6() {
+        let path = Path::new("project/carina-providers.lock");
+        for content in [
+            "version = 6\n",
+            "version = 6\n[[provider]]\nname = 'widget'\nsource = 'file://widget.wasm'\nmode = 'file'\nsha256 = 'abc'\n",
+        ] {
+            let lock = LockFile::from_toml_str(content, path).unwrap();
+            assert_eq!(lock.version, 6);
+            let encoded = lock.to_toml_string().unwrap();
+            let reloaded = LockFile::from_toml_str(&encoded, path).unwrap();
+            assert_eq!(reloaded.version, 6);
+            assert_eq!(reloaded.provider.len(), lock.provider.len());
+        }
+    }
+
+    #[test]
     fn lock_load_rejects_versions_one_through_four() {
         let path = Path::new("project/carina-providers.lock");
         for found in 1..=4 {
@@ -13091,23 +13197,11 @@ sha256 = "abc"
             assert!(
                 matches!(&error, LockFileError::UnsupportedVersion { path: actual, found: actual_found, supported: LockFile::CURRENT_VERSION, .. } if actual == path && *actual_found == found)
             );
-            let rendered = error.to_string();
-            assert!(rendered.contains(&path.display().to_string()), "{rendered}");
-            assert!(rendered.contains(&format!("version {found}")), "{rendered}");
-            assert!(rendered.contains("reads versions 5 and 6"), "{rendered}");
-            assert!(rendered.contains("Carina v0.15.0"), "{rendered}");
-            assert!(rendered.contains("carina init project"), "{rendered}");
-            assert!(
-                rendered.contains("`providers repin-discovery`"),
-                "{rendered}"
-            );
-            assert!(
-                rendered.contains("`providers repin-identity`"),
-                "{rendered}"
-            );
-            assert!(
-                rendered.contains("then `carina init project` again"),
-                "{rendered}"
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "Lock file project/carina-providers.lock uses format version {found}, but this Carina reads only version 6. Rewrite it with Carina v0.15.0, the last release that converts older lock formats: run `carina init project` with v0.15.0, and if it reports a required recovery command (such as `providers repin-discovery` or `providers repin-identity`), run that first, then `carina init project` again. This writes format 5; then run `carina init project` with Carina v0.21.0 to rewrite the lock as format 6, since this Carina no longer reads format 5."
+                )
             );
         }
     }
@@ -13123,7 +13217,7 @@ sha256 = "abc"
             if *project_dir == project.source_label())
         );
         let init = ProjectCommand::new("init", dir.path()).to_string();
-        assert_eq!(error.to_string().matches(&init).count(), 2, "{error}");
+        assert_eq!(error.to_string().matches(&init).count(), 3, "{error}");
         assert!(
             !error
                 .to_string()
@@ -13133,7 +13227,7 @@ sha256 = "abc"
     }
 
     #[test]
-    fn lock_load_rejects_pre_4020_v5_entries() {
+    fn lock_load_rejects_pre_4020_github_entries() {
         let path = Path::new("carina-providers.lock");
         for (fixture, reason, current) in [
             (
@@ -25495,26 +25589,6 @@ transparency_log_present = false
 #[cfg(test)]
 mod credential_format_tests {
     use super::*;
-    #[test]
-    fn format5_lock_reads_as_format6_without_credentials() {
-        let lock =
-            LockFile::from_toml_str("version = 5\n", Path::new("carina-providers.lock")).unwrap();
-        assert_eq!(lock.version, 6);
-        assert!(lock.to_toml_string().unwrap().starts_with("version = 6"));
-    }
-    #[test]
-    fn init_rewrites_format5_lock_as_format6() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("carina-providers.lock");
-        std::fs::write(&path, "version = 5\n").unwrap();
-        let lock = LockFile::load_from_path(&path).unwrap().unwrap();
-        lock.save(&path).unwrap();
-        assert!(
-            std::fs::read_to_string(path)
-                .unwrap()
-                .starts_with("version = 6")
-        );
-    }
     #[test]
     fn signed_provider_credentials_record_without_prompt() {
         let load = crate::credential_tests::signed_credential_load();

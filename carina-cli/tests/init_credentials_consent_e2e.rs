@@ -161,7 +161,7 @@ fn unchanged_declaration_reuses_consent() {
     success(&fixture.run(&["init", "."], &[]));
 }
 #[test]
-fn locked_init_on_format5_lock_reports_missing_credential_consent() {
+fn locked_init_on_format5_lock_is_rejected_without_rewriting() {
     let fixture = Fixture::new("defaults", false);
     fixture.init();
     let mut lock: toml::Value =
@@ -175,13 +175,20 @@ fn locked_init_on_format5_lock_reports_missing_credential_consent() {
         toml::to_string(&lock).unwrap(),
     )
     .unwrap();
+    let before = fixture.lock();
     let output = fixture.run(&["init", ".", "--locked"], &[]);
     assert!(!output.status.success(), "{}", text(&output));
     assert!(
-        text(&output).contains("locked credential consent is missing or stale"),
+        text(&output).contains("uses format version 5, but this Carina reads only version 6"),
         "{}",
         text(&output)
     );
+    assert!(
+        text(&output).contains("Carina v0.21.0"),
+        "{}",
+        text(&output)
+    );
+    assert_eq!(fixture.lock(), before);
 }
 
 #[test]
@@ -308,7 +315,7 @@ fn duplicate_and_invalid_credential_sections_fail_closed() {
 }
 
 #[test]
-fn init_rewrites_format5_lock_as_format6() {
+fn init_rejects_format5_lock_without_rewriting() {
     let fixture = Fixture::new("defaults", false);
     fixture.init();
     let mut lock: toml::Value =
@@ -322,10 +329,21 @@ fn init_rewrites_format5_lock_as_format6() {
         toml::to_string(&lock).unwrap(),
     )
     .unwrap();
-    fixture.init();
-    assert!(
-        String::from_utf8(fixture.lock())
-            .unwrap()
-            .starts_with("version = 6")
+    let before = fixture.lock();
+    let output = fixture.run(
+        &["init", ".", "--accept-credentials", "file://acme.wasm"],
+        &[],
     );
+    assert!(!output.status.success(), "{}", text(&output));
+    assert!(
+        text(&output).contains("uses format version 5, but this Carina reads only version 6"),
+        "{}",
+        text(&output)
+    );
+    assert!(
+        text(&output).contains("Carina v0.21.0"),
+        "{}",
+        text(&output)
+    );
+    assert_eq!(fixture.lock(), before);
 }

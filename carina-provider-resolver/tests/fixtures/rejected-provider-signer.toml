@@ -1,4 +1,4 @@
-version = 5
+version = 6
 
 [registry_host."registry.carina-rs.dev"]
 discovery_pin_present = false

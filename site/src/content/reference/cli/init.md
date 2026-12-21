@@ -46,7 +46,11 @@ Re-resolve all provider versions from the constraints in `providers.crn`, ignori
 
 Require the lock file to match `providers.crn` exactly. Errors if any declared provider or current egress declaration is missing from the lock file. The command never writes the lock or prompts. Intended for CI, similar to `cargo --locked`.
 
-Carina writes provider lock format 6 and also reads format 5 as a lock with no credential consent (temporary compatibility tracked by carina#4741). Versions 1–4, GitHub entries without an exact release tag and asset ID or revision artifact ID, and legacy signer pins are rejected in every mode. To rewrite an older lock, run `carina init [path]` with Carina v0.15.0. If it requires a recovery command such as `providers repin-discovery` or `providers repin-identity`, run that command with v0.15.0 first, then run `carina init [path]` again.
+Carina reads and writes only provider lock format 6. Formats 1–5, GitHub entries without an exact release tag and asset ID or revision artifact ID, and legacy signer pins are rejected in every mode.
+
+For a format-5 lock with provider entries, run `carina init [path]` with Carina v0.21.0, the last release that reads format 5, to rewrite it as format 6. Pins and consent are carried over. That init does not rewrite a lock with no provider entries; only a lock with no provider entries can be deleted and re-created by `carina init [path]`.
+
+For formats 1–4, first run `carina init [path]` with Carina v0.15.0. If it requires a recovery command such as `providers repin-discovery` or `providers repin-identity`, run that command with v0.15.0 first, then run `carina init [path]` again. This writes format 5, so next run `carina init [path]` with Carina v0.21.0 to rewrite it as format 6 before using the current Carina.
 
 `--upgrade` and `--locked` are mutually exclusive. `--accept-egress` and `--accept-credentials` also conflict with `--locked`.
 
@@ -189,6 +193,7 @@ each source's consent. Named instances share their source's consent, while an au
 `env("NAME")` selects its own variable without additional consent.
 
 `init --locked` verifies the exact declaration and never prompts or accepts changed
-permissions from the environment. A format-5 lock has no credential records, so a
-provider declaring defaults requires init consent before runtime use. Live and saved
-apply refuse missing or stale consent and direct the user to init.
+permissions from the environment. Provider locks older than format 6 are rejected.
+A provider declaring defaults requires init consent when its format-6 lock has no
+matching credential record. Live and saved apply refuse missing or stale consent
+and direct the user to init.

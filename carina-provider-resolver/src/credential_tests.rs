@@ -156,11 +156,21 @@ fn unsigned_lock_cannot_claim_signed_credential_consent() {
     );
 }
 #[test]
-fn format5_lock_with_declared_credentials_requires_consent() {
+fn format5_lock_with_declared_credentials_is_rejected() {
     let declaration = VerifiedCredentialDeclaration::read(&load(&[DECLARATION])).unwrap();
-    let (_directory, project, lock) = locked_record(&declaration, "explicit", 5);
-    assert!(lock.locked_credentials(&declaration, &project).is_none());
-    assert!(ConsentedCredentialNames::from_lock(None, declaration, None).is_err());
+    let (directory, project, lock) = locked_record(&declaration, "explicit", 6);
+    let encoded = lock
+        .to_toml_string()
+        .unwrap()
+        .replacen("version = 6", "version = 5", 1);
+    let path = directory.path().join("carina-providers.lock");
+    std::fs::write(&path, &encoded).unwrap();
+    let error = crate::LockFile::load(&project).unwrap_err();
+    assert!(matches!(
+        error,
+        crate::LockFileError::UnsupportedVersion { found: 5, .. }
+    ));
+    assert_eq!(std::fs::read_to_string(path).unwrap(), encoded);
 }
 #[test]
 fn credential_add_remove_reorder_requires_new_consent() {
