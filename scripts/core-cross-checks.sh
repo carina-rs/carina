@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # Usage: bash scripts/core-cross-checks.sh [--base <ref>]
 # When touched-crates.sh selects --workspace (core or workspace-wide inputs),
-# build and require WASM fixtures, run the core/CLI/LSP suites with all features,
-# then run core doctests. Catch cross-check regressions before push now that
-# full verification runs in CI. CI still runs the full set, including slow tests.
+# build and require WASM fixtures, run the core/CLI/LSP/provider-protocol/
+# provider-mock suites with all features, then run core and plugin-sdk doctests.
+# Catch cross-check regressions before push now that full verification runs in
+# CI. CI still runs the full set, including slow tests.
 set -euo pipefail
 unset CDPATH
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
@@ -52,6 +53,7 @@ FILTER+=')'
 
 status=0
 cargo nextest run -p carina-core -p carina-cli -p carina-lsp \
+    -p carina-provider-protocol -p carina-provider-mock \
     --all-features --no-fail-fast -E "$FILTER" || status=1
-cargo test --doc -p carina-core --all-features || status=1
+cargo test --doc -p carina-core -p carina-plugin-sdk --all-features || status=1
 exit "$status"
