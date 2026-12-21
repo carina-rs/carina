@@ -40,6 +40,7 @@ const WRITE_ONLY_CREATE_SECRET_ATTRIBUTE: &str = "create_secret";
 const WRITE_ONLY_PINNED_SECRET_ATTRIBUTE: &str = "pinned_secret";
 const NESTED_WRITE_ONLY_ATTRIBUTE: &str = "oidc_config";
 const NESTED_WRITE_ONLY_FIELD: &str = "client_secret";
+const LIST_WRITE_ONLY_ATTRIBUTE: &str = "actions";
 const SERVER_ADDED_LIST_RESOURCE_TYPE: &str = "test.server_added_list";
 const KEYED_PARTIAL_UPDATE_RESOURCE_TYPE: &str = "test.keyed_partial_update_list";
 const SERVER_ADDED_LIST_ATTRIBUTE: &str = "target_group_attributes";
@@ -251,6 +252,55 @@ pub fn builtin_schemas() -> Vec<ValidatedResourceSchema> {
                                 .build(),
                         ],
                     ),
+                )
+                .build(),
+            )
+            .attribute(
+                AttributeSchema::optional(
+                    LIST_WRITE_ONLY_ATTRIBUTE,
+                    AttributeType::list(AttributeType::struct_(
+                        "Action",
+                        vec![
+                            StructField::required("order", AttributeType::int()).build(),
+                            StructField::required("type", AttributeType::string()).build(),
+                            StructField::optional("target", AttributeType::string()).build(),
+                            StructField::optional(
+                                "forward_config",
+                                AttributeType::struct_(
+                                    "ActionForwardConfig",
+                                    vec![
+                                        StructField::required(
+                                            "stickiness_enabled",
+                                            AttributeType::bool(),
+                                        )
+                                        .build(),
+                                        StructField::required("weight", AttributeType::int())
+                                            .build(),
+                                    ],
+                                ),
+                            )
+                            .build(),
+                            StructField::optional(
+                                "oidc",
+                                AttributeType::struct_(
+                                    "ActionOidcConfig",
+                                    vec![
+                                        StructField::required("issuer", AttributeType::string())
+                                            .build(),
+                                        StructField::optional(
+                                            NESTED_WRITE_ONLY_FIELD,
+                                            AttributeType::string(),
+                                        )
+                                        .write_only()
+                                        .build(),
+                                        StructField::optional("scope", AttributeType::string())
+                                            .build(),
+                                    ],
+                                ),
+                            )
+                            .build(),
+                        ],
+                    )),
                 )
                 .build(),
             )
@@ -1319,6 +1369,56 @@ impl MockProvider {
         config.shift_remove(NESTED_WRITE_ONLY_FIELD);
     }
 
+    fn observe_actions<P: StateValueLeaf>(actions: Option<&mut Value<P>>) {
+        let Some(Value::Concrete(ConcreteValue::List(actions))) = actions else {
+            return;
+        };
+        for action in actions {
+            let Value::Concrete(ConcreteValue::Map(fields)) = action else {
+                continue;
+            };
+            Self::strip_unobservable_nested_write_only(fields.get_mut("oidc"));
+            if let Some(Value::Concrete(ConcreteValue::Map(oidc))) = fields.get_mut("oidc") {
+                oidc.entry("scope".to_string())
+                    .or_insert_with(|| Value::Concrete(ConcreteValue::String("openid".into())));
+            }
+        }
+    }
+
+    fn reverse_actions_read<P: StateValueLeaf>(actions: Option<&mut Value<P>>) {
+        let Some(Value::Concrete(ConcreteValue::List(actions))) = actions else {
+            return;
+        };
+        actions.reverse();
+        for action in actions {
+            let Value::Concrete(ConcreteValue::Map(fields)) = action else {
+                continue;
+            };
+            if !matches!(
+                fields.get("type"),
+                Some(Value::Concrete(ConcreteValue::String(kind)))
+                    if kind.expose_plaintext() == "forward"
+            ) {
+                continue;
+            }
+            fields
+                .entry("forward_config".to_string())
+                .or_insert_with(|| {
+                    Value::Concrete(ConcreteValue::Map(
+                        [
+                            (
+                                "stickiness_enabled".to_string(),
+                                Value::Concrete(ConcreteValue::Bool(false)),
+                            ),
+                            ("weight".to_string(), Value::Concrete(ConcreteValue::Int(1))),
+                        ]
+                        .into_iter()
+                        .collect(),
+                    ))
+                });
+        }
+    }
+
     fn add_server_list_defaults<P: StateValueLeaf, M>(id: &ResourceId, attributes: &mut M)
     where
         M: Extend<(String, Value<P>)>,
@@ -1621,6 +1721,7 @@ impl MockProvider {
         Self::strip_unobservable_nested_write_only(
             state_attrs.get_mut(NESTED_WRITE_ONLY_ATTRIBUTE),
         );
+        Self::observe_actions(state_attrs.get_mut(LIST_WRITE_ONLY_ATTRIBUTE));
         if let Some(config) = partial_create {
             for attr in &config.missing_attributes {
                 state_attrs.remove(attr);
@@ -1714,6 +1815,7 @@ impl MockProvider {
         let mut attributes = persisted_values;
         Self::populate_generated_attribute_value(id, &mut attributes);
         Self::strip_unobservable_nested_write_only(attributes.get_mut(NESTED_WRITE_ONLY_ATTRIBUTE));
+        Self::observe_actions(attributes.get_mut(LIST_WRITE_ONLY_ATTRIBUTE));
         Ok(attributes)
     }
 }
@@ -1812,6 +1914,10 @@ impl MockProvider {
             Self::strip_unobservable_nested_write_only(
                 attributes.get_mut(NESTED_WRITE_ONLY_ATTRIBUTE),
             );
+            Self::observe_actions(attributes.get_mut(LIST_WRITE_ONLY_ATTRIBUTE));
+            if self.behavior.reverse_actions_on_read {
+                Self::reverse_actions_read(attributes.get_mut(LIST_WRITE_ONLY_ATTRIBUTE));
+            }
             attributes
         });
         if let Some(read_outcome) = &mut read_outcome {
@@ -2370,6 +2476,7 @@ impl Provider for MockProvider {
             Self::strip_unobservable_nested_write_only(
                 attributes.get_mut(NESTED_WRITE_ONLY_ATTRIBUTE),
             );
+            Self::observe_actions(attributes.get_mut(LIST_WRITE_ONLY_ATTRIBUTE));
 
             if let Some(config) = partial_update {
                 for attr in &config.missing_attributes {

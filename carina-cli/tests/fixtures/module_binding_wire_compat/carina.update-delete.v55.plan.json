@@ -2315,7 +2315,7 @@
             "kind": "resource",
             "resource_type": "test.resource",
             "fingerprint": {
-              "present": "96bda742807588ec0fac68ce99d6c7bfe2fbee8d87907b2487fa55931eab48ba"
+              "present": "b8407acf09218a260253306099658fd2be3c0958564fe8e744c43ab63a81d62f"
             }
           },
           {
