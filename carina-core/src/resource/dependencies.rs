@@ -118,15 +118,16 @@ pub(crate) const SYNTHETIC_TYPE_PREFIX: &str = "__";
 /// Managed-resource destroy-ordering addresses in the saved-plan format.
 ///
 /// Unlike [`ResolvedDependencies`], this set can never contain plan-scoped
-/// nodes such as data sources or waits. Live projections are minted only by
-/// the expanded-graph projection in [`crate::resolved_graph`]. Persisted data
+/// nodes such as data sources or waits. Live projections come from
+/// [`StateDestroyDependencies::to_persisted`], whose live inputs are minted only
+/// by the expanded-graph projection in [`crate::resolved_graph`]. Persisted data
 /// must cross [`Self::decode_persisted`]; no public insertion, direct
 /// deserialization, or `FromIterator` route exists.
-/// Nonempty projections are private to graph resolution:
+/// The tuple constructor is private:
 ///
-/// ```compile_fail,E0624
+/// ```compile_fail,E0423
 /// use carina_core::resource::PersistedDestroyDependencies;
-/// let _ = PersistedDestroyDependencies::from_graph_projection(std::iter::empty());
+/// let _ = PersistedDestroyDependencies(std::collections::BTreeSet::new());
 /// ```
 ///
 /// Raw decoding must validate managed-row shape:
@@ -144,12 +145,6 @@ pub struct PersistedDestroyDependencies(BTreeSet<ResolvedResourceId>);
 pub struct NotAManagedRow(pub ResolvedResourceId);
 
 impl PersistedDestroyDependencies {
-    pub(crate) fn from_graph_projection(
-        dependencies: impl IntoIterator<Item = ResolvedResourceId>,
-    ) -> Self {
-        Self(dependencies.into_iter().collect())
-    }
-
     /// Whether an address can belong to a managed state row. Configuration
     /// ownership (including data-source exclusion) needs the caller's graph.
     /// Indexed and keyed deferred members have the same shape as other rows.
@@ -222,7 +217,7 @@ impl PersistedDestroyDependencies {
     pub fn from_test_dependencies(
         dependencies: impl IntoIterator<Item = ResolvedResourceId>,
     ) -> Self {
-        Self::from_graph_projection(dependencies)
+        Self(dependencies.into_iter().collect())
     }
 }
 

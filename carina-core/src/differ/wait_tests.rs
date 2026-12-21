@@ -488,95 +488,134 @@ fn wait_depends_on_prior_order_only_consumer_uses_desired_destroy_closure() {
 #[test]
 fn wait_depends_on_prior_edges_are_classified_by_source() {
     use crate::resource::{
-        PersistedDestroyDependencies, StateDependencyKind, StateDestroyDependencies,
+        PersistedDestroyDependencies, StateDependencyKind as Kind, StateDestroyDependencies,
     };
+    use PriorConsumerUpdateBlock::{DependencyRemoved, PriorNotRecorded, PriorValue};
+
+    #[derive(Debug)]
+    enum DesiredDependency {
+        Direct,
+        ThroughWait,
+        Absent,
+    }
+    use DesiredDependency::{Absent, Direct, ThroughWait};
 
     let target = ResolvedResourceId::with_provider_identity("mock", "test.resource", "v", None);
     let consumer = ResolvedResourceId::with_provider_identity("mock", "test.resource", "e", None);
-    for kind in [
-        None,
-        Some(StateDependencyKind::OrderOnlyThroughWait),
-        Some(StateDependencyKind::Value),
-        Some(StateDependencyKind::NotRecorded),
+    // Prior value kind, prior explicit depends_on, desired dependency, expected block.
+    for (kind, explicit, desired, expected) in [
+        (None, false, Direct, None),
+        (None, false, ThroughWait, None),
+        (None, false, Absent, None),
+        (None, true, Direct, None),
+        (None, true, ThroughWait, None),
+        (None, true, Absent, Some(DependencyRemoved)),
+        (Some(Kind::Value), false, Direct, None),
+        (Some(Kind::Value), false, ThroughWait, Some(PriorValue)),
+        (Some(Kind::Value), false, Absent, Some(PriorValue)),
+        (Some(Kind::Value), true, Direct, None),
+        (Some(Kind::Value), true, ThroughWait, Some(PriorValue)),
+        (Some(Kind::Value), true, Absent, Some(PriorValue)),
+        (Some(Kind::NotRecorded), false, Direct, None),
+        (
+            Some(Kind::NotRecorded),
+            false,
+            ThroughWait,
+            Some(PriorNotRecorded),
+        ),
+        (
+            Some(Kind::NotRecorded),
+            false,
+            Absent,
+            Some(DependencyRemoved),
+        ),
+        (Some(Kind::NotRecorded), true, Direct, None),
+        (
+            Some(Kind::NotRecorded),
+            true,
+            ThroughWait,
+            Some(PriorNotRecorded),
+        ),
+        (
+            Some(Kind::NotRecorded),
+            true,
+            Absent,
+            Some(DependencyRemoved),
+        ),
+        (Some(Kind::OrderOnlyThroughWait), false, Direct, None),
+        (Some(Kind::OrderOnlyThroughWait), false, ThroughWait, None),
+        (
+            Some(Kind::OrderOnlyThroughWait),
+            false,
+            Absent,
+            Some(DependencyRemoved),
+        ),
+        (Some(Kind::OrderOnlyThroughWait), true, Direct, None),
+        (Some(Kind::OrderOnlyThroughWait), true, ThroughWait, None),
+        (
+            Some(Kind::OrderOnlyThroughWait),
+            true,
+            Absent,
+            Some(DependencyRemoved),
+        ),
     ] {
-        for explicit in [false, true] {
-            for through_wait in [false, true] {
-                let (mut plan, _, _) = wait_dependency_plan(
-                    WaitDependencyChange::Replace,
-                    WaitReaderChange::UpdateWithoutPriorDependency,
-                );
-                for effect in plan.effects_mut() {
-                    if let Effect::Update { from, to, .. } = effect {
-                        if let Some(kind) = kind {
-                            from.dependency_bindings =
-                                StateDestroyDependencies::from_graph_projection(
-                                    [target.clone()],
-                                    kind,
-                                );
-                        }
-                        if !through_wait {
-                            *to = ResolvedResource::collect_resolved([Resource::with_provider(
-                                "mock",
-                                "test.resource",
-                                "e",
-                                None,
-                            )
-                            .with_root_binding("e")
-                            .with_attribute(
-                                "status",
-                                Value::Concrete(ConcreteValue::String("literal".into())),
-                            )])
-                            .unwrap()
-                            .remove(0);
-                        }
-                    }
+        let (mut plan, _, _) = wait_dependency_plan(
+            WaitDependencyChange::Replace,
+            WaitReaderChange::UpdateWithoutPriorDependency,
+        );
+        for effect in plan.effects_mut() {
+            if let Effect::Update { from, to, .. } = effect {
+                if let Some(kind) = kind {
+                    from.dependency_bindings =
+                        StateDestroyDependencies::from_graph_projection([target.clone()], kind);
                 }
-                let prior_directives = if explicit {
-                    HashMap::from([(
-                        consumer.clone().into_inner(),
-                        PersistedDirectives::from_resolved(
-                            &Directives::default(),
-                            PersistedDestroyDependencies::from_graph_projection([target.clone()]),
-                        ),
-                    )])
-                } else {
-                    HashMap::new()
+                let status = match desired {
+                    Direct => Some(Value::root_resource_ref("v", "status", vec![])),
+                    ThroughWait => None,
+                    Absent => Some(Value::Concrete(ConcreteValue::String("literal".into()))),
                 };
-                block_deletes_on_prior_consumer_updates(&mut plan, &prior_directives);
-                let expected = match kind {
-                    Some(StateDependencyKind::Value) => Some(PriorConsumerUpdateBlock::PriorValue),
-                    Some(StateDependencyKind::NotRecorded) if through_wait => {
-                        Some(PriorConsumerUpdateBlock::PriorNotRecorded)
-                    }
-                    Some(StateDependencyKind::NotRecorded) => {
-                        Some(PriorConsumerUpdateBlock::DependencyRemoved)
-                    }
-                    Some(StateDependencyKind::OrderOnlyThroughWait) | None
-                        if !through_wait && (kind.is_some() || explicit) =>
-                    {
-                        Some(PriorConsumerUpdateBlock::DependencyRemoved)
-                    }
-                    _ => None,
-                };
-                assert_eq!(
-                    plan.prior_consumer_update_blocks
-                        .get(&(target.clone(), consumer.clone()))
-                        .copied(),
-                    expected,
-                    "kind={kind:?}, explicit={explicit}, through_wait={through_wait}"
-                );
-                let blocked = plan.effects().iter().any(|effect| {
-                    matches!(effect,
-                    Effect::Delete { blocked_by_updates, .. }
-                        if blocked_by_updates.contains(&consumer))
-                });
-                assert_eq!(
-                    blocked,
-                    expected.is_some(),
-                    "kind={kind:?}, explicit={explicit}, through_wait={through_wait}"
-                );
+                if let Some(status) = status {
+                    *to = ResolvedResource::collect_resolved([
+                        Resource::with_provider("mock", "test.resource", "v", None)
+                            .with_root_binding("v"),
+                        Resource::with_provider("mock", "test.resource", "e", None)
+                            .with_root_binding("e")
+                            .with_attribute("status", status),
+                    ])
+                    .unwrap()
+                    .remove(1);
+                }
             }
         }
+        let prior_directives = if explicit {
+            HashMap::from([(
+                consumer.clone().into_inner(),
+                PersistedDirectives::from_resolved(
+                    &Directives::default(),
+                    PersistedDestroyDependencies::from_test_dependencies([target.clone()]),
+                ),
+            )])
+        } else {
+            HashMap::new()
+        };
+        block_deletes_on_prior_consumer_updates(&mut plan, &prior_directives);
+        assert_eq!(
+            plan.prior_consumer_update_blocks
+                .get(&(target.clone(), consumer.clone()))
+                .copied(),
+            expected,
+            "kind={kind:?}, explicit={explicit}, desired={desired:?}"
+        );
+        let blocked = plan.effects().iter().any(|effect| {
+            matches!(effect,
+            Effect::Delete { blocked_by_updates, .. }
+                if blocked_by_updates.contains(&consumer))
+        });
+        assert_eq!(
+            blocked,
+            expected.is_some(),
+            "kind={kind:?}, explicit={explicit}, desired={desired:?}"
+        );
     }
 }
 
