@@ -229,6 +229,12 @@ pub(crate) mod test_support {
     ) -> crate::resource::StateDestroyDependencies {
         crate::resource::StateDestroyDependencies::from_test_dependencies(rows)
     }
+    pub fn persisted_with_kind(
+        rows: impl IntoIterator<Item = crate::resource::ResolvedResourceId>,
+        kind: crate::resource::StateDependencyKind,
+    ) -> crate::resource::StateDestroyDependencies {
+        crate::resource::StateDestroyDependencies::from_graph_projection(rows, kind)
+    }
     pub fn resolved_targets(
         targets: crate::differ::DeferredCreateTargets,
     ) -> crate::differ::ResolvedDeferredCreateTargets {

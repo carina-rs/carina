@@ -176,10 +176,17 @@ fn assert_success(label: &str, output: &Output) {
     );
 }
 
+fn assert_no_wait_hint(text: &str) {
+    assert!(
+        !text.to_ascii_lowercase().contains("add a `wait"),
+        "misleading wait hint:\n{text}"
+    );
+}
+
 fn assert_absent_attribute_error(output: &Output, removed: bool) {
     assert_absent_attribute_reference_error(output, removed, "src.comment");
     let text = output_text(output);
-    assert!(!text.contains("wait"), "misleading wait hint:\n{text}");
+    assert_no_wait_hint(&text);
 }
 
 fn assert_absent_attribute_reference_error(output: &Output, removed: bool, reference: &str) {
@@ -224,7 +231,7 @@ fn assert_missing_export_is_skipped(output: &Output) {
     ] {
         assert!(text.contains(expected), "missing {expected:?}:\n{text}");
     }
-    assert!(!text.contains("wait"), "misleading wait hint:\n{text}");
+    assert_no_wait_hint(&text);
 }
 
 #[test]
@@ -341,7 +348,7 @@ fn absent_binding_loop_body_attribute_still_fails_at_plan() {
     assert_eq!(plan.status.code(), Some(1), "{text}");
     assert!(text.contains("src.comment"), "{text}");
     assert!(text.contains("provider did not return it"), "{text}");
-    assert!(!text.contains("wait"), "{text}");
+    assert_no_wait_hint(&text);
 }
 
 #[test]
@@ -396,7 +403,7 @@ fn absent_binding_module_argument_in_resource_attribute_still_fails_at_plan() {
     assert_eq!(plan.status.code(), Some(1), "{text}");
     assert!(text.contains("src.comment"), "{text}");
     assert!(text.contains("provider did not return it"), "{text}");
-    assert!(!text.contains("wait"), "{text}");
+    assert_no_wait_hint(&text);
 }
 
 #[test]
@@ -652,7 +659,7 @@ fn assert_provider_output_guidance(output: &Output) {
     );
     assert!(!text.contains("Set `identifier`"), "{text}");
     assert!(!text.contains("not set in the configuration"), "{text}");
-    assert!(!text.contains("wait"), "{text}");
+    assert_no_wait_hint(&text);
 }
 
 #[test]

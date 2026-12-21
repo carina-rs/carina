@@ -4061,7 +4061,10 @@ mod tests {
         );
         assert_eq!(
             target.state_value_destroy_dependencies(),
-            &crate::test_support::persisted([producer])
+            &crate::test_support::persisted_with_kind(
+                [producer],
+                crate::resource::StateDependencyKind::Value,
+            )
         );
     }
 
@@ -4365,10 +4368,24 @@ mod tests {
         let original = deferred_replace_effect();
         let json = serde_json::to_string(&original).expect("serialize");
         let decoded = deserialize_effect(&json);
-        crate::assert_differ_eq!(
-            decoded,
-            SavedEffect::from(crate::test_support::snapshot_effect(&original))
+        let mut expected = SavedEffect::from(crate::test_support::snapshot_effect(&original));
+        let Effect::DeferredReplace(payload) = &mut expected else {
+            panic!("expected a deferred replacement");
+        };
+        let producer = ResolvedResourceId::new(deferred_for_producer().id);
+        let dependencies = ResolvedDependencies::from_iter([producer.clone()]);
+        // Saved plans store addresses only; issue #4820 tracks carrying kinds.
+        payload.dependency_template = crate::resource::DeferredDependencyTemplate::from_graph(
+            dependencies.clone(),
+            Default::default(),
+            crate::test_support::persisted_with_kind(
+                [producer],
+                crate::resource::StateDependencyKind::NotRecorded,
+            ),
+            Default::default(),
+            crate::resource::ResolvedDependencyReads::unknown_for(&dependencies),
         );
+        crate::assert_differ_eq!(decoded, expected);
     }
 
     #[test]
