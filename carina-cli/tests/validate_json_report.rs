@@ -1219,7 +1219,7 @@ fn validate_reports_unsupported_lock_versions_in_human_and_json() {
         } else {
             expected.extend([
                 "the last release that reads format 5".into(),
-                format!("Run `{init}` with Carina v0.21.0 to rewrite the lock as format 6"),
+                format!("Run `{init}` with Carina v0.21.0 to rewrite the lock as format 6; it does so when the project declares at least one provider to install (pins and egress consent are carried over)."),
                 "pins and egress consent are carried over".into(),
             ]);
             assert!(!message.contains("deleted"), "{json}");

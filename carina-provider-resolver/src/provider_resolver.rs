@@ -2508,7 +2508,7 @@ impl fmt::Display for LockFileError {
                     match provider_entries {
                         LockFileProviderEntries::Present => write!(
                             f,
-                            "Run `{init}` with Carina v0.21.0 to rewrite the lock as format 6 (pins and egress consent are carried over)."
+                            "Run `{init}` with Carina v0.21.0 to rewrite the lock as format 6; it does so when the project declares at least one provider to install (pins and egress consent are carried over)."
                         ),
                         LockFileProviderEntries::Absent => write!(
                             f,
@@ -13144,7 +13144,7 @@ sha256 = "abc"
             ));
             assert_eq!(
                 error.to_string(),
-                "Lock file project/carina-providers.lock uses format version 5, but this Carina reads only version 6. Carina v0.21.0 is the last release that reads format 5. Run `carina init project` with Carina v0.21.0 to rewrite the lock as format 6 (pins and egress consent are carried over)."
+                "Lock file project/carina-providers.lock uses format version 5, but this Carina reads only version 6. Carina v0.21.0 is the last release that reads format 5. Run `carina init project` with Carina v0.21.0 to rewrite the lock as format 6; it does so when the project declares at least one provider to install (pins and egress consent are carried over)."
             );
         }
     }
@@ -14131,7 +14131,26 @@ transparency_log_present = false
 
     #[test]
     fn lock_file_error_messages_never_instruct_wholesale_deletion() {
-        let errors = LockFileError::display_test_samples();
+        let mut errors = LockFileError::display_test_samples();
+        errors.extend(
+            [
+                (4, LockFileProviderEntries::Present),
+                (5, LockFileProviderEntries::Present),
+                (5, LockFileProviderEntries::Absent),
+            ]
+            .map(|(found, provider_entries)| {
+                (
+                    "UnsupportedVersion",
+                    LockFileError::UnsupportedVersion {
+                        path: PathBuf::from("project/carina-providers.lock"),
+                        project_dir: PathBuf::from("project"),
+                        found,
+                        supported: LockFile::CURRENT_VERSION,
+                        provider_entries,
+                    },
+                )
+            }),
+        );
 
         let forbidden = [
             "delete",
@@ -14144,7 +14163,25 @@ transparency_log_present = false
         ];
         let mut violations = Vec::new();
         for (variant, error) in &errors {
-            let rendered = error.to_string().to_ascii_lowercase();
+            let mut rendered = error.to_string().to_ascii_lowercase();
+            if let LockFileError::UnsupportedVersion {
+                found: 5,
+                provider_entries: LockFileProviderEntries::Absent,
+                project_dir,
+                ..
+            } = error
+            {
+                let init = ProjectCommand::new("init", project_dir);
+                let conditional = format!(
+                    "This lock has no provider entries. If the project declares no providers to install, `{init}` with Carina v0.21.0 does not rewrite it; a lock with no provider entries can be deleted, and `{init}` re-creates it."
+                )
+                .to_ascii_lowercase();
+                assert!(rendered.contains(&conditional), "{rendered}");
+                let allowed_deletion = "a lock with no provider entries can be deleted";
+                assert_eq!(rendered.matches(allowed_deletion).count(), 1, "{rendered}");
+                // Exempt only this bounded clause; scan all remaining text below.
+                rendered = rendered.replacen(allowed_deletion, "", 1);
+            }
             for phrase in forbidden {
                 if rendered.contains(phrase) {
                     violations.push(format!("{variant} contains {phrase:?}: {rendered}"));
