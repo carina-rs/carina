@@ -70,8 +70,10 @@ class CoreCrossChecksTests(unittest.TestCase):
             ["cargo", "build", *packages, "--target", "wasm32-wasip2"],
             ["require-wasm-fixtures"],
             ["cargo", "nextest", "run", "-p", "carina-core", "-p", "carina-cli", "-p", "carina-lsp",
+             "-p", "carina-provider-protocol", "-p", "carina-provider-mock",
              "--all-features", "--no-fail-fast", "-E", FILTER],
-            ["cargo", "test", "--doc", "-p", "carina-core", "--all-features"],
+            ["cargo", "test", "--doc", "-p", "carina-core", "-p", "carina-plugin-sdk",
+             "--all-features"],
         ]
 
     def run_checks(self, *args, **environment):
