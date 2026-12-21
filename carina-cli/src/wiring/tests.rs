@@ -6361,6 +6361,7 @@ fn deposed_delete_waits_for_update_that_dropped_prior_reference() {
     carina_core::differ::block_deletes_on_prior_consumer_updates(
         &mut plan,
         &state_file.build_directives(),
+        &[],
     );
 
     let delete = plan

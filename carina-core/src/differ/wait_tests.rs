@@ -358,7 +358,11 @@ let lookup = read mock.iam.Roles { name_regex = ready.identifier }
                 .unwrap(),
         });
     }
-    block_deletes_on_prior_consumer_updates(&mut plan, &HashMap::new());
+    block_deletes_on_prior_consumer_updates(
+        &mut plan,
+        &HashMap::new(),
+        std::slice::from_ref(&wait),
+    );
     let plan = PendingWaitPlan {
         plan,
         wait_bindings: vec![wait],
@@ -490,7 +494,9 @@ fn wait_depends_on_prior_edges_are_classified_by_source() {
     use crate::resource::{
         PersistedDestroyDependencies, StateDependencyKind as Kind, StateDestroyDependencies,
     };
-    use PriorConsumerUpdateBlock::{DependencyRemoved, PriorNotRecorded, PriorValue};
+    use PriorConsumerUpdateBlock::{
+        DependencyRemoved, PriorNotRecorded, PriorValue, PriorValueNowThroughWait,
+    };
 
     #[derive(Debug)]
     enum DesiredDependency {
@@ -502,6 +508,23 @@ fn wait_depends_on_prior_edges_are_classified_by_source() {
 
     let target = ResolvedResourceId::with_provider_identity("mock", "test.resource", "v", None);
     let consumer = ResolvedResourceId::with_provider_identity("mock", "test.resource", "e", None);
+    let through_wait = || PriorValueNowThroughWait {
+        waits: [crate::resource::absolute_binding_address_for_test("ready")]
+            .into_iter()
+            .collect(),
+    };
+    let context = crate::parser::ProviderContext::new(crate::EnvironmentSnapshot::empty());
+    let parsed = crate::parser::parse(
+        "let v = mock.test.resource {}\nlet r = mock.test.resource { status = 'ready' }\nlet ready = wait r { until = r.status == 'ready' depends_on = [v] }",
+        &context,
+    )
+    .unwrap()
+    .into_expanded(&SchemaRegistry::new(), &context)
+    .unwrap();
+    let graph = crate::resolved_graph::resolve_expanded_graph(parsed.clone().into()).unwrap();
+    let wait = graph
+        .resolve_wait_binding(&parsed.wait_bindings[0])
+        .unwrap();
     // Prior value kind, prior explicit depends_on, desired dependency, expected block.
     for (kind, explicit, desired, expected) in [
         (None, false, Direct, None),
@@ -511,10 +534,10 @@ fn wait_depends_on_prior_edges_are_classified_by_source() {
         (None, true, ThroughWait, None),
         (None, true, Absent, Some(DependencyRemoved)),
         (Some(Kind::Value), false, Direct, None),
-        (Some(Kind::Value), false, ThroughWait, Some(PriorValue)),
+        (Some(Kind::Value), false, ThroughWait, Some(through_wait())),
         (Some(Kind::Value), false, Absent, Some(PriorValue)),
         (Some(Kind::Value), true, Direct, None),
-        (Some(Kind::Value), true, ThroughWait, Some(PriorValue)),
+        (Some(Kind::Value), true, ThroughWait, Some(through_wait())),
         (Some(Kind::Value), true, Absent, Some(PriorValue)),
         (Some(Kind::NotRecorded), false, Direct, None),
         (
@@ -598,11 +621,15 @@ fn wait_depends_on_prior_edges_are_classified_by_source() {
         } else {
             HashMap::new()
         };
-        block_deletes_on_prior_consumer_updates(&mut plan, &prior_directives);
+        block_deletes_on_prior_consumer_updates(
+            &mut plan,
+            &prior_directives,
+            std::slice::from_ref(&wait),
+        );
         assert_eq!(
             plan.prior_consumer_update_blocks
                 .get(&(target.clone(), consumer.clone()))
-                .copied(),
+                .cloned(),
             expected,
             "kind={kind:?}, explicit={explicit}, desired={desired:?}"
         );
@@ -624,7 +651,11 @@ fn wait_depends_on_prior_value_and_not_recorded_keep_consumer_block() {
     for (reader, expected_cause) in [
         (
             WaitReaderChange::UpdateWithValuePrior,
-            PriorConsumerUpdateBlock::PriorValue,
+            PriorConsumerUpdateBlock::PriorValueNowThroughWait {
+                waits: [crate::resource::absolute_binding_address_for_test("ready")]
+                    .into_iter()
+                    .collect(),
+            },
         ),
         (
             WaitReaderChange::UpdateWithUnrecordedPrior,

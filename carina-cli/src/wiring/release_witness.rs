@@ -525,7 +525,10 @@ pub(super) async fn prepare_post_expansion_plan<M: PostExpansionMode, E>(
                     missing.add_orphan_effects(plan, &addressed.orphans, &configured_missing_ids);
                 }
                 add_deposed_delete_effects(plan, state_file, &addressed.moved_pairs);
-                plan.block_deletes_on_prior_consumer_updates(&directives_map);
+                plan.block_deletes_on_prior_consumer_updates(
+                    &directives_map,
+                    &resolved_wait_bindings,
+                );
                 resolved_views.apply_plan_stability(&plan_input_current, plan, context.schemas());
 
                 // State blocks run after differ/deposed identifier errors so `removed`

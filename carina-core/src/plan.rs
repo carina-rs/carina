@@ -9,7 +9,7 @@
 pub mod replacement;
 
 use crate::resource::ResolvedDependencies;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -28,8 +28,8 @@ use crate::resolved_graph::WaitSchedulerId;
 use crate::resource::Directives;
 pub use crate::resource::PreventDestroySource;
 use crate::resource::{
-    DeposedKey, NoPlaceholder, PlanValueKind, ResolvedResource, ResolvedResourceId, ResourceId,
-    SnapshotLeaf, SnapshotValue, Value,
+    AbsoluteBindingAddress, DeposedKey, NoPlaceholder, PlanValueKind, ResolvedResource,
+    ResolvedResourceId, ResourceId, SnapshotLeaf, SnapshotValue, Value,
 };
 pub use crate::resource::{ModuleSource, SavedModuleSource};
 
@@ -234,6 +234,75 @@ impl std::fmt::Display for UnchangedUniqueNameError {
 
 impl std::error::Error for UnchangedUniqueNameError {}
 
+/// A consumer still reads a producer's prior value at the provider, but its desired
+/// value now comes through waits on that producer. A destroy-before-create
+/// replacement cannot both update the consumer before deletion and run its waits
+/// after creation, so the consumer change and replacement need separate applies.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PriorValueNowThroughWaitError {
+    pub resource: ResolvedResourceId,
+    pub consumer: ResolvedResourceId,
+    pub waits: BTreeSet<AbsoluteBindingAddress>,
+}
+
+impl PriorValueNowThroughWaitError {
+    fn push_waits(&self, text: &mut crate::provider_text::DiagnosticTextBuilder) {
+        for (index, binding) in self.waits.iter().enumerate() {
+            if index != 0 {
+                text.push_str(if index + 1 == self.waits.len() {
+                    " and "
+                } else {
+                    ", "
+                });
+            }
+            text.push_str("`");
+            text.push_inline_str(binding.as_str());
+            text.push_str("`");
+        }
+    }
+}
+
+impl std::fmt::Display for PriorValueNowThroughWaitError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut text = crate::provider_text::DiagnosticTextBuilder::default();
+        let consumer = self.consumer.to_string();
+        let resource = self.resource.to_string();
+        text.push_inline_str(&consumer);
+        text.push_str(" currently reads the value of ");
+        text.push_inline_str(&resource);
+        text.push_str(", and this change\n  replaces ");
+        text.push_inline_str(&resource);
+        text.push_str(" (destroy before create) while making ");
+        text.push_inline_str(&consumer);
+        text.push_str("\n  read ");
+        self.push_waits(&mut text);
+        text.push_str(if self.waits.len() == 1 {
+            ", which waits on "
+        } else {
+            ", which wait on "
+        });
+        text.push_inline_str(&resource);
+        text.push_str(". These cannot be ordered in one apply:\n  ");
+        text.push_inline_str(&consumer);
+        text.push_str(" must be updated before the old ");
+        text.push_inline_str(&resource);
+        text.push_str(" is deleted, but\n  it can read ");
+        self.push_waits(&mut text);
+        text.push_str(" only after the new ");
+        text.push_inline_str(&resource);
+        text.push_str(" is created.\n  Apply this in two steps:\n    1. Apply the change to ");
+        text.push_inline_str(&consumer);
+        text.push_str(" first, without replacing ");
+        text.push_inline_str(&resource);
+        text.push_str(".\n    2. Then apply the replacement of ");
+        text.push_inline_str(&resource);
+        text.push_str(".");
+        write!(f, "{}", text.finish())
+    }
+}
+
+impl std::error::Error for PriorValueNowThroughWaitError {}
+
 impl UnchangedUniqueNameError {
     fn push_conflict(&self, text: &mut crate::provider_text::DiagnosticTextBuilder) {
         let prefix = format!("{}-", self.value);
@@ -298,6 +367,7 @@ pub enum PlanErrorKind {
         dependents: crate::replacement::Dependents,
         cause: CreateBeforeDestroyError,
     },
+    PriorValueNowThroughWait(PriorValueNowThroughWaitError),
     /// An existing state row cannot safely be mutated because it has no
     /// provider identifier.
     MissingProviderIdentifier,
@@ -532,6 +602,7 @@ impl PlanErrorKind {
                 | Self::AttributeRemoval(_)
                 | Self::UnchangedUniqueName(_)
                 | Self::CreateBeforeDestroyRequiredByDependent { .. }
+                | Self::PriorValueNowThroughWait(_)
         ) {
             return self.fmt_context(f, project_dir);
         }
@@ -585,6 +656,7 @@ impl PlanErrorKind {
             Self::SchemaNotRegistered(err) => write!(f, "{err}"),
             Self::ReplacementCannotCoexist(err) => write!(f, "{err}"),
             Self::UnchangedUniqueName(err) => err.fmt_replacement(f, None, project_dir),
+            Self::PriorValueNowThroughWait(error) => write!(f, "{error}"),
             Self::CreateBeforeDestroyRequiredByDependent { dependents, cause } => match cause {
                 CreateBeforeDestroyError::UnchangedUniqueName(err) => {
                     err.fmt_replacement(f, Some(dependents), project_dir)
@@ -712,6 +784,7 @@ impl PlanError {
             // not a second user-facing resource identity.
             PlanErrorKind::ModuleConstraint(diagnostic) => write!(f, "{diagnostic}"),
             PlanErrorKind::AttributeRemoval(error) => write!(f, "{error}"),
+            PlanErrorKind::PriorValueNowThroughWait(error) => write!(f, "{error}"),
             PlanErrorKind::Knowledge { attribute, error } => {
                 write!(f, "{}.{attribute}: {error}", self.resource_id)
             }
@@ -980,10 +1053,13 @@ where
 }
 
 /// Why S2 keeps an inverse edge from a delete to a prior consumer update.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum PriorConsumerUpdateBlock {
     DependencyRemoved,
     PriorValue,
+    PriorValueNowThroughWait {
+        waits: BTreeSet<AbsoluteBindingAddress>,
+    },
     /// The desired destroy closure retains this edge, so recording it as
     /// OrderOnlyThroughWait would remove the inverse edge.
     PriorNotRecorded,
@@ -1642,21 +1718,34 @@ impl<S, V: PlanValueKind> Plan<S, V> {
             if let Some(dependents) = &mut error.required_by {
                 let target = ResolvedResourceId::new((*error.resource_id).clone());
                 for ((resource, consumer), cause) in &self.prior_consumer_update_blocks {
-                    if *cause == PriorConsumerUpdateBlock::PriorNotRecorded
-                        && (resource == &target
-                            || associations
-                                .get(&target)
-                                .is_some_and(|sources| sources.contains(resource)))
-                        && dependents
-                            .iter()
-                            .any(|dependent| dependent.resource_id() == consumer)
+                    if (resource == &target
+                        || associations
+                            .get(&target)
+                            .is_some_and(|sources| sources.contains(resource)))
                         && effects.iter().any(|effect| {
                             matches!(effect,
                             Effect::Delete { id, blocked_by_updates, .. }
                                 if id == resource && blocked_by_updates.contains(consumer))
                         })
                     {
-                        dependents.record_prior_not_recorded(consumer.clone(), resource.clone());
+                        match cause {
+                            PriorConsumerUpdateBlock::PriorNotRecorded
+                                if dependents
+                                    .iter()
+                                    .any(|dependent| dependent.resource_id() == consumer) =>
+                            {
+                                dependents
+                                    .record_prior_not_recorded(consumer.clone(), resource.clone());
+                            }
+                            PriorConsumerUpdateBlock::PriorValueNowThroughWait { waits } => {
+                                dependents.record_prior_value_now_through_wait(
+                                    consumer.clone(),
+                                    resource.clone(),
+                                    waits.clone(),
+                                );
+                            }
+                            _ => {}
+                        }
                     }
                 }
             }
@@ -1994,6 +2083,30 @@ impl<S, V: PlanValueKind> Plan<S, V> {
     /// Add a plan-construction error.
     pub fn add_error(&mut self, error: PlanError) {
         self.errors.push(error);
+    }
+
+    pub(crate) fn add_replacement_errors(
+        &mut self,
+        admission: crate::replacement::ReplacementAdmissionError,
+    ) {
+        for error in admission.into_plan_errors() {
+            // Early promotion already reports the full ordinary dependent set.
+            // Final admission adds wait diagnostics without repeating that error.
+            let reported = self.errors.iter().any(|existing| {
+                existing == &error
+                    || (existing.resource_id == error.resource_id
+                        && matches!(
+                            (&existing.kind, &error.kind),
+                            (
+                                PlanErrorKind::CreateBeforeDestroyRequiredByDependent { .. },
+                                PlanErrorKind::CreateBeforeDestroyRequiredByDependent { .. },
+                            )
+                        ))
+            });
+            if !reported {
+                self.add_error(error);
+            }
+        }
     }
 
     /// Returns plan-construction errors.
@@ -2390,6 +2503,47 @@ mod tests {
             "{rendered}"
         );
         assert!(!rendered.contains("state refresh"), "{rendered}");
+    }
+
+    #[test]
+    fn plan_error_prior_value_now_through_wait_has_only_addresses_and_bindings() {
+        let resource =
+            ResolvedResourceId::with_provider_identity("mock", "test.resource", "v", None);
+        let consumer =
+            ResolvedResourceId::with_provider_identity("mock", "test.resource", "e", None);
+        let cause = PriorValueNowThroughWaitError {
+            resource: resource.clone(),
+            consumer: consumer.clone(),
+            waits: [crate::resource::absolute_binding_address_for_test(
+                "module.ready",
+            )]
+            .into_iter()
+            .collect(),
+        };
+        let error = PlanError::new(
+            resource.as_inner().clone(),
+            PlanErrorKind::PriorValueNowThroughWait(cause.clone()),
+        );
+        let wire = serde_json::to_value(&error).unwrap();
+        assert_eq!(
+            wire["kind"]["PriorValueNowThroughWait"],
+            serde_json::json!({
+                "resource": resource, "consumer": consumer, "waits": ["module.ready"]
+            })
+        );
+        let restored: PlanError = serde_json::from_value(wire).unwrap();
+        assert_eq!(restored, error);
+        assert_eq!(
+            error.display_with_project_dir(Path::new(".")).to_string(),
+            cause.to_string(),
+        );
+        let rendered = cause.to_string();
+        assert!(
+            rendered.contains("read `module.ready`, which waits on mock.test.resource.v."),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("name_prefix"), "{rendered}");
+        assert!(!rendered.contains("create before destroy"), "{rendered}");
     }
 
     #[test]

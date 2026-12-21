@@ -400,7 +400,7 @@ impl PendingCascadePlan {
 
 fn prepare_plan_replacements(plan: &mut Plan, registry: &SchemaRegistry) {
     if let Err(error) = plan.prepare_replacements(registry) {
-        plan.add_error(error.into_plan_error());
+        plan.add_replacement_errors(error);
     }
 }
 
@@ -1588,6 +1588,7 @@ fn create_plan_parts(
 pub fn block_deletes_on_prior_consumer_updates(
     plan: &mut Plan,
     prior_directives: &HashMap<ResourceId, PersistedDirectives>,
+    wait_bindings: &[ResolvedWaitBinding],
 ) {
     struct PriorConsumer {
         id: ResolvedResourceId,
@@ -1657,7 +1658,22 @@ pub fn block_deletes_on_prior_consumer_updates(
                 (Some(crate::resource::StateDependencyKind::Value), _)
                     if !consumer.desired_dependencies.contains(id) =>
                 {
-                    Some(PriorConsumerUpdateBlock::PriorValue)
+                    let waits = wait_bindings
+                        .iter()
+                        .filter(|wait| {
+                            consumer.desired_closure.contains(id)
+                                && consumer
+                                    .desired_dependencies
+                                    .contains(wait.id.as_resolved())
+                                && wait.destroy_dependencies.contains(id)
+                        })
+                        .map(|wait| wait.binding.clone())
+                        .collect::<BTreeSet<_>>();
+                    Some(if waits.is_empty() {
+                        PriorConsumerUpdateBlock::PriorValue
+                    } else {
+                        PriorConsumerUpdateBlock::PriorValueNowThroughWait { waits }
+                    })
                 }
                 (Some(crate::resource::StateDependencyKind::NotRecorded), _)
                     if !consumer.desired_dependencies.contains(id) =>
@@ -1742,7 +1758,7 @@ impl PlanBuild {
             plan.add_replacement(pending);
         }
         readers.apply_to_effects(&mut plan);
-        block_deletes_on_prior_consumer_updates(&mut plan, prior_directives);
+        block_deletes_on_prior_consumer_updates(&mut plan, prior_directives, wait_bindings);
         PendingWaitPlan {
             plan,
             wait_bindings: wait_bindings.to_vec(),
@@ -2094,9 +2110,11 @@ fn promote_referenced_replaces_to_cbd(
             mark_pending_create_before_destroy(pending, registry, dependents.clone())
         });
         if let Some(Err(err)) = result
-            && let Some(pending) = pending_replaces.remove(&identity)
+            && let Some(pending) = pending_replaces.get(&identity)
         {
             outcome = std::ops::ControlFlow::Break(());
+            // Retain the rejected endpoints so final admission can also diagnose
+            // prior-value consumers that now read this producer through a wait.
             plan.add_error(PlanError::new(
                 pending.replacement.target().id.clone(),
                 PlanErrorKind::CreateBeforeDestroyRequiredByDependent {

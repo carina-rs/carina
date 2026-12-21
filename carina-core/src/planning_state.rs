@@ -510,8 +510,9 @@ impl PlanFinalization<'_> {
     pub fn block_deletes_on_prior_consumer_updates(
         &mut self,
         prior: &HashMap<ResourceId, PersistedDirectives>,
+        waits: &[crate::wait::ResolvedWaitBinding],
     ) {
-        crate::differ::block_deletes_on_prior_consumer_updates(self.plan, prior);
+        crate::differ::block_deletes_on_prior_consumer_updates(self.plan, prior, waits);
     }
 }
 

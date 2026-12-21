@@ -912,8 +912,14 @@ impl ExpandedBindingIndex {
         let target = self.targets.managed(&wait.target, &owner)?;
         let explicit_dependencies = self.resolve_explicit_operands(&wait.depends_on, &owner)?;
         let id = wait_scheduler_id(&wait.binding);
+        let destroy_dependencies = self.project_resolved_dependencies(
+            &std::iter::once(id.as_resolved().clone()).collect(),
+            &owner,
+        )?;
         Ok(ResolvedWaitBinding {
             id,
+            binding: wait.binding.clone(),
+            destroy_dependencies,
             target_id: ManagedWaitTarget::from_resolved_id(target.id),
             until_raw: wait.until_raw.clone(),
             until_predicate: wait.until_predicate.clone(),

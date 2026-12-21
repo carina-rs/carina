@@ -56,6 +56,7 @@ fn plan_error_summary(errors: &[PlanError]) -> String {
             | PlanErrorKind::ReplacementCannotCoexist(_)
             | PlanErrorKind::UnchangedUniqueName(_)
             | PlanErrorKind::CreateBeforeDestroyRequiredByDependent { .. }
+            | PlanErrorKind::PriorValueNowThroughWait(_)
             | PlanErrorKind::MissingProviderIdentifier
             | PlanErrorKind::InvalidImportProviderIdentifier
             | PlanErrorKind::MissingDeposedProviderIdentifier { .. }

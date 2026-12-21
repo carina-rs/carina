@@ -32,6 +32,22 @@ fn text(output: &Output) -> String {
     )
 }
 
+fn plan_errors(output: &Output) -> Vec<String> {
+    let mut errors = Vec::<String>::new();
+    for line in String::from_utf8_lossy(&output.stderr).lines() {
+        if let Some(error) = line.strip_prefix("Error: ") {
+            errors.push(error.to_string());
+        } else if line.starts_with("  ")
+            && let Some(error) = errors.last_mut()
+        {
+            error.push('\n');
+            error.push_str(line);
+        }
+    }
+    errors.retain(|error| !error.starts_with("plan failed with "));
+    errors
+}
+
 fn assert_refresh_hint(output: &Output, command: &str) {
     let rendered = text(output);
     assert!(
@@ -421,34 +437,232 @@ fn wait_depends_on_dbc_read() {
     data_source(Target::DestroyBeforeCreate);
 }
 
-#[test]
-fn wait_depends_on_prior_value_unique_name_error_has_no_refresh_hint() {
-    let scenario = Scenario::applied(Target::DestroyBeforeCreate, Reader::Update);
-    let mut state = scenario.json("carina.state.json");
-    let consumer = state["resources"]
-        .as_array_mut()
+const PRIOR_VALUE_NOW_THROUGH_WAIT: &str =
+    "mock.test.resource.e currently reads the value of mock.test.resource.v, and this change
+  replaces mock.test.resource.v (destroy before create) while making mock.test.resource.e
+  read `ready`, which waits on mock.test.resource.v. These cannot be ordered in one apply:
+  mock.test.resource.e must be updated before the old mock.test.resource.v is deleted, but
+  it can read `ready` only after the new mock.test.resource.v is created.
+  Apply this in two steps:
+    1. Apply the change to mock.test.resource.e first, without replacing mock.test.resource.v.
+    2. Then apply the replacement of mock.test.resource.v.";
+
+fn configure_prior_value_transition(
+    scenario: &Scenario,
+    key: &str,
+    through_wait: bool,
+    explicit: bool,
+) {
+    scenario.write(
+        "main.crn",
+        &format!(
+            "let v = mock.test.resource {{ name = 'v' replacement_key = '{key}' }}
+let r = mock.test.resource {{ name = 'r' comment = 'ready' }}
+let ready = wait r {{ until = r.comment == 'ready' depends_on = [v] }}
+let e = mock.test.resource {{ name = 'e' comment = {} {} }}
+",
+            if through_wait {
+                "ready.identifier"
+            } else {
+                "v.name"
+            },
+            if explicit {
+                "directives { depends_on = [v] }"
+            } else {
+                ""
+            },
+        ),
+    );
+}
+
+fn applied_prior_value(explicit: bool) -> Scenario {
+    let scenario = Scenario::new();
+    configure_prior_value_transition(&scenario, "k1", false, explicit);
+    scenario.run(&["init", "."]);
+    scenario.run(&["apply", "--auto-approve", "."]);
+    let state = scenario.json("carina.state.json");
+    let e = state["resources"]
+        .as_array()
         .unwrap()
-        .iter_mut()
+        .iter()
         .find(|row| row["identity"] == "e")
         .unwrap();
-    let dependency = consumer["dependency_bindings"]
-        .as_array_mut()
-        .unwrap()
-        .iter_mut()
-        .find(|dependency| dependency["identity"] == "v")
-        .unwrap();
-    dependency["kind"] = json!("Value");
-    scenario.write("carina.state.json", &state.to_string());
-    scenario.configure(Target::DestroyBeforeCreate, Reader::Update, true);
+    assert_eq!(e["dependency_bindings"][0]["identity"], "v", "{state:#}");
+    assert_eq!(e["dependency_bindings"][0]["kind"], "Value", "{state:#}");
+    scenario
+}
 
-    let output = scenario.output(&["plan", "."]);
-    let rendered = text(&output);
-    assert!(!output.status.success(), "{rendered}");
+fn assert_prior_value_transition_rejected(explicit: bool) {
+    // Measured on main 0f5b10578: update e -> delete v -> create v, then a clean plan.
+    let scenario = applied_prior_value(explicit);
+    let state = scenario.json("carina.state.json");
+    configure_prior_value_transition(&scenario, "k2", true, false);
+    scenario.clear();
+    let outputs = [
+        scenario.output(&["plan", "."]),
+        scenario.output(&["apply", "--auto-approve", "."]),
+    ];
+    let after = scenario.json("carina.state.json");
+    assert!(state["serial"].is_number(), "{state:#}");
+    assert_eq!(after["serial"], state["serial"]);
+    assert_eq!(after, state);
+    for output in outputs {
+        let rendered = text(&output);
+        assert!(!output.status.success(), "{rendered}");
+        assert_eq!(
+            plan_errors(&output),
+            [PRIOR_VALUE_NOW_THROUGH_WAIT],
+            "{rendered}"
+        );
+        eprintln!("{rendered}");
+        assert!(!rendered.contains("state refresh"), "{rendered}");
+        assert!(!rendered.contains("name_prefix"), "{rendered}");
+        assert!(!rendered.contains("refers to it"), "{rendered}");
+    }
+    // Plan and apply refresh managed rows before diagnosing the ordering conflict.
     assert!(
-        rendered.contains("because mock.test.resource.e refers to it"),
-        "{rendered}"
+        scenario
+            .operations()
+            .lines()
+            .all(|line| line.starts_with("read ")),
+        "{}",
+        scenario.operations(),
     );
-    assert!(!rendered.contains("state refresh"), "{rendered}");
+}
+
+#[test]
+fn wait_depends_on_prior_value_now_through_wait_plan_error() {
+    assert_prior_value_transition_rejected(false);
+}
+
+#[test]
+fn wait_depends_on_prior_value_and_explicit_now_through_wait_plan_error() {
+    assert_prior_value_transition_rejected(true);
+}
+
+#[test]
+fn wait_depends_on_prior_value_multiple_waits_consumers_and_ordinary_dependent() {
+    for ordinary in [false, true] {
+        let scenario = Scenario::new();
+        configure_prior_value_transition(&scenario, "k1", false, false);
+        let initial = fs::read_to_string(scenario.0.path().join("main.crn")).unwrap();
+        scenario.write(
+            "main.crn",
+            &initial.replace(
+                "let e =",
+                "let f = mock.test.resource { name = 'f' comment = v.name }\nlet e =",
+            ),
+        );
+        scenario.run(&["init", "."]);
+        scenario.run(&["apply", "--auto-approve", "."]);
+        let before = scenario.json("carina.state.json");
+        configure_prior_value_transition(&scenario, "k2", true, false);
+        let desired = fs::read_to_string(scenario.0.path().join("main.crn")).unwrap();
+        let desired = desired.replace("let ready =", "let b =").replace(
+            "comment = ready.identifier",
+            "comment = b.identifier tags = { other = a.identifier }",
+        );
+        scenario.write("main.crn", &format!(
+            "{desired}\nlet a = wait r {{ until = r.comment == 'ready' depends_on = [v] }}\nlet f = mock.test.resource {{ name = 'f' comment = a.identifier tags = {{ other = b.identifier }} }}\n{}",
+            if ordinary {
+                "let direct = mock.test.resource { name = 'direct' comment = v.name }\nlet q = read mock.iam.Roles { name_regex = v.identifier }\nlet through_read = mock.test.resource { name = 'through-read' comment = q.names[0] }"
+            } else { "" },
+        ));
+        scenario.clear();
+        for args in [vec!["plan", "."], vec!["apply", "--auto-approve", "."]] {
+            let output = scenario.output(&args);
+            let rendered = text(&output);
+            assert!(!output.status.success(), "{rendered}");
+            let errors = plan_errors(&output);
+            let expected = PRIOR_VALUE_NOW_THROUGH_WAIT
+                .replace("`ready`", "`a` and `b`")
+                .replace("which waits on", "which wait on");
+            assert_eq!(errors.len(), 2 + usize::from(ordinary), "{rendered}");
+            if ordinary {
+                assert!(
+                    errors[0].contains("because mock.test.resource.direct, mock.test.resource.through_read refer to it"),
+                    "{rendered}"
+                );
+                assert!(errors[0].contains("name_prefix"), "{rendered}");
+                assert!(!errors[0].contains("mock.test.resource.e"), "{rendered}");
+                assert!(!errors[0].contains("mock.test.resource.f"), "{rendered}");
+            }
+            assert_eq!(
+                &errors[usize::from(ordinary)..],
+                [
+                    expected.clone(),
+                    expected.replace("mock.test.resource.e", "mock.test.resource.f")
+                ]
+            );
+            assert_eq!(scenario.json("carina.state.json"), before);
+            assert!(
+                scenario
+                    .operations()
+                    .lines()
+                    .all(|line| line.starts_with("read "))
+            );
+        }
+    }
+}
+
+fn apply_prior_value_in_two_steps(changing_reader: bool) {
+    for explicit in [false, true] {
+        let scenario = applied_prior_value(explicit);
+        configure_prior_value_transition(&scenario, "k1", true, false);
+        scenario.clear();
+        scenario.run(&["apply", "--auto-approve", "."]);
+        assert!(scenario.operations().contains("update test.resource.e"));
+        let state = scenario.json("carina.state.json");
+        let e = state["resources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["identity"] == "e")
+            .unwrap();
+        let v = e["dependency_bindings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|dependency| dependency["identity"] == "v")
+            .unwrap();
+        assert_eq!(v["kind"], "OrderOnlyThroughWait", "{state:#}");
+
+        configure_prior_value_transition(&scenario, "k2", true, false);
+        if changing_reader {
+            // Give the reader a pending update to observe target -> wait -> reader.
+            // With no reader effect, the unused wait is omitted from this apply.
+            let config = fs::read_to_string(scenario.0.path().join("main.crn")).unwrap();
+            scenario.write(
+                "main.crn",
+                &config.replace(
+                    "comment = ready.identifier",
+                    "comment = ready.identifier tags = { stage = 'second' }",
+                ),
+            );
+        }
+        scenario.clear();
+        scenario.run(&["apply", "--auto-approve", "."]);
+        scenario.assert_order(
+            Target::DestroyBeforeCreate,
+            if changing_reader {
+                Reader::Update
+            } else {
+                Reader::Unchanged
+            },
+            false,
+        );
+        scenario.clean();
+    }
+}
+
+#[test]
+fn wait_depends_on_prior_value_two_applies_succeed() {
+    apply_prior_value_in_two_steps(false);
+}
+
+#[test]
+fn wait_depends_on_prior_value_two_applies_order_changing_reader() {
+    apply_prior_value_in_two_steps(true);
 }
 
 #[test]

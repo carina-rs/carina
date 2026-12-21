@@ -514,6 +514,25 @@ pub struct ReplacementAdmissionError {
     pub(crate) cause: CreateBeforeDestroyError,
 }
 impl ReplacementAdmissionError {
+    pub(crate) fn into_plan_errors(mut self) -> Vec<crate::plan::PlanError> {
+        let Some(dependents) = self.required_by.take() else {
+            return vec![self.into_plan_error()];
+        };
+        let (ordinary, wait_errors) = dependents.split_prior_value_wait_errors();
+        let mut errors = Vec::new();
+        if let Some(dependents) = ordinary {
+            self.required_by = Some(dependents);
+            errors.push(self.into_plan_error());
+        }
+        errors.extend(wait_errors.into_iter().map(|error| {
+            crate::plan::PlanError::new(
+                error.resource.as_inner().clone(),
+                crate::plan::PlanErrorKind::PriorValueNowThroughWait(error),
+            )
+        }));
+        errors
+    }
+
     pub(crate) fn into_plan_error(self) -> crate::plan::PlanError {
         let kind = match self.required_by {
             Some(dependents) => {
