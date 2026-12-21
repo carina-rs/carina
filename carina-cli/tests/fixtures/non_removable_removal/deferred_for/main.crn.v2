@@ -1,0 +1,8 @@
+let r = mock.test.resource {
+  name = "r"
+}
+
+let guarded = mock.test.resource {
+  name = "guarded2"
+  directives { prevent_destroy = true }
+}

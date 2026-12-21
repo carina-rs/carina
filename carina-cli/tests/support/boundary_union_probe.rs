@@ -20,7 +20,7 @@ impl ProviderFactory for UnionProbeFactory {
     fn create_provider(
         &self,
         _: &ProviderSession,
-    ) -> BoxFuture<'_, ProviderResult<Box<dyn Provider>>> {
+    ) -> BoxFuture<'_, ProviderResult<carina_core::provider::UnboundProvider>> {
         panic!("schema-only validation")
     }
     fn schemas(&self) -> Vec<ValidatedResourceSchema> {

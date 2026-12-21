@@ -2799,7 +2799,7 @@ impl ProviderFactory for ReferenceValidationFactory {
     fn create_provider(
         &self,
         _: &crate::provider::ProviderSession,
-    ) -> BoxFuture<'_, ProviderResult<Box<dyn Provider>>> {
+    ) -> BoxFuture<'_, ProviderResult<crate::provider::UnboundProvider>> {
         unimplemented!()
     }
     fn validate_custom_type(

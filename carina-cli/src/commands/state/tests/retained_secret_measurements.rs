@@ -1,8 +1,7 @@
 //! Public desired values use the same final preparation for refresh and plan.
 use super::*;
 use carina_core::provider::{
-    CanonicalProviderConfigAttributes, Provider, ProviderFactory, ProviderSession,
-    ProviderValidationInputs,
+    CanonicalProviderConfigAttributes, ProviderFactory, ProviderSession, ProviderValidationInputs,
 };
 use carina_core::schema::{ValidatedProviderSchemaWitness, ValidatedResourceSchema};
 use carina_core::value::PersistedValue;
@@ -39,9 +38,13 @@ impl ProviderFactory for MeasurementFactory {
     fn create_provider(
         &self,
         _: &ProviderSession,
-    ) -> BoxFuture<'_, ProviderResult<Box<dyn Provider>>> {
+    ) -> BoxFuture<'_, ProviderResult<carina_core::provider::UnboundProvider>> {
         let provider = Arc::clone(&self.provider);
-        Box::pin(async move { Ok(Box::new(provider) as Box<dyn carina_core::provider::Provider>) })
+        Box::pin(async move {
+            Ok(carina_core::provider::UnboundProvider::new(
+                Box::new(provider) as Box<dyn carina_core::provider::Provider>,
+            ))
+        })
     }
     fn create_normalizer(
         &self,

@@ -19,7 +19,7 @@ use carina_core::schema::{
     AttributeSchema, AttributeType, ResourceSchema, SchemaRegistry, ValidatedConfigSchema,
     ValidatedProviderSchemaWitness, ValidatedResourceSchema,
 };
-use carina_provider_mock::{ConfiguredBuiltinMock, MockBehavior, MockProvider, MockScope};
+use carina_provider_mock::{ConfiguredBuiltinMock, MockBehavior, MockScope};
 
 pub const SECRET: &str = "provider-text-private-4305";
 // SECRET_VALUE_MASK is crate-private in carina-core::schema.
@@ -75,7 +75,7 @@ pub fn round_trip(error: ProviderError) -> ProviderError {
 }
 
 pub struct EchoMock {
-    inner: MockProvider,
+    inner: Box<dyn Provider>,
     failure: Failure,
     // Read/delete have no attribute payload. Like a real provider, retain the
     // credential received during initialization or a prior successful create.
@@ -88,7 +88,8 @@ impl EchoMock {
     pub fn new(failure: Failure) -> Self {
         Self {
             inner: ConfiguredBuiltinMock::new(MockBehavior::default(), MockScope::memory())
-                .create_provider(),
+                .create_provider()
+                .into_inner_for_test(),
             failure,
             password: Mutex::new(None),
             deletes: Default::default(),
@@ -493,13 +494,17 @@ impl ProviderFactory for EchoFactory {
     fn create_provider(
         &self,
         config: &carina_core::provider::ProviderSession,
-    ) -> BoxFuture<'_, ProviderResult<Box<dyn Provider>>> {
+    ) -> BoxFuture<'_, ProviderResult<carina_core::provider::UnboundProvider>> {
         let provider = EchoMock::new(self.0).with_diagnostics(config.diagnostics());
         let config = config.configuration();
         if config.wire_attributes().get("password").is_some() {
             *provider.password.lock().unwrap() = Some(password(config.wire_attributes()));
         }
-        Box::pin(async { Ok(Box::new(provider) as Box<dyn carina_core::provider::Provider>) })
+        Box::pin(async {
+            Ok(carina_core::provider::UnboundProvider::new(
+                Box::new(provider) as Box<dyn carina_core::provider::Provider>,
+            ))
+        })
     }
 
     fn create_normalizer(

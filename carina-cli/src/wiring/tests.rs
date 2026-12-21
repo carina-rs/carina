@@ -1061,6 +1061,7 @@ async fn post_expansion_seam_carries_non_empty_preparation_diagnostics() {
                 state_block_claims: &state_block_claims,
                 resolved_state_block_targets: &resolved_state_block_targets,
                 preparation_errors: Some(preparation_errors),
+                missing_retirements: None,
             },
         ),
         crate::wiring::RowRequest::Render(carina_core::detail_rows::DetailLevel::Full),
@@ -1099,9 +1100,11 @@ impl ProviderFactory for RawEnumStateFactory {
     fn create_provider(
         &self,
         _config: &carina_core::provider::ProviderSession,
-    ) -> BoxFuture<'_, ProviderResult<Box<dyn carina_core::provider::Provider>>> {
+    ) -> BoxFuture<'_, ProviderResult<carina_core::provider::UnboundProvider>> {
         Box::pin(async {
-            Ok(Box::new(RawEnumStateProvider) as Box<dyn carina_core::provider::Provider>)
+            Ok(carina_core::provider::UnboundProvider::new(
+                Box::new(RawEnumStateProvider) as Box<dyn carina_core::provider::Provider>,
+            ))
         })
     }
 
@@ -2585,6 +2588,8 @@ enum ReadBehavior {
     NotFound,
     ApiError,
     NotFoundThenSuccess,
+    TransientThenSuccess,
+    Transient,
 }
 
 fn resolved(resource: Resource) -> ResolvedResource {
@@ -2954,7 +2959,7 @@ async fn plan_desired_pipeline_rejects_unresolved_enums_at_every_schema_position
         fn create_provider(
             &self,
             _config: &carina_core::provider::ProviderSession,
-        ) -> BoxFuture<'_, ProviderResult<Box<dyn carina_core::provider::Provider>>> {
+        ) -> BoxFuture<'_, ProviderResult<carina_core::provider::UnboundProvider>> {
             unreachable!("plan canonicalization test does not create providers")
         }
 
@@ -3908,16 +3913,17 @@ async fn instantiate_provider_into_router_propagates_normalizer_creation_failure
         fn create_provider(
             &self,
             _config: &carina_core::provider::ProviderSession,
-        ) -> BoxFuture<'_, ProviderResult<Box<dyn carina_core::provider::Provider>>> {
+        ) -> BoxFuture<'_, ProviderResult<carina_core::provider::UnboundProvider>> {
             Box::pin(async {
-                Ok(Box::new(
+                Ok(carina_core::provider::UnboundProvider::new(Box::new(
                     ConfiguredBuiltinMock::new(
                         carina_provider_mock::MockBehavior::default(),
                         carina_provider_mock::MockScope::memory(),
                     )
-                    .create_provider(),
+                    .create_provider()
+                    .into_inner_for_test(),
                 )
-                    as Box<dyn carina_core::provider::Provider>)
+                    as Box<dyn carina_core::provider::Provider>))
             })
         }
 
@@ -4042,17 +4048,18 @@ async fn provider_progress_is_emitted_after_provider_initialization() {
         fn create_provider(
             &self,
             _config: &carina_core::provider::ProviderSession,
-        ) -> BoxFuture<'_, ProviderResult<Box<dyn carina_core::provider::Provider>>> {
+        ) -> BoxFuture<'_, ProviderResult<carina_core::provider::UnboundProvider>> {
             Box::pin(async move {
                 if self.lines.is_empty() {
-                    Ok(Box::new(
+                    Ok(carina_core::provider::UnboundProvider::new(Box::new(
                         ConfiguredBuiltinMock::new(
                             carina_provider_mock::MockBehavior::default(),
                             carina_provider_mock::MockScope::memory(),
                         )
-                        .create_provider(),
+                        .create_provider()
+                        .into_inner_for_test(),
                     )
-                        as Box<dyn carina_core::provider::Provider>)
+                        as Box<dyn carina_core::provider::Provider>))
                 } else {
                     Err(ProviderError::internal(
                         "provider progress was emitted before initialization",
@@ -4183,7 +4190,7 @@ async fn sourced_provider_initialization_error_keeps_provider_and_phase() {
         fn create_provider(
             &self,
             _config: &carina_core::provider::ProviderSession,
-        ) -> BoxFuture<'_, ProviderResult<Box<dyn carina_core::provider::Provider>>> {
+        ) -> BoxFuture<'_, ProviderResult<carina_core::provider::UnboundProvider>> {
             Box::pin(async {
                 Err(
                     carina_plugin_host::wasm_factory::decode_initialize_string_error_for_test(
@@ -4289,16 +4296,18 @@ impl ProviderFactory for ProviderConfigConstraintFactory {
     fn create_provider(
         &self,
         _config: &carina_core::provider::ProviderSession,
-    ) -> BoxFuture<'_, ProviderResult<Box<dyn carina_core::provider::Provider>>> {
+    ) -> BoxFuture<'_, ProviderResult<carina_core::provider::UnboundProvider>> {
         self.creates.fetch_add(1, Ordering::SeqCst);
         Box::pin(async {
-            Ok(Box::new(
+            Ok(carina_core::provider::UnboundProvider::new(Box::new(
                 ConfiguredBuiltinMock::new(
                     carina_provider_mock::MockBehavior::default(),
                     carina_provider_mock::MockScope::memory(),
                 )
-                .create_provider(),
-            ) as Box<dyn carina_core::provider::Provider>)
+                .create_provider()
+                .into_inner_for_test(),
+            )
+                as Box<dyn carina_core::provider::Provider>))
         })
     }
 
@@ -4489,10 +4498,12 @@ impl ProviderFactory for CascadeAwsccFactory {
     fn create_provider(
         &self,
         _config: &carina_core::provider::ProviderSession,
-    ) -> BoxFuture<'_, ProviderResult<Box<dyn carina_core::provider::Provider>>> {
+    ) -> BoxFuture<'_, ProviderResult<carina_core::provider::UnboundProvider>> {
         Box::pin(async {
-            Ok(Box::new(CascadeCreateProvider::default())
-                as Box<dyn carina_core::provider::Provider>)
+            Ok(carina_core::provider::UnboundProvider::new(
+                Box::new(CascadeCreateProvider::default())
+                    as Box<dyn carina_core::provider::Provider>,
+            ))
         })
     }
 
@@ -4714,6 +4725,13 @@ impl Provider for ReadWithRetryProvider {
                 )),
                 ReadBehavior::NotFound => Err(ProviderError::not_found("missing")),
                 ReadBehavior::ApiError => Err(ProviderError::api_error("boom")),
+                ReadBehavior::TransientThenSuccess if attempt >= 3 => Ok(ReadOutcome::found(
+                    AppliedState::new(id, identifier.as_str(), HashMap::new()).unwrap(),
+                )),
+                ReadBehavior::Transient | ReadBehavior::TransientThenSuccess => {
+                    Err(ProviderError::api_error("temporarily unavailable")
+                        .with_retryability(carina_core::provider_text::Retryability::Transient))
+                }
                 ReadBehavior::NotFoundThenSuccess if attempt == 0 => {
                     Err(ProviderError::not_found("missing"))
                 }
@@ -4840,10 +4858,12 @@ impl ProviderFactory for ManagedAndDataSourceFactory {
     fn create_provider(
         &self,
         _config: &carina_core::provider::ProviderSession,
-    ) -> BoxFuture<'_, ProviderResult<Box<dyn carina_core::provider::Provider>>> {
+    ) -> BoxFuture<'_, ProviderResult<carina_core::provider::UnboundProvider>> {
         Box::pin(async {
-            Ok(Box::new(ReadWithRetryProvider::new(ReadBehavior::Success))
-                as Box<dyn carina_core::provider::Provider>)
+            Ok(carina_core::provider::UnboundProvider::new(
+                Box::new(ReadWithRetryProvider::new(ReadBehavior::Success))
+                    as Box<dyn carina_core::provider::Provider>,
+            ))
         })
     }
 
@@ -5022,6 +5042,43 @@ async fn read_with_retry_translates_not_found_to_state_not_found() {
 }
 
 #[tokio::test]
+async fn confirmed_missing_canonical_not_found_mints_evidence_without_a_policy() {
+    use crate::commands::shared::managed_refresh::{
+        read_managed_observation, retire_confirmed_missing,
+    };
+    let provider = std::sync::Arc::new(ReadWithRetryProvider::new(ReadBehavior::NotFound));
+    let boundary =
+        crate::provider_text_fixtures::boundary(Box::new(std::sync::Arc::clone(&provider)));
+    let id = ResourceId::with_provider_identity("test", "test.Resource", "gone", None);
+    let mut state = carina_state::StateFile::new();
+    state
+        .upsert_resource(
+            carina_state::ResourceState::try_applied("test.Resource", "gone", "test", "gone-id")
+                .unwrap(),
+        )
+        .unwrap();
+    let target = carina_state::PreparedRows::from_state(
+        Some(&state),
+        &carina_state::ResolvedRemovedClaims::resolve(&[], None),
+    )
+    .refreshable
+    .current(&id)
+    .unwrap()
+    .read_target()
+    .unwrap();
+    let read = read_managed_observation(&boundary, &target, Some(&state))
+        .await
+        .unwrap();
+    assert!(!read.value.exists);
+    let evidence = read
+        .not_found
+        .expect("a live NotFound error mints evidence");
+    assert!(retire_confirmed_missing(&mut state, &evidence).unwrap());
+    assert!(state.resources().is_empty());
+    assert_eq!(provider.read_calls(), 1);
+}
+
+#[tokio::test]
 async fn read_with_retry_propagates_other_errors() {
     let provider = ReadWithRetryProvider::new(ReadBehavior::ApiError);
     let provider = std::sync::Arc::new(provider);
@@ -5058,6 +5115,50 @@ async fn read_with_retry_does_not_retry_not_found() {
     assert_eq!(state.id, id);
     assert_eq!(state.identifier, None);
     assert_eq!(provider.read_calls(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn managed_observation_uses_three_transient_retries_for_every_target() {
+    for deposed in [false, true] {
+        for succeeds in [false, true] {
+            let behavior = if succeeds {
+                ReadBehavior::TransientThenSuccess
+            } else {
+                ReadBehavior::Transient
+            };
+            let provider = std::sync::Arc::new(ReadWithRetryProvider::new(behavior));
+            let boundary =
+                crate::provider_text_fixtures::boundary(Box::new(std::sync::Arc::clone(&provider)));
+            let id = ResourceId::with_provider_identity("test", "test.Resource", "r", None);
+            let identifier = crate::fixture_applied_identifier("r-id");
+            let target = crate::test_support::refresh_target(&id, &identifier);
+            let started = tokio::time::Instant::now();
+            let result = if deposed {
+                carina_core::managed_read::read_managed_resource(&boundary, &id, &identifier)
+                    .await
+                    .map(|read| read.into_state())
+            } else {
+                crate::commands::shared::managed_refresh::read_managed_observation(
+                    &boundary, &target, None,
+                )
+                .await
+                .map(|read| {
+                    assert!(read.not_found.is_none());
+                    read.value
+                })
+            };
+            assert_eq!(provider.read_calls(), 4);
+            assert_eq!(started.elapsed(), std::time::Duration::from_secs(7));
+            if succeeds {
+                assert!(result.unwrap().exists);
+            } else {
+                assert!(matches!(
+                    result,
+                    Err(carina_core::provider::HostError::ApiError(_))
+                ));
+            }
+        }
+    }
 }
 
 #[tokio::test]
@@ -5099,7 +5200,7 @@ async fn outcome_unknown_refresh_preserves_managed_and_orphan_rows_without_provi
     .next()
     .unwrap()
     .1;
-    let refreshed_orphan = refresh_loaded_orphan_with_retry(
+    let refreshed_orphan = observe_loaded_orphan_with_retry(
         &crate::provider_text_fixtures::boundary(Box::new(std::sync::Arc::clone(&provider))),
         orphan,
         None,
@@ -5107,8 +5208,9 @@ async fn outcome_unknown_refresh_preserves_managed_and_orphan_rows_without_provi
     )
     .await
     .expect("an outcome-unknown orphan must be carried without a read");
+    assert!(refreshed_orphan.not_found.is_none());
     assert!(matches!(
-        refreshed_orphan.current(),
+        refreshed_orphan.value.current(),
         Current::CreateOutcomeUnknown(refreshed_unknown) if refreshed_unknown == &unknown
     ));
     assert_eq!(provider.read_calls(), 0);
@@ -5255,7 +5357,7 @@ fn normalize_state_with_ctx_prepares_config_inside_time_enabled_multithread_runt
         fn create_provider(
             &self,
             _config: &carina_core::provider::ProviderSession,
-        ) -> BoxFuture<'_, ProviderResult<Box<dyn carina_core::provider::Provider>>> {
+        ) -> BoxFuture<'_, ProviderResult<carina_core::provider::UnboundProvider>> {
             Box::pin(async { unreachable!("state normalization does not create providers") })
         }
 
@@ -7593,16 +7695,18 @@ impl ProviderFactory for DeferredForCollisionFactory {
         _config: &carina_core::provider::ProviderSession,
     ) -> carina_core::provider::BoxFuture<
         '_,
-        carina_core::provider::ProviderResult<Box<dyn carina_core::provider::Provider>>,
+        carina_core::provider::ProviderResult<carina_core::provider::UnboundProvider>,
     > {
         Box::pin(async {
-            Ok(Box::new(
+            Ok(carina_core::provider::UnboundProvider::new(Box::new(
                 ConfiguredBuiltinMock::new(
                     carina_provider_mock::MockBehavior::default(),
                     carina_provider_mock::MockScope::memory(),
                 )
-                .create_provider(),
-            ) as Box<dyn carina_core::provider::Provider>)
+                .create_provider()
+                .into_inner_for_test(),
+            )
+                as Box<dyn carina_core::provider::Provider>))
         })
     }
 
@@ -7721,16 +7825,18 @@ impl ProviderFactory for AssociationCreateOnlyFactory {
         _config: &carina_core::provider::ProviderSession,
     ) -> carina_core::provider::BoxFuture<
         '_,
-        carina_core::provider::ProviderResult<Box<dyn carina_core::provider::Provider>>,
+        carina_core::provider::ProviderResult<carina_core::provider::UnboundProvider>,
     > {
         Box::pin(async {
-            Ok(Box::new(
+            Ok(carina_core::provider::UnboundProvider::new(Box::new(
                 ConfiguredBuiltinMock::new(
                     carina_provider_mock::MockBehavior::default(),
                     carina_provider_mock::MockScope::memory(),
                 )
-                .create_provider(),
-            ) as Box<dyn carina_core::provider::Provider>)
+                .create_provider()
+                .into_inner_for_test(),
+            )
+                as Box<dyn carina_core::provider::Provider>))
         })
     }
 
@@ -11885,16 +11991,18 @@ impl carina_core::provider::ProviderFactory for RegionIdentityFactory {
         _config: &carina_core::provider::ProviderSession,
     ) -> carina_core::provider::BoxFuture<
         '_,
-        carina_core::provider::ProviderResult<Box<dyn carina_core::provider::Provider>>,
+        carina_core::provider::ProviderResult<carina_core::provider::UnboundProvider>,
     > {
         Box::pin(async {
-            Ok(Box::new(
+            Ok(carina_core::provider::UnboundProvider::new(Box::new(
                 ConfiguredBuiltinMock::new(
                     carina_provider_mock::MockBehavior::default(),
                     carina_provider_mock::MockScope::memory(),
                 )
-                .create_provider(),
-            ) as Box<dyn carina_core::provider::Provider>)
+                .create_provider()
+                .into_inner_for_test(),
+            )
+                as Box<dyn carina_core::provider::Provider>))
         })
     }
 
@@ -15172,16 +15280,17 @@ mod resolved_value_constraint_gate {
         fn create_provider(
             &self,
             _config: &carina_core::provider::ProviderSession,
-        ) -> BoxFuture<'_, ProviderResult<Box<dyn carina_core::provider::Provider>>> {
+        ) -> BoxFuture<'_, ProviderResult<carina_core::provider::UnboundProvider>> {
             Box::pin(async {
-                Ok(Box::new(
+                Ok(carina_core::provider::UnboundProvider::new(Box::new(
                     ConfiguredBuiltinMock::new(
                         carina_provider_mock::MockBehavior::default(),
                         carina_provider_mock::MockScope::memory(),
                     )
-                    .create_provider(),
+                    .create_provider()
+                    .into_inner_for_test(),
                 )
-                    as Box<dyn carina_core::provider::Provider>)
+                    as Box<dyn carina_core::provider::Provider>))
             })
         }
 
@@ -15294,11 +15403,13 @@ mod resolved_value_constraint_gate {
         fn create_provider(
             &self,
             _config: &carina_core::provider::ProviderSession,
-        ) -> BoxFuture<'_, ProviderResult<Box<dyn carina_core::provider::Provider>>> {
+        ) -> BoxFuture<'_, ProviderResult<carina_core::provider::UnboundProvider>> {
             let reads = self.reads.clone();
             Box::pin(async move {
-                Ok(Box::new(RecordingDataSourceProvider { reads })
-                    as Box<dyn carina_core::provider::Provider>)
+                Ok(carina_core::provider::UnboundProvider::new(Box::new(
+                    RecordingDataSourceProvider { reads },
+                )
+                    as Box<dyn carina_core::provider::Provider>))
             })
         }
 
@@ -16522,12 +16633,15 @@ async fn builtin_wiring_keeps_alias_storage_and_normalizer_observations_scoped()
                     legacy
                 };
                 assert!(
-                    provider
-                        .read(&read_id, &identifier, carina_core::provider::ReadRequest)
-                        .await
-                        .unwrap()
-                        .into_state()
-                        .exists
+                    carina_core::managed_read::read_managed_resource_once(
+                        &provider,
+                        &read_id,
+                        &identifier
+                    )
+                    .await
+                    .unwrap()
+                    .into_state()
+                    .exists
                 );
                 carina_core::executor::dispatch_delete(
                     &provider,
@@ -16541,12 +16655,15 @@ async fn builtin_wiring_keeps_alias_storage_and_normalizer_observations_scoped()
                 .await
                 .unwrap();
                 assert!(
-                    !provider
-                        .read(&id, &identifier, carina_core::provider::ReadRequest)
-                        .await
-                        .unwrap()
-                        .into_state()
-                        .exists
+                    !carina_core::managed_read::read_managed_resource_once(
+                        &provider,
+                        &id,
+                        &identifier
+                    )
+                    .await
+                    .unwrap()
+                    .into_state()
+                    .exists
                 );
                 assert_eq!(runtime.provider_load_count(), 1);
             }

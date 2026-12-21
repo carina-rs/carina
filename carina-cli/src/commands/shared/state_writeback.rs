@@ -19,9 +19,8 @@ use carina_core::plan::{Plan, ReplaceDisplayInfo, ReplacementPreviousAttributesF
 #[cfg(test)]
 use carina_core::provider::SentRecord;
 use carina_core::provider::{
-    AppliedIdentifier, ComparisonResolutionError, HostIdentifiedCreate, InFlightCreate,
-    InFlightPersistence, PersistedAttributes, ProviderRouter, ResolvedComparisonTable,
-    UnknownCreateOutcome,
+    AppliedIdentifier, HostIdentifiedCreate, InFlightCreate, InFlightPersistence,
+    PersistedAttributes, ProviderRouter, ResolvedComparisonTable, UnknownCreateOutcome,
 };
 use carina_core::resource::{
     AbsoluteBindingAddress, Current, ModuleSource, PersistedDirectiveFieldChange,
@@ -42,6 +41,7 @@ use serde::{Deserialize, Serialize};
 use crate::commands::plan::{LoadedUpstreamBindings, MovedOrigins};
 use crate::commands::shared::incremental_state_saver::FinalStateBase;
 use crate::commands::shared::lock_heartbeat::StateLockRef;
+use crate::commands::shared::managed_refresh::{ApplyStateRemovals, RemovalAuthority};
 use crate::error::AppError;
 
 mod post_writeback;
@@ -62,6 +62,10 @@ pub(crate) fn post_writeback_fixture(
         Plan::new(),
         SchemaRegistry::new(),
         None,
+        ApplyStateRemovals::new(
+            carina_state::ResolvedRemovedClaims::resolve(&[], None),
+            Default::default(),
+        ),
     )
     .build_state(state, result)
     .expect("observation fixture must pass the actual state-building boundary")
@@ -438,6 +442,8 @@ pub(crate) struct ApplyStateSaveInputs<S = ModuleSource> {
     references: Option<carina_core::references::ResolvedReferences>,
     final_desired: Option<crate::wiring::ReleaseWitness>,
     name_override_cleanup: carina_core::name_override::NameOverrideCleanup,
+    removals: ApplyStateRemovals,
+    recovery_state: Option<StateFile>,
 }
 
 impl<S: Clone> ApplyStateSaveInputs<S> {
@@ -446,8 +452,10 @@ impl<S: Clone> ApplyStateSaveInputs<S> {
         plan: Plan<S>,
         schemas: SchemaRegistry,
         planned_secret_hashes: Option<HashMap<ResourceId, PersistedAttributes>>,
+        removals: ApplyStateRemovals,
         provider: &ProviderRouter,
-    ) -> Result<Self, ComparisonResolutionError> {
+    ) -> Result<Self, AppError> {
+        removals.validate(plan.effects())?;
         let comparison_ids = writeback_comparison_ids(&sorted_resources, &plan);
         let comparisons = provider.resolve_comparisons(&schemas, comparison_ids)?;
         Ok(Self {
@@ -459,7 +467,14 @@ impl<S: Clone> ApplyStateSaveInputs<S> {
             references: None,
             final_desired: None,
             name_override_cleanup: Default::default(),
+            removals,
+            recovery_state: None,
         })
+    }
+
+    pub(crate) fn with_recovery_state(mut self, state: Option<&StateFile>) -> Self {
+        self.recovery_state = state.cloned();
+        self
     }
 
     pub(crate) fn with_reference_evidence(
@@ -491,12 +506,32 @@ impl<S: Clone> ApplyStateSaveInputs<S> {
         &self.schemas
     }
 
+    /// The same required removal authority drives persistence, reporting and
+    /// subsequent state rebuilds; callers cannot supply separate collections.
+    pub(crate) async fn execute_state_only_effects(
+        &self,
+        color_mode: crate::output_style::ColorMode,
+        state: Option<&mut StateFile>,
+        writer: &super::incremental_state_saver::MidRunStateWriter,
+        cancel: &carina_core::shutdown::ShutdownToken,
+    ) -> Result<usize, AppError> {
+        self.removals
+            .persist(state, writer, &self.sorted_resources, &self.schemas, cancel)
+            .await?;
+        super::effect_execution::execute_state_only_effects(
+            color_mode,
+            self.plan.effects(),
+            &self.removals,
+        )
+    }
+
     #[cfg(test)]
     pub(crate) fn new_for_test(
         sorted_resources: Vec<ResolvedResource<S>>,
         plan: Plan<S>,
         schemas: SchemaRegistry,
         planned_secret_hashes: Option<HashMap<ResourceId, PersistedAttributes>>,
+        removals: ApplyStateRemovals,
     ) -> Self {
         let comparison_ids = writeback_comparison_ids(&sorted_resources, &plan);
         let (schemas, provider) =
@@ -506,6 +541,7 @@ impl<S: Clone> ApplyStateSaveInputs<S> {
             plan,
             schemas,
             planned_secret_hashes,
+            removals,
             &provider,
         )
         .expect("test state-save inputs must resolve every comparison")
@@ -1524,6 +1560,7 @@ fn plan_displaced_identifier_deposes<S>(
     wb: &mut WritebackPlan<'_, S>,
     input: &DecomposeInput<'_, '_, S>,
     moved_origins: &MovedOrigins,
+    removals: &ApplyStateRemovals,
 ) -> Result<(), AppError> {
     let create_side_ids = create_side_upsert_ids(input.plan);
     for (id, upsert) in &wb.upserts {
@@ -1544,16 +1581,7 @@ fn plan_displaced_identifier_deposes<S>(
             continue;
         };
         if !input.failed_refreshes.contains(id.as_inner())
-            && input
-                .managed_current
-                .get(id.as_inner())
-                .is_some_and(|current| match current {
-                    Current::Absent(_state) => true,
-                    Current::Present(_present) => false,
-                    Current::CreateInFlight(_pending) => false,
-                    Current::CreateOutcomeUnknown(_unknown) => false,
-                    Current::MissingIdentifier(_state) => false,
-                })
+            && removals.confirms_displaced_missing(input.state_file, id.as_inner())?
         {
             continue;
         }
@@ -1624,13 +1652,15 @@ struct DecomposeInput<'a, 's, S = ModuleSource> {
 #[cfg(test)]
 fn decompose<'a, S>(input: DecomposeInput<'a, '_, S>) -> Result<WritebackPlan<'a, S>, AppError> {
     let moved_origins = MovedOrigins::from_plan(input.plan);
-    decompose_with_moved_origins(input, &moved_origins, &[])
+    let removals = explicit_removals_for_test(input.plan);
+    decompose_with_moved_origins(input, &moved_origins, &[], &removals)
 }
 
 fn decompose_with_moved_origins<'a, S>(
     input: DecomposeInput<'a, '_, S>,
     moved_origins: &MovedOrigins,
     runtime_replacements: &'a [carina_core::replacement::ReplacementWriteback],
+    removals: &ApplyStateRemovals,
 ) -> Result<WritebackPlan<'a, S>, AppError> {
     let state_file = input.state_file;
     let sorted_resources = input.sorted_resources;
@@ -1684,7 +1714,9 @@ fn decompose_with_moved_origins<'a, S>(
             continue;
         } else if let Some(current) = managed_current.get(&resource.id) {
             match current {
-                Current::Absent(_state) => wb.add_cleanup(resource.resolved_id())?,
+                // This projection can be synthesized from a snapshot. Only
+                // classified recovery evidence can retire the persisted row.
+                Current::Absent(_state) => {}
                 Current::Present(present) => {
                     wb.add_upsert(resource, UpsertSource::CurrentPresent(present.state()))?
                 }
@@ -1821,6 +1853,16 @@ fn decompose_with_moved_origins<'a, S>(
 
         if let Effect::Move { from, .. } = effect {
             wb.add_moved_from_row(from.clone())?;
+        } else if let Effect::Remove { id } = effect {
+            match removals.authority(id)? {
+                RemovalAuthority::Explicit => wb.add_cleanup(id.clone())?,
+                RemovalAuthority::RecordedInSavedPlan(recorded) => {
+                    wb.add_cleanup(recorded.id().clone())?;
+                }
+                // Confirmed retirements use the shared function; already
+                // absent current instances must retain deposed generations.
+                RemovalAuthority::ConfirmedMissing(_) | RemovalAuthority::AlreadyRemoved => {}
+            }
         } else {
             for id in effect.writeback_cleanup_ids(successfully_deleted) {
                 wb.add_cleanup(id)?;
@@ -1828,9 +1870,17 @@ fn decompose_with_moved_origins<'a, S>(
         }
     }
 
-    plan_displaced_identifier_deposes(&mut wb, &input, moved_origins)?;
+    plan_displaced_identifier_deposes(&mut wb, &input, moved_origins, removals)?;
 
     Ok(wb)
+}
+
+#[cfg(test)]
+fn explicit_removals_for_test<S>(plan: &Plan<S>) -> ApplyStateRemovals {
+    ApplyStateRemovals::new(
+        carina_state::ResolvedRemovedClaims::from_effects(plan.effects()),
+        super::managed_refresh::MissingStateRetirements::default(),
+    )
 }
 
 #[cfg(test)]
@@ -1882,6 +1932,7 @@ pub(crate) fn build_state_after_apply<S: Clone>(
         None,
         &[],
         None,
+        &explicit_removals_for_test(plan),
     )
 }
 
@@ -1892,6 +1943,7 @@ fn build_state_after_apply_with_comparisons<S: Clone>(
     references: Option<&carina_core::references::ResolvedReferences>,
     runtime_replacements: &[carina_core::replacement::ReplacementWriteback],
     final_desired: Option<&crate::wiring::ReleaseWitness>,
+    removals: &ApplyStateRemovals,
 ) -> Result<StateFile, AppError> {
     let ApplyStateSave {
         state_file,
@@ -1905,6 +1957,7 @@ fn build_state_after_apply_with_comparisons<S: Clone>(
         schemas,
     } = save;
     let mut state = state_file;
+    removals.apply_to(&mut state, plan.effects())?;
     let moved_origins = MovedOrigins::from_plan(plan);
 
     let writeback = decompose_with_moved_origins(
@@ -1921,6 +1974,7 @@ fn build_state_after_apply_with_comparisons<S: Clone>(
         },
         &moved_origins,
         runtime_replacements,
+        removals,
     )?;
     for (id, planned) in &writeback.upserts {
         let resource = planned.resource;
@@ -2207,6 +2261,10 @@ mod post_apply_states_tests {
             Plan::new(),
             SchemaRegistry::new(),
             None,
+            ApplyStateRemovals::new(
+                carina_state::ResolvedRemovedClaims::resolve(&[], None),
+                Default::default(),
+            ),
         )
         .build_state(StateFile::new(), &result)
         .unwrap();
@@ -2662,6 +2720,76 @@ mod apply_state_save_tests {
     }
 
     #[test]
+    fn hand_built_absent_current_cannot_retire_persisted_row() {
+        let resource = resolved(Resource::with_provider(
+            "mock",
+            "test.Resource",
+            "main",
+            None,
+        ));
+        let state = state_with_default_directives();
+        let absent = HashMap::from([(
+            resource.id.clone(),
+            Current::from_snapshot(SnapshotState::not_found(resource.id.clone())),
+        )]);
+        let saved = build_state_after_apply(
+            ApplyStateSave {
+                state_file: state,
+                sorted_resources: std::slice::from_ref(&resource),
+                runtime_synthesized_resources: &[],
+                managed_current: &absent,
+                applied_states: &HashMap::new(),
+                plan: &Plan::new(),
+                successfully_deleted: &HashSet::new(),
+                failed_refreshes: &HashSet::new(),
+                schemas: &SchemaRegistry::new(),
+            },
+            None,
+        )
+        .unwrap();
+        assert!(saved.find_resource_for_id(&resource.id).is_some());
+    }
+
+    #[test]
+    fn hand_built_absence_cannot_discard_displaced_identifier() {
+        let resource = resolved(Resource::with_provider(
+            "mock",
+            "test.Resource",
+            "main",
+            None,
+        ));
+        let id = resource.id.clone();
+        let mut plan = Plan::new();
+        plan.add(Effect::Create(resource.clone()));
+        let absent = HashMap::from([(id.clone(), Current::absent(id.clone()))]);
+        let applied = HashMap::from([(
+            id.clone(),
+            Applied::Imported(
+                SnapshotState::existing(id.clone(), []).with_identifier("provider-new"),
+            ),
+        )]);
+        let saved = build_state_after_apply(
+            ApplyStateSave {
+                state_file: state_with_default_directives(),
+                sorted_resources: std::slice::from_ref(&resource),
+                runtime_synthesized_resources: &[],
+                managed_current: &absent,
+                applied_states: &applied,
+                plan: &plan,
+                successfully_deleted: &HashSet::new(),
+                failed_refreshes: &HashSet::new(),
+                schemas: &SchemaRegistry::new(),
+            },
+            None,
+        )
+        .unwrap();
+        let row = saved.find_resource_for_id(&id).unwrap();
+        assert_eq!(row.identifier().unwrap().as_str(), "provider-new");
+        assert_eq!(row.deposed.len(), 1);
+        assert_eq!(row.deposed[0].identifier, "provider-main");
+    }
+
+    #[test]
     fn persisted_directive_changes_describe_every_persisted_field() {
         let changed = |resource: ResolvedResource, expected_field: PersistedDirectiveField| {
             let plan = Plan::new();
@@ -2900,15 +3028,19 @@ mod apply_state_save_tests {
                     carina_provider_mock::MockBehavior::default(),
                     carina_provider_mock::MockScope::memory(),
                 )
-                .create_provider(),
+                .create_provider()
+                .into_inner_for_test(),
             )),
         );
 
+        let plan = Plan::new();
+        let removals = explicit_removals_for_test(&plan);
         let result = ApplyStateSaveInputs::new(
             vec![resource],
-            Plan::new(),
+            plan,
             SchemaRegistry::new(),
             None,
+            removals,
             &provider,
         );
         let Err(error) = result else {
@@ -2916,9 +3048,9 @@ mod apply_state_save_tests {
         };
         assert!(matches!(
             error,
-            carina_core::provider::ComparisonResolutionError::MissingResourceSchema {
+            AppError::ComparisonResolution(carina_core::provider::ComparisonResolutionError::MissingResourceSchema {
                 id: actual
-            } if actual == id
+            }) if actual == id
         ));
     }
 
@@ -2968,7 +3100,11 @@ mod apply_state_save_tests {
         provider.add_provider(
             "mock".into(),
             crate::provider_text_fixtures::initialized(Box::new(
-                runtime.builtin_mock().unwrap().create_provider(),
+                runtime
+                    .builtin_mock()
+                    .unwrap()
+                    .create_provider()
+                    .into_inner_for_test(),
             )),
         );
         let rules = |key: &str, default: bool| {
@@ -3039,8 +3175,10 @@ mod apply_state_save_tests {
             )
             .await
             .unwrap();
+        let plan = Plan::new();
+        let removals = explicit_removals_for_test(&plan);
         let inputs =
-            ApplyStateSaveInputs::new(vec![resource], Plan::new(), schemas, None, &provider)
+            ApplyStateSaveInputs::new(vec![resource], plan, schemas, None, removals, &provider)
                 .unwrap()
                 .with_reference_evidence(Some(references));
         let mut result = ExecutionResult::empty();
@@ -3091,8 +3229,14 @@ mod apply_state_save_tests {
             None,
         );
 
-        let inputs =
-            ApplyStateSaveInputs::new_for_test(Vec::new(), plan, SchemaRegistry::new(), None);
+        let removals = explicit_removals_for_test(&plan);
+        let inputs = ApplyStateSaveInputs::new_for_test(
+            Vec::new(),
+            plan,
+            SchemaRegistry::new(),
+            None,
+            removals,
+        );
         let comparison = inputs
             .comparisons
             .comparison_for(&runtime_id)
@@ -5662,11 +5806,14 @@ mod apply_state_save_tests {
         )
         .unwrap();
         let resources = vec![resolved(resource)];
+        let plan = Plan::new();
+        let removals = explicit_removals_for_test(&plan);
         let inputs = ApplyStateSaveInputs::new_for_test(
             resources.clone(),
-            Plan::new(),
+            plan,
             SchemaRegistry::new(),
             None,
+            removals,
         )
         .with_name_override_cleanup(cleanup);
         let mut result = ExecutionResult::empty();
@@ -6341,8 +6488,8 @@ mod apply_state_save_tests {
         );
     }
 
-    #[test]
-    fn applied_recreate_after_confirmed_missing_current_does_not_depose_old_identifier() {
+    #[tokio::test]
+    async fn applied_recreate_after_confirmed_missing_current_does_not_depose_old_identifier() {
         let desired = Resource::with_provider("awscc", "ec2.Vpc", "main", None)
             .with_test_binding("main")
             .with_attribute(
@@ -6357,8 +6504,28 @@ mod apply_state_save_tests {
         state_file
             .upsert_resource(existing)
             .expect("test state setup must be valid");
-        let current_state = State::<carina_core::resource::NoPlaceholder>::not_found(id.clone())
-            .with_identifier("vpc-old");
+        let provider = crate::provider_text_fixtures::boundary(Box::new(
+            carina_provider_mock::ConfiguredBuiltinMock::new(
+                carina_provider_mock::MockBehavior::default(),
+                carina_provider_mock::MockScope::memory(),
+            )
+            .create_provider()
+            .into_inner_for_test(),
+        ));
+        let target = crate::test_support::refresh_target(
+            &id,
+            &carina_core::provider::AppliedIdentifier::new("vpc-old").unwrap(),
+        );
+        let read = super::super::managed_refresh::read_managed_observation(
+            &provider,
+            &target,
+            Some(&state_file),
+        )
+        .await
+        .unwrap();
+        let mut missing = super::super::managed_refresh::MissingStateRetirements::default();
+        assert!(read.not_found.is_some());
+        missing.record(read.not_found);
         let applied_state = State::<carina_core::resource::NoPlaceholder>::existing(
             id.clone(),
             HashMap::from([(
@@ -6372,21 +6539,28 @@ mod apply_state_save_tests {
             carina_core::resource::ResolvedResource::new((desired.clone()).into_value_snapshot()),
         ));
 
-        let state = build_state_after_apply(
-            ApplyStateSave {
-                state_file,
-                sorted_resources: std::slice::from_ref(&resolved(desired.clone())),
-                runtime_synthesized_resources: &[],
-                managed_current: &HashMap::from([(id.clone(), Current::from_state(current_state))]),
-                applied_states: &HashMap::from([(id, complete_create(applied_state, &desired))]),
-                plan: &plan,
-                successfully_deleted: &HashSet::new(),
-                failed_refreshes: &HashSet::new(),
-                schemas: &SchemaRegistry::new(),
-            },
+        let inputs = ApplyStateSaveInputs::new_for_test(
+            vec![resolved(desired.clone())],
+            plan,
+            SchemaRegistry::new(),
             None,
-        )
-        .expect("writeback should treat the old identifier as already absent");
+            ApplyStateRemovals::new(
+                carina_state::ResolvedRemovedClaims::resolve(&[], None),
+                Default::default(),
+            )
+            .with_displaced_missing(missing),
+        );
+        let mut result = ExecutionResult::empty();
+        result
+            .managed_current
+            .insert(id.clone(), Current::from_snapshot(read.value));
+        result
+            .applied_states
+            .insert(id, complete_create(applied_state, &desired));
+        let state = inputs
+            .build_state(state_file, &result)
+            .expect("writeback should treat the old identifier as already absent")
+            .into_state();
 
         let row = state
             .find_resource("awscc", "ec2.Vpc", "main")
@@ -6397,7 +6571,7 @@ mod apply_state_save_tests {
         );
         assert!(
             row.deposed.is_empty(),
-            "pre-apply exists=false proves the displaced identifier is already gone"
+            "live absence evidence proves the displaced identifier is already gone"
         );
     }
 
@@ -8490,6 +8664,8 @@ mod apply_state_save_tests {
                 .validate()
                 .unwrap(),
         );
+        let plan = Plan::new();
+        let removals = explicit_removals_for_test(&plan);
         let inputs = ApplyStateSaveInputs::new_for_test(
             vec![resolved(Resource::with_provider(
                 "mock",
@@ -8497,9 +8673,10 @@ mod apply_state_save_tests {
                 "template",
                 None,
             ))],
-            Plan::new(),
+            plan,
             schemas.clone(),
             None,
+            removals,
         );
         let mut result = ExecutionResult::empty();
         result.runtime_synthesized_resources.push(resource);

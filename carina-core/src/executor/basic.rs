@@ -18,11 +18,11 @@ use crate::executor::provider_ready::{
     CheckInput, DataSourceCheckInput, ProviderPreparationContext, ResolvedCheckInput,
     ResourceCheckInput, managed_update_schema, prepare_provider_ready_resource_after_resolution,
 };
+use crate::managed_read::read_managed_resource;
 use crate::provider::{
     AppliedIdentifier, CreateRequest, HostCompletedResume, HostCreateFailureKind,
     HostPartialReadDiagnostic, HostPartialResume, HostProvider, HostResumeFailureKind,
-    HostResumeOutcomeKind, ProviderReadyResource, ProviderRouter, ReadBackEnd, ReadRequest,
-    UpdateRequest,
+    HostResumeOutcomeKind, ProviderReadyResource, ProviderRouter, ReadBackEnd, UpdateRequest,
 };
 use crate::replacement::ScheduledBasicEffect;
 use crate::resolver::resolve_required_ref_value;
@@ -161,13 +161,15 @@ pub(super) async fn refresh_pending_states<S: Clone>(
     let mut refreshes: Vec<_> = pending_refreshes.iter().collect();
     refreshes.sort_by_key(|(left_id, _)| left_id.to_string());
     for (id, identifier) in refreshes {
-        match provider.read(id, identifier, ReadRequest).await {
+        match read_managed_resource(provider, id, identifier).await {
             Ok(outcome) => {
                 observer.on_event(&ExecutionEvent::RefreshSucceeded { id });
                 accumulator.mutate(|result| {
-                    result
-                        .managed_current
-                        .insert(id.clone(), Current::from_snapshot(outcome.into_state()));
+                    result.managed_current.insert(
+                        id.clone(),
+                        Current::from_snapshot(outcome.clone().into_state()),
+                    );
+                    result.recovery_reads.insert(id.clone(), outcome);
                 });
             }
             Err(error) => {
@@ -1517,22 +1519,7 @@ mod process_basic_result_tests {
     }
 
     fn empty_execution_result() -> ExecutionResult {
-        ExecutionResult {
-            success_count: 0,
-            failures: super::super::FailureSink::default(),
-            partial_count: 0,
-            partial_diagnostics: Vec::new(),
-            skip_count: 0,
-            interrupted_count: 0,
-            applied_states: HashMap::new(),
-            runtime_synthesized_resources: Vec::new(),
-            replacement_writeback: Vec::new(),
-            successfully_deleted: HashSet::new(),
-            managed_current: HashMap::new(),
-            data_source_states: HashMap::new(),
-            bindings: ResolvedBindings::default(),
-            failed_refreshes: HashSet::new(),
-        }
+        ExecutionResult::empty()
     }
 
     #[test]

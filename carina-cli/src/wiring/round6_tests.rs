@@ -36,7 +36,7 @@ impl ProviderFactory for NamedFactory {
     fn create_provider(
         &self,
         _: &ProviderSession,
-    ) -> BoxFuture<'_, ProviderResult<Box<dyn Provider>>> {
+    ) -> BoxFuture<'_, ProviderResult<carina_core::provider::UnboundProvider>> {
         unreachable!()
     }
     fn create_normalizer(

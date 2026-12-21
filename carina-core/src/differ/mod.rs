@@ -123,8 +123,9 @@ impl PlanInputSavedAttributes {
 /// Project the differ's managed-resource decision into the attribute
 /// definitiveness required by reference/coalesce resolution.
 ///
-/// This deliberately reuses `diff_present` and the same non-removable-removal
-/// filter as plan generation. It does not compare authored values inside the
+/// This deliberately reuses the checked present diff from plan generation.
+/// Rejected changes are unavailable here so plan generation can collect their
+/// diagnostics. It does not compare authored values inside the
 /// binding layer: callers first resolve the desired resources, then the differ
 /// says whether the refreshed snapshot has no effect, an in-place update, or
 /// an unavailable/replacement result.
@@ -275,7 +276,7 @@ pub(crate) fn managed_binding_stability_for_resources<'a, D: 'a + Clone>(
             )
             .diff
         })?;
-        let changed_attributes = match diff {
+        let changes = match diff {
             PresentDiff::NoChange { .. } => {
                 result.insert(
                     resource.id.clone(),
@@ -283,40 +284,19 @@ pub(crate) fn managed_binding_stability_for_resources<'a, D: 'a + Clone>(
                 );
                 continue;
             }
-            PresentDiff::Update {
-                changed_attributes, ..
-            } => changed_attributes,
+            PresentDiff::Update { changes, .. } => changes,
+            PresentDiff::RejectedAttributeRemoval {
+                error: _,
+                ignored_readable_differences: _,
+            } => {
+                // A rejected change cannot promise stable plan-time bindings.
+                // Plan generation collects its error alongside other diagnostics.
+                result.insert(resource.id.clone(), ManagedBindingStability::Unavailable);
+                continue;
+            }
         };
-        let changed_attributes = plan::filter_non_removable_removals(
-            &resource.id.provider,
-            &resource.id.resource_type,
-            resource,
-            changed_attributes,
-            registry,
-        );
-        if changed_attributes.is_empty() {
-            result.insert(
-                resource.id.clone(),
-                ManagedBindingStability::NoPlannedEffect,
-            );
-            continue;
-        }
-        if PlanningComparison::with_references(references, &resource.id, |context| {
-            let authored_views = comparison::project_authored_attribute_views(
-                &masked,
-                prev_explicit.get(&resource.id),
-                Some(schema.as_schema()),
-                context,
-            );
-            !plan::find_changed_create_only_for_resource(
-                &changed_attributes,
-                resource,
-                &authored_views,
-                schema.as_schema(),
-                context,
-            )
-            .is_empty()
-        })? {
+        let (changed_attributes, changed_create_only) = changes.into_parts();
+        if changed_create_only.is_some() {
             result.insert(resource.id.clone(), ManagedBindingStability::Unavailable);
             continue;
         }
@@ -1063,6 +1043,8 @@ pub enum Diff {
     NoChange(ResourceId),
     /// Resource exists but not in desired state -> needs deletion
     Delete(ResourceId),
+    /// An authored omission is forbidden unless another change requires replacement.
+    RejectedAttributeRemoval(crate::plan::AttributeRemovalError),
 }
 
 impl crate::resource::DifferEq for Diff {
@@ -1092,6 +1074,17 @@ impl crate::resource::DifferEq for Diff {
             }
             (Self::NoChange(left_0), Self::NoChange(right_0)) => left_0 == right_0,
             (Self::Delete(left_0), Self::Delete(right_0)) => left_0 == right_0,
+            (Self::RejectedAttributeRemoval(left), Self::RejectedAttributeRemoval(right)) => {
+                left == right
+            }
+            (
+                Self::RejectedAttributeRemoval(_),
+                Self::Create(_) | Self::Update { .. } | Self::NoChange(_) | Self::Delete(_),
+            ) => false,
+            (
+                Self::Create(_) | Self::Update { .. } | Self::NoChange(_) | Self::Delete(_),
+                Self::RejectedAttributeRemoval(_),
+            ) => false,
             (
                 Self::Create(_left_0),
                 Self::Update {
@@ -1159,7 +1152,13 @@ impl crate::resource::DifferEq for Diff {
 impl Diff {
     /// Returns whether this Diff involves a change
     pub fn is_change(&self) -> bool {
-        !matches!(self, Diff::NoChange(_))
+        match self {
+            Self::Create(_)
+            | Self::Update { .. }
+            | Self::Delete(_)
+            | Self::RejectedAttributeRemoval(_) => true,
+            Self::NoChange(_) => false,
+        }
     }
 }
 
@@ -1175,7 +1174,11 @@ enum PresentDiff<D = ()> {
                 D,
             >,
         >,
-        changed_attributes: Vec<String>,
+        changes: plan::KeptAttributeChanges,
+        ignored_readable_differences: usize,
+    },
+    RejectedAttributeRemoval {
+        error: crate::plan::AttributeRemovalError,
         ignored_readable_differences: usize,
     },
     NoChange {
@@ -1507,11 +1510,14 @@ fn diff_present_resource_with_releases<D: Clone>(
             ..inputs
         },
     );
-    if let PresentDiff::Update { from, .. } = &mut diff {
-        // Filtering exists only to answer whether omission itself is a
-        // provider change. Provider requests still need the complete refreshed
-        // `from` state for read-modify-write implementations.
-        **from = current.state().clone();
+    match &mut diff {
+        PresentDiff::Update { from, .. } => {
+            // Filtering exists only to answer whether omission itself is a
+            // provider change. Provider requests still need the complete refreshed
+            // `from` state for read-modify-write implementations.
+            **from = current.state().clone();
+        }
+        PresentDiff::NoChange { .. } | PresentDiff::RejectedAttributeRemoval { .. } => {}
     }
     PresentDiffResult { diff, releases }
 }
@@ -1540,7 +1546,11 @@ fn diff_existing_resource<D: Clone>(
     current: &State,
     inputs: ExistingComparisonInputs<'_, '_>,
 ) -> PresentDiff<D> {
-    let changes = comparison::find_changed_attributes_with_ignores(
+    let comparison::AttributeChanges {
+        changed,
+        ignored_readable_differences,
+        authored_views,
+    } = comparison::find_changed_attributes_with_ignores(
         comparison::AttributeValueViews::new(
             inputs.masked,
             desired_attributes,
@@ -1554,17 +1564,29 @@ fn diff_existing_resource<D: Clone>(
         inputs.observations,
     );
 
-    if changes.changed.is_empty() {
+    if changed.is_empty() {
         PresentDiff::NoChange {
-            ignored_readable_differences: changes.ignored_readable_differences,
+            ignored_readable_differences,
         }
     } else {
-        PresentDiff::Update {
-            id: authored.id.clone(),
-            from: Box::new(current.clone()),
-            to: Box::new(authored.clone()),
-            changed_attributes: changes.changed,
-            ignored_readable_differences: changes.ignored_readable_differences,
+        match plan::check_attribute_removals(
+            authored,
+            changed,
+            &authored_views,
+            inputs.schema,
+            inputs.context,
+        ) {
+            Ok(changes) => PresentDiff::Update {
+                id: authored.id.clone(),
+                from: Box::new(current.clone()),
+                to: Box::new(authored.clone()),
+                changes,
+                ignored_readable_differences,
+            },
+            Err(error) => PresentDiff::RejectedAttributeRemoval {
+                error,
+                ignored_readable_differences,
+            },
         }
     }
 }
@@ -1754,14 +1776,20 @@ fn diff_with_saved_parts(
             id,
             from,
             to,
-            changed_attributes,
+            changes,
             ..
-        } => Diff::Update {
-            id,
-            from,
-            to: *to,
-            changed_attributes,
-        },
+        } => {
+            let (changed_attributes, _changed_create_only) = changes.into_parts();
+            Diff::Update {
+                id,
+                from,
+                to: *to,
+                changed_attributes,
+            }
+        }
+        PresentDiff::RejectedAttributeRemoval { error, .. } => {
+            Diff::RejectedAttributeRemoval(error)
+        }
         PresentDiff::NoChange { .. } => Diff::NoChange(desired.id.clone()),
     }
 }

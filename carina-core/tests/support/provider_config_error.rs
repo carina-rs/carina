@@ -45,7 +45,7 @@ impl ProviderFactory for NativeConfigErrorFactory {
     fn create_provider(
         &self,
         _: &ProviderSession,
-    ) -> BoxFuture<'_, ProviderResult<Box<dyn Provider>>> {
+    ) -> BoxFuture<'_, ProviderResult<carina_core::provider::UnboundProvider>> {
         unreachable!("failed configuration must not initialize a provider")
     }
 }

@@ -1,0 +1,2 @@
+let r = mock.test.resource { name = "r" }
+let s = mock.test.resource { name = "s" }

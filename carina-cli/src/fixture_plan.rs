@@ -13,9 +13,7 @@ use carina_core::data_source_value::{DataSourceValue, DataSourceValues};
 use carina_core::differ::Orphans;
 use carina_core::executor::UnresolvedResource;
 use carina_core::plan::Plan;
-use carina_core::provider::{
-    BoxFuture, Provider, ProviderFactory, ProviderInstanceKey, ProviderRouter,
-};
+use carina_core::provider::{BoxFuture, ProviderFactory, ProviderInstanceKey, ProviderRouter};
 use carina_core::resource::{Current, ResolvedResource, ResourceId, SnapshotState, State};
 use carina_core::schema::{
     AttributeSchema, AttributeType, DslTransform, ResourceSchema, SchemaRegistry, StructField,
@@ -809,6 +807,7 @@ where
                     state_block_claims: &state_block_claims,
                     resolved_state_block_targets: &resolved_state_block_targets,
                     preparation_errors: None,
+                    missing_retirements: None,
                 },
                 crate::wiring::RowRequest::None,
             ),
@@ -1128,7 +1127,8 @@ impl ProviderFactory for FixtureProviderConfigFactory {
     fn create_provider(
         &self,
         _config: &carina_core::provider::ProviderSession,
-    ) -> BoxFuture<'_, carina_core::provider::ProviderResult<Box<dyn Provider>>> {
+    ) -> BoxFuture<'_, carina_core::provider::ProviderResult<carina_core::provider::UnboundProvider>>
+    {
         Box::pin(async { unreachable!("plan fixture does not instantiate providers") })
     }
 
@@ -1176,7 +1176,8 @@ impl ProviderFactory for ResolvedValueConstraintFixtureFactory {
     fn create_provider(
         &self,
         _config: &carina_core::provider::ProviderSession,
-    ) -> BoxFuture<'_, carina_core::provider::ProviderResult<Box<dyn Provider>>> {
+    ) -> BoxFuture<'_, carina_core::provider::ProviderResult<carina_core::provider::UnboundProvider>>
+    {
         Box::pin(async { unreachable!("plan fixture does not instantiate providers") })
     }
 
@@ -1245,7 +1246,8 @@ impl ProviderFactory for BestFirstPairingFixtureFactory {
     fn create_provider(
         &self,
         _config: &carina_core::provider::ProviderSession,
-    ) -> BoxFuture<'_, carina_core::provider::ProviderResult<Box<dyn Provider>>> {
+    ) -> BoxFuture<'_, carina_core::provider::ProviderResult<carina_core::provider::UnboundProvider>>
+    {
         Box::pin(async { unreachable!("plan fixture does not instantiate providers") })
     }
 
@@ -1319,7 +1321,8 @@ impl ProviderFactory for ReplaceCreateOnlyFixtureFactory {
     fn create_provider(
         &self,
         _config: &carina_core::provider::ProviderSession,
-    ) -> BoxFuture<'_, carina_core::provider::ProviderResult<Box<dyn Provider>>> {
+    ) -> BoxFuture<'_, carina_core::provider::ProviderResult<carina_core::provider::UnboundProvider>>
+    {
         Box::pin(async { unreachable!("plan fixture does not instantiate providers") })
     }
 
@@ -1386,7 +1389,8 @@ impl ProviderFactory for PlanImageFixtureFactory {
     fn create_provider(
         &self,
         _config: &carina_core::provider::ProviderSession,
-    ) -> BoxFuture<'_, carina_core::provider::ProviderResult<Box<dyn Provider>>> {
+    ) -> BoxFuture<'_, carina_core::provider::ProviderResult<carina_core::provider::UnboundProvider>>
+    {
         Box::pin(async { unreachable!("plan fixture does not instantiate providers") })
     }
 
@@ -1443,7 +1447,8 @@ impl ProviderFactory for MovedClaimsPrecedeHeuristicsFixtureFactory {
     fn create_provider(
         &self,
         _config: &carina_core::provider::ProviderSession,
-    ) -> BoxFuture<'_, carina_core::provider::ProviderResult<Box<dyn Provider>>> {
+    ) -> BoxFuture<'_, carina_core::provider::ProviderResult<carina_core::provider::UnboundProvider>>
+    {
         Box::pin(async { unreachable!("plan fixture does not instantiate providers") })
     }
 
@@ -1499,7 +1504,8 @@ impl ProviderFactory for EnumDisplayFixtureFactory {
     fn create_provider(
         &self,
         _config: &carina_core::provider::ProviderSession,
-    ) -> BoxFuture<'_, carina_core::provider::ProviderResult<Box<dyn Provider>>> {
+    ) -> BoxFuture<'_, carina_core::provider::ProviderResult<carina_core::provider::UnboundProvider>>
+    {
         Box::pin(async { unreachable!("plan fixture does not instantiate providers") })
     }
 
@@ -1563,7 +1569,8 @@ impl ProviderFactory for DynamicEnumFixtureFactory {
     fn create_provider(
         &self,
         _config: &carina_core::provider::ProviderSession,
-    ) -> BoxFuture<'_, carina_core::provider::ProviderResult<Box<dyn Provider>>> {
+    ) -> BoxFuture<'_, carina_core::provider::ProviderResult<carina_core::provider::UnboundProvider>>
+    {
         Box::pin(async { unreachable!("plan fixture does not instantiate providers") })
     }
 
@@ -1615,7 +1622,8 @@ impl ProviderFactory for Route53HostedZoneFixtureFactory {
     fn create_provider(
         &self,
         _config: &carina_core::provider::ProviderSession,
-    ) -> BoxFuture<'_, carina_core::provider::ProviderResult<Box<dyn Provider>>> {
+    ) -> BoxFuture<'_, carina_core::provider::ProviderResult<carina_core::provider::UnboundProvider>>
+    {
         Box::pin(async { unreachable!("plan fixture does not instantiate providers") })
     }
 

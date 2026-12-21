@@ -71,6 +71,10 @@
 mod desired_addresses;
 mod plan_reads;
 mod release_witness;
+pub use crate::commands::shared::managed_refresh::ConfirmedNotFound;
+use crate::commands::shared::managed_refresh::{
+    ManagedRefreshRead, MissingStateRetirements, read_managed_observation,
+};
 pub use desired_addresses::ResolvedDesiredAddresses;
 use plan_reads::PostExpansionPlanInput;
 pub(crate) use release_witness::{ReleaseWitness, write_resource_state};
@@ -6845,7 +6849,7 @@ impl<'state> DetectedDeferredForExpansionPrelude<'state> {
         &self,
         inputs: ProjectedPhase1RefreshInputs<'_, '_>,
         managed_current: &mut HashMap<ResourceId, Current>,
-    ) -> Result<(), AppError> {
+    ) -> Result<MissingStateRetirements, AppError> {
         let saved_dep_bindings = self.saved_dependency_bindings();
         let projection = self
             .automatic_moves
@@ -7658,6 +7662,7 @@ pub(crate) async fn prepare_refreshed_desired(
             state_block_claims: &state_blocks.claims,
             resolved_state_block_targets: &state_blocks.targets,
             preparation_errors: None,
+            missing_retirements: None,
         },
     )
     .await
@@ -7749,6 +7754,7 @@ pub(crate) struct PostExpansionPlanEnvironment<'a> {
     pub state_block_claims: &'a StateBlockClaims,
     pub resolved_state_block_targets: &'a ResolvedStateBlockTargets,
     pub preparation_errors: Option<NonEmptyPlanErrors>,
+    pub missing_retirements: Option<&'a MissingStateRetirements>,
 }
 
 /// Successfully resolved resource views retained for plan consumers.
@@ -9085,6 +9091,7 @@ async fn create_plan_from_parsed_with_upstream_with_ctx_inner<E: Clone>(
     // in `commands/apply/mod.rs`.
     let mut orphan_refreshed_ids: HashSet<ResourceId> = HashSet::new();
     let mut orphans = Orphans::new();
+    let mut missing_retirements = MissingStateRetirements::default();
 
     let progress_backend = ProgressBackend::new(color_mode, progress_sink);
     let refresh_phase = refresh.then(|| RefreshPhase::start(&progress_backend));
@@ -9102,7 +9109,7 @@ async fn create_plan_from_parsed_with_upstream_with_ctx_inner<E: Clone>(
         // from their dependencies (#1683). Phase 1: managed resources in
         // parallel. Phase 2: data sources whose input attributes have
         // been resolved against phase 1's `managed_current`.
-        expansion_prelude
+        missing_retirements = expansion_prelude
             .refresh_managed_resource_set(
                 ProjectedPhase1RefreshInputs {
                     provider: provider_ref,
@@ -9125,6 +9132,7 @@ async fn create_plan_from_parsed_with_upstream_with_ctx_inner<E: Clone>(
                 refresh_phase,
                 state_file.as_ref(),
                 ctx.schemas(),
+                &mut missing_retirements,
             )
             .await?;
             orphan_refreshed_ids.extend(
@@ -9225,6 +9233,7 @@ async fn create_plan_from_parsed_with_upstream_with_ctx_inner<E: Clone>(
             state_block_claims,
             resolved_state_block_targets,
             preparation_errors: None,
+            missing_retirements: Some(&missing_retirements),
         },
         row_request,
         |pending_expansion| async {
@@ -10080,36 +10089,9 @@ pub async fn read_with_retry(
     provider: &dyn HostProvider,
     target: &RefreshTarget,
 ) -> Result<State, HostError> {
-    let id = target.id();
-    let identifier = target.identifier();
-    let max_retries = 3;
-    for attempt in 0..=max_retries {
-        match provider
-            .read(id, identifier, carina_core::provider::ReadRequest)
-            .await
-        {
-            Ok(outcome) => return Ok(outcome.into_state()),
-            Err(HostError::NotFound(_)) => {
-                // carina-rs/carina-provider-aws#462: ProviderError::NotFound is
-                // the canonical drift signal — the resource is recorded in state
-                // but no longer exists in the cloud. Translate it into
-                // State::not_found(id) so the planner emits a Create-this-back
-                // plan instead of aborting.
-                return Ok(State::not_found(id.clone()));
-            }
-            Err(e) if attempt < max_retries && e.is_transient() => {
-                let delay = Duration::from_secs(1 << attempt); // 1s, 2s, 4s
-                eprintln!(
-                    "  Transient error reading {}, retrying in {}s...",
-                    id,
-                    delay.as_secs()
-                );
-                tokio::time::sleep(delay).await;
-            }
-            Err(e) => return Err(e),
-        }
-    }
-    unreachable!()
+    read_managed_observation(provider, target, None)
+        .await
+        .map(|read| read.value)
 }
 
 /// Read one managed instance and restore host-owned write-only comparison
@@ -10120,11 +10102,60 @@ pub(crate) async fn read_managed_state_with_retry(
     state_file: Option<&StateFile>,
     schemas: &SchemaRegistry,
 ) -> Result<State, HostError> {
-    let mut state = read_with_retry(provider, target).await?;
+    observe_managed_state_with_retry(provider, target, state_file, schemas)
+        .await
+        .map(|read| read.value)
+}
+
+async fn observe_managed_state_with_retry(
+    provider: &dyn HostProvider,
+    target: &RefreshTarget,
+    state_file: Option<&StateFile>,
+    schemas: &SchemaRegistry,
+) -> Result<ManagedRefreshRead, HostError> {
+    let mut read = read_managed_observation(provider, target, state_file).await?;
     if let Some(state_file) = state_file {
-        state_file.restore_recorded_write_only_attributes_in_state(&mut state, schemas);
+        state_file.restore_recorded_write_only_attributes_in_state(&mut read.value, schemas);
     }
-    Ok(state)
+    Ok(read)
+}
+
+pub(crate) async fn observe_loaded_resource_with_retry(
+    provider: &dyn HostProvider,
+    loaded: RefreshableCurrent,
+    state_file: Option<&StateFile>,
+    schemas: &SchemaRegistry,
+) -> Result<ManagedRefreshRead<Current>, HostError> {
+    match loaded.read_target() {
+        Some(target) => observe_managed_state_with_retry(provider, &target, state_file, schemas)
+            .await
+            .map(|read| read.map(Current::from_snapshot)),
+        None => Ok(ManagedRefreshRead {
+            value: loaded.into_current(),
+            not_found: None,
+        }),
+    }
+}
+
+/// Refresh an orphan minted from the refreshable partition.
+/// Missing identifiers remain typed planner errors without a provider read.
+pub(crate) async fn observe_loaded_orphan_with_retry(
+    provider: &dyn HostProvider,
+    loaded: RefreshableOrphan,
+    state_file: Option<&StateFile>,
+    schemas: &SchemaRegistry,
+) -> Result<ManagedRefreshRead<Orphan>, HostError> {
+    match loaded.read_target() {
+        Some(target) => {
+            let read =
+                observe_managed_state_with_retry(provider, &target, state_file, schemas).await?;
+            Ok(read.map(|state| loaded.into_orphan().with_refreshed_state(state)))
+        }
+        None => Ok(ManagedRefreshRead {
+            value: loaded.into_orphan(),
+            not_found: None,
+        }),
+    }
 }
 
 /// Refresh one managed state-file entry without erasing a malformed row.
@@ -10138,30 +10169,9 @@ pub async fn refresh_loaded_resource_with_retry(
     state_file: Option<&StateFile>,
     schemas: &SchemaRegistry,
 ) -> Result<Current, HostError> {
-    match loaded.read_target() {
-        Some(target) => read_managed_state_with_retry(provider, &target, state_file, schemas)
-            .await
-            .map(Current::from_snapshot),
-        None => Ok(loaded.into_current()),
-    }
-}
-
-/// Refresh an orphan minted from the refreshable partition.
-/// Missing identifiers remain typed planner errors without a provider read.
-pub async fn refresh_loaded_orphan_with_retry(
-    provider: &dyn HostProvider,
-    loaded: RefreshableOrphan,
-    state_file: Option<&StateFile>,
-    schemas: &SchemaRegistry,
-) -> Result<Orphan, HostError> {
-    match loaded.read_target() {
-        Some(target) => {
-            let fresh =
-                read_managed_state_with_retry(provider, &target, state_file, schemas).await?;
-            Ok(loaded.into_orphan().with_refreshed_state(fresh))
-        }
-        None => Ok(loaded.into_orphan()),
-    }
+    observe_loaded_resource_with_retry(provider, loaded, state_file, schemas)
+        .await
+        .map(|read| read.value)
 }
 
 async fn refresh_loaded_orphans(
@@ -10170,26 +10180,29 @@ async fn refresh_loaded_orphans(
     refresh_phase: &RefreshPhase<'_>,
     state_file: Option<&StateFile>,
     schemas: &SchemaRegistry,
+    missing_retirements: &mut MissingStateRetirements,
 ) -> Result<LoadedOrphans, AppError> {
-    let results: Vec<Result<(ResolvedResourceId, Orphan), AppError>> = stream::iter(loaded)
-        .map(|(key, loaded)| {
-            let progress = refresh_phase.begin(loaded.current().id());
-            async move {
-                let refreshed =
-                    refresh_loaded_orphan_with_retry(provider, loaded, state_file, schemas)
-                        .await
-                        .map_err(AppError::Provider)?;
-                progress.finish();
-                Ok((key, refreshed))
-            }
-        })
-        .buffer_unordered(5)
-        .collect()
-        .await;
+    let results: Vec<Result<(ResolvedResourceId, ManagedRefreshRead<Orphan>), AppError>> =
+        stream::iter(loaded)
+            .map(|(key, loaded)| {
+                let progress = refresh_phase.begin(loaded.current().id());
+                async move {
+                    let refreshed =
+                        observe_loaded_orphan_with_retry(provider, loaded, state_file, schemas)
+                            .await
+                            .map_err(AppError::Provider)?;
+                    progress.finish();
+                    Ok((key, refreshed))
+                }
+            })
+            .buffer_unordered(5)
+            .collect()
+            .await;
     let mut refreshed = LoadedOrphans::default();
     for result in results {
         let (id, orphan) = result?;
-        refreshed.insert(id, orphan);
+        missing_retirements.record(orphan.not_found);
+        refreshed.insert(id, orphan.value);
     }
     Ok(refreshed)
 }
@@ -10222,7 +10235,9 @@ pub(crate) async fn refresh_resource_set<'a>(
     resources: impl Iterator<Item = &'a Resource>,
     managed_current: &mut HashMap<ResourceId, Current>,
 ) -> Result<(), AppError> {
-    refresh_resource_set_with_state_reads(inputs, None, resources, managed_current).await
+    refresh_resource_set_with_state_reads(inputs, None, resources, managed_current)
+        .await
+        .map(|_| ())
 }
 
 async fn refresh_resource_set_with_state_reads<'a>(
@@ -10230,8 +10245,8 @@ async fn refresh_resource_set_with_state_reads<'a>(
     state_reads: Option<&ProjectedStateRead<'_>>,
     resources: impl Iterator<Item = &'a Resource>,
     managed_current: &mut HashMap<ResourceId, Current>,
-) -> Result<(), AppError> {
-    let results: Vec<Result<(ResourceId, Current), AppError>> =
+) -> Result<MissingStateRetirements, AppError> {
+    let results: Vec<Result<(ResourceId, ManagedRefreshRead<Current>), AppError>> =
         // carina#3181: `resources` is a managed-resource iterator —
         // data sources go through the data-source refresh path and
         // compositions carry no provider state.
@@ -10242,27 +10257,29 @@ async fn refresh_resource_set_with_state_reads<'a>(
                 let loaded = inputs.refresh_rows.current(&loaded_id);
                 let dep_bindings = inputs.saved_dep_bindings.get(&resource.id).cloned();
                 async move {
-                    let mut current = match loaded {
-                        Some(loaded) => refresh_loaded_resource_with_retry(
+                    let mut read = match loaded {
+                        Some(loaded) => observe_loaded_resource_with_retry(
                             inputs.provider, loaded, inputs.state_file, inputs.schemas,
                         ).await.map_err(AppError::Provider)?,
-                        None => Current::absent(loaded_id.clone()),
+                        None => ManagedRefreshRead { value: Current::absent(loaded_id.clone()), not_found: None },
                     };
                     if let Some(deps) = dep_bindings {
-                        current.set_dependency_bindings(deps);
+                        read.value.set_dependency_bindings(deps);
                     }
                     progress.finish();
-                    Ok((loaded_id, current))
+                    Ok((loaded_id, read))
                 }
             })
             .buffer_unordered(5)
             .collect()
             .await;
+    let mut missing = MissingStateRetirements::default();
     for result in results {
-        let (id, current) = result?;
-        managed_current.insert(id, current);
+        let (id, read) = result?;
+        missing.record(read.not_found);
+        managed_current.insert(id, read.value);
     }
-    Ok(())
+    Ok(missing)
 }
 
 /// Read a data source resource via the provider with retry on transient errors.

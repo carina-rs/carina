@@ -20,6 +20,7 @@ use crate::effect::{
 };
 use crate::hint::ProjectCommand;
 use crate::module_resolver::ModuleConstraintDiagnostic;
+use crate::non_empty::NonEmptyVec;
 use crate::provider::{AppliedIdentifier, Timestamp};
 use crate::replacement::{CheckedReplacement, ReplacementInputs, ReplacementScheduling};
 use crate::resolved_graph::WaitSchedulerId;
@@ -58,6 +59,133 @@ pub struct PlanError {
     pub resource_id: ResourceId,
     /// Structured reason for the plan-construction failure.
     pub kind: PlanErrorKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AttributeRemovalRestriction {
+    CreateOnly,
+    NonRemovable,
+}
+
+/// One previously authored input whose omission is rejected.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RejectedAttributeRemoval {
+    attribute: String,
+    restriction: AttributeRemovalRestriction,
+}
+
+impl RejectedAttributeRemoval {
+    pub(crate) fn new(attribute: String, restriction: AttributeRemovalRestriction) -> Self {
+        Self {
+            attribute,
+            restriction,
+        }
+    }
+
+    pub fn attribute(&self) -> &str {
+        &self.attribute
+    }
+
+    pub fn restriction(&self) -> AttributeRemovalRestriction {
+        self.restriction
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    try_from = "Vec<RejectedAttributeRemoval>",
+    into = "Vec<RejectedAttributeRemoval>"
+)]
+struct RejectedAttributeRemovals(NonEmptyVec<RejectedAttributeRemoval>);
+
+impl RejectedAttributeRemovals {
+    fn new(mut removals: Vec<RejectedAttributeRemoval>) -> Option<Self> {
+        removals.sort_by(|left, right| left.attribute.cmp(&right.attribute));
+        NonEmptyVec::from_vec(removals).map(Self)
+    }
+}
+
+impl TryFrom<Vec<RejectedAttributeRemoval>> for RejectedAttributeRemovals {
+    type Error = &'static str;
+
+    fn try_from(removals: Vec<RejectedAttributeRemoval>) -> Result<Self, Self::Error> {
+        Self::new(removals)
+            .ok_or("Attribute removal errors require at least one rejected attribute")
+    }
+}
+
+impl From<RejectedAttributeRemovals> for Vec<RejectedAttributeRemoval> {
+    fn from(removals: RejectedAttributeRemovals) -> Self {
+        removals.0.into_vec()
+    }
+}
+
+/// All previously authored top-level inputs that cannot be omitted from an update.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttributeRemovalError {
+    resource_id: Box<ResourceId>,
+    removals: RejectedAttributeRemovals,
+}
+
+impl AttributeRemovalError {
+    pub(crate) fn new(
+        resource_id: &ResourceId,
+        removals: Vec<RejectedAttributeRemoval>,
+    ) -> Option<Self> {
+        RejectedAttributeRemovals::new(removals).map(|removals| Self {
+            resource_id: Box::new(resource_id.clone()),
+            removals,
+        })
+    }
+
+    pub fn resource_id(&self) -> &ResourceId {
+        &self.resource_id
+    }
+
+    pub fn removals(&self) -> &[RejectedAttributeRemoval] {
+        self.removals.0.as_slice()
+    }
+}
+
+impl std::fmt::Display for AttributeRemovalError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut text = crate::provider_text::DiagnosticTextBuilder::default();
+        text.push_inline_str(&format!("{}: cannot remove attribute", self.resource_id));
+        text.push_str(if self.removals().len() == 1 {
+            " "
+        } else {
+            "s: "
+        });
+        write!(f, "{}", text.finish())?;
+        for (index, removal) in self.removals().iter().enumerate() {
+            if index > 0 {
+                write!(f, "; ")?;
+            }
+            let mut text = crate::provider_text::DiagnosticTextBuilder::default();
+            text.push_inline_str(&format!("'{}'", removal.attribute));
+            text.push_str(match removal.restriction {
+                AttributeRemovalRestriction::CreateOnly => {
+                    ": it is create-only; put the line back, or the resource must be replaced"
+                }
+                AttributeRemovalRestriction::NonRemovable => {
+                    ": it is non-removable; put the line back"
+                }
+            });
+            write!(f, "{}", text.finish())?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for AttributeRemovalError {}
+
+impl From<AttributeRemovalError> for PlanError {
+    fn from(error: AttributeRemovalError) -> Self {
+        Self::new(
+            error.resource_id().clone(),
+            PlanErrorKind::AttributeRemoval(error),
+        )
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -149,6 +277,7 @@ pub enum CreateBeforeDestroyError {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum PlanErrorKind {
+    AttributeRemoval(AttributeRemovalError),
     InputRule {
         path: String,
         code: String,
@@ -395,11 +524,12 @@ impl PlanErrorKind {
         f: &mut std::fmt::Formatter<'_>,
         project_dir: &Path,
     ) -> std::fmt::Result {
-        // Input-rule, unique-name and dependent-list diagnostics own their budget.
+        // Input-rule, removal, unique-name and dependent-list diagnostics own their budget.
         // Preserve their complete truncation marker rather than budgeting twice.
         if matches!(
             self,
             Self::InputRule { .. }
+                | Self::AttributeRemoval(_)
                 | Self::UnchangedUniqueName(_)
                 | Self::CreateBeforeDestroyRequiredByDependent { .. }
         ) {
@@ -428,6 +558,7 @@ impl PlanErrorKind {
 
     fn fmt_context(&self, f: &mut std::fmt::Formatter<'_>, project_dir: &Path) -> std::fmt::Result {
         match self {
+            Self::AttributeRemoval(error) => write!(f, "{error}"),
             Self::InputRule { path, code, reason, context } => {
                 let operation = match context {
                     crate::input_rules::InputWriteContext::Update => "update",
@@ -580,6 +711,7 @@ impl PlanError {
             // The synthetic `_virtual` id is internal correlation metadata,
             // not a second user-facing resource identity.
             PlanErrorKind::ModuleConstraint(diagnostic) => write!(f, "{diagnostic}"),
+            PlanErrorKind::AttributeRemoval(error) => write!(f, "{error}"),
             PlanErrorKind::Knowledge { attribute, error } => {
                 write!(f, "{}.{attribute}: {error}", self.resource_id)
             }

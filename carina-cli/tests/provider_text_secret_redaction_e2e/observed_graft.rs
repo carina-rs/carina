@@ -101,9 +101,13 @@ impl ProviderFactory for Fixture {
     fn create_provider(
         &self,
         _: &ProviderSession,
-    ) -> BoxFuture<'_, ProviderResult<Box<dyn Provider>>> {
+    ) -> BoxFuture<'_, ProviderResult<carina_core::provider::UnboundProvider>> {
         let provider = self.clone();
-        Box::pin(async move { Ok(Box::new(provider) as Box<dyn carina_core::provider::Provider>) })
+        Box::pin(async move {
+            Ok(carina_core::provider::UnboundProvider::new(
+                Box::new(provider) as Box<dyn carina_core::provider::Provider>,
+            ))
+        })
     }
     fn schemas(&self) -> Vec<ValidatedResourceSchema> {
         vec![

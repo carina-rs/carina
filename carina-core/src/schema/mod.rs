@@ -9009,7 +9009,10 @@ pub struct PatternAttributeSchema<R: PatternForm = Draft> {
     /// Override for removability detection.
     /// `None` = auto-detect: removable when optional, mutable, and writable.
     /// `Some(false)` = explicitly non-removable (e.g., region inherited from provider).
-    /// Only removable attributes trigger removal detection in the differ.
+    /// `Some(true)` = explicitly removable, including when create-only.
+    /// Removable omissions produce updates or create-only replacements. Previously
+    /// authored non-removable omissions are plan errors unless another change
+    /// requires replacement.
     pub(crate) removable: Option<bool>,
     /// Alternative block name for repeated block syntax (e.g., "operating_region" for "operating_regions")
     pub(crate) block_name: Option<String>,

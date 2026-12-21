@@ -71,6 +71,7 @@ async fn with_final_inputs<'a, M: PostExpansionPreparationMode, E, O>(
                     state_block_claims,
                     resolved_state_block_targets,
                     preparation_errors,
+                    missing_retirements: _,
                 } = environment;
                 let PostExpansionPlanView { data, children } = expansion;
                 children.consume();
@@ -245,6 +246,15 @@ async fn with_final_inputs<'a, M: PostExpansionPreparationMode, E, O>(
                     resolved_state_block_targets,
                     state_file,
                 )?;
+                let configured_missing_ids = final_environment
+                    .missing_retirements
+                    .map(|missing| {
+                        missing
+                            .ids()
+                            .filter(|id| resolved_desired_addresses.can_produce(id))
+                            .collect::<HashSet<_>>()
+                    })
+                    .unwrap_or_default();
                 let resolved_desired_ids = resolved_desired_addresses.into_concrete_ids();
 
                 let configuration = expanded_resources
@@ -387,6 +397,7 @@ async fn with_final_inputs<'a, M: PostExpansionPreparationMode, E, O>(
                         directives_map,
                         outcome_unknown_import_replacements,
                         resolved_desired_ids,
+                        configured_missing_ids,
                     })),
                     session,
                 )
@@ -427,6 +438,7 @@ struct PreparedFinalInputs<'a, E> {
     outcome_unknown_import_replacements:
         HashSet<carina_core::effect::OutcomeUnknownImportReplacement>,
     resolved_desired_ids: HashSet<ResolvedResourceId>,
+    configured_missing_ids: HashSet<ResolvedResourceId>,
 }
 
 enum FinalPreparation<'a, E> {
@@ -468,12 +480,14 @@ pub(super) async fn prepare_post_expansion_plan<M: PostExpansionMode, E>(
             directives_map,
             outcome_unknown_import_replacements,
             resolved_desired_ids,
+            configured_missing_ids,
         } = *prepared;
         let PostExpansionPlanEnvironment {
             provider,
             provider_configs,
             state_file,
             resolved_state_block_targets,
+            missing_retirements,
             ..
         } = environment;
         let parsed = expanded_resources.parsed();
@@ -507,6 +521,9 @@ pub(super) async fn prepare_post_expansion_plan<M: PostExpansionMode, E>(
         let plan = prepared
             .value
             .try_finish(resolved_desired_ids.iter(), |plan| {
+                if let Some(missing) = missing_retirements {
+                    missing.add_orphan_effects(plan, &addressed.orphans, &configured_missing_ids);
+                }
                 add_deposed_delete_effects(plan, state_file, &addressed.moved_pairs);
                 plan.block_deletes_on_prior_consumer_updates(&directives_map);
                 resolved_views.apply_plan_stability(&plan_input_current, plan, context.schemas());

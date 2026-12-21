@@ -45,7 +45,7 @@ impl ProviderFactory for Factory {
     fn create_provider(
         &self,
         _: &ProviderSession,
-    ) -> BoxFuture<'_, ProviderResult<Box<dyn Provider>>> {
+    ) -> BoxFuture<'_, ProviderResult<carina_core::provider::UnboundProvider>> {
         Box::pin(async { panic!("schema-only fixture") })
     }
     fn schemas(&self) -> Vec<ValidatedResourceSchema> {
@@ -160,7 +160,7 @@ impl ProviderFactory for DefaultFactory {
     fn create_provider(
         &self,
         session: &ProviderSession,
-    ) -> BoxFuture<'_, ProviderResult<Box<dyn Provider>>> {
+    ) -> BoxFuture<'_, ProviderResult<carina_core::provider::UnboundProvider>> {
         Factory.create_provider(session)
     }
 }

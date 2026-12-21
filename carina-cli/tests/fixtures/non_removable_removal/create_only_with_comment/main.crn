@@ -1,0 +1,5 @@
+let r = mock.test.resource {
+  name = "r"
+  replacement_key = "a"
+  comment = "old"
+}

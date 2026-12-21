@@ -80,7 +80,7 @@ impl ProviderFactory for UnionDiagnosticFactory {
     fn create_provider(
         &self,
         _: &carina_core::provider::ProviderSession,
-    ) -> BoxFuture<'_, ProviderResult<Box<dyn carina_core::provider::Provider>>> {
+    ) -> BoxFuture<'_, ProviderResult<carina_core::provider::UnboundProvider>> {
         unreachable!("config validation does not initialize providers")
     }
 }

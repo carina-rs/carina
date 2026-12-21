@@ -170,10 +170,15 @@ impl ProviderFactory for OfflineConsumer {
     fn create_provider(
         &self,
         _: &ProviderSession,
-    ) -> BoxFuture<'_, ProviderResult<Box<dyn Provider>>> {
+    ) -> BoxFuture<'_, ProviderResult<carina_core::provider::UnboundProvider>> {
         self.0.fetch_add(1, Ordering::SeqCst);
-        let provider =
-            ConfiguredBuiltinMock::new(Default::default(), MockScope::memory()).create_provider();
-        Box::pin(async move { Ok(Box::new(provider) as Box<dyn carina_core::provider::Provider>) })
+        let provider = ConfiguredBuiltinMock::new(Default::default(), MockScope::memory())
+            .create_provider()
+            .into_inner_for_test();
+        Box::pin(async move {
+            Ok(carina_core::provider::UnboundProvider::new(
+                Box::new(provider) as Box<dyn carina_core::provider::Provider>,
+            ))
+        })
     }
 }
