@@ -3,7 +3,8 @@ use crate::effect::{
     ImportIdentifierError, applied_import_identifier, require_import_value,
     resolve_import_identifier,
 };
-use crate::provider::{HostProvider, ReadRequest};
+use crate::managed_read::read_managed_resource;
+use crate::provider::HostProvider;
 use crate::resource::knowledge::KnowledgeContext;
 use crate::resource::{
     AbsoluteBindingAddress, DiagnosticScope, ResolvedResourceId, SnapshotState, Value,
@@ -73,9 +74,9 @@ pub async fn execute_import(
     };
     on_read(&identifier_display);
 
-    let read = provider.read(id, &applied_identifier, ReadRequest);
-    let state = match cleanup_wait.until_cleanup_priority(read).await {
-        CleanupInterrupted::Completed(Ok(outcome)) => outcome.into_state(),
+    let read = read_managed_resource(provider, id, &applied_identifier);
+    let observation = match cleanup_wait.until_cleanup_priority(read).await {
+        CleanupInterrupted::Completed(Ok(outcome)) => outcome,
         CleanupInterrupted::Completed(Err(error)) => {
             return ImportOutcome::Failed(EffectFailureKind::provider_with_context(
                 format!("Import failed for {id}"),
@@ -84,10 +85,16 @@ pub async fn execute_import(
         }
         CleanupInterrupted::Abandoned => return ImportOutcome::Interrupted,
     };
-    if !state.exists {
-        return ImportOutcome::Failed(EffectFailureKind::message(format!(
+    let state = match observation.into_present_or_else(|source| match source {
+        Some(error) => {
+            EffectFailureKind::provider_with_context(format!("Import failed for {id}"), error)
+        }
+        None => EffectFailureKind::message(format!(
             "Import failed: resource {id} with id {identifier_display} not found"
-        )));
-    }
+        )),
+    }) {
+        Ok(state) => state,
+        Err(failure) => return ImportOutcome::Failed(failure),
+    };
     ImportOutcome::Imported(state.to_snapshot())
 }

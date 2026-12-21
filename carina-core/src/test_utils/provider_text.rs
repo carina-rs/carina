@@ -180,9 +180,9 @@ impl ProviderFactory for NativeFactory {
     fn create_provider(
         &self,
         _: &ProviderSession,
-    ) -> BoxFuture<'_, ProviderResult<Box<dyn Provider>>> {
+    ) -> BoxFuture<'_, ProviderResult<crate::provider::UnboundProvider>> {
         let provider = self.provider.lock().unwrap().take().unwrap();
-        Box::pin(async move { Ok(provider) })
+        Box::pin(async move { Ok(crate::provider::UnboundProvider::new(provider)) })
     }
     fn create_normalizer(
         &self,
@@ -410,11 +410,12 @@ impl BindProviderText for ProviderError {
     type Host = HostError;
     fn with_secrets_for_test(self, context: &Context) -> HostError {
         let fixture = fixture(Payload::Error(self), context);
-        block_on(fixture.provider().read(
+        block_on(crate::managed_read::read_managed_resource_once(
+            fixture.provider(),
             &id(),
             &AppliedIdentifier::new("fixture").unwrap(),
-            ReadRequest,
         ))
+        .and_then(|observation| observation.into_present(|| HostError::not_found("fixture")))
         .unwrap_err()
     }
 }

@@ -4002,7 +4002,7 @@ impl ProviderFactory for SchemaOnlyWasmProviderFactory {
     fn create_provider(
         &self,
         _config: &carina_core::provider::ProviderSession,
-    ) -> BoxFuture<'_, ProviderResult<Box<dyn Provider>>> {
+    ) -> BoxFuture<'_, ProviderResult<carina_core::provider::UnboundProvider>> {
         Box::pin(async {
             Err(carina_core::provider::HostError::internal(
                 "schema-only provider metadata cannot initialize a provider runtime",
@@ -4074,7 +4074,7 @@ impl ProviderFactory for WasmProviderFactory {
     fn create_provider(
         &self,
         config: &carina_core::provider::ProviderSession,
-    ) -> BoxFuture<'_, ProviderResult<Box<dyn Provider>>> {
+    ) -> BoxFuture<'_, ProviderResult<carina_core::provider::UnboundProvider>> {
         let ready = config.configuration();
         self.create_provider_in_context(config.binding(), ready, Some(config.guest_inputs()))
     }
@@ -4105,7 +4105,7 @@ impl WasmProviderFactory {
         binding: Option<&str>,
         config: &ProviderReadyConfig,
         text: Option<carina_core::provider::ProviderValidationInputs>,
-    ) -> BoxFuture<'_, ProviderResult<Box<dyn Provider>>> {
+    ) -> BoxFuture<'_, ProviderResult<carina_core::provider::UnboundProvider>> {
         // The validated config witness shares its immutable payload; no deep clone.
         let config = config.clone();
         let binding = binding.map(|s| s.to_string());
@@ -4126,7 +4126,7 @@ impl WasmProviderFactory {
                 name: self.configured.label.name.clone(),
                 schema_witness: Arc::clone(&self.schema_witness),
             });
-            Ok(provider)
+            Ok(carina_core::provider::UnboundProvider::new(provider))
         })
     }
 

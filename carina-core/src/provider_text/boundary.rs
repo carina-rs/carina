@@ -422,6 +422,28 @@ pub(crate) fn prepare_provider_session<S, D>(
     ProviderPlan::from_desired(desired, data_sources).test_session(provider, binding, config)
 }
 
+/// A newly created provider that only [`ProviderBoundary`] can open.
+///
+/// Factories can construct this envelope, but host code cannot dispatch to or
+/// extract its unbound provider. It intentionally implements neither `Provider`
+/// nor `Deref`.
+pub struct UnboundProvider {
+    provider: Box<dyn Provider>,
+}
+
+impl UnboundProvider {
+    /// Seal a provider implementation for initialization by the host boundary.
+    pub fn new(provider: Box<dyn Provider>) -> Self {
+        Self { provider }
+    }
+
+    /// Raw access is reserved for provider implementation fixtures.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn into_inner_for_test(self) -> Box<dyn Provider> {
+        self.provider
+    }
+}
+
 /// A provider, its normalizer, and their shared append-only redaction set.
 pub struct ProviderBoundary<'a> {
     provider: Box<dyn Provider + 'a>,
@@ -486,7 +508,7 @@ impl ProviderBoundary<'static> {
         let normalizer = Self::initialize_normalizer(construction).await?;
         Ok(InitializedProvider {
             provider: std::sync::Arc::new(Self {
-                provider,
+                provider: provider.provider,
                 schemas: normalizer.schemas.clone(),
                 normalizer,
                 secrets: session.secrets.clone(),
@@ -555,13 +577,13 @@ impl Provider<super::Bound> for ProviderBoundary<'_> {
         &self,
         id: &ResourceId,
         identifier: &AppliedIdentifier,
-        request: ReadRequest,
+        _request: HostReadRequest,
     ) -> BoxFuture<'_, HostResult<ReadOutcome>> {
         self.diagnostics.include_address(id);
         let secrets = self.secrets.clone();
         let call = self
             .diagnostics
-            .dispatch(|| self.provider.read(id, identifier, request));
+            .dispatch(|| self.provider.read(id, identifier, ReadRequest));
         Box::pin(async move { call.await.map_err(|error| error.with_secrets(&secrets)) })
     }
 
@@ -756,6 +778,10 @@ impl<'a> ProviderBoundary<'a> {
         self.normalizer.diagnostic_inputs = diagnostic_inputs;
         self.normalizer.schemas = schemas.clone();
     }
+}
+
+#[cfg(any(test, feature = "test-utils"))]
+impl<'a> ProviderBoundary<'a> {
     pub(crate) fn fixture(provider: impl Provider + 'a) -> Self {
         let session = ProviderPlan::state_only().test_session("", None, None);
         let diagnostic_inputs = session.guest_inputs();

@@ -2,8 +2,8 @@
 use carina_core::{
     binding_index::BindingIndex,
     provider::{
-        BoxFuture, CanonicalProviderConfigAttributes, LoadedProviderSnapshot, Provider,
-        ProviderFactory, ProviderResult,
+        BoxFuture, CanonicalProviderConfigAttributes, LoadedProviderSnapshot, ProviderFactory,
+        ProviderResult,
     },
     schema::{
         AttributeSchema, AttributeType, PatternMatch, PatternSpec, ResourceSchema, SchemaRegistry,
@@ -32,7 +32,7 @@ impl ProviderFactory for Factory {
     fn create_provider(
         &self,
         _: &carina_core::provider::ProviderSession,
-    ) -> BoxFuture<'_, ProviderResult<Box<dyn Provider>>> {
+    ) -> BoxFuture<'_, ProviderResult<carina_core::provider::UnboundProvider>> {
         Box::pin(async { panic!("schema-only fixture") })
     }
     fn schemas(&self) -> Vec<ValidatedResourceSchema> {

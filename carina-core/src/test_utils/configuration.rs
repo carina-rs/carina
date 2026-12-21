@@ -101,7 +101,7 @@ impl ProviderFactory for ConfigFactory {
     fn create_provider(
         &self,
         session: &ProviderSession,
-    ) -> BoxFuture<'_, ProviderResult<Box<dyn Provider>>> {
+    ) -> BoxFuture<'_, ProviderResult<crate::provider::UnboundProvider>> {
         {
             let seen = self.seen.lock().unwrap();
             let left = seen.last().unwrap();
@@ -115,7 +115,9 @@ impl ProviderFactory for ConfigFactory {
         Box::pin(async {
             #[cfg(not(target_arch = "wasm32"))]
             {
-                Ok(super::provider_text::idle_provider())
+                Ok(crate::provider::UnboundProvider::new(
+                    super::provider_text::idle_provider(),
+                ))
             }
             #[cfg(target_arch = "wasm32")]
             {

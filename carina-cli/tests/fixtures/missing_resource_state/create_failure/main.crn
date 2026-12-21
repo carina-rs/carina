@@ -1,0 +1,1 @@
+let bad = mock.test.resource { name = "bad" }

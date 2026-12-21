@@ -4,7 +4,7 @@ use carina_cli::{
     wiring::LoadedProviderFactory,
 };
 use carina_core::{
-    provider::{BoxFuture, Provider, ProviderFactory, ProviderResult},
+    provider::{BoxFuture, ProviderFactory, ProviderResult},
     schema::{
         AttributeSchema, AttributeType, InputPath, InputPredicate, InputRule, InputRuleCode,
         InputRuleScope, PatternMatch, PatternSpec, ResourceSchema, SchemaRegistry,
@@ -31,7 +31,7 @@ impl ProviderFactory for PrefixFactory {
     fn create_provider(
         &self,
         _: &carina_core::provider::ProviderSession,
-    ) -> BoxFuture<'_, ProviderResult<Box<dyn Provider>>> {
+    ) -> BoxFuture<'_, ProviderResult<carina_core::provider::UnboundProvider>> {
         Box::pin(async { unreachable!("schema-only admission fixture") })
     }
     fn schemas(&self) -> Vec<ValidatedResourceSchema> {

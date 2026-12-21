@@ -34,7 +34,7 @@ impl ProviderFactory for InfraFactory {
     fn create_provider(
         &self,
         _: &carina_core::provider::ProviderSession,
-    ) -> BoxFuture<'_, ProviderResult<Box<dyn Provider>>> {
+    ) -> BoxFuture<'_, ProviderResult<carina_core::provider::UnboundProvider>> {
         Box::pin(async {
             unreachable!(
                 "these fixtures use the planner and preparation gate without cloud dispatch"
@@ -197,13 +197,15 @@ impl ProviderFactory for RuntimeInfraFactory {
     fn create_provider(
         &self,
         _: &carina_core::provider::ProviderSession,
-    ) -> BoxFuture<'_, ProviderResult<Box<dyn Provider>>> {
+    ) -> BoxFuture<'_, ProviderResult<carina_core::provider::UnboundProvider>> {
         Box::pin(async move {
-            Ok(Box::new(OutputProvider {
-                name: self.name,
-                output: self.output.clone(),
-                creates: self.creates.clone(),
-            }) as Box<dyn carina_core::provider::Provider>)
+            Ok(carina_core::provider::UnboundProvider::new(
+                Box::new(OutputProvider {
+                    name: self.name,
+                    output: self.output.clone(),
+                    creates: self.creates.clone(),
+                }) as Box<dyn carina_core::provider::Provider>,
+            ))
         })
     }
 }

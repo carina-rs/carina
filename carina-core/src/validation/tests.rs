@@ -10421,7 +10421,7 @@ impl crate::provider::ProviderFactory for RecordingFactory {
         _config: &crate::provider::ProviderSession,
     ) -> futures::future::BoxFuture<
         '_,
-        crate::provider::ProviderResult<Box<dyn crate::provider::Provider>>,
+        crate::provider::ProviderResult<crate::provider::UnboundProvider>,
     > {
         unimplemented!("RecordingFactory::create_provider is not used in these tests")
     }
@@ -10564,7 +10564,7 @@ fn validate_provider_config_canonicalizes_enum_before_plugin_call() {
             _config: &crate::provider::ProviderSession,
         ) -> futures::future::BoxFuture<
             '_,
-            crate::provider::ProviderResult<Box<dyn crate::provider::Provider>>,
+            crate::provider::ProviderResult<crate::provider::UnboundProvider>,
         > {
             unimplemented!("EnumRecordingFactory::create_provider is not used in this test")
         }

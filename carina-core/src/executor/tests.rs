@@ -1774,7 +1774,7 @@ impl ProviderFactory for AliasFactory {
     fn create_provider(
         &self,
         _config: &crate::provider::ProviderSession,
-    ) -> BoxFuture<'_, ProviderResult<Box<dyn crate::provider::Provider>>> {
+    ) -> BoxFuture<'_, ProviderResult<crate::provider::UnboundProvider>> {
         unreachable!("test factory does not create providers")
     }
     fn schema_witness(&self) -> crate::schema::ValidatedProviderSchemaWitness {
@@ -1834,22 +1834,7 @@ fn ok_state(id: &ResourceId) -> State {
 }
 
 fn empty_execution_result() -> ExecutionResult {
-    ExecutionResult {
-        success_count: 0,
-        failures: FailureSink::default(),
-        partial_count: 0,
-        partial_diagnostics: Vec::new(),
-        skip_count: 0,
-        interrupted_count: 0,
-        applied_states: Default::default(),
-        runtime_synthesized_resources: Vec::new(),
-        replacement_writeback: Vec::new(),
-        successfully_deleted: HashSet::new(),
-        managed_current: HashMap::new(),
-        data_source_states: HashMap::new(),
-        bindings: ResolvedBindings::default(),
-        failed_refreshes: HashSet::new(),
-    }
+    ExecutionResult::empty()
 }
 
 fn provider_config_with_default_tags(
@@ -10095,6 +10080,105 @@ async fn update_protocol_violation_preserves_identifier_for_recovery_refresh() {
         recovered.state().attributes.get("recovered"),
         Some(&(Value::Concrete(ConcreteValue::Bool(true))).to_snapshot())
     );
+}
+
+#[tokio::test]
+async fn failed_operation_refresh_classifies_both_absence_answers_and_keeps_read_failures() {
+    let id = ResourceId::with_identity("test", "refresh-recovery");
+    for (answer, failed) in [
+        (Ok(State::not_found(id.clone())), false),
+        (Err(ProviderError::not_found("missing")), false),
+        (Err(ProviderError::api_error("denied")), true),
+    ] {
+        let provider = MockProvider::new();
+        provider.push_read(answer);
+        let prior = Current::from_snapshot(
+            State::existing(id.clone(), HashMap::new()).with_identifier("r-id"),
+        );
+        let mut initial: ExecutionResult = ExecutionResult::empty();
+        initial.managed_current.insert(id.clone(), prior.clone());
+        let (mut accumulator, _) = ExecutionAccumulator::new(initial);
+        let pending = HashMap::from([(id.clone(), fixture_applied_identifier("r-id"))]);
+        let observer = MockObserver::new();
+        basic::refresh_pending_states(
+            &crate::provider::ProviderBoundary::fixture(&provider),
+            &mut accumulator,
+            &pending,
+            &observer,
+            &ExecutionCheckpointSink::noop(),
+        )
+        .await;
+        let result = accumulator.finish(&ExecutionCheckpointSink::noop());
+        assert_eq!(result.failed_refreshes.contains(&id), failed);
+        if failed {
+            assert!(result.recovery_reads.is_empty());
+            crate::assert_differ_eq!(result.managed_current[&id], prior);
+            assert!(
+                observer
+                    .events()
+                    .iter()
+                    .any(|event| event.contains("refresh_fail:"))
+            );
+        } else {
+            assert!(matches!(result.managed_current[&id], Current::Absent(_)));
+            let read = &result.recovery_reads[&id];
+            assert!(read.is_absent());
+            assert_eq!(read.id(), &id);
+            assert_eq!(read.identifier().as_str(), "r-id");
+            assert!(
+                observer
+                    .events()
+                    .iter()
+                    .any(|event| event.contains("refresh_ok:"))
+            );
+        }
+        assert_eq!(provider.calls(), vec![("read".to_owned(), id.to_string())]);
+    }
+}
+
+#[tokio::test]
+async fn import_not_found_answers_use_shared_absence_failure() {
+    let id = ResolvedResourceId::with_identity("test", "missing-import");
+    for (answer, source) in [
+        (Ok(State::not_found(id.as_inner().clone())), None),
+        (
+            Err(ProviderError::not_found("provider missing")),
+            Some("provider missing"),
+        ),
+        (
+            Err(ProviderError::api_error("provider denied")),
+            Some("provider denied"),
+        ),
+    ] {
+        let provider = MockProvider::new();
+        provider.push_read(answer);
+        let identifier = crate::resource::Value::Concrete(crate::resource::ConcreteValue::String(
+            "missing-id".into(),
+        ));
+        let outcome = import::execute_import(
+            &id,
+            &identifier,
+            &crate::provider::ProviderBoundary::fixture(&provider),
+            &ShutdownToken::running(),
+            |identifier| assert_eq!(identifier, "missing-id"),
+        )
+        .await;
+        let import::ImportOutcome::Failed(error) = outcome else {
+            panic!("a missing import must fail: {outcome:?}");
+        };
+        if let Some(source) = source {
+            assert_eq!(error.to_string(), format!("Import failed for {id}"));
+            let chain = render_error_chain(&error);
+            assert!(chain.contains(source), "{chain}");
+            assert!(matches!(error, EffectFailureKind::Provider { .. }));
+        } else {
+            assert_eq!(
+                error.to_string(),
+                format!("Import failed: resource {id} with id missing-id not found")
+            );
+        }
+        assert_eq!(provider.calls(), vec![("read".to_owned(), id.to_string())]);
+    }
 }
 
 /// Regression test for #1195: dependency analysis also respects delete dependencies.

@@ -21,13 +21,18 @@ impl ProviderFactory for TotalityFactory {
     fn create_provider(
         &self,
         _: &ProviderSession,
-    ) -> BoxFuture<'_, ProviderResult<Box<dyn Provider>>> {
+    ) -> BoxFuture<'_, ProviderResult<carina_core::provider::UnboundProvider>> {
         let provider = carina_provider_mock::ConfiguredBuiltinMock::new(
             Default::default(),
             carina_provider_mock::MockScope::memory(),
         )
-        .create_provider();
-        Box::pin(async move { Ok(Box::new(provider) as Box<dyn carina_core::provider::Provider>) })
+        .create_provider()
+        .into_inner_for_test();
+        Box::pin(async move {
+            Ok(carina_core::provider::UnboundProvider::new(
+                Box::new(provider) as Box<dyn carina_core::provider::Provider>,
+            ))
+        })
     }
     fn create_normalizer(
         &self,

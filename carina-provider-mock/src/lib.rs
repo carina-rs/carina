@@ -1,9 +1,9 @@
 pub mod references;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::{self, ErrorKind, Write};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use carina_core::parser::ProviderLoadingConfig;
 use carina_core::provider::{
@@ -835,6 +835,7 @@ pub struct MockProvider {
     behavior: MockBehavior,
     scope: MockScope,
     telemetry: Arc<scope::UpdateTelemetry>,
+    failed_updates: Mutex<HashSet<ResourceId>>,
 }
 
 /// One invocation owns the storage scope and update telemetry shared by all aliases.
@@ -854,12 +855,18 @@ impl ConfiguredBuiltinMock {
             telemetry,
         }
     }
-    pub fn create_provider(&self) -> MockProvider {
+    /// Seal the built-in provider until it enters `ProviderBoundary`.
+    pub fn create_provider(&self) -> carina_core::provider::UnboundProvider {
+        carina_core::provider::UnboundProvider::new(Box::new(self.unbound_provider()))
+    }
+
+    fn unbound_provider(&self) -> MockProvider {
         MockProvider {
             function_instance: "mock".into(),
             behavior: self.behavior.clone(),
             scope: self.scope.clone(),
             telemetry: self.telemetry.clone(),
+            failed_updates: Mutex::new(HashSet::new()),
         }
     }
     pub fn create_normalizer(&self) -> MockNormalizer {
@@ -892,10 +899,14 @@ impl carina_core::provider::ProviderFactory for ConfiguredBuiltinMock {
     fn create_provider(
         &self,
         session: &carina_core::provider::ProviderSession,
-    ) -> BoxFuture<'_, ProviderResult<Box<dyn carina_core::provider::Provider>>> {
-        let mut provider = self.create_provider();
+    ) -> BoxFuture<'_, ProviderResult<carina_core::provider::UnboundProvider>> {
+        let mut provider = self.unbound_provider();
         provider.function_instance = session.binding().unwrap_or("mock").to_owned();
-        Box::pin(async move { Ok(Box::new(provider) as Box<dyn carina_core::provider::Provider>) })
+        Box::pin(async move {
+            Ok(carina_core::provider::UnboundProvider::new(
+                Box::new(provider) as Box<dyn carina_core::provider::Provider>,
+            ))
+        })
     }
 }
 
@@ -930,7 +941,7 @@ impl carina_core::provider::ProviderFactory for MockNormalizer {
     fn create_provider(
         &self,
         _: &carina_core::provider::ProviderSession,
-    ) -> BoxFuture<'_, ProviderResult<Box<dyn carina_core::provider::Provider>>> {
+    ) -> BoxFuture<'_, ProviderResult<carina_core::provider::UnboundProvider>> {
         Box::pin(async {
             Err(ProviderError::internal(
                 "normalizer-only factory cannot create providers",
@@ -1974,6 +1985,45 @@ impl Provider for MockProvider {
         let id = id.clone();
         let identifier = identifier.clone();
         Box::pin(async move {
+            let recovery_answer = if let Some(answer) = self.behavior.recovery_read_answer {
+                let failed_updates = self.failed_updates.lock().map_err(|_| {
+                    ProviderError::internal("mock failed-update tracking lock poisoned")
+                })?;
+                failed_updates.contains(&id).then_some(answer)
+            } else {
+                None
+            };
+            if let Some(answer) = recovery_answer {
+                return match answer {
+                    RecoveryReadAnswer::Absent => Ok(ReadOutcome::not_found(id)),
+                    RecoveryReadAnswer::NotFoundError => Err(ProviderError::not_found(format!(
+                        "CARINA_MOCK_RECOVERY_READ_ANSWER requested not found for {id}"
+                    ))),
+                    RecoveryReadAnswer::Failure => Err(ProviderError::api_error(format!(
+                        "CARINA_MOCK_RECOVERY_READ_ANSWER requested read failure for {id}"
+                    ))),
+                };
+            }
+            if self
+                .behavior
+                .read_fail_for
+                .as_ref()
+                .is_some_and(|selector| selector.matches(&id))
+            {
+                return Err(ProviderError::api_error(format!(
+                    "CARINA_MOCK_READ_FAIL_FOR requested read failure for {id}"
+                )));
+            }
+            if self
+                .behavior
+                .read_not_found_error_for
+                .as_ref()
+                .is_some_and(|selector| selector.matches(&id))
+            {
+                return Err(ProviderError::not_found(format!(
+                    "CARINA_MOCK_READ_NOT_FOUND_ERROR_FOR requested not found for {id}"
+                )));
+            }
             let outcome = if let Some(attributes) = self
                 .read_attributes(&id, MockReadTarget::Managed(&identifier))
                 .await?
@@ -2225,6 +2275,14 @@ impl Provider for MockProvider {
                 tokio::time::sleep(delay).await;
             }
             if let Some(error) = self.update_fail_error_for(&id) {
+                if self.behavior.recovery_read_answer.is_some() {
+                    self.failed_updates
+                        .lock()
+                        .map_err(|_| {
+                            ProviderError::internal("mock failed-update tracking lock poisoned")
+                        })?
+                        .insert(id.clone());
+                }
                 return Err(error);
             }
             self.append_update_request_if_configured(&request)?;
@@ -2475,7 +2533,7 @@ mod tests {
                 scope: provider.scope.clone(),
                 telemetry: provider.telemetry.clone(),
             }
-            .create_provider(),
+            .unbound_provider(),
         ))
     }
 
@@ -2497,7 +2555,7 @@ mod tests {
     async fn identifier_suffix_changes_only_new_test_resource_outputs() {
         let scope = MockScope::memory();
         let original =
-            ConfiguredBuiltinMock::new(MockBehavior::default(), scope.clone()).create_provider();
+            ConfiguredBuiltinMock::new(MockBehavior::default(), scope.clone()).unbound_provider();
         let resource = Resource::with_provider("mock", "test.resource", "r", None)
             .with_attribute("name", string_value("a"));
         let old = created_identifier(
@@ -2509,16 +2567,16 @@ mod tests {
             "CARINA_MOCK_IDENTIFIER_SUFFIX".to_owned(),
             "v2".into(),
         )]);
-        let behavior = decode_controls(&environment).behavior;
+        let behavior = decode_controls(&environment).unwrap().behavior;
         assert_eq!(behavior.create_mode, CreateMode::Success);
         assert_eq!(behavior.identifier_suffix.as_deref(), Some("v2"));
-        let replacement = ConfiguredBuiltinMock::new(behavior, scope).create_provider();
+        let replacement = ConfiguredBuiltinMock::new(behavior, scope).unbound_provider();
         let id = &resource.id;
-        let old_state = replacement
-            .read(id, &old, ReadRequest)
-            .await
-            .unwrap()
-            .into_state();
+        let old_state =
+            carina_core::managed_read::read_provider_once_for_test(&replacement, id, &old)
+                .await
+                .unwrap()
+                .into_state();
         carina_core::assert_differ_eq!(
             old_state.attributes["identifier"],
             string_value("a-id").to_snapshot()
@@ -2529,8 +2587,7 @@ mod tests {
                 .await
                 .unwrap(),
         );
-        let new_state = original
-            .read(id, &new, ReadRequest)
+        let new_state = carina_core::managed_read::read_provider_once_for_test(&original, id, &new)
             .await
             .unwrap()
             .into_state();
@@ -2546,11 +2603,14 @@ mod tests {
                 .await
                 .unwrap(),
         );
-        let zone_state = replacement
-            .read(&zone.id, &zone_identifier, ReadRequest)
-            .await
-            .unwrap()
-            .into_state();
+        let zone_state = carina_core::managed_read::read_provider_once_for_test(
+            &replacement,
+            &zone.id,
+            &zone_identifier,
+        )
+        .await
+        .unwrap()
+        .into_state();
         carina_core::assert_differ_eq!(
             zone_state.attributes["id"],
             string_value("zone-id").to_snapshot()
@@ -2610,7 +2670,7 @@ mod tests {
             MockBehavior::default(),
             MockScope::file(state_file).unwrap(),
         )
-        .create_provider();
+        .unbound_provider();
         for (identity, input, expected) in [
             ("q", "a-id", "old"),
             ("q", "a-v2-id", "new"),
@@ -2712,7 +2772,7 @@ mod tests {
             MockBehavior::default(),
             MockScope::file(state_file).unwrap(),
         )
-        .create_provider();
+        .unbound_provider();
         // Neither an absent object nor another data-source output is a match.
         assert!(
             provider
@@ -2750,11 +2810,14 @@ mod tests {
                 .await
                 .is_err()
         );
-        let before = provider
-            .read(&resource.id, &identifier, ReadRequest)
-            .await
-            .unwrap()
-            .into_state();
+        let before = carina_core::managed_read::read_provider_once_for_test(
+            &provider,
+            &resource.id,
+            &identifier,
+        )
+        .await
+        .unwrap()
+        .into_state();
         dispatch_mock_update(
             &provider,
             identifier,
@@ -2838,7 +2901,7 @@ mod tests {
             MockBehavior::default(),
             MockScope::file(tmp.path().join("mock-state.json")).unwrap(),
         )
-        .create_provider();
+        .unbound_provider();
         let resource =
             Resource::with_provider("mock", "test.creation_constrained", "invalid", None)
                 .with_attribute("name", string_value("192.168.1.1"));
@@ -2909,7 +2972,7 @@ mod tests {
                 },
                 MockScope::memory(),
             )
-            .create_provider();
+            .unbound_provider();
             let error = provider.delete_fail_error_for(&id, "id").unwrap();
             assert_eq!(error.retryability(), retryability);
             assert_eq!(
@@ -2939,7 +3002,7 @@ mod tests {
             },
             MockScope::file(tmp.path().join("a.json")).unwrap(),
         )
-        .create_provider();
+        .unbound_provider();
         let b = ConfiguredBuiltinMock::new(
             MockBehavior {
                 observations: MockObservations {
@@ -2950,7 +3013,7 @@ mod tests {
             },
             MockScope::file(tmp.path().join("b.json")).unwrap(),
         )
-        .create_provider();
+        .unbound_provider();
         let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
         let worker = |provider: MockProvider, barrier: std::sync::Arc<std::sync::Barrier>| {
             std::thread::spawn(move || {
@@ -3013,7 +3076,7 @@ mod tests {
                 let configured = shared_mock.clone();
                 let barrier = barrier.clone();
                 threads.spawn(move || {
-                    let provider = configured.create_provider();
+                    let provider = configured.unbound_provider();
                     let runtime = tokio::runtime::Builder::new_current_thread()
                         .enable_time()
                         .build()
@@ -3048,7 +3111,7 @@ mod tests {
     #[tokio::test]
     async fn created_objects_at_the_same_address_keep_independent_provider_identifiers() {
         let provider = ConfiguredBuiltinMock::new(MockBehavior::default(), MockScope::memory())
-            .create_provider();
+            .unbound_provider();
         let resource = Resource::with_provider("mock", "test.resource", "same", None)
             .with_attribute("name", string_value("same"))
             .with_attribute("comment", string_value("first"));
@@ -3069,20 +3132,23 @@ mod tests {
         assert_minted_identifier(&second);
         assert_ne!(first, second);
         let moved = ResourceId::with_provider_identity("mock", "test.resource", "moved", None);
-        let observed = provider
-            .read(&moved, &first, ReadRequest)
-            .await
-            .unwrap()
-            .into_state();
+        let observed =
+            carina_core::managed_read::read_provider_once_for_test(&provider, &moved, &first)
+                .await
+                .unwrap()
+                .into_state();
         carina_core::assert_differ_eq!(
             observed.attributes["comment"],
             string_value("first").to_snapshot()
         );
-        let absent = provider
-            .read(&moved, &MockProvider::mint_identifier(), ReadRequest)
-            .await
-            .unwrap()
-            .into_state();
+        let absent = carina_core::managed_read::read_provider_once_for_test(
+            &provider,
+            &moved,
+            &MockProvider::mint_identifier(),
+        )
+        .await
+        .unwrap()
+        .into_state();
         assert!(!absent.exists);
         carina_core::executor::dispatch_delete(
             &mock_boundary(&provider),
@@ -3096,18 +3162,17 @@ mod tests {
         .await
         .unwrap();
         assert!(
-            !provider
-                .read(&moved, &first, ReadRequest)
+            !carina_core::managed_read::read_provider_once_for_test(&provider, &moved, &first)
                 .await
                 .unwrap()
                 .into_state()
                 .exists
         );
-        let observed = provider
-            .read(&moved, &second, ReadRequest)
-            .await
-            .unwrap()
-            .into_state();
+        let observed =
+            carina_core::managed_read::read_provider_once_for_test(&provider, &moved, &second)
+                .await
+                .unwrap()
+                .into_state();
         carina_core::assert_differ_eq!(
             observed.attributes["comment"],
             string_value("second").to_snapshot()
@@ -3166,7 +3231,7 @@ mod tests {
             },
             MockScope::memory(),
         )
-        .create_provider();
+        .unbound_provider();
         let identifier = AppliedIdentifier::new("never-created").unwrap();
         let resource = Resource::with_provider("mock", "test.resource", "missing", None)
             .with_attribute("name", string_value("missing"))
@@ -3202,12 +3267,15 @@ mod tests {
                 .is_empty()
         );
         assert!(
-            !provider
-                .read(&resource.id, &identifier, ReadRequest)
-                .await
-                .unwrap()
-                .into_state()
-                .exists
+            !carina_core::managed_read::read_provider_once_for_test(
+                &provider,
+                &resource.id,
+                &identifier
+            )
+            .await
+            .unwrap()
+            .into_state()
+            .exists
         );
     }
 
@@ -3215,7 +3283,7 @@ mod tests {
     async fn update_result_identifier_collision_preserves_both_objects() {
         let scope = MockScope::memory();
         let provider =
-            ConfiguredBuiltinMock::new(MockBehavior::default(), scope.clone()).create_provider();
+            ConfiguredBuiltinMock::new(MockBehavior::default(), scope.clone()).unbound_provider();
         let resource = Resource::with_provider("mock", "test.resource", "same", None)
             .with_attribute("name", string_value("same"))
             .with_attribute("comment", string_value("first"));
@@ -3235,11 +3303,11 @@ mod tests {
             .unwrap(),
         );
         let before = provider.lock_state_file().unwrap().load().unwrap().states;
-        let from = provider
-            .read(&resource.id, &first, ReadRequest)
-            .await
-            .unwrap()
-            .into_state();
+        let from =
+            carina_core::managed_read::read_provider_once_for_test(&provider, &resource.id, &first)
+                .await
+                .unwrap()
+                .into_state();
         let provider = ConfiguredBuiltinMock::new(
             MockBehavior {
                 update_result_identifier: Some(second.as_str().to_owned()),
@@ -3247,7 +3315,7 @@ mod tests {
             },
             scope,
         )
-        .create_provider();
+        .unbound_provider();
 
         let error = dispatch_mock_update(
             &provider,
@@ -3271,7 +3339,7 @@ mod tests {
     #[tokio::test]
     async fn issued_resume_identifier_collision_preserves_existing_object() {
         let provider = ConfiguredBuiltinMock::new(MockBehavior::default(), MockScope::memory())
-            .create_provider();
+            .unbound_provider();
         let existing = Resource::with_provider("mock", "test.resource", "existing", None)
             .with_attribute("name", string_value("existing"));
         let identifier =
@@ -3362,7 +3430,7 @@ mod tests {
             MockBehavior::default(),
             MockScope::file(tmp.path().join("mock-state.json")).unwrap(),
         )
-        .create_provider();
+        .unbound_provider();
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_time()
             .build()
@@ -3379,10 +3447,11 @@ mod tests {
                     "CARINA_MOCK_CREATE_MODE".to_owned(),
                     mode.into(),
                 )]))
+                .unwrap()
                 .behavior,
                 provider.scope.clone(),
             )
-            .create_provider();
+            .unbound_provider();
             let identity = format!("create-{mode}");
             let resource = Resource::with_provider(
                 "mock",
@@ -3447,7 +3516,7 @@ mod tests {
             },
             provider.scope.clone(),
         )
-        .create_provider();
+        .unbound_provider();
         let id = ResourceId::with_provider_identity("mock", "test.resource", "resume-modes", None);
         let resource = Resource::with_provider("mock", "test.resource", "resume-modes", None)
             .with_attribute("name", string_value("resume-modes"));
@@ -3489,10 +3558,11 @@ mod tests {
                     "CARINA_MOCK_RESUME_MODE".to_owned(),
                     mode.into(),
                 )]))
+                .unwrap()
                 .behavior,
                 provider.scope.clone(),
             )
-            .create_provider();
+            .unbound_provider();
             let request = runtime.block_on(async {
                 let bindings = carina_core::binding_index::ResolvedBindings::default();
                 let module_gate =
@@ -3675,7 +3745,7 @@ mod tests {
             MockBehavior::default(),
             MockScope::file(state_file.clone()).unwrap(),
         )
-        .create_provider();
+        .unbound_provider();
         let mut states = MockStates::default();
         let mut entry = HashMap::new();
         entry.insert(
@@ -3731,7 +3801,7 @@ mod tests {
             MockBehavior::default(),
             MockScope::file(state_file.clone()).unwrap(),
         )
-        .create_provider();
+        .unbound_provider();
         let marker = valid_legacy_marker_shaped_string("mock-v3-collision");
         let plain = string_value(marker.clone());
         let id = ResourceId::with_provider_identity("mock", "test.resource", "collision", None);
@@ -3761,7 +3831,11 @@ mod tests {
         assert_eq!(raw["states"][identifier.as_str()]["tags"]["nested"], marker);
 
         let state = runtime
-            .block_on(provider.read(&id, &identifier, ReadRequest))
+            .block_on(carina_core::managed_read::read_provider_once_for_test(
+                &provider,
+                &id,
+                &identifier,
+            ))
             .expect("fresh mock v3 state should reload")
             .into_state();
         carina_core::assert_differ_eq!(state.attributes.get("comment"), Some(&plain.to_snapshot()));
@@ -3775,7 +3849,7 @@ mod tests {
     #[tokio::test]
     async fn data_source_read_with_unresolved_identity_returns_not_found() {
         let provider = ConfiguredBuiltinMock::new(MockBehavior::default(), MockScope::memory())
-            .create_provider();
+            .unbound_provider();
         let id = ResourceId::pending_with_provider("mock", "test.resource", None);
 
         assert!(
@@ -3795,7 +3869,7 @@ mod tests {
             MockBehavior::default(),
             MockScope::file(state_file).unwrap(),
         )
-        .create_provider();
+        .unbound_provider();
         let id = ResourceId::with_provider_identity("mock", "test.resource", "hidden", None);
         let resource = Resource::with_provider("mock", "test.resource", "hidden", None)
             .with_attribute("name", string_value("hidden"))
@@ -3811,7 +3885,11 @@ mod tests {
             .map(created_identifier)
             .expect("create should persist the write-only request value");
         let state = runtime
-            .block_on(provider.read(&id, &identifier, ReadRequest))
+            .block_on(carina_core::managed_read::read_provider_once_for_test(
+                &provider,
+                &id,
+                &identifier,
+            ))
             .expect("read should succeed")
             .into_state();
 
@@ -3836,7 +3914,7 @@ mod tests {
             MockBehavior::default(),
             MockScope::file(state_file.clone()).unwrap(),
         )
-        .create_provider();
+        .unbound_provider();
         let id = ResourceId::with_provider_identity("mock", "test.resource", "broken", None);
         let runtime = tokio::runtime::Builder::new_current_thread()
             .build()
@@ -3872,13 +3950,12 @@ mod tests {
         ] {
             fs::write(&state_file, content).unwrap();
             let error = runtime
-                .block_on(provider.read(
+                .block_on(carina_core::managed_read::read_provider_once_for_test(
+                    &provider,
                     &id,
                     &AppliedIdentifier::new("mock-id").unwrap(),
-                    ReadRequest,
                 ))
-                .expect_err("corrupt mock state must not look like an empty store")
-                .into_host_for_test();
+                .expect_err("corrupt mock state must not look like an empty store");
             let rendered = error.to_string();
             assert!(
                 rendered.contains("Failed to load mock state")
@@ -3897,7 +3974,7 @@ mod tests {
             MockBehavior::default(),
             MockScope::file(state_file.clone()).unwrap(),
         )
-        .create_provider();
+        .unbound_provider();
         let id = ResourceId::with_provider_identity("mock", "test.resource", "versioned", None);
         let payload = Value::Concrete(ConcreteValue::Map(
             [("$x".to_string(), string_value("kept"))]
@@ -3921,7 +3998,11 @@ mod tests {
         assert!(raw.get("states").is_some());
 
         let state = runtime
-            .block_on(provider.read(&id, &identifier, ReadRequest))
+            .block_on(carina_core::managed_read::read_provider_once_for_test(
+                &provider,
+                &id,
+                &identifier,
+            ))
             .expect("new mock state should reload")
             .into_state();
         carina_core::assert_differ_eq!(
@@ -3937,7 +4018,7 @@ mod tests {
             MockBehavior::default(),
             MockScope::file(tmp.path().join("mock-state.json")).unwrap(),
         )
-        .create_provider();
+        .unbound_provider();
         let id = ResourceId::with_provider_identity("mock", "test.resource", "enum", None);
         let canonical: carina_core::value::PersistedValue =
             serde_json::from_value(serde_json::json!({
@@ -3973,8 +4054,7 @@ mod tests {
                     .await
                     .expect("create succeeds"),
             );
-            provider
-                .read(&id, &identifier, ReadRequest)
+            carina_core::managed_read::read_provider_once_for_test(&provider, &id, &identifier)
                 .await
                 .expect("read succeeds")
                 .into_state()
@@ -4022,7 +4102,7 @@ mod tests {
             },
             MockScope::file(state_file).unwrap(),
         )
-        .create_provider();
+        .unbound_provider();
         let id = ResourceId::with_provider_identity("mock", "test.resource", "web-acl-new", None);
         let resource = Resource::with_provider("mock", "test.resource", "web-acl-new", None)
             .with_attribute("name", string_value("web-acl-new"))
@@ -4124,7 +4204,7 @@ mod tests {
             },
             MockScope::file(state_file).unwrap(),
         )
-        .create_provider();
+        .unbound_provider();
         let id = ResourceId::with_provider_identity("mock", "test.resource", "read-me", None);
         let resource = Resource::with_provider("mock", "test.resource", "read-me", None)
             .with_attribute("name", string_value("read-me"));
@@ -4139,8 +4219,7 @@ mod tests {
                     .expect("create should succeed"),
             );
             fs::write(&log_path, "").expect("clear create log");
-            provider
-                .read(&id, &identifier, ReadRequest)
+            carina_core::managed_read::read_provider_once_for_test(&provider, &id, &identifier)
                 .await
                 .expect("read should succeed");
         });
@@ -4167,7 +4246,7 @@ mod tests {
             },
             MockScope::file(tmp.path().join("mock-state.json")).unwrap(),
         )
-        .create_provider();
+        .unbound_provider();
         let mut resources =
             vec![Resource::with_provider("mock", "test.resource", "normalize-me", None).into()];
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -4204,7 +4283,7 @@ mod tests {
             },
             MockScope::file(state_file).unwrap(),
         )
-        .create_provider();
+        .unbound_provider();
         let resource = Resource::with_provider("mock", "test.resource", "blocked", None)
             .with_attribute("name", string_value("blocked"));
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -4233,6 +4312,102 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn read_fail_for_returns_provider_error_even_when_object_is_missing() {
+        for selector in ["*", "test.resource.r", "mock.test.resource.r"] {
+            let controls = carina_core::EnvironmentSnapshot::new([(
+                "CARINA_MOCK_READ_FAIL_FOR".to_owned(),
+                selector.into(),
+            )]);
+            let provider = ConfiguredBuiltinMock::new(
+                decode_controls(&controls).unwrap().behavior,
+                MockScope::memory(),
+            )
+            .unbound_provider();
+            let id = ResourceId::with_provider_identity("mock", "test.resource", "r", None);
+            let identifier = AppliedIdentifier::new("missing-id").unwrap();
+            assert!(matches!(
+                carina_core::managed_read::read_provider_once_for_test(&provider, &id, &identifier)
+                    .await,
+                Err(carina_core::provider::HostError::ApiError(_))
+            ));
+            if selector != "*" {
+                let other =
+                    ResourceId::with_provider_identity("mock", "test.resource", "other", None);
+                assert!(
+                    carina_core::managed_read::read_provider_once_for_test(
+                        &provider,
+                        &other,
+                        &identifier
+                    )
+                    .await
+                    .unwrap()
+                    .is_absent()
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn read_not_found_error_for_returns_typed_provider_error_in_process() {
+        for selector in ["*", "test.resource.r", "mock.test.resource.r"] {
+            let provider = std::sync::Arc::new(
+                ConfiguredBuiltinMock::new(
+                    MockBehavior {
+                        read_not_found_error_for: Some(ResourceSelector::parse(selector)),
+                        ..MockBehavior::default()
+                    },
+                    MockScope::memory(),
+                )
+                .unbound_provider(),
+            );
+            let id = ResourceId::with_provider_identity("mock", "test.resource", "r", None);
+            let identifier = AppliedIdentifier::new("missing-id").unwrap();
+            let error =
+                carina_core::managed_read::read_provider_once_for_test(&provider, &id, &identifier)
+                    .await
+                    .unwrap()
+                    .into_present(|| panic!("the injected NotFound error must preserve its source"))
+                    .unwrap_err();
+            assert!(matches!(
+                error,
+                carina_core::provider::HostError::NotFound(_)
+            ));
+            let boundary = carina_core::test_utils::provider_text::boundary(Box::new(
+                std::sync::Arc::clone(&provider),
+            ));
+            let host_error =
+                carina_core::managed_read::read_managed_resource_once(&boundary, &id, &identifier)
+                    .await
+                    .unwrap()
+                    .into_present(|| panic!("the injected NotFound error must preserve its source"))
+                    .unwrap_err();
+            assert!(matches!(
+                host_error,
+                carina_core::provider::HostError::NotFound(_)
+            ));
+            assert!(
+                host_error
+                    .to_string()
+                    .contains("CARINA_MOCK_READ_NOT_FOUND_ERROR_FOR")
+            );
+            if selector != "*" {
+                let other =
+                    ResourceId::with_provider_identity("mock", "test.resource", "other", None);
+                assert!(
+                    carina_core::managed_read::read_provider_once_for_test(
+                        &provider,
+                        &other,
+                        &identifier
+                    )
+                    .await
+                    .unwrap()
+                    .is_absent()
+                );
+            }
+        }
+    }
+
     #[test]
     fn create_release_handshake_keeps_create_pending_until_released() {
         let tmp = tempfile::tempdir().unwrap();
@@ -4253,7 +4428,7 @@ mod tests {
             },
             MockScope::file(tmp.path().join("mock-state.json")).unwrap(),
         )
-        .create_provider();
+        .unbound_provider();
         let resource = Resource::with_provider("mock", "test.resource", "slow", None)
             .with_attribute("name", string_value("slow"));
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -4312,7 +4487,7 @@ mod tests {
             },
             MockScope::file(tmp.path().join("mock-state.json")).unwrap(),
         )
-        .create_provider();
+        .unbound_provider();
         let resource = Resource::with_provider("mock", "test.resource", "slow", None)
             .with_attribute("name", string_value("slow"));
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -4351,7 +4526,7 @@ mod tests {
             },
             MockScope::file(tmp.path().join("mock-state.json")).unwrap(),
         )
-        .create_provider();
+        .unbound_provider();
         let id = ResourceId::with_provider_identity("mock", "test.resource", "slow", None);
         let identifier = AppliedIdentifier::new("mock-id").unwrap();
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -4421,7 +4596,7 @@ mod tests {
             },
             MockScope::file(state_file).unwrap(),
         )
-        .create_provider();
+        .unbound_provider();
         let id = ResourceId::with_provider_identity("mock", "test.resource", "slow", None);
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_time()
@@ -4464,19 +4639,19 @@ mod tests {
             "CARINA_MOCK_GENERATED_STRINGS".to_string(),
             "[\"a\",\"b\"]".into(),
         )]);
-        let controls = crate::behavior::decode_controls(&environment);
+        let controls = crate::behavior::decode_controls(&environment).unwrap();
         let provider =
-            ConfiguredBuiltinMock::new(controls.behavior, MockScope::memory()).create_provider();
+            ConfiguredBuiltinMock::new(controls.behavior, MockScope::memory()).unbound_provider();
         let resource = Resource::with_provider("mock", "test.deferred_source", "source", None)
             .with_attribute("name", string_value("producer"));
         let id = resource.id.clone();
         let identifier =
             created_identifier(dispatch_mock_create(&provider, resource).await.unwrap());
-        let state = provider
-            .read(&id, &identifier, ReadRequest)
-            .await
-            .unwrap()
-            .into_state();
+        let state =
+            carina_core::managed_read::read_provider_once_for_test(&provider, &id, &identifier)
+                .await
+                .unwrap()
+                .into_state();
         let expected: carina_core::resource::SnapshotValue =
             Value::Concrete(ConcreteValue::List(vec![
                 Value::Concrete(ConcreteValue::String("a".into())),

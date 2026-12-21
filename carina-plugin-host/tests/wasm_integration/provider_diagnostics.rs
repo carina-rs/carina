@@ -1,12 +1,13 @@
 use super::*;
-use carina_core::provider::{ProviderBoundary, ReadOutcome};
+use carina_core::managed_read::ManagedObservation;
+use carina_core::provider::ProviderBoundary;
 use carina_core::provider_text::{BoundProviderEvent, EventLevel, present_event};
 use carina_core::test_utils::provider_text::captured_session;
 
 async fn probe(
     mode: &str,
 ) -> (
-    carina_core::provider::HostResult<ReadOutcome>,
+    carina_core::provider::HostResult<ManagedObservation>,
     Vec<BoundProviderEvent>,
 ) {
     probe_calls(&[mode]).await
@@ -15,7 +16,7 @@ async fn probe(
 async fn probe_calls(
     modes: &[&str],
 ) -> (
-    carina_core::provider::HostResult<ReadOutcome>,
+    carina_core::provider::HostResult<ManagedObservation>,
     Vec<BoundProviderEvent>,
 ) {
     let credential_probe = modes.iter().any(|mode| {
@@ -55,14 +56,12 @@ async fn probe_calls(
     events.lock().unwrap().clear();
     let mut result = None;
     for mode in modes {
-        let next = initialized
-            .provider()
-            .read(
-                &resource.id,
-                &AppliedIdentifier::new(*mode).unwrap(),
-                ReadRequest,
-            )
-            .await;
+        let next = carina_core::managed_read::read_managed_resource_once(
+            initialized.provider(),
+            &resource.id,
+            &AppliedIdentifier::new(*mode).unwrap(),
+        )
+        .await;
         if let Some(previous) = result.replace(next) {
             assert!(previous.is_ok(), "earlier fixture call must succeed");
         }

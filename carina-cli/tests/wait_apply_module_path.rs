@@ -87,11 +87,13 @@ impl ProviderFactory for AwsStub {
     fn create_provider(
         &self,
         _config: &carina_core::provider::ProviderSession,
-    ) -> BoxFuture<'_, ProviderResult<Box<dyn carina_core::provider::Provider>>> {
+    ) -> BoxFuture<'_, ProviderResult<carina_core::provider::UnboundProvider>> {
         Box::pin(async {
-            Ok(Box::new(NoopProvider {
-                cert_publishes_arn: true,
-            }) as Box<dyn carina_core::provider::Provider>)
+            Ok(carina_core::provider::UnboundProvider::new(
+                Box::new(NoopProvider {
+                    cert_publishes_arn: true,
+                }) as Box<dyn carina_core::provider::Provider>,
+            ))
         })
     }
     fn create_normalizer(

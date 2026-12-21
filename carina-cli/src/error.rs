@@ -34,9 +34,11 @@ impl std::error::Error for SavedPlanSourceResolutionError {
     }
 }
 
-/// Filesystem failures when a command resolves its invocation inputs.
+/// Failures when a command resolves its invocation inputs.
 #[derive(Debug, thiserror::Error)]
 pub enum CommandInputError {
+    #[error(transparent)]
+    MockControls(#[from] carina_provider_mock::MockControlError),
     #[error("Failed to resolve the command startup directory: {error}")]
     StartupDirectory { error: std::io::Error },
     #[error("Invalid mock state storage path {path}: {error}")]
