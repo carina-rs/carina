@@ -265,7 +265,7 @@ fn start_apply_state_saver<S: Clone + Send + Sync + 'static>(
     state_file: Option<StateFile>,
     writer: MidRunStateWriter,
     state_save_inputs: Arc<ApplyStateSaveInputs<S>>,
-) -> IncrementalStateSaver<ExecutionResult<S>> {
+) -> IncrementalStateSaver<S> {
     IncrementalStateSaver::start(
         state_file.unwrap_or_default(),
         writer,
@@ -2484,18 +2484,13 @@ async fn run_apply_locked_owned(
                     &cancel,
                 )
                 .await?;
-            let saver = start_apply_state_saver(
+            let mut saver = start_apply_state_saver(
                 state_file.into_file(),
                 mid_run_writer,
                 Arc::clone(&state_save_inputs),
             );
-            let publisher = saver.publisher();
-            let checkpoint_sink = ExecutionCheckpointSink::with_durability(
-                move |snapshot| {
-                    publisher.send_replace(Some(snapshot));
-                },
-                saver.durability(),
-            );
+            let checkpoint_sink = saver.checkpoint_sink();
+            let import_publisher = saver.result_publisher();
             let outcome = execute_effects_with_observer(
                 plan.checked(),
                 &pre_resolve_compositions,
@@ -2517,7 +2512,7 @@ async fn run_apply_locked_owned(
                     unresolved_resources: &unresolved_resources,
                     data_source_origins: &data_sources,
                     precompleted_success_count: state_only_success_count,
-                    checkpoint_sink: checkpoint_sink.clone(),
+                    checkpoint_sink,
                 },
             )
             .await;
@@ -2533,7 +2528,7 @@ async fn run_apply_locked_owned(
                 provider.as_ref(),
                 &mut result,
                 &cancel,
-                &checkpoint_sink,
+                &import_publisher,
                 observer.as_ref(),
             )
             .await;
@@ -4036,12 +4031,10 @@ async fn run_apply_from_plan_locked_owned(
                 &mid_run_writer,
                 &cancel,
             ).await?;
-            let saver =
+            let mut saver =
                 start_apply_state_saver(state_file, mid_run_writer, Arc::clone(&state_save_inputs));
-            let publisher = saver.publisher();
-            let checkpoint_sink = ExecutionCheckpointSink::with_durability(move |snapshot| {
-                publisher.send_replace(Some(snapshot));
-            }, saver.durability());
+            let checkpoint_sink = saver.checkpoint_sink();
+            let import_publisher = saver.result_publisher();
             let outcome = execute_rehydrated_saved_plan(
                 &checked_plan_file,
                 plan_compositions,
@@ -4063,7 +4056,7 @@ async fn run_apply_from_plan_locked_owned(
                     unresolved_resources: &unresolved_resources,
                     data_source_origins: plan_data_source_origins,
                     precompleted_success_count: state_only_success_count,
-                    checkpoint_sink: checkpoint_sink.clone(),
+                    checkpoint_sink,
                 },
             )
             .await;
@@ -4079,7 +4072,7 @@ async fn run_apply_from_plan_locked_owned(
                 provider.as_ref(),
                 &mut result,
                 &cancel,
-                &checkpoint_sink,
+                &import_publisher,
                 observer.as_ref(),
             )
             .await;

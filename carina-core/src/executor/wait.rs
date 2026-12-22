@@ -353,12 +353,14 @@ impl<S> InterruptedRegistry<S> {
 
     fn retain_create_cancellation_report(&mut self, idx: usize) {
         let receiver = self.create_cancellations.remove(&idx);
-        let dispatched = receiver.is_some();
+        let dispatched = receiver
+            .as_ref()
+            .is_some_and(CreateCallCancellationReceiver::provider_entered);
         let id = self.create_intents.remove(&idx);
         let previous_count = self.create_reports.len();
         self.retain_create_cancellation_reports(receiver);
-        // Only a create still awaiting its barrier is known to be unsent.
-        // A dispatched provider that reports nothing leaves the intent unknown.
+        // Passing the barrier and registering a receiver do not enter the
+        // provider. An unpolled dispatch is still known to be unsent.
         if !dispatched
             && self.create_reports.len() == previous_count
             && let Some(id) = id

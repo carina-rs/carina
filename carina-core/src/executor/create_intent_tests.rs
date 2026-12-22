@@ -92,10 +92,11 @@ async fn create_intent_unrelated_publish_before_insertion_does_not_release_barri
     let (acknowledger, sink, mut checkpoints) = intent_checkpoint_channel();
     let (barrier, pending) = sink.create_intent(permit.into_write());
 
-    // A publication from another path must not acquire this unpublished intent.
-    sink.publish(&ExecutionResult::empty());
+    // Even an earlier executor generation cannot acquire an unpublished intent.
+    sink.publish_for_test(&ExecutionResult::empty());
     let unrelated = checkpoints.try_recv().unwrap();
     assert!(unrelated.applied_states.is_empty());
+    assert!(unrelated.checkpoint_generation() > CheckpointGeneration::default());
 
     let shutdown = ShutdownToken::running();
     let wait = barrier.authorize(create).wait(&shutdown);
@@ -123,6 +124,175 @@ async fn create_intent_unrelated_publish_before_insertion_does_not_release_barri
     acknowledger.durable(covering.checkpoint_generation());
     wait.await
         .expect("the intent's own durable snapshot releases it");
+}
+
+#[tokio::test]
+async fn create_intent_unrelated_publish_after_insertion_does_not_release_barrier() {
+    let resource = make_resource("first", &[]);
+    let permit = crate::test_utils::prepared_write::create_permit(&resource);
+    let plan = checked_fixture_plan(&create_independent_create_plan(["first"]));
+    let scheduled = plan.schedule(&HashMap::new());
+    let Some(crate::replacement::ScheduledBasicEffect::Create { create, .. }) =
+        super::super::scheduler::release_basic_for_test(&scheduled, 0, &HashSet::new())
+    else {
+        panic!("fixture create is ready");
+    };
+    let written = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let writes = Arc::clone(&written);
+    let (sink, mut saver) =
+        ExecutionCheckpointSink::channel(move |snapshot: Arc<ExecutionResult>| {
+            writes.lock().unwrap().push(snapshot);
+            futures::future::ready(Ok::<_, ()>(()))
+        });
+    let unrelated_publisher = sink.result_publisher();
+    let (barrier, pending) = sink.create_intent(permit.into_write());
+    let (mut accumulated, _) = ExecutionAccumulator::new(ExecutionResult::empty());
+    accumulated.insert_create_intent(pending);
+    accumulated.publish_if_dirty(&sink);
+    // State-only publications can coalesce the queue, but cannot advance
+    // the executor's generation or its durability watermark.
+    unrelated_publisher.publish(&ExecutionResult::empty());
+    saver.next().await.unwrap().persist().await.unwrap();
+    assert!(written.lock().unwrap()[0].applied_states.is_empty());
+    let shutdown = ShutdownToken::running();
+    let wait = barrier.authorize(create).wait(&shutdown);
+    tokio::pin!(wait);
+    assert!(
+        futures::FutureExt::now_or_never(wait.as_mut()).is_none(),
+        "a durable snapshot without the intent released its barrier after insertion"
+    );
+    accumulated.mark_dirty();
+    accumulated.publish_if_dirty(&sink);
+    saver.next().await.unwrap().persist().await.unwrap();
+    assert!(matches!(
+        written.lock().unwrap()[1].applied_states.get(&resource.id),
+        Some(Applied::CreateOutcomeUnknown(_))
+    ));
+    wait.await.expect("covering snapshot releases the barrier");
+}
+
+#[tokio::test]
+async fn create_intent_other_saver_cannot_acknowledge_its_barrier() {
+    let resource = make_resource("first", &[]);
+    let permit = crate::test_utils::prepared_write::create_permit(&resource);
+    let plan = checked_fixture_plan(&create_independent_create_plan(["first"]));
+    let scheduled = plan.schedule(&HashMap::new());
+    let Some(crate::replacement::ScheduledBasicEffect::Create { create, .. }) =
+        super::super::scheduler::release_basic_for_test(&scheduled, 0, &HashSet::new())
+    else {
+        panic!("fixture create is ready");
+    };
+    let (sink, mut saver) = ExecutionCheckpointSink::channel(|_: Arc<ExecutionResult>| {
+        futures::future::ready(Ok::<_, ()>(()))
+    });
+    let (other, mut other_saver) = ExecutionCheckpointSink::channel(|_: Arc<ExecutionResult>| {
+        futures::future::ready(Ok::<_, ()>(()))
+    });
+    let (barrier, pending) = sink.create_intent(permit.into_write());
+    let (mut accumulated, _) = ExecutionAccumulator::new(ExecutionResult::empty());
+    accumulated.insert_create_intent(pending);
+    accumulated.publish_if_dirty(&sink);
+    other.publish_for_test(&ExecutionResult::empty());
+    other_saver.next().await.unwrap().persist().await.unwrap();
+    let shutdown = ShutdownToken::running();
+    let wait = barrier.authorize(create).wait(&shutdown);
+    tokio::pin!(wait);
+    assert!(futures::FutureExt::now_or_never(wait.as_mut()).is_none());
+    saver.next().await.unwrap().persist().await.unwrap();
+    wait.await
+        .expect("only the paired saver releases the barrier");
+}
+
+#[tokio::test]
+async fn create_intent_cleanup_at_started_completion_cancels_apply() {
+    let provider = DelayedCountingProvider::new(Duration::ZERO);
+    let plan = checked_fixture_plan(&create_independent_create_plan(["first"]));
+    let observer = CancelsWhenStarted::with_cleanup_priority("first");
+    let outcome = execute_plan(
+        &provider,
+        intent_fixture_input(&plan, ExecutionCheckpointSink::noop()),
+        &observer,
+        observer.token(),
+    )
+    .await;
+    assert!(provider.started_names().is_empty());
+    assert!(
+        matches!(outcome, ExecutionOutcome::Cancelled(_)),
+        "harvesting the last barrier completion during cleanup must cancel apply"
+    );
+}
+
+async fn abandon_create_after_barrier(
+    poll_dispatch: bool,
+) -> (
+    Vec<crate::provider::CancelledCreateReport>,
+    Vec<String>,
+    ResourceId,
+) {
+    let provider = DelayedCountingProvider::new(Duration::from_secs(60));
+    let boundary = crate::provider::ProviderBoundary::fixture(&provider);
+    let resource = make_resource("first", &[]);
+    let id = resource.id.clone();
+    let effect = Effect::Create(crate::resource::ResolvedResource::new(
+        resource.clone().into_value_snapshot(),
+    ));
+    let durable =
+        super::durable_create_for_test(crate::test_utils::prepared_write::create_permit(&resource));
+    let observer = MockObserver::new();
+    let mut in_flight = super::super::wait::WaitAwareInFlight::new();
+    in_flight.push_non_wait(0, |mut start| async {
+        start.track_create_intent(id.clone());
+        let mut started = start.emit_started(
+            &observer,
+            &effect,
+            ProgressInfo {
+                completed: 1,
+                total: 1,
+            },
+        );
+        let (create, cancellation) = dispatch_create(&boundary, durable);
+        started.track_create_cancellation(cancellation);
+        tokio::pin!(create);
+        if poll_dispatch {
+            assert!(futures::FutureExt::now_or_never(create.as_mut()).is_none());
+        }
+        let _held_until_cleanup = (create, started);
+        futures::future::pending::<(usize, ())>().await
+    });
+    assert!(
+        futures::FutureExt::now_or_never(
+            in_flight
+                .check_terminal(0)
+                .cancel_if_terminal()
+                .next_completed()
+        )
+        .is_none()
+    );
+    let abandonment = in_flight.abandon(&observer);
+    (abandonment.create_reports, provider.started_names(), id)
+}
+
+#[tokio::test]
+async fn create_intent_cleanup_after_barrier_before_dispatch_poll_reports_not_created() {
+    let (reports, started, id) = abandon_create_after_barrier(false).await;
+    assert!(started.is_empty());
+    assert!(
+        matches!(
+            reports.as_slice(),
+            [crate::provider::CancelledCreateReport::NotCreated(unsent)] if unsent == &id
+        ),
+        "dropping an unpolled provider call must clear the durable intent: {reports:?}",
+    );
+}
+
+#[tokio::test]
+async fn create_intent_cleanup_after_provider_entry_without_report_keeps_intent_unknown() {
+    let (reports, started, _) = abandon_create_after_barrier(true).await;
+    assert_eq!(started, ["first"]);
+    assert!(
+        reports.is_empty(),
+        "a silent entered provider cannot prove no create was sent"
+    );
 }
 
 #[tokio::test]

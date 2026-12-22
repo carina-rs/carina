@@ -16,9 +16,9 @@ use crate::resource::{ResourceId, ResourceIdentity};
 use crate::shutdown::{CleanupInterrupted, LoopShutdownPhase, LoopStep, ShutdownToken};
 
 use super::basic::{
-    BasicEffectCompletion, BasicEffectCtx, ExecutionState, PreparedBasicRequest,
-    count_actionable_effects, execute_basic_effect, prepare_basic_request, process_basic_result,
-    refresh_pending_states, resolve_data_source,
+    BasicEffectCompletion, BasicEffectCtx, ExecutableBasicEffect, ExecutionState,
+    PreparedBasicRequest, count_actionable_effects, execute_basic_effect, prepare_basic_request,
+    process_basic_result, refresh_pending_states, resolve_data_source,
 };
 use super::deferred_dispatch::{
     DeferredAnonymousIdentityGuard, DeferredChildAction, DeferredMaterialization, PureMetaCtx,
@@ -44,6 +44,16 @@ use super::{
 };
 #[cfg(test)]
 use super::{ExecutionInput, ProviderCheckInputs};
+
+enum ScheduledOperation<S> {
+    Preparation {
+        write: usize,
+        prepared: Option<PreparedBasicRequest>,
+    },
+    Basic(ExecutableBasicEffect<S>),
+    UnpreparedBasic(crate::replacement::ScheduledBasicEffect<S>),
+    Other,
+}
 
 pub(super) fn is_runtime_dispatchable<S: Clone>(
     effect: &Effect<S>,
@@ -979,23 +989,28 @@ pub(super) async fn execute_effects_sequential<
                 .then_some(idx)
             });
             let check = input_checks.take_write(preparation_write.unwrap_or(idx));
-            let prepared_request = match (&basic, prepared_request) {
-                (
-                    Some(crate::replacement::ScheduledBasicEffect::Create { .. }),
-                    Some(PreparedBasicRequest::Create(write)),
-                ) if preparation_write.is_none() => {
-                    let (barrier, pending) = input.checkpoint_sink.create_intent(write);
-                    accumulated.insert_create_intent(pending);
-                    Some(PreparedBasicRequest::CreateIntent(Box::new(barrier)))
-                }
-                (_, prepared) => prepared,
+            let operation = match preparation_write {
+                Some(write) => ScheduledOperation::Preparation {
+                    write,
+                    prepared: prepared_request,
+                },
+                None => match (basic, prepared_request) {
+                    (Some(basic), Some(prepared)) => {
+                        ScheduledOperation::Basic(ExecutableBasicEffect::record(
+                            basic,
+                            prepared,
+                            &mut accumulated,
+                            &input.checkpoint_sink,
+                        ))
+                    }
+                    (Some(basic), None) => ScheduledOperation::UnpreparedBasic(basic),
+                    (None, _) => ScheduledOperation::Other,
+                },
             };
             let completed_ref = &completed;
             let effect_for_future = effect.clone();
-            let create_intent_id = match &prepared_request {
-                Some(PreparedBasicRequest::CreateIntent(intent)) => {
-                    Some(intent.unknown().id().clone())
-                }
+            let create_intent_id = match &operation {
+                ScheduledOperation::Basic(basic) => basic.create_intent_id().cloned(),
                 _ => None,
             };
             let make_future = move |wait_cancel_rx: Option<
@@ -1023,36 +1038,37 @@ pub(super) async fn execute_effects_sequential<
                 // machine. Store them separately on the heap so their frames
                 // do not accumulate inside the scheduled operation.
                 let prepare = Box::pin(async {
-                    match prepared_request {
-                        Some(prepared) => Ok(prepared),
-                        None => match (authorized_delete, check) {
-                            (Ok(delete), Ok(check)) => {
-                                Box::pin(prepare_basic_request(
-                                    &effect_for_future,
-                                    &context,
-                                    check,
-                                    delete,
-                                ))
-                                .await
-                            }
-                            (Err(failure), _) | (_, Err(failure)) => Err(failure),
-                        },
+                    match (authorized_delete, check) {
+                        (Ok(delete), Ok(check)) => {
+                            Box::pin(prepare_basic_request(
+                                &effect_for_future,
+                                &context,
+                                check,
+                                delete,
+                            ))
+                            .await
+                        }
+                        (Err(failure), _) | (_, Err(failure)) => Err(failure),
                     }
                 });
-                if let Some(write) = preparation_write {
-                    return (
-                        idx,
-                        SingleEffectResult::Preparation {
-                            write,
-                            outcome: prepare.await,
-                        },
-                    );
-                }
+                let basic = match operation {
+                    ScheduledOperation::Preparation { write, prepared } => {
+                        let outcome = match prepared {
+                            Some(prepared) => Ok(prepared),
+                            None => prepare.await,
+                        };
+                        return (idx, SingleEffectResult::Preparation { write, outcome });
+                    }
+                    ScheduledOperation::Basic(basic) => Some(basic),
+                    ScheduledOperation::UnpreparedBasic(basic) => {
+                        Some(ExecutableBasicEffect::without_create(basic, prepare.await))
+                    }
+                    ScheduledOperation::Other => None,
+                };
                 let result = match basic {
                     Some(basic) => SingleEffectResult::Basic(Box::new(
                         Box::pin(execute_basic_effect(
                             basic,
-                            prepare.await,
                             &context,
                             shutdown,
                             in_flight_start,
@@ -1354,7 +1370,7 @@ pub(super) async fn execute_effects_sequential<
         };
         // A barrier can observe shutdown and finish the last create before
         // the next loop iteration has any remaining work to cancel.
-        if matches!(shutdown.phase(), crate::shutdown::ShutdownPhase::Graceful) {
+        if !matches!(shutdown.phase(), crate::shutdown::ShutdownPhase::Running) {
             cancelled = true;
             in_flight.signal_in_flight_waits();
         }

@@ -3,7 +3,7 @@
 use crate::output_style::Colorize;
 use carina_core::effect::Effect;
 use carina_core::executor::{
-    EffectFailureKind, ExecutionCheckpointSink, ExecutionObserver, ExecutionResult,
+    EffectFailureKind, ExecutionObserver, ExecutionResult, ExecutionResultPublisher,
     FailureEventContext, FailureReport, ImportOutcome, ProgressInfo, execute_import,
 };
 use carina_core::provider::HostProvider;
@@ -13,14 +13,14 @@ use carina_core::shutdown::ShutdownToken;
 /// checkpoint when the iteration leaves scope, including through `continue`.
 struct ImportResultIteration<'a, S: Clone> {
     result: &'a mut ExecutionResult<S>,
-    checkpoint_sink: &'a ExecutionCheckpointSink<S>,
+    checkpoint_sink: &'a ExecutionResultPublisher<S>,
     dirty: bool,
 }
 
 impl<'a, S: Clone> ImportResultIteration<'a, S> {
     fn new(
         result: &'a mut ExecutionResult<S>,
-        checkpoint_sink: &'a ExecutionCheckpointSink<S>,
+        checkpoint_sink: &'a ExecutionResultPublisher<S>,
     ) -> Self {
         Self {
             result,
@@ -79,7 +79,7 @@ pub(crate) async fn execute_import_effects<S: Clone>(
     provider: &dyn HostProvider,
     result: &mut ExecutionResult<S>,
     shutdown: &ShutdownToken,
-    checkpoint_sink: &ExecutionCheckpointSink<S>,
+    checkpoint_sink: &ExecutionResultPublisher<S>,
     observer: &dyn ExecutionObserver<S>,
 ) {
     let completed_before_imports = result.success_count
@@ -237,7 +237,7 @@ mod tests {
     #[test]
     fn import_iteration_publishes_once_after_multiple_result_mutations() {
         let snapshots = std::sync::Arc::new(Mutex::new(Vec::new()));
-        let sink = ExecutionCheckpointSink::new({
+        let sink = ExecutionResultPublisher::new({
             let snapshots = std::sync::Arc::clone(&snapshots);
             move |snapshot| snapshots.lock().unwrap().push(snapshot)
         });
@@ -400,7 +400,7 @@ mod tests {
             &crate::provider_text_fixtures::boundary(Box::new(std::sync::Arc::clone(&recorder))),
             &mut result,
             &ShutdownToken::running(),
-            &ExecutionCheckpointSink::noop(),
+            &ExecutionResultPublisher::noop(),
             &carina_core::executor::NoopExecutionObserver,
         )
         .await;
@@ -465,7 +465,7 @@ mod tests {
             &crate::provider_text_fixtures::boundary(Box::new(ReadRecorder::new())),
             &mut result,
             &ShutdownToken::running(),
-            &ExecutionCheckpointSink::noop(),
+            &ExecutionResultPublisher::noop(),
             &observer,
         )
         .await;
@@ -497,7 +497,7 @@ mod tests {
             &crate::provider_text_fixtures::boundary(Box::new(std::sync::Arc::clone(&recorder))),
             &mut result,
             &ShutdownToken::running(),
-            &ExecutionCheckpointSink::noop(),
+            &ExecutionResultPublisher::noop(),
             &carina_core::executor::NoopExecutionObserver,
         )
         .await;

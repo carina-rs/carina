@@ -986,7 +986,6 @@ pub(super) struct BasicEffectCtx<'a, S> {
 /// enter the execution path; construction and discharge happen in preparation.
 pub(super) enum PreparedBasicRequest {
     Create(super::PreparedWrite<CreateRequest>),
-    CreateIntent(Box<super::create_intent::CreateIntentBarrier>),
     Resume(super::PreparedWrite<CreateRequest>),
     Update(super::PreparedWrite<UpdateRequest>),
     Delete(super::DeletePermit),
@@ -996,10 +995,157 @@ impl PreparedBasicRequest {
     pub(super) fn delete_receipts(&self) -> Vec<super::input_discharge::DeleteDischargeReceipt> {
         match self {
             Self::Create(write) | Self::Resume(write) => write.delete_receipts(),
-            Self::CreateIntent(intent) => intent.prepared_write().delete_receipts(),
             Self::Update(write) => write.delete_receipts(),
             Self::Delete(_) => Vec::new(),
         }
+    }
+}
+
+/// A dispatch operation owns the request appropriate to its scheduled effect.
+/// In particular, its create arm can only contain an authorized intent barrier.
+pub(super) enum ExecutableBasicEffect<S> {
+    Create {
+        effect: Effect<S>,
+        resource: crate::resource::ResolvedResource<S>,
+        intent: Box<super::create_intent::CreateIntentBarrier<crate::replacement::CreatePermit>>,
+    },
+    ResumeCreate {
+        effect: Effect<S>,
+        resource: crate::resource::ResolvedResource<S>,
+        resume: super::scheduler::ScheduledResume<S>,
+        write: super::PreparedWrite<CreateRequest>,
+    },
+    Update {
+        effect: Effect<S>,
+        identifier: AppliedIdentifier,
+        to: crate::resource::ResolvedResource<S>,
+        update: super::scheduler::ReadyUpdate,
+        write: super::PreparedWrite<UpdateRequest>,
+    },
+    Delete {
+        effect: Effect<S>,
+        authorization: super::DeletePermit,
+    },
+    Failed {
+        effect: Effect<S>,
+        failure: EffectFailureKind,
+    },
+}
+
+impl<S> ExecutableBasicEffect<S> {
+    fn as_effect(&self) -> &Effect<S> {
+        match self {
+            Self::Create { effect, .. }
+            | Self::ResumeCreate { effect, .. }
+            | Self::Update { effect, .. }
+            | Self::Delete { effect, .. }
+            | Self::Failed { effect, .. } => effect,
+        }
+    }
+
+    pub(super) fn create_intent_id(&self) -> Option<&ResourceId> {
+        match self {
+            Self::Create { intent, .. } => Some(intent.unknown().id()),
+            _ => None,
+        }
+    }
+}
+
+impl<S: Clone> ExecutableBasicEffect<S> {
+    pub(super) fn record(
+        basic: ScheduledBasicEffect<S>,
+        prepared: PreparedBasicRequest,
+        accumulator: &mut ExecutionAccumulator<S>,
+        sink: &ExecutionCheckpointSink<S>,
+    ) -> Self {
+        Self::assemble(basic, Ok(prepared), |write, ready| {
+            let (intent, pending) = sink.create_intent(write);
+            let intent = intent.authorize(ready);
+            accumulator.insert_create_intent(pending);
+            Ok(Box::new(intent))
+        })
+    }
+
+    pub(super) fn without_create(
+        basic: ScheduledBasicEffect<S>,
+        prepared: Result<PreparedBasicRequest, EffectFailureKind>,
+    ) -> Self {
+        Self::assemble(basic, prepared, |_, _| {
+            Err(EffectFailureKind::message(
+                "create must be prepared and checkpointed before dispatch",
+            ))
+        })
+    }
+
+    fn assemble(
+        basic: ScheduledBasicEffect<S>,
+        prepared: Result<PreparedBasicRequest, EffectFailureKind>,
+        record_create: impl FnOnce(
+            super::PreparedWrite<CreateRequest>,
+            super::scheduler::ReadyCreate<S>,
+        ) -> Result<
+            Box<super::create_intent::CreateIntentBarrier<crate::replacement::CreatePermit>>,
+            EffectFailureKind,
+        >,
+    ) -> Self {
+        let effect = basic.as_effect().clone();
+        let prepare = || {
+            Ok(match (basic, prepared?) {
+                (
+                    ScheduledBasicEffect::Create {
+                        effect,
+                        resource,
+                        create,
+                    },
+                    PreparedBasicRequest::Create(write),
+                ) => Self::Create {
+                    effect,
+                    resource,
+                    intent: record_create(write, create)?,
+                },
+                (
+                    ScheduledBasicEffect::ResumeCreate {
+                        effect,
+                        resource,
+                        resume,
+                    },
+                    PreparedBasicRequest::Resume(write),
+                ) => Self::ResumeCreate {
+                    effect,
+                    resource,
+                    resume,
+                    write,
+                },
+                (
+                    ScheduledBasicEffect::Update {
+                        effect,
+                        identifier,
+                        to,
+                        update,
+                    },
+                    PreparedBasicRequest::Update(write),
+                ) => Self::Update {
+                    effect,
+                    identifier,
+                    to,
+                    update,
+                    write,
+                },
+                (
+                    ScheduledBasicEffect::Delete { effect, .. },
+                    PreparedBasicRequest::Delete(authorization),
+                ) => Self::Delete {
+                    effect,
+                    authorization,
+                },
+                _ => {
+                    return Err(EffectFailureKind::message(
+                        "prepared request does not match the scheduled effect",
+                    ));
+                }
+            })
+        };
+        prepare().unwrap_or_else(|failure| Self::Failed { effect, failure })
     }
 }
 
@@ -1157,20 +1303,13 @@ async fn prepare_update_request_for_dispatch<S: Clone>(
 
 /// Execute a single Create, Update, or Delete effect.
 ///
-/// Takes a [`BasicEffect`] — a type-level narrowing of `Effect` to the
-/// three variants this function actually handles. Non-basic variants
-/// (`Replace`/`Read`/`Import`/`Remove`/`Move`/`Wait`) cannot reach this
-/// function because [`Effect::as_basic`] is the only constructor and
-/// returns `None` for them. This contract used to live in caller-side
-/// filters with an `unreachable!()` backstop; a missed filter
-/// (carina#3164) panicked apply with `execute_basic_effect called
-/// with non-basic effect`. The type now enforces it.
+/// Takes an [`ExecutableBasicEffect`] that pairs each operation with its
+/// prepared request. A create can only arrive with its recorded intent barrier.
 ///
 /// Returns a started result whose token must be consumed to emit the terminal
 /// event before callers process its state changes.
 pub(super) async fn execute_basic_effect<'observer, S: Clone>(
-    basic: ScheduledBasicEffect<S>,
-    prepared: Result<PreparedBasicRequest, EffectFailureKind>,
+    basic: ExecutableBasicEffect<S>,
     ctx: &BasicEffectCtx<'_, S>,
     shutdown: &crate::shutdown::ShutdownToken,
     in_flight_start: InFlightStart<S>,
@@ -1189,28 +1328,11 @@ pub(super) async fn execute_basic_effect<'observer, S: Clone>(
     let effect = basic.as_effect();
     let mut started_effect = in_flight_start.emit_started(observer, effect, progress);
 
-    let prepared = match prepared {
-        Ok(prepared) => prepared,
-        Err(failure) => {
-            return StartedBasicEffectResult::new(
-                started_effect,
-                started,
-                BasicEffectResult::Failure {
-                    failure,
-                    refresh: None,
-                },
-            );
-        }
-    };
-
     let outcome = match basic {
-        ScheduledBasicEffect::Create {
-            resource, create, ..
+        ExecutableBasicEffect::Create {
+            resource, intent, ..
         } => {
-            let PreparedBasicRequest::CreateIntent(intent) = prepared else {
-                unreachable!("prepared create variant")
-            };
-            let durable = match (*intent).authorize(create).wait(shutdown).await {
+            let durable = match (*intent).wait(shutdown).await {
                 Ok(durable) => durable,
                 Err(error) => {
                     return StartedBasicEffectResult::new(
@@ -1301,12 +1423,12 @@ pub(super) async fn execute_basic_effect<'observer, S: Clone>(
                 },
             }
         }
-        ScheduledBasicEffect::ResumeCreate {
-            resource, resume, ..
+        ExecutableBasicEffect::ResumeCreate {
+            resource,
+            resume,
+            write,
+            ..
         } => {
-            let PreparedBasicRequest::Resume(write) = prepared else {
-                unreachable!("prepared resume variant")
-            };
             let (request, accepted_request) = match resume.prepare(&resource, write) {
                 Ok(prepared) => prepared,
                 Err(failure) => {
@@ -1399,16 +1521,14 @@ pub(super) async fn execute_basic_effect<'observer, S: Clone>(
                 },
             }
         }
-        ScheduledBasicEffect::Update {
+        ExecutableBasicEffect::Update {
             identifier,
             to,
             update,
+            write,
             ..
         } => {
             let id = &to.id;
-            let PreparedBasicRequest::Update(write) = prepared else {
-                unreachable!("prepared update variant")
-            };
             let accepted_request = AcceptedRequest::from_update_request(&write);
             match super::dispatch_update(provider, update.authorize(write)).await {
                 Ok(outcome) => {
@@ -1443,14 +1563,15 @@ pub(super) async fn execute_basic_effect<'observer, S: Clone>(
                 },
             }
         }
-        ScheduledBasicEffect::Delete { .. } => {
-            let PreparedBasicRequest::Delete(authorization) = prepared else {
-                unreachable!("authorized delete variant")
-            };
+        ExecutableBasicEffect::Delete { authorization, .. } => {
             authorization
                 .dispatch(provider, preparation.schemas())
                 .await
         }
+        ExecutableBasicEffect::Failed { failure, .. } => BasicEffectResult::Failure {
+            failure,
+            refresh: None,
+        },
     };
     StartedBasicEffectResult::new(started_effect, started, outcome)
 }

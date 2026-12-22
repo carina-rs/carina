@@ -66,6 +66,14 @@ impl Project {
             .env("CARINA_MOCK_CREATE_DELAY_MS_FOR", "test.resource.tracked")
             .env("CARINA_MOCK_CREATE_READY_PATH", self.0.path().join("ready"))
             .env(
+                "CARINA_MOCK_CREATE_ENTRY_STATE_PATH",
+                self.0.path().join("state/carina.state.json"),
+            )
+            .env(
+                "CARINA_MOCK_CREATE_ENTRY_SNAPSHOT_PATH",
+                self.0.path().join("create-entry-state.json"),
+            )
+            .env(
                 "CARINA_MOCK_CREATE_RELEASE_PATH",
                 self.0.path().join("release"),
             )
@@ -82,12 +90,22 @@ impl Project {
             );
             self.0.path().join("ready").exists()
         });
+        self.intent_at_entry();
         running
     }
 
     fn intent(&self) -> Value {
-        let state = self.state();
-        assert_eq!(state["version"], 23);
+        Self::assert_intent(self.state())
+    }
+
+    fn intent_at_entry(&self) -> Value {
+        let bytes = fs::read(self.0.path().join("create-entry-state.json"))
+            .expect("mock must snapshot state before signalling ready");
+        Self::assert_intent(serde_json::from_slice(&bytes).unwrap())
+    }
+
+    fn assert_intent(state: Value) -> Value {
+        assert_eq!(state["version"], 23, "captured create state: {state:#}");
         let rows = state["resources"].as_array().unwrap();
         let row = rows
             .iter()
@@ -159,7 +177,7 @@ fn text(output: &Output) -> String {
 }
 
 #[test]
-fn create_intent_is_durable_before_provider_returns() {
+fn create_intent_is_durable_at_provider_entry() {
     let project = Project::new();
     let mut child = project.delayed(".", false);
     project.intent();
@@ -279,7 +297,7 @@ fn create_intent_create_before_destroy_already_deposes_previous_generation() {
     let old_identifier = project.state()["resources"][0]["current"]["identifier"].clone();
     project.write("provider mock {}\nlet tracked = mock.test.resource { name_prefix = \"intent-\" replacement_key = \"two\" directives { create_before_destroy = true } }\n");
     let mut child = project.delayed(".", false);
-    let intent = project.intent();
+    let intent = project.intent_at_entry();
     assert_eq!(
         intent["deposed"][0]["identifier"], old_identifier,
         "{intent:#}"
@@ -300,7 +318,7 @@ fn create_intent_delete_first_replacement_is_durable_before_dispatch() {
     assert!(output.status.success(), "{}", text(&output));
     project.write("provider mock {}\nlet tracked = mock.test.resource { name_prefix = \"intent-\" replacement_key = \"two\" }\n");
     let mut child = project.delayed(".", false);
-    let intent = project.intent();
+    let intent = project.intent_at_entry();
     assert!(
         intent
             .get("deposed")

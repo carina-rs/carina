@@ -1484,6 +1484,28 @@ impl MockProvider {
         >,
         attempt: CreateAttempt,
     ) -> Result<CreateOutcome, CreateFailure> {
+        // Test observation happens at entry, before readiness or any suspension.
+        if let (Some(state), Some(snapshot)) = (
+            &self.behavior.observations.create_entry_state,
+            &self.behavior.observations.create_entry_snapshot,
+        ) {
+            let bytes = match fs::read(state) {
+                Ok(bytes) => bytes,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => b"null".to_vec(),
+                Err(error) => {
+                    return Err(attempt.not_created(ProviderError::internal_caused_by(
+                        "Failed to read state at mock create entry",
+                        error,
+                    )));
+                }
+            };
+            if let Err(error) = fs::write(snapshot, bytes) {
+                return Err(attempt.not_created(ProviderError::internal_caused_by(
+                    "Failed to snapshot state at mock create entry",
+                    error,
+                )));
+            }
+        }
         let mode = &self.behavior.create_mode;
         if let Some(err) = self.create_fail_error_for(&id) {
             return Err(attempt.not_created(err));

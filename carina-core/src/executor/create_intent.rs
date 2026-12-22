@@ -15,6 +15,10 @@ use crate::shutdown::ShutdownToken;
 pub struct CheckpointGeneration(u64);
 
 impl CheckpointGeneration {
+    pub(super) fn current(counter: &AtomicU64) -> Self {
+        Self(counter.load(Ordering::Relaxed))
+    }
+
     pub(super) fn next(counter: &AtomicU64) -> Self {
         let previous = counter
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
@@ -39,25 +43,30 @@ struct DurabilityStatus {
 
 /// The single state saver reports completed writes through this capability.
 /// It cannot construct a [`DurableCreate`]. Dropping it fails waiters.
-pub struct CheckpointAcknowledger(watch::Sender<DurabilityStatus>);
+pub(super) struct CheckpointAcknowledger(watch::Sender<DurabilityStatus>);
 
 impl CheckpointAcknowledger {
-    pub fn channel() -> (Self, CheckpointDurability) {
+    pub(super) fn channel() -> (Self, CheckpointDurability) {
         let (sender, receiver) = watch::channel(DurabilityStatus::default());
         (Self(sender), CheckpointDurability(receiver))
     }
 
     /// Call only after the snapshot's state write has succeeded.
-    pub fn durable(&self, generation: CheckpointGeneration) {
+    pub(super) fn durable(&self, generation: CheckpointGeneration) {
         self.0
             .send_modify(|status| status.durable = status.durable.max(generation));
     }
 
     /// Fail all pending intents through the newest queued snapshot on the
     /// first failed write. This watermark survives subsequent successful writes.
-    pub fn failed(&self, through: CheckpointGeneration) {
+    pub(super) fn failed(&self, through: CheckpointGeneration) {
         self.0
             .send_modify(|status| status.failed_through = status.failed_through.max(through));
+    }
+
+    #[cfg(any(test, feature = "test-utils"))]
+    pub(super) fn durability_for_test(&self) -> CheckpointDurability {
+        CheckpointDurability(self.0.subscribe())
     }
 }
 
@@ -190,10 +199,6 @@ impl<W> CreateIntentBarrier<W> {
 }
 
 impl CreateIntentBarrier {
-    pub(super) fn prepared_write(&self) -> &PreparedWrite<CreateRequest> {
-        &self.create
-    }
-
     pub(super) fn authorize<S: Clone>(
         self,
         ready: super::scheduler::ReadyCreate<S>,

@@ -4733,12 +4733,20 @@ impl UnknownCreateOutcome {
 #[derive(Debug)]
 pub(crate) struct CreateCallCancellationReporter {
     sender: mpsc::Sender<CancelledCreateReport>,
+    entered: Arc<AtomicBool>,
 }
 
 impl CreateCallCancellationReporter {
     pub(crate) fn channel() -> (Self, CreateCallCancellationReceiver) {
         let (sender, receiver) = mpsc::channel();
-        (Self { sender }, CreateCallCancellationReceiver { receiver })
+        let entered = Arc::new(AtomicBool::new(false));
+        (
+            Self {
+                sender,
+                entered: Arc::clone(&entered),
+            },
+            CreateCallCancellationReceiver { receiver, entered },
+        )
     }
 }
 
@@ -4755,9 +4763,14 @@ pub(crate) enum CancelledCreateReport {
 #[doc(hidden)]
 pub struct CreateCallCancellationReceiver {
     receiver: mpsc::Receiver<CancelledCreateReport>,
+    entered: Arc<AtomicBool>,
 }
 
 impl CreateCallCancellationReceiver {
+    pub(crate) fn provider_entered(&self) -> bool {
+        self.entered.load(Ordering::Acquire)
+    }
+
     pub(crate) fn drain(&self) -> Vec<CancelledCreateReport> {
         self.receiver.try_iter().collect()
     }
@@ -5521,6 +5534,10 @@ pub struct CreateAttempt {
 }
 
 impl CreateAttempt {
+    pub(crate) fn mark_provider_entered(&self) {
+        self.cancellation.entered.store(true, Ordering::Release);
+    }
+
     pub(crate) fn from_recorded_create(
         unknown: UnknownCreateOutcome,
         cancellation: CreateCallCancellationReporter,

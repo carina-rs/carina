@@ -1,10 +1,10 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use carina_core::executor::{CheckpointAcknowledger, CheckpointDurability, ExecutionResult};
+use carina_core::executor::{ExecutionCheckpointSink, ExecutionResult, ExecutionResultPublisher};
 use carina_core::shutdown::{CleanupInterrupted, LoopStep, ShutdownToken};
 use carina_state::{BackendError, LockedStateWriter, StateBackend, StateFile};
-use tokio::sync::{oneshot, watch};
+use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
 use crate::commands::shared::lock_heartbeat::UnlockedStateLock;
@@ -96,16 +96,18 @@ impl FinalStateBase {
 /// anything queued behind it; cleanup-priority stop aborts it promptly. The
 /// final write rebuilds from [`FinalStateBase`] and therefore supersedes any
 /// discarded snapshot.
-pub(crate) struct IncrementalStateSaver<S> {
-    publisher: watch::Sender<Option<Arc<S>>>,
+pub(crate) struct IncrementalStateSaver<S = carina_core::resource::ModuleSource> {
+    checkpoint_sink: Option<ExecutionCheckpointSink<S>>,
+    publisher: ExecutionResultPublisher<S>,
     stop: Option<oneshot::Sender<()>>,
     task: Option<JoinHandle<()>>,
     base_state: StateFile,
     latest_attempted_serial: Arc<AtomicU64>,
-    durability: CheckpointDurability,
+    #[cfg(test)]
+    durability: carina_core::executor::CheckpointDurability,
 }
 
-impl<S: Send + Sync + 'static> IncrementalStateSaver<ExecutionResult<S>> {
+impl<S: Clone + Send + Sync + 'static> IncrementalStateSaver<S> {
     pub(crate) fn start(
         base_state: StateFile,
         writer: MidRunStateWriter,
@@ -114,71 +116,44 @@ impl<S: Send + Sync + 'static> IncrementalStateSaver<ExecutionResult<S>> {
         + Sync
         + 'static,
     ) -> Self {
-        let (sender, mut receiver) = watch::channel::<Option<Arc<ExecutionResult<S>>>>(None);
-        let (acknowledger, durability) = CheckpointAcknowledger::channel();
         let (stop_tx, mut stop_rx) = oneshot::channel();
         let latest_attempted_serial = Arc::new(AtomicU64::new(base_state.serial));
         let task_serial = Arc::clone(&latest_attempted_serial);
         let task_base = base_state.clone();
+        let (checkpoint_sink, mut receiver) =
+            ExecutionCheckpointSink::channel(move |snapshot: Arc<ExecutionResult<S>>| {
+                let state = build_state(task_base.clone(), snapshot.as_ref());
+                let task_serial = Arc::clone(&task_serial);
+                let writer = writer.clone();
+                async move {
+                    let mut state = state?;
+                    let previous_serial = task_serial.fetch_add(1, Ordering::SeqCst);
+                    state.serial = previous_serial;
+                    writer.write_state(&mut state).await
+                }
+            });
+        let publisher = checkpoint_sink.result_publisher();
+        #[cfg(test)]
+        let durability = receiver.durability_for_test();
         let task = tokio::spawn(async move {
             let mut warned_for_failure_streak = false;
             loop {
-                tokio::select! {
+                let checkpoint = tokio::select! {
                     biased;
                     _ = &mut stop_rx => break,
-                    changed = receiver.changed() => {
-                        if changed.is_err() {
-                            break;
-                        }
-                    }
-                }
-
-                let Some(snapshot) = receiver.borrow_and_update().clone() else {
-                    continue;
+                    checkpoint = receiver.next() => checkpoint,
                 };
-                let generation = snapshot.checkpoint_generation();
-                let mut state = match build_state(task_base.clone(), snapshot.as_ref()) {
-                    Ok(state) => state,
-                    Err(error) => {
-                        acknowledger.failed(
-                            receiver
-                                .borrow()
-                                .as_ref()
-                                .map_or(generation, |snapshot| snapshot.checkpoint_generation()),
-                        );
-                        if !warned_for_failure_streak {
-                            log::warn!(
-                                "Incremental state checkpoint failed; retrying with the next snapshot: {error}"
-                            );
-                            warned_for_failure_streak = true;
-                        }
-                        continue;
-                    }
+                let Some(checkpoint) = checkpoint else {
+                    break;
                 };
-
-                let previous_serial = task_serial.fetch_add(1, Ordering::SeqCst);
-                state.serial = previous_serial;
-                match writer.write_state(&mut state).await {
+                match checkpoint.persist().await {
                     Ok(()) => {
-                        acknowledger.durable(generation);
                         warned_for_failure_streak = false;
                     }
                     Err(AppError::Backend(BackendError::LockNotHeld(_))) => {
-                        acknowledger.failed(
-                            receiver
-                                .borrow()
-                                .as_ref()
-                                .map_or(generation, |snapshot| snapshot.checkpoint_generation()),
-                        );
                         break;
                     }
                     Err(error) => {
-                        acknowledger.failed(
-                            receiver
-                                .borrow()
-                                .as_ref()
-                                .map_or(generation, |snapshot| snapshot.checkpoint_generation()),
-                        );
                         if !warned_for_failure_streak {
                             log::warn!(
                                 "Incremental state checkpoint failed; retrying with the next snapshot: {error}"
@@ -196,20 +171,29 @@ impl<S: Send + Sync + 'static> IncrementalStateSaver<ExecutionResult<S>> {
         });
 
         Self {
-            publisher: sender,
+            checkpoint_sink: Some(checkpoint_sink),
+            publisher,
             stop: Some(stop_tx),
             task: Some(task),
             base_state,
             latest_attempted_serial,
+            #[cfg(test)]
             durability,
         }
     }
 
-    pub(crate) fn publisher(&self) -> watch::Sender<Option<Arc<ExecutionResult<S>>>> {
+    pub(crate) fn result_publisher(&self) -> ExecutionResultPublisher<S> {
         self.publisher.clone()
     }
 
-    pub(crate) fn durability(&self) -> CheckpointDurability {
+    pub(crate) fn checkpoint_sink(&mut self) -> ExecutionCheckpointSink<S> {
+        self.checkpoint_sink
+            .take()
+            .expect("a saver hands its unique sink to one executor")
+    }
+
+    #[cfg(test)]
+    fn durability(&self) -> carina_core::executor::CheckpointDurability {
         self.durability.clone()
     }
 
@@ -261,7 +245,7 @@ mod tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use async_trait::async_trait;
-    use carina_core::executor::{CheckpointGeneration, ExecutionCheckpointSink, ExecutionResult};
+    use carina_core::executor::{CheckpointGeneration, ExecutionResult};
     use carina_core::shutdown::ShutdownToken;
     use carina_state::{BackendError, BackendResult, LockInfo, StateBackend, StateFile};
     use tokio::sync::{Notify, Semaphore};
@@ -414,7 +398,7 @@ mod tests {
         }
     }
 
-    fn start_saver(backend: Arc<RecordingBackend>) -> IncrementalStateSaver<ExecutionResult> {
+    fn start_saver(backend: Arc<RecordingBackend>) -> IncrementalStateSaver {
         IncrementalStateSaver::start(
             StateFile::new(),
             MidRunStateWriter::unlocked_for_test(backend),
@@ -428,27 +412,19 @@ mod tests {
         )
     }
 
-    fn checkpoint_publisher(
-        saver: &IncrementalStateSaver<ExecutionResult>,
-    ) -> impl Fn(usize) + use<> {
-        let publisher = saver.publisher();
-        let sink = ExecutionCheckpointSink::with_durability(
-            move |snapshot| {
-                publisher.send_replace(Some(snapshot));
-            },
-            saver.durability(),
-        );
+    fn checkpoint_publisher(saver: &mut IncrementalStateSaver) -> impl Fn(usize) + use<> {
+        let sink = saver.checkpoint_sink();
         move |checkpoint| {
             let mut result = ExecutionResult::empty();
             result.success_count = checkpoint;
-            sink.publish(&result);
+            sink.publish_for_test(&result);
         }
     }
 
     #[tokio::test]
     async fn saver_acknowledges_the_execution_snapshot_it_wrote() {
         let backend = Arc::new(RecordingBackend::slow_first());
-        let saver = IncrementalStateSaver::start(
+        let mut saver = IncrementalStateSaver::start(
             StateFile::new(),
             MidRunStateWriter::unlocked_for_test(backend.clone()),
             |mut state, _: &ExecutionResult| {
@@ -457,17 +433,8 @@ mod tests {
             },
         );
         let durability = saver.durability();
-        let publisher = saver.publisher();
-        let (sent, mut snapshots) = tokio::sync::mpsc::unbounded_channel();
-        let sink = ExecutionCheckpointSink::with_durability(
-            move |snapshot| {
-                sent.send(snapshot.clone()).unwrap();
-                publisher.send_replace(Some(snapshot));
-            },
-            durability.clone(),
-        );
-        sink.publish(&ExecutionResult::empty());
-        let snapshot = snapshots.recv().await.unwrap();
+        let sink = saver.checkpoint_sink();
+        sink.publish_for_test(&ExecutionResult::empty());
         backend.first_started.notified().await;
         assert_eq!(
             durability.status_for_test().0,
@@ -477,7 +444,7 @@ mod tests {
         backend.write_completed.notified().await;
         assert_eq!(
             durability.status_for_test().0,
-            snapshot.checkpoint_generation(),
+            CheckpointGeneration::for_test(1),
             "every saver must acknowledge the generation of the snapshot it wrote"
         );
         saver.stop(&ShutdownToken::running()).await;
@@ -486,8 +453,8 @@ mod tests {
     #[tokio::test]
     async fn slow_write_coalesces_queued_snapshots_to_the_newest() {
         let backend = Arc::new(RecordingBackend::slow_first());
-        let saver = start_saver(backend.clone());
-        let publisher = checkpoint_publisher(&saver);
+        let mut saver = start_saver(backend.clone());
+        let publisher = checkpoint_publisher(&mut saver);
         let durability = saver.durability();
 
         publisher(1);
@@ -515,8 +482,8 @@ mod tests {
     #[tokio::test]
     async fn stopping_saver_before_final_write_makes_final_write_last() {
         let backend = Arc::new(RecordingBackend::immediate());
-        let saver = start_saver(backend.clone());
-        let publisher = checkpoint_publisher(&saver);
+        let mut saver = start_saver(backend.clone());
+        let publisher = checkpoint_publisher(&mut saver);
         publisher(1);
         backend.write_completed.notified().await;
 
@@ -539,8 +506,8 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn cleanup_stop_aborts_an_in_flight_checkpoint_before_final_write() {
         let backend = Arc::new(RecordingBackend::slow_first());
-        let saver = start_saver(backend.clone());
-        let publisher = checkpoint_publisher(&saver);
+        let mut saver = start_saver(backend.clone());
+        let publisher = checkpoint_publisher(&mut saver);
         publisher(1);
         backend.first_started.notified().await;
         let (trigger, shutdown) = carina_core::shutdown::testing::shutdown_channel();
@@ -568,8 +535,8 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn normal_stop_escalates_to_cleanup_while_a_checkpoint_is_hung() {
         let backend = Arc::new(RecordingBackend::slow_first());
-        let saver = start_saver(backend.clone());
-        let publisher = checkpoint_publisher(&saver);
+        let mut saver = start_saver(backend.clone());
+        let publisher = checkpoint_publisher(&mut saver);
         publisher(1);
         backend.first_started.notified().await;
         let (trigger, shutdown) = carina_core::shutdown::testing::shutdown_channel();
@@ -597,9 +564,9 @@ mod tests {
     async fn lock_not_held_stops_saver_without_consuming_later_snapshots() {
         let backend = Arc::new(RecordingBackend::immediate());
         backend.lose_lock.store(true, Ordering::SeqCst);
-        let saver = start_saver(backend.clone());
+        let mut saver = start_saver(backend.clone());
         let durability = saver.durability();
-        let publisher = checkpoint_publisher(&saver);
+        let publisher = checkpoint_publisher(&mut saver);
         publisher(1);
         backend.write_completed.notified().await;
         publisher(2);
@@ -622,9 +589,9 @@ mod tests {
      {
         let backend = Arc::new(RecordingBackend::slow_first());
         backend.fail_next_write.store(true, Ordering::SeqCst);
-        let saver = start_saver(backend.clone());
+        let mut saver = start_saver(backend.clone());
         let durability = saver.durability();
-        let publisher = checkpoint_publisher(&saver);
+        let publisher = checkpoint_publisher(&mut saver);
         publisher(1);
         backend.first_started.notified().await;
         publisher(2);
@@ -661,7 +628,7 @@ mod tests {
         let backend = Arc::new(RecordingBackend::immediate());
         let build_failed = Arc::new(Notify::new());
         let build_notify = build_failed.clone();
-        let saver = IncrementalStateSaver::start(
+        let mut saver = IncrementalStateSaver::start(
             StateFile::new(),
             MidRunStateWriter::unlocked_for_test(backend.clone()),
             move |_, _: &ExecutionResult| {
@@ -672,7 +639,7 @@ mod tests {
             },
         );
         let durability = saver.durability();
-        let publisher = checkpoint_publisher(&saver);
+        let publisher = checkpoint_publisher(&mut saver);
         publisher(1);
         build_failed.notified().await;
         assert_eq!(
@@ -695,7 +662,7 @@ mod tests {
             .await
             .unwrap();
         let heartbeat = carina_state::LockHeartbeat::start(backend.clone(), lock, || {});
-        let saver = IncrementalStateSaver::start(
+        let mut saver = IncrementalStateSaver::start(
             StateFile::new(),
             MidRunStateWriter::locked(heartbeat.writer()),
             |mut state, checkpoint: &ExecutionResult| {
@@ -707,7 +674,7 @@ mod tests {
             },
         );
         let durability = saver.durability();
-        let publisher = checkpoint_publisher(&saver);
+        let publisher = checkpoint_publisher(&mut saver);
         publisher(1);
         backend.first_started.notified().await;
         assert_eq!(

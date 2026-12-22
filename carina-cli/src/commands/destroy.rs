@@ -25,7 +25,7 @@ use carina_core::effect::EffectGeneration;
 use carina_core::effect::{DeletedInstanceKey, Effect};
 use carina_core::executor::{
     DeleteRelease, DeleteScheduleError, DeleteScheduler, EffectFailure, EffectFailureKind,
-    ExecutionCheckpointSink, ExecutionEvent, ExecutionObserver, ExecutionResult,
+    ExecutionEvent, ExecutionObserver, ExecutionResult, ExecutionResultPublisher,
     FailureEventContext, FailureReport, FailureSink, ProgressInfo,
     classify_stalled_effects as classify_destroy_stall,
 };
@@ -406,11 +406,11 @@ fn destroy_execution_error(
 struct DestroyedInstances {
     instances: Vec<DestroyedInstance>,
     checkpoint: ExecutionResult,
-    sink: ExecutionCheckpointSink,
+    sink: ExecutionResultPublisher,
 }
 
 impl DestroyedInstances {
-    fn new(sink: ExecutionCheckpointSink) -> Self {
+    fn new(sink: ExecutionResultPublisher) -> Self {
         Self {
             instances: Vec::new(),
             checkpoint: ExecutionResult::empty(),
@@ -1105,13 +1105,7 @@ validated_config.provider_plan())
             Ok(state)
         },
     );
-    let publisher = saver.publisher();
-    let sink = ExecutionCheckpointSink::with_durability(
-        move |snapshot| {
-            publisher.send_replace(Some(snapshot));
-        },
-        saver.durability(),
-    );
+    let sink = saver.result_publisher();
     let mut destroyed_instances = DestroyedInstances::new(sink);
     let mut cancelled = false;
 
@@ -2586,7 +2580,7 @@ mod tests {
             generation: EffectGeneration::Current,
         };
         let (publisher, receiver) = tokio::sync::watch::channel(None);
-        let sink = ExecutionCheckpointSink::new(move |snapshot| {
+        let sink = ExecutionResultPublisher::new(move |snapshot| {
             publisher.send_replace(Some(snapshot));
         });
         let mut completed = DestroyedInstances::new(sink);
@@ -2611,13 +2605,19 @@ mod tests {
                 "first-id"
             )])
         );
-        assert!(
-            checkpoint.checkpoint_generation()
-                > carina_core::executor::CheckpointGeneration::default()
+        assert_eq!(
+            checkpoint.checkpoint_generation(),
+            carina_core::executor::CheckpointGeneration::default(),
+            "destroy publications cannot advance executor durability"
         );
-        assert!(
-            receiver.borrow().as_ref().unwrap().checkpoint_generation()
-                > checkpoint.checkpoint_generation()
+        assert_eq!(
+            receiver
+                .borrow()
+                .as_ref()
+                .unwrap()
+                .successfully_deleted
+                .len(),
+            2
         );
 
         let final_instances = completed.into_instances();

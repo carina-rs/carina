@@ -12,14 +12,19 @@
 //! - `replace`: Shared update patch helpers
 
 pub(crate) mod basic;
+mod checkpoint;
+pub use checkpoint::{CheckpointToPersist, ExecutionCheckpointReceiver, ExecutionResultPublisher};
 mod create_intent;
+use create_intent::CheckpointAcknowledger;
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub use create_intent::CheckpointDurability;
+#[cfg(not(any(test, feature = "test-utils")))]
+use create_intent::CheckpointDurability;
 #[cfg(any(test, feature = "test-utils"))]
 #[doc(hidden)]
 pub use create_intent::durable_create_for_test;
-pub use create_intent::{
-    CheckpointAcknowledger, CheckpointDurability, CheckpointGeneration, CreateIntentError,
-    DurableCreate,
-};
+pub use create_intent::{CheckpointGeneration, CreateIntentError, DurableCreate};
 mod deferred_dispatch;
 mod delete;
 mod import;
@@ -331,6 +336,7 @@ async fn dispatch_create_with_attempt<P: HostProvider + ?Sized>(
     let (request, writeback) = permit.into_write().into_parts();
     let id = request.resource().id.clone();
     let request_attributes = writeback.sent_attributes().as_set();
+    attempt.mark_provider_entered();
     match provider.create(&id, request, attempt).await {
         Ok(outcome) => Ok(outcome),
         Err(failure) => match failure.into_kind() {
@@ -987,7 +993,36 @@ pub async fn read_data_source_with_retry_observed(
 /// The executor only clones the accumulated result into an `Arc` and invokes
 /// this synchronous callback. Implementations must hand the snapshot to a
 /// background consumer and must not perform state I/O in the callback.
-#[derive(Clone)]
+///
+/// An external publisher cannot replace a waiting intent with a newer generation:
+///
+/// ```compile_fail,E0599
+/// use carina_core::executor::{ExecutionCheckpointSink, ExecutionResult};
+/// fn bypass(sink: &ExecutionCheckpointSink, result: &ExecutionResult) {
+///     sink.publish(result);
+/// }
+/// ```
+///
+/// There is exactly one executor publisher for a generation counter:
+///
+/// ```compile_fail,E0599
+/// use carina_core::executor::ExecutionCheckpointSink;
+/// fn duplicate(sink: ExecutionCheckpointSink) { let _ = sink.clone(); }
+/// ```
+///
+/// Callers cannot assemble a sink from an unrelated saver's acknowledgements:
+///
+/// ```compile_fail,E0624
+/// use carina_core::executor::ExecutionCheckpointSink;
+/// let _ = ExecutionCheckpointSink::<carina_core::resource::ModuleSource>::with_durability(drop, todo!());
+/// ```
+///
+/// Acknowledgement construction is private to the paired persistence channel:
+///
+/// ```compile_fail,E0603
+/// use carina_core::executor::CheckpointAcknowledger;
+/// let _ = CheckpointAcknowledger::channel();
+/// ```
 pub struct ExecutionCheckpointSink<S = ModuleSource> {
     publish: Arc<dyn Fn(Arc<ExecutionResult<S>>) + Send + Sync>,
     generation: Arc<std::sync::atomic::AtomicU64>,
@@ -995,7 +1030,7 @@ pub struct ExecutionCheckpointSink<S = ModuleSource> {
 }
 
 impl<S: Clone> ExecutionCheckpointSink<S> {
-    pub fn with_durability(
+    fn with_durability(
         publish: impl Fn(Arc<ExecutionResult<S>>) + Send + Sync + 'static,
         durability: CheckpointDurability,
     ) -> Self {
@@ -1031,7 +1066,9 @@ impl<S: Clone> ExecutionCheckpointSink<S> {
         Self::new(drop)
     }
 
-    pub fn publish(&self, result: &ExecutionResult<S>) {
+    #[cfg(any(test, feature = "test-utils"))]
+    #[doc(hidden)]
+    pub fn publish_for_test(&self, result: &ExecutionResult<S>) {
         self.publish_owned(result.clone());
     }
 
@@ -1971,8 +2008,8 @@ impl<S: Clone> ExecutionAccumulator<S> {
         // that remaining ceiling material.
         let generation =
             sink.publish_owned(self.fields.clone().into_result(self.applied_states.clone()));
-        // Only this publication contains these intents. An unrelated sink
-        // publication cannot supply their barriers with a generation.
+        // This unique executor publisher owns all generations. State-only
+        // publishers cannot advance durability past a waiting intent.
         for intent in std::mem::take(&mut self.pending_create_intents).into_values() {
             intent.published(generation);
         }
