@@ -56,7 +56,7 @@ impl Project {
     }
 
     fn delayed(&self, source: &str, unlocked: bool) -> Running {
-        let running = self.delayed_resource(source, unlocked, "tracked", &[]);
+        let running = self.delayed_resource(source, unlocked, "test.resource", "tracked", &[]);
         self.intent_at_entry();
         running
     }
@@ -65,6 +65,7 @@ impl Project {
         &self,
         source: &str,
         unlocked: bool,
+        resource_type: &str,
         identity: &str,
         controls: &[(&str, &str)],
     ) -> Running {
@@ -78,7 +79,7 @@ impl Project {
             .env("CARINA_MOCK_CREATE_DELAY_MS", "60000")
             .env(
                 "CARINA_MOCK_CREATE_DELAY_MS_FOR",
-                format!("test.resource.{identity}"),
+                format!("{resource_type}.{identity}"),
             )
             .env("CARINA_MOCK_CREATE_READY_PATH", self.0.path().join("ready"))
             .env(
@@ -245,6 +246,7 @@ let children = for item in producer.generated_strings {
     let mut child = project.delayed_resource(
         ".",
         false,
+        "test.resource",
         "children.child",
         &[("CARINA_MOCK_GENERATED_STRINGS", r#"["child"]"#)],
     );
@@ -264,6 +266,156 @@ let children = for item in producer.generated_strings {
         .find(|row| row["identity"] == "children.child")
         .unwrap();
     assert_eq!(row["current"]["kind"], "applied", "{state:#}");
+}
+
+#[test]
+fn create_intent_runtime_replacement_old_identifier_survives_intent_write() {
+    let project = Project::new();
+    project.write(
+        r#"provider mock {}
+for item in ["child"] {
+  mock.test.creation_constrained {
+    name = item
+    generation = 1
+    directives { create_before_destroy = true }
+  }
+}
+"#,
+    );
+    let output = project
+        .command()
+        .args(["apply", ".", "--auto-approve"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", text(&output));
+    let initial = project.state();
+    let rows = initial["resources"].as_array().unwrap();
+    assert_eq!(rows.len(), 1, "{initial:#}");
+    let old = &rows[0];
+    assert!(old.get("binding").is_none_or(Value::is_null), "{old:#}");
+    assert_eq!(old["current"]["kind"], "applied", "{old:#}");
+    assert!(
+        old["deposed"].as_array().is_none_or(Vec::is_empty),
+        "{old:#}"
+    );
+    let identity = old["identity"].as_str().unwrap();
+    let old_identifier = old["current"]["identifier"].as_str().unwrap();
+
+    // Like issue_4283's unbound runtime writeback fixture, the old
+    // row cannot be absorbed by the planner's binding-based DeferredReplace
+    // matching, so only runtime admission can associate this Delete and Create.
+    // The fixed create-only generation keeps the anonymous child address stable.
+    // This built-in Coexisting schema permits the explicitly requested
+    // create-before-destroy order without an apply-time name_prefix.
+    project.write(
+        r#"provider mock {}
+let producer = mock.test.deferred_source { name = "producer" }
+for item in producer.generated_strings {
+  mock.test.creation_constrained {
+    name = item
+    generation = 1
+    directives { create_before_destroy = true }
+  }
+}
+"#,
+    );
+    let output = project
+        .command()
+        .args(["plan", ".", "--out", "runtime.plan.json"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", text(&output));
+    let plan: Value =
+        serde_json::from_slice(&fs::read(project.0.path().join("runtime.plan.json")).unwrap())
+            .unwrap();
+    let effects = plan["plan"]["effects"].as_array().unwrap();
+    assert_eq!(
+        effects
+            .iter()
+            .filter(|effect| effect.get("DeferredCreate").is_some())
+            .count(),
+        1,
+        "the child must be synthesized from the apply-time list: {plan:#}"
+    );
+    assert!(
+        effects
+            .iter()
+            .all(|effect| effect.get("DeferredReplace").is_none()),
+        "the replacement association must be discovered at runtime: {plan:#}"
+    );
+    assert!(
+        effects.iter().any(|effect| {
+            effect["Delete"]["id"]["identity"] == identity
+                && effect["Delete"]["identifier"] == old_identifier
+        }),
+        "the old current must have an ordinary planned Delete: {plan:#}"
+    );
+
+    let mut child = project.delayed_resource(
+        ".",
+        true,
+        "test.creation_constrained",
+        identity,
+        &[("CARINA_MOCK_GENERATED_STRINGS", r#"["child"]"#)],
+    );
+    let captured_bytes = fs::read(project.0.path().join("create-entry-state.json")).unwrap();
+    let captured: Value = serde_json::from_slice(&captured_bytes).unwrap();
+    let at_entry = Project::assert_intent(captured.clone(), identity);
+    let mock: Value =
+        serde_json::from_slice(&fs::read(project.0.path().join("mock.json")).unwrap()).unwrap();
+    assert!(
+        mock["states"].get(old_identifier).is_some(),
+        "this must exercise create-first: the old object is still alive at child-create entry: {mock:#}"
+    );
+    assert!(
+        captured["resources"].as_array().unwrap().iter().any(|row| {
+            row["current"]["identifier"] == old_identifier
+                || row["deposed"].as_array().is_some_and(|instances| {
+                    instances
+                        .iter()
+                        .any(|instance| instance["identifier"] == old_identifier)
+                })
+        }),
+        "live old identifier {old_identifier} was lost by the acknowledged runtime-child intent write: {captured:#}"
+    );
+    // The plan has no concrete child Create or DeferredReplace, so preserving
+    // the displaced current as deposed requires the runtime ReplacementWriteback.
+    let deposed = at_entry["deposed"].as_array().unwrap_or_else(|| {
+        panic!("runtime ReplacementWriteback did not depose the old current: {captured:#}")
+    });
+    assert_eq!(deposed.len(), 1, "{captured:#}");
+    assert_eq!(deposed[0]["identifier"], old_identifier, "{captured:#}");
+    assert_eq!(
+        deposed[0]["attributes"], old["current"]["attributes"],
+        "runtime ReplacementWriteback must retain the old attributes: {captured:#}"
+    );
+
+    // Reproduce a process stopping immediately after the acknowledged write,
+    // even if another checkpoint was queued after the mock's entry snapshot.
+    child.signal(libc::SIGKILL);
+    assert!(!child.wait().success());
+    fs::write(
+        project.0.path().join("state/carina.state.json"),
+        &captured_bytes,
+    )
+    .unwrap();
+    let output = project
+        .command()
+        .args(["plan", ".", "--out", "recovery.plan.json"])
+        .output()
+        .unwrap();
+    let message = text(&output);
+    assert!(!output.status.success(), "{message}");
+    assert!(message.contains("outcome is unknown"), "{message}");
+    assert!(message.contains(identity), "{message}");
+    assert!(message.contains("carina state forget"), "{message}");
+    // Unknown-current recovery blocks a cleanup plan for the retained old
+    // identifier; planning must leave the captured state intact.
+    assert!(
+        !project.0.path().join("recovery.plan.json").exists(),
+        "{message}"
+    );
+    assert_eq!(project.state(), captured);
 }
 
 #[test]

@@ -113,6 +113,403 @@ async fn create_intent_import_checkpoint_drops_removed_managed_current() {
     assert_checkpoint_drops_removed_managed_current(true).await;
 }
 
+#[tokio::test]
+async fn create_intent_runtime_replacement_writeback_travels_with_intent() {
+    let mut resource = make_resource("children.child", &[]);
+    resource.directives.create_before_destroy = true;
+    let old = DeferredReplaceDelete {
+        id: ResolvedResourceId::new(resource.id.clone()),
+        identifier: fixture_applied_identifier("old-child"),
+        generation: EffectGeneration::Current,
+        directives: Directives::default(),
+        binding: resource.binding.clone(),
+        dependencies: Default::default(),
+        explicit_dependencies: Default::default(),
+        blocked_by_updates: Default::default(),
+        previous_attributes: Default::default(),
+    };
+    let mut plan = Plan::new();
+    plan.add_delete(old.clone());
+    let plan = plan.admit(&COEXISTING_TEST_SCHEMAS).unwrap();
+    // Runtime admission pairs a newly materialized child with an ordinary
+    // Delete that was already present in the plan.
+    let combined = plan
+        .admitted_effects()
+        .with_materialized(
+            vec![Effect::Create(resolved(resource.clone()))],
+            vec![crate::replacement::ReplacementRequest::new(
+                resolved(resource.clone()),
+                NonEmptyDeletes::try_new(vec![old.clone()]).unwrap(),
+            )],
+            &COEXISTING_TEST_SCHEMAS,
+        )
+        .unwrap();
+    let scheduled = plan
+        .schedule(&HashMap::new())
+        .with_materialized(combined.clone());
+    let Some(crate::replacement::ScheduledBasicEffect::Create { create, .. }) =
+        super::super::scheduler::release_basic_for_test(&scheduled, 1, &HashSet::new())
+    else {
+        panic!("the runtime child must be ready before its old instance is deleted");
+    };
+    let permit = crate::test_utils::prepared_write::create_permit(&resource);
+
+    let written = Arc::new(Mutex::new(Vec::new()));
+    let writes = Arc::clone(&written);
+    let release_first = Arc::new(tokio::sync::Semaphore::new(0));
+    let release = Arc::clone(&release_first);
+    let mut write_count = 0;
+    let (sink, mut saver) =
+        ExecutionCheckpointSink::channel(move |snapshot: Arc<ExecutionResult>| {
+            write_count += 1;
+            let first = write_count == 1;
+            let release = Arc::clone(&release);
+            let writes = Arc::clone(&writes);
+            async move {
+                if first {
+                    release.acquire().await.unwrap().forget();
+                }
+                writes.lock().unwrap().push(snapshot);
+                Ok::<_, std::io::Error>(())
+            }
+        });
+    let mut result = ExecutionResult::empty();
+    result.managed_current.insert(
+        resource.id.clone(),
+        Current::from_snapshot(
+            State::existing(resource.id.clone(), HashMap::new()).with_identifier("old-child"),
+        ),
+    );
+    let (mut accumulated, _) = ExecutionAccumulator::new(result);
+    accumulated.mark_dirty();
+    accumulated.publish_if_dirty(&sink);
+
+    let barrier = {
+        // Hold the saver's preceding write in flight while S_k is queued.
+        let in_flight = saver.next().await.unwrap().persist();
+        tokio::pin!(in_flight);
+        assert!(futures::FutureExt::now_or_never(in_flight.as_mut()).is_none());
+        accumulated.mark_dirty();
+        accumulated.publish_if_dirty(&sink);
+
+        // Match parallel.rs: admission records publishable metadata, then
+        // materialization adds the child without publishing this accumulator yet.
+        assert!(!accumulated.dirty);
+        accumulated.record_replacement_metadata(&combined);
+        assert!(accumulated.dirty);
+        accumulated.mutate(|fields| {
+            fields
+                .runtime_synthesized_resources
+                .push(resolved(resource.clone()));
+        });
+        let (barrier, pending) = sink.create_intent(permit.into_write());
+        accumulated.insert_create_intent(pending);
+        // Do not publish this newer accumulator before S_k is written.
+        release_first.add_permits(1);
+        in_flight.await.unwrap();
+        barrier.authorize(create)
+    };
+
+    let shutdown = ShutdownToken::running();
+    let wait = barrier.wait(&shutdown);
+    tokio::pin!(wait);
+    assert!(
+        futures::FutureExt::now_or_never(wait.as_mut()).is_none(),
+        "the preceding write did not contain this intent and must not release it"
+    );
+    saver.next().await.unwrap().persist().await.unwrap();
+    let _durable = tokio::time::timeout(Duration::from_secs(3), wait)
+        .await
+        .expect("the acknowledged S_k write must release the child")
+        .expect("the intent write succeeded");
+
+    let written = written.lock().unwrap();
+    assert_eq!(written.len(), 2);
+    assert!(written[0].runtime_synthesized_resources.is_empty());
+    assert!(written[0].replacement_writeback.is_empty());
+    let acknowledged = &written[1];
+    assert!(matches!(
+        acknowledged.applied_states.get(&resource.id),
+        Some(Applied::CreateOutcomeUnknown(_))
+    ));
+    assert_eq!(acknowledged.runtime_synthesized_resources.len(), 1);
+    assert_eq!(
+        acknowledged.runtime_synthesized_resources[0].id,
+        resource.id
+    );
+    assert!(
+        !acknowledged
+            .successfully_deleted
+            .contains(&old.instance_key())
+    );
+    assert_eq!(
+        acknowledged.replacement_writeback.len(),
+        1,
+        "the acknowledged checkpoint released the child without its runtime ReplacementWriteback"
+    );
+    let replacement = &acknowledged.replacement_writeback[0];
+    assert_eq!(replacement.target().as_inner(), &resource.id);
+    assert_eq!(
+        replacement.old_instances()[0].instance_key(),
+        old.instance_key()
+    );
+}
+
+fn runtime_intent_replacements(
+    resources: &[Resource],
+    old_identifier: &str,
+) -> crate::replacement::AdmittedReplacementEffects<ModuleSource> {
+    let mut plan = Plan::new();
+    let mut replacements = Vec::new();
+    for resource in resources {
+        let old = DeferredReplaceDelete {
+            id: ResolvedResourceId::new(resource.id.clone()),
+            identifier: fixture_applied_identifier(old_identifier),
+            generation: EffectGeneration::Current,
+            directives: Directives::default(),
+            binding: resource.binding.clone(),
+            dependencies: Default::default(),
+            explicit_dependencies: Default::default(),
+            blocked_by_updates: Default::default(),
+            previous_attributes: Default::default(),
+        };
+        plan.add_delete(old.clone());
+        replacements.push(crate::replacement::ReplacementRequest::new(
+            resolved(resource.clone()),
+            NonEmptyDeletes::try_new(vec![old]).unwrap(),
+        ));
+    }
+    plan.admit(&COEXISTING_TEST_SCHEMAS)
+        .unwrap()
+        .admitted_effects()
+        .with_materialized(
+            resources
+                .iter()
+                .map(|resource| Effect::Create(resolved(resource.clone())))
+                .collect(),
+            replacements,
+            &COEXISTING_TEST_SCHEMAS,
+        )
+        .unwrap()
+}
+
+async fn assert_import_observes_replacement_metadata_only_change(finish: bool) {
+    let mut resource = make_resource("child", &[]);
+    resource.directives.create_before_destroy = true;
+    let admitted = runtime_intent_replacements(std::slice::from_ref(&resource), "old-child");
+    let written = Arc::new(Mutex::new(Vec::new()));
+    let writes = Arc::clone(&written);
+    let (sink, mut saver) =
+        ExecutionCheckpointSink::channel(move |snapshot: Arc<ExecutionResult>| {
+            writes.lock().unwrap().push(snapshot);
+            futures::future::ready(Ok::<_, std::io::Error>(()))
+        });
+    let (mut accumulated, _) = ExecutionAccumulator::new(ExecutionResult::empty());
+    accumulated.mark_dirty();
+    accumulated.publish_if_dirty(&sink);
+    saver.next().await.unwrap().persist().await.unwrap();
+
+    // Admission is the only change since the preceding executor publication.
+    accumulated.record_replacement_metadata(&admitted);
+    if finish {
+        let result = accumulated.finish(&sink);
+        assert_eq!(result.replacement_writeback.len(), 1);
+    } else {
+        accumulated.publish_if_dirty(&sink);
+    }
+    // Coalesce away any queued executor snapshot with an import result.
+    sink.result_publisher().publish(&ExecutionResult::empty());
+    saver.next().await.unwrap().persist().await.unwrap();
+    let written = written.lock().unwrap();
+    assert_eq!(
+        written[1].replacement_writeback.len(),
+        1,
+        "an import checkpoint lost the executor's replacement-metadata-only change"
+    );
+    assert_eq!(
+        written[1].replacement_writeback[0].target().as_inner(),
+        &resource.id
+    );
+}
+
+#[tokio::test]
+async fn create_intent_import_checkpoint_observes_replacement_metadata_only_change() {
+    assert_import_observes_replacement_metadata_only_change(false).await;
+}
+
+#[tokio::test]
+async fn create_intent_finish_publishes_replacement_metadata_only_change() {
+    assert_import_observes_replacement_metadata_only_change(true).await;
+}
+
+async fn assert_finished_intent_preserves_snapshot_outcome(import: bool) {
+    let resource = make_resource("child", &[]);
+    let permit = crate::test_utils::prepared_write::create_permit(&resource);
+    let written = Arc::new(Mutex::new(Vec::new()));
+    let writes = Arc::clone(&written);
+    let (sink, mut saver) =
+        ExecutionCheckpointSink::channel(move |snapshot: Arc<ExecutionResult>| {
+            writes.lock().unwrap().push(snapshot);
+            futures::future::ready(Ok::<_, std::io::Error>(()))
+        });
+    let (mut accumulated, _) = ExecutionAccumulator::new(ExecutionResult::empty());
+    let (_barrier, pending) = sink.create_intent(permit.into_write());
+    accumulated.insert_create_intent(pending);
+    accumulated.insert_unpublished(resource.id.clone(), Applied::CreateEnded);
+    // Model a later executor result for the same address after its create ends.
+    let newer = State::existing(resource.id.clone(), HashMap::new()).with_identifier("newer");
+    accumulated.insert_unpublished(resource.id.clone(), Applied::WaitSnapshot(newer));
+    let snapshot = accumulated.finish(&sink);
+    if import {
+        sink.result_publisher().publish(&snapshot);
+    }
+    saver.next().await.unwrap().persist().await.unwrap();
+    assert!(
+        matches!(
+            written.lock().unwrap()[0].applied_states.get(&resource.id),
+            Some(Applied::WaitSnapshot(state)) if state.identifier.as_deref() == Some("newer")
+        ),
+        "a finished intent's recorded outcome overwrote the snapshot's later result"
+    );
+}
+
+#[tokio::test]
+async fn create_intent_finished_outcome_preserves_executor_snapshot_result() {
+    assert_finished_intent_preserves_snapshot_outcome(false).await;
+}
+
+#[tokio::test]
+async fn create_intent_finished_outcome_preserves_import_snapshot_result() {
+    assert_finished_intent_preserves_snapshot_outcome(true).await;
+}
+
+#[tokio::test]
+async fn create_intent_finished_outcome_replaces_its_stale_unknown_row() {
+    let resource = make_resource("child", &[]);
+    let permit = crate::test_utils::prepared_write::create_permit(&resource);
+    let written = Arc::new(Mutex::new(Vec::new()));
+    let writes = Arc::clone(&written);
+    let (sink, mut saver) =
+        ExecutionCheckpointSink::channel(move |snapshot: Arc<ExecutionResult>| {
+            writes.lock().unwrap().push(snapshot);
+            futures::future::ready(Ok::<_, std::io::Error>(()))
+        });
+    let (mut accumulated, _) = ExecutionAccumulator::new(ExecutionResult::empty());
+    let (_barrier, pending) = sink.create_intent(permit.into_write());
+    accumulated.insert_create_intent(pending);
+    accumulated.publish_if_dirty(&sink);
+    let selected = saver.next().await.unwrap();
+    accumulated.insert_unpublished(resource.id.clone(), Applied::CreateEnded);
+    selected.persist().await.unwrap();
+    assert!(matches!(
+        written.lock().unwrap()[0].applied_states.get(&resource.id),
+        Some(Applied::CreateEnded)
+    ));
+}
+
+#[tokio::test]
+async fn create_intent_finished_outcome_preserves_another_unknown_row_at_same_address() {
+    let mut resource = make_resource("child", &[]);
+    let permit = crate::test_utils::prepared_write::create_permit(&resource);
+    let written = Arc::new(Mutex::new(Vec::new()));
+    let writes = Arc::clone(&written);
+    let (sink, mut saver) =
+        ExecutionCheckpointSink::channel(move |snapshot: Arc<ExecutionResult>| {
+            writes.lock().unwrap().push(snapshot);
+            futures::future::ready(Ok::<_, std::io::Error>(()))
+        });
+    let (mut accumulated, _) = ExecutionAccumulator::new(ExecutionResult::empty());
+    let (_barrier, pending) = sink.create_intent(permit.into_write());
+    accumulated.insert_create_intent(pending);
+    accumulated.insert_unpublished(resource.id.clone(), Applied::CreateEnded);
+
+    // A different issued name distinguishes this unknown row even when two
+    // attempts have the same timestamp (which has only second precision).
+    resource.prefixes.insert("name".into(), "other-".into());
+    resource.set_attr(
+        "name",
+        Value::Deferred(DeferredValue::Unknown(ApplyTimeUnknown::PendingPrefixName(
+            crate::resource::PendingPrefixName::new("other-".into()),
+        ))),
+    );
+    let other = crate::test_utils::prepared_write::create_permit(&resource);
+    let unknown =
+        crate::provider::UnknownCreateOutcome::from_prepared_create(other.prepared_write());
+    let mut snapshot = ExecutionResult::empty();
+    snapshot.applied_states.insert(
+        resource.id.clone(),
+        Applied::CreateOutcomeUnknown(unknown.clone()),
+    );
+    sink.publish_for_test(&snapshot);
+    saver.next().await.unwrap().persist().await.unwrap();
+    assert!(
+        matches!(
+            written.lock().unwrap()[0].applied_states.get(&resource.id),
+            Some(Applied::CreateOutcomeUnknown(actual)) if actual == &unknown
+        ),
+        "a finished intent's outcome replaced another unknown create at the same address"
+    );
+}
+
+#[tokio::test]
+async fn create_intent_prerequisites_select_only_its_target_and_replace_stale_writeback() {
+    let mut resource = make_resource("child", &[]);
+    resource.directives.create_before_destroy = true;
+    let mut unrelated = make_resource("unrelated", &[]);
+    unrelated.directives.create_before_destroy = true;
+    let old = runtime_intent_replacements(std::slice::from_ref(&resource), "stale-child");
+    let current = runtime_intent_replacements(&[resource.clone(), unrelated.clone()], "old-child");
+    let written = Arc::new(Mutex::new(Vec::new()));
+    let writes = Arc::clone(&written);
+    let (sink, mut saver) =
+        ExecutionCheckpointSink::channel(move |snapshot: Arc<ExecutionResult>| {
+            writes.lock().unwrap().push(snapshot);
+            futures::future::ready(Ok::<_, std::io::Error>(()))
+        });
+    let (mut accumulated, _) = ExecutionAccumulator::new(ExecutionResult::empty());
+    accumulated.record_replacement_metadata(&old);
+    accumulated.mark_dirty();
+    accumulated.publish_if_dirty(&sink);
+    let selected = saver.next().await.unwrap();
+    accumulated.record_replacement_metadata(&current);
+    accumulated.mutate(|fields| {
+        fields.runtime_synthesized_resources =
+            vec![resolved(resource.clone()), resolved(unrelated)];
+    });
+    let permit = crate::test_utils::prepared_write::create_permit(&resource);
+    let (_barrier, pending) = sink.create_intent(permit.into_write());
+    accumulated.insert_create_intent(pending);
+    selected.persist().await.unwrap();
+    {
+        let written = written.lock().unwrap();
+        let snapshot = &written[0];
+        assert_eq!(snapshot.runtime_synthesized_resources.len(), 1);
+        assert_eq!(snapshot.runtime_synthesized_resources[0].id, resource.id);
+        assert_eq!(snapshot.replacement_writeback.len(), 1);
+        let replacement = &snapshot.replacement_writeback[0];
+        assert_eq!(replacement.target().as_inner(), &resource.id);
+        assert_eq!(
+            replacement.old_instances()[0].identifier.as_str(),
+            "old-child"
+        );
+    }
+
+    // Ending the intent drops its unpublished prerequisites; the latest
+    // executor context still contains only the original stale association.
+    accumulated.insert_unpublished(resource.id.clone(), Applied::CreateEnded);
+    sink.result_publisher().publish(&ExecutionResult::empty());
+    saver.next().await.unwrap().persist().await.unwrap();
+    let written = written.lock().unwrap();
+    assert!(written[1].runtime_synthesized_resources.is_empty());
+    assert_eq!(written[1].replacement_writeback.len(), 1);
+    assert_eq!(
+        written[1].replacement_writeback[0].old_instances()[0]
+            .identifier
+            .as_str(),
+        "stale-child"
+    );
+}
+
 async fn assert_pending_child_survives_older_checkpoint(import: bool) {
     let resource = make_resource("child", &[]);
     let unrelated = make_resource("unrelated", &[]);

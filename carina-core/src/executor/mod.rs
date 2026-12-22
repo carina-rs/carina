@@ -1935,9 +1935,13 @@ impl<S: Clone> ExecutionAccumulator<S> {
         &mut self,
         admitted: &crate::replacement::AdmittedReplacementEffects<S>,
     ) {
-        // Admission describes future work. Include its metadata in subsequent
-        // checkpoints without publishing a checkpoint before execution progresses.
-        self.fields.replacement_writeback = admitted.writeback().to_vec();
+        let writeback = admitted.writeback();
+        if self.fields.replacement_writeback.is_empty() && writeback.is_empty() {
+            return;
+        }
+        // Metadata changes must reach the latest executor context even when no
+        // effect result follows them before the next checkpoint or finish().
+        self.mutate(|fields| fields.replacement_writeback = writeback.to_vec());
     }
 
     pub(super) fn insert_published(&mut self, id: ResourceId, applied: Applied, state: &State) {
@@ -1981,17 +1985,11 @@ impl<S: Clone> ExecutionAccumulator<S> {
         self.dirty = true;
     }
 
-    fn insert_create_intent(&mut self, intent: create_intent::PendingCreateIntent<S>) {
+    fn insert_create_intent(&mut self, intent: create_intent::ReservedCreateIntent<S>) {
         let unknown = intent.unknown().clone();
         let id = unknown.id().clone();
         self.insert_unpublished(id.clone(), Applied::CreateOutcomeUnknown(unknown));
-        intent.register(
-            self.fields
-                .runtime_synthesized_resources
-                .iter()
-                .find(|resource| resource.id == id)
-                .cloned(),
-        );
+        let intent = intent.register(&self.fields);
         self.pending_create_intents.insert(id, intent);
     }
 
