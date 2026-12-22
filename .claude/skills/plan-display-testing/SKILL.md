@@ -27,6 +27,14 @@ directory contains a `.crn` file and optionally a `carina.state.json`
 resource IDs in dependency arrays). When adding new plan display
 features, add a fixture and snapshot test to cover the new behavior.
 
+State v23 records issued create names (`envelope.issued_names` / `issued_names`)
+and per-edge kinds in current and deposed `dependency_bindings`. Canonical
+writes include kinds; `directives.depends_on` and saved plans keep addresses
+only. v21/v22 upgrade on read, and missing v23 names or kinds decode as not
+recorded. Use kind-less v23 fixtures when testing earlier v23 writers.
+`carina state refresh` records graph-derived kinds even without drift; a no-op
+apply writes nothing.
+
 When plan output changes intentionally, update snapshots with
 `cargo insta review` (interactive) or `cargo insta accept` (accept all).
 If snapshots are not updated after a display change, CI fails on the

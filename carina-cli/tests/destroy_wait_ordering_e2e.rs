@@ -155,6 +155,7 @@ let lst = mock.test.resource {{
                 .into_iter()
                 .collect(),
             )
+            .map(carina_core::resource::StateDestroyDependencies::without_recorded_kinds)
             .unwrap();
         state
             .upsert_resource(lst)
@@ -436,7 +437,8 @@ fn apply_persists_wait_dependency_as_managed_target_and_destroy_uses_it() {
         serde_json::json!([{
             "provider": "mock",
             "resource_type": "test.resource",
-            "identity": "cert"
+            "identity": "cert",
+            "kind": "Value"
         }]),
         "the wait must be flattened to its managed certificate row"
     );

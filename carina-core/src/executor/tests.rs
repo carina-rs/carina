@@ -480,7 +480,7 @@ fn exported_plan_scheduler_edges_match_the_real_executor_scheduler() {
                 generation: EffectGeneration::Current,
                 directives: Directives::default(),
                 binding: c.binding.clone(),
-                dependencies: resolved_c.persisted_value_destroy_dependencies().clone(),
+                dependencies: resolved_c.state_value_destroy_dependencies().clone().into(),
                 explicit_dependencies: Default::default(),
                 blocked_by_updates: Default::default(),
             },
@@ -626,9 +626,10 @@ fn delete_schedule_chain() -> crate::plan::AdmittedPlan {
             generation: EffectGeneration::Current,
             directives: Default::default(),
             binding: Some(absolute_binding(name)),
-            dependencies: crate::resource::PersistedDestroyDependencies::from_test_dependencies(
+            dependencies: crate::resource::StateDestroyDependencies::from_test_dependencies(
                 dependency.map(|name| ResolvedResourceId::with_identity("test.resource", name)),
-            ),
+            )
+            .into(),
             explicit_dependencies: Default::default(),
             blocked_by_updates: Default::default(),
         });
@@ -9942,7 +9943,7 @@ fn test_build_dependency_levels_respects_delete_dependencies() {
         generation: EffectGeneration::Current,
         directives: Directives::default(),
         binding: Some(absolute_binding("subnet")),
-        dependencies: crate::test_support::persisted([test_resolved_id("ec2.Vpc", "vpc")]), // subnet depends on vpc
+        dependencies: crate::test_support::persisted([test_resolved_id("ec2.Vpc", "vpc")]).into(), // subnet depends on vpc
         explicit_dependencies: Default::default(),
         blocked_by_updates: Default::default(),
     });
@@ -10358,7 +10359,7 @@ fn test_dependency_analysis_respects_delete_dependencies() {
         generation: EffectGeneration::Current,
         directives: Directives::default(),
         binding: Some(absolute_binding("subnet")),
-        dependencies: crate::test_support::persisted([test_resolved_id("ec2.Vpc", "vpc")]),
+        dependencies: crate::test_support::persisted([test_resolved_id("ec2.Vpc", "vpc")]).into(),
         explicit_dependencies: Default::default(),
         blocked_by_updates: Default::default(),
     });
@@ -12846,7 +12847,8 @@ async fn deferred_replace_delete_runs_in_flight_after_completed_sibling_wakes_no
                 binding: Some(absolute_binding("validation_records[0]")),
                 dependencies: crate::test_support::persisted([ResolvedResourceId::new(
                     cert_id.clone(),
-                )]),
+                )])
+                .into(),
                 explicit_dependencies: Default::default(),
                 blocked_by_updates: Default::default(),
             }])
@@ -14887,7 +14889,7 @@ async fn deferred_reversed_history(coexisting_child: bool) {
         generation: EffectGeneration::Current,
         directives: Default::default(),
         binding: Some(absolute_binding("cert")),
-        dependencies: crate::test_support::persisted([child_id.clone()]),
+        dependencies: crate::test_support::persisted([child_id.clone()]).into(),
         explicit_dependencies: std::iter::once(child_id.clone()).collect(),
         blocked_by_updates: std::iter::once(ResolvedResourceId::new(gate.resource_id().clone()))
             .collect(),

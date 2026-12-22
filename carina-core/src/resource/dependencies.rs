@@ -115,18 +115,19 @@ impl IntoIterator for ResolvedDependencies {
 
 pub(crate) const SYNTHETIC_TYPE_PREFIX: &str = "__";
 
-/// Managed-resource rows that may be persisted as destroy-ordering edges.
+/// Managed-resource destroy-ordering addresses in the saved-plan format.
 ///
 /// Unlike [`ResolvedDependencies`], this set can never contain plan-scoped
-/// nodes such as data sources or waits. Non-empty values are minted only by
-/// the expanded-graph projection in [`crate::resolved_graph`]. Persisted data
+/// nodes such as data sources or waits. Live projections come from
+/// [`StateDestroyDependencies::to_persisted`], whose live inputs are minted only
+/// by the expanded-graph projection in [`crate::resolved_graph`]. Persisted data
 /// must cross [`Self::decode_persisted`]; no public insertion, direct
 /// deserialization, or `FromIterator` route exists.
-/// Nonempty projections are private to graph resolution:
+/// The tuple constructor is private:
 ///
-/// ```compile_fail,E0624
+/// ```compile_fail,E0423
 /// use carina_core::resource::PersistedDestroyDependencies;
-/// let _ = PersistedDestroyDependencies::from_graph_projection(std::iter::empty());
+/// let _ = PersistedDestroyDependencies(std::collections::BTreeSet::new());
 /// ```
 ///
 /// Raw decoding must validate managed-row shape:
@@ -144,12 +145,6 @@ pub struct PersistedDestroyDependencies(BTreeSet<ResolvedResourceId>);
 pub struct NotAManagedRow(pub ResolvedResourceId);
 
 impl PersistedDestroyDependencies {
-    pub(crate) fn from_graph_projection(
-        dependencies: impl IntoIterator<Item = ResolvedResourceId>,
-    ) -> Self {
-        Self(dependencies.into_iter().collect())
-    }
-
     /// Whether an address can belong to a managed state row. Configuration
     /// ownership (including data-source exclusion) needs the caller's graph.
     /// Indexed and keyed deferred members have the same shape as other rows.
@@ -222,7 +217,7 @@ impl PersistedDestroyDependencies {
     pub fn from_test_dependencies(
         dependencies: impl IntoIterator<Item = ResolvedResourceId>,
     ) -> Self {
-        Self::from_graph_projection(dependencies)
+        Self(dependencies.into_iter().collect())
     }
 }
 
@@ -234,6 +229,206 @@ where
 {
     let dependencies = BTreeSet::<ResolvedResourceId>::deserialize(deserializer)?;
     PersistedDestroyDependencies::decode_persisted(dependencies).map_err(serde::de::Error::custom)
+}
+
+/// Provenance of a managed-row dependency in state v23.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StateDependencyKind {
+    Value,
+    OrderOnlyThroughWait,
+    NotRecorded,
+}
+
+impl StateDependencyKind {
+    fn merge(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Value, _) | (_, Self::Value) => Self::Value,
+            (Self::NotRecorded, _) | (_, Self::NotRecorded) => Self::NotRecorded,
+            (Self::OrderOnlyThroughWait, Self::OrderOnlyThroughWait) => Self::OrderOnlyThroughWait,
+        }
+    }
+}
+
+/// State-only destroy edges. Saved plans use [`SavedPlanDestroyDependencies`].
+/// Only the live graph projection can construct edges with known provenance;
+/// converting a saved projection cannot supply a kind.
+///
+/// ```compile_fail,E0624
+/// use carina_core::resource::{StateDestroyDependencies, StateDependencyKind};
+/// let _ = StateDestroyDependencies::from_graph_projection(
+///     std::iter::empty(), StateDependencyKind::Value);
+/// ```
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StateDestroyDependencies(BTreeMap<ResolvedResourceId, StateDependencyKind>);
+
+#[derive(Serialize, Deserialize)]
+struct StateDependencyEntry {
+    #[serde(flatten)]
+    id: ResolvedResourceId,
+    // Earlier v23 writers did not record dependency kinds.
+    #[serde(default = "missing_state_dependency_kind")]
+    kind: StateDependencyKind,
+}
+
+fn missing_state_dependency_kind() -> StateDependencyKind {
+    StateDependencyKind::NotRecorded
+}
+
+impl Serialize for StateDestroyDependencies {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.0.iter().map(|(id, kind)| StateDependencyEntry {
+            id: id.clone(),
+            kind: *kind,
+        }))
+    }
+}
+
+impl StateDestroyDependencies {
+    pub(crate) fn from_graph_projection(
+        dependencies: impl IntoIterator<Item = ResolvedResourceId>,
+        kind: StateDependencyKind,
+    ) -> Self {
+        Self(dependencies.into_iter().map(|id| (id, kind)).collect())
+    }
+
+    /// Restore address-only dependencies without claiming recorded provenance.
+    pub fn without_recorded_kinds(dependencies: PersistedDestroyDependencies) -> Self {
+        Self(
+            dependencies
+                .0
+                .into_iter()
+                .map(|id| (id, StateDependencyKind::NotRecorded))
+                .collect(),
+        )
+    }
+
+    pub fn to_persisted(&self) -> PersistedDestroyDependencies {
+        PersistedDestroyDependencies(self.0.keys().cloned().collect())
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &ResolvedResourceId> {
+        self.0.keys()
+    }
+
+    pub fn kind(&self, dependency: &ResolvedResourceId) -> Option<StateDependencyKind> {
+        self.0.get(dependency).copied()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+    pub fn contains(&self, dependency: &ResolvedResourceId) -> bool {
+        self.0.contains_key(dependency)
+    }
+
+    pub fn extend_projected(&mut self, dependencies: &Self) {
+        for (id, kind) in &dependencies.0 {
+            self.0
+                .entry(id.clone())
+                .and_modify(|existing| *existing = existing.merge(*kind))
+                .or_insert(*kind);
+        }
+    }
+
+    pub fn to_resolved_dependencies(&self) -> ResolvedDependencies {
+        self.iter().cloned().collect()
+    }
+
+    pub fn try_map_addresses<E: From<NotAManagedRow>>(
+        self,
+        mut map: impl FnMut(ResolvedResourceId) -> Result<ResolvedResourceId, E>,
+    ) -> Result<Self, E> {
+        let mut mapped = Self::default();
+        for (id, kind) in self.0 {
+            let id = map(id)?;
+            if !PersistedDestroyDependencies::is_managed_row_address(&id) {
+                return Err(NotAManagedRow(id).into());
+            }
+            mapped
+                .0
+                .entry(id)
+                .and_modify(|existing| *existing = existing.merge(kind))
+                .or_insert(kind);
+        }
+        Ok(mapped)
+    }
+
+    #[cfg(any(test, feature = "test-utils"))]
+    #[doc(hidden)]
+    pub fn from_test_dependencies(
+        dependencies: impl IntoIterator<Item = ResolvedResourceId>,
+    ) -> Self {
+        Self::without_recorded_kinds(PersistedDestroyDependencies::from_test_dependencies(
+            dependencies,
+        ))
+    }
+}
+
+pub(crate) fn deserialize_state_destroy_dependencies<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<StateDestroyDependencies, D::Error> {
+    let entries = Vec::<StateDependencyEntry>::deserialize(deserializer)?;
+    let mut dependencies = StateDestroyDependencies::default();
+    for StateDependencyEntry { id, kind } in entries {
+        if !PersistedDestroyDependencies::is_managed_row_address(&id) {
+            return Err(serde::de::Error::custom(NotAManagedRow(id)));
+        }
+        dependencies
+            .0
+            .entry(id)
+            .and_modify(|existing| *existing = existing.merge(kind))
+            .or_insert(kind);
+    }
+    Ok(dependencies)
+}
+
+/// Destroy dependencies carried by saved-plan fields.
+///
+/// Live plans retain their graph-recorded kinds in memory. Serialization always
+/// writes the address-only saved-plan format; loading it restores NotRecorded
+/// kinds because those bytes contain no provenance.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SavedPlanDestroyDependencies(StateDestroyDependencies);
+
+impl From<StateDestroyDependencies> for SavedPlanDestroyDependencies {
+    fn from(dependencies: StateDestroyDependencies) -> Self {
+        Self(dependencies)
+    }
+}
+
+impl SavedPlanDestroyDependencies {
+    pub fn into_state(self) -> StateDestroyDependencies {
+        self.0
+    }
+
+    pub(crate) fn extend_projected(&mut self, dependencies: &StateDestroyDependencies) {
+        self.0.extend_projected(dependencies);
+    }
+}
+
+impl std::ops::Deref for SavedPlanDestroyDependencies {
+    type Target = StateDestroyDependencies;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl Serialize for SavedPlanDestroyDependencies {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.to_persisted().serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for SavedPlanDestroyDependencies {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserialize_persisted_destroy_dependencies(deserializer)
+            .map(StateDestroyDependencies::without_recorded_kinds)
+            .map(Self)
+    }
 }
 
 /// Producer attributes read by a value-reference dependency edge.
@@ -540,25 +735,23 @@ pub(crate) fn retain_deferred_iterable_dependencies<
 pub struct DeferredDependencyTemplate {
     value: ResolvedDependencies,
     explicit: ResolvedDependencies,
-    #[serde(deserialize_with = "deserialize_persisted_destroy_dependencies")]
-    persisted_value: PersistedDestroyDependencies,
-    #[serde(deserialize_with = "deserialize_persisted_destroy_dependencies")]
-    persisted_explicit: PersistedDestroyDependencies,
+    persisted_value: SavedPlanDestroyDependencies,
+    persisted_explicit: SavedPlanDestroyDependencies,
     reads: ResolvedDependencyReads,
 }
 impl DeferredDependencyTemplate {
     pub(crate) fn from_graph(
         value: ResolvedDependencies,
         explicit: ResolvedDependencies,
-        persisted_value: PersistedDestroyDependencies,
-        persisted_explicit: PersistedDestroyDependencies,
+        persisted_value: StateDestroyDependencies,
+        persisted_explicit: StateDestroyDependencies,
         reads: ResolvedDependencyReads,
     ) -> Self {
         Self {
             value,
             explicit,
-            persisted_value,
-            persisted_explicit,
+            persisted_value: persisted_value.into(),
+            persisted_explicit: persisted_explicit.into(),
             reads,
         }
     }
@@ -591,8 +784,8 @@ impl DeferredDependencyTemplate {
             self.reads.clone(),
         )
         .with_persisted_destroy_dependencies(
-            self.persisted_value.clone(),
-            self.persisted_explicit.clone(),
+            self.persisted_value.clone().into_state(),
+            self.persisted_explicit.clone().into_state(),
         )
     }
     #[cfg(any(test, feature = "test-utils"))]
@@ -613,6 +806,42 @@ mod tests {
 
     fn dependency_id(identity: &'static str) -> ResolvedResourceId {
         ResolvedResourceId::with_provider_identity("mock", "test.resource", identity, None)
+    }
+
+    #[test]
+    fn saved_dependency_fields_write_only_addresses_and_load_not_recorded_kinds() {
+        // Plain fields need no serde attributes to enforce the saved format.
+        #[derive(Serialize, Deserialize)]
+        struct SavedFields {
+            dependencies: SavedPlanDestroyDependencies,
+        }
+
+        let id = dependency_id("cert");
+        let fields = SavedFields {
+            dependencies: StateDestroyDependencies::from_graph_projection(
+                [id.clone()],
+                StateDependencyKind::OrderOnlyThroughWait,
+            )
+            .into(),
+        };
+        assert_eq!(
+            fields.dependencies.kind(&id),
+            Some(StateDependencyKind::OrderOnlyThroughWait)
+        );
+        let json = serde_json::to_string(&fields).unwrap();
+        assert_eq!(
+            json,
+            format!(
+                r#"{{"dependencies":{}}}"#,
+                serde_json::to_string(&fields.dependencies.to_persisted()).unwrap()
+            )
+        );
+        let loaded: SavedFields = serde_json::from_str(&json).unwrap();
+        assert_eq!(
+            loaded.dependencies.kind(&id),
+            Some(StateDependencyKind::NotRecorded)
+        );
+        assert_eq!(serde_json::to_string(&loaded).unwrap(), json);
     }
 
     #[test]

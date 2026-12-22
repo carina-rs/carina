@@ -75,7 +75,8 @@ let child = query_module { pattern = "origin" }
     let origin_dependency = json!({
         "provider": origin["provider"],
         "resource_type": origin["resource_type"],
-        "identity": origin["identity"]
+        "identity": origin["identity"],
+        "kind": "NotRecorded"
     });
     state["resources"].as_array_mut().unwrap().push(json!({
         "provider": "mock", "resource_type": "iam.Roles", "identity": "child.roles",

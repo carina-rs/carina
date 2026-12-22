@@ -5173,12 +5173,12 @@ fn build_plan_file_contents<E>(
         sorted_value_destroy_dependencies: ctx
             .sorted_resources
             .iter()
-            .map(|resource| resource.persisted_value_destroy_dependencies().clone())
+            .map(|resource| resource.persisted_value_destroy_dependencies())
             .collect(),
         sorted_explicit_destroy_dependencies: ctx
             .sorted_resources
             .iter()
-            .map(|resource| resource.persisted_explicit_destroy_dependencies().clone())
+            .map(|resource| resource.persisted_explicit_destroy_dependencies())
             .collect(),
         unresolved_resources: ctx
             .unresolved_resources

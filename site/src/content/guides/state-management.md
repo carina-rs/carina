@@ -36,8 +36,24 @@ Outcome-unknown creates retain the same sent names in `issued_names`, including
 when the provider call was cancelled. The recovery hint includes those names
 and redacts secret values. Older rows without a record keep the earlier hint.
 
-Current and deposed dependency metadata and persisted `depends_on` directives
-store complete managed resource IDs. Current instances distinguish applied
+Current and deposed `dependency_bindings` store complete managed resource IDs
+and a dependency kind: `Value`, `OrderOnlyThroughWait`, or `NotRecorded`.
+Dependencies decoded from v21/v22 or written by a saved-plan apply are
+`NotRecorded` and retain conservative ordering. A v23 file written without
+dependency kinds also reads as `NotRecorded`; current writes always include
+the kind. Unknown kind strings are rejected. Persisted `directives.depends_on`
+stores addresses only, with no kind, because explicit dependencies only
+control ordering.
+
+An apply that changes something rewrites every state row in v23. An apply with
+no changes writes nothing, so it does not migrate the state file. Run
+`carina state refresh` to migrate in that case.
+A live apply records graph-derived dependency kinds; `carina state refresh`
+rewrites those kinds even when remote values have not changed. If a replacement
+is blocked by unrecorded wait dependencies, run `carina state refresh` to enable
+the new ordering before planning again. The saved-plan format is unchanged.
+
+Current instances distinguish applied
 resources, resumable creates, missing identifiers, deposed-only rows, and
 `create_outcome_unknown` recovery rows. A token-less unknown create may have
 reached the cloud; Carina does not refresh, destroy, or re-create it automatically.
@@ -75,7 +91,7 @@ and user map keys beginning with `$` are escaped with one additional `$`.
 For example, a user `$secret` key is stored as `$$secret`.
 
 Self-contained `argon2-legacy:<salt-hex>:<hash-hex>` digests remain valid in
-v22 `$secret` objects. Verification needs no original resource address. A state
+v23 `$secret` objects. Verification needs no original resource address. A state
 write with matching plaintext replaces this digest with a standard
 `$argon2id$...` PHC digest containing a fresh random salt and explicit Argon2
 parameters.

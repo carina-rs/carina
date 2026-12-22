@@ -115,7 +115,7 @@ impl DeferralsByPlan {
                 // The differ owns the located WaitPredicateInvalid error.
                 continue;
             };
-            let Ok(has_work) = carina_core::differ::wait_has_work(plan, current, target, &until)
+            let Ok(has_work) = carina_core::differ::wait_has_work(plan, current, wait, &until)
             else {
                 // The differ owns the located UnavailableSecret error.
                 continue;
@@ -930,6 +930,12 @@ mod tests {
         .unwrap();
         let waits = [carina_core::wait::ResolvedWaitBinding {
             id: carina_core::resolved_graph::wait_scheduler_id(&binding("ready")),
+            binding: binding("ready"),
+            destroy_dependencies:
+                carina_core::resource::StateDestroyDependencies::from_test_dependencies([resolved(
+                    &r,
+                )
+                .resolved_id()]),
             target_id: carina_core::wait::ManagedWaitTarget::for_test(&resolved(&r)),
             until_raw: "r.comment == true".into(),
             until_predicate: carina_core::parser::UntilPredicateAst {

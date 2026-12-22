@@ -2494,7 +2494,7 @@ mod post_apply_states_tests {
 
         // The saved row retains the previous observation.
         let json = serde_json::json!({
-            "version": 22,
+            "version": 23,
             "exports_version": 1,
             "serial": 1,
             "lineage": "test",
@@ -2839,7 +2839,7 @@ mod apply_state_save_tests {
         let depends_on = ResolvedResource::new(depends_on.into_value_snapshot())
             .with_saved_destroy_dependencies(
                 Default::default(),
-                crate::test_support::persisted([dependency]),
+                crate::test_support::persisted([dependency]).to_persisted(),
             );
         changed(depends_on, PersistedDirectiveField::DependsOn);
 
@@ -2861,7 +2861,8 @@ mod apply_state_save_tests {
             ResolvedResourceId::with_provider_identity("mock", "test.Dependency", "second", None);
         {
             let mut directives = row.directives().clone();
-            directives.depends_on = crate::test_support::persisted([first.clone(), second.clone()]);
+            directives.depends_on =
+                crate::test_support::persisted([first.clone(), second.clone()]).to_persisted();
             row.update_directives(directives);
         }
         let mut state = StateFile::new();
@@ -2871,7 +2872,7 @@ mod apply_state_save_tests {
         let resource = ResolvedResource::new(resource.into_value_snapshot())
             .with_saved_destroy_dependencies(
                 Default::default(),
-                crate::test_support::persisted([second, first]),
+                crate::test_support::persisted([second, first]).to_persisted(),
             );
 
         assert_eq!(
@@ -5567,7 +5568,7 @@ mod apply_state_save_tests {
                     "old-id".to_string(),
                     None,
                     HashMap::from([("name".to_string(), serde_json::json!("old"))]),
-                    carina_core::resource::PersistedDestroyDependencies::from_test_dependencies([
+                    carina_core::resource::StateDestroyDependencies::from_test_dependencies([
                         ResolvedResourceId::with_provider_identity(
                             "mock",
                             "test.Dependency",
@@ -6036,7 +6037,7 @@ mod apply_state_save_tests {
             "old-record-id".to_string(),
             None,
             HashMap::from([("name".to_string(), serde_json::json!("old.example.com"))]),
-            carina_core::resource::PersistedDestroyDependencies::from_test_dependencies([
+            carina_core::resource::StateDestroyDependencies::from_test_dependencies([
                 ResolvedResourceId::with_provider_identity("aws", "acm.Certificate", "cert", None),
             ]),
         ));
@@ -6054,7 +6055,8 @@ mod apply_state_save_tests {
             binding: Some(absolute_binding("validation_records[0]")),
             dependencies: crate::test_support::persisted([
                 ResolvedResourceId::with_provider_identity("aws", "acm.Certificate", "cert", None),
-            ]),
+            ])
+            .into(),
             explicit_dependencies: Default::default(),
             blocked_by_updates: Default::default(),
         });
@@ -6119,7 +6121,8 @@ mod apply_state_save_tests {
             binding: Some(absolute_binding("validation_records[0]")),
             dependencies: crate::test_support::persisted([
                 ResolvedResourceId::with_provider_identity("aws", "acm.Certificate", "cert", None),
-            ]),
+            ])
+            .into(),
             explicit_dependencies: Default::default(),
             blocked_by_updates: Default::default(),
         }
@@ -7483,16 +7486,15 @@ mod apply_state_save_tests {
             generation: EffectGeneration::Current,
             directives: Default::default(),
             binding: Some(absolute_binding("main")),
-            dependencies: crate::test_support::persisted([old_dependency.clone()]),
+            dependencies: crate::test_support::persisted([old_dependency.clone()]).into(),
             explicit_dependencies: Default::default(),
             blocked_by_updates: Default::default(),
         };
         let plan = Plan::new();
         let moved_origins = MovedOrigins::from_plan(&plan);
-        let expected =
-            carina_core::resource::PersistedDestroyDependencies::from_test_dependencies([
-                old_dependency.clone(),
-            ]);
+        let expected = carina_core::resource::StateDestroyDependencies::from_test_dependencies([
+            old_dependency.clone(),
+        ]);
 
         let refreshed =
             State::<carina_core::resource::NoPlaceholder>::existing(id.clone(), HashMap::new())
@@ -8010,7 +8012,7 @@ mod apply_state_save_tests {
                     "old-record-id".to_string(),
                     Some("west".to_string()),
                     HashMap::from([("name".to_string(), serde_json::json!("old.example.com"))]),
-                    carina_core::resource::PersistedDestroyDependencies::from_test_dependencies([
+                    carina_core::resource::StateDestroyDependencies::from_test_dependencies([
                         ResolvedResourceId::with_provider_identity(
                             "aws",
                             "acm.Certificate",
@@ -8052,7 +8054,7 @@ mod apply_state_save_tests {
             "old-record-id".to_string(),
             Some("east".to_string()),
             HashMap::from([("name".to_string(), serde_json::json!("stale"))]),
-            carina_core::resource::PersistedDestroyDependencies::from_test_dependencies([
+            carina_core::resource::StateDestroyDependencies::from_test_dependencies([
                 ResolvedResourceId::with_provider_identity("mock", "test.Dependency", "old", None),
             ]),
         ));
@@ -8070,7 +8072,7 @@ mod apply_state_save_tests {
                     "old-record-id".to_string(),
                     Some("west".to_string()),
                     HashMap::from([("name".to_string(), serde_json::json!("fresh"))]),
-                    carina_core::resource::PersistedDestroyDependencies::from_test_dependencies([
+                    carina_core::resource::StateDestroyDependencies::from_test_dependencies([
                         ResolvedResourceId::with_provider_identity(
                             "mock",
                             "test.Dependency",
@@ -8105,7 +8107,7 @@ mod apply_state_save_tests {
                     "old-record-id".to_string(),
                     Some("west".to_string()),
                     HashMap::from([("name".to_string(), serde_json::json!("newer"))]),
-                    carina_core::resource::PersistedDestroyDependencies::from_test_dependencies([
+                    carina_core::resource::StateDestroyDependencies::from_test_dependencies([
                         ResolvedResourceId::with_provider_identity(
                             "mock",
                             "test.Dependency",
@@ -8179,7 +8181,7 @@ mod apply_state_save_tests {
             "older-record-id".to_string(),
             None,
             HashMap::from([("name".to_string(), serde_json::json!("older"))]),
-            carina_core::resource::PersistedDestroyDependencies::from_test_dependencies([
+            carina_core::resource::StateDestroyDependencies::from_test_dependencies([
                 ResolvedResourceId::with_provider_identity("aws", "acm.Certificate", "cert", None),
             ]),
         ));
@@ -9091,7 +9093,7 @@ mod export_writeback_tests {
                     Some(marker) if marker.missing_attributes().contains("computed")
                 ));
                 assert_eq!(
-                    present.state().dependency_bindings,
+                    *present.state().dependency_bindings,
                     crate::test_support::persisted([ResolvedResourceId::with_provider_identity(
                         "mock",
                         "test.Resource",

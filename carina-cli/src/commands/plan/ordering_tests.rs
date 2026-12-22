@@ -352,6 +352,7 @@ fn issue_4491_deferred_deletes_and_required_children_inherit_orphan_order() {
         if let Some(parent) = match index { 4 => Some(2), 2 => Some(0), _ => None } {
             row["dependency_bindings"].as_array_mut().unwrap().push(serde_json::json!({
                 "provider": "aws", "resource_type": "route53.RecordSet", "identity": format!("validation_records[{parent}]"),
+                "kind": "Value",
             }));
         }
         row

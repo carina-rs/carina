@@ -1,5 +1,5 @@
 {
-  "version": 22,
+  "version": 23,
   "carina_version": "0.17.0",
   "exports_version": 1,
   "lineage": "issue-4667-mixed-read-golden",

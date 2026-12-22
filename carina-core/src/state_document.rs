@@ -6,9 +6,9 @@ use crate::provider::{
     StateRowInFlightCreate, StateRowUnknownCreateOutcome, UnknownCreateOutcome,
 };
 use crate::resource::{
-    AbsoluteBindingAddress, Current, DeposedKey, PartialReadMarker, PersistedDestroyDependencies,
-    PersistedDirectives, ResolvedResourceId, ResourceIdentity, ResourceIdentityError,
-    SnapshotState,
+    AbsoluteBindingAddress, Current, DeposedKey, PartialReadMarker, PersistedDirectives,
+    ResolvedResourceId, ResourceIdentity, ResourceIdentityError, SnapshotState,
+    StateDestroyDependencies,
 };
 use crate::value::PersistedExportValue;
 use serde::de::IntoDeserializer;
@@ -299,7 +299,7 @@ impl CurrentInstance {
 pub fn current_from_state_row(
     id: &ResolvedResourceId,
     stored: &CurrentInstance,
-    dependency_bindings: &PersistedDestroyDependencies,
+    dependency_bindings: &StateDestroyDependencies,
 ) -> Current {
     let (identifier, attributes, partial_read) = match stored {
         CurrentInstance::None => return Current::absent(id.as_inner().clone()),
@@ -330,7 +330,7 @@ pub fn current_from_state_row(
         identifier,
         attributes: attributes.to_values(),
         exists: true,
-        dependency_bindings: dependency_bindings.clone(),
+        dependency_bindings: dependency_bindings.clone().into(),
         partial_read: partial_read.clone(),
     })
 }
@@ -457,7 +457,7 @@ pub struct DecodedResourceState {
     ///
     /// Set semantics are provided by
     /// [`crate::resource::ResolvedDependencies`].
-    pub dependency_bindings: PersistedDestroyDependencies,
+    pub dependency_bindings: StateDestroyDependencies,
 }
 
 impl DecodedResourceState {
@@ -514,7 +514,7 @@ pub struct DecodedDeposedInstance {
     pub identifier: String,
     pub provider_instance: Option<String>,
     pub attributes: PersistedAttributes,
-    pub dependency_bindings: PersistedDestroyDependencies,
+    pub dependency_bindings: StateDestroyDependencies,
 }
 
 #[derive(Deserialize)]
@@ -524,8 +524,11 @@ struct EncodedDeposedInstance {
     #[serde(default)]
     provider_instance: Option<String>,
     attributes: BTreeMap<String, serde_json::Value>,
-    #[serde(default)]
-    dependency_bindings: BTreeSet<ResolvedResourceId>,
+    #[serde(
+        default,
+        deserialize_with = "crate::resource::deserialize_state_destroy_dependencies"
+    )]
+    dependency_bindings: StateDestroyDependencies,
 }
 
 #[derive(Deserialize)]
@@ -551,15 +554,19 @@ struct EncodedResourceState {
     pending_removals: Option<PendingRemovals>,
     #[serde(default)]
     binding: Option<AbsoluteBindingAddress>,
-    #[serde(default)]
-    dependency_bindings: BTreeSet<ResolvedResourceId>,
+    #[serde(
+        default,
+        deserialize_with = "crate::resource::deserialize_state_destroy_dependencies"
+    )]
+    dependency_bindings: StateDestroyDependencies,
 }
 
 impl<'de> Deserialize<'de> for DecodedResourceState {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let row = serde_json::Value::deserialize(deserializer)?;
-        let encoded = serde_json::from_value::<EncodedResourceState>(row.clone())
-            .map_err(serde::de::Error::custom)?;
+        let encoded: EncodedResourceState =
+            serde_path_to_error::deserialize(row.clone().into_deserializer())
+                .map_err(serde::de::Error::custom)?;
         let current = match encoded.current {
             EncodedCurrentInstance::None => CurrentInstance::None,
             EncodedCurrentInstance::Applied {
@@ -610,29 +617,18 @@ impl<'de> Deserialize<'de> for DecodedResourceState {
         let deposed = encoded
             .deposed
             .into_iter()
-            .enumerate()
-            .map(|(index, instance)| {
+            .map(|instance| {
                 Ok(DecodedDeposedInstance {
                     key: instance.key,
                     identifier: instance.identifier,
                     provider_instance: instance.provider_instance,
                     attributes: PersistedAttributes::from_encoded(instance.attributes)
                         .map_err(|error| serde::de::Error::custom(ErrorSourceChain(&error)))?,
-                    dependency_bindings: PersistedDestroyDependencies::decode_persisted(
-                        instance.dependency_bindings,
-                    )
-                    .map_err(|error| {
-                        serde::de::Error::custom(format!(
-                            "deposed[{index}].dependency_bindings: {error}"
-                        ))
-                    })?,
+                    dependency_bindings: instance.dependency_bindings,
                 })
             })
             .collect::<Result<Vec<_>, D::Error>>()?;
-        let dependency_bindings = PersistedDestroyDependencies::decode_persisted(
-            encoded.dependency_bindings,
-        )
-        .map_err(|error| serde::de::Error::custom(format!("dependency_bindings: {error}")))?;
+        let dependency_bindings = encoded.dependency_bindings;
         Ok(Self {
             resource_type: encoded.resource_type,
             identity: encoded.identity,
@@ -790,6 +786,26 @@ fn convert_v21_row(
     Ok(())
 }
 
+/// Legacy rows have no provenance, even if an unknown field happened to use
+/// the v23 spelling. Migration always records the conservative kind.
+fn convert_legacy_dependency_kinds(row: &mut serde_json::Value) {
+    fn convert(dependencies: Option<&mut serde_json::Value>) {
+        if let Some(serde_json::Value::Array(entries)) = dependencies {
+            for entry in entries {
+                if let Some(entry) = entry.as_object_mut() {
+                    entry.insert("kind".into(), serde_json::json!("NotRecorded"));
+                }
+            }
+        }
+    }
+    convert(row.get_mut("dependency_bindings"));
+    if let Some(serde_json::Value::Array(deposed)) = row.get_mut("deposed") {
+        for instance in deposed {
+            convert(instance.get_mut("dependency_bindings"));
+        }
+    }
+}
+
 /// Upgrade each row through every intervening state format before typed decoding.
 ///
 /// Every v23 addition must decode a missing value to an explicit not-recorded
@@ -807,6 +823,8 @@ fn upgrade_row(
                 // v22 -> v23: missing create_in_flight envelope.issued_names
                 // and create_outcome_unknown issued_names both decode as
                 // IssuedNames::NotRecorded, so no JSON rewrite is needed.
+                // Legacy dependency entries carry no trustworthy provenance.
+                convert_legacy_dependency_kinds(row);
                 // Add later v23 additions to this step without another bump.
             }
             _ => unreachable!("state header admitted an unsupported upgrade source"),
@@ -980,6 +998,8 @@ mod tests {
         else {
             panic!("fixture must contain an outcome-unknown create");
         };
+        let dependency =
+            ResolvedResourceId::with_provider_identity("mock", "test.resource", "dependency", None);
 
         // List every v23 addition here. Missing data must never claim a record.
         let v23_additions = [
@@ -996,6 +1016,18 @@ mod tests {
                     unknown.issued_names(),
                     crate::provider::IssuedNames::NotRecorded
                 ),
+            ),
+            (
+                "dependency_bindings[].kind",
+                document.resources[0].dependency_bindings.kind(&dependency)
+                    == Some(crate::resource::StateDependencyKind::NotRecorded),
+            ),
+            (
+                "deposed[].dependency_bindings[].kind",
+                document.resources[0].deposed[0]
+                    .dependency_bindings
+                    .kind(&dependency)
+                    == Some(crate::resource::StateDependencyKind::NotRecorded),
             ),
         ];
         for (addition, not_recorded) in v23_additions {
@@ -1020,6 +1052,59 @@ mod tests {
         assert_eq!(
             serde_json::to_value(&reloaded.resources[1].current).unwrap(),
             reencoded["resources"][1]["current"]
+        );
+    }
+
+    #[test]
+    fn v23_main_without_dependency_kinds_preserves_issued_names() {
+        // Captured from main 8e374c8d7 using the mock provider, including a
+        // create paused with CARINA_MOCK_CREATE_MODE=pending.
+        let fixture = include_bytes!("../tests/fixtures/state_document/v23_main_8e374c8d7.json");
+        let original: serde_json::Value = serde_json::from_slice(fixture).unwrap();
+        let document = decode_state_document(fixture).expect("earlier v23 writers remain readable");
+        let mut dependency_count = 0;
+        for row in &document.resources {
+            for dependency in row.dependency_bindings.iter() {
+                assert_eq!(
+                    row.dependency_bindings.kind(dependency),
+                    Some(crate::resource::StateDependencyKind::NotRecorded)
+                );
+                dependency_count += 1;
+            }
+            let encoded = serde_json::to_value(&row.dependency_bindings).unwrap();
+            assert!(
+                encoded
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|entry| entry["kind"] == "NotRecorded")
+            );
+        }
+        assert_eq!(
+            dependency_count, 3,
+            "fixture must exercise kind-less entries"
+        );
+        let pending_row = document
+            .resources
+            .iter()
+            .find(|row| row.identity().as_str() == "pending")
+            .unwrap();
+        let original_row = original["resources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["identity"] == "pending")
+            .unwrap();
+        let CurrentInstance::CreateInFlight { pending } = pending_row.current() else {
+            panic!("fixture must contain an in-flight create");
+        };
+        assert_eq!(
+            serde_json::to_value(pending.issued_names()).unwrap(),
+            original_row["current"]["envelope"]["issued_names"]
+        );
+        assert_eq!(
+            serde_json::to_value(pending_row.current()).unwrap(),
+            original_row["current"]
         );
     }
 

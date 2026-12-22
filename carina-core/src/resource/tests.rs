@@ -1258,10 +1258,19 @@ fn directives_depends_on_round_trips_serde() {
         depends_on: crate::test_support::persisted([
             ResolvedResourceId::with_provider_identity("mock", "test.Role", "role", None),
             ResolvedResourceId::with_provider_identity("mock", "test.Key", "key", None),
-        ]),
+        ])
+        .to_persisted(),
         ..Default::default()
     };
     let json = serde_json::to_string(&d).unwrap();
+    let encoded: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(
+        encoded["depends_on"],
+        serde_json::json!([
+            {"provider": "mock", "resource_type": "test.Key", "identity": "key"},
+            {"provider": "mock", "resource_type": "test.Role", "identity": "role"}
+        ])
+    );
     let back: PersistedDirectives = serde_json::from_str(&json).unwrap();
     assert_eq!(back.depends_on, d.depends_on);
 }

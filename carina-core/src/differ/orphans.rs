@@ -7,8 +7,7 @@ use indexmap::IndexMap;
 use super::Orphan;
 use crate::effect::MoveAuthority;
 use crate::resource::{
-    Current, PersistedDestroyDependencies, ResolvedResourceId, ResourceId, SnapshotState,
-    SnapshotValue,
+    Current, ResolvedResourceId, ResourceId, SnapshotState, SnapshotValue, StateDestroyDependencies,
 };
 
 /// Orphans in deletion order: dependents before dependencies, with full
@@ -150,7 +149,11 @@ impl Orphans {
         self.order.get_or_init(|| {
             CanonicalOrphanRows::new(self.by_id.iter().map(|(id, orphan)| {
                 let mut dependencies = orphan.destroy_dependencies().clone();
-                dependencies.extend_projected(&orphan.directives().depends_on);
+                dependencies.extend_projected(
+                    &crate::resource::StateDestroyDependencies::without_recorded_kinds(
+                        orphan.directives().depends_on.clone(),
+                    ),
+                );
                 (id.clone(), dependencies, ())
             }))
         })
@@ -189,7 +192,7 @@ impl<T> Default for CanonicalOrphanRows<T> {
 
 impl<T> CanonicalOrphanRows<T> {
     pub fn new(
-        entries: impl IntoIterator<Item = (ResolvedResourceId, PersistedDestroyDependencies, T)>,
+        entries: impl IntoIterator<Item = (ResolvedResourceId, StateDestroyDependencies, T)>,
     ) -> Self {
         let mut by_id = IndexMap::new();
         let mut dependencies = IndexMap::new();

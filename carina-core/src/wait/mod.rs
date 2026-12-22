@@ -15,7 +15,9 @@ use crate::parser::UntilPredicateAst;
 use crate::resolved_graph::WaitSchedulerId;
 #[cfg(any(test, feature = "test-utils"))]
 use crate::resource::ResolvedResource;
-use crate::resource::{ResolvedDependencies, ResolvedResourceId};
+use crate::resource::{
+    AbsoluteBindingAddress, ResolvedDependencies, ResolvedResourceId, StateDestroyDependencies,
+};
 
 /// A managed resource that can be polled by an [`crate::effect::Effect::Wait`].
 ///
@@ -66,6 +68,9 @@ impl ManagedWaitTarget {
 #[derive(Debug, Clone)]
 pub struct ResolvedWaitBinding {
     pub id: WaitSchedulerId,
+    pub binding: AbsoluteBindingAddress,
+    /// Managed rows reached by this wait in the resolved graph.
+    pub destroy_dependencies: StateDestroyDependencies,
     pub target_id: ManagedWaitTarget,
     pub until_raw: String,
     pub until_predicate: UntilPredicateAst<crate::resource::AbsoluteBindingAddress>,

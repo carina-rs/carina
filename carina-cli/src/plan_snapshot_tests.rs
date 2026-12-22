@@ -3166,8 +3166,8 @@ fn snapshot_deferred_for_with_dependent_wait() {
                         explicit,
                     )
                     .with_saved_destroy_dependencies(
-                        resource.persisted_value_destroy_dependencies().clone(),
-                        resource.persisted_explicit_destroy_dependencies().clone(),
+                        resource.persisted_value_destroy_dependencies(),
+                        resource.persisted_explicit_destroy_dependencies(),
                     ),
                 )
             }

@@ -324,7 +324,7 @@ fn anonymous_create_only_replacement_rekeys_state_to_the_new_identity() {
     let initial_row = changed.anonymous_compute_instance();
     let initial_identity = initial_row.identity().as_str().to_string();
     assert_eq!(
-        initial_row.dependency_bindings,
+        initial_row.dependency_bindings.to_persisted(),
         PersistedDestroyDependencies::decode_persisted(
             [changed.cluster_dependency()].into_iter().collect()
         )
@@ -342,7 +342,7 @@ fn anonymous_create_only_replacement_rekeys_state_to_the_new_identity() {
         "state refresh must preserve the persisted anonymous address"
     );
     assert_eq!(
-        refreshed_row.dependency_bindings,
+        refreshed_row.dependency_bindings.to_persisted(),
         PersistedDestroyDependencies::decode_persisted(
             [changed.cluster_dependency()].into_iter().collect()
         )
@@ -377,7 +377,7 @@ fn anonymous_create_only_replacement_rekeys_state_to_the_new_identity() {
     let replaced_row = changed.anonymous_compute_instance();
     let replaced_identity = replaced_row.identity().as_str().to_string();
     assert_eq!(
-        replaced_row.dependency_bindings,
+        replaced_row.dependency_bindings.to_persisted(),
         PersistedDestroyDependencies::decode_persisted(
             [changed.cluster_dependency()].into_iter().collect()
         )
@@ -401,7 +401,7 @@ fn anonymous_create_only_replacement_rekeys_state_to_the_new_identity() {
     let fresh_row = fresh.anonymous_compute_instance();
     let fresh_identity = fresh_row.identity().as_str().to_string();
     assert_eq!(
-        fresh_row.dependency_bindings,
+        fresh_row.dependency_bindings.to_persisted(),
         PersistedDestroyDependencies::decode_persisted(
             [fresh.cluster_dependency()].into_iter().collect()
         )

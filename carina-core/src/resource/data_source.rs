@@ -16,10 +16,10 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     AbsoluteBindingAddress, BindingAddress, DependencyRoute, Directives, ModuleSource,
-    NoPlaceholder, ParserPlaceholder, PersistedDestroyDependencies, ProviderModuleSource,
-    RelativeBindingName, ResolvedDependencies, ResolvedDependencyReads, ResolvedResourceId,
-    ResourceId, ResourceIdentity, ResourceIdentityState, SameContent, SavedModuleSource,
-    UnexpandedDependencyFields, Value, ValueKind,
+    NoPlaceholder, ParserPlaceholder, ProviderModuleSource, RelativeBindingName,
+    ResolvedDependencies, ResolvedDependencyReads, ResolvedResourceId, ResourceId,
+    ResourceIdentity, ResourceIdentityState, SameContent, SavedModuleSource,
+    StateDestroyDependencies, UnexpandedDependencyFields, Value, ValueKind,
 };
 
 /// A read-only resource (data source).
@@ -705,8 +705,8 @@ impl<S, P: ValueKind> ResolvedDataSource<S, P> {
         attributes: IndexMap<String, Value<P>>,
         directives: Directives<AbsoluteBindingAddress, P>,
         binding: Option<AbsoluteBindingAddress>,
-        value_dependencies: PersistedDestroyDependencies,
-        explicit_dependencies: PersistedDestroyDependencies,
+        value_dependencies: StateDestroyDependencies,
+        explicit_dependencies: StateDestroyDependencies,
     ) -> Self {
         let value_dependencies = value_dependencies.to_resolved_dependencies();
         let mut value_dependency_reads = ResolvedDependencyReads::default();

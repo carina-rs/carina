@@ -1564,7 +1564,8 @@ mod tests {
                     "test.Widget",
                     carina_core::resource::ResourceIdentity::try_from((*value).to_owned()).unwrap(),
                 )
-            })),
+            }))
+            .into(),
             explicit_dependencies: Default::default(),
             blocked_by_updates: Default::default(),
         }

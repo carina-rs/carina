@@ -171,6 +171,7 @@ provider mock {}
                 .into_iter()
                 .collect(),
             )
+            .map(carina_core::resource::StateDestroyDependencies::without_recorded_kinds)
             .unwrap();
         state
             .upsert_resource(validation)
@@ -196,6 +197,7 @@ provider mock {}
                 .into_iter()
                 .collect(),
             )
+            .map(carina_core::resource::StateDestroyDependencies::without_recorded_kinds)
             .unwrap();
         state
             .upsert_resource(consumer)
@@ -387,7 +389,9 @@ fn deferred_replace_consumer_ordering_plan_file(project: &Path, state: &StateFil
                         .into_iter()
                         .collect(),
                     )
-                    .unwrap(),
+                    .map(carina_core::resource::StateDestroyDependencies::without_recorded_kinds)
+                    .unwrap()
+                    .into(),
                 explicit_dependencies: Default::default(),
                 blocked_by_updates: std::iter::once(
                     carina_core::resource::ResolvedResourceId::new(consumer.id.clone()),

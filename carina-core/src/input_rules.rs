@@ -866,10 +866,7 @@ impl<S> FinalizedPlan<S> {
         let admitted = match self.plan.clone().admit(schemas) {
             Ok(plan) => plan,
             Err(error) => {
-                let error = error.into_plan_error();
-                if !self.plan.errors().contains(&error) {
-                    self.plan.add_error(error);
-                }
+                self.plan.add_replacement_errors(error);
                 return Err(InputAdmissionFailure {
                     plan: Box::new(self.plan),
                 });

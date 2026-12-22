@@ -19,7 +19,18 @@
         "started_at": "2026-12-20T00:00:00Z"
       },
       "prefixes": { "name": "a-" },
-      "binding": "r"
+      "binding": "r",
+      "dependency_bindings": [
+        { "provider": "mock", "resource_type": "test.resource", "identity": "dependency" }
+      ],
+      "deposed": [{
+        "key": "old-r",
+        "identifier": "old-r-id",
+        "attributes": {},
+        "dependency_bindings": [
+          { "provider": "mock", "resource_type": "test.resource", "identity": "dependency" }
+        ]
+      }]
     },
     {
       "resource_type": "test.resource",

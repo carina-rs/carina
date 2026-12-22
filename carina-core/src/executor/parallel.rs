@@ -471,6 +471,7 @@ pub(super) async fn execute_effects_sequential<
     let SchedulerDeps {
         mut deps_of,
         unresolved: scheduler_dependency_errors,
+        preparation,
     } = scheduler::build_scheduler_deps(
         &admitted,
         resource_origins.keys(),
@@ -478,7 +479,7 @@ pub(super) async fn execute_effects_sequential<
     );
 
     let mut preparation_nodes = PreparationNodes::install(&mut effects, &input_checks);
-    preparation_nodes.dependencies(&effects, &mut deps_of);
+    preparation_nodes.dependencies(&preparation, &mut deps_of);
 
     // Build effect index -> binding name mapping for resolving dependency names
     let mut idx_to_binding: HashMap<usize, String> = effects

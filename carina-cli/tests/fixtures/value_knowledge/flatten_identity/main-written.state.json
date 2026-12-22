@@ -1,5 +1,5 @@
 {
-  "version": 22,
+  "version": 23,
   "exports_version": 1,
   "serial": 2,
   "lineage": "a5b15bf9-01cb-47b7-a818-de1d1c96ee8a",
@@ -85,7 +85,8 @@
         {
           "provider": "mock",
           "resource_type": "test.resource",
-          "identity": "producer"
+          "identity": "producer",
+          "kind": "Value"
         }
       ]
     }

@@ -100,6 +100,7 @@ let distribution = mock.test.resource {{
                 .into_iter()
                 .collect(),
             )
+            .map(carina_core::resource::StateDestroyDependencies::without_recorded_kinds)
             .unwrap();
         state
             .upsert_resource(distribution)

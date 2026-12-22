@@ -4,6 +4,155 @@ use carina_core::explicit::{ExplicitFields, PendingRemovals};
 use carina_core::test_utils::prepared_write;
 mod create_writeback_fixtures;
 mod provider_text_secret_redaction;
+fn wait_dependency_document(version: u32) -> serde_json::Value {
+    let address = serde_json::json!({
+        "provider": "mock", "resource_type": "test.resource", "identity": "v"
+    });
+    let mut dependency = address.clone();
+    if version == 23 {
+        dependency["kind"] = serde_json::json!("OrderOnlyThroughWait");
+    }
+    serde_json::json!({
+        "version": version, "exports_version": 1, "serial": 1,
+        "lineage": "wait-dependency-kinds", "carina_version": "test", "exports": {},
+        "resources": [{
+            "provider": "mock", "resource_type": "test.resource", "identity": "e",
+            "current": {"kind": "applied", "identifier": "e-id", "attributes": {}, "nested_write_only": {}},
+            "dependency_bindings": [dependency.clone()],
+            "directives": {"depends_on": [address]},
+            "deposed": [{"key": "old", "identifier": "old-e", "attributes": {}, "dependency_bindings": [dependency]}]
+        }]
+    })
+}
+
+#[test]
+fn wait_dependency_state_v23_round_trip_records_kinds_only_for_value_bindings() {
+    let document = wait_dependency_document(23);
+    let state = load_state(&document.to_string()).unwrap();
+    let encoded = serde_json::to_value(&state).unwrap();
+    assert_eq!(encoded["version"], 23);
+    for dependencies in [
+        &encoded["resources"][0]["dependency_bindings"],
+        &encoded["resources"][0]["deposed"][0]["dependency_bindings"],
+    ] {
+        assert_eq!(dependencies[0]["kind"], "OrderOnlyThroughWait");
+    }
+    assert_eq!(
+        encoded["resources"][0]["directives"]["depends_on"],
+        serde_json::json!([{
+            "provider": "mock", "resource_type": "test.resource", "identity": "v"
+        }])
+    );
+    assert_eq!(
+        serde_json::to_value(load_state(&encoded.to_string()).unwrap()).unwrap(),
+        encoded
+    );
+    for path in ["current", "deposed"] {
+        let mut earlier_v23 = document.clone();
+        let dependencies = match path {
+            "current" => &mut earlier_v23["resources"][0]["dependency_bindings"],
+            "deposed" => &mut earlier_v23["resources"][0]["deposed"][0]["dependency_bindings"],
+            _ => unreachable!(),
+        };
+        dependencies[0].as_object_mut().unwrap().remove("kind");
+        let state = load_state(&earlier_v23.to_string()).unwrap();
+        let encoded = serde_json::to_value(&state).unwrap();
+        let dependency = match path {
+            "current" => &encoded["resources"][0]["dependency_bindings"][0],
+            "deposed" => &encoded["resources"][0]["deposed"][0]["dependency_bindings"][0],
+            _ => unreachable!(),
+        };
+        assert_eq!(dependency["kind"], "NotRecorded", "v23 {path}: {encoded:#}");
+
+        for kind in [serde_json::json!("UnknownKind"), serde_json::Value::Null] {
+            let mut invalid = document.clone();
+            match path {
+                "current" => invalid["resources"][0]["dependency_bindings"][0]["kind"] = kind,
+                "deposed" => {
+                    invalid["resources"][0]["deposed"][0]["dependency_bindings"][0]["kind"] = kind
+                }
+                _ => unreachable!(),
+            }
+            assert!(
+                load_state(&invalid.to_string()).is_err(),
+                "v23 {path}: {invalid:#}"
+            );
+        }
+    }
+}
+
+#[test]
+fn wait_dependency_state_v22_decodes_not_recorded_kinds_and_plain_directives() {
+    let document = wait_dependency_document(22);
+    let state = load_state(&document.to_string()).unwrap();
+    let encoded = serde_json::to_value(&state).unwrap();
+    assert_eq!(encoded["version"], 23);
+    for dependencies in [
+        &encoded["resources"][0]["dependency_bindings"],
+        &encoded["resources"][0]["deposed"][0]["dependency_bindings"],
+    ] {
+        assert_eq!(dependencies[0]["kind"], "NotRecorded");
+    }
+    assert_eq!(
+        encoded["resources"][0]["directives"]["depends_on"],
+        document["resources"][0]["directives"]["depends_on"]
+    );
+}
+
+#[test]
+fn wait_dependency_state_v22_overwrites_stray_current_and_deposed_kinds() {
+    let mut document = wait_dependency_document(22);
+    document["resources"][0]["dependency_bindings"][0]["kind"] =
+        serde_json::json!("OrderOnlyThroughWait");
+    document["resources"][0]["deposed"][0]["dependency_bindings"][0]["kind"] =
+        serde_json::json!("OrderOnlyThroughWait");
+
+    let state = load_state(&document.to_string()).unwrap();
+    let dependency = ResolvedResourceId::with_provider_identity("mock", "test.resource", "v", None);
+    let row = &state.resources()[0];
+    for dependencies in [
+        &row.dependency_bindings,
+        &row.deposed[0].dependency_bindings,
+    ] {
+        assert_eq!(
+            dependencies.kind(&dependency),
+            Some(carina_core::resource::StateDependencyKind::NotRecorded)
+        );
+    }
+}
+
+#[test]
+fn wait_dependency_state_v22_overwrites_bogus_deposed_kind_before_decoding() {
+    let mut document = wait_dependency_document(22);
+    document["resources"][0]["deposed"][0]["dependency_bindings"][0]["kind"] =
+        serde_json::json!("Bogus");
+
+    let state = load_state(&document.to_string()).unwrap();
+    let dependency = ResolvedResourceId::with_provider_identity("mock", "test.resource", "v", None);
+    assert_eq!(
+        state.resources()[0].deposed[0]
+            .dependency_bindings
+            .kind(&dependency),
+        Some(carina_core::resource::StateDependencyKind::NotRecorded)
+    );
+}
+
+#[test]
+fn wait_dependency_state_v21_decodes_dependency_entries_as_not_recorded() {
+    let document = wait_dependency_document(21);
+    let state = load_state(&document.to_string()).unwrap();
+    let dependency = ResolvedResourceId::with_provider_identity("mock", "test.resource", "v", None);
+    let row = &state.resources()[0];
+    for dependencies in [
+        &row.dependency_bindings,
+        &row.deposed[0].dependency_bindings,
+    ] {
+        assert_eq!(
+            dependencies.kind(&dependency),
+            Some(carina_core::resource::StateDependencyKind::NotRecorded)
+        );
+    }
+}
 use create_writeback_fixtures::{
     create_attempt_for_test, create_fixture_provider, create_request_for_test,
     dispatched_create_failure_for_test, ready_for_test, resumed_create_observation_for_test,
@@ -251,7 +400,7 @@ fn destroy_keeps_an_undeleted_identifierless_orphan_as_an_ordering_target() {
     let mut target =
         ResourceState::try_applied("test.Bucket", "target", "mock", "target-id").unwrap();
     target.dependency_bindings =
-        PersistedDestroyDependencies::from_test_dependencies([kept_id.clone()]);
+        StateDestroyDependencies::from_test_dependencies([kept_id.clone()]);
     let kept = ResourceState::from_provider_state(
         "test.Bucket",
         "kept",
@@ -742,7 +891,7 @@ fn create_outcome_unknown_row_round_trips_without_identifier_or_token() {
     );
     assert_eq!(row.deposed.len(), 1);
 
-    let encoded = serde_json::to_value(&state).expect("current state must serialize");
+    let encoded = serde_json::to_value(&state).expect("v23 state must serialize");
     assert_eq!(encoded["version"], serde_json::json!(23));
     assert_eq!(
         encoded["resources"][0]["current"],
@@ -920,7 +1069,7 @@ fn outcome_unknown_forget_keeps_deposed_generations_in_a_shell() {
                     "provider_instance": "old-route",
                     "attributes": {},
                     "dependency_bindings": [{
-                        "provider": "mock", "resource_type": "test.Network", "identity": "network"
+                        "provider": "mock", "resource_type": "test.Network", "identity": "network", "kind": "NotRecorded"
                     }]
                 }]
             },
@@ -1263,7 +1412,7 @@ fn absolute_binding(name: &str) -> AbsoluteBindingAddress {
     absolute_binding_address_for_test(name)
 }
 
-fn absolute_bindings<const N: usize>(names: [&str; N]) -> PersistedDestroyDependencies {
+fn absolute_bindings<const N: usize>(names: [&str; N]) -> StateDestroyDependencies {
     fixture_persisted_dependencies(names)
 }
 
@@ -1483,6 +1632,15 @@ fn v21_nested_whole_values_convert_to_leaf_and_resource_rooted_pending_removals(
 
 #[test]
 fn v22_authored_fields_and_pending_removals_round_trip_independently() {
+    assert_authored_fields_round_trip(22);
+}
+
+#[test]
+fn v23_authored_fields_and_pending_removals_round_trip_independently() {
+    assert_authored_fields_round_trip(23);
+}
+
+fn assert_authored_fields_round_trip(input_version: u32) {
     let mut state = StateFile::new();
     let mut row = ResourceState::new("listener.Listener", "listener", "mock");
     row.set_stored_explicit(stored_authoring_fixture(
@@ -1509,7 +1667,9 @@ fn v22_authored_fields_and_pending_removals_round_trip_independently() {
         encoded["resources"][0]["pending_removals"],
         serde_json::json!([["rules", "description"]])
     );
-    let reloaded = load_state(&encoded.to_string()).unwrap();
+    let mut input = encoded.clone();
+    input["version"] = serde_json::json!(input_version);
+    let reloaded = load_state(&input.to_string()).unwrap();
     assert_eq!(
         reloaded.resources()[0]
             .stored_explicit
@@ -2098,7 +2258,7 @@ fn remove_resource_clears_current_instance_and_keeps_deposed_generations() {
     assert!(!retained.protected);
     let expected_directives = PersistedDirectives::from_resolved(
         &carina_core::resource::Directives::default().with_provider_instance("west"),
-        PersistedDestroyDependencies::default(),
+        Default::default(),
     );
     assert_eq!(retained.directives, expected_directives);
     assert_eq!(
@@ -2402,7 +2562,7 @@ fn test_resource_state_serialization_with_binding_and_deps() {
         "name_overrides": {},
         "desired_keys": [],
         "binding": "my_bucket",
-        "dependency_bindings": [{"provider":"mock","resource_type":"test.Dependency","identity":"vpc"},{"provider":"mock","resource_type":"test.Dependency","identity":"subnet"}]
+        "dependency_bindings": [{"provider":"mock","resource_type":"test.Dependency","identity":"vpc","kind":"NotRecorded"},{"provider":"mock","resource_type":"test.Dependency","identity":"subnet","kind":"NotRecorded"}]
     }"#;
 
     let deserialized: ResourceState = serde_json::from_str(json).unwrap();
@@ -5343,7 +5503,7 @@ fn test_from_provider_state_stores_binding_and_dependencies() {
             Default::default(),
         )
         .with_saved_destroy_dependencies(
-            fixture_persisted_dependencies(["my_vpc"]),
+            fixture_persisted_dependencies(["my_vpc"]).to_persisted(),
             Default::default(),
         ),
         &provider_state,
@@ -5390,7 +5550,7 @@ fn test_build_orphans_pairs_provider_state_with_typed_host_metadata() {
     rs.binding = Some(absolute_binding("my_subnet"));
     rs.dependency_bindings = absolute_bindings(["my_vpc"]);
     rs.directives.set_prevent_destroy(true);
-    rs.directives.depends_on = fixture_persisted_dependencies(["security_group"]);
+    rs.directives.depends_on = fixture_persisted_dependencies(["security_group"]).to_persisted();
     state
         .upsert_resource(rs)
         .expect("test state setup must be valid");
@@ -5429,10 +5589,10 @@ fn test_build_orphans_pairs_provider_state_with_typed_host_metadata() {
     assert!(orphan.directives().explicitly_prevents_destroy());
     assert_eq!(
         orphan.directives().depends_on,
-        fixture_persisted_dependencies(["security_group"])
+        fixture_persisted_dependencies(["security_group"]).to_persisted()
     );
     assert_eq!(
-        orphan_state.dependency_bindings,
+        *orphan_state.dependency_bindings,
         absolute_bindings(["my_vpc"])
     );
 
@@ -5461,10 +5621,10 @@ fn test_build_orphans_pairs_provider_state_with_typed_host_metadata() {
     assert!(refreshed.directives().explicitly_prevents_destroy());
     assert_eq!(
         refreshed.directives().depends_on,
-        fixture_persisted_dependencies(["security_group"])
+        fixture_persisted_dependencies(["security_group"]).to_persisted()
     );
     assert_eq!(
-        refreshed_state.dependency_bindings,
+        *refreshed_state.dependency_bindings,
         absolute_bindings(["my_vpc"])
     );
     assert!(refreshed_state.attributes.contains_key("cidr_block"));
@@ -5807,7 +5967,7 @@ fn current_deposed_entries_round_trip() {
     use super::load_state;
 
     let json = r#"{
-    "version": 22,
+    "version": 23,
     "serial": 7,
     "lineage": "test-lineage",
     "carina_version": "0.4.0",
@@ -5828,7 +5988,8 @@ fn current_deposed_entries_round_trip() {
                         {
                             "provider": "awscc",
                             "resource_type": "ec2.InternetGateway",
-                            "identity": "igw"
+                            "identity": "igw",
+                            "kind": "NotRecorded"
                         }
                     ]
                 }
@@ -5880,6 +6041,15 @@ fn current_deposed_entries_round_trip() {
 
 #[test]
 fn v22_state_round_trips_enum_and_dollar_keys_in_current_and_deposed_attributes() {
+    assert_enum_and_dollar_keys_round_trip(22);
+}
+
+#[test]
+fn v23_state_round_trips_enum_and_dollar_keys_in_current_and_deposed_attributes() {
+    assert_enum_and_dollar_keys_round_trip(23);
+}
+
+fn assert_enum_and_dollar_keys_round_trip(input_version: u32) {
     use carina_core::resource::EnumValueResolver;
     use carina_core::schema::{CompiledAttributeType as AttributeType, TypeIdentity};
 
@@ -5932,7 +6102,7 @@ fn v22_state_round_trips_enum_and_dollar_keys_in_current_and_deposed_attributes(
         )])),
     )])));
     let json = serde_json::json!({
-        "version": 22,
+        "version": input_version,
         "exports_version": PublishedExports::CURRENT_VERSION,
         "serial": 1,
         "lineage": "enum-and-dollar-key-round-trip",
@@ -5957,8 +6127,8 @@ fn v22_state_round_trips_enum_and_dollar_keys_in_current_and_deposed_attributes(
         "exports": {}
     });
 
-    let state = load_state(&json.to_string()).expect("v22 attribute trees load");
-    let serialized = serde_json::to_value(&state).expect("v22 state serializes as v23");
+    let state = load_state(&json.to_string()).expect("readable attribute trees load");
+    let serialized = serde_json::to_value(&state).expect("v23 state serializes");
     assert_eq!(serialized["version"], 23);
     assert_eq!(
         serialized["resources"][0]["current"]["attributes"]["tree"],
@@ -5990,7 +6160,7 @@ fn load_state_retains_identifier_none_rows_for_typed_classification() {
     use super::load_state;
 
     let json = r#"{
-    "version": 22,
+    "version": 23,
     "serial": 7,
     "lineage": "test-lineage",
     "carina_version": "0.4.0",
@@ -6276,6 +6446,15 @@ fn load_state_accepts_resource_identities_differing_on_each_axis() {
 
 #[test]
 fn v22_state_rejects_destroy_dependencies_that_are_not_managed_rows() {
+    assert_non_managed_dependencies_rejected(22);
+}
+
+#[test]
+fn v23_state_rejects_destroy_dependencies_that_are_not_managed_rows() {
+    assert_non_managed_dependencies_rejected(23);
+}
+
+fn assert_non_managed_dependencies_rejected(input_version: u32) {
     let invalid_dependencies = [
         (
             "synthetic wait",
@@ -6289,11 +6468,16 @@ fn v22_state_rejects_destroy_dependencies_that_are_not_managed_rows() {
 
     for (kind, dependency) in invalid_dependencies {
         let mut consumer = persisted_resource("mock", "test.Consumer", "consumer");
-        consumer["dependency_bindings"] =
-            serde_json::json!([serde_json::to_value(&dependency).expect("encode dependency")]);
-        let json = state_json_with_resources(vec![consumer]);
+        let mut dependency = serde_json::to_value(&dependency).expect("encode dependency");
+        if input_version == 23 {
+            dependency["kind"] = serde_json::json!("Value");
+        }
+        consumer["dependency_bindings"] = serde_json::json!([dependency]);
+        let mut json: serde_json::Value =
+            serde_json::from_str(&state_json_with_resources(vec![consumer])).unwrap();
+        json["version"] = serde_json::json!(input_version);
 
-        let message = invalid_state_message(load_state(&json));
+        let message = invalid_state_message(load_state(&json.to_string()));
         assert!(
             message.contains("dependency_bindings") && message.contains("not a managed state row"),
             "{kind} dependency must be rejected with row context: {message}",
@@ -6775,7 +6959,7 @@ fn typed_data_source_cleanup_removes_historical_null_identifier_row() {
     use super::load_state;
 
     let json = r#"{
-    "version": 22,
+    "version": 23,
     "serial": 14,
     "lineage": "test-lineage",
     "carina_version": "0.4.0",
@@ -6834,7 +7018,7 @@ fn typed_data_source_cleanup_preserves_managed_row_with_identifier() {
     use super::load_state;
 
     let json = r#"{
-    "version": 22,
+    "version": 23,
     "serial": 14,
     "lineage": "test-lineage",
     "carina_version": "0.4.0",
@@ -9416,7 +9600,7 @@ fn deposed_encoders_keep_opaque_previous_hash_above_masked_subtree() {
         "old-id".into(),
         None,
         previous_json,
-        PersistedDestroyDependencies::default(),
+        StateDestroyDependencies::default(),
     );
     for result in [
         deposed.refreshed_attributes_for_resource_and_schema(&resource, None, &attributes),
@@ -11360,8 +11544,8 @@ fn load_state_canonicalizes_map_key_addresses() {
         persisted_resource("awscc", "sso.Assignment", "_accounts[\"registry_prod\"]");
     assignment["binding"] = serde_json::json!("_accounts[\"registry_prod\"]");
     assignment["dependency_bindings"] = serde_json::json!([
-        {"provider":"mock","resource_type":"test.Dependency","identity":"other[\"a\"]"},
-        {"provider":"mock","resource_type":"test.Dependency","identity":"_envs[\"prod-east\"]"}
+        {"provider":"mock","resource_type":"test.Dependency","identity":"other[\"a\"]","kind":"Value"},
+        {"provider":"mock","resource_type":"test.Dependency","identity":"_envs[\"prod-east\"]","kind":"Value"}
     ]);
     let state = load_state(&state_json_with_resources(vec![other, env, assignment])).unwrap();
     let row = state
@@ -11526,7 +11710,7 @@ fn conservative_list_authoring_round_trips_and_recovers_on_writeback() {
     use carina_core::differ::Diff;
 
     let json = r#"{
-    "version": 22,
+    "version": 23,
     "serial": 1,
     "lineage": "test-lineage",
     "carina_version": "0.4.0",
@@ -11902,7 +12086,7 @@ fn partial_read_marker_round_trips_through_state_json() {
 #[test]
 fn missing_partial_read_field_defaults_to_none() {
     let json = r#"{
-    "version": 22,
+    "version": 23,
     "serial": 0,
     "lineage": "test-lineage",
     "carina_version": "0.4.0",
@@ -11965,8 +12149,8 @@ fn fixture_dependencies<const N: usize>(identities: [&str; N]) -> ResolvedDepend
 
 fn fixture_persisted_dependencies<const N: usize>(
     identities: [&str; N],
-) -> PersistedDestroyDependencies {
-    PersistedDestroyDependencies::from_test_dependencies(
+) -> StateDestroyDependencies {
+    StateDestroyDependencies::from_test_dependencies(
         identities
             .into_iter()
             .map(|identity| resolved_dependency("mock", "test.Dependency", identity, None)),
@@ -12065,12 +12249,12 @@ async fn current_observation_authority_loads_resolved_dependencies_and_plans_nor
                 "kind": "applied", "identifier": "consumer-id",
                 "attributes": {"payload": persisted.as_json()}, "nested_write_only": {}
             },
-            "dependency_bindings": [{"provider":"mock","resource_type":"test.Resource","identity":"target"}],
+            "dependency_bindings": [{"provider":"mock","resource_type":"test.Resource","identity":"target","kind":"NotRecorded"}],
             "directives": {"depends_on": [{"provider":"mock","resource_type":"test.Resource","identity":"target"}]},
             "deposed": [{
                 "key": "old", "identifier": "old-id",
                 "attributes": {"payload": persisted.as_json()},
-                "dependency_bindings": [{"provider":"mock","resource_type":"test.Resource","identity":"target"}]
+                "dependency_bindings": [{"provider":"mock","resource_type":"test.Resource","identity":"target","kind":"NotRecorded"}]
             }]
         }]
     });
@@ -12650,7 +12834,7 @@ fn current_state_preserves_write_only_partial_and_deposed_fields() {
     assert_eq!(state.resources()[0].deposed.len(), 1);
     assert_eq!(
         state.resources()[0].directives.depends_on,
-        fixture_persisted_dependencies(["upstream"])
+        fixture_persisted_dependencies(["upstream"]).to_persisted()
     );
     let reloaded = load_state(&serde_json::to_string(&state).unwrap()).unwrap();
     assert_eq!(

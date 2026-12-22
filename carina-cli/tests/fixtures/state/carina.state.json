@@ -61,7 +61,8 @@
         {
           "identity": "my-vpc",
           "provider": "awscc",
-          "resource_type": "ec2.Vpc"
+          "resource_type": "ec2.Vpc",
+          "kind": "Value"
         }
       ],
       "directives": {
@@ -110,7 +111,8 @@
         {
           "identity": "my-vpc",
           "provider": "awscc",
-          "resource_type": "ec2.Vpc"
+          "resource_type": "ec2.Vpc",
+          "kind": "Value"
         }
       ],
       "directives": {
@@ -137,5 +139,5 @@
     }
   ],
   "serial": 2,
-  "version": 22
+  "version": 23
 }

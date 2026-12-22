@@ -403,7 +403,7 @@ mod tests {
             "mock-deposed-id".to_string(),
             Some("secondary".to_string()),
             HashMap::from([("name".to_string(), json!("old"))]),
-            carina_core::resource::PersistedDestroyDependencies::from_test_dependencies([
+            carina_core::resource::StateDestroyDependencies::from_test_dependencies([
                 ResolvedResourceId::with_provider_identity(
                     "mock",
                     "test.resource",

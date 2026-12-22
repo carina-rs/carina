@@ -52,7 +52,8 @@
         {
           "identity": "source",
           "provider": "test",
-          "resource_type": "test.Widget"
+          "resource_type": "test.Widget",
+          "kind": "Value"
         }
       ],
       "directives": {
@@ -102,7 +103,8 @@
         {
           "identity": "connector",
           "provider": "test",
-          "resource_type": "test.Widget"
+          "resource_type": "test.Widget",
+          "kind": "Value"
         }
       ],
       "directives": {
@@ -152,7 +154,8 @@
         {
           "identity": "source",
           "provider": "test",
-          "resource_type": "test.Widget"
+          "resource_type": "test.Widget",
+          "kind": "Value"
         }
       ],
       "directives": {
@@ -231,7 +234,8 @@
         {
           "identity": "source",
           "provider": "test",
-          "resource_type": "test.Widget"
+          "resource_type": "test.Widget",
+          "kind": "Value"
         }
       ],
       "directives": {
@@ -270,7 +274,8 @@
         {
           "identity": "obsolete",
           "provider": "test",
-          "resource_type": "test.Widget"
+          "resource_type": "test.Widget",
+          "kind": "Value"
         }
       ],
       "directives": {
@@ -297,5 +302,5 @@
     }
   ],
   "serial": 9,
-  "version": 22
+  "version": 23
 }

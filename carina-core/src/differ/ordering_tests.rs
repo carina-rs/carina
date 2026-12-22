@@ -1,6 +1,7 @@
 use super::*;
 use crate::effect::Effect;
-use crate::resource::{PersistedDestroyDependencies, State};
+use crate::resource::PersistedDestroyDependencies;
+use crate::resource::{State, StateDestroyDependencies};
 
 const EXPECTED: [&str; 6] = ["delta", "gamma", "theta", "zulu", "beta", "alpha"];
 
@@ -28,15 +29,16 @@ fn orphans(guarded: bool) -> Orphans {
                     .map(crate::resource::ResolvedResourceId::new)
                     .collect(),
             )
+            .map(StateDestroyDependencies::without_recorded_kinds)
             .unwrap();
             let mut directives = PersistedDirectives::default();
             directives.set_prevent_destroy(guarded);
             // Exercise both persisted dependency sources in the same chain.
             let mut state: State = State::existing(id(name), HashMap::new()).with_identifier(name);
             if name == "beta" {
-                directives.depends_on = dependencies;
+                directives.depends_on = dependencies.to_persisted();
             } else {
-                state.dependency_bindings = dependencies;
+                state.dependency_bindings = dependencies.into();
             }
             (
                 crate::resource::ResolvedResourceId::new(state.id.clone()),
@@ -112,6 +114,7 @@ fn issue_4491_orphan_order_retains_persisted_dependencies_without_an_applied_sna
                 .into_iter()
                 .collect(),
         )
+        .map(StateDestroyDependencies::without_recorded_kinds)
         .unwrap(),
     );
     orphans.insert(crate::resource::ResolvedResourceId::new(id("zulu")), child);
@@ -143,6 +146,7 @@ fn issue_4491_orphan_cycles_and_missing_dependencies_are_total_and_repeatable() 
                                 .into_iter()
                                 .collect(),
                         )
+                        .map(StateDestroyDependencies::without_recorded_kinds)
                         .unwrap(),
                     );
                 (
@@ -190,6 +194,7 @@ fn issue_4491_orphan_cycle_keeps_acyclic_dependency_after_cycle_members() {
                                 .map(|name| crate::resource::ResolvedResourceId::new(id(name)))
                                 .collect(),
                         )
+                        .map(StateDestroyDependencies::without_recorded_kinds)
                         .unwrap(),
                     );
                 (
@@ -227,6 +232,7 @@ fn issue_4491_orphan_ready_components_break_ties_by_smallest_address() {
                         .into_iter()
                         .collect(),
                 )
+                .map(StateDestroyDependencies::without_recorded_kinds)
                 .unwrap();
                 let state: State = State::existing(id(name), HashMap::new())
                     .with_identifier(name)
@@ -278,6 +284,7 @@ fn issue_4491_orphan_transformed_dependencies_drive_order_and_delete_edges() {
             .into_iter()
             .collect(),
     )
+    .map(StateDestroyDependencies::without_recorded_kinds)
     .unwrap();
     let transformed = child
         .with_dependency_bindings(dependencies.clone())
@@ -289,7 +296,7 @@ fn issue_4491_orphan_transformed_dependencies_drive_order_and_delete_edges() {
     };
     assert!(std::ptr::eq(
         orphan.destroy_dependencies(),
-        &present.state().dependency_bindings
+        &*present.state().dependency_bindings
     ));
     let plan = plan(&orphans);
     assert_eq!(
@@ -306,7 +313,7 @@ fn issue_4491_orphan_transformed_dependencies_drive_order_and_delete_edges() {
     else {
         panic!("delete")
     };
-    assert_eq!(actual, &dependencies);
+    assert_eq!(&**actual, &dependencies);
 }
 
 #[test]
@@ -329,6 +336,7 @@ fn issue_4491_stateless_orphan_dependencies_survive_current_round_trip() {
             .into_iter()
             .collect(),
     )
+    .map(StateDestroyDependencies::without_recorded_kinds)
     .unwrap();
     for mut orphan in [
         Orphan::create_in_flight(pending, None, PersistedDirectives::default()),

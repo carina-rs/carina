@@ -2250,7 +2250,7 @@ mod tests {
             (parent.clone(), Default::default()),
             (
                 child.clone(),
-                carina_core::resource::PersistedDestroyDependencies::from_test_dependencies(
+                carina_core::resource::StateDestroyDependencies::from_test_dependencies(
                     std::iter::once(parent),
                 ),
             ),
@@ -2261,7 +2261,7 @@ mod tests {
                 generation: EffectGeneration::Current,
                 directives: Default::default(),
                 binding: None,
-                dependencies,
+                dependencies: dependencies.into(),
                 explicit_dependencies: Default::default(),
                 blocked_by_updates: Default::default(),
             });
@@ -3403,7 +3403,7 @@ mod tests {
             "vpc-old".to_string(),
             Some("deposed".to_string()),
             HashMap::new(),
-            carina_core::resource::PersistedDestroyDependencies::from_test_dependencies([
+            carina_core::resource::StateDestroyDependencies::from_test_dependencies([
                 ResolvedResourceId::with_provider_identity("awscc", "ec2.Subnet", "subnet", None),
             ]),
         ));
@@ -3439,7 +3439,7 @@ mod tests {
             } if id.as_inner().provider_instance.as_deref() == Some("deposed")
                 && identifier.as_str() == "vpc-old"
                 && key == &deposed_key
-                && dependencies == &crate::test_support::persisted([ResolvedResourceId::with_provider_identity("awscc", "ec2.Subnet", "subnet", None)])
+                && **dependencies == crate::test_support::persisted([ResolvedResourceId::with_provider_identity("awscc", "ec2.Subnet", "subnet", None)])
         ));
     }
 
@@ -3629,7 +3629,7 @@ mod tests {
         let network_id =
             ResolvedResourceId::with_provider_identity("mock", "test.Network", "network", None);
         let mut directives = child.directives().clone();
-        directives.depends_on = crate::test_support::persisted([parent_id.clone()]);
+        directives.depends_on = crate::test_support::persisted([parent_id.clone()]).to_persisted();
         child.update_directives(directives);
         child.dependency_bindings = crate::test_support::persisted([network_id.clone()]);
 
@@ -3668,7 +3668,7 @@ mod tests {
                 dependencies,
                 explicit_dependencies,
                 ..
-            } if dependencies == &crate::test_support::persisted([network_id, parent_id.clone()]) && explicit_dependencies == &std::iter::once(parent_id).collect()
+            } if **dependencies == crate::test_support::persisted([network_id, parent_id.clone()]) && explicit_dependencies == &std::iter::once(parent_id).collect()
         ));
 
         let mut plan = Plan::new();
@@ -3899,7 +3899,7 @@ mod tests {
             "vpc-old".to_string(),
             None,
             HashMap::from([("cidr_block".to_string(), serde_json::json!("10.0.0.0/16"))]),
-            carina_core::resource::PersistedDestroyDependencies::from_test_dependencies([
+            carina_core::resource::StateDestroyDependencies::from_test_dependencies([
                 ResolvedResourceId::with_provider_identity("awscc", "ec2.Vpc", "network", None),
             ]),
         ));
@@ -3908,7 +3908,7 @@ mod tests {
             "vpc-older".to_string(),
             None,
             HashMap::from([("cidr_block".to_string(), serde_json::json!("10.2.0.0/16"))]),
-            carina_core::resource::PersistedDestroyDependencies::from_test_dependencies([
+            carina_core::resource::StateDestroyDependencies::from_test_dependencies([
                 ResolvedResourceId::with_provider_identity("awscc", "ec2.Vpc", "network", None),
             ]),
         ));

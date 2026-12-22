@@ -2659,7 +2659,10 @@ fn orphan_delete_uses_typed_binding_without_state_attribute() {
         binding.as_ref().map(AbsoluteBindingAddress::as_str),
         Some("service")
     );
-    assert_eq!(dependencies, &crate::test_support::persisted([network_id]));
+    assert_eq!(
+        &**dependencies,
+        &crate::test_support::persisted([network_id])
+    );
 }
 
 #[test]
@@ -2910,7 +2913,7 @@ fn orphan_delete_keeps_persisted_explicit_dependencies_without_binding_dependenc
     let x = ResolvedResourceId::with_provider_identity("mock", "example.Dependency", "x", None);
     let directives = PersistedDirectives::from_resolved(
         &Directives::default(),
-        crate::test_support::persisted([x.clone()]),
+        crate::test_support::persisted([x.clone()]).to_persisted(),
     );
     let orphans = Orphans::from(
         [Orphan::from_state(
@@ -2955,7 +2958,10 @@ fn orphan_delete_keeps_persisted_explicit_dependencies_without_binding_dependenc
     else {
         panic!("expected orphan Delete, got {delete:?}");
     };
-    assert_eq!(dependencies, &crate::test_support::persisted([x.clone()]));
+    assert_eq!(
+        &**dependencies,
+        &crate::test_support::persisted([x.clone()])
+    );
     assert_eq!(explicit_dependencies, &std::iter::once(x.clone()).collect(),);
 }
 
@@ -3143,7 +3149,7 @@ fn orphan_delete_waits_for_consumer_update_from_prior_depends_on() {
         consumer_id.clone(),
         PersistedDirectives::from_resolved(
             &Directives::default(),
-            crate::test_support::persisted([resolved_id(&dependency_id)]),
+            crate::test_support::persisted([resolved_id(&dependency_id)]).to_persisted(),
         ),
     )]);
     let orphans = Orphans::from(

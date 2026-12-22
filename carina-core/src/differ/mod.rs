@@ -420,7 +420,7 @@ impl Orphan {
         self.binding.as_ref()
     }
 
-    pub fn destroy_dependencies(&self) -> &crate::resource::PersistedDestroyDependencies {
+    pub fn destroy_dependencies(&self) -> &crate::resource::StateDestroyDependencies {
         match &self.current {
             Current::Absent(state) => &state.state().dependency_bindings,
             Current::Present(present) => &present.state().dependency_bindings,
@@ -437,7 +437,7 @@ impl Orphan {
     /// Refresh dependency bindings from the current persisted row.
     pub fn set_dependency_bindings(
         &mut self,
-        dependencies: crate::resource::PersistedDestroyDependencies,
+        dependencies: crate::resource::StateDestroyDependencies,
     ) {
         self.current.set_dependency_bindings(dependencies);
     }

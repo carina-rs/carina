@@ -1179,7 +1179,9 @@ fn build_plan_from_state(state: &StateFile) -> carina_core::plan::SnapshotPlan {
                 rs.directives().clone().into(),
                 rs.binding.clone(),
                 rs.dependency_bindings.clone(),
-                rs.directives().depends_on.clone(),
+                carina_core::resource::StateDestroyDependencies::without_recorded_kinds(
+                    rs.directives().depends_on.clone(),
+                ),
             ),
         });
     }
@@ -1640,26 +1642,24 @@ pub(crate) async fn run_state_refresh_locked(
         state_file.as_ref(),
     )
     .await?;
-    let saved_dep_bindings: HashMap<
-        ResourceId,
-        carina_core::resource::PersistedDestroyDependencies,
-    > = state_file
-        .as_ref()
-        .map(|sf| {
-            sorted_resources
-                .iter()
-                .filter_map(|r| {
-                    let identity = r.id.identity_str()?;
-                    let rs = sf.find_resource(&r.id.provider, &r.id.resource_type, identity)?;
-                    if rs.dependency_bindings.is_empty() {
-                        None
-                    } else {
-                        Some((r.id.clone(), rs.dependency_bindings.clone()))
-                    }
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+    let saved_dep_bindings: HashMap<ResourceId, carina_core::resource::StateDestroyDependencies> =
+        state_file
+            .as_ref()
+            .map(|sf| {
+                sorted_resources
+                    .iter()
+                    .filter_map(|r| {
+                        let identity = r.id.identity_str()?;
+                        let rs = sf.find_resource(&r.id.provider, &r.id.resource_type, identity)?;
+                        if rs.dependency_bindings.is_empty() {
+                            None
+                        } else {
+                            Some((r.id.clone(), rs.dependency_bindings.clone()))
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
     let addressed_expansion =
         expansion_prelude.preserve_addresses(crate::wiring::PreserveDeferredForExpansionInputs {
             managed_current,
@@ -6060,7 +6060,8 @@ mod tests {
                     "ec2.SecurityGroup",
                     "security_group",
                     None,
-                )]),
+                )])
+                .to_persisted(),
             );
             row = row.with_provider_instance_for_test(directives.provider_instance.clone());
             row.update_directives(directives);
@@ -6167,6 +6168,7 @@ mod tests {
                     "security_group",
                     None
                 )])
+                .to_persisted()
             )
         );
         assert_eq!(

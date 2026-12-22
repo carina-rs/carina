@@ -157,12 +157,14 @@
         {
           "provider": "mock",
           "resource_type": "test.resource",
-          "identity": "direct.seed"
+          "identity": "direct.seed",
+          "kind": "Value"
         },
         {
           "provider": "mock",
           "resource_type": "test.resource",
-          "identity": "root"
+          "identity": "root",
+          "kind": "Value"
         }
       ]
     },
@@ -208,7 +210,8 @@
         {
           "provider": "mock",
           "resource_type": "test.resource",
-          "identity": "direct.consumer"
+          "identity": "direct.consumer",
+          "kind": "Value"
         }
       ]
     },
@@ -331,12 +334,14 @@
         {
           "provider": "mock",
           "resource_type": "test.resource",
-          "identity": "looped[0].seed"
+          "identity": "looped[0].seed",
+          "kind": "Value"
         },
         {
           "provider": "mock",
           "resource_type": "test.resource",
-          "identity": "root"
+          "identity": "root",
+          "kind": "Value"
         }
       ]
     },
@@ -382,7 +387,8 @@
         {
           "provider": "mock",
           "resource_type": "test.resource",
-          "identity": "looped[0].consumer"
+          "identity": "looped[0].consumer",
+          "kind": "Value"
         }
       ]
     },
@@ -421,7 +427,8 @@
         {
           "provider": "mock",
           "resource_type": "test.resource",
-          "identity": "direct.deferred_source"
+          "identity": "direct.deferred_source",
+          "kind": "Value"
         }
       ]
     },
@@ -460,7 +467,8 @@
         {
           "provider": "mock",
           "resource_type": "test.resource",
-          "identity": "looped[0].deferred_source"
+          "identity": "looped[0].deferred_source",
+          "kind": "Value"
         }
       ]
     }

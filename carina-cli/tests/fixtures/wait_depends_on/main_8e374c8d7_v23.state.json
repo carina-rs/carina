@@ -1,0 +1,135 @@
+{
+  "version": 23,
+  "exports_version": 1,
+  "serial": 4,
+  "lineage": "0a223fee-409a-4dd3-b6b6-d495e1d86b68",
+  "carina_version": "0.21.0",
+  "resources": [
+    {
+      "resource_type": "test.resource",
+      "identity": "v",
+      "provider": "mock",
+      "current": {
+        "kind": "applied",
+        "identifier": "29048cb7-4d5a-4fef-86d6-2a72f5e78523",
+        "attributes": {
+          "identifier": "v-id",
+          "name": "v",
+          "replacement_key": "k1"
+        },
+        "nested_write_only": {}
+      },
+      "protected": false,
+      "directives": {
+        "force_delete": false,
+        "create_before_destroy": false,
+        "prevent_destroy": {
+          "kind": "unspecified"
+        }
+      },
+      "prefixes": {},
+      "explicit": {
+        "kind": "struct",
+        "children": {
+          "replacement_key": {
+            "kind": "leaf"
+          },
+          "name": {
+            "kind": "leaf"
+          }
+        }
+      },
+      "binding": "v",
+      "dependency_bindings": []
+    },
+    {
+      "resource_type": "test.resource",
+      "identity": "r",
+      "provider": "mock",
+      "current": {
+        "kind": "applied",
+        "identifier": "5986bb55-e4dc-440e-8f61-6f56fd6adb57",
+        "attributes": {
+          "comment": "ready",
+          "identifier": "r-id",
+          "name": "r"
+        },
+        "nested_write_only": {}
+      },
+      "protected": false,
+      "directives": {
+        "force_delete": false,
+        "create_before_destroy": false,
+        "prevent_destroy": {
+          "kind": "unspecified"
+        }
+      },
+      "prefixes": {},
+      "explicit": {
+        "kind": "struct",
+        "children": {
+          "name": {
+            "kind": "leaf"
+          },
+          "comment": {
+            "kind": "leaf"
+          }
+        }
+      },
+      "binding": "r",
+      "dependency_bindings": []
+    },
+    {
+      "resource_type": "test.resource",
+      "identity": "e",
+      "provider": "mock",
+      "current": {
+        "kind": "applied",
+        "identifier": "70ae2ca3-0a06-4c8d-b3c7-3ada8a94a42a",
+        "attributes": {
+          "comment": "r-id",
+          "identifier": "e-id",
+          "name": "e",
+          "replacement_key": "x1"
+        },
+        "nested_write_only": {}
+      },
+      "protected": false,
+      "directives": {
+        "force_delete": false,
+        "create_before_destroy": false,
+        "prevent_destroy": {
+          "kind": "unspecified"
+        }
+      },
+      "prefixes": {},
+      "explicit": {
+        "kind": "struct",
+        "children": {
+          "comment": {
+            "kind": "leaf"
+          },
+          "replacement_key": {
+            "kind": "leaf"
+          },
+          "name": {
+            "kind": "leaf"
+          }
+        }
+      },
+      "binding": "e",
+      "dependency_bindings": [
+        {
+          "provider": "mock",
+          "resource_type": "test.resource",
+          "identity": "r"
+        },
+        {
+          "provider": "mock",
+          "resource_type": "test.resource",
+          "identity": "v"
+        }
+      ]
+    }
+  ]
+}

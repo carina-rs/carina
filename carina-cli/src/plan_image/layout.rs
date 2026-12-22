@@ -3299,7 +3299,8 @@ mod tests {
                                 .unwrap(),
                         )
                     },
-                )),
+                ))
+                .into(),
                 explicit_dependencies: Default::default(),
                 blocked_by_updates: Default::default(),
             });

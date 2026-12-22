@@ -776,7 +776,11 @@ type each bullet names; read that type's rustdoc for the details.
   The reader seals selected nonempty values; core receives explicit PreReadProviderSecrets
   batches and merges only omitted declared-secret slots. Missing Required defaults
   fail before provider construction; authored env never falls back. Candidate reorder
-  is consent drift. WIT 0.5.0 registers generic secrets only; state is 23.
+  is consent drift. WIT 0.5.0 registers generic secrets only; state is v23 for
+  issued create names (`envelope.issued_names` / `issued_names`) and per-edge
+  dependency kinds. v21/v22 upgrade on read; missing v23 names or kinds decode
+  as not recorded. `directives.depends_on` and saved plans retain addresses only.
+  `carina state refresh` records dependency kinds; a no-op apply writes nothing.
   All providers obtain credentials through this declared route. Guests receive
   only HOME and RUST_LOG from the host environment.
 - **Schema field transport**: `StructField` and `AttributeSchema` cross the

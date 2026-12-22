@@ -161,7 +161,8 @@ fn delete_effect_for_binding(binding: &str) -> Effect {
             "acm.Certificate",
             "cert",
             None,
-        )]),
+        )])
+        .into(),
         explicit_dependencies: Default::default(),
         blocked_by_updates: Default::default(),
     }
