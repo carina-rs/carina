@@ -374,7 +374,6 @@ pub(super) async fn execute_effects_sequential<
     shutdown: &ShutdownToken,
 ) -> (ExecutionResult<S>, bool) {
     let result = ExecutionResult {
-        checkpoint_generation: super::CheckpointGeneration::default(),
         success_count: input.precompleted_success_count,
         failures: super::FailureSink::default(),
         partial_count: 0,
@@ -1253,7 +1252,7 @@ pub(super) async fn execute_effects_sequential<
         }
 
         // Publish completions and newly queued intents together before any
-        // create future can wait on their durable generation.
+        // create future can wait for its own written acknowledgement.
         accumulated.publish_if_dirty(&input.checkpoint_sink);
         if completed_synchronous_dispatch {
             continue;

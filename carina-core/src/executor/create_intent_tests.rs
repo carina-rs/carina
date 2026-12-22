@@ -27,20 +27,98 @@ fn intent_fixture_input<'a>(
     }
 }
 
+struct IntentCheckpoint {
+    snapshot: Arc<ExecutionResult>,
+    written: HashSet<super::super::create_intent::CreateIntentId>,
+}
+
+impl std::ops::Deref for IntentCheckpoint {
+    type Target = ExecutionResult;
+    fn deref(&self) -> &Self::Target {
+        &self.snapshot
+    }
+}
+
 fn intent_checkpoint_channel() -> (
-    CheckpointAcknowledger,
+    CheckpointAcknowledger<crate::resource::ModuleSource>,
     ExecutionCheckpointSink,
-    tokio::sync::mpsc::UnboundedReceiver<Arc<ExecutionResult>>,
+    tokio::sync::mpsc::UnboundedReceiver<IntentCheckpoint>,
 ) {
-    let (acknowledger, durability) = CheckpointAcknowledger::channel();
+    let (acknowledger, intents) = CheckpointAcknowledger::channel();
+    let writer_intents = intents.clone();
     let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
-    let sink = ExecutionCheckpointSink::with_durability(
+    let sink = ExecutionCheckpointSink::with_intents(
         move |snapshot| {
-            let _ = sender.send(snapshot);
+            let (snapshot, written) = writer_intents.prepare(&snapshot);
+            let _ = sender.send(IntentCheckpoint { snapshot, written });
         },
-        durability,
+        intents,
     );
     (acknowledger, sink, receiver)
+}
+
+#[tokio::test]
+async fn create_intent_s1_registration_before_insertion_requires_its_own_written_snapshot() {
+    let resource = make_resource("first", &[]);
+    let permit = crate::test_utils::prepared_write::create_permit(&resource);
+    let plan = checked_fixture_plan(&create_independent_create_plan(["first"]));
+    let scheduled = plan.schedule(&HashMap::new());
+    let Some(crate::replacement::ScheduledBasicEffect::Create { create, .. }) =
+        super::super::scheduler::release_basic_for_test(&scheduled, 0, &HashSet::new())
+    else {
+        panic!("S1: fixture create must be ready");
+    };
+    let written = Arc::new(Mutex::new(Vec::new()));
+    let writes = Arc::clone(&written);
+    let (sink, mut saver) =
+        ExecutionCheckpointSink::channel(move |snapshot: Arc<ExecutionResult>| {
+            writes.lock().unwrap().push(snapshot);
+            futures::future::ready(Ok::<_, std::io::Error>(()))
+        });
+    let (barrier, pending) = sink.create_intent(permit.into_write());
+
+    // Reserve the core-minted identity and register the barrier before inserting
+    // its intent. A write selected before insertion cannot acknowledge it.
+    let shutdown = ShutdownToken::running();
+    let wait = barrier.authorize(create).wait(&shutdown);
+    tokio::pin!(wait);
+    assert!(
+        futures::FutureExt::now_or_never(wait.as_mut()).is_none(),
+        "S1: registration alone must leave the barrier pending"
+    );
+
+    sink.publish_for_test(&ExecutionResult::empty());
+    saver.next().await.unwrap().persist().await.unwrap();
+    assert!(
+        !written.lock().unwrap()[0]
+            .applied_states
+            .contains_key(&resource.id),
+        "S1: the first write must precede intent insertion"
+    );
+    assert!(
+        futures::FutureExt::now_or_never(wait.as_mut()).is_none(),
+        "S1: a write without the intent released the barrier registered before insertion"
+    );
+
+    let (mut accumulated, _) = ExecutionAccumulator::new(ExecutionResult::empty());
+    accumulated.insert_create_intent(pending);
+    accumulated.publish_if_dirty(&sink);
+    assert!(
+        futures::FutureExt::now_or_never(wait.as_mut()).is_none(),
+        "S1: inserting and publishing the intent must still wait for its write"
+    );
+    saver.next().await.unwrap().persist().await.unwrap();
+    assert!(
+        matches!(
+            written.lock().unwrap()[1].applied_states.get(&resource.id),
+            Some(Applied::CreateOutcomeUnknown(_))
+        ),
+        "S1: the covering write must contain the intent"
+    );
+    tokio::time::timeout(Duration::from_secs(3), wait)
+        .await
+        .expect("S1: a write containing the intent must release the barrier within 3 seconds")
+        .expect("S1: the intent's covering write must authorize the create");
 }
 
 #[tokio::test]
@@ -92,16 +170,15 @@ async fn create_intent_unrelated_publish_before_insertion_does_not_release_barri
     let (acknowledger, sink, mut checkpoints) = intent_checkpoint_channel();
     let (barrier, pending) = sink.create_intent(permit.into_write());
 
-    // Even an earlier executor generation cannot acquire an unpublished intent.
+    // An unrelated snapshot cannot acknowledge an unpublished intent.
     sink.publish_for_test(&ExecutionResult::empty());
     let unrelated = checkpoints.try_recv().unwrap();
     assert!(unrelated.applied_states.is_empty());
-    assert!(unrelated.checkpoint_generation() > CheckpointGeneration::default());
 
     let shutdown = ShutdownToken::running();
     let wait = barrier.authorize(create).wait(&shutdown);
     tokio::pin!(wait);
-    acknowledger.durable(unrelated.checkpoint_generation());
+    acknowledger.written(&unrelated.written);
     assert!(
         futures::FutureExt::now_or_never(wait.as_mut()).is_none(),
         "a durable snapshot without the intent released its unpublished barrier"
@@ -121,13 +198,13 @@ async fn create_intent_unrelated_publish_before_insertion_does_not_release_barri
         "a durable snapshot without the intent released its barrier"
     );
 
-    acknowledger.durable(covering.checkpoint_generation());
+    acknowledger.written(&covering.written);
     wait.await
         .expect("the intent's own durable snapshot releases it");
 }
 
 #[tokio::test]
-async fn create_intent_unrelated_publish_after_insertion_does_not_release_barrier() {
+async fn create_intent_import_publication_includes_the_registered_intent() {
     let resource = make_resource("first", &[]);
     let permit = crate::test_utils::prepared_write::create_permit(&resource);
     let plan = checked_fixture_plan(&create_independent_create_plan(["first"]));
@@ -142,30 +219,22 @@ async fn create_intent_unrelated_publish_after_insertion_does_not_release_barrie
     let (sink, mut saver) =
         ExecutionCheckpointSink::channel(move |snapshot: Arc<ExecutionResult>| {
             writes.lock().unwrap().push(snapshot);
-            futures::future::ready(Ok::<_, ()>(()))
+            futures::future::ready(Ok::<_, std::io::Error>(()))
         });
     let unrelated_publisher = sink.result_publisher();
     let (barrier, pending) = sink.create_intent(permit.into_write());
     let (mut accumulated, _) = ExecutionAccumulator::new(ExecutionResult::empty());
     accumulated.insert_create_intent(pending);
     accumulated.publish_if_dirty(&sink);
-    // State-only publications can coalesce the queue, but cannot advance
-    // the executor's generation or its durability watermark.
+    // The writing side adds pending rows even when an import replaces the slot.
     unrelated_publisher.publish(&ExecutionResult::empty());
-    saver.next().await.unwrap().persist().await.unwrap();
-    assert!(written.lock().unwrap()[0].applied_states.is_empty());
     let shutdown = ShutdownToken::running();
     let wait = barrier.authorize(create).wait(&shutdown);
     tokio::pin!(wait);
-    assert!(
-        futures::FutureExt::now_or_never(wait.as_mut()).is_none(),
-        "a durable snapshot without the intent released its barrier after insertion"
-    );
-    accumulated.mark_dirty();
-    accumulated.publish_if_dirty(&sink);
+    assert!(futures::FutureExt::now_or_never(wait.as_mut()).is_none());
     saver.next().await.unwrap().persist().await.unwrap();
     assert!(matches!(
-        written.lock().unwrap()[1].applied_states.get(&resource.id),
+        written.lock().unwrap()[0].applied_states.get(&resource.id),
         Some(Applied::CreateOutcomeUnknown(_))
     ));
     wait.await.expect("covering snapshot releases the barrier");
@@ -183,10 +252,10 @@ async fn create_intent_other_saver_cannot_acknowledge_its_barrier() {
         panic!("fixture create is ready");
     };
     let (sink, mut saver) = ExecutionCheckpointSink::channel(|_: Arc<ExecutionResult>| {
-        futures::future::ready(Ok::<_, ()>(()))
+        futures::future::ready(Ok::<_, std::io::Error>(()))
     });
     let (other, mut other_saver) = ExecutionCheckpointSink::channel(|_: Arc<ExecutionResult>| {
-        futures::future::ready(Ok::<_, ()>(()))
+        futures::future::ready(Ok::<_, std::io::Error>(()))
     });
     let (barrier, pending) = sink.create_intent(permit.into_write());
     let (mut accumulated, _) = ExecutionAccumulator::new(ExecutionResult::empty());
@@ -317,14 +386,14 @@ async fn create_intent_waits_for_a_covering_successful_checkpoint() {
         snapshot.applied_states.values().next(),
         Some(Applied::CreateOutcomeUnknown(_))
     ));
-    acknowledger.durable(CheckpointGeneration::default());
+    acknowledger.written(&HashSet::new());
     tokio::select! {
         biased;
-        _ = &mut execution => panic!("an older durable generation released the create"),
+        _ = &mut execution => panic!("an unrelated written set released the create"),
         _ = tokio::task::yield_now() => {}
     }
     assert!(provider.started_names().is_empty());
-    acknowledger.durable(snapshot.checkpoint_generation());
+    acknowledger.written(&snapshot.written);
     let result = completed_result(execution.await);
     assert_eq!(result.success_count, 1);
     assert_eq!(provider.started_names(), ["first"]);
@@ -352,8 +421,10 @@ async fn create_intent_first_write_failure_fails_all_waiters_despite_later_succe
             break snapshot;
         }
     };
-    acknowledger.failed(snapshot.checkpoint_generation());
-    acknowledger.durable(snapshot.checkpoint_generation());
+    acknowledger.failed(Arc::new(std::io::Error::other(
+        "injected intent write failure",
+    )));
+    acknowledger.written(&snapshot.written);
     let result = completed_result(execution.await);
     assert!(provider.started_names().is_empty());
     assert_eq!(result.failure_count(), 2);
@@ -364,7 +435,25 @@ async fn create_intent_first_write_failure_fails_all_waiters_despite_later_succe
             .all(|applied| matches!(applied, Applied::CreateEnded))
     );
     for failure in result.failures() {
-        assert!(failure.kind().to_string().contains("was not sent"));
+        let rendered = failure.to_string();
+        assert!(rendered.contains("was not sent"));
+        assert_eq!(
+            rendered.matches("injected intent write failure").count(),
+            1,
+            "{rendered}"
+        );
+        let EffectFailureKind::Execution { error } = failure.kind() else {
+            panic!("the apply failure must retain the intent error");
+        };
+        let error = error
+            .as_error()
+            .downcast_ref::<CreateIntentError>()
+            .unwrap();
+        assert!(std::error::Error::source(error).is_some());
+        let CreateIntentError::NotRecorded { source, .. } = error else {
+            panic!("the apply failure must retain the write cause");
+        };
+        assert!(source.as_ref().is::<std::io::Error>());
     }
 }
 
@@ -391,6 +480,103 @@ async fn create_intent_saver_stopping_fails_waiters_without_dispatch() {
     assert_eq!(result.failure_count(), 1);
     assert!(matches!(
         result.applied_states.values().next(),
+        Some(Applied::CreateEnded)
+    ));
+}
+
+#[tokio::test]
+async fn create_intent_written_acknowledgement_survives_saver_drop() {
+    let provider = DelayedCountingProvider::new(Duration::ZERO);
+    let plan = checked_fixture_plan(&create_independent_create_plan(["first"]));
+    let (acknowledger, sink, mut checkpoints) = intent_checkpoint_channel();
+    let observer = MockObserver::new();
+    let execution = execute_plan(
+        &provider,
+        intent_fixture_input(&plan, sink),
+        &observer,
+        uncancelled_shutdown(),
+    );
+    tokio::pin!(execution);
+    let snapshot = tokio::select! {
+        snapshot = checkpoints.recv() => snapshot.unwrap(),
+        _ = &mut execution => panic!("create completed before acknowledgement"),
+    };
+    acknowledger.written(&snapshot.written);
+    drop(acknowledger);
+    let result = completed_result(execution.await);
+    assert_eq!(result.success_count, 1);
+    assert_eq!(result.failure_count(), 0);
+    assert_eq!(provider.started_names(), ["first"]);
+}
+
+#[tokio::test]
+async fn create_intent_stale_written_set_cannot_release_a_new_attempt_at_the_same_address() {
+    let resource = make_resource("first", &[]);
+    let (acknowledger, sink, mut checkpoints) = intent_checkpoint_channel();
+    let first = sink.publish_create_intent_for_test(
+        crate::test_utils::prepared_write::create_permit(&resource),
+    );
+    let old = checkpoints.recv().await.unwrap();
+    acknowledger.failed(Arc::new(std::io::Error::other("injected write failure")));
+    first.await.unwrap_err();
+
+    let next = sink.publish_create_intent_for_test(
+        crate::test_utils::prepared_write::create_permit(&resource),
+    );
+    tokio::pin!(next);
+    let new = checkpoints.recv().await.unwrap();
+    assert!(old.written.is_disjoint(&new.written));
+    acknowledger.written(&old.written);
+    assert!(futures::FutureExt::now_or_never(next.as_mut()).is_none());
+    acknowledger.written(&new.written);
+    next.await
+        .expect("only the new intent's identity releases its create");
+}
+
+#[tokio::test]
+async fn create_intent_released_row_survives_later_import_until_executor_ends_it() {
+    let resource = make_resource("first", &[]);
+    let permit = crate::test_utils::prepared_write::create_permit(&resource);
+    let plan = checked_fixture_plan(&create_independent_create_plan(["first"]));
+    let scheduled = plan.schedule(&HashMap::new());
+    let Some(crate::replacement::ScheduledBasicEffect::Create { create, .. }) =
+        super::super::scheduler::release_basic_for_test(&scheduled, 0, &HashSet::new())
+    else {
+        panic!("fixture create must be ready");
+    };
+    let written = Arc::new(Mutex::new(Vec::new()));
+    let writes = written.clone();
+    let (sink, mut saver) =
+        ExecutionCheckpointSink::channel(move |snapshot: Arc<ExecutionResult>| {
+            writes.lock().unwrap().push(snapshot);
+            futures::future::ready(Ok::<_, std::io::Error>(()))
+        });
+    let publisher = sink.result_publisher();
+    let (barrier, pending) = sink.create_intent(permit.into_write());
+    let (mut accumulated, _) = ExecutionAccumulator::new(ExecutionResult::empty());
+    accumulated.insert_create_intent(pending);
+    accumulated.publish_if_dirty(&sink);
+    saver.next().await.unwrap().persist().await.unwrap();
+    let _receipt = barrier
+        .authorize(create)
+        .wait(&ShutdownToken::running())
+        .await
+        .unwrap();
+    publisher.publish(&ExecutionResult::empty());
+    saver.next().await.unwrap().persist().await.unwrap();
+    assert!(matches!(
+        written.lock().unwrap()[1].applied_states.get(&resource.id),
+        Some(Applied::CreateOutcomeUnknown(_))
+    ));
+
+    // Coalesce away the executor's ended snapshot. The writer must still clear
+    // the intent instead of reintroducing it from either the registry or queue.
+    accumulated.insert_unpublished(resource.id.clone(), Applied::CreateEnded);
+    accumulated.publish_if_dirty(&sink);
+    publisher.publish(&ExecutionResult::empty());
+    saver.next().await.unwrap().persist().await.unwrap();
+    assert!(matches!(
+        written.lock().unwrap()[2].applied_states.get(&resource.id),
         Some(Applied::CreateEnded)
     ));
 }
@@ -474,7 +660,7 @@ async fn create_intent_unknown_outcome_keeps_the_recorded_timestamp_and_names() 
     else {
         panic!("expected intent");
     };
-    acknowledger.durable(snapshot.checkpoint_generation());
+    acknowledger.written(&snapshot.written);
     let result = completed_result(execution.await);
     let Some(Applied::CreateOutcomeUnknown(unknown)) = result.applied_states.values().next() else {
         panic!("expected unknown outcome");

@@ -15,16 +15,11 @@ pub(crate) mod basic;
 mod checkpoint;
 pub use checkpoint::{CheckpointToPersist, ExecutionCheckpointReceiver, ExecutionResultPublisher};
 mod create_intent;
-use create_intent::CheckpointAcknowledger;
-#[cfg(any(test, feature = "test-utils"))]
-#[doc(hidden)]
-pub use create_intent::CheckpointDurability;
-#[cfg(not(any(test, feature = "test-utils")))]
-use create_intent::CheckpointDurability;
 #[cfg(any(test, feature = "test-utils"))]
 #[doc(hidden)]
 pub use create_intent::durable_create_for_test;
-pub use create_intent::{CheckpointGeneration, CreateIntentError, DurableCreate};
+use create_intent::{CheckpointAcknowledger, CreateIntents};
+pub use create_intent::{CreateIntentError, DurableCreate};
 mod deferred_dispatch;
 mod delete;
 mod import;
@@ -994,7 +989,7 @@ pub async fn read_data_source_with_retry_observed(
 /// this synchronous callback. Implementations must hand the snapshot to a
 /// background consumer and must not perform state I/O in the callback.
 ///
-/// An external publisher cannot replace a waiting intent with a newer generation:
+/// The executor publication operation is private to core:
 ///
 /// ```compile_fail,E0599
 /// use carina_core::executor::{ExecutionCheckpointSink, ExecutionResult};
@@ -1003,7 +998,7 @@ pub async fn read_data_source_with_retry_observed(
 /// }
 /// ```
 ///
-/// There is exactly one executor publisher for a generation counter:
+/// There is exactly one executor publisher for a saver:
 ///
 /// ```compile_fail,E0599
 /// use carina_core::executor::ExecutionCheckpointSink;
@@ -1014,7 +1009,7 @@ pub async fn read_data_source_with_retry_observed(
 ///
 /// ```compile_fail,E0624
 /// use carina_core::executor::ExecutionCheckpointSink;
-/// let _ = ExecutionCheckpointSink::<carina_core::resource::ModuleSource>::with_durability(drop, todo!());
+/// let _ = ExecutionCheckpointSink::<carina_core::resource::ModuleSource>::with_intents(drop, todo!());
 /// ```
 ///
 /// Acknowledgement construction is private to the paired persistence channel:
@@ -1025,34 +1020,36 @@ pub async fn read_data_source_with_retry_observed(
 /// ```
 pub struct ExecutionCheckpointSink<S = ModuleSource> {
     publish: Arc<dyn Fn(Arc<ExecutionResult<S>>) + Send + Sync>,
-    generation: Arc<std::sync::atomic::AtomicU64>,
-    durability: CheckpointDurability,
+    intents: CreateIntents<S>,
 }
 
 impl<S: Clone> ExecutionCheckpointSink<S> {
-    fn with_durability(
+    fn with_intents(
         publish: impl Fn(Arc<ExecutionResult<S>>) + Send + Sync + 'static,
-        durability: CheckpointDurability,
+        intents: CreateIntents<S>,
     ) -> Self {
         Self {
             publish: Arc::new(publish),
-            generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-            durability,
+            intents,
         }
     }
 
     /// Tests that do not persist state explicitly simulate successful writes.
     #[cfg(any(test, feature = "test-utils"))]
     #[doc(hidden)]
-    pub fn new(publish: impl Fn(Arc<ExecutionResult<S>>) + Send + Sync + 'static) -> Self {
-        let (acknowledger, durability) = CheckpointAcknowledger::channel();
-        Self::with_durability(
+    pub fn new(publish: impl Fn(Arc<ExecutionResult<S>>) + Send + Sync + 'static) -> Self
+    where
+        S: Send + 'static,
+    {
+        let (acknowledger, intents) = CheckpointAcknowledger::channel();
+        let writer_intents = intents.clone();
+        Self::with_intents(
             move |snapshot| {
-                let generation = snapshot.checkpoint_generation();
+                let (snapshot, written) = writer_intents.prepare(&snapshot);
                 publish(snapshot);
-                acknowledger.durable(generation);
+                acknowledger.written(&written);
             },
-            durability,
+            intents,
         )
     }
 
@@ -1061,7 +1058,7 @@ impl<S: Clone> ExecutionCheckpointSink<S> {
     #[doc(hidden)]
     pub fn noop() -> Self
     where
-        S: 'static,
+        S: Send + 'static,
     {
         Self::new(drop)
     }
@@ -1072,11 +1069,9 @@ impl<S: Clone> ExecutionCheckpointSink<S> {
         self.publish_owned(result.clone());
     }
 
-    fn publish_owned(&self, mut result: ExecutionResult<S>) -> CheckpointGeneration {
-        result.checkpoint_generation = CheckpointGeneration::next(&self.generation);
-        let generation = result.checkpoint_generation;
+    fn publish_owned(&self, result: ExecutionResult<S>) {
+        self.intents.observe(&result);
         (self.publish)(Arc::new(result));
-        generation
     }
 }
 
@@ -1738,7 +1733,6 @@ impl FailureSink {
 /// Result of executing a plan's effects.
 #[derive(Clone)]
 pub struct ExecutionResult<S = ModuleSource> {
-    checkpoint_generation: CheckpointGeneration,
     pub success_count: usize,
     failures: FailureSink,
     pub partial_count: usize,
@@ -1760,7 +1754,6 @@ pub struct ExecutionResult<S = ModuleSource> {
 impl<S> ExecutionResult<S> {
     pub fn empty() -> Self {
         Self {
-            checkpoint_generation: CheckpointGeneration::default(),
             success_count: 0,
             failures: FailureSink::default(),
             partial_count: 0,
@@ -1781,10 +1774,6 @@ impl<S> ExecutionResult<S> {
 
     pub fn failure_count(&self) -> usize {
         self.failures().len()
-    }
-
-    pub fn checkpoint_generation(&self) -> CheckpointGeneration {
-        self.checkpoint_generation
     }
 
     pub fn failures(&self) -> &[EffectFailure] {
@@ -1845,7 +1834,6 @@ impl<S> ExecutionResultFields<S> {
             failed_refreshes,
         } = self;
         ExecutionResult {
-            checkpoint_generation: CheckpointGeneration::default(),
             success_count,
             failures,
             partial_count,
@@ -1870,7 +1858,7 @@ impl<S> ExecutionResultFields<S> {
 pub(super) struct ExecutionAccumulator<S = ModuleSource> {
     fields: ExecutionResultFields<S>,
     applied_states: std::collections::HashMap<ResourceId, Applied>,
-    pending_create_intents: HashMap<ResourceId, create_intent::PendingCreateIntent>,
+    pending_create_intents: HashMap<ResourceId, create_intent::PendingCreateIntent<S>>,
     wait_identifiers: wait::SharedWaitIdentifiers,
     dirty: bool,
 }
@@ -1878,7 +1866,6 @@ pub(super) struct ExecutionAccumulator<S = ModuleSource> {
 impl<S: Clone> ExecutionAccumulator<S> {
     pub(super) fn new(result: ExecutionResult<S>) -> (Self, wait::SharedWaitIdentifiers) {
         let ExecutionResult {
-            checkpoint_generation: _,
             success_count,
             failures,
             partial_count,
@@ -1952,7 +1939,9 @@ impl<S: Clone> ExecutionAccumulator<S> {
     }
 
     pub(super) fn insert_published(&mut self, id: ResourceId, applied: Applied, state: &State) {
-        self.pending_create_intents.remove(&id);
+        if let Some(intent) = self.pending_create_intents.remove(&id) {
+            intent.finish(&applied);
+        }
         match &applied {
             Applied::Complete {
                 state: _,
@@ -1983,15 +1972,18 @@ impl<S: Clone> ExecutionAccumulator<S> {
     }
 
     pub(super) fn insert_unpublished(&mut self, id: ResourceId, applied: Applied) {
-        self.pending_create_intents.remove(&id);
+        if let Some(intent) = self.pending_create_intents.remove(&id) {
+            intent.finish(&applied);
+        }
         self.applied_states.insert(id, applied);
         self.dirty = true;
     }
 
-    fn insert_create_intent(&mut self, intent: create_intent::PendingCreateIntent) {
+    fn insert_create_intent(&mut self, intent: create_intent::PendingCreateIntent<S>) {
         let unknown = intent.unknown().clone();
         let id = unknown.id().clone();
         self.insert_unpublished(id.clone(), Applied::CreateOutcomeUnknown(unknown));
+        intent.register(self.fields.clone().into_result(self.applied_states.clone()));
         self.pending_create_intents.insert(id, intent);
     }
 
@@ -2006,13 +1998,7 @@ impl<S: Clone> ExecutionAccumulator<S> {
         // ponytail: this still clones the full cumulative result once per
         // executor iteration; use delta checkpoints if very large plans make
         // that remaining ceiling material.
-        let generation =
-            sink.publish_owned(self.fields.clone().into_result(self.applied_states.clone()));
-        // This unique executor publisher owns all generations. State-only
-        // publishers cannot advance durability past a waiting intent.
-        for intent in std::mem::take(&mut self.pending_create_intents).into_values() {
-            intent.published(generation);
-        }
+        sink.publish_owned(self.fields.clone().into_result(self.applied_states.clone()));
     }
 
     pub(super) fn finish(mut self, sink: &ExecutionCheckpointSink<S>) -> ExecutionResult<S> {

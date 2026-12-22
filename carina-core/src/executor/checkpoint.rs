@@ -1,19 +1,14 @@
-//! Paired checkpoint publication and persistence. Only the executor advances
-//! generations; state-only results cannot acknowledge an executor's intents.
+//! Paired checkpoint publication, writer-side intent inclusion and persistence.
 
 use std::future::Future;
 use std::sync::Arc;
 
 use tokio::sync::watch;
 
-#[cfg(any(test, feature = "test-utils"))]
-use super::create_intent::CheckpointDurability;
-use super::{
-    CheckpointAcknowledger, CheckpointGeneration, ExecutionCheckpointSink, ExecutionResult,
-};
+use super::{CheckpointAcknowledger, CreateIntents, ExecutionCheckpointSink, ExecutionResult};
 
-/// Publishes import or destroy results without advancing executor generations.
-/// These snapshots can be persisted, but cannot release a create barrier.
+/// Publishes import or destroy results. The writer includes pending intents
+/// regardless of which publisher supplied its selected snapshot.
 #[derive(Clone)]
 pub struct ExecutionResultPublisher<S = crate::resource::ModuleSource> {
     publish: Arc<dyn Fn(Arc<ExecutionResult<S>>) + Send + Sync>,
@@ -21,9 +16,7 @@ pub struct ExecutionResultPublisher<S = crate::resource::ModuleSource> {
 
 impl<S: Clone> ExecutionResultPublisher<S> {
     pub fn publish(&self, result: &ExecutionResult<S>) {
-        let mut snapshot = result.clone();
-        snapshot.checkpoint_generation = CheckpointGeneration::default();
-        (self.publish)(Arc::new(snapshot));
+        (self.publish)(Arc::new(result.clone()));
     }
 
     #[cfg(any(test, feature = "test-utils"))]
@@ -45,11 +38,11 @@ impl<S: Clone> ExecutionResultPublisher<S> {
 }
 
 /// The persistence half of exactly one checkpoint sink. It exposes neither an
-/// acknowledger nor an operation accepting a caller-supplied generation.
+/// acknowledger nor an operation accepting caller-supplied intent identities.
 pub struct ExecutionCheckpointReceiver<S, W> {
     receiver: watch::Receiver<Option<Arc<ExecutionResult<S>>>>,
-    acknowledger: CheckpointAcknowledger,
-    generation: Arc<std::sync::atomic::AtomicU64>,
+    acknowledger: CheckpointAcknowledger<S>,
+    intents: CreateIntents<S>,
     write: W,
 }
 
@@ -62,17 +55,17 @@ impl<S: Clone + Send + Sync + 'static> ExecutionCheckpointSink<S> {
         F: Future<Output = Result<(), E>>,
     {
         let (sender, receiver) = watch::channel(None);
-        let (acknowledger, durability) = CheckpointAcknowledger::channel();
-        let sink = Self::with_durability(
+        let (acknowledger, intents) = CheckpointAcknowledger::channel();
+        let sink = Self::with_intents(
             move |snapshot| {
                 sender.send_replace(Some(snapshot));
             },
-            durability,
+            intents.clone(),
         );
         let receiver = ExecutionCheckpointReceiver {
             receiver,
             acknowledger,
-            generation: Arc::clone(&sink.generation),
+            intents,
             write,
         };
         (sink, receiver)
@@ -96,51 +89,37 @@ impl<S, W> ExecutionCheckpointReceiver<S, W> {
         Some(CheckpointToPersist {
             snapshot,
             acknowledger: &self.acknowledger,
-            generation: &self.generation,
-            queued: &self.receiver,
+            intents: &self.intents,
             write: &mut self.write,
         })
-    }
-
-    #[cfg(any(test, feature = "test-utils"))]
-    #[doc(hidden)]
-    pub fn durability_for_test(&self) -> CheckpointDurability {
-        self.acknowledger.durability_for_test()
     }
 }
 
 /// One received snapshot's persistence obligation. Success acknowledges only
-/// this snapshot; an error fails all generations queued before that error.
+/// the intents in the written snapshot; failure ends every unsent intent waiting at the failure.
 /// Construction and acknowledgement are private to the paired channel.
 pub struct CheckpointToPersist<'a, S, W> {
     snapshot: Arc<ExecutionResult<S>>,
-    acknowledger: &'a CheckpointAcknowledger,
-    generation: &'a std::sync::atomic::AtomicU64,
-    queued: &'a watch::Receiver<Option<Arc<ExecutionResult<S>>>>,
+    acknowledger: &'a CheckpointAcknowledger<S>,
+    intents: &'a CreateIntents<S>,
     write: &'a mut W,
 }
 
-impl<S, W> CheckpointToPersist<'_, S, W> {
+impl<S: Clone, W> CheckpointToPersist<'_, S, W> {
     /// Run the state builder and writer bound when this channel was created.
-    /// Acknowledgement cannot be detached from that writer or its result.
-    pub async fn persist<E, F>(self) -> Result<(), E>
+    /// The written identity set is captured with the writer's snapshot, never
+    /// reconstructed from a later publication or registration.
+    pub async fn persist<E, F>(self) -> Result<(), Arc<E>>
     where
         W: FnMut(Arc<ExecutionResult<S>>) -> F,
         F: Future<Output = Result<(), E>>,
+        E: std::error::Error + Send + Sync + 'static,
     {
-        let generation = self.snapshot.checkpoint_generation();
-        let outcome = (self.write)(self.snapshot).await;
+        let (snapshot, written) = self.intents.prepare(&self.snapshot);
+        let outcome = (self.write)(snapshot).await.map_err(Arc::new);
         match &outcome {
-            Ok(()) => self.acknowledger.durable(generation),
-            Err(_) => {
-                // Synchronize with queued publications before sampling their
-                // watermark, including any coalesced by a state-only result.
-                let through = {
-                    let _queued = self.queued.borrow();
-                    CheckpointGeneration::current(self.generation)
-                };
-                self.acknowledger.failed(through);
-            }
+            Ok(()) => self.acknowledger.written(&written),
+            Err(source) => self.acknowledger.failed(source.clone()),
         }
         outcome
     }

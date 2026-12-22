@@ -1,89 +1,233 @@
-//! Core owns create receipts; the state saver only acknowledges checkpoints.
+//! Core owns intent identities and receipts; the saver acknowledges written sets.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
 
-use tokio::sync::{oneshot, watch};
+use tokio::sync::watch;
 
-use super::{CreateRequest, ExecutionCheckpointSink, PreparedWrite};
+use super::{Applied, CreateRequest, ExecutionCheckpointSink, ExecutionResult, PreparedWrite};
 use crate::provider::UnknownCreateOutcome;
 use crate::replacement::CreatePermit;
 use crate::resource::ResourceId;
 use crate::shutdown::ShutdownToken;
 
-/// A cumulative executor snapshot's generation, independent of state serials.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
-pub struct CheckpointGeneration(u64);
+type WriteFailure = Arc<dyn std::error::Error + Send + Sync>;
 
-impl CheckpointGeneration {
-    pub(super) fn current(counter: &AtomicU64) -> Self {
-        Self(counter.load(Ordering::Relaxed))
-    }
-
-    pub(super) fn next(counter: &AtomicU64) -> Self {
-        let previous = counter
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
-                value.checked_add(1)
-            })
-            .expect("checkpoint generation exhausted");
-        Self(previous + 1)
-    }
-
-    #[cfg(any(test, feature = "test-utils"))]
-    #[doc(hidden)]
-    pub fn for_test(value: u64) -> Self {
-        Self(value)
-    }
+/// A resource address alone cannot distinguish successive attempts at that address.
+/// Tokens are minted by core and are only compared for equality.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(super) struct CreateIntentId {
+    resource_id: ResourceId,
+    token: uuid::Uuid,
 }
 
-#[derive(Clone, Copy, Default)]
-struct DurabilityStatus {
-    durable: CheckpointGeneration,
-    failed_through: CheckpointGeneration,
-}
-
-/// The single state saver reports completed writes through this capability.
-/// It cannot construct a [`DurableCreate`]. Dropping it fails waiters.
-pub(super) struct CheckpointAcknowledger(watch::Sender<DurabilityStatus>);
-
-impl CheckpointAcknowledger {
-    pub(super) fn channel() -> (Self, CheckpointDurability) {
-        let (sender, receiver) = watch::channel(DurabilityStatus::default());
-        (Self(sender), CheckpointDurability(receiver))
-    }
-
-    /// Call only after the snapshot's state write has succeeded.
-    pub(super) fn durable(&self, generation: CheckpointGeneration) {
-        self.0
-            .send_modify(|status| status.durable = status.durable.max(generation));
-    }
-
-    /// Fail all pending intents through the newest queued snapshot on the
-    /// first failed write. This watermark survives subsequent successful writes.
-    pub(super) fn failed(&self, through: CheckpointGeneration) {
-        self.0
-            .send_modify(|status| status.failed_through = status.failed_through.max(through));
-    }
-
-    #[cfg(any(test, feature = "test-utils"))]
-    pub(super) fn durability_for_test(&self) -> CheckpointDurability {
-        CheckpointDurability(self.0.subscribe())
-    }
-}
-
-/// Read side of the saver's cumulative durability acknowledgements.
 #[derive(Clone)]
-pub struct CheckpointDurability(watch::Receiver<DurabilityStatus>);
+enum IntentStatus {
+    Pending,
+    Written,
+    Failed(WriteFailure),
+}
 
-#[cfg(any(test, feature = "test-utils"))]
-impl CheckpointDurability {
-    #[doc(hidden)]
-    pub fn status_for_test(&self) -> (CheckpointGeneration, CheckpointGeneration, bool) {
-        let status = *self.0.borrow();
+struct TrackedIntent {
+    unknown: UnknownCreateOutcome,
+    status: watch::Sender<IntentStatus>,
+}
+
+struct IntentRegistry<S> {
+    pending: HashMap<CreateIntentId, TrackedIntent>,
+    // Completed executor outcomes outlive coalesced publications. In particular,
+    // an ended intent must clear a stale queued intent instead of resurrecting it.
+    outcomes: HashMap<ResourceId, Applied>,
+    context: ExecutionResult<S>,
+    closed: Option<WriteFailure>,
+}
+
+#[derive(Clone)]
+pub(super) struct CreateIntents<S>(Arc<Mutex<IntentRegistry<S>>>);
+
+impl<S: Clone> CreateIntents<S> {
+    fn register(&self, intent: &PendingCreateIntent<S>, context: ExecutionResult<S>) {
+        let mut registry = self.0.lock().expect("create intent registry poisoned");
+        retain_context(&mut registry.context, &context);
+        if let Some(source) = &registry.closed {
+            intent
+                .status
+                .send_replace(IntentStatus::Failed(source.clone()));
+        } else {
+            registry.pending.insert(
+                intent.id.clone(),
+                TrackedIntent {
+                    unknown: intent.unknown.clone(),
+                    status: intent.status.clone(),
+                },
+            );
+        }
+    }
+
+    pub(super) fn observe(&self, snapshot: &ExecutionResult<S>) {
+        let mut registry = self.0.lock().expect("create intent registry poisoned");
+        retain_context(&mut registry.context, snapshot);
+    }
+
+    /// This is the writing side's single snapshot-building step. Publishers do
+    /// not overlay intents. Freeze the identities alongside the rows the writer
+    /// actually receives, before starting either the state build or the I/O.
+    pub(super) fn prepare(
+        &self,
+        snapshot: &ExecutionResult<S>,
+    ) -> (Arc<ExecutionResult<S>>, HashSet<CreateIntentId>) {
+        let registry = self.0.lock().expect("create intent registry poisoned");
+        let mut snapshot = snapshot.clone();
+        retain_context(&mut snapshot, &registry.context);
+        snapshot.applied_states.extend(registry.outcomes.clone());
+        #[allow(clippy::iter_over_hash_type)]
+        // commutative: the executor registers one live intent per resource id
+        for (id, intent) in &registry.pending {
+            snapshot.applied_states.insert(
+                id.resource_id.clone(),
+                Applied::CreateOutcomeUnknown(intent.unknown.clone()),
+            );
+        }
         (
-            status.durable,
-            status.failed_through,
-            self.0.has_changed().is_err(),
+            Arc::new(snapshot),
+            registry.pending.keys().cloned().collect(),
         )
+    }
+}
+
+/// Keep the executor metadata needed to write intents and their outcomes even
+/// when an import/result publisher replaces its queued snapshot.
+fn retain_context<S: Clone>(target: &mut ExecutionResult<S>, source: &ExecutionResult<S>) {
+    for resource in &source.runtime_synthesized_resources {
+        if !target
+            .runtime_synthesized_resources
+            .iter()
+            .any(|old| old.id == resource.id)
+        {
+            target.runtime_synthesized_resources.push(resource.clone());
+        }
+    }
+    for replacement in &source.replacement_writeback {
+        if !target
+            .replacement_writeback
+            .iter()
+            .any(|old| old.target() == replacement.target())
+        {
+            target.replacement_writeback.push(replacement.clone());
+        }
+    }
+    target
+        .managed_current
+        .extend(source.managed_current.clone());
+    target.recovery_reads.extend(source.recovery_reads.clone());
+    target
+        .successfully_deleted
+        .extend(source.successfully_deleted.clone());
+    target
+        .failed_refreshes
+        .extend(source.failed_refreshes.clone());
+}
+
+/// The single saver owns this capability. Dropping it fails only intents that
+/// have not already been acknowledged as written.
+pub(super) struct CheckpointAcknowledger<S> {
+    intents: CreateIntents<S>,
+}
+
+impl<S: Clone> CheckpointAcknowledger<S> {
+    pub(super) fn channel() -> (Self, CreateIntents<S>) {
+        let intents = CreateIntents(Arc::new(Mutex::new(IntentRegistry {
+            pending: HashMap::new(),
+            outcomes: HashMap::new(),
+            context: ExecutionResult::empty(),
+            closed: None,
+        })));
+        (
+            Self {
+                intents: intents.clone(),
+            },
+            intents,
+        )
+    }
+
+    /// Acknowledge exactly the identities contained in a successful write.
+    pub(super) fn written(&self, written: &HashSet<CreateIntentId>) {
+        let registry = self
+            .intents
+            .0
+            .lock()
+            .expect("create intent registry poisoned");
+        #[allow(clippy::iter_over_hash_type)]
+        // commutative: each identity notifies its own independent barrier
+        for id in written {
+            if let Some(intent) = registry.pending.get(id) {
+                intent.status.send_if_modified(|status| {
+                    if matches!(status, IntentStatus::Pending) {
+                        *status = IntentStatus::Written;
+                        true
+                    } else {
+                        false
+                    }
+                });
+            }
+        }
+    }
+
+    /// D1: fail every unsent intent waiting when this write fails, including
+    /// queued intents. Registration and failure share the registry lock, so
+    /// intents registered after the failure are unaffected.
+    pub(super) fn failed(&self, source: WriteFailure) {
+        let mut registry = self
+            .intents
+            .0
+            .lock()
+            .expect("create intent registry poisoned");
+        let mut ended = Vec::new();
+        registry.pending.retain(|id, intent| {
+            if matches!(*intent.status.borrow(), IntentStatus::Pending) {
+                intent
+                    .status
+                    .send_replace(IntentStatus::Failed(source.clone()));
+                ended.push(id.resource_id.clone());
+                false
+            } else {
+                true
+            }
+        });
+        for id in ended {
+            registry.outcomes.insert(id, Applied::CreateEnded);
+        }
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("the state saver stopped before recording the create")]
+struct SaverStopped;
+
+impl<S> Drop for CheckpointAcknowledger<S> {
+    fn drop(&mut self) {
+        let source: WriteFailure = Arc::new(SaverStopped);
+        let mut registry = self
+            .intents
+            .0
+            .lock()
+            .expect("create intent registry poisoned");
+        registry.closed = Some(source.clone());
+        let mut ended = Vec::new();
+        registry.pending.retain(|id, intent| {
+            if matches!(*intent.status.borrow(), IntentStatus::Pending) {
+                intent
+                    .status
+                    .send_replace(IntentStatus::Failed(source.clone()));
+                ended.push(id.resource_id.clone());
+                false
+            } else {
+                true
+            }
+        });
+        for id in ended {
+            registry.outcomes.insert(id, Applied::CreateEnded);
+        }
     }
 }
 
@@ -139,56 +283,96 @@ impl DurableCreate {
     }
 }
 
-#[derive(Debug, thiserror::Error)]
+#[derive(thiserror::Error)]
 pub enum CreateIntentError {
-    #[error("state could not record the create for {resource_id}; it was not sent")]
-    NotRecorded { resource_id: ResourceId },
+    #[error(
+        // error-chain: caller-renders-sources
+        "state could not record the create for {resource_id}; it was not sent"
+    )]
+    NotRecorded {
+        resource_id: ResourceId,
+        #[source]
+        source: WriteFailure,
+    },
     #[error("create for {resource_id} was cancelled before it was sent")]
     Cancelled { resource_id: ResourceId },
 }
 
-/// An intent awaiting insertion into the accumulator and its first publication.
-pub(super) struct PendingCreateIntent {
-    unknown: UnknownCreateOutcome,
-    published: oneshot::Sender<CheckpointGeneration>,
+impl std::fmt::Debug for CreateIntentError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (kind, resource_id) = match self {
+            Self::NotRecorded { resource_id, .. } => ("NotRecorded", resource_id),
+            Self::Cancelled { resource_id } => ("Cancelled", resource_id),
+        };
+        formatter
+            .debug_struct(kind)
+            .field("resource_id", resource_id)
+            .finish_non_exhaustive()
+    }
 }
 
-impl PendingCreateIntent {
+/// Reserved by the barrier, then registered when core inserts the intent into
+/// its accumulator. It stays registered, including after release, until core
+/// supplies the executor's outcome. Publication alone never removes it.
+pub(super) struct PendingCreateIntent<S> {
+    id: CreateIntentId,
+    unknown: UnknownCreateOutcome,
+    status: watch::Sender<IntentStatus>,
+    intents: CreateIntents<S>,
+}
+
+impl<S: Clone> PendingCreateIntent<S> {
     pub(super) fn unknown(&self) -> &UnknownCreateOutcome {
         &self.unknown
     }
 
-    pub(super) fn published(self, generation: CheckpointGeneration) {
-        let _ = self.published.send(generation);
+    pub(super) fn register(&self, context: ExecutionResult<S>) {
+        self.intents.register(self, context);
+    }
+
+    pub(super) fn finish(self, applied: &Applied) {
+        let mut registry = self
+            .intents
+            .0
+            .lock()
+            .expect("create intent registry poisoned");
+        registry.pending.remove(&self.id);
+        registry
+            .outcomes
+            .insert(self.id.resource_id, applied.clone());
     }
 }
 
-/// Owns the exact create recorded by its paired pending intent. Publication
-/// supplies the generation before the barrier can wait for its durability.
+/// Owns the exact request identified by its paired pending intent. Only its
+/// per-intent Written acknowledgement can mint a DurableCreate.
 pub(super) struct CreateIntentBarrier<W = PreparedWrite<CreateRequest>> {
     create: W,
     unknown: UnknownCreateOutcome,
-    published: oneshot::Receiver<CheckpointGeneration>,
-    durability: CheckpointDurability,
+    status: watch::Receiver<IntentStatus>,
 }
 
 impl<W> CreateIntentBarrier<W> {
-    fn new(
+    fn new<S: Clone>(
         create: W,
         unknown: UnknownCreateOutcome,
-        durability: CheckpointDurability,
-    ) -> (Self, PendingCreateIntent) {
-        let (sender, published) = oneshot::channel();
+        intents: CreateIntents<S>,
+    ) -> (Self, PendingCreateIntent<S>) {
+        let (status, receiver) = watch::channel(IntentStatus::Pending);
+        let id = CreateIntentId {
+            resource_id: unknown.id().clone(),
+            token: uuid::Uuid::new_v4(),
+        };
         (
             Self {
                 create,
                 unknown: unknown.clone(),
-                published,
-                durability,
+                status: receiver,
             },
             PendingCreateIntent {
+                id,
                 unknown,
-                published: sender,
+                status,
+                intents,
             },
         )
     }
@@ -206,44 +390,51 @@ impl CreateIntentBarrier {
         CreateIntentBarrier {
             create: ready.authorize(self.create),
             unknown: self.unknown,
-            published: self.published,
-            durability: self.durability,
+            status: self.status,
         }
     }
 }
 
 impl CreateIntentBarrier<CreatePermit> {
-    /// The sole production constructor of a durable create receipt.
+    /// The sole production constructor of a durable create receipt. Read the
+    /// acknowledgement before considering sender closure: Written is final.
     pub(super) async fn wait(
         mut self,
         shutdown: &ShutdownToken,
     ) -> Result<DurableCreate, CreateIntentError> {
-        let generation = loop {
-            tokio::select! {
-                biased;
-                _ = shutdown.cancelled() => return Err(CreateIntentError::Cancelled { resource_id: self.unknown.id().clone() }),
-                published = &mut self.published => break published.map_err(|_| CreateIntentError::NotRecorded { resource_id: self.unknown.id().clone() })?,
-                changed = self.durability.0.changed() => {
-                    changed.map_err(|_| CreateIntentError::NotRecorded { resource_id: self.unknown.id().clone() })?;
-                }
-            }
-        };
         loop {
+            if shutdown.phase() != crate::shutdown::ShutdownPhase::Running {
+                return Err(CreateIntentError::Cancelled {
+                    resource_id: self.unknown.id().clone(),
+                });
+            }
+            let status = self.status.borrow_and_update().clone();
+            match status {
+                IntentStatus::Written => {
+                    return Ok(DurableCreate {
+                        permit: self.create,
+                        unknown: self.unknown,
+                    });
+                }
+                IntentStatus::Failed(source) => {
+                    return Err(CreateIntentError::NotRecorded {
+                        resource_id: self.unknown.id().clone(),
+                        source,
+                    });
+                }
+                IntentStatus::Pending => {}
+            }
             tokio::select! {
                 biased;
                 _ = shutdown.cancelled() => return Err(CreateIntentError::Cancelled { resource_id: self.unknown.id().clone() }),
-                result = async {
-                    let status = *self.durability.0.borrow_and_update();
-                    if self.durability.0.has_changed().is_err() || status.failed_through >= generation {
-                        return Err(CreateIntentError::NotRecorded { resource_id: self.unknown.id().clone() });
+                changed = self.status.changed() => {
+                    if changed.is_err() {
+                        // A successful acknowledgement can precede sender drop.
+                        // Loop back through the status before reporting closure.
+                        if matches!(*self.status.borrow(), IntentStatus::Pending) {
+                            return Err(CreateIntentError::NotRecorded { resource_id: self.unknown.id().clone(), source: Arc::new(SaverStopped) });
+                        }
                     }
-                    if status.durable >= generation {
-                        return Ok(true);
-                    }
-                    self.durability.0.changed().await.map_err(|_| CreateIntentError::NotRecorded { resource_id: self.unknown.id().clone() })?;
-                    Ok(false)
-                } => if result? {
-                    return Ok(DurableCreate { permit: self.create, unknown: self.unknown });
                 }
             }
         }
@@ -254,20 +445,33 @@ impl<S: Clone> ExecutionCheckpointSink<S> {
     pub(super) fn create_intent(
         &self,
         write: PreparedWrite<CreateRequest>,
-    ) -> (CreateIntentBarrier, PendingCreateIntent) {
+    ) -> (CreateIntentBarrier, PendingCreateIntent<S>) {
         let unknown = UnknownCreateOutcome::from_prepared_create(&write);
-        CreateIntentBarrier::new(write, unknown, self.durability.clone())
+        CreateIntentBarrier::new(write, unknown, self.intents.clone())
+    }
+
+    #[cfg(any(test, feature = "test-utils"))]
+    #[doc(hidden)]
+    pub fn publish_create_intent_for_test(
+        &self,
+        permit: CreatePermit,
+    ) -> impl std::future::Future<Output = Result<DurableCreate, CreateIntentError>> + use<S> {
+        let unknown = UnknownCreateOutcome::from_prepared_create(permit.prepared_write());
+        let (barrier, pending) = CreateIntentBarrier::new(permit, unknown, self.intents.clone());
+        let (mut accumulated, _) =
+            super::ExecutionAccumulator::new(super::ExecutionResult::empty());
+        accumulated.insert_create_intent(pending);
+        accumulated.publish_if_dirty(self);
+        async move { barrier.wait(&ShutdownToken::running()).await }
     }
 }
 
-/// Dispatch fixtures still obtain their receipt through a barrier and a
-/// simulated successful checkpoint acknowledgement.
 #[cfg(any(test, feature = "test-utils"))]
 #[doc(hidden)]
 pub fn durable_create_for_test(permit: CreatePermit) -> DurableCreate {
     let sink = ExecutionCheckpointSink::<crate::resource::ModuleSource>::new(drop);
     let unknown = UnknownCreateOutcome::from_prepared_create(permit.prepared_write());
-    let (barrier, pending) = CreateIntentBarrier::new(permit, unknown, sink.durability.clone());
+    let (barrier, pending) = CreateIntentBarrier::new(permit, unknown, sink.intents.clone());
     let (mut accumulated, _) = super::ExecutionAccumulator::new(super::ExecutionResult::empty());
     accumulated.insert_create_intent(pending);
     accumulated.publish_if_dirty(&sink);

@@ -1221,6 +1221,7 @@ validated_config.provider_plan())
                 let Effect::Delete {
                     id,
                     generation,
+                    identifier,
                     ..
                 } = effect
                 else {
@@ -1228,6 +1229,7 @@ validated_config.provider_plan())
                 };
                 let resource_id = id.clone();
                 let generation = generation.clone();
+                let identifier = identifier.clone();
 
                 let provider_ref = &provider;
                 let schemas = ctx.schemas();
@@ -1238,7 +1240,7 @@ validated_config.provider_plan())
                     let (delete_result, completion) =
                         scheduled_delete.dispatch(provider_ref, schemas).await;
                     observe_destroy_result_ready_for_tests(result_runtime, result_shutdown).await;
-                    (resource_id, generation, started, delete_result, completion)
+                    (resource_id, generation, identifier, started, delete_result, completion)
                 };
                 in_flight.push(DestroyInFlight::new(idx, active_progress, delete));
             }
@@ -1332,7 +1334,7 @@ validated_config.provider_plan())
         let (
             finished_idx,
             active_progress,
-            (resource_id, generation, started, delete_result, completion),
+            (resource_id, generation, identifier, started, delete_result, completion),
         ) = match next {
             CleanupInterrupted::Completed(Some(finished)) => finished,
             CleanupInterrupted::Completed(None) => break 'destroy,
@@ -1367,10 +1369,7 @@ validated_config.provider_plan())
                     id: resource_id,
                     generation,
                 };
-                let Effect::Delete { identifier, .. } = effect else {
-                    unreachable!("destroy dispatch only contains delete effects");
-                };
-                destroyed_instances.record(destroyed, identifier);
+                destroyed_instances.record(destroyed, &identifier);
             }
             Err(e) => {
                 let retries = active_retries.remove(&finished_idx).map_or(0, |retry| retry.attempts);
@@ -2604,11 +2603,6 @@ mod tests {
                 first.id.clone().into_inner(),
                 "first-id"
             )])
-        );
-        assert_eq!(
-            checkpoint.checkpoint_generation(),
-            carina_core::executor::CheckpointGeneration::default(),
-            "destroy publications cannot advance executor durability"
         );
         assert_eq!(
             receiver

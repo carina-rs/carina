@@ -3715,6 +3715,162 @@ mod apply_state_save_tests {
         );
     }
 
+    fn assert_create_before_destroy_ended_keeps_old_current() {
+        let mut resource =
+            Resource::with_provider("aws", "route53.Record", "validation_records[0]", None)
+                .with_test_binding("validation_records[0]");
+        resource.directives.create_before_destroy = true;
+        let id = resource.id.clone();
+        let resource = resolved(resource);
+        let older_key = DeposedKey::new_unique();
+        let mut row = ResourceState::try_applied(
+            "route53.Record",
+            "validation_records[0]",
+            "aws",
+            "old-record-id",
+        )
+        .unwrap()
+        .with_attribute("name", serde_json::json!("old.example.com"));
+        row.deposed.push(DeposedInstance::from_persisted_json(
+            older_key.clone(),
+            "older-record-id".into(),
+            None,
+            HashMap::from([("name".into(), serde_json::json!("older.example.com"))]),
+            Default::default(),
+        ));
+        let expected = serde_json::to_value(&row).unwrap();
+        let mut base = StateFile::new();
+        base.upsert_resource(row).unwrap();
+        let current = HashMap::from([(id.clone(), base.build_state_for_resource(&id))]);
+        let mut plan = Plan::new();
+        plan.add(deferred_replace_effect(&id));
+        let ended = HashMap::from([(id.clone(), Applied::CreateEnded)]);
+        let deleted = HashSet::new();
+        let failed_refreshes = HashSet::new();
+        let schemas = SchemaRegistry::new();
+        let wb = decompose(DecomposeInput {
+            state_file: &base,
+            sorted_resources: std::slice::from_ref(&resource),
+            runtime_synthesized_resources: &[],
+            managed_current: &current,
+            applied_states: &ended,
+            plan: &plan,
+            successfully_deleted: &deleted,
+            failed_refreshes: &failed_refreshes,
+            schemas: &schemas,
+        })
+        .unwrap();
+        assert!(
+            wb.clear_currents.is_empty(),
+            "KeepOldCurrentAfterCreateEnded must cancel the new slot cleanup"
+        );
+        assert!(
+            wb.deposes.is_empty(),
+            "the surviving old current must not also be deposed"
+        );
+        let state = build_state_after_apply(
+            ApplyStateSave {
+                state_file: base,
+                sorted_resources: std::slice::from_ref(&resource),
+                runtime_synthesized_resources: &[],
+                managed_current: &current,
+                applied_states: &ended,
+                plan: &plan,
+                successfully_deleted: &deleted,
+                failed_refreshes: &failed_refreshes,
+                schemas: &schemas,
+            },
+            None,
+        )
+        .unwrap();
+        let saved = state.find_resource_for_id(&id).unwrap();
+        assert_eq!(
+            saved.identifier().map(AppliedIdentifier::as_str),
+            Some("old-record-id")
+        );
+        assert_eq!(saved.deposed.len(), 1);
+        assert_eq!(saved.deposed[0].key, older_key);
+        assert_eq!(serde_json::to_value(saved).unwrap(), expected);
+    }
+
+    #[test]
+    fn create_before_destroy_write_failure_keeps_old_current_after_create_ended() {
+        assert_create_before_destroy_ended_keeps_old_current();
+    }
+
+    #[test]
+    fn create_before_destroy_no_resource_keeps_old_current_after_create_ended() {
+        assert_create_before_destroy_ended_keeps_old_current();
+    }
+
+    #[test]
+    fn create_before_destroy_cancelled_before_send_keeps_old_current_after_create_ended() {
+        assert_create_before_destroy_ended_keeps_old_current();
+    }
+
+    #[test]
+    fn moved_address_delete_succeeded_create_ended_removes_the_old_current() {
+        let old_id =
+            ResolvedResourceId::with_provider_identity("aws", "route53.Record", "legacy[0]", None);
+        let resource = resolved(
+            Resource::with_provider("aws", "route53.Record", "validation_records[0]", None)
+                .with_test_binding("validation_records[0]"),
+        );
+        let target = resource.resolved_id();
+        let mut base = StateFile::new();
+        base.upsert_resource(
+            ResourceState::try_applied("route53.Record", "legacy[0]", "aws", "old-record-id")
+                .unwrap(),
+        )
+        .unwrap();
+        let deleted = HashSet::from([DeletedInstanceKey::current(
+            old_id.as_inner().clone(),
+            "old-record-id",
+        )]);
+        let mut plan = Plan::new();
+        plan.add(deferred_replace_effect(old_id.as_inner()));
+        let origins = MovedOrigins::from_plan(&plan);
+        let schemas = SchemaRegistry::new();
+        let outcome = classify_replacement_outcome::<ModuleSource>(
+            ReplacementDeleteInput {
+                id: &old_id,
+                identifier: "old-record-id",
+                provider_instance: None,
+                generation: &EffectGeneration::Current,
+                prior_dependencies: Default::default(),
+                previous_attributes: None,
+            },
+            ReplacementCreateResult::Ended(target),
+            &base,
+            &HashMap::new(),
+            &origins,
+            &deleted,
+            &schemas,
+        )
+        .unwrap();
+        assert!(
+            matches!(outcome, ReplacementOutcome::DeleteSucceededCreateAbsent(ref id) if id == &old_id)
+        );
+        let ended = HashMap::from([(resource.id.clone(), Applied::CreateEnded)]);
+        let state = build_state_after_apply(
+            ApplyStateSave {
+                state_file: base,
+                sorted_resources: &[],
+                runtime_synthesized_resources: std::slice::from_ref(&resource),
+                managed_current: &HashMap::new(),
+                applied_states: &ended,
+                plan: &plan,
+                successfully_deleted: &deleted,
+                failed_refreshes: &HashSet::new(),
+                schemas: &schemas,
+            },
+            None,
+        )
+        .unwrap();
+        assert!(state.find_resource_for_id(old_id.as_inner()).is_none());
+        assert!(state.find_resource_for_id(&resource.id).is_none());
+    }
+
     #[test]
     fn create_before_destroy_writeback_matrix_is_lossless() {
         for kind in [

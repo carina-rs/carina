@@ -103,8 +103,6 @@ pub(crate) struct IncrementalStateSaver<S = carina_core::resource::ModuleSource>
     task: Option<JoinHandle<()>>,
     base_state: StateFile,
     latest_attempted_serial: Arc<AtomicU64>,
-    #[cfg(test)]
-    durability: carina_core::executor::CheckpointDurability,
 }
 
 impl<S: Clone + Send + Sync + 'static> IncrementalStateSaver<S> {
@@ -133,8 +131,6 @@ impl<S: Clone + Send + Sync + 'static> IncrementalStateSaver<S> {
                 }
             });
         let publisher = checkpoint_sink.result_publisher();
-        #[cfg(test)]
-        let durability = receiver.durability_for_test();
         let task = tokio::spawn(async move {
             let mut warned_for_failure_streak = false;
             loop {
@@ -150,7 +146,12 @@ impl<S: Clone + Send + Sync + 'static> IncrementalStateSaver<S> {
                     Ok(()) => {
                         warned_for_failure_streak = false;
                     }
-                    Err(AppError::Backend(BackendError::LockNotHeld(_))) => {
+                    Err(error)
+                        if matches!(
+                            error.as_ref(),
+                            AppError::Backend(BackendError::LockNotHeld(_))
+                        ) =>
+                    {
                         break;
                     }
                     Err(error) => {
@@ -177,8 +178,6 @@ impl<S: Clone + Send + Sync + 'static> IncrementalStateSaver<S> {
             task: Some(task),
             base_state,
             latest_attempted_serial,
-            #[cfg(test)]
-            durability,
         }
     }
 
@@ -190,11 +189,6 @@ impl<S: Clone + Send + Sync + 'static> IncrementalStateSaver<S> {
         self.checkpoint_sink
             .take()
             .expect("a saver hands its unique sink to one executor")
-    }
-
-    #[cfg(test)]
-    fn durability(&self) -> carina_core::executor::CheckpointDurability {
-        self.durability.clone()
     }
 
     pub(crate) async fn stop(mut self, shutdown: &ShutdownToken) -> FinalStateBase {
@@ -243,9 +237,11 @@ impl<S> Drop for IncrementalStateSaver<S> {
 mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::Duration;
 
     use async_trait::async_trait;
-    use carina_core::executor::{CheckpointGeneration, ExecutionResult};
+    use carina_core::executor::ExecutionResult;
+    use carina_core::resource::{ResolvedResource, Resource, ResourceId};
     use carina_core::shutdown::ShutdownToken;
     use carina_state::{BackendError, BackendResult, LockInfo, StateBackend, StateFile};
     use tokio::sync::{Notify, Semaphore};
@@ -253,9 +249,12 @@ mod tests {
     use super::{IncrementalStateSaver, MidRunStateWriter};
     use crate::commands::apply::save_state_unlocked;
     use crate::commands::shared::lock_heartbeat::StateLock;
+    use crate::commands::shared::managed_refresh::ApplyStateRemovals;
+    use crate::commands::shared::state_writeback::ApplyStateSaveInputs;
 
     struct RecordingBackend {
         writes: std::sync::Mutex<Vec<u64>>,
+        states: std::sync::Mutex<Vec<StateFile>>,
         serials: std::sync::Mutex<Vec<u64>>,
         attempts: AtomicUsize,
         block_first: AtomicBool,
@@ -270,6 +269,7 @@ mod tests {
         fn slow_first() -> Self {
             Self {
                 writes: std::sync::Mutex::new(Vec::new()),
+                states: std::sync::Mutex::new(Vec::new()),
                 serials: std::sync::Mutex::new(Vec::new()),
                 attempts: AtomicUsize::new(0),
                 block_first: AtomicBool::new(true),
@@ -303,6 +303,10 @@ mod tests {
 
         fn serials(&self) -> Vec<u64> {
             self.serials.lock().expect("serials lock").clone()
+        }
+
+        fn states(&self) -> Vec<StateFile> {
+            self.states.lock().expect("states lock").clone()
         }
     }
 
@@ -352,6 +356,7 @@ mod tests {
                 .lock()
                 .expect("serials lock")
                 .push(state.serial);
+            self.states.lock().expect("states lock").push(state.clone());
             self.write_completed.notify_one();
             Ok(())
         }
@@ -421,32 +426,182 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn saver_acknowledges_the_execution_snapshot_it_wrote() {
-        let backend = Arc::new(RecordingBackend::slow_first());
-        let mut saver = IncrementalStateSaver::start(
+    fn start_intent_saver(
+        backend: Arc<RecordingBackend>,
+        resource: Resource,
+    ) -> IncrementalStateSaver {
+        start_intent_saver_with_writer(
+            vec![resource],
+            MidRunStateWriter::unlocked_for_test(backend),
+        )
+    }
+
+    fn start_intent_saver_with_writer(
+        resources: Vec<Resource>,
+        writer: MidRunStateWriter,
+    ) -> IncrementalStateSaver {
+        let inputs = ApplyStateSaveInputs::new_for_test(
+            resources
+                .into_iter()
+                .map(|resource| ResolvedResource::new(resource.into_value_snapshot()))
+                .collect(),
+            carina_core::plan::Plan::new(),
+            carina_core::schema::SchemaRegistry::new(),
+            None,
+            ApplyStateRemovals::new(
+                carina_state::ResolvedRemovedClaims::resolve(&[], None),
+                Default::default(),
+            ),
+        );
+        IncrementalStateSaver::start(
             StateFile::new(),
-            MidRunStateWriter::unlocked_for_test(backend.clone()),
-            |mut state, _: &ExecutionResult| {
-                state.insert_export_json_for_test("checkpoint", serde_json::json!(1));
+            writer,
+            move |state, checkpoint: &ExecutionResult| {
+                let mut state = inputs.build_state(state, checkpoint)?.into_state();
+                state.insert_export_json_for_test(
+                    "checkpoint",
+                    serde_json::json!(checkpoint.success_count),
+                );
                 Ok(state)
             },
+        )
+    }
+
+    async fn wait_for_backend_writes(backend: &RecordingBackend, count: usize, scenario: &str) {
+        let completed = tokio::time::timeout(Duration::from_secs(3), async {
+            while backend.states().len() < count {
+                backend.write_completed.notified().await;
+            }
+        })
+        .await;
+        assert!(
+            completed.is_ok(),
+            "{scenario}: backend must finish {count} writes within 3 seconds"
         );
-        let durability = saver.durability();
+    }
+
+    fn has_intent(state: &StateFile, id: &ResourceId) -> bool {
+        state.find_resource_for_id(id).is_some_and(|row| {
+            matches!(
+                row.current(),
+                carina_state::CurrentInstance::CreateOutcomeUnknown { .. }
+            )
+        })
+    }
+
+    fn write_cause(
+        error: &carina_core::executor::CreateIntentError,
+    ) -> &(dyn std::error::Error + Send + Sync + 'static) {
+        assert!(std::error::Error::source(error).is_some());
+        let carina_core::executor::CreateIntentError::NotRecorded { source, .. } = error else {
+            panic!("the intent error must retain its write cause");
+        };
+        source.as_ref()
+    }
+
+    #[tokio::test]
+    async fn create_intent_s2_second_writer_cannot_release_or_erase_an_unwritten_intent() {
+        let backend = Arc::new(RecordingBackend::slow_first());
+        let resource = Resource::with_provider("mock", "test.Resource", "first", None);
+        let permit = carina_core::test_utils::prepared_write::create_permit(&resource);
+        let id = resource.id.clone();
+        let mut saver = start_intent_saver(backend.clone(), resource);
         let sink = saver.checkpoint_sink();
+
+        // Occupy the saver, so both later publications precede its next read.
         sink.publish_for_test(&ExecutionResult::empty());
-        backend.first_started.notified().await;
-        assert_eq!(
-            durability.status_for_test().0,
-            CheckpointGeneration::default()
+        tokio::time::timeout(Duration::from_secs(3), backend.first_started.notified())
+            .await
+            .expect("S2: the initial backend write must start within 3 seconds");
+        let wait = sink.publish_create_intent_for_test(permit);
+        tokio::pin!(wait);
+        assert!(
+            futures::FutureExt::now_or_never(wait.as_mut()).is_none(),
+            "S2: an unwritten intent must leave its barrier pending"
         );
+
+        // This test publisher exercises another executor publication on the
+        // same saver, with no row for this intent.
+        sink.publish_for_test(&ExecutionResult::empty());
         backend.release_first.add_permits(1);
-        backend.write_completed.notified().await;
-        assert_eq!(
-            durability.status_for_test().0,
-            CheckpointGeneration::for_test(1),
-            "every saver must acknowledge the generation of the snapshot it wrote"
+        wait_for_backend_writes(&backend, 2, "S2").await;
+        let written = backend.states();
+        let retained = has_intent(&written[1], &id);
+        let barrier = futures::FutureExt::now_or_never(wait.as_mut());
+
+        // A saver may overlay the still-unsent intent onto the second writer's
+        // snapshot. Only that covering backend write may release the barrier.
+        assert!(
+            retained || barrier.is_none(),
+            "S2: the second writer's write without the intent released its barrier; backend retained intent row = {retained}"
         );
+        assert!(
+            retained,
+            "S2: the second writer erased an unwritten intent from the state received by the backend"
+        );
+        saver.stop(&ShutdownToken::running()).await;
+    }
+
+    #[tokio::test]
+    async fn create_intent_s3_import_replacing_queued_snapshot_preserves_intent_and_releases_barrier()
+     {
+        let backend = Arc::new(RecordingBackend::slow_first());
+        let resource = Resource::with_provider("mock", "test.Resource", "first", None);
+        let permit = carina_core::test_utils::prepared_write::create_permit(&resource);
+        let id = resource.id.clone();
+        let mut saver = start_intent_saver(backend.clone(), resource);
+        let import_publisher = saver.result_publisher();
+        let sink = saver.checkpoint_sink();
+
+        sink.publish_for_test(&ExecutionResult::empty());
+        tokio::time::timeout(Duration::from_secs(3), backend.first_started.notified())
+            .await
+            .expect("S3: the initial backend write must start within 3 seconds");
+        let wait = sink.publish_create_intent_for_test(permit);
+        tokio::pin!(wait);
+        assert!(
+            futures::FutureExt::now_or_never(wait.as_mut()).is_none(),
+            "S3: the queued intent must leave its barrier pending"
+        );
+
+        // Replace the intent-bearing watch slot while the first write is held.
+        // Do not republish the executor snapshot to rescue a stranded barrier.
+        import_publisher.publish(&ExecutionResult::empty());
+        backend.release_first.add_permits(1);
+        wait_for_backend_writes(&backend, 2, "S3").await;
+        let written = backend.states();
+        let retained = has_intent(&written[1], &id);
+        let barrier = tokio::time::timeout(Duration::from_secs(3), wait).await;
+        assert!(
+            barrier.is_ok(),
+            "S3: replacing the queued intent snapshot with an import snapshot stranded the barrier for 3 seconds; backend retained intent row = {retained}"
+        );
+        barrier
+            .unwrap()
+            .expect("S3: the retained intent's successful write must authorize the create");
+        assert!(
+            retained,
+            "S3: replacing the queued snapshot with an import snapshot lost the intent row received by the backend"
+        );
+        saver.stop(&ShutdownToken::running()).await;
+    }
+
+    #[tokio::test]
+    async fn saver_acknowledges_the_intents_in_the_snapshot_it_wrote() {
+        let backend = Arc::new(RecordingBackend::slow_first());
+        let resource = Resource::with_provider("mock", "test.Resource", "first", None);
+        let permit = carina_core::test_utils::prepared_write::create_permit(&resource);
+        let id = resource.id.clone();
+        let mut saver = start_intent_saver(backend.clone(), resource);
+        let sink = saver.checkpoint_sink();
+        let wait = sink.publish_create_intent_for_test(permit);
+        tokio::pin!(wait);
+        backend.first_started.notified().await;
+        assert!(futures::FutureExt::now_or_never(wait.as_mut()).is_none());
+        backend.release_first.add_permits(1);
+        wait.await
+            .expect("the intent's successful write releases it");
+        assert!(has_intent(&backend.states()[0], &id));
         saver.stop(&ShutdownToken::running()).await;
     }
 
@@ -455,14 +610,9 @@ mod tests {
         let backend = Arc::new(RecordingBackend::slow_first());
         let mut saver = start_saver(backend.clone());
         let publisher = checkpoint_publisher(&mut saver);
-        let durability = saver.durability();
 
         publisher(1);
         backend.first_started.notified().await;
-        assert_eq!(
-            durability.status_for_test().0,
-            CheckpointGeneration::default()
-        );
         publisher(2);
         publisher(3);
         backend.release_first.add_permits(1);
@@ -473,10 +623,6 @@ mod tests {
         let _final_base = saver.stop(&ShutdownToken::running()).await;
         assert_eq!(backend.writes(), [1, 3]);
         assert_eq!(backend.serials(), [1, 2]);
-        assert_eq!(
-            durability.status_for_test().0,
-            CheckpointGeneration::for_test(3)
-        );
     }
 
     #[tokio::test]
@@ -564,92 +710,116 @@ mod tests {
     async fn lock_not_held_stops_saver_without_consuming_later_snapshots() {
         let backend = Arc::new(RecordingBackend::immediate());
         backend.lose_lock.store(true, Ordering::SeqCst);
-        let mut saver = start_saver(backend.clone());
-        let durability = saver.durability();
-        let publisher = checkpoint_publisher(&mut saver);
-        publisher(1);
-        backend.write_completed.notified().await;
-        publisher(2);
-
-        let _final_base = saver.stop(&ShutdownToken::running()).await;
+        let resource = Resource::with_provider("mock", "test.Resource", "first", None);
+        let permit = carina_core::test_utils::prepared_write::create_permit(&resource);
+        let mut saver = start_intent_saver(backend.clone(), resource);
+        let sink = saver.checkpoint_sink();
+        let wait = sink.publish_create_intent_for_test(permit);
+        let error = wait.await.unwrap_err();
+        assert!(write_cause(&error).is::<crate::error::AppError>());
+        sink.publish_for_test(&ExecutionResult::empty());
+        saver.stop(&ShutdownToken::running()).await;
         assert_eq!(backend.attempts.load(Ordering::SeqCst), 1);
         assert!(backend.writes().is_empty());
-        assert_eq!(
-            durability.status_for_test(),
-            (
-                CheckpointGeneration::default(),
-                CheckpointGeneration::for_test(1),
-                true
-            )
-        );
     }
 
     #[tokio::test]
-    async fn create_intent_failed_write_marks_every_queued_generation_and_keeps_failure_after_success()
-     {
+    async fn create_intent_failed_write_fails_its_waiters_but_not_later_registrations() {
         let backend = Arc::new(RecordingBackend::slow_first());
         backend.fail_next_write.store(true, Ordering::SeqCst);
-        let mut saver = start_saver(backend.clone());
-        let durability = saver.durability();
-        let publisher = checkpoint_publisher(&mut saver);
-        publisher(1);
+        let first = Resource::with_provider("mock", "test.Resource", "first", None);
+        let second = Resource::with_provider("mock", "test.Resource", "second", None);
+        let first_permit = carina_core::test_utils::prepared_write::create_permit(&first);
+        let second_permit = carina_core::test_utils::prepared_write::create_permit(&second);
+        let later_permit = carina_core::test_utils::prepared_write::create_permit(&second);
+        let first_id = first.id.clone();
+        let second_id = second.id.clone();
+        let mut saver = start_intent_saver_with_writer(
+            vec![first, second],
+            MidRunStateWriter::unlocked_for_test(backend.clone()),
+        );
+        let sink = saver.checkpoint_sink();
+        let first_wait = sink.publish_create_intent_for_test(first_permit);
         backend.first_started.notified().await;
-        publisher(2);
+        let second_wait = sink.publish_create_intent_for_test(second_permit);
         backend.release_first.add_permits(1);
-        while backend.writes().is_empty() {
-            backend.write_completed.notified().await;
+        for error in [
+            first_wait.await.unwrap_err(),
+            second_wait.await.unwrap_err(),
+        ] {
+            let rendered = crate::error::format_error_with_source_chain(&error);
+            assert!(rendered.contains("was not sent"), "{rendered}");
+            assert_eq!(
+                rendered.matches("injected write failure").count(),
+                1,
+                "{rendered}"
+            );
+            assert!(write_cause(&error).is::<crate::error::AppError>());
         }
-        assert_eq!(backend.writes(), [2]);
-        assert_eq!(
-            durability.status_for_test(),
-            (
-                CheckpointGeneration::for_test(2),
-                CheckpointGeneration::for_test(2),
-                false
-            )
+        // A fresh token at the same address cannot inherit the failed attempt.
+        let later_wait = sink.publish_create_intent_for_test(later_permit);
+        later_wait
+            .await
+            .expect("intent registered after failure must survive");
+        sink.publish_for_test(&ExecutionResult::empty());
+        wait_for_backend_writes(&backend, 3, "failure followed by success").await;
+        assert!(
+            backend
+                .states()
+                .iter()
+                .all(|state| !has_intent(state, &first_id))
         );
-        publisher(3);
-        while backend.writes().len() < 2 {
-            backend.write_completed.notified().await;
-        }
-        assert_eq!(
-            durability.status_for_test(),
-            (
-                CheckpointGeneration::for_test(3),
-                CheckpointGeneration::for_test(2),
-                false
-            )
-        );
+        assert!(has_intent(backend.states().last().unwrap(), &second_id));
         saver.stop(&ShutdownToken::running()).await;
     }
 
     #[tokio::test]
-    async fn create_intent_build_failure_is_acknowledged_without_backend_write() {
+    async fn create_intent_build_failure_is_shared_with_all_waiters_without_backend_write() {
         let backend = Arc::new(RecordingBackend::immediate());
-        let build_failed = Arc::new(Notify::new());
-        let build_notify = build_failed.clone();
+        let first = Resource::with_provider("mock", "test.Resource", "first", None);
+        let second = Resource::with_provider("mock", "test.Resource", "second", None);
         let mut saver = IncrementalStateSaver::start(
             StateFile::new(),
             MidRunStateWriter::unlocked_for_test(backend.clone()),
             move |_, _: &ExecutionResult| {
-                build_notify.notify_one();
                 Err(crate::error::AppError::Backend(BackendError::LockNotFound(
                     "injected build failure".into(),
                 )))
             },
         );
-        let durability = saver.durability();
-        let publisher = checkpoint_publisher(&mut saver);
-        publisher(1);
-        build_failed.notified().await;
-        assert_eq!(
-            durability.status_for_test(),
-            (
-                CheckpointGeneration::default(),
-                CheckpointGeneration::for_test(1),
-                false
-            )
+        let sink = saver.checkpoint_sink();
+        let first_wait = sink.publish_create_intent_for_test(
+            carina_core::test_utils::prepared_write::create_permit(&first),
         );
+        let second_wait = sink.publish_create_intent_for_test(
+            carina_core::test_utils::prepared_write::create_permit(&second),
+        );
+        let first_error = first_wait.await.unwrap_err();
+        let second_error = second_wait.await.unwrap_err();
+        let carina_core::executor::CreateIntentError::NotRecorded {
+            source: first_cause,
+            ..
+        } = &first_error
+        else {
+            panic!("write failure must be retained");
+        };
+        let carina_core::executor::CreateIntentError::NotRecorded {
+            source: second_cause,
+            ..
+        } = &second_error
+        else {
+            panic!("write failure must be retained");
+        };
+        assert!(Arc::ptr_eq(first_cause, second_cause));
+        for error in [first_error, second_error] {
+            let rendered = crate::error::format_error_with_source_chain(&error);
+            assert_eq!(
+                rendered.matches("injected build failure").count(),
+                1,
+                "{rendered}"
+            );
+            assert!(!format!("{error:?}").contains("injected build failure"));
+        }
         assert_eq!(backend.attempts.load(Ordering::SeqCst), 0);
         saver.stop(&ShutdownToken::running()).await;
     }
@@ -662,31 +832,19 @@ mod tests {
             .await
             .unwrap();
         let heartbeat = carina_state::LockHeartbeat::start(backend.clone(), lock, || {});
-        let mut saver = IncrementalStateSaver::start(
-            StateFile::new(),
+        let resource = Resource::with_provider("mock", "test.Resource", "first", None);
+        let permit = carina_core::test_utils::prepared_write::create_permit(&resource);
+        let mut saver = start_intent_saver_with_writer(
+            vec![resource],
             MidRunStateWriter::locked(heartbeat.writer()),
-            |mut state, checkpoint: &ExecutionResult| {
-                state.insert_export_json_for_test(
-                    "checkpoint",
-                    serde_json::json!(checkpoint.success_count),
-                );
-                Ok(state)
-            },
         );
-        let durability = saver.durability();
-        let publisher = checkpoint_publisher(&mut saver);
-        publisher(1);
+        let sink = saver.checkpoint_sink();
+        let wait = sink.publish_create_intent_for_test(permit);
+        tokio::pin!(wait);
         backend.first_started.notified().await;
-        assert_eq!(
-            durability.status_for_test().0,
-            CheckpointGeneration::default()
-        );
+        assert!(futures::FutureExt::now_or_never(wait.as_mut()).is_none());
         backend.release_first.add_permits(1);
-        backend.write_completed.notified().await;
-        assert_eq!(
-            durability.status_for_test().0,
-            CheckpointGeneration::for_test(1)
-        );
+        wait.await.expect("locked write must release the intent");
         saver.stop(&ShutdownToken::running()).await;
         heartbeat.stop().await.unwrap();
     }
