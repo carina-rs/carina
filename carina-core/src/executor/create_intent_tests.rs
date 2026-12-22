@@ -57,6 +57,174 @@ fn intent_checkpoint_channel() -> (
     (acknowledger, sink, receiver)
 }
 
+async fn assert_checkpoint_drops_removed_managed_current(import: bool) {
+    let from = make_resource("from", &[]).id;
+    let to = make_resource("to", &[]).id;
+    let written = Arc::new(Mutex::new(Vec::new()));
+    let writes = Arc::clone(&written);
+    let (sink, mut saver) =
+        ExecutionCheckpointSink::channel(move |snapshot: Arc<ExecutionResult>| {
+            writes.lock().unwrap().push(snapshot);
+            futures::future::ready(Ok::<_, std::io::Error>(()))
+        });
+    let mut result = ExecutionResult::empty();
+    result.managed_current.insert(
+        from.clone(),
+        Current::from_snapshot(
+            State::existing(from.clone(), HashMap::new()).with_identifier("existing"),
+        ),
+    );
+    sink.publish_for_test(&result);
+    saver.next().await.unwrap().persist().await.unwrap();
+    assert!(
+        written.lock().unwrap()[0]
+            .managed_current
+            .contains_key(&from)
+    );
+
+    // A deferred Move removes its source address when it takes over the child.
+    result.managed_current.remove(&from);
+    result.managed_current.insert(
+        to.clone(),
+        Current::from_snapshot(
+            State::existing(to.clone(), HashMap::new()).with_identifier("existing"),
+        ),
+    );
+    sink.publish_for_test(&result);
+    if import {
+        sink.result_publisher().publish(&ExecutionResult::empty());
+    }
+    saver.next().await.unwrap().persist().await.unwrap();
+    let written = written.lock().unwrap();
+    assert!(
+        !written[1].managed_current.contains_key(&from),
+        "the prepared checkpoint resurrected a managed_current entry removed by the executor"
+    );
+    assert!(written[1].managed_current.contains_key(&to));
+}
+
+#[tokio::test]
+async fn create_intent_executor_checkpoint_drops_removed_managed_current() {
+    assert_checkpoint_drops_removed_managed_current(false).await;
+}
+
+#[tokio::test]
+async fn create_intent_import_checkpoint_drops_removed_managed_current() {
+    assert_checkpoint_drops_removed_managed_current(true).await;
+}
+
+async fn assert_pending_child_survives_older_checkpoint(import: bool) {
+    let resource = make_resource("child", &[]);
+    let unrelated = make_resource("unrelated", &[]);
+    let permit = crate::test_utils::prepared_write::create_permit(&resource);
+    let written = Arc::new(Mutex::new(Vec::new()));
+    let writes = Arc::clone(&written);
+    let (sink, mut saver) =
+        ExecutionCheckpointSink::channel(move |snapshot: Arc<ExecutionResult>| {
+            writes.lock().unwrap().push(snapshot);
+            futures::future::ready(Ok::<_, std::io::Error>(()))
+        });
+    sink.publish_for_test(&ExecutionResult::empty());
+    if import {
+        sink.result_publisher().publish(&ExecutionResult::empty());
+    }
+    let selected = saver.next().await.unwrap();
+
+    // Register a synthesized child before publishing its accumulator. Only the
+    // child's metadata may accompany its intent into the already selected write.
+    let mut result = ExecutionResult::empty();
+    result.runtime_synthesized_resources =
+        vec![resolved(resource.clone()), resolved(unrelated.clone())];
+    result.managed_current.insert(
+        unrelated.id.clone(),
+        Current::from_snapshot(
+            State::existing(unrelated.id.clone(), HashMap::new()).with_identifier("existing"),
+        ),
+    );
+    let (mut accumulated, _) = ExecutionAccumulator::new(result);
+    let (_barrier, pending) = sink.create_intent(permit.into_write());
+    accumulated.insert_create_intent(pending);
+    selected.persist().await.unwrap();
+    {
+        let written = written.lock().unwrap();
+        assert!(written[0].managed_current.is_empty());
+        assert_eq!(written[0].runtime_synthesized_resources.len(), 1);
+        assert_eq!(written[0].runtime_synthesized_resources[0].id, resource.id);
+        assert!(matches!(
+            written[0].applied_states.get(&resource.id),
+            Some(Applied::CreateOutcomeUnknown(_))
+        ));
+    }
+
+    // Ending the intent drops its unpublished metadata even if an import write
+    // replaces the executor's next publication.
+    accumulated.insert_unpublished(resource.id.clone(), Applied::CreateEnded);
+    sink.result_publisher().publish(&ExecutionResult::empty());
+    saver.next().await.unwrap().persist().await.unwrap();
+    let written = written.lock().unwrap();
+    assert!(written[1].runtime_synthesized_resources.is_empty());
+    assert!(matches!(
+        written[1].applied_states.get(&resource.id),
+        Some(Applied::CreateEnded)
+    ));
+}
+
+#[tokio::test]
+async fn create_intent_unpublished_child_survives_older_executor_checkpoint() {
+    assert_pending_child_survives_older_checkpoint(false).await;
+}
+
+#[tokio::test]
+async fn create_intent_unpublished_child_survives_older_import_checkpoint() {
+    assert_pending_child_survives_older_checkpoint(true).await;
+}
+
+#[tokio::test]
+async fn create_intent_executor_checkpoint_keeps_its_selected_metadata() {
+    let id = make_resource("selected", &[]).id;
+    let written = Arc::new(Mutex::new(Vec::new()));
+    let writes = Arc::clone(&written);
+    let (sink, mut saver) =
+        ExecutionCheckpointSink::channel(move |snapshot: Arc<ExecutionResult>| {
+            writes.lock().unwrap().push(snapshot);
+            futures::future::ready(Ok::<_, std::io::Error>(()))
+        });
+    let mut result = ExecutionResult::empty();
+    result.managed_current.insert(
+        id.clone(),
+        Current::from_snapshot(
+            State::existing(id.clone(), HashMap::new()).with_identifier("existing"),
+        ),
+    );
+    sink.publish_for_test(&result);
+    let selected = saver.next().await.unwrap();
+    sink.publish_for_test(&ExecutionResult::empty());
+    selected.persist().await.unwrap();
+    assert!(written.lock().unwrap()[0].managed_current.contains_key(&id));
+}
+
+#[tokio::test]
+async fn create_intent_result_checkpoint_without_executor_preserves_destroy_metadata() {
+    let id = make_resource("destroyed", &[]).id;
+    let written = Arc::new(Mutex::new(Vec::new()));
+    let writes = Arc::clone(&written);
+    let (sink, mut saver) =
+        ExecutionCheckpointSink::channel(move |snapshot: Arc<ExecutionResult>| {
+            writes.lock().unwrap().push(snapshot);
+            futures::future::ready(Ok::<_, std::io::Error>(()))
+        });
+    let mut result = ExecutionResult::empty();
+    result
+        .successfully_deleted
+        .insert(DeletedInstanceKey::current(id, "existing"));
+    sink.result_publisher().publish(&result);
+    saver.next().await.unwrap().persist().await.unwrap();
+    assert_eq!(
+        written.lock().unwrap()[0].successfully_deleted,
+        result.successfully_deleted
+    );
+}
+
 #[tokio::test]
 async fn create_intent_s1_registration_before_insertion_requires_its_own_written_snapshot() {
     let resource = make_resource("first", &[]);

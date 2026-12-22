@@ -56,14 +56,30 @@ impl Project {
     }
 
     fn delayed(&self, source: &str, unlocked: bool) -> Running {
+        let running = self.delayed_resource(source, unlocked, "tracked", &[]);
+        self.intent_at_entry();
+        running
+    }
+
+    fn delayed_resource(
+        &self,
+        source: &str,
+        unlocked: bool,
+        identity: &str,
+        controls: &[(&str, &str)],
+    ) -> Running {
         let mut command = self.command();
         command.args(["apply", source, "--auto-approve"]);
         if unlocked {
             command.arg("--lock=false");
         }
         command
+            .envs(controls.iter().copied())
             .env("CARINA_MOCK_CREATE_DELAY_MS", "60000")
-            .env("CARINA_MOCK_CREATE_DELAY_MS_FOR", "test.resource.tracked")
+            .env(
+                "CARINA_MOCK_CREATE_DELAY_MS_FOR",
+                format!("test.resource.{identity}"),
+            )
             .env("CARINA_MOCK_CREATE_READY_PATH", self.0.path().join("ready"))
             .env(
                 "CARINA_MOCK_CREATE_ENTRY_STATE_PATH",
@@ -90,26 +106,30 @@ impl Project {
             );
             self.0.path().join("ready").exists()
         });
-        self.intent_at_entry();
+        self.intent_at_entry_for(identity);
         running
     }
 
     fn intent(&self) -> Value {
-        Self::assert_intent(self.state())
+        Self::assert_prefixed_intent(Self::assert_intent(self.state(), "tracked"))
     }
 
     fn intent_at_entry(&self) -> Value {
-        let bytes = fs::read(self.0.path().join("create-entry-state.json"))
-            .expect("mock must snapshot state before signalling ready");
-        Self::assert_intent(serde_json::from_slice(&bytes).unwrap())
+        Self::assert_prefixed_intent(self.intent_at_entry_for("tracked"))
     }
 
-    fn assert_intent(state: Value) -> Value {
+    fn intent_at_entry_for(&self, identity: &str) -> Value {
+        let bytes = fs::read(self.0.path().join("create-entry-state.json"))
+            .expect("mock must snapshot state before signalling ready");
+        Self::assert_intent(serde_json::from_slice(&bytes).unwrap(), identity)
+    }
+
+    fn assert_intent(state: Value, identity: &str) -> Value {
         assert_eq!(state["version"], 23, "captured create state: {state:#}");
         let rows = state["resources"].as_array().unwrap();
         let row = rows
             .iter()
-            .find(|row| row["identity"] == "tracked")
+            .find(|row| row["identity"] == identity)
             .expect("dispatched create must already have a state row");
         assert_eq!(
             row["current"]["kind"], "create_outcome_unknown",
@@ -120,13 +140,18 @@ impl Project {
                 .as_str()
                 .is_some_and(|value| !value.is_empty())
         );
+        assert!(row["current"]["issued_names"].is_object(), "{state:#}");
+        row.clone()
+    }
+
+    fn assert_prefixed_intent(row: Value) -> Value {
         assert!(
             row["current"]["issued_names"]["name"]
                 .as_str()
                 .is_some_and(|name| name.starts_with("intent-")),
-            "{state:#}"
+            "{row:#}"
         );
-        row.clone()
+        row
     }
 
     fn release(&self) {
@@ -187,6 +212,58 @@ fn create_intent_is_durable_at_provider_entry() {
         project.state()["resources"][0]["current"]["kind"],
         "applied"
     );
+}
+
+#[test]
+fn create_intent_runtime_synthesized_child_is_durable_at_provider_entry() {
+    let project = Project::new();
+    project.write(
+        r#"provider mock {}
+let producer = mock.test.deferred_source { name = "producer" }
+let children = for item in producer.generated_strings {
+  mock.test.resource { name = "intent-${item}" }
+}
+"#,
+    );
+    let output = project
+        .command()
+        .args(["plan", ".", "--out", "plan.json"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", text(&output));
+    let plan: Value =
+        serde_json::from_slice(&fs::read(project.0.path().join("plan.json")).unwrap()).unwrap();
+    assert!(
+        plan["plan"]["effects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|effect| effect.get("DeferredCreate").is_some()),
+        "the child must be synthesized from the apply-time list: {plan:#}"
+    );
+
+    let mut child = project.delayed_resource(
+        ".",
+        false,
+        "children.child",
+        &[("CARINA_MOCK_GENERATED_STRINGS", r#"["child"]"#)],
+    );
+    let at_entry = project.intent_at_entry_for("children.child");
+    // Explicit names record an empty map; the issued_names field must still be
+    // present alongside started_at before this synthesized child's create.
+    assert_eq!(at_entry["current"]["issued_names"], serde_json::json!({}));
+    let durable = Project::assert_intent(project.state(), "children.child");
+    assert_eq!(at_entry["current"], durable["current"]);
+    project.release();
+    assert!(child.wait().success());
+    let state = project.state();
+    let row = state["resources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["identity"] == "children.child")
+        .unwrap();
+    assert_eq!(row["current"]["kind"], "applied", "{state:#}");
 }
 
 #[test]

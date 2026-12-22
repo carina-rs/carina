@@ -13,6 +13,7 @@
 
 pub(crate) mod basic;
 mod checkpoint;
+use checkpoint::CheckpointSnapshot;
 pub use checkpoint::{CheckpointToPersist, ExecutionCheckpointReceiver, ExecutionResultPublisher};
 mod create_intent;
 #[cfg(any(test, feature = "test-utils"))]
@@ -1019,13 +1020,13 @@ pub async fn read_data_source_with_retry_observed(
 /// let _ = CheckpointAcknowledger::channel();
 /// ```
 pub struct ExecutionCheckpointSink<S = ModuleSource> {
-    publish: Arc<dyn Fn(Arc<ExecutionResult<S>>) + Send + Sync>,
+    publish: Arc<dyn Fn(CheckpointSnapshot<S>) + Send + Sync>,
     intents: CreateIntents<S>,
 }
 
 impl<S: Clone> ExecutionCheckpointSink<S> {
     fn with_intents(
-        publish: impl Fn(Arc<ExecutionResult<S>>) + Send + Sync + 'static,
+        publish: impl Fn(CheckpointSnapshot<S>) + Send + Sync + 'static,
         intents: CreateIntents<S>,
     ) -> Self {
         Self {
@@ -1039,7 +1040,7 @@ impl<S: Clone> ExecutionCheckpointSink<S> {
     #[doc(hidden)]
     pub fn new(publish: impl Fn(Arc<ExecutionResult<S>>) + Send + Sync + 'static) -> Self
     where
-        S: Send + 'static,
+        S: Send + Sync + 'static,
     {
         let (acknowledger, intents) = CheckpointAcknowledger::channel();
         let writer_intents = intents.clone();
@@ -1058,7 +1059,7 @@ impl<S: Clone> ExecutionCheckpointSink<S> {
     #[doc(hidden)]
     pub fn noop() -> Self
     where
-        S: Send + 'static,
+        S: Send + Sync + 'static,
     {
         Self::new(drop)
     }
@@ -1070,8 +1071,9 @@ impl<S: Clone> ExecutionCheckpointSink<S> {
     }
 
     fn publish_owned(&self, result: ExecutionResult<S>) {
-        self.intents.observe(&result);
-        (self.publish)(Arc::new(result));
+        let result = Arc::new(result);
+        self.intents.observe(Arc::clone(&result));
+        (self.publish)(CheckpointSnapshot::Executor(result));
     }
 }
 
@@ -1983,7 +1985,13 @@ impl<S: Clone> ExecutionAccumulator<S> {
         let unknown = intent.unknown().clone();
         let id = unknown.id().clone();
         self.insert_unpublished(id.clone(), Applied::CreateOutcomeUnknown(unknown));
-        intent.register(self.fields.clone().into_result(self.applied_states.clone()));
+        intent.register(
+            self.fields
+                .runtime_synthesized_resources
+                .iter()
+                .find(|resource| resource.id == id)
+                .cloned(),
+        );
         self.pending_create_intents.insert(id, intent);
     }
 

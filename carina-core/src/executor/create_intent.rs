@@ -5,10 +5,11 @@ use std::sync::{Arc, Mutex};
 
 use tokio::sync::watch;
 
+use super::checkpoint::CheckpointSnapshot;
 use super::{Applied, CreateRequest, ExecutionCheckpointSink, ExecutionResult, PreparedWrite};
 use crate::provider::UnknownCreateOutcome;
 use crate::replacement::CreatePermit;
-use crate::resource::ResourceId;
+use crate::resource::{ResolvedResource, ResourceId};
 use crate::shutdown::ShutdownToken;
 
 type WriteFailure = Arc<dyn std::error::Error + Send + Sync>;
@@ -28,17 +29,20 @@ enum IntentStatus {
     Failed(WriteFailure),
 }
 
-struct TrackedIntent {
+struct TrackedIntent<S> {
     unknown: UnknownCreateOutcome,
+    // Registration can precede the publication that contains this child. Keep
+    // only its resource until this intent ends, without changing executor context.
+    runtime_synthesized_resource: Option<ResolvedResource<S>>,
     status: watch::Sender<IntentStatus>,
 }
 
 struct IntentRegistry<S> {
-    pending: HashMap<CreateIntentId, TrackedIntent>,
+    pending: HashMap<CreateIntentId, TrackedIntent<S>>,
     // Completed executor outcomes outlive coalesced publications. In particular,
     // an ended intent must clear a stale queued intent instead of resurrecting it.
     outcomes: HashMap<ResourceId, Applied>,
-    context: ExecutionResult<S>,
+    context: Option<Arc<ExecutionResult<S>>>,
     closed: Option<WriteFailure>,
 }
 
@@ -46,9 +50,12 @@ struct IntentRegistry<S> {
 pub(super) struct CreateIntents<S>(Arc<Mutex<IntentRegistry<S>>>);
 
 impl<S: Clone> CreateIntents<S> {
-    fn register(&self, intent: &PendingCreateIntent<S>, context: ExecutionResult<S>) {
+    fn register(
+        &self,
+        intent: &PendingCreateIntent<S>,
+        runtime_synthesized_resource: Option<ResolvedResource<S>>,
+    ) {
         let mut registry = self.0.lock().expect("create intent registry poisoned");
-        retain_context(&mut registry.context, &context);
         if let Some(source) = &registry.closed {
             intent
                 .status
@@ -58,15 +65,16 @@ impl<S: Clone> CreateIntents<S> {
                 intent.id.clone(),
                 TrackedIntent {
                     unknown: intent.unknown.clone(),
+                    runtime_synthesized_resource,
                     status: intent.status.clone(),
                 },
             );
         }
     }
 
-    pub(super) fn observe(&self, snapshot: &ExecutionResult<S>) {
+    pub(super) fn observe(&self, snapshot: Arc<ExecutionResult<S>>) {
         let mut registry = self.0.lock().expect("create intent registry poisoned");
-        retain_context(&mut registry.context, snapshot);
+        registry.context = Some(snapshot);
     }
 
     /// This is the writing side's single snapshot-building step. Publishers do
@@ -74,15 +82,40 @@ impl<S: Clone> CreateIntents<S> {
     /// actually receives, before starting either the state build or the I/O.
     pub(super) fn prepare(
         &self,
-        snapshot: &ExecutionResult<S>,
+        snapshot: &CheckpointSnapshot<S>,
     ) -> (Arc<ExecutionResult<S>>, HashSet<CreateIntentId>) {
         let registry = self.0.lock().expect("create intent registry poisoned");
-        let mut snapshot = snapshot.clone();
-        retain_context(&mut snapshot, &registry.context);
+        // ponytail: cloning the cumulative snapshot and recorded outcomes costs
+        // O(result size) per write; use shared persistent snapshots or delta
+        // checkpoints if very large plans make this ceiling material.
+        let mut snapshot = match snapshot {
+            CheckpointSnapshot::Executor(snapshot) => snapshot.as_ref().clone(),
+            CheckpointSnapshot::Result(snapshot) => {
+                let mut snapshot = snapshot.as_ref().clone();
+                // Standalone destroy has no executor context; its own snapshot
+                // remains authoritative for deletion metadata.
+                if let Some(context) = &registry.context {
+                    replace_executor_metadata(&mut snapshot, context);
+                }
+                snapshot
+            }
+        };
         snapshot.applied_states.extend(registry.outcomes.clone());
+        let mut runtime_resource_ids: HashSet<_> = snapshot
+            .runtime_synthesized_resources
+            .iter()
+            .map(|resource| resource.id.clone())
+            .collect();
         #[allow(clippy::iter_over_hash_type)]
         // commutative: the executor registers one live intent per resource id
         for (id, intent) in &registry.pending {
+            if let Some(resource) = &intent.runtime_synthesized_resource
+                && runtime_resource_ids.insert(resource.id.clone())
+            {
+                snapshot
+                    .runtime_synthesized_resources
+                    .push(resource.clone());
+            }
             snapshot.applied_states.insert(
                 id.resource_id.clone(),
                 Applied::CreateOutcomeUnknown(intent.unknown.clone()),
@@ -95,37 +128,24 @@ impl<S: Clone> CreateIntents<S> {
     }
 }
 
-/// Keep the executor metadata needed to write intents and their outcomes even
-/// when an import/result publisher replaces its queued snapshot.
-fn retain_context<S: Clone>(target: &mut ExecutionResult<S>, source: &ExecutionResult<S>) {
-    for resource in &source.runtime_synthesized_resources {
-        if !target
-            .runtime_synthesized_resources
-            .iter()
-            .any(|old| old.id == resource.id)
-        {
-            target.runtime_synthesized_resources.push(resource.clone());
-        }
-    }
-    for replacement in &source.replacement_writeback {
-        if !target
-            .replacement_writeback
-            .iter()
-            .any(|old| old.target() == replacement.target())
-        {
-            target.replacement_writeback.push(replacement.clone());
-        }
-    }
+/// Import/destroy snapshots carry their own results, but executor metadata comes
+/// from its latest publication, including removals. Registration never changes it.
+fn replace_executor_metadata<S: Clone>(
+    target: &mut ExecutionResult<S>,
+    source: &ExecutionResult<S>,
+) {
     target
-        .managed_current
-        .extend(source.managed_current.clone());
-    target.recovery_reads.extend(source.recovery_reads.clone());
+        .runtime_synthesized_resources
+        .clone_from(&source.runtime_synthesized_resources);
+    target
+        .replacement_writeback
+        .clone_from(&source.replacement_writeback);
+    target.managed_current.clone_from(&source.managed_current);
+    target.recovery_reads.clone_from(&source.recovery_reads);
     target
         .successfully_deleted
-        .extend(source.successfully_deleted.clone());
-    target
-        .failed_refreshes
-        .extend(source.failed_refreshes.clone());
+        .clone_from(&source.successfully_deleted);
+    target.failed_refreshes.clone_from(&source.failed_refreshes);
 }
 
 /// The single saver owns this capability. Dropping it fails only intents that
@@ -139,7 +159,7 @@ impl<S: Clone> CheckpointAcknowledger<S> {
         let intents = CreateIntents(Arc::new(Mutex::new(IntentRegistry {
             pending: HashMap::new(),
             outcomes: HashMap::new(),
-            context: ExecutionResult::empty(),
+            context: None,
             closed: None,
         })));
         (
@@ -326,8 +346,8 @@ impl<S: Clone> PendingCreateIntent<S> {
         &self.unknown
     }
 
-    pub(super) fn register(&self, context: ExecutionResult<S>) {
-        self.intents.register(self, context);
+    pub(super) fn register(&self, runtime_synthesized_resource: Option<ResolvedResource<S>>) {
+        self.intents.register(self, runtime_synthesized_resource);
     }
 
     pub(super) fn finish(self, applied: &Applied) {

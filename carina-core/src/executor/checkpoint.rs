@@ -7,23 +7,33 @@ use tokio::sync::watch;
 
 use super::{CheckpointAcknowledger, CreateIntents, ExecutionCheckpointSink, ExecutionResult};
 
+#[derive(Clone)]
+pub(super) enum CheckpointSnapshot<S> {
+    Executor(Arc<ExecutionResult<S>>),
+    Result(Arc<ExecutionResult<S>>),
+}
+
 /// Publishes import or destroy results. The writer includes pending intents
 /// regardless of which publisher supplied its selected snapshot.
 #[derive(Clone)]
 pub struct ExecutionResultPublisher<S = crate::resource::ModuleSource> {
-    publish: Arc<dyn Fn(Arc<ExecutionResult<S>>) + Send + Sync>,
+    publish: Arc<dyn Fn(CheckpointSnapshot<S>) + Send + Sync>,
 }
 
 impl<S: Clone> ExecutionResultPublisher<S> {
     pub fn publish(&self, result: &ExecutionResult<S>) {
-        (self.publish)(Arc::new(result.clone()));
+        (self.publish)(CheckpointSnapshot::Result(Arc::new(result.clone())));
     }
 
     #[cfg(any(test, feature = "test-utils"))]
     #[doc(hidden)]
     pub fn new(publish: impl Fn(Arc<ExecutionResult<S>>) + Send + Sync + 'static) -> Self {
         Self {
-            publish: Arc::new(publish),
+            publish: Arc::new(move |snapshot| {
+                let (CheckpointSnapshot::Executor(snapshot) | CheckpointSnapshot::Result(snapshot)) =
+                    snapshot;
+                publish(snapshot);
+            }),
         }
     }
 
@@ -40,7 +50,7 @@ impl<S: Clone> ExecutionResultPublisher<S> {
 /// The persistence half of exactly one checkpoint sink. It exposes neither an
 /// acknowledger nor an operation accepting caller-supplied intent identities.
 pub struct ExecutionCheckpointReceiver<S, W> {
-    receiver: watch::Receiver<Option<Arc<ExecutionResult<S>>>>,
+    receiver: watch::Receiver<Option<CheckpointSnapshot<S>>>,
     acknowledger: CheckpointAcknowledger<S>,
     intents: CreateIntents<S>,
     write: W,
@@ -80,7 +90,7 @@ impl<S: Clone> ExecutionCheckpointSink<S> {
     }
 }
 
-impl<S, W> ExecutionCheckpointReceiver<S, W> {
+impl<S: Clone, W> ExecutionCheckpointReceiver<S, W> {
     /// Wait for the newest cumulative snapshot. The returned obligation keeps
     /// the snapshot paired with this receiver until its write finishes.
     pub async fn next(&mut self) -> Option<CheckpointToPersist<'_, S, W>> {
@@ -99,7 +109,7 @@ impl<S, W> ExecutionCheckpointReceiver<S, W> {
 /// the intents in the written snapshot; failure ends every unsent intent waiting at the failure.
 /// Construction and acknowledgement are private to the paired channel.
 pub struct CheckpointToPersist<'a, S, W> {
-    snapshot: Arc<ExecutionResult<S>>,
+    snapshot: CheckpointSnapshot<S>,
     acknowledger: &'a CheckpointAcknowledger<S>,
     intents: &'a CreateIntents<S>,
     write: &'a mut W,
