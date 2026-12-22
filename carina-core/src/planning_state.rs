@@ -391,7 +391,11 @@ pub fn build_destroy_delete_effects(
         dependencies.extend_projected(resource.state_explicit_destroy_dependencies());
         let mut explicit_dependencies = resource.explicit_dependencies().clone();
         dependencies.extend_projected(&row.dependency_bindings);
-        dependencies.extend_projected(&row.directives.depends_on.clone().into());
+        dependencies.extend_projected(
+            &crate::resource::StateDestroyDependencies::without_recorded_kinds(
+                row.directives.depends_on.clone(),
+            ),
+        );
         explicit_dependencies.extend(row.directives.depends_on.iter().cloned());
         delete_effects.push(Effect::Delete {
             id: row.id.clone(),
@@ -399,7 +403,7 @@ pub fn build_destroy_delete_effects(
             generation: EffectGeneration::Current,
             directives: resource.directives.clone(),
             binding: resource.binding.clone(),
-            dependencies,
+            dependencies: dependencies.into(),
             explicit_dependencies,
             blocked_by_updates: ResolvedDependencies::default(),
         });
@@ -451,7 +455,7 @@ pub fn deposed_delete_effects_for_row(
                 generation: EffectGeneration::Deposed(deposed.key.clone()),
                 directives: Default::default(),
                 binding: row.binding.clone(),
-                dependencies: deposed.dependency_bindings.clone(),
+                dependencies: deposed.dependency_bindings.clone().into(),
                 explicit_dependencies: ResolvedDependencies::default(),
                 blocked_by_updates: blocked_by_current_resume.clone(),
                 previous_attributes: deposed.attributes.clone(),

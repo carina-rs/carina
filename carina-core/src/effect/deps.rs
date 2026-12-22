@@ -1396,7 +1396,8 @@ mod tests {
             generation: crate::effect::EffectGeneration::Current,
             directives: Default::default(),
             binding: Some(absolute_binding(identity)),
-            dependencies: crate::test_support::persisted(resolved_dependencies(dependencies)),
+            dependencies: crate::test_support::persisted(resolved_dependencies(dependencies))
+                .into(),
             explicit_dependencies: Default::default(),
             blocked_by_updates: resolved_dependencies(blocked_by_updates),
         }
@@ -1892,7 +1893,7 @@ mod tests {
             generation: crate::effect::EffectGeneration::Current,
             directives: Default::default(),
             binding: Some(absolute_binding("child")),
-            dependencies: crate::test_support::persisted(resolved_dependencies(&["parent"])),
+            dependencies: crate::test_support::persisted(resolved_dependencies(&["parent"])).into(),
             explicit_dependencies: Default::default(),
             blocked_by_updates: Default::default(),
         };
@@ -1932,7 +1933,8 @@ mod tests {
             generation: crate::effect::EffectGeneration::Current,
             directives: Default::default(),
             binding: Some(absolute_binding("listener")),
-            dependencies: crate::test_support::persisted(resolved_dependencies(&["cert_issued"])),
+            dependencies: crate::test_support::persisted(resolved_dependencies(&["cert_issued"]))
+                .into(),
             explicit_dependencies: Default::default(),
             blocked_by_updates: Default::default(),
         };
@@ -2048,7 +2050,8 @@ mod tests {
             generation: crate::effect::EffectGeneration::Current,
             directives: Default::default(),
             binding: Some(absolute_binding("listener")),
-            dependencies: crate::test_support::persisted(resolved_dependencies(&["missing_wait"])),
+            dependencies: crate::test_support::persisted(resolved_dependencies(&["missing_wait"]))
+                .into(),
             explicit_dependencies: Default::default(),
             blocked_by_updates: Default::default(),
         };
@@ -2083,7 +2086,7 @@ mod tests {
             generation: crate::effect::EffectGeneration::Current,
             directives: Default::default(),
             binding: Some(absolute_binding("consumer")),
-            dependencies: crate::test_support::persisted([query.clone()]),
+            dependencies: crate::test_support::persisted([query.clone()]).into(),
             explicit_dependencies: Default::default(),
             blocked_by_updates: Default::default(),
         };

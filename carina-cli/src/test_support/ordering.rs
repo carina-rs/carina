@@ -1,4 +1,5 @@
 use super::TestCommandRuntime;
+use carina_core::resource::PersistedDestroyDependencies;
 use carina_core::{
     parser::ProviderContext,
     resource::{ResolvedResourceId, ResourceId, ResourceIdentity, StateDestroyDependencies},
@@ -111,9 +112,11 @@ async fn orphan_command_output(mode: &str, test_name: &str) {
             "beta" => Some("alpha"),
             _ => None,
         };
-        let dependencies =
-            StateDestroyDependencies::decode_persisted(dependency.map(id).into_iter().collect())
-                .unwrap();
+        let dependencies = PersistedDestroyDependencies::decode_persisted(
+            dependency.map(id).into_iter().collect(),
+        )
+        .map(StateDestroyDependencies::without_recorded_kinds)
+        .unwrap();
         if name == "beta" {
             {
                 let mut directives = row.directives().clone();

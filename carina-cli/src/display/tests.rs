@@ -307,7 +307,7 @@ fn apply_plan_displays_missing_persisted_destroy_dependency_warning() {
         generation: generation.clone(),
         directives: Default::default(),
         binding: Some(absolute_binding("orphan")),
-        dependencies: crate::test_support::persisted([missing.clone()]),
+        dependencies: crate::test_support::persisted([missing.clone()]).into(),
         explicit_dependencies: Default::default(),
         blocked_by_updates: Default::default(),
     });
@@ -1230,7 +1230,8 @@ fn delete_record_effect(binding: &'static str) -> Effect {
         binding: Some(absolute_binding(binding)),
         dependencies: crate::test_support::persisted([ResolvedResourceId::new(
             certificate_resource().id,
-        )]),
+        )])
+        .into(),
         explicit_dependencies: Default::default(),
         blocked_by_updates: Default::default(),
     }

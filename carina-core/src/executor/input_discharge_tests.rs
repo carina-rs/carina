@@ -281,7 +281,7 @@ fn replacement_with_delete_dependencies(
         previous_attributes: std::collections::BTreeMap::new(),
         directives: Default::default(),
         binding: create.binding.clone(),
-        dependencies,
+        dependencies: dependencies.into(),
         explicit_dependencies: Default::default(),
         blocked_by_updates: Default::default(),
     };
@@ -1897,7 +1897,7 @@ async fn input_discharge_conflicting_child_in_cbd_parent_window_keeps_old_on_rej
             generation: EffectGeneration::Current,
             directives: Default::default(),
             binding: Some(absolute_binding("children[0]")),
-            dependencies: crate::test_support::persisted([parent.resolved_id()]),
+            dependencies: crate::test_support::persisted([parent.resolved_id()]).into(),
             explicit_dependencies: Default::default(),
             blocked_by_updates: Default::default(),
             previous_attributes: Default::default(),

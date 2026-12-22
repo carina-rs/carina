@@ -6055,7 +6055,8 @@ mod apply_state_save_tests {
             binding: Some(absolute_binding("validation_records[0]")),
             dependencies: crate::test_support::persisted([
                 ResolvedResourceId::with_provider_identity("aws", "acm.Certificate", "cert", None),
-            ]),
+            ])
+            .into(),
             explicit_dependencies: Default::default(),
             blocked_by_updates: Default::default(),
         });
@@ -6120,7 +6121,8 @@ mod apply_state_save_tests {
             binding: Some(absolute_binding("validation_records[0]")),
             dependencies: crate::test_support::persisted([
                 ResolvedResourceId::with_provider_identity("aws", "acm.Certificate", "cert", None),
-            ]),
+            ])
+            .into(),
             explicit_dependencies: Default::default(),
             blocked_by_updates: Default::default(),
         }
@@ -7484,7 +7486,7 @@ mod apply_state_save_tests {
             generation: EffectGeneration::Current,
             directives: Default::default(),
             binding: Some(absolute_binding("main")),
-            dependencies: crate::test_support::persisted([old_dependency.clone()]),
+            dependencies: crate::test_support::persisted([old_dependency.clone()]).into(),
             explicit_dependencies: Default::default(),
             blocked_by_updates: Default::default(),
         };
@@ -9091,7 +9093,7 @@ mod export_writeback_tests {
                     Some(marker) if marker.missing_attributes().contains("computed")
                 ));
                 assert_eq!(
-                    present.state().dependency_bindings,
+                    *present.state().dependency_bindings,
                     crate::test_support::persisted([ResolvedResourceId::with_provider_identity(
                         "mock",
                         "test.Resource",

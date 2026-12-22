@@ -34,8 +34,8 @@ use crate::resource::DataSource;
 use crate::resource::{
     AbsoluteBindingAddress, DeposedKey, Directives, LoopElementOrigin, ModuleSource, NoPlaceholder,
     PlanValueKind, ResolvedDataSource, ResolvedDependencies, ResolvedResource, ResolvedResourceId,
-    ResourceId, ResourceIdentity, SavedModuleSource, SchemaUnresolvedResource, SnapshotLeaf,
-    SnapshotValue, State, StateDestroyDependencies, Value,
+    ResourceId, ResourceIdentity, SavedModuleSource, SavedPlanDestroyDependencies,
+    SchemaUnresolvedResource, SnapshotLeaf, SnapshotValue, State, StateDestroyDependencies, Value,
 };
 use crate::schema::FieldName;
 use crate::wait::ManagedWaitTarget;
@@ -209,12 +209,8 @@ pub struct DeferredReplaceDelete {
     pub directives: Directives,
     #[serde(default)]
     pub binding: Option<AbsoluteBindingAddress>,
-    #[serde(
-        default,
-        serialize_with = "crate::resource::serialize_saved_state_destroy_dependencies",
-        deserialize_with = "crate::resource::deserialize_saved_state_destroy_dependencies"
-    )]
-    pub dependencies: StateDestroyDependencies,
+    #[serde(default)]
+    pub dependencies: SavedPlanDestroyDependencies,
     #[serde(default)]
     pub explicit_dependencies: ResolvedDependencies,
     /// Consumer effects that must complete before this delete may run.
@@ -275,7 +271,7 @@ pub struct PriorInstanceDestroyDependencies(StateDestroyDependencies);
 
 impl PriorInstanceDestroyDependencies {
     pub fn from_refreshed_state<P: crate::resource::StateValueLeaf>(state: &State<P>) -> Self {
-        Self(state.dependency_bindings.clone())
+        Self(state.dependency_bindings.clone().into_state())
     }
     pub fn into_persisted(self) -> StateDestroyDependencies {
         self.0
@@ -312,7 +308,7 @@ impl DeferredReplaceDelete {
     }
 
     pub fn prior_instance_destroy_dependencies(&self) -> PriorInstanceDestroyDependencies {
-        PriorInstanceDestroyDependencies(self.dependencies.clone())
+        PriorInstanceDestroyDependencies(self.dependencies.clone().into_state())
     }
 
     pub fn to_delete_effect<S, P: crate::resource::PlanValueKind>(&self) -> Effect<S, P> {
@@ -1666,12 +1662,8 @@ pub enum EffectWithSource<S, V: PlanValueKind = NoPlaceholder> {
         /// Exact resource addresses this resource depended on.
         /// Includes both value-reference and explicit `directives.depends_on`
         /// edges — the union the executor needs for ordering.
-        #[serde(
-            default,
-            serialize_with = "crate::resource::serialize_saved_state_destroy_dependencies",
-            deserialize_with = "crate::resource::deserialize_saved_state_destroy_dependencies"
-        )]
-        dependencies: StateDestroyDependencies,
+        #[serde(default)]
+        dependencies: SavedPlanDestroyDependencies,
         /// Subset of `dependencies` that came from
         /// `directives { depends_on = [...] }` rather than value
         /// references. Captured at Delete construction time because the
@@ -2075,12 +2067,8 @@ pub enum UnresolvedSavedEffect {
         directives: Directives,
         #[serde(default)]
         binding: Option<AbsoluteBindingAddress>,
-        #[serde(
-            default,
-            serialize_with = "crate::resource::serialize_saved_state_destroy_dependencies",
-            deserialize_with = "crate::resource::deserialize_saved_state_destroy_dependencies"
-        )]
-        dependencies: StateDestroyDependencies,
+        #[serde(default)]
+        dependencies: SavedPlanDestroyDependencies,
         #[serde(default)]
         explicit_dependencies: ResolvedDependencies,
         #[serde(default, skip_serializing_if = "ResolvedDependencies::is_empty")]
@@ -2509,7 +2497,9 @@ impl<S, V: PlanValueKind> EffectWithSource<S, V> {
         let Self::Delete { dependencies, .. } = self else {
             return None;
         };
-        Some(PriorInstanceDestroyDependencies(dependencies.clone()))
+        Some(PriorInstanceDestroyDependencies(
+            dependencies.clone().into_state(),
+        ))
     }
 
     /// Loop element shown beside this effect in human-facing plan renderers.
@@ -3639,7 +3629,8 @@ mod tests {
                 binding: Some(absolute_binding("validation_records[0]")),
                 dependencies: crate::test_support::persisted([ResolvedResourceId::new(
                     deferred_for_producer().id,
-                )]),
+                )])
+                .into(),
                 explicit_dependencies: Default::default(),
                 blocked_by_updates: Default::default(),
             }])
@@ -4020,7 +4011,8 @@ mod tests {
                 binding: Some(absolute_binding("validation_records[0]")),
                 dependencies: crate::test_support::persisted([ResolvedResourceId::with_identity(
                     "test", "foo",
-                )]),
+                )])
+                .into(),
                 explicit_dependencies: Default::default(),
                 blocked_by_updates: Default::default(),
             }])
@@ -4702,7 +4694,7 @@ mod tests {
             generation: EffectGeneration::Current,
             directives: Directives::default(),
             binding: Some(absolute_binding("bucket")),
-            dependencies: crate::test_support::persisted([test_id("role"), test_id("kms")]),
+            dependencies: crate::test_support::persisted([test_id("role"), test_id("kms")]).into(),
             explicit_dependencies: test_dependencies(&["role"]),
             blocked_by_updates: Default::default(),
         };

@@ -1556,7 +1556,7 @@ impl StateFile {
                 identifier: Some(identifier.as_str().to_string()),
                 attributes: attributes.to_values(),
                 exists: true,
-                dependency_bindings: rs.dependency_bindings.clone(),
+                dependency_bindings: rs.dependency_bindings.clone().into(),
                 partial_read: partial_read.clone(),
             }),
             CurrentInstance::CreateInFlight { pending } => {
@@ -1575,7 +1575,7 @@ impl StateFile {
                 identifier: None,
                 attributes: attributes.to_values(),
                 exists: true,
-                dependency_bindings: rs.dependency_bindings.clone(),
+                dependency_bindings: rs.dependency_bindings.clone().into(),
                 partial_read: partial_read.clone(),
             }),
         }

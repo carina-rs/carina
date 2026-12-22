@@ -1536,14 +1536,18 @@ fn create_plan_parts(
         let binding = orphan.binding_address().cloned();
         let explicit_dependencies = persisted_directives.depends_on.to_resolved_dependencies();
         let mut dependencies = orphan.destroy_dependencies().clone();
-        dependencies.extend_projected(&persisted_directives.depends_on.clone().into());
+        dependencies.extend_projected(
+            &crate::resource::StateDestroyDependencies::without_recorded_kinds(
+                persisted_directives.depends_on.clone(),
+            ),
+        );
         plan.add_delete(DeferredReplaceDelete {
             id: ResolvedResourceId::new(id.clone()),
             identifier,
             generation: crate::effect::EffectGeneration::Current,
             directives,
             binding,
-            dependencies,
+            dependencies: dependencies.into(),
             explicit_dependencies,
             blocked_by_updates: ResolvedDependencies::default(),
             previous_attributes: state.attributes.clone(),
@@ -1596,7 +1600,7 @@ pub fn block_deletes_on_prior_consumer_updates(
         .filter_map(|effect| match effect {
             Effect::Update { from, to, .. } => Some(PriorConsumer {
                 id: to.resolved_id(),
-                value_dependencies: from.dependency_bindings.clone(),
+                value_dependencies: from.dependency_bindings.clone().into_state(),
                 explicit_dependencies: prior_directives
                     .get(&from.id)
                     .map(|directives| directives.depends_on.clone())

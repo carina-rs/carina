@@ -88,7 +88,11 @@ impl ResolvedRemovedClaims {
             } else {
                 let orphan = row.into_orphan();
                 let mut dependencies = orphan.destroy_dependencies().clone();
-                dependencies.extend_projected(&orphan.directives().depends_on.clone().into());
+                dependencies.extend_projected(
+                    &carina_core::resource::StateDestroyDependencies::without_recorded_kinds(
+                        orphan.directives().depends_on.clone(),
+                    ),
+                );
                 rows_in_order.push((id, dependencies, orphan));
             }
         }
@@ -236,7 +240,11 @@ impl RefreshRows {
                 })
                 .map(|(id, orphan)| {
                     let mut dependencies = orphan.destroy_dependencies().clone();
-                    dependencies.extend_projected(&orphan.directives().depends_on.clone().into());
+                    dependencies.extend_projected(
+                        &carina_core::resource::StateDestroyDependencies::without_recorded_kinds(
+                            orphan.directives().depends_on.clone(),
+                        ),
+                    );
                     (id.clone(), dependencies, orphan.clone())
                 }),
         ))
@@ -688,7 +696,9 @@ mod tests {
 mod ordering_tests {
     use super::*;
     use crate::{LoadedOrphans, ResourceState};
-    use carina_core::resource::{ResourceIdentity, StateDestroyDependencies};
+    use carina_core::resource::{
+        PersistedDestroyDependencies, ResourceIdentity, StateDestroyDependencies,
+    };
 
     #[test]
     fn issue_4491_refresh_and_loaded_orphans_share_delete_order() {
@@ -708,9 +718,11 @@ mod ordering_tests {
                 "beta" => Some("alpha"),
                 _ => None,
             };
-            let dependencies =
-                StateDestroyDependencies::decode_persisted(parent.map(id).into_iter().collect())
-                    .unwrap();
+            let dependencies = PersistedDestroyDependencies::decode_persisted(
+                parent.map(id).into_iter().collect(),
+            )
+            .map(StateDestroyDependencies::without_recorded_kinds)
+            .unwrap();
             if name == "beta" {
                 {
                     let mut directives = row.directives().clone();

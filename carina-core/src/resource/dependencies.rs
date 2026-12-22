@@ -249,7 +249,7 @@ impl StateDependencyKind {
     }
 }
 
-/// State-only destroy edges. Saved plans retain [`PersistedDestroyDependencies`].
+/// State-only destroy edges. Saved plans use [`SavedPlanDestroyDependencies`].
 /// Only the live graph projection can construct edges with known provenance;
 /// converting a saved projection cannot supply a kind.
 ///
@@ -283,18 +283,6 @@ impl Serialize for StateDestroyDependencies {
     }
 }
 
-impl From<PersistedDestroyDependencies> for StateDestroyDependencies {
-    fn from(dependencies: PersistedDestroyDependencies) -> Self {
-        Self(
-            dependencies
-                .0
-                .into_iter()
-                .map(|id| (id, StateDependencyKind::NotRecorded))
-                .collect(),
-        )
-    }
-}
-
 impl StateDestroyDependencies {
     pub(crate) fn from_graph_projection(
         dependencies: impl IntoIterator<Item = ResolvedResourceId>,
@@ -303,10 +291,15 @@ impl StateDestroyDependencies {
         Self(dependencies.into_iter().map(|id| (id, kind)).collect())
     }
 
-    pub fn decode_persisted(
-        dependencies: BTreeSet<ResolvedResourceId>,
-    ) -> Result<Self, NotAManagedRow> {
-        PersistedDestroyDependencies::decode_persisted(dependencies).map(Self::from)
+    /// Restore address-only dependencies without claiming recorded provenance.
+    pub fn without_recorded_kinds(dependencies: PersistedDestroyDependencies) -> Self {
+        Self(
+            dependencies
+                .0
+                .into_iter()
+                .map(|id| (id, StateDependencyKind::NotRecorded))
+                .collect(),
+        )
     }
 
     pub fn to_persisted(&self) -> PersistedDestroyDependencies {
@@ -368,7 +361,9 @@ impl StateDestroyDependencies {
     pub fn from_test_dependencies(
         dependencies: impl IntoIterator<Item = ResolvedResourceId>,
     ) -> Self {
-        PersistedDestroyDependencies::from_test_dependencies(dependencies).into()
+        Self::without_recorded_kinds(PersistedDestroyDependencies::from_test_dependencies(
+            dependencies,
+        ))
     }
 }
 
@@ -390,17 +385,50 @@ pub(crate) fn deserialize_state_destroy_dependencies<'de, D: serde::Deserializer
     Ok(dependencies)
 }
 
-pub(crate) fn deserialize_saved_state_destroy_dependencies<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<StateDestroyDependencies, D::Error> {
-    deserialize_persisted_destroy_dependencies(deserializer).map(StateDestroyDependencies::from)
+/// Destroy dependencies carried by saved-plan fields.
+///
+/// Live plans retain their graph-recorded kinds in memory. Serialization always
+/// writes the address-only saved-plan format; loading it restores NotRecorded
+/// kinds because those bytes contain no provenance.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SavedPlanDestroyDependencies(StateDestroyDependencies);
+
+impl From<StateDestroyDependencies> for SavedPlanDestroyDependencies {
+    fn from(dependencies: StateDestroyDependencies) -> Self {
+        Self(dependencies)
+    }
 }
 
-pub(crate) fn serialize_saved_state_destroy_dependencies<S: serde::Serializer>(
-    dependencies: &StateDestroyDependencies,
-    serializer: S,
-) -> Result<S::Ok, S::Error> {
-    dependencies.to_persisted().serialize(serializer)
+impl SavedPlanDestroyDependencies {
+    pub fn into_state(self) -> StateDestroyDependencies {
+        self.0
+    }
+
+    pub(crate) fn extend_projected(&mut self, dependencies: &StateDestroyDependencies) {
+        self.0.extend_projected(dependencies);
+    }
+}
+
+impl std::ops::Deref for SavedPlanDestroyDependencies {
+    type Target = StateDestroyDependencies;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl Serialize for SavedPlanDestroyDependencies {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.to_persisted().serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for SavedPlanDestroyDependencies {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserialize_persisted_destroy_dependencies(deserializer)
+            .map(StateDestroyDependencies::without_recorded_kinds)
+            .map(Self)
+    }
 }
 
 /// Producer attributes read by a value-reference dependency edge.
@@ -707,16 +735,8 @@ pub(crate) fn retain_deferred_iterable_dependencies<
 pub struct DeferredDependencyTemplate {
     value: ResolvedDependencies,
     explicit: ResolvedDependencies,
-    #[serde(
-        serialize_with = "serialize_saved_state_destroy_dependencies",
-        deserialize_with = "deserialize_saved_state_destroy_dependencies"
-    )]
-    persisted_value: StateDestroyDependencies,
-    #[serde(
-        serialize_with = "serialize_saved_state_destroy_dependencies",
-        deserialize_with = "deserialize_saved_state_destroy_dependencies"
-    )]
-    persisted_explicit: StateDestroyDependencies,
+    persisted_value: SavedPlanDestroyDependencies,
+    persisted_explicit: SavedPlanDestroyDependencies,
     reads: ResolvedDependencyReads,
 }
 impl DeferredDependencyTemplate {
@@ -730,8 +750,8 @@ impl DeferredDependencyTemplate {
         Self {
             value,
             explicit,
-            persisted_value,
-            persisted_explicit,
+            persisted_value: persisted_value.into(),
+            persisted_explicit: persisted_explicit.into(),
             reads,
         }
     }
@@ -764,8 +784,8 @@ impl DeferredDependencyTemplate {
             self.reads.clone(),
         )
         .with_persisted_destroy_dependencies(
-            self.persisted_value.clone(),
-            self.persisted_explicit.clone(),
+            self.persisted_value.clone().into_state(),
+            self.persisted_explicit.clone().into_state(),
         )
     }
     #[cfg(any(test, feature = "test-utils"))]
@@ -786,6 +806,42 @@ mod tests {
 
     fn dependency_id(identity: &'static str) -> ResolvedResourceId {
         ResolvedResourceId::with_provider_identity("mock", "test.resource", identity, None)
+    }
+
+    #[test]
+    fn saved_dependency_fields_write_only_addresses_and_load_not_recorded_kinds() {
+        // Plain fields need no serde attributes to enforce the saved format.
+        #[derive(Serialize, Deserialize)]
+        struct SavedFields {
+            dependencies: SavedPlanDestroyDependencies,
+        }
+
+        let id = dependency_id("cert");
+        let fields = SavedFields {
+            dependencies: StateDestroyDependencies::from_graph_projection(
+                [id.clone()],
+                StateDependencyKind::OrderOnlyThroughWait,
+            )
+            .into(),
+        };
+        assert_eq!(
+            fields.dependencies.kind(&id),
+            Some(StateDependencyKind::OrderOnlyThroughWait)
+        );
+        let json = serde_json::to_string(&fields).unwrap();
+        assert_eq!(
+            json,
+            format!(
+                r#"{{"dependencies":{}}}"#,
+                serde_json::to_string(&fields.dependencies.to_persisted()).unwrap()
+            )
+        );
+        let loaded: SavedFields = serde_json::from_str(&json).unwrap();
+        assert_eq!(
+            loaded.dependencies.kind(&id),
+            Some(StateDependencyKind::NotRecorded)
+        );
+        assert_eq!(serde_json::to_string(&loaded).unwrap(), json);
     }
 
     #[test]

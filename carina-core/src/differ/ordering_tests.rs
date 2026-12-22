@@ -1,5 +1,6 @@
 use super::*;
 use crate::effect::Effect;
+use crate::resource::PersistedDestroyDependencies;
 use crate::resource::{State, StateDestroyDependencies};
 
 const EXPECTED: [&str; 6] = ["delta", "gamma", "theta", "zulu", "beta", "alpha"];
@@ -22,12 +23,13 @@ fn orphans(guarded: bool) -> Orphans {
                 "beta" => vec![id("alpha")],
                 _ => vec![],
             };
-            let dependencies = StateDestroyDependencies::decode_persisted(
+            let dependencies = PersistedDestroyDependencies::decode_persisted(
                 parents
                     .into_iter()
                     .map(crate::resource::ResolvedResourceId::new)
                     .collect(),
             )
+            .map(StateDestroyDependencies::without_recorded_kinds)
             .unwrap();
             let mut directives = PersistedDirectives::default();
             directives.set_prevent_destroy(guarded);
@@ -36,7 +38,7 @@ fn orphans(guarded: bool) -> Orphans {
             if name == "beta" {
                 directives.depends_on = dependencies.to_persisted();
             } else {
-                state.dependency_bindings = dependencies;
+                state.dependency_bindings = dependencies.into();
             }
             (
                 crate::resource::ResolvedResourceId::new(state.id.clone()),
@@ -107,11 +109,12 @@ fn issue_4491_orphan_order_retains_persisted_dependencies_without_an_applied_sna
         .persist(Default::default(), Default::default());
     let mut child = Orphan::create_in_flight(pending, None, PersistedDirectives::default());
     child.set_dependency_bindings(
-        StateDestroyDependencies::decode_persisted(
+        PersistedDestroyDependencies::decode_persisted(
             [crate::resource::ResolvedResourceId::new(id("beta"))]
                 .into_iter()
                 .collect(),
         )
+        .map(StateDestroyDependencies::without_recorded_kinds)
         .unwrap(),
     );
     orphans.insert(crate::resource::ResolvedResourceId::new(id("zulu")), child);
@@ -138,11 +141,12 @@ fn issue_4491_orphan_cycles_and_missing_dependencies_are_total_and_repeatable() 
                 let state: State = State::existing(id(name), HashMap::new())
                     .with_identifier(name)
                     .with_dependency_bindings(
-                        StateDestroyDependencies::decode_persisted(
+                        PersistedDestroyDependencies::decode_persisted(
                             [crate::resource::ResolvedResourceId::new(id(parent))]
                                 .into_iter()
                                 .collect(),
                         )
+                        .map(StateDestroyDependencies::without_recorded_kinds)
                         .unwrap(),
                     );
                 (
@@ -184,12 +188,13 @@ fn issue_4491_orphan_cycle_keeps_acyclic_dependency_after_cycle_members() {
                 let state: State = State::existing(id(name), HashMap::new())
                     .with_identifier(name)
                     .with_dependency_bindings(
-                        StateDestroyDependencies::decode_persisted(
+                        PersistedDestroyDependencies::decode_persisted(
                             parents
                                 .iter()
                                 .map(|name| crate::resource::ResolvedResourceId::new(id(name)))
                                 .collect(),
                         )
+                        .map(StateDestroyDependencies::without_recorded_kinds)
                         .unwrap(),
                     );
                 (
@@ -221,12 +226,13 @@ fn issue_4491_orphan_ready_components_break_ties_by_smallest_address() {
                     "z" => Some("y"),
                     _ => None,
                 };
-                let dependencies = StateDestroyDependencies::decode_persisted(
+                let dependencies = PersistedDestroyDependencies::decode_persisted(
                     parent
                         .map(|name| crate::resource::ResolvedResourceId::new(id(name)))
                         .into_iter()
                         .collect(),
                 )
+                .map(StateDestroyDependencies::without_recorded_kinds)
                 .unwrap();
                 let state: State = State::existing(id(name), HashMap::new())
                     .with_identifier(name)
@@ -273,11 +279,12 @@ fn issue_4491_orphan_transformed_dependencies_drive_order_and_delete_edges() {
     );
     // Populate the cached order before the provider transform changes edges.
     assert_eq!(orphans.keys().next(), Some(&id("aaa")));
-    let dependencies = StateDestroyDependencies::decode_persisted(
+    let dependencies = PersistedDestroyDependencies::decode_persisted(
         [crate::resource::ResolvedResourceId::new(id("aaa"))]
             .into_iter()
             .collect(),
     )
+    .map(StateDestroyDependencies::without_recorded_kinds)
     .unwrap();
     let transformed = child
         .with_dependency_bindings(dependencies.clone())
@@ -289,7 +296,7 @@ fn issue_4491_orphan_transformed_dependencies_drive_order_and_delete_edges() {
     };
     assert!(std::ptr::eq(
         orphan.destroy_dependencies(),
-        &present.state().dependency_bindings
+        &*present.state().dependency_bindings
     ));
     let plan = plan(&orphans);
     assert_eq!(
@@ -306,7 +313,7 @@ fn issue_4491_orphan_transformed_dependencies_drive_order_and_delete_edges() {
     else {
         panic!("delete")
     };
-    assert_eq!(actual, &dependencies);
+    assert_eq!(&**actual, &dependencies);
 }
 
 #[test]
@@ -324,11 +331,12 @@ fn issue_4491_stateless_orphan_dependencies_survive_current_round_trip() {
     else {
         panic!("unknown outcome");
     };
-    let dependencies = StateDestroyDependencies::decode_persisted(
+    let dependencies = PersistedDestroyDependencies::decode_persisted(
         [crate::resource::ResolvedResourceId::new(id("parent"))]
             .into_iter()
             .collect(),
     )
+    .map(StateDestroyDependencies::without_recorded_kinds)
     .unwrap();
     for mut orphan in [
         Orphan::create_in_flight(pending, None, PersistedDirectives::default()),

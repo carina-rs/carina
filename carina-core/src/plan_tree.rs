@@ -1317,7 +1317,8 @@ mod tests {
                     dependencies: crate::test_support::persisted([SchedulerKey::with_identity(
                         "ec2.InternetGateway",
                         "igw",
-                    )]),
+                    )])
+                    .into(),
                     explicit_dependencies: std::iter::once(SchedulerKey::with_identity(
                         "ec2.InternetGateway",
                         "igw",
@@ -1427,7 +1428,8 @@ mod tests {
                 dependencies: crate::test_support::persisted([
                     cert_id.clone(),
                     historical_id.clone(),
-                ]),
+                ])
+                .into(),
                 explicit_dependencies: Default::default(),
                 blocked_by_updates: Default::default(),
                 previous_attributes: Default::default(),
@@ -1480,10 +1482,12 @@ mod tests {
                 ),
                 directives: Directives::default(),
                 binding: Some(absolute("x")),
-                dependencies: crate::resource::StateDestroyDependencies::decode_persisted(
+                dependencies: crate::resource::PersistedDestroyDependencies::decode_persisted(
                     [id("b"), id("c")].into_iter().collect(),
                 )
-                .unwrap(),
+                .map(crate::resource::StateDestroyDependencies::without_recorded_kinds)
+                .unwrap()
+                .into(),
                 explicit_dependencies: Default::default(),
                 blocked_by_updates: Default::default(),
             });

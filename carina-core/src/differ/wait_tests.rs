@@ -331,9 +331,10 @@ let lookup = read mock.iam.Roles { name_regex = ready.identifier }
                         )
                     }
                     WaitReaderChange::UpdateWithUnrecordedPrior => {
-                        crate::resource::StateDestroyDependencies::decode_persisted(
+                        crate::resource::PersistedDestroyDependencies::decode_persisted(
                             [v.resolved_id()].into_iter().collect(),
                         )
+                        .map(crate::resource::StateDestroyDependencies::without_recorded_kinds)
                         .unwrap()
                     }
                     _ => e.state_value_destroy_dependencies().clone(),
@@ -590,7 +591,8 @@ fn wait_depends_on_prior_edges_are_classified_by_source() {
             if let Effect::Update { from, to, .. } = effect {
                 if let Some(kind) = kind {
                     from.dependency_bindings =
-                        StateDestroyDependencies::from_graph_projection([target.clone()], kind);
+                        StateDestroyDependencies::from_graph_projection([target.clone()], kind)
+                            .into();
                 }
                 let status = match desired {
                     Direct => Some(Value::root_resource_ref("v", "status", vec![])),

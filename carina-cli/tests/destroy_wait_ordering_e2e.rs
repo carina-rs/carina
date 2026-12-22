@@ -143,7 +143,7 @@ let lst = mock.test.resource {{
             .with_attribute("upstream", serde_json::json!("cert-id"));
         lst.binding = Some(absolute_binding("lst"));
         lst.dependency_bindings =
-            carina_core::resource::StateDestroyDependencies::decode_persisted(
+            carina_core::resource::PersistedDestroyDependencies::decode_persisted(
                 [
                     carina_core::resource::ResolvedResourceId::with_provider_identity(
                         "mock",
@@ -155,6 +155,7 @@ let lst = mock.test.resource {{
                 .into_iter()
                 .collect(),
             )
+            .map(carina_core::resource::StateDestroyDependencies::without_recorded_kinds)
             .unwrap();
         state
             .upsert_resource(lst)

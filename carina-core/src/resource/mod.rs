@@ -15,14 +15,13 @@ pub(crate) use binding_map::BindingMapper;
 mod dependencies;
 pub use dependencies::{
     DeferredDependencyPhase, DeferredDependencyTemplate, NotAManagedRow,
-    PersistedDestroyDependencies, ResolvedDependencies, StateDependencyKind,
-    StateDestroyDependencies, UnexpandedDependencyFields,
+    PersistedDestroyDependencies, ResolvedDependencies, SavedPlanDestroyDependencies,
+    StateDependencyKind, StateDestroyDependencies, UnexpandedDependencyFields,
 };
 pub(crate) use dependencies::{
     DependencyRoute, ResolvedDependencyReads, SYNTHETIC_TYPE_PREFIX,
-    deserialize_persisted_destroy_dependencies, deserialize_saved_state_destroy_dependencies,
-    deserialize_state_destroy_dependencies, retain_deferred_iterable_dependencies,
-    serialize_saved_state_destroy_dependencies,
+    deserialize_persisted_destroy_dependencies, deserialize_state_destroy_dependencies,
+    retain_deferred_iterable_dependencies,
 };
 pub(crate) mod directive_expr;
 pub(crate) use directive_expr::Substituted;
@@ -1166,8 +1165,12 @@ impl<S, P: ValueKind> SchemaUnresolvedResource<S, P> {
             self.value_dependency_reads,
         )
         .with_persisted_destroy_dependencies(
-            self.persisted_value_destroy_dependencies.into(),
-            self.persisted_explicit_destroy_dependencies.into(),
+            StateDestroyDependencies::without_recorded_kinds(
+                self.persisted_value_destroy_dependencies,
+            ),
+            StateDestroyDependencies::without_recorded_kinds(
+                self.persisted_explicit_destroy_dependencies,
+            ),
         ))
     }
 }
@@ -1415,8 +1418,8 @@ impl<S, P: ValueKind> ResolvedResource<S, P> {
         explicit_dependencies: PersistedDestroyDependencies,
     ) -> Self {
         self.with_persisted_destroy_dependencies(
-            value_dependencies.into(),
-            explicit_dependencies.into(),
+            StateDestroyDependencies::without_recorded_kinds(value_dependencies),
+            StateDestroyDependencies::without_recorded_kinds(explicit_dependencies),
         )
     }
 
@@ -1648,10 +1651,13 @@ impl<S, P: ValueKind> TryFrom<ResolvedResourceWire<S, P>> for ResolvedResource<S
             resource: wire.resource,
             value_dependencies: wire.value_dependencies,
             explicit_dependencies: wire.explicit_dependencies,
-            persisted_value_destroy_dependencies: wire.persisted_value_destroy_dependencies.into(),
-            persisted_explicit_destroy_dependencies: wire
-                .persisted_explicit_destroy_dependencies
-                .into(),
+            persisted_value_destroy_dependencies: StateDestroyDependencies::without_recorded_kinds(
+                wire.persisted_value_destroy_dependencies,
+            ),
+            persisted_explicit_destroy_dependencies:
+                StateDestroyDependencies::without_recorded_kinds(
+                    wire.persisted_explicit_destroy_dependencies,
+                ),
             value_dependency_reads: wire.value_dependency_reads,
         })
     }
@@ -11584,16 +11590,16 @@ impl Current {
 
     pub fn set_dependency_bindings(&mut self, dependency_bindings: StateDestroyDependencies) {
         match self {
-            Self::Absent(state) => state.0.dependency_bindings = dependency_bindings,
+            Self::Absent(state) => state.0.dependency_bindings = dependency_bindings.into(),
             Self::Present(present) => {
-                present.state.dependency_bindings = dependency_bindings;
+                present.state.dependency_bindings = dependency_bindings.into();
             }
             Self::CreateInFlight(pending) => *pending.dependency_bindings = dependency_bindings,
             Self::CreateOutcomeUnknown(unknown) => {
                 *unknown.dependency_bindings = dependency_bindings
             }
             Self::MissingIdentifier(state) => {
-                state.0.dependency_bindings = dependency_bindings;
+                state.0.dependency_bindings = dependency_bindings.into();
             }
         }
     }
@@ -11968,11 +11974,7 @@ pub struct State<P: ValueKind = NoPlaceholder> {
     /// Used by the executor to determine delete ordering during replace operations.
     ///
     /// Set semantics (BTreeSet) — see Resource::dependency_bindings (#2228).
-    #[serde(
-        serialize_with = "serialize_saved_state_destroy_dependencies",
-        deserialize_with = "deserialize_saved_state_destroy_dependencies"
-    )]
-    pub dependency_bindings: StateDestroyDependencies,
+    pub dependency_bindings: SavedPlanDestroyDependencies,
     /// Present when this state came from a partial-success create.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub partial_read: Option<PartialReadMarker>,
@@ -12012,7 +12014,7 @@ impl<P: ValueKind> State<P> {
             identifier: None,
             attributes: BTreeMap::new(),
             exists: false,
-            dependency_bindings: StateDestroyDependencies::default(),
+            dependency_bindings: SavedPlanDestroyDependencies::default(),
             partial_read: None,
         }
     }
@@ -12026,7 +12028,7 @@ impl<P: ValueKind> State<P> {
             identifier: None,
             attributes: attributes.into_iter().collect(),
             exists: true,
-            dependency_bindings: StateDestroyDependencies::default(),
+            dependency_bindings: SavedPlanDestroyDependencies::default(),
             partial_read: None,
         }
     }
@@ -12036,7 +12038,10 @@ impl<P: ValueKind> State<P> {
         self
     }
 
-    pub fn with_dependency_bindings(mut self, deps: impl Into<StateDestroyDependencies>) -> Self {
+    pub fn with_dependency_bindings(
+        mut self,
+        deps: impl Into<SavedPlanDestroyDependencies>,
+    ) -> Self {
         self.dependency_bindings = deps.into();
         self
     }

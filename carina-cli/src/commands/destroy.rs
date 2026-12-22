@@ -2261,7 +2261,7 @@ mod tests {
                 generation: EffectGeneration::Current,
                 directives: Default::default(),
                 binding: None,
-                dependencies,
+                dependencies: dependencies.into(),
                 explicit_dependencies: Default::default(),
                 blocked_by_updates: Default::default(),
             });
@@ -3439,7 +3439,7 @@ mod tests {
             } if id.as_inner().provider_instance.as_deref() == Some("deposed")
                 && identifier.as_str() == "vpc-old"
                 && key == &deposed_key
-                && dependencies == &crate::test_support::persisted([ResolvedResourceId::with_provider_identity("awscc", "ec2.Subnet", "subnet", None)])
+                && **dependencies == crate::test_support::persisted([ResolvedResourceId::with_provider_identity("awscc", "ec2.Subnet", "subnet", None)])
         ));
     }
 
@@ -3668,7 +3668,7 @@ mod tests {
                 dependencies,
                 explicit_dependencies,
                 ..
-            } if dependencies == &crate::test_support::persisted([network_id, parent_id.clone()]) && explicit_dependencies == &std::iter::once(parent_id).collect()
+            } if **dependencies == crate::test_support::persisted([network_id, parent_id.clone()]) && explicit_dependencies == &std::iter::once(parent_id).collect()
         ));
 
         let mut plan = Plan::new();

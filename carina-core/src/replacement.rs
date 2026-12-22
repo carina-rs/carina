@@ -272,7 +272,9 @@ impl<T> CheckedReplacement<T> {
                 .map(|directives| directives.depends_on.clone())
                 .unwrap_or_default();
             old.explicit_dependencies = dependencies.to_resolved_dependencies();
-            old.dependencies.extend_projected(&dependencies.into());
+            old.dependencies.extend_projected(
+                &crate::resource::StateDestroyDependencies::without_recorded_kinds(dependencies),
+            );
         }
     }
 }

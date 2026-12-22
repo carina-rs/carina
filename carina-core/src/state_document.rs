@@ -330,7 +330,7 @@ pub fn current_from_state_row(
         identifier,
         attributes: attributes.to_values(),
         exists: true,
-        dependency_bindings: dependency_bindings.clone(),
+        dependency_bindings: dependency_bindings.clone().into(),
         partial_read: partial_read.clone(),
     })
 }

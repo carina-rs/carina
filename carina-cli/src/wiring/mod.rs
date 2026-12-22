@@ -10793,7 +10793,7 @@ async fn read_data_sources_phase2_pass(
                         if let Some(dependencies) =
                             inputs.saved_dep_bindings.get(&resource.id).cloned()
                         {
-                            state.dependency_bindings = dependencies;
+                            state.dependency_bindings = dependencies.into();
                         }
                         if let Some(progress) = progress {
                             progress.finish();

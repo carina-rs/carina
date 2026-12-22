@@ -2806,7 +2806,7 @@ mod tests {
                     identifier: crate::effect::fixture_applied_identifier("vpc-123"),
                     directives: Directives::default(),
                     binding: Some(absolute("vpc")),
-                    dependencies: crate::test_support::persisted([gateway.clone()]),
+                    dependencies: crate::test_support::persisted([gateway.clone()]).into(),
                     explicit_dependencies: std::iter::once(gateway).collect(),
                     blocked_by_updates: Default::default(),
                     previous_attributes: previous_attributes(),

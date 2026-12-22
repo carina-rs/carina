@@ -175,7 +175,7 @@ fn read_gate_plan(bound: bool, generation: EffectGeneration) -> (Plan, ResolvedR
         ),
         generation,
     );
-    child.dependencies = crate::test_support::persisted([parent.clone()]);
+    child.dependencies = crate::test_support::persisted([parent.clone()]).into();
     child.explicit_dependencies = std::iter::once(parent.clone()).collect();
     plan.add_delete(child);
     plan.add(Effect::Read {

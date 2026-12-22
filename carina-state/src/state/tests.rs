@@ -82,7 +82,7 @@ fn wait_dependency_state_v23_round_trip_records_kinds_only_for_value_bindings() 
 }
 
 #[test]
-fn wait_dependency_state_v22_decodes_value_kinds_and_plain_directives() {
+fn wait_dependency_state_v22_decodes_not_recorded_kinds_and_plain_directives() {
     let document = wait_dependency_document(22);
     let state = load_state(&document.to_string()).unwrap();
     let encoded = serde_json::to_value(&state).unwrap();
@@ -97,6 +97,61 @@ fn wait_dependency_state_v22_decodes_value_kinds_and_plain_directives() {
         encoded["resources"][0]["directives"]["depends_on"],
         document["resources"][0]["directives"]["depends_on"]
     );
+}
+
+#[test]
+fn wait_dependency_state_v22_overwrites_stray_current_and_deposed_kinds() {
+    let mut document = wait_dependency_document(22);
+    document["resources"][0]["dependency_bindings"][0]["kind"] =
+        serde_json::json!("OrderOnlyThroughWait");
+    document["resources"][0]["deposed"][0]["dependency_bindings"][0]["kind"] =
+        serde_json::json!("OrderOnlyThroughWait");
+
+    let state = load_state(&document.to_string()).unwrap();
+    let dependency = ResolvedResourceId::with_provider_identity("mock", "test.resource", "v", None);
+    let row = &state.resources()[0];
+    for dependencies in [
+        &row.dependency_bindings,
+        &row.deposed[0].dependency_bindings,
+    ] {
+        assert_eq!(
+            dependencies.kind(&dependency),
+            Some(carina_core::resource::StateDependencyKind::NotRecorded)
+        );
+    }
+}
+
+#[test]
+fn wait_dependency_state_v22_overwrites_bogus_deposed_kind_before_decoding() {
+    let mut document = wait_dependency_document(22);
+    document["resources"][0]["deposed"][0]["dependency_bindings"][0]["kind"] =
+        serde_json::json!("Bogus");
+
+    let state = load_state(&document.to_string()).unwrap();
+    let dependency = ResolvedResourceId::with_provider_identity("mock", "test.resource", "v", None);
+    assert_eq!(
+        state.resources()[0].deposed[0]
+            .dependency_bindings
+            .kind(&dependency),
+        Some(carina_core::resource::StateDependencyKind::NotRecorded)
+    );
+}
+
+#[test]
+fn wait_dependency_state_v21_decodes_dependency_entries_as_not_recorded() {
+    let document = wait_dependency_document(21);
+    let state = load_state(&document.to_string()).unwrap();
+    let dependency = ResolvedResourceId::with_provider_identity("mock", "test.resource", "v", None);
+    let row = &state.resources()[0];
+    for dependencies in [
+        &row.dependency_bindings,
+        &row.deposed[0].dependency_bindings,
+    ] {
+        assert_eq!(
+            dependencies.kind(&dependency),
+            Some(carina_core::resource::StateDependencyKind::NotRecorded)
+        );
+    }
 }
 use create_writeback_fixtures::{
     create_attempt_for_test, create_fixture_provider, create_request_for_test,
@@ -5537,7 +5592,7 @@ fn test_build_orphans_pairs_provider_state_with_typed_host_metadata() {
         fixture_persisted_dependencies(["security_group"]).to_persisted()
     );
     assert_eq!(
-        orphan_state.dependency_bindings,
+        *orphan_state.dependency_bindings,
         absolute_bindings(["my_vpc"])
     );
 
@@ -5569,7 +5624,7 @@ fn test_build_orphans_pairs_provider_state_with_typed_host_metadata() {
         fixture_persisted_dependencies(["security_group"]).to_persisted()
     );
     assert_eq!(
-        refreshed_state.dependency_bindings,
+        *refreshed_state.dependency_bindings,
         absolute_bindings(["my_vpc"])
     );
     assert!(refreshed_state.attributes.contains_key("cidr_block"));
