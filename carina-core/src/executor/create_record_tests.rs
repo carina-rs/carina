@@ -141,6 +141,22 @@ async fn create_record_write_failure_fails_all_waiters_without_dispatch() {
         result.applied_states.is_empty(),
         "failed writes must remove unsent records"
     );
+    let events = observer.events();
+    for id in &ids {
+        assert!(
+            !events.contains(&format!("started:{id}")),
+            "a failed record write must not start its unsent create: {events:?}"
+        );
+        let failure_prefix = format!("failed:{id}:");
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event.starts_with(&failure_prefix))
+                .count(),
+            1,
+            "each unsent create must report its write failure once: {events:?}"
+        );
+    }
     for failure in result.failures() {
         // RecordedFailure uses this same rendering for CLI create progress.
         let rendered = failure.to_string();
@@ -220,7 +236,7 @@ async fn create_record_commit_acknowledges_only_after_immutable_document_write()
     assert_eq!(recorded.into_permit().target(), &id);
 }
 
-async fn interrupt_record_wait(cleanup_priority: bool) {
+async fn interrupt_record_wait(cleanup_priority: bool) -> (ResourceId, Vec<String>) {
     let provider = MockProvider::new();
     let plan = create_independent_create_plan(["waiting"]);
     let id = plan.effects()[0].resource_id().clone();
@@ -269,16 +285,39 @@ async fn interrupt_record_wait(cleanup_priority: bool) {
         !last.result().applied_states.contains_key(&id),
         "the final snapshot must remove the record"
     );
+    (id, observer.events())
+}
+
+#[tokio::test(start_paused = true)]
+async fn interrupted_create_record_wait_emits_one_skip_without_starting() {
+    let (id, events) = interrupt_record_wait(false).await;
+    assert!(
+        !events.contains(&format!("started:{id}")),
+        "a create interrupted before its record write must not emit EffectStarted: {events:?}"
+    );
+    let skip_prefix = format!("skipped:{id}:");
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event.starts_with(&skip_prefix))
+            .count(),
+        1,
+        "the unsent create must emit exactly one EffectSkipped: {events:?}"
+    );
+    assert!(
+        events.contains(&format!("skipped:{id}:cancelled")),
+        "{events:?}"
+    );
 }
 
 #[tokio::test(start_paused = true)]
 async fn graceful_interrupt_during_create_record_write_removes_unsent_record() {
-    interrupt_record_wait(false).await;
+    let _ = interrupt_record_wait(false).await;
 }
 
 #[tokio::test(start_paused = true)]
 async fn cleanup_interrupt_during_create_record_write_removes_unsent_record() {
-    interrupt_record_wait(true).await;
+    let _ = interrupt_record_wait(true).await;
 }
 
 struct ForImportProvider {

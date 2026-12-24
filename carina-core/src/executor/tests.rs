@@ -3112,6 +3112,89 @@ async fn unresolved_serialization_failure_keeps_its_typed_error() {
     );
 }
 
+#[tokio::test(start_paused = true)]
+async fn resume_create_publishes_no_create_record_and_never_waits_for_a_record_write() {
+    let provider = MockProvider::new();
+    provider.push_resume(ResumeFixture::Resumed);
+    let source = resolved(make_resource("source", &[]));
+    let id = source.id.clone();
+    let pending = persisted_create_for_executor(&id);
+    let mut plan = Plan::new();
+    plan.add_resume_create(source, pending.started_at().clone());
+    let checked = checked_fixture_plan(&plan);
+    let configs = crate::test_utils::resolved_provider_configs(&[]);
+    let checkpoints: Arc<Mutex<Vec<Arc<ExecutionCheckpoint>>>> = Arc::new(Mutex::new(Vec::new()));
+    let captured = Arc::clone(&checkpoints);
+    let input = ExecutionInput {
+        provider_context: crate::parser::ProviderContext::clone(
+            &crate::parser::LoadedProviderContext::empty_for_test(),
+        ),
+        plan: &checked,
+        provider_check_inputs: ProviderCheckInputs::Authored,
+        compositions: &[],
+        bindings: ResolvedBindings::default(),
+        managed_current: HashMap::from([(id.clone(), Current::CreateInFlight(pending))]),
+        data_source_values: ExecutableDataSourceValues::empty(),
+        normalizer: &NoopNormalizer,
+        provider_configs: &configs,
+        factories: &[],
+        schemas: &COEXISTING_TEST_SCHEMAS,
+        parallelism: NonZeroUsize::new(1).unwrap(),
+        precompleted_success_count: 0,
+        checkpoint_sink: ExecutionCheckpointSink::new(move |checkpoint| {
+            // Retain every checkpoint without committing it: a record wait cannot settle.
+            captured.lock().unwrap().push(checkpoint);
+        }),
+    };
+    let observer = MockObserver::new();
+    let outcome = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        execute_plan(&provider, input, &observer, uncancelled_shutdown()),
+    )
+    .await
+    .expect("resuming an in-flight create must finish without any record-write acknowledgement");
+    let result = completed_result(outcome);
+    assert_eq!(
+        (
+            result.success_count,
+            result.failure_count(),
+            result.skip_count
+        ),
+        (1, 0, 0)
+    );
+    assert!(matches!(
+        result.applied_states.get(&id),
+        Some(Applied::Observed(_))
+    ));
+    assert!(
+        provider.resume_results.lock().unwrap().is_empty(),
+        "the existing continuation must be resumed"
+    );
+    assert!(
+        provider.create_resources.lock().unwrap().is_empty(),
+        "resume must not dispatch an initial create"
+    );
+
+    let checkpoints = checkpoints.lock().unwrap();
+    assert!(!checkpoints.is_empty(), "resume must publish its result");
+    for checkpoint in checkpoints.iter() {
+        assert!(
+            !matches!(
+                checkpoint.applied_states.get(&id),
+                Some(Applied::CreateOutcomeUnknown(_))
+            ),
+            "resuming an in-flight create must never publish a fresh create record"
+        );
+        assert!(
+            !matches!(
+                checkpoint.managed_current.get(&id),
+                Some(Current::CreateOutcomeUnknown(_))
+            ),
+            "the resumed state row must not become an outcome-unknown record"
+        );
+    }
+}
+
 #[tokio::test]
 async fn resume_resumed_publishes_observed() {
     let provider = MockProvider::new();

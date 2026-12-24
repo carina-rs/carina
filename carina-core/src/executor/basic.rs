@@ -67,9 +67,6 @@ pub(super) enum BasicEffectResult {
         failure: EffectFailureKind,
         refresh: Option<(ResourceId, AppliedIdentifier)>,
     },
-    CreateWaitInterrupted {
-        resource_id: ResourceId,
-    },
     ResumeSuccess {
         completed: HostCompletedResume,
         resource_id: ResourceId,
@@ -104,20 +101,50 @@ pub(super) enum BasicEffectCompletion {
     Interrupted,
 }
 
-/// A completed basic provider future that still owns the obligation to emit
-/// its one terminal effect event.
-pub(super) struct StartedBasicEffectResult<'a, S> {
-    started: StartedEffect<'a, S>,
-    duration: Duration,
-    outcome: BasicEffectResult,
+/// A completed basic operation, including a create that never received its
+/// record-write proof. Only the started variant owns a terminal-event token.
+pub(super) enum StartedBasicEffectResult<'a, S> {
+    Started {
+        started: StartedEffect<'a, S>,
+        duration: Duration,
+        outcome: Box<BasicEffectResult>,
+    },
+    NotSent {
+        effect: Effect<S>,
+        observer: &'a dyn ExecutionObserver<S>,
+        duration: Duration,
+        progress: ProgressInfo,
+        reason: CreateNotSentReason,
+    },
+}
+
+pub(super) enum CreateNotSentReason {
+    Interrupted,
+    WriteFailed(EffectFailureKind),
 }
 
 impl<'a, S> StartedBasicEffectResult<'a, S> {
     fn new(started: StartedEffect<'a, S>, began: Instant, outcome: BasicEffectResult) -> Self {
-        Self {
+        Self::Started {
             started,
             duration: began.elapsed(),
-            outcome,
+            outcome: Box::new(outcome),
+        }
+    }
+
+    fn not_sent(
+        effect: Effect<S>,
+        observer: &'a dyn ExecutionObserver<S>,
+        began: Instant,
+        progress: ProgressInfo,
+        reason: CreateNotSentReason,
+    ) -> Self {
+        Self::NotSent {
+            effect,
+            observer,
+            duration: began.elapsed(),
+            progress,
+            reason,
         }
     }
 }
@@ -794,16 +821,54 @@ pub(super) fn process_basic_result<S: Clone>(
     result: StartedBasicEffectResult<'_, S>,
     exec: &mut ExecutionState<'_, S>,
 ) -> BasicEffectCompletion {
-    let StartedBasicEffectResult {
-        started,
-        duration,
-        outcome,
-    } = result;
+    let (started, duration, outcome) = match result {
+        StartedBasicEffectResult::Started {
+            started,
+            duration,
+            outcome,
+        } => (started, duration, outcome),
+        StartedBasicEffectResult::NotSent {
+            effect,
+            observer,
+            duration,
+            progress,
+            reason,
+        } => {
+            exec.accumulator.remove_unknown_create(effect.resource_id());
+            let completion = match reason {
+                CreateNotSentReason::Interrupted => {
+                    observer.on_event(&ExecutionEvent::EffectSkipped {
+                        effect: &effect,
+                        reason: super::wait::SKIP_REASON_CANCELLED,
+                        progress,
+                    });
+                    exec.accumulator.mutate(|result| result.skip_count += 1);
+                    BasicEffectCompletion::Interrupted
+                }
+                CreateNotSentReason::WriteFailed(failure) => {
+                    super::record_effect_failure(
+                        exec.accumulator,
+                        observer,
+                        &effect,
+                        failure,
+                        super::FailureEventContext {
+                            recovery: None,
+                            duration,
+                            progress,
+                        },
+                    );
+                    BasicEffectCompletion::Failed
+                }
+            };
+            exec.failed_indices.insert(exec.idx);
+            return completion;
+        }
+    };
     let idx = exec.idx;
     let schemas = exec.schemas;
     let failed_indices = &mut *exec.failed_indices;
     let pending_refreshes = &mut *exec.pending_refreshes;
-    match outcome {
+    match *outcome {
         BasicEffectResult::Success {
             completed,
             resource_id,
@@ -844,13 +909,6 @@ pub(super) fn process_basic_result<S: Clone>(
                 queue_state_refresh(pending_refreshes, id, identifier);
             }
             BasicEffectCompletion::Failed
-        }
-        BasicEffectResult::CreateWaitInterrupted { resource_id } => {
-            exec.accumulator.remove_unknown_create(&resource_id);
-            started.skipped(super::wait::SKIP_REASON_CANCELLED);
-            exec.accumulator.mutate(|result| result.skip_count += 1);
-            failed_indices.insert(idx);
-            BasicEffectCompletion::Interrupted
         }
         BasicEffectResult::ResumeSuccess {
             completed,
@@ -1186,8 +1244,8 @@ async fn prepare_update_request_for_dispatch<S: Clone>(
 /// (carina#3164) panicked apply with `execute_basic_effect called
 /// with non-basic effect`. The type now enforces it.
 ///
-/// Returns a started result whose token must be consumed to emit the terminal
-/// event before callers process its state changes.
+/// Returns a started result or an unsent create result. Processing either
+/// outcome reports its terminal event and folds its state changes together.
 pub(super) async fn execute_basic_effect<'observer, S: Clone>(
     basic: ScheduledBasicEffect<S>,
     prepared: Result<PreparedBasicRequest, EffectFailureKind>,
@@ -1217,15 +1275,22 @@ pub(super) async fn execute_basic_effect<'observer, S: Clone>(
             };
             match acknowledgement {
                 Some(Ok(recorded)) => Ok(PreparedBasicRequest::RecordedCreate(recorded)),
-                Some(Err(error)) => Err(EffectFailureKind::execution(error)),
-                None => {
-                    let started_effect = in_flight_start.emit_started(observer, effect, progress);
-                    return StartedBasicEffectResult::new(
-                        started_effect,
+                Some(Err(error)) => {
+                    return StartedBasicEffectResult::not_sent(
+                        effect.clone(),
+                        observer,
                         started,
-                        BasicEffectResult::CreateWaitInterrupted {
-                            resource_id: effect.resource_id().clone(),
-                        },
+                        progress,
+                        CreateNotSentReason::WriteFailed(EffectFailureKind::execution(error)),
+                    );
+                }
+                None => {
+                    return StartedBasicEffectResult::not_sent(
+                        effect.clone(),
+                        observer,
+                        started,
+                        progress,
+                        CreateNotSentReason::Interrupted,
                     );
                 }
             }
