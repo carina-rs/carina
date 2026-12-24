@@ -171,6 +171,7 @@ class TouchedCratesTests(unittest.TestCase):
 
     def test_release_scripts_do_not_select_rust_crates(self):
         for filename in ("scripts/release-tag-channel.sh", "scripts/test-release-tag-channel.sh",
+                         "scripts/check-published-release.sh", "scripts/test-check-published-release.sh",
                          ".github/workflows/release.yml"):
             with self.subTest(filename=filename):
                 self.assertEqual(self.scope(filename), "")

@@ -139,10 +139,22 @@ jobs:
           cd artifacts
           cat *.sha256 > checksums-sha256.txt
 
+      - name: Check for an already published release
+        id: existing
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          published=$(bash scripts/check-published-release.sh "$GITHUB_REF_NAME" artifacts)
+          echo "$published" >> "$GITHUB_OUTPUT"
+
       - name: Create GitHub Release
+        id: create
+        if: steps.existing.outputs.published != 'true'
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
         with:
           prerelease: ${{ needs.tag.outputs.channel == 'rc' }}
+          # Otherwise the action publishes an rc before uploading its assets.
+          draft: ${{ needs.tag.outputs.channel == 'rc' }}
           # An empty input preserves the current latest release on stable re-runs.
           make_latest: ${{ needs.tag.outputs.channel == 'rc' && 'false' || '' }}
           generate_release_notes: true
@@ -150,6 +162,14 @@ jobs:
             artifacts/*.tar.gz
             artifacts/*.sha256
             artifacts/checksums-sha256.txt
+
+      - name: Publish release candidate
+        if: needs.tag.outputs.channel == 'rc' && steps.existing.outputs.published != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_ID: ${{ steps.create.outputs.id }}
+        run: |
+          gh api --method PATCH "repos/$GITHUB_REPOSITORY/releases/${RELEASE_ID:?Release ID is required}" -F draft=false -f make_latest=false --silent
 
   homebrew:
     name: Update Homebrew Tap

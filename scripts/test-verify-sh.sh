@@ -27,6 +27,9 @@ function allowed_script(script) {
     # Release tag classification selects the publication channel.
     if (source == ".github/workflows/release.yml" && job == "tag" &&
         script == "scripts/release-tag-channel.sh") return 1
+    # Published asset verification guards immutable release re-runs.
+    if (source == ".github/workflows/release.yml" && job == "release" &&
+        script == "scripts/check-published-release.sh") return 1
     # Archive consumers must require their downloaded WASM artifacts.
     if (source == ".github/workflows/ci.yml" &&
         (job == "test-partition" || job == "test-isolation") &&
@@ -226,6 +229,8 @@ missing=0
 for script in "$repo_root"/scripts/check-*.sh "$repo_root"/scripts/test-*.sh; do
     [[ -e "$script" ]] || continue
     name=${script##*/}
+    # This helper requires release artifacts and runs only during publication.
+    [[ "$name" != check-published-release.sh ]] || continue
     if ! grep -Fxq "$name" "$fixture/trace"; then
         echo "ERROR: scripts/$name is not run by verify.sh" >&2
         missing=1
@@ -288,14 +293,17 @@ class VerifyGuardTests(unittest.TestCase):
                     self.guard(f".github/actions/nested/bypass/action.{suffix}:")
             action.unlink()
 
-    def test_release_tag_channel_is_only_allowed_in_release_tag_job(self):
+    def test_release_scripts_are_only_allowed_in_their_release_jobs(self):
         self.ci.write_text(self.original_ci.replace(
             "run: scripts/verify.sh clippy\n",
             'run: bash scripts/release-tag-channel.sh "$GITHUB_REF_NAME"\n', 1))
         self.guard("bypasses verify.sh")
         self.ci.write_text(self.original_ci)
         release = self.root / ".github/workflows/release.yml"
-        release.write_text(release.read_text().replace("  tag:\n", "  other:\n", 1))
+        original_release = release.read_text()
+        release.write_text(original_release.replace("  tag:\n", "  other:\n", 1))
+        self.guard("bypasses verify.sh")
+        release.write_text(original_release.replace("  release:\n", "  other:\n", 1))
         self.guard("bypasses verify.sh")
 
     def test_continue_on_error_is_rejected_at_job_and_step_scope(self):
