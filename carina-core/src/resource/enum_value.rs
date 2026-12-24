@@ -541,7 +541,7 @@ impl EnumValueResolver<'_, Compiled> {
         &self,
         raw: &RawEnumIdentifier,
     ) -> Option<(CanonicalEnumValue, ExpectedEnumVariant)> {
-        let canonical = match self.resolve_raw(raw) {
+        let canonical = match self.resolve_raw_without_suggestions(raw) {
             Ok(canonical) => canonical,
             Err(_) if matches!(raw.parsed(), RawEnumIdentifierParts::Bare { .. }) => {
                 // Binding-shadow detection is intentionally broader than
@@ -551,7 +551,8 @@ impl EnumValueResolver<'_, Compiled> {
                 // still rejected as an ordinary authored enum value, but it
                 // must be recognized here so the diagnostic can offer the
                 // TypeIdentity-derived accepted spelling.
-                self.resolve_state_text(raw.as_str()).ok()?
+                self.resolve_state_text_without_suggestions(raw.as_str())
+                    .ok()?
             }
             Err(_) => return None,
         };
@@ -563,8 +564,16 @@ impl EnumValueResolver<'_, Compiled> {
     }
 
     pub fn resolve_state_text(&self, text: &str) -> Result<CanonicalEnumValue, TypeError> {
-        self.resolve_text(text, EnumInputPhase::StateText)
+        self.resolve_state_text_without_suggestions(text)
             .map_err(|error| self.with_expected_variants(error))
+    }
+
+    /// Resolve state text for internal probes whose callers discard errors.
+    pub(crate) fn resolve_state_text_without_suggestions(
+        &self,
+        text: &str,
+    ) -> Result<CanonicalEnumValue, TypeError> {
+        self.resolve_text(text, EnumInputPhase::StateText)
     }
 
     fn with_expected_variants(&self, mut error: TypeError) -> TypeError {
@@ -775,6 +784,81 @@ mod tests {
     use crate::resource::ConcreteValue;
     use crate::schema::CompiledAttributeType as AttributeType;
     use crate::schema::{DslTransform, enum_identity, validator};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn enum_with_counted_validation() -> (AttributeType, Arc<AtomicUsize>) {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let validation_calls = calls.clone();
+        let attr = AttributeType::enum_(
+            enum_identity("Mode", Some("test")),
+            Some(vec!["First".into(), "Second".into()]),
+            vec![
+                ("First".into(), "first".into()),
+                ("Second".into(), "second".into()),
+            ],
+            Some(validator(move |_| {
+                validation_calls.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            })),
+            None,
+        );
+        (attr, calls)
+    }
+
+    #[test]
+    fn closed_member_probes_do_not_build_suggestions() {
+        let (attr, calls) = enum_with_counted_validation();
+        let resolver = EnumValueResolver::new(&attr);
+        for (text, expected, expected_calls) in [
+            ("unknown", None, 2),
+            ("test.Mode.unknown", None, 1),
+            ("First", Some("First"), 2),
+        ] {
+            calls.store(0, Ordering::Relaxed);
+            let member = resolver.closed_member(&RawEnumIdentifier::parse(text));
+            assert_eq!(
+                member.as_ref().map(|member| member.canonical.api_value()),
+                expected,
+                "{text}"
+            );
+            assert_eq!(calls.load(Ordering::Relaxed), expected_calls, "{text}");
+        }
+    }
+
+    #[test]
+    fn lift_map_key_probe_does_not_build_suggestions() {
+        let (attr, calls) = enum_with_counted_validation();
+        let lifted: crate::resource::ExpandedValue =
+            crate::schema::lift_map_key(&attr, "unknown", &BTreeMap::new());
+        assert!(matches!(
+            lifted,
+            crate::resource::Value::Concrete(ConcreteValue::EnumIdentifier(raw))
+                if raw.as_str() == "unknown"
+        ));
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn public_enum_resolution_failures_retain_suggestions() {
+        let (attr, _) = enum_with_counted_validation();
+        let resolver = EnumValueResolver::new(&attr);
+        for error in [
+            resolver.resolve_raw(&RawEnumIdentifier::parse("unknown")),
+            resolver.resolve_state_text("unknown"),
+        ] {
+            let TypeError::InvalidEnumVariant { expected, .. } = error.unwrap_err() else {
+                panic!("expected an enum variant error");
+            };
+            assert_eq!(
+                expected
+                    .iter()
+                    .map(ExpectedEnumVariant::dsl_spelling)
+                    .collect::<Vec<_>>(),
+                ["test.Mode.first", "test.Mode.second"]
+            );
+        }
+    }
 
     #[test]
     fn raw_parse_classifies_identifier_shapes() {

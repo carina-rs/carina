@@ -5,8 +5,9 @@ use carina_core::resource::{EnumValueResolver, RawEnumIdentifier};
 use carina_core::schema::{
     CompiledAttributeType, DslTransform, PatternAttributeType, PatternForm, TypeError, TypeIdentity,
 };
+use carina_lsp::code_action::{EnumDiagnosticData, code_actions_for_diagnostic};
 use carina_lsp::completion::CompletionProvider;
-use tower_lsp::lsp_types::CompletionItemKind;
+use tower_lsp::lsp_types::{CompletionItemKind, Url};
 
 struct Case {
     identity: &'static str,
@@ -144,6 +145,68 @@ fn sakura() -> Case {
         aliases: &[],
         transform: None,
         writable: &["server_no_public_ip", "disk_encryption_enabled"],
+    }
+}
+
+#[test]
+fn sakura_enum_code_actions_round_trip_through_validate() {
+    let case = sakura();
+    let fixture = case.fixture();
+    let schemas = case.schemas();
+    let engine = engine_with_schemas(schemas.clone());
+    let path = fixture.path().join("main.crn");
+    let uri = Url::from_file_path(&path).unwrap();
+    let expected = case
+        .writable
+        .iter()
+        .map(|tail| case.full(tail))
+        .collect::<Vec<_>>();
+
+    for input in [case.full("unknown"), "'unknown'".to_owned()] {
+        case.write_value(&fixture, &input);
+        let errors = cli_diagnostics(factories_for(&schemas), &fixture);
+        assert!(!errors.is_empty(), "invalid probe must fail validate");
+        let source = std::fs::read_to_string(&path).unwrap();
+        let diagnostics = lsp_diagnostics(&engine, &fixture, "main.crn");
+        let diagnostic = diagnostics
+            .iter()
+            .find(|diagnostic| EnumDiagnosticData::from_diagnostic(diagnostic).is_some())
+            .unwrap_or_else(|| panic!("missing enum diagnostic: {diagnostics:#?}"));
+        let payload_text = diagnostic.data.as_ref().unwrap()["expected"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|variant| variant["text"].as_str().expect("checked edit text"))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            payload_text,
+            expected.iter().map(String::as_str).collect::<Vec<_>>()
+        );
+
+        let actions = code_actions_for_diagnostic(&uri, diagnostic);
+        assert_eq!(actions.len(), expected.len());
+        for (action, spelling) in actions.iter().zip(&expected) {
+            let edits = &action.edit.as_ref().unwrap().changes.as_ref().unwrap()[&uri];
+            assert_eq!(edits.len(), 1);
+            let edit = &edits[0];
+            assert_eq!(edit.new_text, *spelling);
+            assert_eq!(edit.range, diagnostic.range);
+            assert_eq!(edit.range.start.line, 1);
+            assert_eq!(edit.range.end.line, 1);
+            let line_start = source.find('\n').unwrap() + 1;
+            let mut edited = source.clone();
+            edited.replace_range(
+                line_start + edit.range.start.character as usize
+                    ..line_start + edit.range.end.character as usize,
+                &edit.new_text,
+            );
+            std::fs::write(&path, edited).unwrap();
+            let errors = cli_diagnostics(factories_for(&schemas), &fixture);
+            assert!(
+                errors.is_empty(),
+                "code-action edit {spelling:?} failed validate: {errors:#?}"
+            );
+        }
     }
 }
 

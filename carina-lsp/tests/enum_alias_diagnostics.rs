@@ -31,8 +31,8 @@ fn enum_diagnostic(line: u32, attribute: &str) -> Diagnostic {
     );
     diagnostic.data = Some(serde_json::json!({
         "expected": [
-            {"is_alias": false, "provider": "mock", "segments": [], "type_name": "Mode", "value": "active"},
-            {"is_alias": false, "provider": "mock", "segments": [], "type_name": "Mode", "value": "passive"}
+            {"is_alias": false, "text": "mock.Mode.active", "value": "active"},
+            {"is_alias": false, "text": "mock.Mode.passive", "value": "passive"}
         ],
         "has_non_enum_alternative": false,
         "kind": "string_literal",

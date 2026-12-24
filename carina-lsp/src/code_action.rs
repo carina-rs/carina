@@ -87,9 +87,7 @@ impl EnumDiagnosticWireData {
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EnumVariantWireData {
-    provider: Option<String>,
-    segments: Vec<String>,
-    type_name: String,
+    text: String,
     value: String,
     is_alias: bool,
 }
@@ -102,17 +100,6 @@ impl EnumVariantWireData {
     pub fn is_alias(&self) -> bool {
         self.is_alias
     }
-
-    fn dsl_spelling(&self) -> String {
-        match &self.provider {
-            Some(provider) => std::iter::once(provider.as_str())
-                .chain(self.segments.iter().map(String::as_str))
-                .chain([self.type_name.as_str(), self.value.as_str()])
-                .collect::<Vec<_>>()
-                .join("."),
-            None => self.value.clone(),
-        }
-    }
 }
 
 impl std::fmt::Display for EnumVariantWireData {
@@ -120,7 +107,7 @@ impl std::fmt::Display for EnumVariantWireData {
         write!(
             f,
             "{}",
-            carina_core::provider_text::DiagnosticText::new(self.dsl_spelling())
+            carina_core::provider_text::DiagnosticText::new(self.text.as_str())
         )
     }
 }
@@ -266,11 +253,10 @@ pub fn code_actions_for_diagnostic(uri: &Url, diag: &Diagnostic) -> Vec<CodeActi
     candidates
         .into_iter()
         .map(|variant| {
-            let new_text = variant.dsl_spelling();
             let title = format!("Replace with `{variant}`");
             let edit = TextEdit {
                 range: diag.range,
-                new_text,
+                new_text: variant.text.clone(),
             };
             let mut changes = std::collections::HashMap::new();
             changes.insert(uri.clone(), vec![edit]);
@@ -390,9 +376,7 @@ mod tests {
                 "tag": "carina_enum_mismatch",
                 "kind": "bare_invalid",
                 "expected": [{
-                    "provider": "aws",
-                    "segments": ["s3", "Bucket"],
-                    "type_name": "VersioningStatus",
+                    "text": "aws.s3.Bucket.VersioningStatus.Enabled",
                     "value": "Enabled",
                     "is_alias": false,
                 }],
@@ -402,6 +386,22 @@ mod tests {
         let diagnostic = diag_with_payload(original);
         let read = EnumDiagnosticData::from_diagnostic(&diagnostic).unwrap();
         assert_eq!(serde_json::to_value(read).unwrap(), json);
+    }
+
+    #[test]
+    fn code_action_inserts_payload_text_verbatim() {
+        let mut diagnostic = diag_with_payload(EnumDiagnosticData::new(
+            EnumDiagnosticKind::BareInvalid,
+            vec![s3_versioning_variant(Some("aws"), "Enabled", false)],
+        ));
+        let text = "sakura.security_control.EvaluationRule.EvaluationRuleId.server_no_public_ip";
+        diagnostic.data.as_mut().unwrap()["expected"][0]["text"] = text.into();
+        let uri = dummy_uri();
+        let actions = code_actions_for_diagnostic(&uri, &diagnostic);
+        assert_eq!(actions.len(), 1);
+        assert_eq!(actions[0].title, format!("Replace with `{text}`"));
+        let edit = &actions[0].edit.as_ref().unwrap().changes.as_ref().unwrap()[&uri][0];
+        assert_eq!(edit.new_text, text);
     }
 
     #[test]
@@ -489,8 +489,8 @@ mod tests {
 
     #[test]
     fn workspace_edit_replaces_diagnostic_range_with_new_text() {
-        // The applied edit's `new_text` is the variant's `Display`
-        // form — for `StringLiteral` kind the diagnostic range
+        // The applied edit's `new_text` is the checked payload text.
+        // For `StringLiteral` kind the diagnostic range
         // already covers the surrounding quotes, so writing the bare
         // identifier in that range drops the quotes too.
         let payload = EnumDiagnosticData::new(

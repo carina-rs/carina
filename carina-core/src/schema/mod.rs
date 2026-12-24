@@ -2890,7 +2890,7 @@ pub(crate) fn lift_map_key<P: crate::resource::ValueKind, B: BindingAddress>(
         .is_ok_and(|resolution| matches!(&resolution.attr.kind, AttrTypeKind::Enum { .. }));
     if is_enum {
         EnumValueResolver::with_defs(key_type, defs)
-            .resolve_state_text(key)
+            .resolve_state_text_without_suggestions(key)
             .map(|c| Value::Concrete(ConcreteValue::CanonicalEnum(c)))
             .unwrap_or_else(|_| Value::Concrete(ConcreteValue::enum_identifier(key.to_string())))
     } else {
@@ -7338,7 +7338,7 @@ pub use crate::resource::DslSpelling;
 /// ```compile_fail,E0277
 /// use carina_core::schema::ExpectedEnumVariant;
 /// let _: ExpectedEnumVariant = serde_json::from_str(
-///     r#"{"provider":null,"segments":[],"type_name":"Mode","value":"fast","is_alias":false}"#,
+///     r#"{"text":"fast","value":"fast","is_alias":false}"#,
 /// ).unwrap();
 /// ```
 ///
@@ -7412,10 +7412,8 @@ impl serde::Serialize for ExpectedEnumVariant {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeStruct;
 
-        let mut variant = serializer.serialize_struct("ExpectedEnumVariant", 5)?;
-        variant.serialize_field("provider", &self.provider())?;
-        variant.serialize_field("segments", self.segments())?;
-        variant.serialize_field("type_name", self.type_name())?;
+        let mut variant = serializer.serialize_struct("ExpectedEnumVariant", 3)?;
+        variant.serialize_field("text", self.spelling.as_str())?;
         variant.serialize_field("value", self.value())?;
         variant.serialize_field("is_alias", &self.is_alias())?;
         variant.end()

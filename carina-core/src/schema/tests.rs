@@ -13923,7 +13923,7 @@ fn custom_namespaced_string_literal_routes_validator_text_to_extra_message() {
 }
 
 #[test]
-fn expected_enum_variant_serializes_legacy_shape() {
+fn expected_enum_variant_serializes_checked_text() {
     // The LSP writes checked candidates to Diagnostic.data, then reads them
     // back into an unchecked wire type. Lock the outbound JSON shape (#2309).
     let original = ExpectedEnumVariant::from_namespaced_for_test(
@@ -13940,9 +13940,7 @@ fn expected_enum_variant_serializes_legacy_shape() {
     assert_eq!(
         json,
         serde_json::json!({
-            "provider": "awscc",
-            "segments": ["sso", "Assignment"],
-            "type_name": "TargetType",
+            "text": "awscc.sso.Assignment.TargetType.AWS_ACCOUNT",
             "value": "AWS_ACCOUNT",
             "is_alias": false,
         }),
