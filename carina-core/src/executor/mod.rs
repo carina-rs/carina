@@ -29,8 +29,9 @@ pub(super) mod scheduler;
 pub(crate) mod wait;
 
 pub use checkpoint::{
-    CheckpointResult, CheckpointWriteError, ExecutionCheckpoint, ExecutionCheckpointSink,
-    ExecutionWriteback, RecordedCreate,
+    CheckpointResult, CheckpointWriteError, CreateRecordRows, ExecutionCheckpoint,
+    ExecutionCheckpointSink, ExecutionWriteback, RecordedCreate, Written,
+    dispatch_create_for_writeback,
 };
 pub use deferred_dispatch::{
     AnonymousIdentityCollisionSource, DeferredChildOperation, DeferredCreateFailure,
@@ -147,11 +148,10 @@ use crate::binding_index::{ResolvedBindings, SecretPreservingAttributes};
 use crate::effect::{DeletedInstanceKey, Effect};
 use crate::parser::ResolvedProviderConfigs;
 use crate::provider::{
-    AppliedIdentifier, CreateRequest, HostCreateFailure, HostCreateOutcome, HostError,
-    HostIdentifiedCreate, HostNormalizer, HostPartialReadDiagnostic, HostProvider,
-    HostResumeFailure, HostResumeOutcome, InFlightCreate, PlannedPatchOp, ProviderReadyDataSource,
-    ResumeCreateRequest, SentAttributes, SentDesiredAttributes, UnknownCreateOutcome,
-    UpdateRequest,
+    AppliedIdentifier, CreateRequest, HostCreateOutcome, HostError, HostIdentifiedCreate,
+    HostNormalizer, HostPartialReadDiagnostic, HostProvider, HostResumeFailure, HostResumeOutcome,
+    InFlightCreate, PlannedPatchOp, ProviderReadyDataSource, ResumeCreateRequest, SentAttributes,
+    SentDesiredAttributes, UnknownCreateOutcome, UpdateRequest,
 };
 #[cfg(test)]
 use crate::resource::ApplyTimeUnknown;
@@ -166,34 +166,6 @@ use parallel::execute_effects_sequential;
 
 pub const TEST_UNCAPPED: NonZeroUsize = NonZeroUsize::new(usize::MAX).unwrap();
 
-mod create_dispatch {
-    use super::{HostCreateFailure, HostCreateOutcome, HostProvider, dispatch_create_with_attempt};
-
-    /// Dispatch a permitted create with its cancellation receiver and raw host outcome.
-    pub fn dispatch_create<'a, P: HostProvider + ?Sized>(
-        provider: &'a P,
-        permit: crate::replacement::CreatePermit,
-    ) -> (
-        impl std::future::Future<Output = Result<HostCreateOutcome, HostCreateFailure>> + 'a,
-        crate::provider::CreateCallCancellationReceiver,
-    ) {
-        let (reporter, cancellation) = crate::provider::CreateCallCancellationReporter::channel();
-        (
-            async move {
-                let attempt = crate::provider::CreateAttempt::from_permit(&permit, reporter);
-                dispatch_create_with_attempt(provider, permit, attempt).await
-            },
-            cancellation,
-        )
-    }
-}
-
-#[cfg(any(test, feature = "test-utils"))]
-#[doc(hidden)]
-pub use create_dispatch::dispatch_create;
-#[cfg(not(any(test, feature = "test-utils")))]
-pub(crate) use create_dispatch::dispatch_create;
-
 /// A completed create's identifier, provider state, and prepared writeback evidence.
 #[derive(Debug)]
 pub struct CreateWriteback {
@@ -202,88 +174,6 @@ pub struct CreateWriteback {
     pub request: AcceptedRequest,
     pub diagnostic: Option<HostPartialReadDiagnostic>,
     pub read_back_end: crate::provider::ReadBackEnd,
-}
-
-/// Dispatch a prepared create and retain its desired values for every writeback result.
-///
-/// Core mints the initial-attempt witness and cancellation receiver during
-/// dispatch. The supervising caller must retain the receiver until the returned
-/// future settles. Executor-owned abandonment paths drain it before saving
-/// the cancellation classification.
-/// A caller cannot replace the admitted request, even at the same identity:
-///
-/// ```compile_fail,E0061
-/// use carina_core::{executor::{dispatch_create_for_writeback, RecordedCreate}, provider::HostProvider, replacement::CreatePermit};
-/// fn create_dispatch_rejects_a_permit_for_another_target(provider: &dyn HostProvider, recorded: RecordedCreate, other: CreatePermit) {
-///     let _ = dispatch_create_for_writeback(provider, recorded, other);
-/// }
-/// ```
-///
-/// Raw resource IDs cannot authorize a create, including a replacement:
-///
-/// ```compile_fail,E0308
-/// use carina_core::{executor::dispatch_create_for_writeback, provider::HostProvider, resource::ResourceId};
-/// fn bypass(provider: &dyn HostProvider, target: &ResourceId) {
-///     let _ = dispatch_create_for_writeback(provider, target);
-/// }
-/// ```
-/// The former raw dispatch shape cannot bypass either admission check:
-///
-/// ```compile_fail,E0061
-/// use carina_core::{executor::dispatch_create_for_writeback, provider::{CreateRequest, HostProvider}, resource::ResourceId};
-/// fn bypass(provider: &dyn HostProvider, id: &ResourceId, request: CreateRequest) {
-///     let _ = dispatch_create_for_writeback(provider, id, request);
-/// }
-/// ```
-///
-/// A discharged request alone cannot bypass scheduler readiness:
-///
-/// ```compile_fail,E0308
-/// use carina_core::{executor::{dispatch_create_for_writeback, PreparedWrite}, provider::{CreateRequest, HostProvider}};
-/// fn bypass(provider: &dyn HostProvider, discharged: PreparedWrite<CreateRequest>) {
-///     let _ = dispatch_create_for_writeback(provider, discharged);
-/// }
-/// ```
-///
-/// Preparing and checking a raw request cannot manufacture scheduler readiness:
-///
-/// ```compile_fail,E0277
-/// use carina_core::{
-///     executor::{prepare_create_request, ProviderPreparationContext},
-///     replacement::CreatePermit, resource::Resource,
-/// };
-/// async fn bypass(raw: Resource, context: &ProviderPreparationContext<'_>) -> CreatePermit {
-///     let request = prepare_create_request(raw, context).await.unwrap();
-///     request.into()
-/// }
-/// ```
-pub fn dispatch_create_for_writeback<'a, P: HostProvider + ?Sized>(
-    provider: &'a P,
-    recorded: RecordedCreate,
-) -> (
-    impl std::future::Future<Output = Result<CreateWriteback, HostCreateFailure>> + 'a,
-    crate::provider::CreateCallCancellationReceiver,
-) {
-    let permit = recorded.into_permit();
-    let request = AcceptedRequest::from_prepared_create(permit.prepared_write());
-    let (create, cancellation) = dispatch_create(provider, permit);
-    (
-        async move {
-            create.await.map(|outcome| {
-                let identifier = outcome.identifier().clone();
-                let (state, request, diagnostic, read_back_end) =
-                    complete_create_for_writeback(outcome, request);
-                CreateWriteback {
-                    identifier,
-                    state,
-                    request,
-                    diagnostic,
-                    read_back_end,
-                }
-            })
-        },
-        cancellation,
-    )
 }
 
 /// Scheduled update dispatch also consumes the exact checked patch.
@@ -316,55 +206,6 @@ pub async fn dispatch_update<P: HostProvider + ?Sized>(
     let identifier = permit.identifier.clone();
     let attempt = crate::provider::UpdateAttempt::new(permit);
     provider.update(&id, &identifier, request, attempt).await
-}
-
-async fn dispatch_create_with_attempt<P: HostProvider + ?Sized>(
-    provider: &P,
-    permit: crate::replacement::CreatePermit,
-    attempt: crate::provider::CreateAttempt,
-) -> Result<HostCreateOutcome, HostCreateFailure> {
-    let (request, writeback) = permit.into_write().into_parts();
-    let id = request.resource().id.clone();
-    let request_attributes = writeback.sent_attributes().as_set();
-    match provider.create(&id, request, attempt).await {
-        Ok(outcome) => Ok(outcome),
-        Err(failure) => match failure.into_kind() {
-            crate::provider::CreateFailureKind::OutcomeUnknown { unknown, error } => Err(
-                HostCreateFailure::outcome_unknown_at_dispatch(unknown, error),
-            ),
-            crate::provider::CreateFailureKind::IdentifierReported { identified, error } => {
-                let (identified, valid) = identified.validate_request_sent(request_attributes);
-                let identified = identified.into_writeback(writeback);
-                let error = if valid {
-                    error
-                } else {
-                    HostError::internal_caused_by(
-                        "provider returned sent attributes outside the checked create request",
-                        error,
-                    )
-                    .for_resource(id.clone())
-                };
-                Err(HostCreateFailure::identifier_reported(identified, error))
-            }
-            crate::provider::CreateFailureKind::InFlight { pending, error } => {
-                let (pending, valid) = pending.validate_fresh_sent(request_attributes);
-                let pending = pending.into_writeback(writeback);
-                let error = if valid {
-                    error
-                } else {
-                    HostError::internal_caused_by(
-                        "provider returned sent attributes outside the checked create request",
-                        error,
-                    )
-                    .for_resource(id.clone())
-                };
-                Err(HostCreateFailure::in_flight(pending, error))
-            }
-            crate::provider::CreateFailureKind::NoResource(error) => {
-                Err(HostCreateFailure::not_created_at_dispatch(error))
-            }
-        },
-    }
 }
 
 /// Dispatch a checked resume request through the same sent-attribute
@@ -2211,24 +2052,7 @@ fn publish_execution_checks<S>(
     let result = match &mut outcome {
         ExecutionOutcome::Completed(result) | ExecutionOutcome::Cancelled(result) => result,
     };
-    let result = &mut result.result;
-    for diagnostic in sink.diagnostics {
-        let message = match diagnostic {
-            crate::validation::deferred_types::ProviderTypeCheckDiagnostic::Deferred(warning)
-            | crate::validation::deferred_types::ProviderTypeCheckDiagnostic::UnsettledLoadedCheck(warning) => warning.into_warning().message,
-        };
-        if !result
-            .failures
-            .failures
-            .iter()
-            .any(|failure| failure.kind.to_string().contains(&message))
-        {
-            result.failures.failures.push(EffectFailure {
-                endpoint: None,
-                kind: EffectFailureKind::message(message),
-            });
-        }
-    }
+    result.record_type_check_diagnostics(sink.diagnostics);
     outcome
 }
 

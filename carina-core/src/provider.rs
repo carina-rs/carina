@@ -4628,8 +4628,9 @@ impl Drop for PendingCallEgress {
     }
 }
 
-/// Address, start time, and sent names retained when a create may have reached
-/// the cloud but returned no identifier or continuation.
+/// Address, start time, and sent names retained for a create recorded before
+/// sending. It may never have been sent, or may have reached the cloud without
+/// returning an identifier or continuation.
 ///
 /// ```compile_fail,E0603
 /// use carina_core::provider::StateRowUnknownCreateOutcome;
@@ -5518,21 +5519,19 @@ pub struct CreateAttempt {
 }
 
 impl CreateAttempt {
-    pub(crate) fn from_permit(
-        permit: &crate::replacement::CreatePermit,
+    pub(crate) fn from_recorded(
+        recorded: crate::executor::RecordedCreate,
         cancellation: CreateCallCancellationReporter,
-    ) -> Self {
-        Self {
-            prefixes: permit.request().resource().prefixes.clone(),
-            id: permit.target().clone(),
+    ) -> (crate::replacement::CreatePermit, Self) {
+        let write = recorded.prepared_write();
+        let attempt = Self {
+            prefixes: write.request().resource().prefixes.clone(),
+            id: write.request().resource().id.clone(),
             started_at: Timestamp::now(),
-            issued_names: permit
-                .prepared_write()
-                .create_writeback()
-                .issued_names()
-                .clone(),
+            issued_names: write.create_writeback().issued_names().clone(),
             cancellation,
-        }
+        };
+        (recorded.into_permit(), attempt)
     }
 
     #[cfg(test)]
@@ -15007,8 +15006,10 @@ mod tests {
         let prepared = crate::replacement::create_permit_for_test(CreateRequest::checked(
             resolved_for_test(resource),
         ));
-        let (create, _cancellation) =
-            crate::executor::dispatch_create(&provider_boundary, prepared);
+        let (create, _cancellation) = crate::test_utils::prepared_write::dispatch_create_outcome(
+            &provider_boundary,
+            prepared,
+        );
         let state = create.await.unwrap().into_state_for_writeback();
         assert!(state.exists);
         assert_eq!(state.identifier, Some("mock-id-123".to_string()));
@@ -15085,7 +15086,8 @@ mod tests {
         let prepared = crate::replacement::create_permit_for_test(CreateRequest::checked(
             resolved_for_test(resource),
         ));
-        let (create, _cancellation) = crate::executor::dispatch_create(&router, prepared);
+        let (create, _cancellation) =
+            crate::test_utils::prepared_write::dispatch_create_outcome(&router, prepared);
         let state = create.await.unwrap().into_state_for_writeback();
         assert!(state.exists);
         assert_eq!(state.identifier, Some("mock-id-123".to_string()));

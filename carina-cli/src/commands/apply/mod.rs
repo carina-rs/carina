@@ -2240,6 +2240,7 @@ async fn run_apply_locked_owned(
             let mut bindings = bindings;
             print!("{name_override_cleanup}");
             if removed_legacy_data_source_rows && let Some(state) = state_file.as_mut() {
+                state.increment_serial();
                 mid_run_writer.write_state(state).await?;
             }
             let (ctx, expanded_canonical_resources) = validated_expansion.context_and_resources();
@@ -3731,6 +3732,7 @@ async fn run_apply_from_plan_locked_owned(
                 if removed_legacy_data_source_rows
                     && let Some(state) = state_file.as_mut()
                 {
+                    state.increment_serial();
                     mid_run_writer.write_state(state).await?;
                 }
                 return Err(render_saved_plan_drift(color_mode, &drift_messages, apply_target));
@@ -3842,6 +3844,7 @@ async fn run_apply_from_plan_locked_owned(
             if removed_legacy_data_source_rows
                 && let Some(state) = state_file.as_mut()
             {
+                state.increment_serial();
                 mid_run_writer.write_state(state).await?;
             }
 

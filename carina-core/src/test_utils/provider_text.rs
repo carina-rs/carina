@@ -395,7 +395,8 @@ fn create_request_for(id: ResourceId) -> CreateRequest {
 fn create(payload: Payload, context: &Context) -> Result<HostCreateOutcome, HostCreateFailure> {
     let fixture = fixture(payload, context);
     let permit = crate::replacement::create_permit_for_test(create_request());
-    let (create, _cancellation) = crate::executor::dispatch_create(fixture.provider(), permit);
+    let (create, _cancellation) =
+        crate::test_utils::prepared_write::dispatch_create_outcome(fixture.provider(), permit);
     block_on(create)
 }
 /// Bind native test outcomes through the real provider boundary.
@@ -680,7 +681,8 @@ pub fn create_attempt_for_test(id: ResourceId) -> CreateAttempt {
     let capture = std::sync::Arc::new(Mutex::new(None));
     let provider = fixture(Payload::CaptureAttempt(capture.clone()), &context(&[]));
     let permit = crate::replacement::create_permit_for_test(create_request_for(id));
-    let (create, _cancellation) = crate::executor::dispatch_create(provider.provider(), permit);
+    let (create, _cancellation) =
+        crate::test_utils::prepared_write::dispatch_create_outcome(provider.provider(), permit);
     let mut create = std::pin::pin!(create);
     assert!(matches!(
         create

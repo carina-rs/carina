@@ -6,11 +6,14 @@ use std::sync::{Arc, Mutex, Weak};
 use tokio::sync::oneshot;
 
 use super::{
-    ExecutionObserver, ExecutionResult, FailureEventContext, FailureReport, ImportOutcome,
-    ProgressInfo,
+    AcceptedRequest, CreateWriteback, EffectFailure, EffectFailureKind, ExecutionObserver,
+    ExecutionResult, FailureEventContext, FailureReport, ImportOutcome, ProgressInfo,
+    complete_create_for_writeback,
 };
 use crate::effect::Effect;
-use crate::provider::{Timestamp, UnknownCreateOutcome};
+use crate::provider::{
+    HostCreateFailure, HostCreateOutcome, HostError, HostProvider, Timestamp, UnknownCreateOutcome,
+};
 use crate::resource::{ModuleSource, ResourceId};
 use crate::state_document::CurrentInstance;
 
@@ -99,18 +102,162 @@ struct MissingCreateRecord {
 ///     let _ = dispatch_create_for_writeback(provider, permit);
 /// }
 /// ```
+///
+/// There is no dispatcher that accepts an unrecorded permit.
+///
+/// ```compile_fail,E0432
+/// use carina_core::executor::dispatch_create;
+/// ```
 pub struct RecordedCreate {
     permit: crate::replacement::CreatePermit,
     _written: WrittenCreate,
 }
 
 impl RecordedCreate {
-    pub(super) fn into_permit(self) -> crate::replacement::CreatePermit {
+    pub(crate) fn into_permit(self) -> crate::replacement::CreatePermit {
         self.permit
     }
-    pub(super) fn prepared_write(&self) -> &super::PreparedWrite<crate::provider::CreateRequest> {
+    pub(crate) fn prepared_write(&self) -> &super::PreparedWrite<crate::provider::CreateRequest> {
         self.permit.prepared_write()
     }
+}
+
+/// Dispatch a prepared create and retain its desired values for every writeback result.
+///
+/// Core mints the initial-attempt witness and cancellation receiver during
+/// dispatch. The supervising caller must retain the receiver until the returned
+/// future settles. Executor-owned abandonment paths drain it before saving
+/// the cancellation classification.
+/// A caller cannot replace the admitted request, even at the same identity:
+///
+/// ```compile_fail,E0061
+/// use carina_core::{executor::{dispatch_create_for_writeback, RecordedCreate}, provider::HostProvider, replacement::CreatePermit};
+/// fn create_dispatch_rejects_a_permit_for_another_target(provider: &dyn HostProvider, recorded: RecordedCreate, other: CreatePermit) {
+///     let _ = dispatch_create_for_writeback(provider, recorded, other);
+/// }
+/// ```
+///
+/// Raw resource IDs cannot authorize a create, including a replacement:
+///
+/// ```compile_fail,E0308
+/// use carina_core::{executor::dispatch_create_for_writeback, provider::HostProvider, resource::ResourceId};
+/// fn bypass(provider: &dyn HostProvider, target: &ResourceId) {
+///     let _ = dispatch_create_for_writeback(provider, target);
+/// }
+/// ```
+/// The former raw dispatch shape cannot bypass either admission check:
+///
+/// ```compile_fail,E0061
+/// use carina_core::{executor::dispatch_create_for_writeback, provider::{CreateRequest, HostProvider}, resource::ResourceId};
+/// fn bypass(provider: &dyn HostProvider, id: &ResourceId, request: CreateRequest) {
+///     let _ = dispatch_create_for_writeback(provider, id, request);
+/// }
+/// ```
+///
+/// A discharged request alone cannot bypass scheduler readiness:
+///
+/// ```compile_fail,E0308
+/// use carina_core::{executor::{dispatch_create_for_writeback, PreparedWrite}, provider::{CreateRequest, HostProvider}};
+/// fn bypass(provider: &dyn HostProvider, discharged: PreparedWrite<CreateRequest>) {
+///     let _ = dispatch_create_for_writeback(provider, discharged);
+/// }
+/// ```
+///
+/// Preparing and checking a raw request cannot manufacture scheduler readiness:
+///
+/// ```compile_fail,E0277
+/// use carina_core::{
+///     executor::{prepare_create_request, ProviderPreparationContext},
+///     replacement::CreatePermit, resource::Resource,
+/// };
+/// async fn bypass(raw: Resource, context: &ProviderPreparationContext<'_>) -> CreatePermit {
+///     let request = prepare_create_request(raw, context).await.unwrap();
+///     request.into()
+/// }
+/// ```
+pub fn dispatch_create_for_writeback<'a, P: HostProvider + ?Sized>(
+    provider: &'a P,
+    recorded: RecordedCreate,
+) -> (
+    impl std::future::Future<Output = Result<CreateWriteback, HostCreateFailure>> + 'a,
+    crate::provider::CreateCallCancellationReceiver,
+) {
+    let (create, request, cancellation) = dispatch_recorded_create(provider, recorded);
+    (
+        async move {
+            create.await.map(|outcome| {
+                let identifier = outcome.identifier().clone();
+                let (state, request, diagnostic, read_back_end) =
+                    complete_create_for_writeback(outcome, request);
+                CreateWriteback {
+                    identifier,
+                    state,
+                    request,
+                    diagnostic,
+                    read_back_end,
+                }
+            })
+        },
+        cancellation,
+    )
+}
+
+fn dispatch_recorded_create<'a, P: HostProvider + ?Sized>(
+    provider: &'a P,
+    recorded: RecordedCreate,
+) -> (
+    impl std::future::Future<Output = Result<HostCreateOutcome, HostCreateFailure>> + 'a,
+    AcceptedRequest,
+    crate::provider::CreateCallCancellationReceiver,
+) {
+    let request = AcceptedRequest::from_prepared_create(recorded.prepared_write());
+    let (reporter, cancellation) = crate::provider::CreateCallCancellationReporter::channel();
+    let create = async move {
+        let (permit, attempt) = crate::provider::CreateAttempt::from_recorded(recorded, reporter);
+        let (request, writeback) = permit.into_write().into_parts();
+        let id = request.resource().id.clone();
+        let request_attributes = writeback.sent_attributes().as_set();
+        match provider.create(&id, request, attempt).await {
+            Ok(outcome) => Ok(outcome),
+            Err(failure) => match failure.into_kind() {
+                crate::provider::CreateFailureKind::OutcomeUnknown { unknown, error } => Err(
+                    HostCreateFailure::outcome_unknown_at_dispatch(unknown, error),
+                ),
+                crate::provider::CreateFailureKind::IdentifierReported { identified, error } => {
+                    let (identified, valid) = identified.validate_request_sent(request_attributes);
+                    let identified = identified.into_writeback(writeback);
+                    let error = if valid {
+                        error
+                    } else {
+                        HostError::internal_caused_by(
+                            "provider returned sent attributes outside the checked create request",
+                            error,
+                        )
+                        .for_resource(id.clone())
+                    };
+                    Err(HostCreateFailure::identifier_reported(identified, error))
+                }
+                crate::provider::CreateFailureKind::InFlight { pending, error } => {
+                    let (pending, valid) = pending.validate_fresh_sent(request_attributes);
+                    let pending = pending.into_writeback(writeback);
+                    let error = if valid {
+                        error
+                    } else {
+                        HostError::internal_caused_by(
+                            "provider returned sent attributes outside the checked create request",
+                            error,
+                        )
+                        .for_resource(id.clone())
+                    };
+                    Err(HostCreateFailure::in_flight(pending, error))
+                }
+                crate::provider::CreateFailureKind::NoResource(error) => {
+                    Err(HostCreateFailure::not_created_at_dispatch(error))
+                }
+            },
+        }
+    };
+    (create, request, cancellation)
 }
 
 /// Minted only by comparison against the written current instance.
@@ -181,6 +328,45 @@ impl<S> Deref for CheckpointResult<S> {
     }
 }
 
+/// Enumerates current rows from the document supplied to a checkpoint write.
+/// Core selects the outcome-unknown rows that match its outstanding records.
+pub trait CreateRecordRows {
+    fn create_record_rows(&self) -> impl Iterator<Item = (ResourceId, &CurrentInstance)>;
+}
+
+/// A document whose write completed successfully through a checkpoint commit.
+/// Its fields are private, and it cannot be cloned or serialized.
+///
+/// ```compile_fail,E0451
+/// use carina_core::executor::Written;
+/// fn forge<D>(document: &D) -> Written<'_, D> {
+///     Written { document }
+/// }
+/// ```
+///
+/// ```compile_fail,E0599
+/// use carina_core::executor::Written;
+/// fn duplicate<D>(written: Written<'_, D>) {
+///     let _ = written.clone();
+/// }
+/// ```
+///
+/// ```compile_fail,E0277
+/// use carina_core::executor::Written;
+/// fn serialize<D>(written: Written<'_, D>) {
+///     let _ = serde_json::to_string(&written);
+/// }
+/// ```
+pub struct Written<'d, D: ?Sized> {
+    document: &'d D,
+}
+
+impl<D: ?Sized> std::fmt::Debug for Written<'_, D> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Written").finish_non_exhaustive()
+    }
+}
+
 /// The saver's input, made only from the executor's cumulative result.
 ///
 /// ```compile_fail,E0599
@@ -197,12 +383,12 @@ impl<S> Deref for CheckpointResult<S> {
 /// }
 /// ```
 ///
-/// Raw timestamps cannot stand in for current instances from the written state.
+/// Separate rows cannot acknowledge a create without committing their document.
 ///
-/// ```compile_fail,E0271
-/// use carina_core::{executor::ExecutionCheckpoint, provider::Timestamp, resource::ResourceId};
-/// fn raw_pairs_are_not_written_rows(checkpoint: &ExecutionCheckpoint, id: ResourceId, started_at: Timestamp) {
-///     checkpoint.acknowledge_written([(id, started_at)]).unwrap();
+/// ```compile_fail,E0599
+/// use carina_core::{executor::ExecutionCheckpoint, resource::ResourceId, state_document::CurrentInstance};
+/// fn rows_cannot_acknowledge(checkpoint: &ExecutionCheckpoint, id: ResourceId, current: &CurrentInstance) {
+///     checkpoint.acknowledge_written([(id, current)]).unwrap();
 /// }
 /// ```
 pub struct ExecutionCheckpoint<S = ModuleSource> {
@@ -224,15 +410,40 @@ impl<S> ExecutionCheckpoint<S> {
         &self.result
     }
 
-    /// Read the unknown-create identities from the written current instances,
-    /// compare them with this checkpoint, then settle each waiter.
-    /// Missing rows reject their creates; matching rows alone mint dispatch proofs.
-    pub fn acknowledge_written<'a>(
+    /// Write one immutable document, then compare its create records with this
+    /// checkpoint. Only a completed write containing a matching row can mint
+    /// a dispatch proof; write errors and missing records reject their waiters.
+    ///
+    /// The writer receives a shared reference and cannot mutate the document.
+    ///
+    /// ```compile_fail,E0308
+    /// use carina_core::executor::{CreateRecordRows, ExecutionCheckpoint};
+    /// async fn cannot_mutate_document<D: CreateRecordRows>(checkpoint: &ExecutionCheckpoint, document: &D) {
+    ///     let _ = checkpoint.commit(document, |document| {
+    ///         let _: &mut D = document;
+    ///         std::future::ready(Ok::<(), std::io::Error>(()))
+    ///     }).await;
+    /// }
+    /// ```
+    pub async fn commit<'d, D, E, Fut>(
         &self,
-        rows: impl IntoIterator<Item = (ResourceId, &'a CurrentInstance)>,
-    ) -> Result<(), CheckpointWriteError> {
-        let rows: HashSet<_> = rows
-            .into_iter()
+        document: &'d D,
+        write: impl FnOnce(&'d D) -> Fut,
+    ) -> Result<Written<'d, D>, CheckpointWriteError>
+    where
+        D: CreateRecordRows + ?Sized,
+        E: std::error::Error + Send + Sync + 'static,
+        Fut: std::future::Future<Output = Result<(), E>>,
+    {
+        if let Err(error) = write(document).await {
+            let error = CheckpointWriteError::new(error);
+            self.reject(error.clone());
+            return Err(error);
+        }
+        let written = Written { document };
+        let rows: HashSet<_> = written
+            .document
+            .create_record_rows()
             .filter_map(|(id, current)| CreateRecordRow::from_current(id, current))
             .collect();
         let mut failure = None;
@@ -248,7 +459,10 @@ impl<S> ExecutionCheckpoint<S> {
                 failure.get_or_insert(error);
             }
         }
-        failure.map_or(Ok(()), Err)
+        match failure {
+            Some(error) => Err(error),
+            None => Ok(written),
+        }
     }
 
     pub fn reject(&self, error: CheckpointWriteError) {
@@ -334,7 +548,7 @@ impl<S> std::fmt::Debug for ExecutionCheckpointSink<S> {
 /// }
 /// ```
 pub struct ExecutionWriteback<S = ModuleSource> {
-    pub(super) result: ExecutionResult<S>,
+    result: ExecutionResult<S>,
     publisher: ExecutionCheckpointSink<S>,
 }
 
@@ -344,6 +558,29 @@ impl<S> ExecutionWriteback<S> {
         publisher: ExecutionCheckpointSink<S>,
     ) -> Self {
         Self { result, publisher }
+    }
+    pub(super) fn record_type_check_diagnostics(
+        &mut self,
+        diagnostics: Vec<crate::validation::deferred_types::ProviderTypeCheckDiagnostic>,
+    ) {
+        let result = &mut self.result;
+        for diagnostic in diagnostics {
+            let message = match diagnostic {
+                crate::validation::deferred_types::ProviderTypeCheckDiagnostic::Deferred(warning)
+                | crate::validation::deferred_types::ProviderTypeCheckDiagnostic::UnsettledLoadedCheck(warning) => warning.into_warning().message,
+            };
+            if !result
+                .failures
+                .failures
+                .iter()
+                .any(|failure| failure.kind.to_string().contains(&message))
+            {
+                result.failures.failures.push(EffectFailure {
+                    endpoint: None,
+                    kind: EffectFailureKind::message(message),
+                });
+            }
+        }
     }
     pub fn result(&self) -> &ExecutionResult<S> {
         &self.result
@@ -468,7 +705,26 @@ pub(crate) async fn dispatch_fixture_create<P: crate::provider::HostProvider + ?
     let waiting = accumulator.record_create(permit);
     accumulator.publish_if_dirty(&ExecutionCheckpointSink::noop());
     let recorded = waiting.wait().await.expect("fixture record was written");
-    let (create, cancellation) = super::dispatch_create_for_writeback(provider, recorded);
+    let (create, cancellation) = dispatch_create_for_writeback(provider, recorded);
     let _cancellation = cancellation;
     create.await
+}
+
+#[cfg(all(any(test, feature = "test-utils"), not(target_arch = "wasm32")))]
+pub(crate) fn dispatch_fixture_create_outcome<'a, P: HostProvider + ?Sized>(
+    provider: &'a P,
+    permit: crate::replacement::CreatePermit,
+) -> (
+    impl std::future::Future<Output = Result<HostCreateOutcome, HostCreateFailure>> + 'a,
+    crate::provider::CreateCallCancellationReceiver,
+) {
+    let (mut accumulator, _) =
+        super::ExecutionAccumulator::<ModuleSource>::new(ExecutionResult::empty());
+    let waiting = accumulator.record_create(permit);
+    accumulator.publish_if_dirty(&ExecutionCheckpointSink::noop());
+    // The fixture sink acknowledges synchronously before the waiter is polled.
+    let recorded = crate::test_utils::provider_text::block_on(waiting.wait())
+        .expect("fixture record was written");
+    let (create, _request, cancellation) = dispatch_recorded_create(provider, recorded);
+    (create, cancellation)
 }

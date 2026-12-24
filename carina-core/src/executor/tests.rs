@@ -3543,7 +3543,8 @@ async fn create_in_flight_persists_prepared_issued_names_without_caller_prefixes
         .issued_names()
         .clone();
     let boundary = crate::provider::ProviderBoundary::fixture(&provider);
-    let (create, cancellation) = dispatch_create(&boundary, permit);
+    let (create, cancellation) =
+        crate::test_utils::prepared_write::dispatch_create_outcome(&boundary, permit);
 
     let failure = create.await.expect_err("fixture returns a pending create");
     let crate::provider::HostCreateFailureKind::InFlight { pending, .. } = failure.into_kind()
@@ -3578,7 +3579,8 @@ async fn create_dispatch_outcome_unknown_records_prepared_issued_names() {
         .clone();
     let id = permit.target().clone();
     let boundary = crate::provider::ProviderBoundary::fixture(&provider);
-    let (create, cancellation) = dispatch_create(&boundary, permit);
+    let (create, cancellation) =
+        crate::test_utils::prepared_write::dispatch_create_outcome(&boundary, permit);
 
     let failure = create
         .await
@@ -3625,7 +3627,8 @@ async fn cancelled_create_outcome_unknown_records_prepared_issued_names() {
         .clone();
     let id = permit.target().clone();
     let boundary = crate::provider::ProviderBoundary::fixture(&provider);
-    let (create, cancellation) = dispatch_create(&boundary, permit);
+    let (create, cancellation) =
+        crate::test_utils::prepared_write::dispatch_create_outcome(&boundary, permit);
     let mut create = Box::pin(create);
     assert!(futures::poll!(create.as_mut()).is_pending());
     drop(create);

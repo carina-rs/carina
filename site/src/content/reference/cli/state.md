@@ -151,7 +151,7 @@ The closed `current.kind` set in schema version 1 is:
 | `applied` | A completed current resource instance with a provider identifier. |
 | `none` | The row has no current instance, but may retain deposed generations. |
 | `create_in_flight` | The provider accepted a create that has not completed. |
-| `create_outcome_unknown` | The create may have reached the provider, but no provider identifier or resumable token is known. Its `identifier` is `null` and `attributes` is `{}`. |
+| `create_outcome_unknown` | The create was recorded before sending; it may never have been sent or may have reached the provider. No identifier or resumable token is known. Its `identifier` is `null` and `attributes` is `{}`. |
 | `missing_identifier` | A legacy or malformed current instance has attributes but no provider identifier. |
 
 Strings, numbers, booleans, lists, and maps are emitted as ordinary JSON.

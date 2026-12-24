@@ -294,8 +294,8 @@ pub enum CurrentInstance {
         #[serde(flatten)]
         pending: InFlightCreate,
     },
-    /// A create may have reached the cloud, but yielded neither an identifier
-    /// nor a resumable continuation.
+    /// A create recorded before sending, with no identifier or resumable
+    /// continuation. It may never have been sent, or may have reached the cloud.
     CreateOutcomeUnknown {
         #[serde(flatten)]
         unknown: UnknownCreateOutcome,

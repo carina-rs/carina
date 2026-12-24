@@ -24,25 +24,69 @@ pub fn execution_result<S>(
     owner.into_result_for_test()
 }
 
-/// Simulate a completed write containing exactly the checkpoint's record rows.
-#[allow(clippy::iter_over_hash_type)] // Commutative: acknowledgement compares a set of identities.
+/// An owned document for checkpoint-write fixtures, unavailable in production.
+pub struct CreateRecordTestDocument {
+    rows: Vec<(
+        crate::resource::ResourceId,
+        crate::state_document::CurrentInstance,
+    )>,
+}
+
+impl CreateRecordTestDocument {
+    pub fn new(
+        rows: Vec<(
+            crate::resource::ResourceId,
+            crate::state_document::CurrentInstance,
+        )>,
+    ) -> Self {
+        Self { rows }
+    }
+
+    #[allow(clippy::iter_over_hash_type)] // Commutative: commit compares a set of identities.
+    pub fn from_checkpoint<S>(checkpoint: &crate::executor::ExecutionCheckpoint<S>) -> Self {
+        let rows = checkpoint
+            .applied_states
+            .values()
+            .filter_map(|applied| match applied {
+                crate::executor::Applied::CreateOutcomeUnknown(record) => Some((
+                    record.id().clone(),
+                    crate::state_document::CurrentInstance::CreateOutcomeUnknown {
+                        unknown: record.clone(),
+                    },
+                )),
+                _ => None,
+            })
+            .collect();
+        Self { rows }
+    }
+}
+
+impl crate::executor::CreateRecordRows for CreateRecordTestDocument {
+    fn create_record_rows(
+        &self,
+    ) -> impl Iterator<
+        Item = (
+            crate::resource::ResourceId,
+            &crate::state_document::CurrentInstance,
+        ),
+    > {
+        self.rows.iter().map(|(id, current)| (id.clone(), current))
+    }
+}
+
+/// Simulate a completed document write through the real commit and row comparison.
 pub fn acknowledge_checkpoint<S>(
     checkpoint: &crate::executor::ExecutionCheckpoint<S>,
 ) -> Result<(), crate::executor::CheckpointWriteError> {
-    let rows = checkpoint
-        .applied_states
-        .values()
-        .filter_map(|applied| match applied {
-            crate::executor::Applied::CreateOutcomeUnknown(record) => Some((
-                record.id().clone(),
-                crate::state_document::CurrentInstance::CreateOutcomeUnknown {
-                    unknown: record.clone(),
-                },
-            )),
-            _ => None,
+    use futures::FutureExt;
+    let document = CreateRecordTestDocument::from_checkpoint(checkpoint);
+    checkpoint
+        .commit(&document, |_| {
+            std::future::ready(Ok::<(), std::convert::Infallible>(()))
         })
-        .collect::<Vec<_>>();
-    checkpoint.acknowledge_written(rows.iter().map(|(id, current)| (id.clone(), current)))
+        .now_or_never()
+        .expect("fixture document write completes synchronously")
+        .map(|_| ())
 }
 #[cfg(not(target_arch = "wasm32"))]
 pub mod loopback;

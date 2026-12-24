@@ -2903,7 +2903,10 @@ mod tests {
                     request, &schemas,
                 );
                 let (create, _cancellation) =
-                    carina_core::executor::dispatch_create(boundary.provider(), prepared);
+                    carina_core::test_utils::prepared_write::dispatch_create_outcome(
+                        boundary.provider(),
+                        prepared,
+                    );
                 create.await
             },
         )

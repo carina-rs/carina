@@ -1,6 +1,6 @@
 //! #4814 contracts for executor-owned records and acknowledged state writes.
 use super::*;
-use crate::executor::{CheckpointWriteError, ExecutionCheckpoint, ExecutionWriteback};
+use crate::executor::{ExecutionCheckpoint, ExecutionWriteback};
 use std::future::Future;
 use std::pin::Pin;
 use tokio::sync::{Semaphore, mpsc};
@@ -113,10 +113,19 @@ async fn create_record_write_failure_fails_all_waiters_without_dispatch() {
         provider.calls().is_empty(),
         "none of the waiting creates may be sent"
     );
-    failed.reject(CheckpointWriteError::new(std::io::Error::new(
-        std::io::ErrorKind::PermissionDenied,
-        "record checkpoint is unwritable",
-    )));
+    let document = crate::test_utils::CreateRecordTestDocument::from_checkpoint(&failed);
+    let expected_document = &document;
+    let error = failed
+        .commit(&document, |document| {
+            assert!(std::ptr::eq(document, expected_document));
+            std::future::ready(Err::<(), _>(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "record checkpoint is unwritable",
+            )))
+        })
+        .await
+        .expect_err("a failed write must not produce a written-document witness");
+    assert_eq!(error.to_string(), "create record write failed");
 
     let outcome = tokio::time::timeout(Duration::from_secs(5), execution.as_mut())
         .await
@@ -169,6 +178,46 @@ async fn create_record_write_failure_fails_all_waiters_without_dispatch() {
         last.result().applied_states.is_empty(),
         "the removal must be checkpointed"
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn create_record_commit_acknowledges_only_after_immutable_document_write() {
+    let (sink, mut receiver) = checkpoint_channel();
+    let (mut accumulator, _) = ExecutionAccumulator::new(ExecutionResult::empty());
+    let permit = crate::test_utils::prepared_write::create_permit(&make_resource("waiting", &[]));
+    let id = permit.target().clone();
+    let waiting = accumulator.record_create(permit);
+    accumulator.publish_if_dirty(&sink);
+    let checkpoint = receiver.recv().await.unwrap();
+    let document = crate::test_utils::CreateRecordTestDocument::from_checkpoint(&checkpoint);
+    let expected_document = &document;
+    let write_started = std::cell::Cell::new(false);
+    let release_write = Semaphore::new(0);
+    let commit = checkpoint.commit(&document, |document| {
+        assert!(std::ptr::eq(document, expected_document));
+        write_started.set(true);
+        async {
+            release_write.acquire().await.unwrap().forget();
+            Ok::<(), std::io::Error>(())
+        }
+    });
+    let waiting = waiting.wait();
+    tokio::pin!(commit, waiting);
+    assert!(futures::poll!(commit.as_mut()).is_pending());
+    assert!(write_started.get());
+    assert!(
+        futures::poll!(waiting.as_mut()).is_pending(),
+        "a pending write cannot mint the dispatch proof"
+    );
+
+    release_write.add_permits(1);
+    commit
+        .await
+        .expect("the same immutable document was written");
+    let recorded = waiting
+        .await
+        .expect("the completed write acknowledges the record");
+    assert_eq!(recorded.into_permit().target(), &id);
 }
 
 async fn interrupt_record_wait(cleanup_priority: bool) {
@@ -704,8 +753,12 @@ async fn reject_mismatched_written_record(written: WrittenRecord) {
             },
         )],
     };
+    let document = crate::test_utils::CreateRecordTestDocument::new(rows);
     let error = checkpoint
-        .acknowledge_written(rows.iter().map(|(id, current)| (id.clone(), current)))
+        .commit(&document, |_| {
+            std::future::ready(Ok::<(), std::io::Error>(()))
+        })
+        .await
         .expect_err("written state is missing this record identity");
     assert!(error.to_string().contains("record"));
     let outcome = tokio::time::timeout(Duration::from_secs(5), execution.as_mut())

@@ -15,6 +15,20 @@ pub async fn dispatch_create<P: crate::provider::HostProvider + ?Sized>(
     crate::executor::checkpoint::dispatch_fixture_create(provider, permit).await
 }
 
+/// Dispatch a fixture with its raw host outcome and cancellation receiver.
+/// The real accumulator publishes the record and the real comparison acknowledges it.
+pub fn dispatch_create_outcome<'a, P: crate::provider::HostProvider + ?Sized>(
+    provider: &'a P,
+    permit: CreatePermit,
+) -> (
+    impl std::future::Future<
+        Output = Result<crate::provider::HostCreateOutcome, crate::provider::HostCreateFailure>,
+    > + 'a,
+    crate::provider::CreateCallCancellationReceiver,
+) {
+    crate::executor::checkpoint::dispatch_fixture_create_outcome(provider, permit)
+}
+
 fn desired_resource<S, D>(
     desired: &Resource<S, NoPlaceholder, AbsoluteBindingAddress, D>,
 ) -> Resource {

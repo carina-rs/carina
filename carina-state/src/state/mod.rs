@@ -655,6 +655,14 @@ pub struct StateFile {
     loaded_rows: Option<LoadedStateRows>,
 }
 
+impl carina_core::executor::CreateRecordRows for StateFile {
+    fn create_record_rows(&self) -> impl Iterator<Item = (ResourceId, &CurrentInstance)> {
+        self.resources()
+            .iter()
+            .map(|row| (row.id().into_inner(), row.current()))
+    }
+}
+
 /// A present row has no matching complete-document evidence for its full ID.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("cannot resolve a resource move for {id}: row was not read from a state document")]

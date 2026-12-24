@@ -16679,7 +16679,9 @@ async fn builtin_wiring_keeps_alias_storage_and_normalizer_observations_scoped()
                     ctx.schemas(),
                 );
                 let (create, cancellation) =
-                    carina_core::executor::dispatch_create(&provider, prepared);
+                    carina_core::test_utils::prepared_write::dispatch_create_outcome(
+                        &provider, prepared,
+                    );
                 let identifier = create.await.unwrap().identifier().clone();
                 drop(cancellation);
                 let read_id = if explicit {

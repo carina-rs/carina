@@ -43,15 +43,12 @@ impl MidRunStateWriter {
         }
     }
 
-    pub(crate) async fn write_state(&self, state: &mut StateFile) -> Result<(), AppError> {
+    /// Write a document whose serial was already prepared by the caller.
+    pub(crate) async fn write_state(&self, state: &StateFile) -> carina_state::BackendResult<()> {
         match self {
-            Self::Locked(writer) => writer.write_state(state).await.map_err(AppError::Backend),
+            Self::Locked(writer) => writer.write_state(state).await,
             Self::Unlocked { backend, section } => {
-                state.increment_serial();
-                backend
-                    .write_state(state, section.as_ref())
-                    .await
-                    .map_err(AppError::Backend)
+                backend.write_state(state, section.as_ref()).await
             }
         }
     }
@@ -62,7 +59,8 @@ impl MidRunStateWriter {
         removed: &carina_state::RemovedRows,
     ) -> Result<(), AppError> {
         removed.apply_to(state);
-        self.write_state(state).await
+        state.increment_serial();
+        self.write_state(state).await.map_err(AppError::Backend)
     }
 }
 
@@ -138,14 +136,11 @@ pub(crate) async fn write_apply_checkpoint<S: Clone>(
             .build_state(fixed.base_state.clone(), checkpoint.result())?
             .into_state();
         state.serial = serial;
-        fixed.writer.write_state(&mut state).await?;
+        state.increment_serial();
         checkpoint
-            .acknowledge_written(
-                state
-                    .resources()
-                    .iter()
-                    .map(|row| (row.id().into_inner(), row.current())),
-            )
+            .commit(&state, |state| fixed.writer.write_state(state))
+            .await
+            .map(|_| ())
             .map_err(AppError::Checkpoint)
     }
     .await;
@@ -210,7 +205,8 @@ impl<S: Send + Sync + 'static> IncrementalStateSaver<S> {
             Box::pin(async move {
                 let mut state = build_state(base, snapshot.as_ref())?;
                 state.serial = serial;
-                writer.write_state(&mut state).await
+                state.increment_serial();
+                writer.write_state(&state).await.map_err(AppError::Backend)
             })
         })
     }

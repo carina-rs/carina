@@ -478,7 +478,8 @@ impl MissingStateRetirements {
             }
         }
         if !retired.is_empty() {
-            writer.write_state(&mut next).await?;
+            next.increment_serial();
+            writer.write_state(&next).await?;
             *state = next;
             for (id, protected) in retired {
                 println!(

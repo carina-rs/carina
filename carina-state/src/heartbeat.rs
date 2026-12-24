@@ -179,7 +179,8 @@ impl LockHeartbeat {
 impl LockedStateWriter {
     /// Write state with the heartbeat's current lock capability while
     /// excluding renewal from the same capability slot.
-    pub async fn write_state(&self, state: &mut crate::StateFile) -> crate::BackendResult<()> {
+    /// The caller prepares the serial before lending the immutable document.
+    pub async fn write_state(&self, state: &crate::StateFile) -> crate::BackendResult<()> {
         let slot = self.ownership.lock.lock().await;
         if let Some(error) = self.ownership.lock_loss_error() {
             return Err(error);
@@ -187,7 +188,6 @@ impl LockedStateWriter {
         let current = slot
             .as_ref()
             .expect("heartbeat lock must exist while its writer is alive");
-        state.increment_serial();
         let result = self.backend.write_state_locked(state, current).await;
         if let Err(error @ BackendError::LockNotHeld(_)) = &result {
             self.ownership.record_lock_loss(error);
@@ -537,6 +537,48 @@ mod tests {
         assert!(!backend.save_overlapped_renewal.load(Ordering::SeqCst));
     }
 
+    #[tokio::test]
+    async fn locked_writer_preserves_exact_json_with_preincremented_serial() {
+        let directory = tempfile::tempdir().unwrap();
+        let state_path = directory.path().join("state.json");
+        let backend = Arc::new(crate::LocalBackend::with_path(state_path.clone()));
+        let lock = backend
+            .acquire_lock("apply", carina_core::shutdown::testing::cleanup_section())
+            .await
+            .unwrap();
+        let guard =
+            LockHeartbeat::start(backend.clone(), lock, || panic!("lock should not be lost"));
+        let writer = guard.writer();
+        let mut state = StateFile::with_lineage("00000000-0000-0000-0000-000000004814".into());
+        state.serial = 41;
+        state.carina_version = "older-version".into();
+        state.increment_serial();
+
+        // This exact JSON is the locked writer's pre-refactor output for serial 41.
+        let expected = format!(
+            r#"{{
+  "version": 23,
+  "exports_version": 1,
+  "serial": 42,
+  "lineage": "00000000-0000-0000-0000-000000004814",
+  "carina_version": "{}",
+  "resources": []
+}}
+"#,
+            env!("CARGO_PKG_VERSION"),
+        );
+        let document: &StateFile = &state;
+        writer.write_state(document).await.unwrap();
+        assert_eq!(std::fs::read_to_string(&state_path).unwrap(), expected);
+        assert_eq!(
+            state.serial, 42,
+            "the writer must not increment the serial again"
+        );
+
+        let lock = guard.stop().await.unwrap();
+        backend.release_lock(&lock).await.unwrap();
+    }
+
     #[tokio::test(start_paused = true)]
     async fn writer_serializes_with_renewal_uses_latest_lock_and_heartbeat_continues() {
         let backend = Arc::new(RecordingBackend::new(Duration::from_millis(50)));
@@ -547,8 +589,9 @@ mod tests {
 
         backend.renewal_started.notified().await;
         let mut state = StateFile::new();
+        state.increment_serial();
         writer
-            .write_state(&mut state)
+            .write_state(&state)
             .await
             .expect("writer must wait for the renewal and keep ownership");
         let renewals_after_write = backend.renewals.load(Ordering::SeqCst);
