@@ -227,6 +227,19 @@ impl DeclarationLocation {
     }
 }
 
+impl std::fmt::Display for DeclarationLocation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let span = self.span();
+        write!(
+            f,
+            "{}:{}:{}",
+            self.file().path().display(),
+            span.start_line(),
+            span.start_column(),
+        )
+    }
+}
+
 /// Declaration metadata on runtime nodes. Programmatic and deserialized nodes
 /// may lack it; [`AnalysisTree::try_from_file`] rejects those nodes. This field
 /// is skipped by each owning node's serializer and never affects semantics.
@@ -685,15 +698,7 @@ impl<D> Located<D> {
 
 impl<D: std::fmt::Display> std::fmt::Display for Located<D> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let span = self.location.span();
-        write!(
-            f,
-            "{}:{}:{}: {}",
-            self.location.file().path().display(),
-            span.start_line(),
-            span.start_column(),
-            self.detail
-        )
+        write!(f, "{}: {}", self.location, self.detail)
     }
 }
 

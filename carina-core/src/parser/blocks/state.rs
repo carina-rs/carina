@@ -2,6 +2,8 @@
 //!
 //! Extracted from `parser/mod.rs` per #2263 (part 2/2).
 
+use std::path::Path;
+
 use crate::parser::ParseErrorLeaf;
 use crate::parser::ParsedValue as Value;
 use crate::parser::ParserStateBlock as StateBlock;
@@ -11,7 +13,7 @@ use crate::parser::context::first_inner;
 use crate::parser::error::ParseError;
 use crate::parser::expressions::string_literal::parse_string_value;
 use crate::parser::util::parse_state_block_address;
-use crate::parser::{ParseContext, PreprocessedFile, SourceSpan};
+use crate::parser::{DeclarationLocation, ParseContext, PreprocessedFile, SourceSpan};
 
 /// Parse an import state block
 pub(in crate::parser) fn parse_import_state_block(
@@ -90,10 +92,11 @@ pub(in crate::parser) fn parse_removed_block(
 pub(in crate::parser) fn parse_moved_block(
     pair: pest::iterators::Pair<Rule>,
     file: &PreprocessedFile,
+    source_file: &Path,
 ) -> Result<StateBlock, ParseError> {
     let mut from: Option<StateBlockAddress> = None;
     let mut to: Option<StateBlockAddress> = None;
-    let mut to_span: Option<SourceSpan> = None;
+    let mut to_location: Option<DeclarationLocation> = None;
 
     for attr in pair.into_inner() {
         if attr.as_rule() == Rule::moved_attr {
@@ -105,7 +108,7 @@ pub(in crate::parser) fn parse_moved_block(
                 }
                 Rule::moved_to_attr => {
                     let addr = first_inner(inner, "resource address", "moved to")?;
-                    to_span = Some(SourceSpan::from_pest(&addr, file));
+                    to_location = Some(DeclarationLocation::from_pair(&addr, file, source_file));
                     to = Some(parse_state_block_address(addr)?);
                 }
                 _ => {}
@@ -139,6 +142,6 @@ pub(in crate::parser) fn parse_moved_block(
 
     Ok(StateBlock::Moved {
         addresses: MovedAddresses::new(from.provider, from.resource_type, from.name, to.name)
-            .with_to_span(to_span.expect("parsed moved.to address has a source span")),
+            .with_to_location(to_location.expect("parsed moved.to address has a source location")),
     })
 }
