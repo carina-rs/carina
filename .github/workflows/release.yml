@@ -144,7 +144,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          published=$(bash scripts/check-published-release.sh "$GITHUB_REF_NAME" artifacts)
+          published=$(bash scripts/release-published-state.sh "$GITHUB_REF_NAME" artifacts)
           echo "$published" >> "$GITHUB_OUTPUT"
 
       - name: Create GitHub Release

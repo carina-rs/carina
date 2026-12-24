@@ -3,7 +3,7 @@
 set -euo pipefail
 
 repo_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
-python3 - "$repo_root/scripts/check-published-release.sh" <<'PY'
+python3 - "$repo_root/scripts/release-published-state.sh" <<'PY'
 import hashlib
 import json
 import os

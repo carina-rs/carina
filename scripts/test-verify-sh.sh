@@ -29,7 +29,7 @@ function allowed_script(script) {
         script == "scripts/release-tag-channel.sh") return 1
     # Published asset verification guards immutable release re-runs.
     if (source == ".github/workflows/release.yml" && job == "release" &&
-        script == "scripts/check-published-release.sh") return 1
+        script == "scripts/release-published-state.sh") return 1
     # Archive consumers must require their downloaded WASM artifacts.
     if (source == ".github/workflows/ci.yml" &&
         (job == "test-partition" || job == "test-isolation") &&
@@ -229,8 +229,6 @@ missing=0
 for script in "$repo_root"/scripts/check-*.sh "$repo_root"/scripts/test-*.sh; do
     [[ -e "$script" ]] || continue
     name=${script##*/}
-    # This helper requires release artifacts and runs only during publication.
-    [[ "$name" != check-published-release.sh ]] || continue
     if ! grep -Fxq "$name" "$fixture/trace"; then
         echo "ERROR: scripts/$name is not run by verify.sh" >&2
         missing=1
