@@ -331,7 +331,7 @@ fn current_plans_accept_resolved_scalar_template_directives() {
                 | UnresolvedSavedEffect::Delete { .. }
                 | UnresolvedSavedEffect::Import { .. }
                 | UnresolvedSavedEffect::Remove { .. }
-                | UnresolvedSavedEffect::Move { .. }
+                | UnresolvedSavedEffect::Move(_)
                 | UnresolvedSavedEffect::ReleaseListKeys { .. }
                 | UnresolvedSavedEffect::Wait { .. } => continue,
             };

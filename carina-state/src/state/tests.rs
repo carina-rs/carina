@@ -312,12 +312,10 @@ fn moved_create_orphan_state(kind: &str) -> (StateFile, ResolvedResourceId, Curr
         "row-address",
         Some("payload-route".to_owned()),
     );
-    let effect: carina_core::effect::Effect = carina_core::effect::Effect::Move {
-        from: row.id(),
-        to: id.clone(),
-        origin: None,
-    };
-    let row = row.moved(&effect.move_authority().unwrap());
+    let effect: carina_core::effect::Effect = carina_core::effect::Effect::Move(
+        carina_core::effect::MoveEdge::for_test(row.id(), id.clone(), None),
+    );
+    let row = row.moved(&effect.move_authority().unwrap()).unwrap();
     let decoded: ResourceState =
         serde_json::from_value(serde_json::to_value(&row).unwrap()).unwrap();
     let expected = match decoded.current() {

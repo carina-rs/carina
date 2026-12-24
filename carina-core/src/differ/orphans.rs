@@ -4,7 +4,7 @@ use std::sync::OnceLock;
 
 use indexmap::IndexMap;
 
-use super::Orphan;
+use super::{CurrentMoveRoutingMismatch, Orphan};
 use crate::effect::MoveAuthority;
 use crate::resource::{
     Current, ResolvedResourceId, ResourceId, SnapshotState, SnapshotValue, StateDestroyDependencies,
@@ -80,25 +80,31 @@ impl Orphans {
         Some(removed)
     }
 
-    pub fn rekey(&mut self, authority: &MoveAuthority<'_>) -> bool {
-        let Some(orphan) = self.remove(authority.from()) else {
-            return false;
+    pub fn rekey(
+        &mut self,
+        authority: &MoveAuthority<'_>,
+    ) -> Result<bool, CurrentMoveRoutingMismatch> {
+        let Some(orphan) = self.by_id.get_mut(authority.from()) else {
+            return Ok(false);
         };
-        let orphan = orphan.rebound_for_move(authority);
-        let destination = authority.destination_address();
-        let id = ResolvedResourceId::with_provider_identity(
-            destination.provider,
-            destination.resource_type,
-            destination.name,
-            orphan.current().id().provider_instance.clone(),
-        );
+        orphan.current.rebind_for_move(authority)?;
+        let id = ResolvedResourceId::new(orphan.current.id().clone());
+        let Some(orphan) = self.remove(authority.from()) else {
+            return Ok(false);
+        };
         self.insert(id, orphan);
-        true
+        Ok(true)
     }
 
-    pub fn take_rebound(&mut self, authority: &MoveAuthority<'_>) -> Option<Current> {
-        self.remove(authority.from())
-            .map(|orphan| orphan.rebound_for_move(authority).into_current())
+    pub fn take_rebound(
+        &mut self,
+        authority: &MoveAuthority<'_>,
+    ) -> Result<Option<Current>, CurrentMoveRoutingMismatch> {
+        let Some(orphan) = self.by_id.get_mut(authority.from()) else {
+            return Ok(None);
+        };
+        orphan.current.rebind_for_move(authority)?;
+        Ok(self.remove(authority.from()).map(Orphan::into_current))
     }
 
     pub fn get(&self, id: &ResourceId) -> Option<&Orphan> {

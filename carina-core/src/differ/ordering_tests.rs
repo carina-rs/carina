@@ -388,7 +388,7 @@ fn issue_4491_moved_orphan_to_undeclared_address_uses_destination_provider_route
     let mut orphans = Orphans::from([(from, Orphan::from_state(state, None, directives))]);
 
     // With no desired resources, move materialization retains this as an orphan.
-    assert!(orphans.rekey(&authority));
+    assert!(orphans.rekey(&authority).unwrap());
     assert!(orphans.get(authority.from()).is_none());
     let orphan = orphans
         .get(authority.to())

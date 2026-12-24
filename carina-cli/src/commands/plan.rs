@@ -1791,7 +1791,10 @@ impl<S, V: PlanValueKind> PlanFileContents<S, Plan<S, V>, V> {
                     insert(&mut instances, payload.id());
                     insert(&mut instances, payload.template.template_resource_id());
                 }
-                Effect::Move { from, to, .. } => {
+                Effect::Move(move_edge) => {
+                    let from = move_edge.from();
+                    let to = move_edge.to();
+
                     insert(&mut instances, from);
                     insert(&mut instances, to);
                 }
@@ -1904,7 +1907,10 @@ impl UnresolvedPlanFileContents {
                         SchemaKind::Resource,
                     );
                 }
-                UnresolvedSavedEffect::Move { from, to, .. } => {
+                UnresolvedSavedEffect::Move(move_edge) => {
+                    let from = move_edge.from();
+                    let to = move_edge.to();
+
                     insert(&mut references, from, SchemaKind::Resource);
                     insert(&mut references, to, SchemaKind::Resource);
                 }
@@ -1987,7 +1993,10 @@ impl UnresolvedPlanFileContents {
                     insert(&mut instances, payload.id());
                     insert(&mut instances, payload.template.template_resource_id());
                 }
-                UnresolvedSavedEffect::Move { from, to, .. } => {
+                UnresolvedSavedEffect::Move(move_edge) => {
+                    let from = move_edge.from();
+                    let to = move_edge.to();
+
                     insert(&mut instances, from);
                     insert(&mut instances, to);
                 }
@@ -2369,7 +2378,7 @@ impl PlanFile {
                 | UnresolvedSavedEffect::Delete { .. }
                 | UnresolvedSavedEffect::Import { .. }
                 | UnresolvedSavedEffect::Remove { .. }
-                | UnresolvedSavedEffect::Move { .. }
+                | UnresolvedSavedEffect::Move(_)
                 | UnresolvedSavedEffect::ReleaseListKeys { .. }
                 | UnresolvedSavedEffect::Wait { .. } => continue,
             };
@@ -2545,7 +2554,10 @@ impl PlanFile {
                         ));
                     }
                 }
-                UnresolvedSavedEffect::Move { from, to, .. } => {
+                UnresolvedSavedEffect::Move(move_edge) => {
+                    let from = move_edge.from();
+                    let to = move_edge.to();
+
                     require_identity(from, &format!("{location}.from"))?;
                     require_identity(to, &format!("{location}.to"))?;
                 }
@@ -2619,7 +2631,7 @@ impl PlanFile {
                 | UnresolvedSavedEffect::Update { .. }
                 | UnresolvedSavedEffect::Import { .. }
                 | UnresolvedSavedEffect::Remove { .. }
-                | UnresolvedSavedEffect::Move { .. }
+                | UnresolvedSavedEffect::Move(_)
                 | UnresolvedSavedEffect::ReleaseListKeys { .. }
                 | UnresolvedSavedEffect::Wait { .. }
                 | UnresolvedSavedEffect::DeferredCreate(_)
@@ -3517,11 +3529,11 @@ mod historical_display_tests {
             &references,
         )
         .unwrap();
-        plan.add(Effect::Move {
-            from: ResolvedResourceId::new(origin),
-            to: ResolvedResourceId::new(id.clone()),
-            origin: None,
-        });
+        plan.add(Effect::Move(carina_core::effect::MoveEdge::for_test(
+            ResolvedResourceId::new(origin),
+            ResolvedResourceId::new(id.clone()),
+            None,
+        )));
         let mut persisted = StateFile::new();
         persisted
             .upsert_resource(
@@ -4822,11 +4834,13 @@ mod managed_current_serde_tests {
             SavedManagedCurrent::create_in_flight_marker(),
         )
         .into_contents();
-        contents.plan.add_for_test(UnresolvedSavedEffect::Move {
-            from: ResolvedResourceId::new(source),
-            to: ResolvedResourceId::new(destination.clone()),
-            origin: None,
-        });
+        contents.plan.add_for_test(UnresolvedSavedEffect::Move(
+            carina_core::effect::MoveEdge::for_test(
+                ResolvedResourceId::new(source),
+                ResolvedResourceId::new(destination.clone()),
+                None,
+            ),
+        ));
         let plan = contents
             .record_for_test(
                 &crate::wiring::ValidatedConfig::from_factories_for_test(
@@ -4888,11 +4902,13 @@ mod managed_current_serde_tests {
             }),
         )
         .into_contents();
-        contents.plan.add_for_test(UnresolvedSavedEffect::Move {
-            from: ResolvedResourceId::new(source),
-            to: ResolvedResourceId::new(destination.clone()),
-            origin: None,
-        });
+        contents.plan.add_for_test(UnresolvedSavedEffect::Move(
+            carina_core::effect::MoveEdge::for_test(
+                ResolvedResourceId::new(source),
+                ResolvedResourceId::new(destination.clone()),
+                None,
+            ),
+        ));
         let plan = contents
             .record_for_test(
                 &crate::wiring::ValidatedConfig::from_factories_for_test(
@@ -10051,11 +10067,11 @@ mod run_plan_out_tests {
         )
         .with_identifier("item-id");
         let mut plan = Plan::new();
-        plan.add(Effect::Move {
-            from: carina_core::resource::ResolvedResourceId::new(origin.clone()),
-            to: carina_core::resource::ResolvedResourceId::new(desired.id.clone()),
-            origin: None,
-        });
+        plan.add(Effect::Move(carina_core::effect::MoveEdge::for_test(
+            carina_core::resource::ResolvedResourceId::new(origin.clone()),
+            carina_core::resource::ResolvedResourceId::new(desired.id.clone()),
+            None,
+        )));
         let mut moved_current = HashMap::from([(origin.clone(), Current::from_state(observed))]);
         carina_core::differ::rekey_current_for_move(
             &mut moved_current,
@@ -10151,11 +10167,11 @@ mod run_plan_out_tests {
         )
         .with_identifier("item-id");
         let mut plan = Plan::new();
-        plan.add(Effect::Move {
-            from: carina_core::resource::ResolvedResourceId::new(origin),
-            to: carina_core::resource::ResolvedResourceId::new(desired.id.clone()),
-            origin: None,
-        });
+        plan.add(Effect::Move(carina_core::effect::MoveEdge::for_test(
+            carina_core::resource::ResolvedResourceId::new(origin),
+            carina_core::resource::ResolvedResourceId::new(desired.id.clone()),
+            None,
+        )));
         let parsed = carina_core::parser::ExpandedParsedFile::default();
         let ctx = crate::wiring::PlanContext {
             name_override_cleanup: Default::default(),

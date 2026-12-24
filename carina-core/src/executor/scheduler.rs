@@ -390,7 +390,7 @@ impl<S: Clone> ReadyEffect<S> {
             | Effect::DeferredReplace(_)
             | Effect::Import { .. }
             | Effect::Remove { .. }
-            | Effect::Move { .. }
+            | Effect::Move(_)
             | Effect::ReleaseListKeys { .. } => return None,
         })
     }
@@ -626,7 +626,7 @@ impl<'a, S> PureMetaStep<'a, S> {
             | Effect::Read { .. }
             | Effect::Import { .. }
             | Effect::Remove { .. }
-            | Effect::Move { .. }
+            | Effect::Move(_)
             | Effect::ReleaseListKeys { .. } => None,
         }
     }
@@ -673,7 +673,7 @@ pub(super) fn failure_display_name<S>(effect: &Effect<S>) -> Option<String> {
         | Effect::Delete { .. }
         | Effect::Import { .. }
         | Effect::Remove { .. }
-        | Effect::Move { .. }
+        | Effect::Move(_)
         | Effect::Wait { .. } => effect.binding_address().map(|binding| binding.to_string()),
     }
 }

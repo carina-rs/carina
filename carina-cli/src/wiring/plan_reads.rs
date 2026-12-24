@@ -31,7 +31,7 @@ impl ReplacedByPlan {
                 | Effect::ReleaseListKeys { .. }
                 | Effect::Update { .. }
                 | Effect::DeferredCreate(_)
-                | Effect::Move { .. }
+                | Effect::Move(_)
                 | Effect::Import { .. }
                 | Effect::Remove { .. }
                 | Effect::ResumeCreate { .. } => {}
@@ -1326,16 +1326,16 @@ mod tests {
             plan([old(&r).to_delete_effect()]),
             plan([update(&r, &["comment"])]),
             plan([update(&r, &[])]),
-            plan([Effect::Move {
-                from: ResolvedResourceId::new(r.id.clone()),
-                to: ResolvedResourceId::new(other.id.clone()),
-                origin: None,
-            }]),
-            plan([Effect::Move {
-                from: ResolvedResourceId::new(other.id.clone()),
-                to: ResolvedResourceId::new(r.id.clone()),
-                origin: None,
-            }]),
+            plan([Effect::Move(carina_core::effect::MoveEdge::for_test(
+                ResolvedResourceId::new(r.id.clone()),
+                ResolvedResourceId::new(other.id.clone()),
+                None,
+            ))]),
+            plan([Effect::Move(carina_core::effect::MoveEdge::for_test(
+                ResolvedResourceId::new(other.id.clone()),
+                ResolvedResourceId::new(r.id.clone()),
+                None,
+            ))]),
             plan([Effect::Import {
                 id: ResolvedResourceId::new(r.id.clone()),
                 identifier: Value::Concrete(ConcreteValue::String("old-id".into())),

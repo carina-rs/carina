@@ -264,11 +264,11 @@ mod tests {
             EffectGeneration::Current,
         ));
         for (from, to) in [("source", "middle"), ("middle", "target")] {
-            effects.push(Effect::Move {
-                from: id(from, "move-route"),
-                to: id(to, "move-route"),
-                origin: None,
-            });
+            effects.push(Effect::Move(crate::effect::MoveEdge::for_test(
+                id(from, "move-route"),
+                id(to, "move-route"),
+                None,
+            )));
         }
         let plan = plan(&effects, &schemas());
         let scheduled = plan.schedule(&HashMap::new());

@@ -2730,15 +2730,15 @@ fn orphan_collection_rekeys_index_and_provider_state_together() {
         .into_iter()
         .collect();
 
-    let move_effect: Effect = Effect::Move {
-        from: ResolvedResourceId::new(old_id.clone()),
-        to: ResolvedResourceId::new(new_id.clone()),
-        origin: None,
-    };
+    let move_effect: Effect = Effect::Move(crate::effect::MoveEdge::for_test(
+        ResolvedResourceId::new(old_id.clone()),
+        ResolvedResourceId::new(new_id.clone()),
+        None,
+    ));
     let authority = move_effect
         .move_authority()
         .expect("the fixture effect is a move");
-    assert!(orphans.rekey(&authority));
+    assert!(orphans.rekey(&authority).unwrap());
     assert!(!orphans.contains_key(&old_id));
     let moved = match orphans.get(&new_id).unwrap().current() {
         Current::Absent(state) => state.state(),

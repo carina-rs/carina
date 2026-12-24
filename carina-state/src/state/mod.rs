@@ -1742,9 +1742,9 @@ impl StateFile {
     /// still-live deposed generation remaining at the source is merged into
     /// that destination before the source row is removed. If no destination
     /// row was written (for example, a resumed create ended), a deposed-only
-    /// destination shell is derived from the source row. Accepting only
-    /// [`MoveAuthority`] keeps this destructive whole-row cleanup coupled to
-    /// a validated move edge.
+    /// destination shell retains all source metadata and uses the destination's
+    /// address and provider route, with no current instance. [`MoveAuthority`]
+    /// couples whole-row cleanup to the move edge. The removed source row is returned.
     pub fn complete_resource_move(
         &mut self,
         authority: MoveAuthority<'_>,
@@ -1774,15 +1774,36 @@ impl StateFile {
                 .find_resource(&to.provider, &to.resource_type, to_identity.as_str())
                 .cloned()
                 .unwrap_or_else(|| {
-                    let mut shell = ResourceState::for_id(&ResolvedResourceId::new(to.clone()));
-                    shell.protected = source.protected;
-                    shell.update_directives(source.directives.clone());
-                    shell.prefixes = source.prefixes.clone();
-                    shell.name_overrides = source.name_overrides.clone();
-                    shell.stored_explicit = source.stored_explicit.clone();
-                    shell.binding = source.binding.clone();
-                    shell.dependency_bindings = source.dependency_bindings.clone();
-                    shell
+                    let ResourceState {
+                        resource_type: _, // The destination supplies the address.
+                        identity: _,      // The destination supplies the address.
+                        provider: _,      // The destination supplies the address.
+                        current: _,       // A deposed-only shell has no current instance.
+                        deposed: _,       // Merged below with destination generations.
+                        protected,
+                        directives,
+                        prefixes,
+                        name_overrides,
+                        stored_explicit,
+                        binding,
+                        dependency_bindings,
+                    } = &source;
+                    let mut directives = directives.clone();
+                    directives.provider_instance = to.provider_instance.clone();
+                    ResourceState {
+                        resource_type: to.resource_type.clone(),
+                        identity: to_identity.clone(),
+                        provider: to.provider.clone(),
+                        current: CurrentInstance::None,
+                        deposed: Vec::new(),
+                        protected: *protected,
+                        directives,
+                        prefixes: prefixes.clone(),
+                        name_overrides: name_overrides.clone(),
+                        stored_explicit: stored_explicit.clone(),
+                        binding: binding.clone(),
+                        dependency_bindings: dependency_bindings.clone(),
+                    }
                 });
             merge_deposed_generations(&mut destination, source.deposed.clone())
                 .map_err(BackendError::InvalidState)?;
@@ -2365,11 +2386,16 @@ impl ResourceState {
         self
     }
 
-    /// Move this row through the same authority used by current-state projection.
-    pub fn moved(mut self, authority: &MoveAuthority<'_>) -> Self {
-        let id = self.current.rebind_for_move(authority);
+    /// Move a fixture row whose create record matches the complete source ID.
+    #[cfg(any(test, feature = "test-utils"))]
+    #[doc(hidden)]
+    pub fn moved(
+        mut self,
+        authority: &MoveAuthority<'_>,
+    ) -> Result<Self, carina_core::differ::CurrentMoveRoutingMismatch> {
+        let id = self.current.rebind_for_move(authority)?;
         self.bind_to_id(&id);
-        self
+        Ok(self)
     }
 
     pub fn prefixes(&self) -> &BTreeMap<String, String> {

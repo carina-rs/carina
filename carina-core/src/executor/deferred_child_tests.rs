@@ -72,11 +72,11 @@ fn child(index: usize) -> ResolvedResource {
 
 fn state_operation(operation: DeferredChildOperation, target: ResolvedResourceId) -> Effect {
     match operation {
-        DeferredChildOperation::Move => Effect::Move {
-            from: managed_id("old"),
-            to: target,
-            origin: None,
-        },
+        DeferredChildOperation::Move => Effect::Move(crate::effect::MoveEdge::for_test(
+            managed_id("old"),
+            target,
+            None,
+        )),
         DeferredChildOperation::Import => Effect::Import {
             id: target,
             identifier: Value::Concrete(ConcreteValue::String("existing-id".into())),
@@ -119,7 +119,7 @@ fn deferred_child_pairing_selects_exactly_one_action_per_child() {
         "the executable schedule contains no owned state-operation endpoint"
     );
     assert!(!scheduled.effects().iter().any(|effect| {
-        matches!(effect, Effect::Move { .. })
+        matches!(effect, Effect::Move(_))
             || matches!(effect, Effect::Import { id, .. } if id == &child(1).resolved_id())
     }));
 }

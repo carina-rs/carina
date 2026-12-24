@@ -236,9 +236,9 @@ pub enum CurrentInstance {
 }
 
 impl CurrentInstance {
-    /// Rebind the current payload and return the address it actually owns.
-    /// An in-flight create retains its issuing provider instance.
-    /// The destination must come from a validated move edge.
+    /// Move a fixture current payload and return the address it actually owns.
+    /// A create record must match the complete source ID and stays unchanged
+    /// on mismatch. In-flight creates retain their issuing provider instance.
     ///
     /// ```compile_fail,E0308
     /// use carina_core::{resource::ResolvedResourceId, state_document::CurrentInstance};
@@ -246,11 +246,26 @@ impl CurrentInstance {
     ///     current.rebind_for_move(other);
     /// }
     /// ```
+    #[cfg(any(test, feature = "test-utils"))]
+    #[doc(hidden)]
     pub fn rebind_for_move(
         &mut self,
         authority: &crate::effect::MoveAuthority<'_>,
-    ) -> ResolvedResourceId {
-        self.rebind_to(&ResolvedResourceId::new(authority.to().clone()))
+    ) -> Result<ResolvedResourceId, crate::differ::CurrentMoveRoutingMismatch> {
+        let id = match self {
+            Self::CreateInFlight { pending } => Some(pending.id()),
+            Self::CreateOutcomeUnknown { unknown } => Some(unknown.id()),
+            Self::None | Self::Applied { .. } | Self::MissingIdentifier { .. } => None,
+        };
+        if let Some(id) = id
+            && id != authority.from()
+        {
+            return Err(crate::differ::CurrentMoveRoutingMismatch::new(
+                id,
+                authority.from(),
+            ));
+        }
+        Ok(self.rebind_to(&ResolvedResourceId::new(authority.to().clone())))
     }
 
     /// Normalize a create record's own map-key address without accepting a

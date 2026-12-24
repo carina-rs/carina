@@ -671,7 +671,7 @@ fn state_block_import_propagates_unavailable_historical_secret() {
                 &mut plan,
                 &blocks,
                 &None,
-                &[],
+                &ResolvedMovePairs::from_addressed_moves(AddressedMoves::preserve_addresses(&[])),
                 &[target],
                 StateBlockEvaluationContext {
                     removed: &removed,
@@ -1416,9 +1416,11 @@ async fn anonymous_to_named_enum_and_int_match_through_multifile_state_wiring() 
     let effects = planned.resources().plan.effects();
 
     assert_eq!(effects.len(), 1, "expected a pure move plan: {effects:#?}");
-    let Effect::Move { from, to, .. } = &effects[0] else {
+    let Effect::Move(edge) = &effects[0] else {
         panic!("expected enum/int anonymous rename to be a move: {effects:#?}")
     };
+    let from = edge.from();
+    let to = edge.to();
     assert_eq!(from.identity_str(), ANONYMOUS_NAME);
     assert_eq!(to.identity_str(), "typed");
 }
@@ -1511,9 +1513,11 @@ async fn anonymous_to_named_unordered_enum_list_matches_reordered_persisted_stat
     let effects = planned.resources().plan.effects();
 
     assert_eq!(effects.len(), 1, "expected a pure move plan: {effects:#?}");
-    let Effect::Move { from, to, .. } = &effects[0] else {
+    let Effect::Move(edge) = &effects[0] else {
         panic!("expected unordered enum anonymous rename to be a move: {effects:#?}")
     };
+    let from = edge.from();
+    let to = edge.to();
     assert_eq!(from.identity_str(), ANONYMOUS_NAME);
     assert_eq!(to.identity_str(), "typed");
 }
@@ -1738,7 +1742,7 @@ let first = test.thing {
                 .plan
                 .effects()
                 .iter()
-                .all(|effect| !matches!(effect, Effect::Move { .. })),
+                .all(|effect| !matches!(effect, Effect::Move(_))),
             "neither resource may claim the contested row: {:#?}",
             planned.resources().plan.effects(),
         );
@@ -1864,7 +1868,7 @@ let direct = awscc.ec2.Route {
         assert!(
             effects
                 .iter()
-                .all(|effect| !matches!(effect, Effect::Move { .. })),
+                .all(|effect| !matches!(effect, Effect::Move(_))),
             "neither named resource may move a row after the later contest: {effects:#?}",
         );
     }
@@ -3723,15 +3727,15 @@ async fn post_reconcile_managed_set_promotes_transformed_orphan_for_bindings_and
     );
     assert!(data_source_state.identifier.is_none());
 
-    let move_effect: Effect = Effect::Move {
-        from: ResolvedResourceId::new(old_id.clone()),
-        to: ResolvedResourceId::new(target_id.clone()),
-        origin: None,
-    };
+    let move_effect: Effect = Effect::Move(carina_core::effect::MoveEdge::for_test(
+        ResolvedResourceId::new(old_id.clone()),
+        ResolvedResourceId::new(target_id.clone()),
+        None,
+    ));
     let authority = move_effect
         .move_authority()
         .expect("the fixture effect is a move");
-    assert!(orphans.rekey(&authority));
+    assert!(orphans.rekey(&authority).unwrap());
 
     let provider_states =
         carina_core::differ::provider_states_for(&current_states, &orphans, resources.resources());
@@ -6001,7 +6005,7 @@ fn removed_block_suppresses_delete_when_state_resource_is_routed_to_named_instan
                 &mut plan,
                 &state_blocks,
                 &Some(state_file.clone()),
-                &[],
+                &ResolvedMovePairs::from_addressed_moves(AddressedMoves::preserve_addresses(&[])),
                 &[],
                 crate::wiring::StateBlockEvaluationContext {
                     removed: &ResolvedRemovedClaims::resolve(&state_blocks, Some(&state_file)),
@@ -6089,7 +6093,7 @@ fn removed_block_does_not_suppress_deposed_generation_delete() {
                 &mut plan,
                 &state_blocks,
                 &Some(state_file.clone()),
-                &[],
+                &ResolvedMovePairs::from_addressed_moves(AddressedMoves::preserve_addresses(&[])),
                 &[],
                 crate::wiring::StateBlockEvaluationContext {
                     removed: &ResolvedRemovedClaims::resolve(&state_blocks, Some(&state_file)),
@@ -6211,7 +6215,7 @@ fn removed_suppresses_in_flight_orphan_error_and_keeps_deposed() {
                     from: StateBlockAddress::new("mock", "example.Widget", "pending"),
                 }],
                 &Some(state_file.clone()),
-                &[],
+                &ResolvedMovePairs::from_addressed_moves(AddressedMoves::preserve_addresses(&[])),
                 &[],
                 crate::wiring::StateBlockEvaluationContext {
                     removed: &ResolvedRemovedClaims::resolve(
@@ -6496,7 +6500,7 @@ fn import_suppresses_create_when_target_resource_is_routed_to_named_instance() {
                 &mut plan,
                 &state_blocks,
                 &None,
-                &[],
+                &ResolvedMovePairs::from_addressed_moves(AddressedMoves::preserve_addresses(&[])),
                 &[resource],
                 crate::wiring::StateBlockEvaluationContext {
                     removed: &ResolvedRemovedClaims::resolve(&[], None),
@@ -6593,7 +6597,7 @@ fn import_replaces_only_a_create_outcome_unknown_row() {
                 &mut plan,
                 &state_blocks,
                 &state_file,
-                &[],
+                &ResolvedMovePairs::from_addressed_moves(AddressedMoves::preserve_addresses(&[])),
                 std::slice::from_ref(&resource),
                 crate::wiring::StateBlockEvaluationContext {
                     removed: &ResolvedRemovedClaims::resolve(&state_blocks, state_file.as_ref()),
@@ -6627,7 +6631,7 @@ fn import_replaces_only_a_create_outcome_unknown_row() {
                 &mut removed_plan,
                 &removed_blocks,
                 &state_file,
-                &[],
+                &ResolvedMovePairs::from_addressed_moves(AddressedMoves::preserve_addresses(&[])),
                 std::slice::from_ref(&resource),
                 crate::wiring::StateBlockEvaluationContext {
                     removed: &ResolvedRemovedClaims::resolve(&removed_blocks, state_file.as_ref()),
@@ -6724,7 +6728,7 @@ fn import_does_not_suppress_unknown_outcome_from_another_provider_instance() {
                 &mut plan,
                 &state_blocks,
                 &state_file,
-                &[],
+                &ResolvedMovePairs::from_addressed_moves(AddressedMoves::preserve_addresses(&[])),
                 std::slice::from_ref(&imported),
                 crate::wiring::StateBlockEvaluationContext {
                     removed: &ResolvedRemovedClaims::resolve(&state_blocks, state_file.as_ref()),
@@ -8314,10 +8318,14 @@ async fn prelude_multifile_plan_migrates_legacy_and_renames_named_orphan() {
         .effects()
         .iter()
         .filter_map(|effect| match effect {
-            Effect::Move { from, to, .. } => Some((
-                from.identity_str().to_string(),
-                to.identity_str().to_string(),
-            )),
+            Effect::Move(move_edge) => {
+                let from = move_edge.from();
+                let to = move_edge.to();
+                Some((
+                    from.identity_str().to_string(),
+                    to.identity_str().to_string(),
+                ))
+            }
             _ => None,
         })
         .collect::<Vec<_>>();
@@ -8563,10 +8571,14 @@ async fn late_multifile_plan_migrates_legacy_and_renames_named_orphan() {
         .effects()
         .iter()
         .filter_map(|effect| match effect {
-            Effect::Move { from, to, .. } => Some((
-                from.identity_str().to_string(),
-                to.identity_str().to_string(),
-            )),
+            Effect::Move(move_edge) => {
+                let from = move_edge.from();
+                let to = move_edge.to();
+                Some((
+                    from.identity_str().to_string(),
+                    to.identity_str().to_string(),
+                ))
+            }
             _ => None,
         })
         .collect::<Vec<_>>();
@@ -10089,7 +10101,7 @@ moved {{
         ctx.plan
             .effects()
             .iter()
-            .all(|effect| matches!(effect, Effect::Move { .. })),
+            .all(|effect| matches!(effect, Effect::Move(_))),
         "plan must contain only Move effects, got {:?}",
         ctx.plan.effects()
     );
@@ -16531,11 +16543,9 @@ fn resolved_move_pairs_for_test(
 ) -> carina_core::effect::ResolvedMovePairs {
     let mut plan = Plan::new();
     for (from, to) in pairs {
-        plan.add(Effect::Move {
-            from,
-            to,
-            origin: None,
-        });
+        plan.add(Effect::Move(carina_core::effect::MoveEdge::for_test(
+            from, to, None,
+        )));
     }
     carina_core::effect::ResolvedMovePairs::from_saved_plan(plan.move_effects())
 }

@@ -688,11 +688,7 @@ impl ReferencePreparation {
                             identifier: _,
                         }
                         | crate::classified_plan::PlanAction::Remove { id: _ }
-                        | crate::classified_plan::PlanAction::Move {
-                            from: _,
-                            to: _,
-                            origin: _,
-                        }
+                        | crate::classified_plan::PlanAction::Move(_)
                         | crate::classified_plan::PlanAction::ReleaseListKeys {
                             id: _,
                             attribute: _,

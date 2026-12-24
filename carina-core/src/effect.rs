@@ -8,6 +8,8 @@
 /// Centralizes the apply/destroy scheduling graph so the parallel scheduler,
 /// the phased scheduler, and the destroy CLI driver all see the same edges.
 pub mod deps;
+mod move_edge;
+pub use move_edge::{MoveAuthority, MoveEdge};
 pub(crate) mod value_stage;
 
 #[cfg(test)]
@@ -288,7 +290,7 @@ impl<S, P: PlanValueKind> Effect<S, P> {
             Effect::Delete { .. } => true,           // Removes the remote object.
             Effect::Import { .. } => false, // Reads and adopts an existing object into state.
             Effect::Remove { .. } => false, // Forgets local state without deleting the object.
-            Effect::Move { .. } => false,   // Changes only the local address.
+            Effect::Move(_) => false,       // Changes only the local address.
             Effect::ReleaseListKeys { .. } => false, // Changes only local ownership metadata.
             Effect::Wait { .. } => false,   // Polls without writing remote attributes.
             Effect::DeferredCreate(_) => true, // Expands into provider creates.
@@ -403,12 +405,7 @@ impl From<NonEmptyDeletes> for Vec<DeferredReplaceDelete> {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(bound(serialize = "V: PlanValueKind", deserialize = "V: PlanValueKind"))]
 pub enum DeferredChildOp<V: PlanValueKind = NoPlaceholder> {
-    Move {
-        from: ResolvedResourceId,
-        to: ResolvedResourceId,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        origin: Option<Box<LoopElementOrigin>>,
-    },
+    Move(MoveEdge),
     Import {
         id: ResolvedResourceId,
         identifier: Value<V>,
@@ -418,18 +415,7 @@ pub enum DeferredChildOp<V: PlanValueKind = NoPlaceholder> {
 impl<V: PlanValueKind> crate::resource::DifferEq for DeferredChildOp<V> {
     fn differ_eq(&self, other: &Self) -> bool {
         match (self, other) {
-            (
-                Self::Move {
-                    from: left_from,
-                    to: left_to,
-                    origin: left_origin,
-                },
-                Self::Move {
-                    from: right_from,
-                    to: right_to,
-                    origin: right_origin,
-                },
-            ) => left_from == right_from && left_to == right_to && left_origin == right_origin,
+            (Self::Move(left), Self::Move(right)) => left == right,
             (
                 Self::Import {
                     id: left_id,
@@ -444,26 +430,18 @@ impl<V: PlanValueKind> crate::resource::DifferEq for DeferredChildOp<V> {
                     && crate::resource::DifferEq::differ_eq(left_identifier, right_identifier)
             }
             (
-                Self::Move {
-                    from: _left_from,
-                    to: _left_to,
-                    origin: _left_origin,
-                },
+                Self::Move(_),
                 Self::Import {
-                    id: _right_id,
-                    identifier: _right_identifier,
+                    id: _,
+                    identifier: _,
                 },
-            ) => false,
-            (
+            )
+            | (
                 Self::Import {
-                    id: _left_id,
-                    identifier: _left_identifier,
+                    id: _,
+                    identifier: _,
                 },
-                Self::Move {
-                    from: _right_from,
-                    to: _right_to,
-                    origin: _right_origin,
-                },
+                Self::Move(_),
             ) => false,
         }
     }
@@ -472,7 +450,7 @@ impl<V: PlanValueKind> crate::resource::DifferEq for DeferredChildOp<V> {
 impl<V: PlanValueKind> DeferredChildOp<V> {
     pub fn resource_ids(&self) -> impl Iterator<Item = &ResolvedResourceId> {
         let source = match self {
-            Self::Move { from, .. } => Some(from),
+            Self::Move(edge) => Some(edge.from()),
             Self::Import { .. } => None,
         };
         std::iter::once(self.target()).chain(source)
@@ -480,25 +458,21 @@ impl<V: PlanValueKind> DeferredChildOp<V> {
 
     pub fn target(&self) -> &ResolvedResourceId {
         match self {
-            Self::Move { to, .. } => to,
+            Self::Move(edge) => edge.to(),
             Self::Import { id, .. } => id,
         }
     }
 
     pub fn move_authority(&self) -> Option<MoveAuthority<'_>> {
         match self {
-            Self::Move { from, to, .. } => Some(MoveAuthority { from, to }),
+            Self::Move(edge) => Some(edge.authority()),
             Self::Import { .. } => None,
         }
     }
 
     pub(crate) fn display_effect<S>(&self) -> Effect<S, V> {
         match self {
-            Self::Move { from, to, origin } => Effect::Move {
-                from: from.clone(),
-                to: to.clone(),
-                origin: origin.as_deref().cloned(),
-            },
+            Self::Move(edge) => Effect::Move(edge.clone()),
             Self::Import { id, identifier } => Effect::Import {
                 id: id.clone(),
                 identifier: identifier.clone(),
@@ -511,11 +485,7 @@ impl<V: PlanValueKind> DeferredChildOp<V> {
         import: &mut impl FnMut(&ResourceId, &Value<V>) -> Result<Value<Q>, E>,
     ) -> Result<DeferredChildOp<Q>, E> {
         Ok(match self {
-            Self::Move { from, to, origin } => DeferredChildOp::Move {
-                from: from.clone(),
-                to: to.clone(),
-                origin: origin.clone(),
-            },
+            Self::Move(edge) => DeferredChildOp::Move(edge.clone()),
             Self::Import { id, identifier } => DeferredChildOp::Import {
                 id: id.clone(),
                 identifier: import(id, identifier)?,
@@ -1190,52 +1160,9 @@ impl From<ChangedCreateOnly> for Vec<String> {
     }
 }
 
-/// Capability to rebind persisted state along a validated move edge.
-///
-/// The route pair is private: callers obtain this value from an
-/// [`Effect::Move`] rather than supplying unchecked `from` and `to` ids to
-/// the state-rebinding APIs.
-#[derive(Debug, Clone, Copy)]
-pub struct MoveAuthority<'a> {
-    from: &'a ResolvedResourceId,
-    to: &'a ResolvedResourceId,
-}
-
-impl<'a> MoveAuthority<'a> {
-    pub fn from(&self) -> &'a ResourceId {
-        self.from.as_inner()
-    }
-
-    pub fn to(&self) -> &'a ResourceId {
-        self.to.as_inner()
-    }
-
-    /// Project the destination to the routing-free address that an in-flight
-    /// continuation may adopt. Provider-instance routing is deliberately
-    /// absent, so rebinding cannot rewrite the route that issued the create.
-    pub(crate) fn destination_address(&self) -> StateBlockAddress {
-        StateBlockAddress::new(
-            self.to.provider().to_string(),
-            self.to.resource_type().to_string(),
-            self.to.identity().clone(),
-        )
-    }
-
-    /// Project the source to the routing-free address used when a saved plan
-    /// restores a post-move snapshot before replaying this exact move edge.
-    pub(crate) fn source_address(&self) -> StateBlockAddress {
-        StateBlockAddress::new(
-            self.from.provider().to_string(),
-            self.from.resource_type().to_string(),
-            self.from.identity().clone(),
-        )
-    }
-}
-
-/// A move whose source and destination identities have both crossed the
-/// resolved-resource boundary. This is the pre-plan form used while state is
-/// being transferred; it mints the same route authority as [`Effect::Move`]
-/// without narrowing a general effect at runtime.
+/// A move validated against a moved block or emitted by rename detection.
+/// It retains the persisted origin separately from the projected source and
+/// mints authority for transferring current state from that projected source.
 ///
 /// Arbitrary resolved IDs are not sufficient to mint move authority:
 ///
@@ -1340,10 +1267,7 @@ impl ResolvedMove {
     }
 
     pub fn authority(&self) -> MoveAuthority<'_> {
-        MoveAuthority {
-            from: &self.projected_from,
-            to: &self.to,
-        }
+        MoveAuthority::new(&self.projected_from, &self.to)
     }
 
     /// Consume the move as the persisted origin-to-final-destination pair.
@@ -1352,11 +1276,7 @@ impl ResolvedMove {
     }
 
     pub fn into_effect(self) -> Effect {
-        Effect::Move {
-            from: self.origin,
-            to: self.to,
-            origin: None,
-        }
+        Effect::Move(MoveEdge::new(self.origin, self.to, None))
     }
 }
 
@@ -1526,7 +1446,12 @@ impl ResolvedMovePairs {
                 .effects
                 .iter()
                 .flat_map(EffectWithSource::move_authorities)
-                .map(|movement| (movement.from.clone(), movement.to.clone()))
+                .map(|movement| {
+                    (
+                        ResolvedResourceId::new(movement.from().clone()),
+                        ResolvedResourceId::new(movement.to().clone()),
+                    )
+                })
                 .collect(),
         )
     }
@@ -1537,6 +1462,16 @@ impl ResolvedMovePairs {
 
     pub fn iter(&self) -> impl Iterator<Item = &(ResolvedResourceId, ResolvedResourceId)> {
         self.0.iter()
+    }
+
+    /// Emit the resolved edges with caller-supplied display provenance.
+    pub fn effects_with_origin(
+        &self,
+        mut origin: impl FnMut(&ResolvedResourceId) -> Option<LoopElementOrigin>,
+    ) -> impl Iterator<Item = Effect> {
+        self.0.iter().map(move |(from, to)| {
+            Effect::Move(MoveEdge::new(from.clone(), to.clone(), origin(to)))
+        })
     }
 
     pub fn is_empty(&self) -> bool {
@@ -1703,15 +1638,7 @@ pub enum EffectWithSource<S, V: PlanValueKind = NoPlaceholder> {
     },
 
     /// Move/rename a resource in state without destroy/recreate
-    Move {
-        /// Old resource address
-        from: ResolvedResourceId,
-        /// New resource address
-        to: ResolvedResourceId,
-        /// Authored unbound-loop element that owns the destination.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        origin: Option<LoopElementOrigin>,
-    },
+    Move(MoveEdge),
 
     /// Stop treating omitted keys of a keyed partial-update list as authored.
     ///
@@ -1816,11 +1743,7 @@ where
                 identifier: _kind_identifier,
             } => 5,
             Self::Remove { id: _kind_id } => 6,
-            Self::Move {
-                from: _kind_from,
-                to: _kind_to,
-                origin: _kind_origin,
-            } => 7,
+            Self::Move(_) => 7,
             Self::ReleaseListKeys {
                 id: _kind_id,
                 attribute: _kind_attribute,
@@ -1946,20 +1869,11 @@ where
                 };
                 left_id == right_id
             }
-            Self::Move {
-                from: left_from,
-                to: left_to,
-                origin: left_origin,
-            } => {
-                let Self::Move {
-                    from: right_from,
-                    to: right_to,
-                    origin: right_origin,
-                } = other
-                else {
+            Self::Move(left) => {
+                let Self::Move(right) = other else {
                     unreachable!("matching variants")
                 };
-                left_from == right_from && left_to == right_to && left_origin == right_origin
+                left == right
             }
             Self::ReleaseListKeys {
                 id: left_id,
@@ -2081,12 +1995,7 @@ pub enum UnresolvedSavedEffect {
     Remove {
         id: ResolvedResourceId,
     },
-    Move {
-        from: ResolvedResourceId,
-        to: ResolvedResourceId,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        origin: Option<LoopElementOrigin>,
-    },
+    Move(MoveEdge),
     ReleaseListKeys {
         id: ResolvedResourceId,
         attribute: String,
@@ -2153,7 +2062,7 @@ impl From<SavedEffect> for UnresolvedSavedEffect {
             },
             Effect::Import { id, identifier } => Self::Import { id, identifier },
             Effect::Remove { id } => Self::Remove { id },
-            Effect::Move { from, to, origin } => Self::Move { from, to, origin },
+            Effect::Move(edge) => Self::Move(edge),
             Effect::ReleaseListKeys {
                 id,
                 attribute,
@@ -2207,7 +2116,7 @@ impl UnresolvedSavedEffect {
 
     pub fn move_authority(&self) -> Option<MoveAuthority<'_>> {
         match self {
-            Self::Move { from, to, .. } => Some(MoveAuthority { from, to }),
+            Self::Move(edge) => Some(edge.authority()),
             Self::Read { .. }
             | Self::Create(_)
             | Self::ResumeCreate { .. }
@@ -2231,7 +2140,7 @@ impl UnresolvedSavedEffect {
             Self::Delete { .. } => "delete",
             Self::Import { .. } => "import",
             Self::Remove { .. } => "remove",
-            Self::Move { .. } => "move",
+            Self::Move(_) => "move",
             Self::ReleaseListKeys { .. } => "release_list_keys",
             Self::Wait { .. } => "wait",
             Self::DeferredCreate(_) => "deferred_create",
@@ -2247,10 +2156,10 @@ impl UnresolvedSavedEffect {
             Self::Read { resource } => &resource.id,
             Self::Create(resource) | Self::ResumeCreate { resource, .. } => resource.id(),
             Self::Update { to, .. } => to.id(),
+            Self::Move(edge) => edge.to(),
             Self::Delete { id, .. }
             | Self::Import { id, .. }
             | Self::Remove { id }
-            | Self::Move { to: id, .. }
             | Self::ReleaseListKeys { id, .. } => id,
             Self::DeferredCreate(payload) => payload.id(),
             Self::Wait { target_id, .. } => target_id.id(),
@@ -2304,7 +2213,7 @@ impl UnresolvedSavedEffect {
             },
             Self::Import { id, identifier } => Effect::Import { id, identifier },
             Self::Remove { id } => Effect::Remove { id },
-            Self::Move { from, to, origin } => Effect::Move { from, to, origin },
+            Self::Move(edge) => Effect::Move(edge),
             Self::ReleaseListKeys {
                 id,
                 attribute,
@@ -2398,7 +2307,7 @@ impl<V: PlanValueKind> From<Effect<ModuleSource, V>> for Effect<SavedModuleSourc
             },
             Effect::Import { id, identifier } => Self::Import { id, identifier },
             Effect::Remove { id } => Self::Remove { id },
-            Effect::Move { from, to, origin } => Self::Move { from, to, origin },
+            Effect::Move(edge) => Self::Move(edge),
             Effect::ReleaseListKeys {
                 id,
                 attribute,
@@ -2509,7 +2418,7 @@ impl<S, V: PlanValueKind> EffectWithSource<S, V> {
                 resource.loop_provenance.display_origin()
             }
             Self::Update { to, .. } => to.loop_provenance.display_origin(),
-            Self::Move { origin, .. } => origin.as_ref(),
+            Self::Move(edge) => edge.origin(),
             Self::Read { .. }
             | Self::Delete { .. }
             | Self::Import { .. }
@@ -2524,7 +2433,7 @@ impl<S, V: PlanValueKind> EffectWithSource<S, V> {
     /// Mint route-rebinding authority only from a resolved move effect.
     pub fn move_authority(&self) -> Option<MoveAuthority<'_>> {
         match self {
-            Self::Move { from, to, .. } => Some(MoveAuthority { from, to }),
+            Self::Move(edge) => Some(edge.authority()),
             Self::Read { .. }
             | Self::Create(_)
             | Self::ResumeCreate { .. }
@@ -2561,7 +2470,7 @@ impl<S, V: PlanValueKind> EffectWithSource<S, V> {
             | Self::Delete { .. }
             | Self::Import { .. }
             | Self::Remove { .. }
-            | Self::Move { .. }
+            | Self::Move(_)
             | Self::Wait { .. }
             | Self::DeferredCreate(_)
             | Self::DeferredReplace(_) => None,
@@ -2698,14 +2607,14 @@ impl EffectWithSource<ModuleSource> {
                 Effect::Remove { .. }
             ),
             (
-                Effect::Move {
-                    from: crate::resource::ResolvedResourceId::new(id.clone()),
-                    to: crate::resource::ResolvedResourceId::new(ResourceId::with_identity(
+                Effect::Move(crate::effect::MoveEdge::for_test(
+                    crate::resource::ResolvedResourceId::new(id.clone()),
+                    crate::resource::ResolvedResourceId::new(ResourceId::with_identity(
                         "test", "y"
                     )),
-                    origin: None,
-                },
-                Effect::Move { .. }
+                    None
+                )),
+                Effect::Move(_)
             ),
             (
                 Effect::ReleaseListKeys {
@@ -2803,7 +2712,7 @@ impl<S, V: PlanValueKind> EffectWithSource<S, V> {
             Effect::Read { .. } => "<=",
             Effect::Import { .. } => "<-",
             Effect::Remove { .. } => "~",
-            Effect::Move { .. } => "->",
+            Effect::Move(_) => "->",
             Effect::ReleaseListKeys { .. } => "!",
             Effect::Wait { .. } => ">",
             Effect::DeferredCreate(_) => "+",
@@ -2829,7 +2738,7 @@ impl<S, V: PlanValueKind> EffectWithSource<S, V> {
             Effect::Delete { .. } => "delete",
             Effect::Import { .. } => "import",
             Effect::Remove { .. } => "remove",
-            Effect::Move { .. } => "move",
+            Effect::Move(_) => "move",
             Effect::ReleaseListKeys { .. } => "release_list_keys",
             Effect::Wait { .. } => "wait",
             Effect::DeferredCreate(_) => "deferred_create",
@@ -2847,7 +2756,7 @@ impl<S, V: PlanValueKind> EffectWithSource<S, V> {
             Effect::Delete { .. } => true,
             Effect::Import { .. } => true,
             Effect::Remove { .. } => true,
-            Effect::Move { .. } => true,
+            Effect::Move(_) => true,
             Effect::ReleaseListKeys { .. } => true,
             Effect::Wait { .. } => false,
             Effect::DeferredCreate(_) => true,
@@ -2865,7 +2774,7 @@ impl<S, V: PlanValueKind> EffectWithSource<S, V> {
             Effect::Delete { .. } => false,
             Effect::Import { .. } => true,
             Effect::Remove { .. } => true,
-            Effect::Move { .. } => true,
+            Effect::Move(_) => true,
             Effect::ReleaseListKeys { .. } => true,
             Effect::Wait { .. } => false,
             Effect::DeferredCreate(_) => false,
@@ -2884,7 +2793,7 @@ impl<S, V: PlanValueKind> EffectWithSource<S, V> {
             Effect::Delete { .. } => false,
             Effect::Import { .. } => false,
             Effect::Remove { .. } => false,
-            Effect::Move { .. } => false,
+            Effect::Move(_) => false,
             Effect::ReleaseListKeys { .. } => false,
             Effect::Wait { .. } => false,
             Effect::DeferredCreate(_) => true,
@@ -2907,7 +2816,7 @@ impl<S, V: PlanValueKind> EffectWithSource<S, V> {
             Effect::Delete { id, .. } => id,
             Effect::Import { id, .. } => id,
             Effect::Remove { id, .. } => id,
-            Effect::Move { to, .. } => to,
+            Effect::Move(move_edge) => move_edge.to(),
             Effect::ReleaseListKeys { id, .. } => id,
             Effect::Wait { target_id, .. } => target_id.id(),
             Effect::DeferredCreate(payload) => payload.id(),
@@ -2965,11 +2874,11 @@ impl<S, V: PlanValueKind> EffectWithSource<S, V> {
                 resource.resolved_id()
             }
             Effect::Update { to, .. } => to.resolved_id(),
+            Effect::Move(edge) => edge.to().clone(),
             Effect::Delete { id, .. }
             | Effect::Import { id, .. }
             | Effect::Remove { id }
             | Effect::ReleaseListKeys { id, .. }
-            | Effect::Move { to: id, .. }
             | Effect::Wait { id, .. } => id.clone(),
             Effect::DeferredCreate(payload) => payload.id().clone(),
             Effect::DeferredReplace(payload) => payload.id().clone(),
@@ -3009,7 +2918,7 @@ impl<S, V: PlanValueKind> EffectWithSource<S, V> {
             Effect::Delete { .. }
             | Effect::Import { .. }
             | Effect::Remove { .. }
-            | Effect::Move { .. }
+            | Effect::Move(_)
             | Effect::ReleaseListKeys { .. }
             | Effect::Wait { .. }
             | Effect::DeferredCreate(_)
@@ -3033,7 +2942,7 @@ impl<S, V: PlanValueKind> EffectWithSource<S, V> {
             Effect::DeferredReplace(payload) => payload.template.target().bound_binding_address(),
             Effect::Import { .. }
             | Effect::Remove { .. }
-            | Effect::Move { .. }
+            | Effect::Move(_)
             | Effect::ReleaseListKeys { .. }
             | Effect::DeferredCreate(_) => None,
         };
@@ -3076,7 +2985,7 @@ impl<S, V: PlanValueKind> EffectWithSource<S, V> {
             } => Vec::new(),
             Effect::Import { .. } => Vec::new(),
             Effect::Remove { id } => vec![id.clone()],
-            Effect::Move { from, .. } => vec![from.clone()],
+            Effect::Move(move_edge) => vec![move_edge.from().clone()],
             Effect::ReleaseListKeys { .. } => Vec::new(),
             Effect::Wait { .. } => Vec::new(),
             Effect::DeferredCreate(_) => Vec::new(),
@@ -3110,7 +3019,7 @@ impl<S, V: PlanValueKind> EffectWithSource<S, V> {
             }
             Effect::Import { .. } => Vec::new(),
             Effect::Remove { .. } => Vec::new(),
-            Effect::Move { .. } => Vec::new(),
+            Effect::Move(_) => Vec::new(),
             Effect::ReleaseListKeys { .. } => Vec::new(),
             Effect::Wait { .. } => Vec::new(),
             Effect::DeferredCreate(_) => Vec::new(),
@@ -3152,7 +3061,7 @@ impl<S, V: PlanValueKind> EffectWithSource<S, V> {
             } => explicit_dependencies.clone(),
             Effect::Import { .. }
             | Effect::Remove { .. }
-            | Effect::Move { .. }
+            | Effect::Move(_)
             | Effect::ReleaseListKeys { .. } => Default::default(),
             Effect::DeferredCreate(_) => Default::default(),
             Effect::DeferredReplace(payload) => {
@@ -3192,7 +3101,7 @@ impl<S, V: PlanValueKind> EffectWithSource<S, V> {
             }
             Effect::Import { .. }
             | Effect::Remove { .. }
-            | Effect::Move { .. }
+            | Effect::Move(_)
             | Effect::ReleaseListKeys { .. } => Default::default(),
         }
     }
@@ -3210,7 +3119,7 @@ impl<S, V: PlanValueKind> EffectWithSource<S, V> {
             | Effect::Delete { .. }
             | Effect::Import { .. }
             | Effect::Remove { .. }
-            | Effect::Move { .. }
+            | Effect::Move(_)
             | Effect::ReleaseListKeys { .. }
             | Effect::Wait { .. }
             | Effect::DeferredCreate(_)
@@ -3266,7 +3175,7 @@ impl<S, V: PlanValueKind> EffectWithSource<S, V> {
                 .collect(),
             Effect::Import { .. }
             | Effect::Remove { .. }
-            | Effect::Move { .. }
+            | Effect::Move(_)
             | Effect::ReleaseListKeys { .. } => Vec::new(),
         }
     }
@@ -3289,7 +3198,7 @@ impl<S, V: PlanValueKind> EffectWithSource<S, V> {
             | Effect::Update { .. }
             | Effect::Import { .. }
             | Effect::Remove { .. }
-            | Effect::Move { .. }
+            | Effect::Move(_)
             | Effect::ReleaseListKeys { .. }
             | Effect::Wait { .. }
             | Effect::DeferredCreate(_)
@@ -3459,6 +3368,72 @@ mod tests {
 
     type Value = crate::resource::ExpandedValue;
     type DeferredValue = crate::resource::ExpandedDeferredValue;
+
+    const MOVE_JSON: [&str; 2] = [
+        r#"{"Move":{"from":{"provider":"test","resource_type":"Resource","identity":"old","provider_instance":"route"},"to":{"provider":"test","resource_type":"Resource","identity":"new","provider_instance":"route"}}}"#,
+        r#"{"Move":{"from":{"provider":"test","resource_type":"Resource","identity":"old","provider_instance":"route"},"to":{"provider":"test","resource_type":"Resource","identity":"new","provider_instance":"route"},"origin":{"kind":{"kind":"for","element":{"kind":"index","value":2}},"source":{"display_file":"main.crn","line":3,"column":1,"kind":"for","system_identity":"_loop_fixture"},"legacy":"_for_0[2]"}}}"#,
+    ];
+
+    fn move_json_parts(
+        with_origin: bool,
+    ) -> (
+        ResolvedResourceId,
+        ResolvedResourceId,
+        Option<LoopElementOrigin>,
+    ) {
+        let id = |name| {
+            ResolvedResourceId::with_provider_identity(
+                "test",
+                "Resource",
+                ResourceIdentity::new(name),
+                Some("route".into()),
+            )
+        };
+        let origin = with_origin.then(|| serde_json::from_str(
+            r#"{"kind":{"kind":"for","element":{"kind":"index","value":2}},"source":{"display_file":"main.crn","line":3,"column":1,"kind":"for","system_identity":"_loop_fixture"},"legacy":"_for_0[2]"}"#,
+        ).unwrap());
+        (id("old"), id("new"), origin)
+    }
+
+    fn assert_move_json<T: Serialize + serde::de::DeserializeOwned>(effect: T, literal: &str) {
+        assert_eq!(serde_json::to_string(&effect).unwrap(), literal);
+        let decoded: T = serde_json::from_str(literal).unwrap();
+        assert_eq!(serde_json::to_string(&decoded).unwrap(), literal);
+        let with_unknown = literal.replacen("{\"Move\":{", "{\"Move\":{\"future_field\":true,", 1);
+        let decoded: T = serde_json::from_str(&with_unknown).unwrap();
+        assert_eq!(serde_json::to_string(&decoded).unwrap(), literal);
+    }
+
+    #[test]
+    fn effect_move_literal_json() {
+        for (index, literal) in MOVE_JSON.iter().enumerate() {
+            let (from, to, origin) = move_json_parts(index == 1);
+            let effect: Effect<SavedModuleSource> =
+                Effect::Move(crate::effect::MoveEdge::for_test(from, to, origin));
+            assert_move_json(effect, literal);
+        }
+    }
+
+    #[test]
+    fn unresolved_saved_effect_move_literal_json() {
+        for (index, literal) in MOVE_JSON.iter().enumerate() {
+            let (from, to, origin) = move_json_parts(index == 1);
+            assert_move_json(
+                UnresolvedSavedEffect::Move(crate::effect::MoveEdge::for_test(from, to, origin)),
+                literal,
+            );
+        }
+    }
+
+    #[test]
+    fn deferred_child_op_move_literal_json() {
+        for (index, literal) in MOVE_JSON.iter().enumerate() {
+            let (from, to, origin) = move_json_parts(index == 1);
+            let effect: DeferredChildOp =
+                DeferredChildOp::Move(crate::effect::MoveEdge::for_test(from, to, origin));
+            assert_move_json(effect, literal);
+        }
+    }
 
     #[test]
     fn import_knowledge_diagnostic_retains_a_terminal_typed_cause() {
@@ -3772,13 +3747,13 @@ mod tests {
             ),
             (
                 "Move",
-                Effect::Move {
-                    from: crate::resource::ResolvedResourceId::new(rid.clone()),
-                    to: crate::resource::ResolvedResourceId::new(ResourceId::with_identity(
+                Effect::Move(crate::effect::MoveEdge::for_test(
+                    crate::resource::ResolvedResourceId::new(rid.clone()),
+                    crate::resource::ResolvedResourceId::new(ResourceId::with_identity(
                         "test", "y",
                     )),
-                    origin: None,
-                },
+                    None,
+                )),
             ),
             (
                 "ReleaseListKeys",
@@ -4724,17 +4699,11 @@ mod tests {
                 "b",
             )),
         };
-        let mov = Effect::Move {
-            from: crate::resource::ResolvedResourceId::new(ResourceId::with_identity(
-                "s3.Bucket",
-                "old",
-            )),
-            to: crate::resource::ResolvedResourceId::new(ResourceId::with_identity(
-                "s3.Bucket",
-                "new",
-            )),
-            origin: None,
-        };
+        let mov = Effect::Move(crate::effect::MoveEdge::for_test(
+            crate::resource::ResolvedResourceId::new(ResourceId::with_identity("s3.Bucket", "old")),
+            crate::resource::ResolvedResourceId::new(ResourceId::with_identity("s3.Bucket", "new")),
+            None,
+        ));
         for e in [imp, rem, mov] {
             assert!(
                 e.explicit_dependencies().is_empty(),
@@ -4980,11 +4949,11 @@ mod tests {
         let remove = Effect::Remove {
             id: crate::resource::ResolvedResourceId::new(rid.clone()),
         };
-        let mov = Effect::Move {
-            from: crate::resource::ResolvedResourceId::new(rid.clone()),
-            to: crate::resource::ResolvedResourceId::new(ResourceId::with_identity("test", "y")),
-            origin: None,
-        };
+        let mov = Effect::Move(crate::effect::MoveEdge::for_test(
+            crate::resource::ResolvedResourceId::new(rid.clone()),
+            crate::resource::ResolvedResourceId::new(ResourceId::with_identity("test", "y")),
+            None,
+        ));
         let wait = Effect::Wait {
             id: ResolvedResourceId::with_identity("__wait", "w"),
             target_id: fixture_managed_wait_target(rid.clone()),

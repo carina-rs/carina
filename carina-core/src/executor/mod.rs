@@ -1235,7 +1235,7 @@ impl EffectEndpoint {
             Effect::Delete { .. } => EffectOperation::Delete,
             Effect::Import { .. } => EffectOperation::Import,
             Effect::Remove { .. } => EffectOperation::Remove,
-            Effect::Move { .. } => EffectOperation::Move,
+            Effect::Move(_) => EffectOperation::Move,
             Effect::ReleaseListKeys { .. } => EffectOperation::ReleaseListKeys,
             Effect::Wait { .. } => EffectOperation::Wait,
             Effect::DeferredCreate(_) => EffectOperation::DeferredCreate,

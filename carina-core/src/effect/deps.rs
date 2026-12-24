@@ -208,7 +208,7 @@ impl WaitDependencyEdges {
                 Effect::Delete { .. }
                 | Effect::Import { .. }
                 | Effect::Remove { .. }
-                | Effect::Move { .. }
+                | Effect::Move(_)
                 | Effect::ReleaseListKeys { .. }
                 | Effect::Wait { .. }
                 | Effect::DeferredCreate(_)
@@ -1136,7 +1136,7 @@ where
             | Effect::Update { .. }
             | Effect::Import { .. }
             | Effect::Remove { .. }
-            | Effect::Move { .. }
+            | Effect::Move(_)
             | Effect::Wait { .. }
             | Effect::DeferredCreate { .. }
             | Effect::DeferredReplace(_) => instance_to_idx
@@ -2177,7 +2177,7 @@ mod tests {
                 | Effect::Delete { .. }
                 | Effect::Import { .. }
                 | Effect::Remove { .. }
-                | Effect::Move { .. }
+                | Effect::Move(_)
                 | Effect::ReleaseListKeys { .. }
                 | Effect::Wait { .. }
                 | Effect::DeferredCreate { .. }

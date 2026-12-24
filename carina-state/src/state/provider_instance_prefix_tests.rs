@@ -1,6 +1,50 @@
 use super::*;
 use serde_json::json;
 
+fn reject_unrelated_moved_create(kind: &str) {
+    let mut current = json!({"kind": kind, "started_at": "2026-10-23T08:00:00Z"});
+    if kind == "create_in_flight" {
+        current["envelope"] =
+            json!({"token": "pending", "identifier": "issued-id", "write_only": {}, "secrets": {}});
+    }
+    let row: ResourceState = serde_json::from_value(json!({
+        "provider": "mock", "resource_type": "test.resource", "identity": "source",
+        "directives": {"provider_instance": "source-route"}, "current": current,
+    }))
+    .unwrap();
+    let effect: carina_core::effect::Effect =
+        carina_core::effect::Effect::Move(carina_core::effect::MoveEdge::for_test(
+            ResolvedResourceId::with_provider_identity(
+                "mock",
+                "test.resource",
+                "unrelated",
+                Some("source-route".into()),
+            ),
+            ResolvedResourceId::with_provider_identity(
+                "mock",
+                "test.resource",
+                "destination",
+                Some("source-route".into()),
+            ),
+            None,
+        ));
+    let result = row.moved(&effect.move_authority().unwrap());
+    assert!(
+        result.is_err(),
+        "a mismatched persisted create move must be rejected: {result:?}"
+    );
+}
+
+#[test]
+fn move_authority_rejects_moved_create_in_flight() {
+    reject_unrelated_moved_create("create_in_flight");
+}
+
+#[test]
+fn move_authority_rejects_moved_create_outcome_unknown() {
+    reject_unrelated_moved_create("create_outcome_unknown");
+}
+
 #[test]
 fn provider_instance_prefix_reconciliation_selects_only_its_own_row() {
     let pending: ResourceState = serde_json::from_value(json!({
@@ -273,8 +317,19 @@ fn issued_names_directive_updates_preserve_row_and_record_provider_instance() {
 fn complete_resource_move_deposed_shell_uses_destination_provider_instance() {
     let source: ResourceState = serde_json::from_value(json!({
         "provider": "mock", "resource_type": "test.resource", "identity": "source",
-        "directives": {"provider_instance": "source-route"},
+        "protected": true,
+        "directives": {
+            "provider_instance": "source-route", "force_delete": true,
+            "create_before_destroy": true,
+            "prevent_destroy": {"kind": "explicit", "value": true},
+            "depends_on": [{"provider": "mock", "resource_type": "test.resource", "identity": "parent", "provider_instance": "parent-route"}],
+        },
         "prefixes": {"name": "issued-"},
+        "name_overrides": {"name": {"temp_value": "temporary", "original_value": "authored"}},
+        "explicit": {"kind": "struct", "children": {"name": {"kind": "leaf"}}},
+        "pending_removals": [["description"]],
+        "binding": "source_binding",
+        "dependency_bindings": [{"provider": "mock", "resource_type": "test.resource", "identity": "parent", "provider_instance": "parent-route", "kind": "Value"}],
         "current": {
             "kind": "create_in_flight", "started_at": "2026-10-23T08:00:00Z",
             "envelope": {
@@ -302,11 +357,9 @@ fn complete_resource_move_deposed_shell_uses_destination_provider_instance() {
         "destination",
         Some("source-route".into()),
     );
-    let effect: carina_core::effect::Effect = carina_core::effect::Effect::Move {
-        from: from.clone(),
-        to: to.clone(),
-        origin: None,
-    };
+    let effect: carina_core::effect::Effect = carina_core::effect::Effect::Move(
+        carina_core::effect::MoveEdge::for_test(from.clone(), to.clone(), None),
+    );
     let mut state = StateFile::new();
     state.upsert_resource(source.clone()).unwrap();
     assert!(state.find_resource_for_id(to.as_inner()).is_none());
@@ -325,6 +378,11 @@ fn complete_resource_move_deposed_shell_uses_destination_provider_instance() {
         serde_json::to_value(&source.deposed).unwrap(),
     );
     assert_eq!(shell.prefixes(), source.prefixes());
+    let mut expected = serde_json::to_value(&source).unwrap();
+    expected["identity"] = json!("destination");
+    expected["directives"]["provider_instance"] = json!("destination-route");
+    expected["current"] = json!({"kind": "none"});
+    assert_eq!(serde_json::to_value(shell).unwrap(), expected);
     assert!(state.find_resource_for_id(from.as_inner()).is_none());
     assert!(
         state
@@ -370,12 +428,13 @@ fn issued_names_canonicalization_and_moves_keep_record_with_its_row() {
             serde_json::to_value(&bound).unwrap(),
             serde_json::to_value(row).unwrap(),
         );
-        let effect: carina_core::effect::Effect = carina_core::effect::Effect::Move {
-            from: row.id(),
-            to: to.clone(),
-            origin: None,
-        };
-        let moved = row.clone().moved(&effect.move_authority().unwrap());
+        let effect: carina_core::effect::Effect = carina_core::effect::Effect::Move(
+            carina_core::effect::MoveEdge::for_test(row.id(), to.clone(), None),
+        );
+        let moved = row
+            .clone()
+            .moved(&effect.move_authority().unwrap())
+            .unwrap();
         for row in [row, &moved] {
             match row.current() {
                 CurrentInstance::CreateInFlight { pending } => {

@@ -89,8 +89,7 @@ fn handle_event<S>(
         ExecutionEvent::EffectStarted { effect, start: _ } => {
             if matches!(
                 effect,
-                carina_core::effect::Effect::Import { .. }
-                    | carina_core::effect::Effect::Move { .. }
+                carina_core::effect::Effect::Import { .. } | carina_core::effect::Effect::Move(_)
             ) {
                 return;
             }
@@ -113,7 +112,10 @@ fn handle_event<S>(
             ..
         } => {
             match effect {
-                carina_core::effect::Effect::Move { from, to, .. } => {
+                carina_core::effect::Effect::Move(move_edge) => {
+                    let from = move_edge.from();
+                    let to = move_edge.to();
+
                     progress_backend
                         .info_line(format!("{} Moving {from} -> {to}", "->".yellow(color_mode)));
                     return;

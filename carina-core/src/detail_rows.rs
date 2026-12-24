@@ -249,7 +249,7 @@ impl HistoricalDisplayAttributes {
                 | Effect::Update { .. }
                 | Effect::Import { .. }
                 | Effect::Remove { .. }
-                | Effect::Move { .. }
+                | Effect::Move(_)
                 | Effect::Wait { .. }
                 | Effect::DeferredCreate(_)
                 | Effect::DeferredReplace(_) => {}
@@ -1980,7 +1980,7 @@ pub(crate) fn build_detail_rows_by_instance<S, V: crate::resource::PlanValueKind
             })
             .collect(),
         Effect::Remove { .. }
-        | Effect::Move { .. }
+        | Effect::Move(_)
         | Effect::Wait { .. }
         | Effect::DeferredCreate(_)
         | Effect::DeferredReplace(_) => Vec::new(),

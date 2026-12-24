@@ -15,3 +15,17 @@ pub fn partial_matches(partial: carina_core::provider::PartialReadDiagnostic) ->
 pub fn error_round_trip(error: carina_core::provider::ProviderError) {
     let _ = error.round_trip();
 }
+
+pub fn move_edge(
+    from: carina_core::resource::ResolvedResourceId,
+    to: carina_core::resource::ResolvedResourceId,
+) {
+    let _ = carina_core::effect::MoveEdge::for_test(from, to, None);
+}
+
+pub fn persisted_move(
+    mut current: carina_core::state_document::CurrentInstance,
+    authority: carina_core::effect::MoveAuthority<'_>,
+) {
+    let _ = current.rebind_for_move(&authority);
+}

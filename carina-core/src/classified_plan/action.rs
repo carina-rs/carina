@@ -70,11 +70,7 @@ pub enum PlanAction<S = ModuleSource, V: PlanValueKind = NoPlaceholder> {
     Remove {
         id: ResolvedResourceId,
     },
-    Move {
-        from: ResolvedResourceId,
-        to: ResolvedResourceId,
-        origin: Option<LoopElementOrigin>,
-    },
+    Move(crate::effect::MoveEdge),
     ReleaseListKeys {
         id: ResolvedResourceId,
         attribute: String,
@@ -143,7 +139,7 @@ impl<S, V: PlanValueKind> PlanAction<S, V> {
             },
             Effect::Import { id, identifier } => Self::Import { id, identifier },
             Effect::Remove { id } => Self::Remove { id },
-            Effect::Move { from, to, origin } => Self::Move { from, to, origin },
+            Effect::Move(edge) => Self::Move(edge),
             Effect::ReleaseListKeys {
                 id,
                 attribute,
@@ -206,11 +202,7 @@ impl<S, V: PlanValueKind> PlanAction<S, V> {
                 identifier: _identifier,
             } => id,
             Self::Remove { id } => id,
-            Self::Move {
-                from: _from,
-                to,
-                origin: _origin,
-            } => to,
+            Self::Move(move_edge) => move_edge.to(),
             Self::ReleaseListKeys {
                 id,
                 attribute: _attribute,
@@ -259,11 +251,7 @@ impl<S, V: PlanValueKind> PlanAction<S, V> {
                 identifier: _identifier,
             } => id.clone(),
             Self::Remove { id } => id.clone(),
-            Self::Move {
-                from: _from,
-                to,
-                origin: _origin,
-            } => to.clone(),
+            Self::Move(move_edge) => move_edge.to().clone(),
             Self::ReleaseListKeys {
                 id,
                 attribute: _attribute,
@@ -314,11 +302,7 @@ impl<S, V: PlanValueKind> PlanAction<S, V> {
                 identifier: _identifier,
             } => None,
             Self::Remove { id: _id } => None,
-            Self::Move {
-                from: _from,
-                to: _to,
-                origin: _origin,
-            } => None,
+            Self::Move(_) => None,
             Self::ReleaseListKeys {
                 id: _id,
                 attribute: _attribute,
@@ -369,11 +353,7 @@ impl<S, V: PlanValueKind> PlanAction<S, V> {
                 identifier: _identifier,
             } => None,
             Self::Remove { id: _id } => None,
-            Self::Move {
-                from: _from,
-                to: _to,
-                origin,
-            } => origin.as_ref(),
+            Self::Move(edge) => edge.origin(),
             Self::ReleaseListKeys {
                 id: _id,
                 attribute: _attribute,
@@ -424,11 +404,7 @@ impl<S, V: PlanValueKind> PlanAction<S, V> {
                 identifier: _identifier,
             } => None,
             Self::Remove { id: _id } => None,
-            Self::Move {
-                from: _from,
-                to: _to,
-                origin: _origin,
-            } => None,
+            Self::Move(_) => None,
             Self::ReleaseListKeys {
                 id: _id,
                 attribute: _attribute,
@@ -483,11 +459,7 @@ impl<S, V: PlanValueKind> PlanAction<S, V> {
                 identifier: _identifier,
             } => "<-",
             Self::Remove { id: _id } => "~",
-            Self::Move {
-                from: _from,
-                to: _to,
-                origin: _origin,
-            } => "->",
+            Self::Move(_) => "->",
             Self::ReleaseListKeys {
                 id: _id,
                 attribute: _attribute,
@@ -538,11 +510,7 @@ impl<S, V: PlanValueKind> PlanAction<S, V> {
                 identifier: _identifier,
             } => "import",
             Self::Remove { id: _id } => "remove",
-            Self::Move {
-                from: _from,
-                to: _to,
-                origin: _origin,
-            } => "move",
+            Self::Move(_) => "move",
             Self::ReleaseListKeys {
                 id: _id,
                 attribute: _attribute,
@@ -621,7 +589,7 @@ impl<S: Clone, V: PlanValueKind> PlanAction<S, V> {
             },
             Self::Import { id, identifier } => Effect::Import { id, identifier },
             Self::Remove { id } => Effect::Remove { id },
-            Self::Move { from, to, origin } => Effect::Move { from, to, origin },
+            Self::Move(edge) => Effect::Move(edge),
             Self::ReleaseListKeys {
                 id,
                 attribute,

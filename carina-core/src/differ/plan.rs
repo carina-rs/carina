@@ -1284,7 +1284,7 @@ fn add_deferred_create_effects(plan: &mut Plan, targets: ResolvedDeferredCreateT
             | Effect::Update { .. }
             | Effect::Import { .. }
             | Effect::Remove { .. }
-            | Effect::Move { .. }
+            | Effect::Move(_)
             | Effect::ReleaseListKeys { .. }
             | Effect::Wait { .. }
             | Effect::DeferredCreate(_)
@@ -1618,7 +1618,7 @@ pub fn block_deletes_on_prior_consumer_updates(
             | Effect::Delete { .. }
             | Effect::Import { .. }
             | Effect::Remove { .. }
-            | Effect::Move { .. }
+            | Effect::Move(_)
             | Effect::ReleaseListKeys { .. }
             | Effect::Wait { .. }
             | Effect::DeferredCreate(_)

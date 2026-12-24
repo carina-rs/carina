@@ -479,14 +479,10 @@ mock.test.short_budget {
         assert_success("WASM resume plan", &output);
         assert_resume_count(&plan, 2);
         assert!(
-            plan.plan.effects().iter().any(|effect| matches!(
-                effect,
-                Effect::Move {
-                    from: _from,
-                    to: _to,
-                    ..
-                }
-            )),
+            plan.plan
+                .effects()
+                .iter()
+                .any(|effect| matches!(effect, Effect::Move(_))),
             "WASM plan must retain the in-flight move"
         );
         assert!(
@@ -551,14 +547,10 @@ let new = mock.test.resource {
     assert_success("moved resume plan", &plan_output);
     assert_resume_only(&plan);
     assert!(
-        plan.plan.effects().iter().any(|effect| matches!(
-            effect,
-            Effect::Move {
-                from: _from,
-                to: _to,
-                ..
-            }
-        )),
+        plan.plan
+            .effects()
+            .iter()
+            .any(|effect| matches!(effect, Effect::Move(_))),
         "moved in-flight plan must retain its explicit state move"
     );
 

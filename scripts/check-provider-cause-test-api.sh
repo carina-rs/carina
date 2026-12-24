@@ -69,21 +69,21 @@ with tempfile.TemporaryDirectory(prefix="carina-provider-cause-api-") as tempora
             if diagnostic["level"] == "error":
                 errors.append(diagnostic)
 
-    expected_methods = {"matches_for_test", "to_wire", "round_trip"}
+    expected_methods = {"matches_for_test", "to_wire", "round_trip", "for_test", "rebind_for_move"}
     missing_methods = {
-        name for error in errors for name in expected_methods if name in error["message"]
+        name for error in errors for name in expected_methods if f"`{name}`" in error["message"]
     }
     if result.returncode == 0:
-        sys.exit("ERROR: provider test predicates or native encoding are exposed")
+        sys.exit("ERROR: provider predicates, native encoding or move fixtures are exposed")
     if result.returncode != 101 or missing_methods != expected_methods or any(
         (error.get("code") or {}).get("code") != "E0599"
-        or not any(name in error["message"] for name in expected_methods)
+        or not any(f"`{name}`" in error["message"] for name in expected_methods)
         for error in errors
     ):
         print(result.stdout, file=sys.stderr)
         print(result.stderr, file=sys.stderr)
-        sys.exit("ERROR: expected E0599 for unavailable predicates and native wire fixtures")
-    print("OK: downstream predicates and native encoding/round-trip fixtures are unavailable (E0599).")
+        sys.exit("ERROR: expected E0599 for unavailable predicates, native wire and move fixtures")
+    print("OK: downstream predicates, native encoding/round-trip and move fixtures are unavailable (E0599).")
 
     # Compile as an actual guest provider depending on the SDK. Repeat with
     # unified test features: a dependency feature must not grant wire decoders.

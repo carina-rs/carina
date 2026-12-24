@@ -8482,11 +8482,11 @@ pub(crate) fn expand_same_config_deferred_for<E: Clone>(
     // commutative: hash order in the Plan effects Vec is harmless; only ResolvedMovePairs::from_saved_plan consumes it, pairing moves by key
     for target in moved_targets {
         let target = ResolvedResourceId::new(target.clone());
-        move_plan.add(Effect::Move {
-            from: target.clone(),
-            to: target,
-            origin: None,
-        });
+        move_plan.add(Effect::Move(carina_core::effect::MoveEdge::for_test(
+            target.clone(),
+            target,
+            None,
+        )));
     }
     let moved_pairs = ResolvedMovePairs::from_saved_plan(move_plan.move_effects());
     let prepared = PreparedAddressPreservingDeferredForExpansion(DeferredForExpansionInputs {
@@ -9412,7 +9412,7 @@ fn materialize_moved_states_with_warning_sink(
                 &authority,
                 state_file.as_ref(),
             )?
-        } else if orphans.rekey(&authority) || rekey_current_for_move(managed_current, &authority)?
+        } else if orphans.rekey(&authority)? || rekey_current_for_move(managed_current, &authority)?
         {
             MoveTransferOutcome::Transferred
         } else {
@@ -9448,7 +9448,7 @@ fn promote_orphan_or_move_current_state(
     authority: &MoveAuthority<'_>,
     state_file: Option<&StateFile>,
 ) -> Result<MoveTransferOutcome, carina_core::differ::CurrentMoveRoutingMismatch> {
-    if let Some(current) = orphans.take_rebound(authority) {
+    if let Some(current) = orphans.take_rebound(authority)? {
         managed_current.insert(authority.to().clone(), current);
         Ok(MoveTransferOutcome::Transferred)
     } else if rekey_current_for_move(managed_current, authority)? {
@@ -9741,7 +9741,7 @@ pub fn add_state_block_effects<D>(
     plan: &mut impl carina_core::planning_state::StatePlanEdits,
     state_blocks: &[StateBlock],
     state_file: &Option<StateFile>,
-    moved_pairs: &[(ResolvedResourceId, ResolvedResourceId)],
+    moved_pairs: &ResolvedMovePairs,
     desired_resources: &[Resource<
         ModuleSource,
         carina_core::resource::NoPlaceholder,
@@ -9858,19 +9858,17 @@ pub fn add_state_block_effects<D>(
     // "(moved from: ...)" annotation already conveys the information.
     // Also suppress orphan Delete for `to` when there is no desired resource
     // for the target (the moved state entry would otherwise appear as an orphan).
-    for (from, to) in moved_pairs {
-        if !desired_ids.contains(to.as_inner()) {
-            suppress_delete.insert(to.as_inner().clone());
+    for effect in moved_pairs.effects_with_origin(|to| {
+        desired_resources
+            .iter()
+            .find(|resource| resource.id == *to.as_inner())
+            .and_then(|resource| resource.loop_provenance.display_origin())
+            .cloned()
+    }) {
+        if !desired_ids.contains(effect.resource_id()) {
+            suppress_delete.insert(effect.resource_id().clone());
         }
-        new_effects.push(Effect::Move {
-            from: from.clone(),
-            to: to.clone(),
-            origin: desired_resources
-                .iter()
-                .find(|resource| resource.id == *to.as_inner())
-                .and_then(|resource| resource.loop_provenance.display_origin())
-                .cloned(),
-        });
+        new_effects.push(effect);
     }
 
     // Remove Delete effects for resources covered by removed blocks,

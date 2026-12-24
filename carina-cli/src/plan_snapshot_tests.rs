@@ -815,7 +815,7 @@ fn snapshot_anonymous_create_only_rekey() {
     assert!(
         plan.effects()
             .iter()
-            .any(|effect| matches!(effect, Effect::Move { .. })),
+            .any(|effect| matches!(effect, Effect::Move(_))),
         "anonymous state re-key must emit a Move"
     );
     assert_eq!(moved_origins.len(), 1);
@@ -850,7 +850,7 @@ fn snapshot_anonymous_old_identity_adopted_name_override() {
     assert_eq!(summary.delete, 0);
     assert_eq!(summary.moved, 1);
     assert_eq!(fixture.plan.effects().len(), 1);
-    assert!(matches!(fixture.plan.effects()[0], Effect::Move { .. }));
+    assert!(matches!(fixture.plan.effects()[0], Effect::Move(_)));
 
     let output = strip_ansi(&format_plan(
         runtime.color_mode(),
@@ -1734,7 +1734,7 @@ fn snapshot_moved_pure() {
     let has_move = plan
         .effects()
         .iter()
-        .any(|e| matches!(e, carina_core::effect::Effect::Move { .. }));
+        .any(|e| matches!(e, carina_core::effect::Effect::Move(_)));
     assert!(has_move, "Pure move fixture should produce a Move effect");
     let output = strip_ansi(&format_plan(
         color_mode,
@@ -2049,7 +2049,7 @@ fn snapshot_moved_claims_precede_heuristics() {
     assert!(
         plan.effects()
             .iter()
-            .any(|e| matches!(e, carina_core::effect::Effect::Move { .. })),
+            .any(|e| matches!(e, carina_core::effect::Effect::Move(_))),
         "claims-precedence fixture should produce a Move effect"
     );
     let output = strip_ansi(&format_plan(

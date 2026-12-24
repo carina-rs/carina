@@ -428,7 +428,7 @@ pub(crate) fn create_first_requirements<S, P: PlanValueKind>(
             | Effect::Wait { .. }
             | Effect::Import { .. }
             | Effect::Remove { .. }
-            | Effect::Move { .. }
+            | Effect::Move(_)
             | Effect::ReleaseListKeys { .. } => Default::default(),
         };
         for dependency in dependencies {
@@ -2031,11 +2031,11 @@ mod tests {
             plan.add_delete(old);
             plan.add(Effect::Create(request.target().clone()));
             if moved {
-                plan.add(Effect::Move {
-                    from: ResolvedResourceId::with_identity("test.Record", "source"),
-                    to: request.target().resolved_id(),
-                    origin: None,
-                });
+                plan.add(Effect::Move(crate::effect::MoveEdge::for_test(
+                    ResolvedResourceId::with_identity("test.Record", "source"),
+                    request.target().resolved_id(),
+                    None,
+                )));
             }
             let admitted = plan
                 .admit_replacement_effects(&schemas)
@@ -2174,11 +2174,11 @@ mod tests {
         );
         old.generation = EffectGeneration::Deposed(crate::resource::DeposedKey::new_unique());
         let mut plan = crate::plan::Plan::new();
-        plan.add(Effect::Move {
-            from: old.id.clone(),
-            to: request.target().resolved_id(),
-            origin: None,
-        });
+        plan.add(Effect::Move(crate::effect::MoveEdge::for_test(
+            old.id.clone(),
+            request.target().resolved_id(),
+            None,
+        )));
         plan.add_delete(old);
         plan.add(Effect::Create(request.target().clone()));
         let error = plan
@@ -2217,11 +2217,11 @@ mod tests {
             deposed.identifier = crate::effect::fixture_applied_identifier("source-deposed-A");
             deposed.previous_attributes = BTreeMap::from([("name".into(), string("stable"))]);
             let mut plan = crate::plan::Plan::new();
-            plan.add(Effect::Move {
-                from: deposed.id.clone(),
-                to: request.target().resolved_id(),
-                origin: None,
-            });
+            plan.add(Effect::Move(crate::effect::MoveEdge::for_test(
+                deposed.id.clone(),
+                request.target().resolved_id(),
+                None,
+            )));
             plan.add_delete(request.deletes[0].clone());
             plan.add_delete(deposed.clone());
             plan.add(Effect::Create(request.target().clone()));
@@ -3405,11 +3405,11 @@ mod tests {
             }];
             if moved {
                 old.id = ResolvedResourceId::with_identity("test.Record", "source");
-                effects.push(Effect::Move {
-                    from: old.id.clone(),
-                    to: request.target().resolved_id(),
-                    origin: None,
-                });
+                effects.push(Effect::Move(crate::effect::MoveEdge::for_test(
+                    old.id.clone(),
+                    request.target().resolved_id(),
+                    None,
+                )));
             }
             let delete = effects.len();
             effects.push(old.to_delete_effect());

@@ -62,7 +62,7 @@ pub(super) fn is_runtime_noop<S: Clone>(
         Effect::Read { .. } => !is_deferred_read(effect, data_source_values),
         Effect::Import { .. }
         | Effect::Remove { .. }
-        | Effect::Move { .. }
+        | Effect::Move(_)
         | Effect::ReleaseListKeys { .. } => true,
         Effect::Create(_)
         | Effect::ResumeCreate { .. }
@@ -438,7 +438,7 @@ pub(super) async fn execute_effects_sequential<
                 | Effect::ResumeCreate { .. }
                 | Effect::Update { .. }
                 | Effect::Import { .. }
-                | Effect::Move { .. }
+                | Effect::Move(_)
                 | Effect::Wait { .. }
         ) {
             desired_ids.insert(effect.resource_id().clone());
@@ -1133,7 +1133,7 @@ pub(super) async fn execute_effects_sequential<
                         // State operations are handled separately during apply
                         Effect::Import { .. }
                         | Effect::Remove { .. }
-                        | Effect::Move { .. }
+                        | Effect::Move(_)
                         | Effect::ReleaseListKeys { .. } => SingleEffectResult::ReadNoOp,
                         Effect::DeferredCreate(_) => unreachable!(
                             "DeferredCreate is handled synchronously before provider dispatch"
@@ -1392,8 +1392,8 @@ pub(super) async fn execute_effects_sequential<
                                 crate::binding_index::BindingValueSource::Managed,
                                 input.schemas,
                             );
-                            if let DeferredChildAction::Move { from, .. } = action.as_ref() {
-                                result.managed_current.remove(from.as_inner());
+                            if let DeferredChildAction::Move { edge, .. } = action.as_ref() {
+                                result.managed_current.remove(edge.from().as_inner());
                             }
                             result.managed_current.insert(
                                 resource.id.clone(),
@@ -1403,9 +1403,9 @@ pub(super) async fn execute_effects_sequential<
                         });
                         let applied = match action.as_ref() {
                             DeferredChildAction::Import { .. } => Applied::Imported(state.clone()),
-                            DeferredChildAction::Move { from, .. } => Applied::Moved {
+                            DeferredChildAction::Move { edge, .. } => Applied::Moved {
                                 state: state.clone(),
-                                from: from.clone(),
+                                from: edge.from().clone(),
                             },
                             DeferredChildAction::Create(_) => {
                                 unreachable!("gate executes only takeovers")
