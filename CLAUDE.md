@@ -525,9 +525,10 @@ Enum values use namespaced identifiers like `aws.s3.BucketVersioning.VersioningS
 
 1. **Go through `NamespacedId::parse`.** Segment syntax is decided by the
    private predicates behind it in `carina-core/src/utils.rs` (service and
-   intermediate segments accept digits, as in `s3`). Do not write a new
+   intermediate segments accept digits and underscores, as in `s3` and
+   `security_control`). Do not write a new
    `chars().all(..)` predicate elsewhere; if one is unavoidable, accept
-   `c.is_ascii_digit()` too.
+   digits and `_` too.
 
 2. **Treat `TypeIdentity` as the source of truth when one is available.**
    `NamespacedId::parse` in `carina-core/src/utils.rs` remains the
