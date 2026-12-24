@@ -30,36 +30,11 @@ impl ObservationState {
     ) -> Result<Self, crate::state_document::StateDocumentDecodeError> {
         let document = crate::state_document::decode_state_document(bytes)?;
         let rows = document
-            .resources
+            .loaded_rows()
             .iter()
             .enumerate()
-            .map(|(index, row)| {
-                // State loading canonicalizes legacy map-key addresses after
-                // decoding. Index the same row under that spelling without
-                // serializing or decoding its persisted values again.
-                let identity = crate::resource::ResourceIdentity::try_from(
-                    crate::utils::canonicalize_map_key_address(row.identity().as_str()),
-                )
-                .map_err(|source| {
-                    crate::state_document::StateDocumentDecodeError::InvalidResourceIdentity {
-                        resource_index: index,
-                        provider: row.provider().to_owned(),
-                        resource_type: row.resource_type().to_owned(),
-                        identifier: None,
-                        source,
-                    }
-                })?;
-                Ok((
-                    ResourceId::with_provider_identity(
-                        row.provider(),
-                        row.resource_type(),
-                        identity,
-                        row.directives().provider_instance.clone(),
-                    ),
-                    index,
-                ))
-            })
-            .collect::<Result<_, crate::state_document::StateDocumentDecodeError>>()?;
+            .map(|(index, row)| (row.id().as_inner().clone(), index))
+            .collect();
         Ok(Self { document, rows })
     }
     /// Retain immutable authority alongside the mutable state model made from

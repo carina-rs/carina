@@ -860,9 +860,13 @@ let new = mock.test.resource {
     assert_failed("moved provider-routing plan", &output);
     let rendered = combined_output(&output);
     assert!(
-        rendered.contains("saved create continuation belongs to provider route")
-            && rendered.contains("east"),
-        "plan must report ResumeCreateRoutingMismatch for the issuing route:\n{rendered}"
+        rendered.contains("cannot move a resource between provider instances")
+            && rendered.contains("mock.test.resource.old")
+            && rendered.contains("mock.test.resource.new")
+            && rendered.contains("east")
+            && rendered.contains("west")
+            && rendered.contains("`removed` plus `import`"),
+        "plan must reject the moved block before planning a resume:\n{rendered}"
     );
     assert!(
         !rendered.contains("resume create"),

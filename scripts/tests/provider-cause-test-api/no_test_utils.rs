@@ -35,6 +35,10 @@ pub fn moved_addresses() {
     let _ = carina_core::parser::MovedAddresses::for_test("mock", "test.resource", "old", "new");
 }
 
+pub fn state_row_id(id: carina_core::resource::ResolvedResourceId) {
+    let _ = carina_core::state_document::StateRowId::for_test(id);
+}
+
 pub fn persisted_move(
     mut current: carina_core::state_document::CurrentInstance,
     authority: carina_core::effect::MoveAuthority<'_>,

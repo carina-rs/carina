@@ -52,8 +52,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use crate::backend::{BackendError, InvalidResourceIdentityError, InvalidStateJsonError};
 pub use carina_core::state_document::CurrentInstance;
 use carina_core::state_document::{
-    StateDocumentDecodeError as StateFileDecodeError, decode_persisted_exports,
-    validate_deposed_identities, validate_exports_version, validate_resource_identities,
+    LoadedStateRows, StateDocumentDecodeError as StateFileDecodeError, StateRowId,
+    decode_persisted_exports, validate_deposed_identities, validate_exports_version,
+    validate_resource_identities,
 };
 
 #[cfg(any(test, feature = "test-utils"))]
@@ -651,6 +652,20 @@ pub struct StateFile {
     /// Immutable evidence produced by the original decode, before mutations
     /// of this working state. New, unwritten files have no backend evidence.
     loaded_observation: Option<ObservationStateAuthority>,
+    loaded_rows: Option<LoadedStateRows>,
+}
+
+/// A present row has no matching complete-document evidence for its full ID.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("cannot resolve a resource move for {id}: row was not read from a state document")]
+pub struct StateRowNotLoaded {
+    id: Box<ResolvedResourceId>,
+}
+
+impl StateRowNotLoaded {
+    pub fn id(&self) -> &ResolvedResourceId {
+        &self.id
+    }
 }
 
 impl carina_core::value::BindingState for StateFile {
@@ -886,38 +901,6 @@ fn map_state_file_decode_error(error: StateFileDecodeError) -> BackendError {
 }
 
 impl StateFile {
-    #[cfg(any(test, feature = "test-utils"))]
-    fn fixture_observation_authority(
-        &self,
-    ) -> Result<ObservationStateAuthority, StateFileDecodeError> {
-        // Synthetic fixtures can mutate or construct their entire history.
-        #[derive(Serialize)]
-        struct ObservationFile<'a> {
-            version: u32,
-            serial: u64,
-            lineage: &'a str,
-            carina_version: &'a str,
-            exports_version: u32,
-            exports: &'a HashMap<String, PersistedExportValue>,
-            resources: &'a [ResourceState],
-        }
-        let document = ObservationFile {
-            version: Self::CURRENT_VERSION,
-            serial: self.serial,
-            lineage: &self.lineage,
-            carina_version: &self.carina_version,
-            exports_version: PublishedExports::CURRENT_VERSION,
-            exports: &self.exports,
-            resources: &self.resources,
-        };
-        let bytes = serde_json::to_vec(&document).map_err(StateFileDecodeError::json_at_root)?;
-        Ok(ObservationStateAuthority {
-            state: std::sync::Arc::new(carina_core::value::ObservationState::read_state_file(
-                &bytes,
-            )?),
-        })
-    }
-
     /// Crate-private validated parse seam. `StateFile` intentionally has no
     /// public `Deserialize` impl: every external parse must go through the
     /// version gate ([`load_state`] or [`load_state_bytes`]), so
@@ -928,6 +911,7 @@ impl StateFile {
         let (document, authority) =
             carina_core::value::ObservationState::read_state_file(content.as_bytes())?
                 .into_document_and_authority();
+        let loaded_rows = document.loaded_rows().clone();
         let resources = document
             .resources()
             .iter()
@@ -944,6 +928,7 @@ impl StateFile {
             loaded_observation: Some(ObservationStateAuthority {
                 state: std::sync::Arc::new(authority),
             }),
+            loaded_rows: Some(loaded_rows),
         })
     }
 
@@ -961,6 +946,7 @@ impl StateFile {
             exports: HashMap::new(),
             wire_order: None,
             loaded_observation: None,
+            loaded_rows: None,
         }
     }
 
@@ -971,6 +957,7 @@ impl StateFile {
             lineage,
             wire_order: None,
             loaded_observation: None,
+            loaded_rows: None,
             carina_version: env!("CARGO_PKG_VERSION").to_string(),
             resources: Vec::new(),
             exports: HashMap::new(),
@@ -1205,6 +1192,21 @@ impl StateFile {
                 && row.identity.as_str() == identity
                 && row.directives.provider_instance == id.provider_instance
         })
+    }
+
+    /// Borrow decode evidence only for a currently present row with the same
+    /// provider, resource type, identity, and provider instance.
+    pub fn loaded_row_id(&self, id: &ResourceId) -> Result<Option<&StateRowId>, StateRowNotLoaded> {
+        let Some(row) = self.find_resource_for_id(id) else {
+            return Ok(None);
+        };
+        self.loaded_rows
+            .as_ref()
+            .and_then(|rows| rows.get(id))
+            .map(Some)
+            .ok_or_else(|| StateRowNotLoaded {
+                id: Box::new(row.id()),
+            })
     }
 
     /// Select complete rows by the desired resources' full provider routes.
@@ -3763,9 +3765,12 @@ impl ObservationStateAuthority {
             Some(state) => match &state.loaded_observation {
                 Some(authority) => authority.clone(),
                 #[cfg(any(test, feature = "test-utils"))]
-                None => state
-                    .fixture_observation_authority()
-                    .map_err(map_state_file_decode_error)?,
+                None => {
+                    let content = serde_json::to_string(state)
+                        .map_err(StateFileDecodeError::json_at_root)
+                        .map_err(map_state_file_decode_error)?;
+                    return Self::from_backend_load(Some(load_state(&content)?));
+                }
                 #[cfg(not(any(test, feature = "test-utils")))]
                 None => {
                     return Err(BackendError::InvalidState(
@@ -3821,12 +3826,11 @@ impl ObservedStateFile {
     }
     #[cfg(any(test, feature = "test-utils"))]
     pub fn for_test(file: Option<StateFile>) -> Self {
-        let authority = file
-            .as_ref()
-            .map_or_else(
-                || StateFile::new().fixture_observation_authority(),
-                StateFile::fixture_observation_authority,
-            )
+        let file = file.map(|state| {
+            load_state(&serde_json::to_string(&state).expect("fixture state encodes"))
+                .expect("fixture state decodes")
+        });
+        let (file, authority) = ObservationStateAuthority::from_backend_load(file)
             .expect("fixture state has valid observation authority");
         Self { file, authority }
     }

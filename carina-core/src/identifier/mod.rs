@@ -3404,24 +3404,32 @@ pub struct AnonymousIdStateInfo {
 }
 
 impl AnonymousIdStateInfo {
-    /// Build one reconciliation row from persisted values and an optional
-    /// already-applied projection of that same row.
+    /// Build one reconciliation row from a decoded origin and its projection
+    /// through an already resolved move scope.
     ///
     /// The full typed ids keep the effective name, persisted origin, and
     /// provider route together. A projection across provider or resource type
     /// is rejected instead of allowing callers to assemble inconsistent
     /// identity fields. Schema-declared identity values retain both the observed real name
     /// and the historical authored name for compatibility row association.
+    ///
+    /// ```compile_fail,E0308
+    /// use carina_core::{effect::ResolvedMovePairs, identifier::AnonymousIdStateInfo, resource::{ResolvedResourceId, ExpandedValue}, schema::ValidatedResourceSchema};
+    /// fn forge(id: ResolvedResourceId, moves: &ResolvedMovePairs, schema: &ValidatedResourceSchema) {
+    ///     let attributes = std::collections::BTreeMap::<String, ExpandedValue>::new();
+    ///     let _ = AnonymousIdStateInfo::try_from_state_row(&id, moves, schema, &attributes, &Default::default());
+    /// }
+    /// ```
     pub fn try_from_state_row<P: crate::resource::StateValueLeaf>(
-        origin_id: ResolvedResourceId,
-        projected_id: Option<ResolvedResourceId>,
+        origin: &crate::state_document::StateRowId,
+        moves: &crate::effect::ResolvedMovePairs,
         schema: &ValidatedResourceSchema,
         attributes: &BTreeMap<String, Value<P>>,
         name_overrides: &HashMap<String, NameOverride>,
     ) -> Option<Self> {
         Self::try_from_comparable_values(
-            origin_id,
-            projected_id,
+            origin,
+            moves,
             StateCreateOnlyValues::from_state_attributes(schema, attributes),
             StateRowIdentityValues::from_state_row(schema, attributes, name_overrides),
         )
@@ -3432,25 +3440,33 @@ impl AnonymousIdStateInfo {
     /// Exact legacy-address migration can still use such a row when there is
     /// only one possible owner. It cannot participate in stable-value
     /// disambiguation or create-only reconciliation.
+    ///
+    /// ```compile_fail,E0308
+    /// use carina_core::{effect::ResolvedMovePairs, identifier::AnonymousIdStateInfo, resource::ResolvedResourceId};
+    /// fn forge(id: ResolvedResourceId, moves: &ResolvedMovePairs) {
+    ///     let _ = AnonymousIdStateInfo::try_without_comparable_attributes(&id, moves);
+    /// }
+    /// ```
     pub fn try_without_comparable_attributes(
-        origin_id: ResolvedResourceId,
-        projected_id: Option<ResolvedResourceId>,
+        origin: &crate::state_document::StateRowId,
+        moves: &crate::effect::ResolvedMovePairs,
     ) -> Option<Self> {
         Self::try_from_comparable_values(
-            origin_id,
-            projected_id,
+            origin,
+            moves,
             StateCreateOnlyValues::default(),
             StateRowIdentityValues::default(),
         )
     }
 
     fn try_from_comparable_values(
-        origin_id: ResolvedResourceId,
-        projected_id: Option<ResolvedResourceId>,
+        origin: &crate::state_document::StateRowId,
+        moves: &crate::effect::ResolvedMovePairs,
         create_only_values: StateCreateOnlyValues,
         identity_values: StateRowIdentityValues,
     ) -> Option<Self> {
-        let projected_id = projected_id.unwrap_or_else(|| origin_id.clone());
+        let origin_id = origin.id().clone();
+        let projected_id = moves.projected_id(origin).clone();
         if origin_id.provider() != projected_id.provider()
             || origin_id.resource_type() != projected_id.resource_type()
         {

@@ -1188,45 +1188,56 @@ pub struct ResolvedMove {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error(
-    "resolved move route {resolved_from} -> {resolved_to} does not match moved block {declared_from} -> {declared_to}"
-)]
-pub struct ResolvedMoveMismatch {
-    resolved_from: Box<ResolvedResourceId>,
-    resolved_to: Box<ResolvedResourceId>,
-    declared_from: Box<StateBlockAddress>,
-    declared_to: Box<StateBlockAddress>,
+pub enum ResolvedMoveMismatch {
+    #[error(
+        "resolved move route {resolved_from} -> {resolved_to} does not match moved block {declared_from} -> {declared_to}"
+    )]
+    Address {
+        resolved_from: Box<ResolvedResourceId>,
+        resolved_to: Box<ResolvedResourceId>,
+        declared_from: Box<StateBlockAddress>,
+        declared_to: Box<StateBlockAddress>,
+    },
+    #[error(
+        "moved block {from} (provider instance {from_instance}) -> {to} (provider instance {to_instance}) cannot move a resource between provider instances; use `removed` plus `import` instead",
+        from_instance = .from.provider_instance().unwrap_or("<default>"),
+        to_instance = .to.provider_instance().unwrap_or("<default>")
+    )]
+    ProviderInstance {
+        from: Box<ResolvedResourceId>,
+        to: Box<ResolvedResourceId>,
+    },
 }
 
 impl ResolvedMove {
-    /// Validate routed source and destination ids against one parsed `moved`
-    /// block, then mint the capability used by state-rebinding APIs.
-    ///
-    /// Provider-instance routing is deliberately inherited from the resolved
-    /// ids because the DSL addresses do not carry it. Provider, resource type,
-    /// and identity must agree with the block on both sides.
+    /// Validate a decoded source row against one parsed `moved` block and
+    /// derive its destination from the block with the source's provider instance.
     ///
     /// Only core address resolution may construct this capability:
     ///
     /// ```compile_fail,E0624
     /// use carina_core::{effect::{ResolvedMove, ResolvedMoveMismatch}, parser::MovedAddresses, resource::ResolvedResourceId};
-    /// fn forge(addresses: &MovedAddresses, from: ResolvedResourceId, to: ResolvedResourceId)
+    /// fn forge(addresses: &MovedAddresses, from: ResolvedResourceId)
     ///     -> Result<ResolvedMove, ResolvedMoveMismatch>
     /// {
-    ///     ResolvedMove::from_moved_block(addresses, from, to)
+    ///     ResolvedMove::from_moved_block(addresses, &from)
     /// }
     /// ```
     pub(crate) fn from_moved_block(
         addresses: &MovedAddresses,
-        from: ResolvedResourceId,
-        to: ResolvedResourceId,
+        source: &crate::state_document::StateRowId,
     ) -> Result<Self, ResolvedMoveMismatch> {
         let declared_from = addresses.from();
         let declared_to = addresses.to();
-        if !Self::matches_address(&from, &declared_from)
-            || !Self::matches_address(&to, &declared_to)
-        {
-            return Err(ResolvedMoveMismatch {
+        let from = source.id().clone();
+        let to = ResolvedResourceId::with_provider_identity(
+            declared_to.provider.clone(),
+            declared_to.resource_type.clone(),
+            declared_to.name.clone(),
+            from.provider_instance().map(str::to_owned),
+        );
+        if !Self::matches_address(&from, &declared_from) {
+            return Err(ResolvedMoveMismatch::Address {
                 resolved_from: Box::new(from),
                 resolved_to: Box::new(to),
                 declared_from: Box::new(declared_from),
@@ -1319,14 +1330,25 @@ pub struct ResolvedExplicitMove {
 }
 
 impl AddressedMoves {
-    /// Resolve every declared move, retaining destination membership beside
-    /// the addresses checked against the declaration.
-    pub fn resolve<E: From<ResolvedMoveMismatch>>(
+    /// Resolve moves from decoded state rows. Core derives the destination
+    /// address from each block and retains the source row's provider instance.
+    /// The complete desired-ID collection determines destination membership
+    /// and rejects declarations using another instance, including the default.
+    ///
+    /// Loose source IDs cannot authorize a move:
+    ///
+    /// ```compile_fail,E0308
+    /// use carina_core::{effect::{AddressedMoves, ResolvedMoveMismatch}, resource::ResolvedResourceId};
+    /// fn forge(id: ResolvedResourceId) {
+    ///     let _ = AddressedMoves::resolve(&[], &[], |_| Ok::<_, ResolvedMoveMismatch>(Some(&id)));
+    /// }
+    /// ```
+    pub fn resolve<'a, E: From<ResolvedMoveMismatch>>(
         blocks: &[StateBlock],
-        mut addresses: impl FnMut(
+        desired_ids: &[ResolvedResourceId],
+        mut source_row: impl FnMut(
             &MovedAddresses,
-        )
-            -> Result<Option<(ResolvedResourceId, ResolvedResourceId, bool)>, E>,
+        ) -> Result<Option<&'a crate::state_document::StateRowId>, E>,
     ) -> Result<Self, E> {
         let mut moves = Vec::new();
         for block in blocks {
@@ -1336,9 +1358,24 @@ impl AddressedMoves {
             else {
                 continue;
             };
-            if let Some((from, to, target_is_desired)) = addresses(declared)? {
+            if let Some(source) = source_row(declared)? {
+                let resolved_move = ResolvedMove::from_moved_block(declared, source)?;
+                let mut target_is_desired = false;
+                for desired in desired_ids
+                    .iter()
+                    .filter(|id| declared.to().matches_resource_id(id.as_inner()))
+                {
+                    if desired.provider_instance() != source.id().provider_instance() {
+                        return Err(ResolvedMoveMismatch::ProviderInstance {
+                            from: Box::new(source.id().clone()),
+                            to: Box::new(desired.clone()),
+                        }
+                        .into());
+                    }
+                    target_is_desired = true;
+                }
                 moves.push(ResolvedExplicitMove {
-                    resolved_move: ResolvedMove::from_moved_block(declared, from, to)?,
+                    resolved_move,
                     target_is_desired,
                 });
             }
@@ -1349,7 +1386,7 @@ impl AddressedMoves {
     /// State refresh resolves the declarations under an address-preserving
     /// policy: no declared move is applied to the persisted state.
     pub fn preserve_addresses(blocks: &[StateBlock]) -> Self {
-        Self::resolve(blocks, |_| Ok::<_, ResolvedMoveMismatch>(None))
+        Self::resolve(blocks, &[], |_| Ok::<_, ResolvedMoveMismatch>(None))
             .expect("address preservation cannot produce a mismatched move")
     }
 
@@ -1480,6 +1517,18 @@ impl ResolvedMovePairs {
 
     pub fn as_slice(&self) -> &[(ResolvedResourceId, ResolvedResourceId)] {
         &self.0
+    }
+
+    /// Resolve the projection of one decoded origin through this move scope.
+    pub fn projected_id<'a>(
+        &'a self,
+        origin: &'a crate::state_document::StateRowId,
+    ) -> &'a ResolvedResourceId {
+        self.0
+            .iter()
+            .rev()
+            .find(|(from, _)| from == origin.id())
+            .map_or(origin.id(), |(_, to)| to)
     }
 
     pub fn iter(&self) -> impl Iterator<Item = &(ResolvedResourceId, ResolvedResourceId)> {
@@ -3550,27 +3599,54 @@ mod tests {
     #[test]
     fn resolved_move_requires_routes_matching_the_moved_block() {
         let addresses = MovedAddresses::new("awscc", "s3.Bucket", "old", "new");
-        let from = ResolvedResourceId::with_provider_identity(
-            "awscc",
-            "s3.Bucket",
-            "old",
-            Some("source".to_string()),
+        let blocks = [StateBlock::Moved { addresses }];
+        let from = crate::state_document::StateRowId::for_test(
+            ResolvedResourceId::with_provider_identity(
+                "awscc",
+                "s3.Bucket",
+                "old",
+                Some("source".into()),
+            ),
         );
-        let to = ResolvedResourceId::with_provider_identity(
+        let desired = ResolvedResourceId::with_provider_identity(
             "awscc",
             "s3.Bucket",
             "new",
-            Some("destination".to_string()),
+            Some("destination".into()),
         );
+        let mismatch = AddressedMoves::resolve(&blocks, &[desired], |_| {
+            Ok::<_, ResolvedMoveMismatch>(Some(&from))
+        })
+        .err()
+        .expect("an explicit move cannot change provider instance");
+        assert!(matches!(
+            mismatch,
+            ResolvedMoveMismatch::ProviderInstance { .. }
+        ));
 
-        let validated = ResolvedMove::from_moved_block(&addresses, from.clone(), to)
-            .expect("routing instances may differ while the declared addresses agree");
-        assert_eq!(validated.from().provider_instance(), Some("source"));
-        assert_eq!(validated.to().provider_instance(), Some("destination"));
+        let desired = ResolvedResourceId::with_provider_identity(
+            "awscc",
+            "s3.Bucket",
+            "new",
+            Some("source".into()),
+        );
+        let validated = AddressedMoves::resolve(&blocks, &[desired], |_| {
+            Ok::<_, ResolvedMoveMismatch>(Some(&from))
+        })
+        .unwrap();
+        let movement = &validated.iter().next().unwrap().resolved_move;
+        assert_eq!(movement.from().provider_instance(), Some("source"));
+        assert_eq!(movement.to().provider_instance(), Some("source"));
 
-        let wrong_to =
-            ResolvedResourceId::with_provider_identity("awscc", "s3.Bucket", "another", None);
-        assert!(ResolvedMove::from_moved_block(&addresses, from, wrong_to).is_err());
+        let wrong_from = crate::state_document::StateRowId::for_test(
+            ResolvedResourceId::with_provider_identity("awscc", "s3.Bucket", "another", None),
+        );
+        assert!(matches!(
+            AddressedMoves::resolve(&blocks, &[], |_| {
+                Ok::<_, ResolvedMoveMismatch>(Some(&wrong_from))
+            }),
+            Err(ResolvedMoveMismatch::Address { .. })
+        ));
     }
 
     fn deferred_for_template() -> crate::parser::DeferredForExpression {

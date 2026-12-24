@@ -66,12 +66,25 @@ where
             None,
         )
     });
+    let mut moves = crate::effect::ResolvedMovePairs::from_addressed_moves(
+        crate::effect::AddressedMoves::preserve_addresses(&[]),
+    );
+    if let Some(projected_id) = projected_id {
+        moves
+            .compose_forward(ResolvedMove::for_test(
+                origin_id.clone(),
+                origin_id.clone(),
+                projected_id,
+            ))
+            .unwrap();
+    }
+    let origin = crate::state_document::StateRowId::for_test(origin_id);
     let state_info = registry
         .get(provider, resource_type, crate::schema::SchemaKind::Resource)
         .map(|schema| {
             AnonymousIdStateInfo::try_from_state_row(
-                origin_id.clone(),
-                projected_id.clone(),
+                &origin,
+                &moves,
                 schema.schema(),
                 &attributes,
                 &HashMap::new(),
@@ -82,7 +95,7 @@ where
                 attributes.is_empty(),
                 "state fixtures with comparable attributes require a resource schema"
             );
-            AnonymousIdStateInfo::try_without_comparable_attributes(origin_id, projected_id)
+            AnonymousIdStateInfo::try_without_comparable_attributes(&origin, &moves)
         });
     state_info.expect("state fixture projection keeps its provider and resource type")
 }
@@ -3400,8 +3413,10 @@ fn reconcile_unknown_override_origin_requires_move_until_real_name_matches() {
         None,
     );
     let state_entry = AnonymousIdStateInfo::try_from_state_row(
-        origin_id,
-        None,
+        &crate::state_document::StateRowId::for_test(origin_id),
+        &crate::effect::ResolvedMovePairs::from_addressed_moves(
+            crate::effect::AddressedMoves::preserve_addresses(&[]),
+        ),
         registry
             .get(
                 "mock",
@@ -3507,8 +3522,10 @@ fn reconcile_override_hidden_identity_row_with_comparable_mismatch_is_ignored() 
         None,
     );
     let state_entry = AnonymousIdStateInfo::try_from_state_row(
-        origin_id,
-        None,
+        &crate::state_document::StateRowId::for_test(origin_id),
+        &crate::effect::ResolvedMovePairs::from_addressed_moves(
+            crate::effect::AddressedMoves::preserve_addresses(&[]),
+        ),
         registry
             .get(
                 "mock",

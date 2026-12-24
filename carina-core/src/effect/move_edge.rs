@@ -6,9 +6,9 @@ use crate::resource::{LoopElementOrigin, ResolvedResourceId, ResourceId};
 /// A move emitted by address reconciliation or decoded from a saved plan.
 ///
 /// JSON deserialization deliberately remains a way to obtain an edge for saved plans.
-/// Otherwise it comes from [`super::ResolvedMove`]. [`super::AddressedMoves::resolve`] checks
-/// provider, type and identity against the `moved` block, but takes each side's provider
-/// instance from its caller because the block does not carry one.
+/// Otherwise it comes from [`super::ResolvedMove`]. For explicit moves,
+/// [`super::AddressedMoves::resolve`] checks a decoded source row against the
+/// block and derives its destination with that row's provider instance.
 ///
 /// Loose IDs cannot construct an edge directly:
 ///

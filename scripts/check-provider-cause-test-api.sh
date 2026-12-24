@@ -73,7 +73,7 @@ with tempfile.TemporaryDirectory(prefix="carina-provider-cause-api-") as tempora
     missing_methods = {
         name for error in errors for name in expected_methods if f"`{name}`" in error["message"]
     }
-    expected_fixtures = {("MoveEdge", "for_test"), ("ResolvedMove", "for_test"), ("MovedAddresses", "for_test")}
+    expected_fixtures = {("MoveEdge", "for_test"), ("ResolvedMove", "for_test"), ("MovedAddresses", "for_test"), ("StateRowId", "for_test")}
     missing_fixtures = {
         (type_name, method) for error in errors for type_name, method in expected_fixtures
         if f"`{type_name}`" in error["message"] and f"`{method}`" in error["message"]

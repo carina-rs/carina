@@ -4,6 +4,72 @@ use carina_core::explicit::{ExplicitFields, PendingRemovals};
 use carina_core::test_utils::prepared_write;
 mod create_writeback_fixtures;
 mod provider_text_secret_redaction;
+
+#[test]
+fn state_load_row_tokens_follow_canonical_addresses_and_complete_ids() {
+    let mut row = ResourceState::new("test.resource", "items[\"first\"]", "mock")
+        .with_provider_instance_for_test(Some("west".into()));
+    row.binding = Some(serde_json::from_value(serde_json::json!("items[\"first\"]")).unwrap());
+    let mut fixture = StateFile::new();
+    fixture.upsert_resource(row).unwrap();
+    let mut loaded = load_state(&serde_json::to_string(&fixture).unwrap()).unwrap();
+    let id = ResolvedResourceId::with_provider_identity(
+        "mock",
+        "test.resource",
+        "items.first",
+        Some("west".into()),
+    );
+    assert_eq!(
+        loaded.loaded_row_id(id.as_inner()).unwrap().unwrap().id(),
+        &id
+    );
+    assert_eq!(loaded.resources()[0].id(), id);
+    let unrouted =
+        ResolvedResourceId::with_provider_identity("mock", "test.resource", "items.first", None);
+    assert!(loaded.loaded_row_id(unrouted.as_inner()).unwrap().is_none());
+    loaded.remove_resource("mock", "test.resource", "items.first");
+    assert!(loaded.loaded_row_id(id.as_inner()).unwrap().is_none());
+    loaded
+        .upsert_resource(ResourceState::new("test.resource", "items.first", "mock"))
+        .unwrap();
+    let error = loaded.loaded_row_id(unrouted.as_inner()).unwrap_err();
+    assert_eq!(error.id(), &unrouted);
+}
+
+#[test]
+fn state_load_row_tokens_do_not_change_serialized_json() {
+    let mut fixture = StateFile::new();
+    fixture
+        .upsert_resource(
+            ResourceState::try_applied("test.resource", "old", "mock", "provider-id")
+                .unwrap()
+                .with_provider_instance_for_test(Some("west".into())),
+        )
+        .unwrap();
+    let json = serde_json::to_string(&fixture).unwrap();
+    let loaded = load_state(&json).unwrap();
+    assert!(
+        loaded
+            .loaded_row_id(fixture.resources()[0].id().as_inner())
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(serde_json::to_string(&loaded).unwrap(), json);
+}
+
+#[test]
+fn state_load_row_tokens_reject_in_memory_and_single_row_decoding() {
+    let mut state = StateFile::new();
+    let row: ResourceState = serde_json::from_value(
+        serde_json::to_value(ResourceState::new("test.resource", "old", "mock")).unwrap(),
+    )
+    .unwrap();
+    let id = row.id();
+    state.upsert_resource(row).unwrap();
+    let error = state.loaded_row_id(id.as_inner()).unwrap_err();
+    assert_eq!(error.id(), &id);
+    assert!(error.to_string().contains("not read from a state document"));
+}
 fn wait_dependency_document(version: u32) -> serde_json::Value {
     let address = serde_json::json!({
         "provider": "mock", "resource_type": "test.resource", "identity": "v"

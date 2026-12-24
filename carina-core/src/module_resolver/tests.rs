@@ -2418,13 +2418,17 @@ fn nested_unbound_module_loop_migrates_composed_legacy_address() {
 
     let claims = crate::identifier::StateBlockClaims::empty();
     let state_entry = crate::identifier::AnonymousIdStateInfo::try_from_state_row(
-        crate::resource::ResolvedResourceId::with_provider_identity(
-            "mock",
-            "test.resource",
-            ResourceIdentity::new("_for0[0]._for0[0]"),
-            None,
+        &crate::state_document::StateRowId::for_test(
+            crate::resource::ResolvedResourceId::with_provider_identity(
+                "mock",
+                "test.resource",
+                ResourceIdentity::new("_for0[0]._for0[0]"),
+                None,
+            ),
         ),
-        None,
+        &crate::effect::ResolvedMovePairs::from_addressed_moves(
+            crate::effect::AddressedMoves::preserve_addresses(&[]),
+        ),
         registry
             .get("mock", "test.resource", crate::schema::SchemaKind::Resource)
             .expect("state fixture schema")
