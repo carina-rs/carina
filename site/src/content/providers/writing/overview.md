@@ -3,7 +3,7 @@ title: "Writing a Provider"
 description: "What a Carina provider is: a WebAssembly component that receives typed create, read, update and delete requests from the host over a versioned WIT interface."
 ---
 
-A provider teaches Carina how to manage one kind of infrastructure. The official providers, `carina-rs/aws` and `carina-rs/awscc`, cover AWS. Anyone can write another one with the same SDK they use.
+A provider teaches Carina how to manage one kind of infrastructure. The official providers include `carina-rs/aws` and `carina-rs/awscc` for AWS, and `carina-rs/github` for GitHub. Anyone can write another one with the same SDK they use.
 
 This section covers writing a provider, building it, and using it from a local file or a GitHub repository. Publishing to the provider registry is not open to third parties yet; see [Publishing](/providers/writing/publishing/).
 
