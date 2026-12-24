@@ -1430,10 +1430,9 @@ fn context_detection_type_position_in_attributes() {
 }
 
 #[test]
-fn enum_completion_derives_namespace_from_resource_type() {
-    // When a Enum has name but no namespace (WASM provider case),
-    // completions derive the namespace from the resource type and emit
-    // fully-qualified identifiers.
+fn enum_completion_uses_bare_enum_identity() {
+    // A resource namespace is not part of this enum's identity. Offer the
+    // TypeName.value form that the enum resolver actually accepts.
     let provider = test_provider_with_nameless_enum();
     let doc = create_document(
         r#"awscc.s3.Bucket {
@@ -1450,12 +1449,12 @@ versioning_status =
     let labels: Vec<&str> = completions.iter().map(|c| c.label.as_str()).collect();
 
     assert!(
-        labels.contains(&"awscc.s3.Bucket.VersioningStatus.Enabled"),
+        labels.contains(&"VersioningStatus.Enabled"),
         "expected fully-qualified enum identifier; got: {:?}",
         labels
     );
     assert!(
-        labels.contains(&"awscc.s3.Bucket.VersioningStatus.Suspended"),
+        labels.contains(&"VersioningStatus.Suspended"),
         "expected all enum variants in fully-qualified form; got: {:?}",
         labels
     );
@@ -1474,9 +1473,8 @@ versioning_status =
 }
 
 #[test]
-fn enum_completion_in_struct_derives_namespace() {
-    // Enum inside a struct field also resolves via the resource type
-    // and emits the fully-qualified form.
+fn enum_completion_in_struct_uses_bare_enum_identity() {
+    // Nested fields use the same declared enum identity as top-level fields.
     let provider = test_provider_with_nameless_enum();
     let doc = create_document(
         r#"awscc.s3.Bucket {
@@ -1494,7 +1492,7 @@ versioning_configuration {
 
     let labels: Vec<&str> = completions.iter().map(|c| c.label.as_str()).collect();
     assert!(
-        labels.contains(&"awscc.s3.Bucket.VersioningStatus.Enabled"),
+        labels.contains(&"VersioningStatus.Enabled"),
         "expected fully-qualified enum identifier inside struct; got: {:?}",
         labels
     );
@@ -1696,12 +1694,12 @@ for item in items {
     let labels: Vec<&str> = completions.iter().map(|c| c.label.as_str()).collect();
 
     assert!(
-        labels.contains(&"awscc.s3.Bucket.VersioningStatus.Enabled"),
+        labels.contains(&"VersioningStatus.Enabled"),
         "Enum 'Enabled' must still be offered (fully-qualified) inside a for body. Got: {:?}",
         labels
     );
     assert!(
-        labels.contains(&"awscc.s3.Bucket.VersioningStatus.Suspended"),
+        labels.contains(&"VersioningStatus.Suspended"),
         "Enum 'Suspended' must still be offered (fully-qualified) inside a for body. Got: {:?}",
         labels
     );
@@ -1762,7 +1760,7 @@ fn enum_completion_inside_nested_for_loop_body() {
     let labels: Vec<&str> = completions.iter().map(|c| c.label.as_str()).collect();
 
     assert!(
-        labels.contains(&"awscc.s3.Bucket.VersioningStatus.Enabled"),
+        labels.contains(&"VersioningStatus.Enabled"),
         "Enum candidate (fully-qualified) must reach nested for body. Got: {:?}",
         labels
     );

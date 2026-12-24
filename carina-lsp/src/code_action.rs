@@ -247,7 +247,7 @@ mod tests {
         is_alias: bool,
     ) -> ExpectedEnumVariant {
         let namespace = provider.map(|provider| format!("{provider}.s3.Bucket"));
-        ExpectedEnumVariant::from_namespaced(
+        ExpectedEnumVariant::from_namespaced_for_test(
             namespace.as_deref(),
             "VersioningStatus",
             value,
@@ -279,7 +279,7 @@ mod tests {
     #[test]
     fn provider_text_enum_quick_fix_preserves_raw_edit_and_sanitizes_title() {
         for raw in ["value\x1b[2J".to_string(), "a".repeat(9000)] {
-            let variant = ExpectedEnumVariant::from_namespaced(None, "Mode", &raw, false);
+            let variant = ExpectedEnumVariant::from_namespaced_for_test(None, "Mode", &raw, false);
             let diagnostic = diag_with_payload(EnumDiagnosticData::new(
                 EnumDiagnosticKind::BareInvalid,
                 vec![variant],
@@ -412,7 +412,7 @@ mod tests {
     fn non_namespaced_variant_renders_bare_value() {
         let payload = EnumDiagnosticData::new(
             EnumDiagnosticKind::BareInvalid,
-            vec![ExpectedEnumVariant::from_namespaced(
+            vec![ExpectedEnumVariant::from_namespaced_for_test(
                 None, "Mode", "fast", false,
             )],
         );

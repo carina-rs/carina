@@ -11,6 +11,74 @@ use crate::schema::{
 };
 use crate::utils::{NamespacedId, extract_enum_value_with_values, validate_enum_namespace};
 
+/// A closed enum's DSL spelling, constructed only by
+/// [`EnumValueResolver::spelling_for`] after checking its full reference.
+/// Serde deserialization is retained to round-trip our own LSP diagnostic data.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(transparent)]
+pub struct DslSpelling(String);
+
+impl DslSpelling {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    #[cfg(any(test, feature = "test-utils"))]
+    pub(crate) fn new_for_test(value: &str) -> Self {
+        Self(value.to_owned())
+    }
+}
+
+impl fmt::Display for DslSpelling {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        DiagnosticText::new(&self.0).fmt(f)
+    }
+}
+
+impl PartialEq<str> for DslSpelling {
+    fn eq(&self, other: &str) -> bool {
+        self.0 == other
+    }
+}
+
+impl PartialEq<&str> for DslSpelling {
+    fn eq(&self, other: &&str) -> bool {
+        self.0 == *other
+    }
+}
+
+impl PartialEq<String> for DslSpelling {
+    fn eq(&self, other: &String) -> bool {
+        self.0 == *other
+    }
+}
+
+impl PartialEq<DslSpelling> for str {
+    fn eq(&self, other: &DslSpelling) -> bool {
+        self == other.0
+    }
+}
+
+impl PartialEq<DslSpelling> for &str {
+    fn eq(&self, other: &DslSpelling) -> bool {
+        *self == other.0
+    }
+}
+
+impl PartialEq<DslSpelling> for String {
+    fn eq(&self, other: &DslSpelling) -> bool {
+        *self == other.0
+    }
+}
+
+/// The preferred spelling of a closed enum's API value, verified against both
+/// the parser grammar and the enum's existing acceptance path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EnumSpelling {
+    Writable(DslSpelling),
+    Unwritable,
+}
+
 /// Parser-surface enum identifier text plus schema-free syntax classification.
 #[derive(Clone, Eq)]
 pub struct RawEnumIdentifier {
@@ -326,10 +394,65 @@ impl<'a, R: PatternForm> EnumValueResolver<'a, R> {
 }
 
 impl EnumValueResolver<'_, Compiled> {
+    /// Produce the sole preferred DSL spelling for a declared API value.
+    /// Aliases take precedence over transforms; only values with neither use
+    /// the legacy hyphen-to-underscore fallback. A spelling is writable only
+    /// when its full reference parses and resolves to the exact same API value.
+    pub fn spelling_for(&self, api_value: &str) -> EnumSpelling {
+        let Ok((identity, Some(values), aliases, _, dsl_map)) = self.parts() else {
+            return EnumSpelling::Unwritable;
+        };
+        if !values.iter().any(|value| value == api_value) {
+            return EnumSpelling::Unwritable;
+        }
+        let candidate = aliases
+            .iter()
+            .find_map(|(api, dsl)| (api == api_value).then(|| dsl.clone()))
+            .unwrap_or_else(|| match dsl_map.transform() {
+                Some(transform) => transform.apply(api_value).into_owned(),
+                None => api_value.replace('-', "_"),
+            });
+        let full = format!("{identity}.{candidate}");
+        if !crate::parser::is_namespaced_enum_identifier(&full) {
+            return EnumSpelling::Unwritable;
+        }
+        let raw = RawEnumIdentifier::parse(full);
+        // The expression parser uses NamespacedId too: an unclassified form
+        // becomes a reference, even if its fields are lexically writable.
+        if matches!(raw.parsed(), RawEnumIdentifierParts::Unclassified) {
+            return EnumSpelling::Unwritable;
+        }
+        // Use the same acceptance path as resolve_raw, suppressing diagnostic
+        // suggestions so a rejected candidate cannot recursively suggest itself.
+        match self.resolve_raw_without_suggestions(&raw) {
+            Ok(resolved) if resolved.api_value() == api_value => {
+                EnumSpelling::Writable(DslSpelling(candidate))
+            }
+            _ => EnumSpelling::Unwritable,
+        }
+    }
+
+    pub(crate) fn expected_variants(&self) -> Vec<ExpectedEnumVariant> {
+        let Ok((identity, Some(values), ..)) = self.parts() else {
+            return Vec::new();
+        };
+        let mut seen = std::collections::HashSet::new();
+        values
+            .iter()
+            .filter_map(|api_value| {
+                let EnumSpelling::Writable(spelling) = self.spelling_for(api_value) else {
+                    return None;
+                };
+                seen.insert(spelling.as_str().to_owned())
+                    .then(|| ExpectedEnumVariant::from_identity(identity, spelling, false))
+            })
+            .collect()
+    }
+
     pub(crate) fn closed_member(&self, raw: &RawEnumIdentifier) -> Option<ClosedEnumMember> {
         let (_, values, ..) = self.parts().ok()?;
         values?;
-        let (canonical, qualified) = self.resolve_member(raw).ok()?;
+        let (canonical, qualified) = self.resolve_member(raw)?;
         Some(ClosedEnumMember {
             name: raw.as_str().to_string(),
             canonical,
@@ -338,6 +461,14 @@ impl EnumValueResolver<'_, Compiled> {
     }
 
     pub fn resolve_raw(&self, raw: &RawEnumIdentifier) -> Result<CanonicalEnumValue, TypeError> {
+        self.resolve_raw_without_suggestions(raw)
+            .map_err(|error| self.with_expected_variants(error))
+    }
+
+    fn resolve_raw_without_suggestions(
+        &self,
+        raw: &RawEnumIdentifier,
+    ) -> Result<CanonicalEnumValue, TypeError> {
         self.resolve_text(raw.as_str(), EnumInputPhase::RawDsl)
     }
 
@@ -350,10 +481,10 @@ impl EnumValueResolver<'_, Compiled> {
     fn resolve_member(
         &self,
         raw: &RawEnumIdentifier,
-    ) -> Result<(CanonicalEnumValue, ExpectedEnumVariant), TypeError> {
+    ) -> Option<(CanonicalEnumValue, ExpectedEnumVariant)> {
         let canonical = match self.resolve_raw(raw) {
             Ok(canonical) => canonical,
-            Err(dsl_error) if matches!(raw.parsed(), RawEnumIdentifierParts::Bare { .. }) => {
+            Err(_) if matches!(raw.parsed(), RawEnumIdentifierParts::Bare { .. }) => {
                 // Binding-shadow detection is intentionally broader than
                 // normal DSL value acceptance: a lexical binding can collide
                 // with either the preferred DSL alias (`vpc`) or the
@@ -361,19 +492,27 @@ impl EnumValueResolver<'_, Compiled> {
                 // still rejected as an ordinary authored enum value, but it
                 // must be recognized here so the diagnostic can offer the
                 // TypeIdentity-derived accepted spelling.
-                self.resolve_state_text(raw.as_str())
-                    .map_err(|_| dsl_error)?
+                self.resolve_state_text(raw.as_str()).ok()?
             }
-            Err(error) => return Err(error),
+            Err(_) => return None,
         };
-        let (identity, _values, _aliases, _validate, dsl_map) = self.parts()?;
-        let dsl_value = dsl_map.dsl_for(canonical.api_value());
-        let qualified = ExpectedEnumVariant::from_identity(identity, dsl_value.into_owned(), false);
-        Ok((canonical, qualified))
+        let EnumSpelling::Writable(spelling) = self.spelling_for(canonical.api_value()) else {
+            return None;
+        };
+        let qualified = ExpectedEnumVariant::from_identity(canonical.identity(), spelling, false);
+        Some((canonical, qualified))
     }
 
     pub fn resolve_state_text(&self, text: &str) -> Result<CanonicalEnumValue, TypeError> {
         self.resolve_text(text, EnumInputPhase::StateText)
+            .map_err(|error| self.with_expected_variants(error))
+    }
+
+    fn with_expected_variants(&self, mut error: TypeError) -> TypeError {
+        if let TypeError::InvalidEnumVariant { expected, .. } = &mut error {
+            *expected = self.expected_variants();
+        }
+        error
     }
 
     fn resolve_text(
@@ -415,14 +554,7 @@ impl EnumValueResolver<'_, Compiled> {
         }
 
         if phase == EnumInputPhase::RawDsl && api_spelling_rejected_in_dsl(&variant, dsl_aliases) {
-            return Err(invalid_enum_variant(
-                text,
-                identity,
-                values,
-                dsl_aliases,
-                dsl_map,
-                phase,
-            ));
+            return Err(invalid_enum_variant(text, identity, phase));
         }
 
         let api_value = match phase {
@@ -470,14 +602,7 @@ impl EnumValueResolver<'_, Compiled> {
                 api_value,
             ))
         } else {
-            Err(invalid_enum_variant(
-                text,
-                identity,
-                values,
-                dsl_aliases,
-                dsl_map,
-                phase,
-            ))
+            Err(invalid_enum_variant(text, identity, phase))
         }
     }
 }
@@ -572,14 +697,7 @@ fn api_spelling_rejected_in_dsl(variant: &str, dsl_aliases: &[(String, String)])
         .any(|(api, dsl)| api != dsl && variant == api)
 }
 
-fn invalid_enum_variant(
-    value: &str,
-    identity: &TypeIdentity,
-    values: Option<&[String]>,
-    dsl_aliases: &[(String, String)],
-    dsl_map: DslMap<'_>,
-    phase: EnumInputPhase,
-) -> TypeError {
+fn invalid_enum_variant(value: &str, identity: &TypeIdentity, phase: EnumInputPhase) -> TypeError {
     TypeError::InvalidEnumVariant {
         value: value.to_string().into(),
         value_kind: match phase {
@@ -588,44 +706,8 @@ fn invalid_enum_variant(
         },
         attribute: None,
         type_name: Some(identity.kind.clone()),
-        expected: expected_variants(identity, values.unwrap_or_default(), dsl_aliases, dsl_map),
+        expected: Vec::new(),
     }
-}
-
-fn expected_variants(
-    identity: &TypeIdentity,
-    values: &[String],
-    dsl_aliases: &[(String, String)],
-    dsl_map: DslMap<'_>,
-) -> Vec<ExpectedEnumVariant> {
-    let namespace = identity.dotted_prefix();
-    let namespace = namespace.as_deref();
-    let mut expected = Vec::new();
-    let mut seen = std::collections::HashSet::new();
-    let mut canonical_dsl_values = std::collections::HashSet::new();
-    for value in values {
-        let dsl_value = dsl_map.dsl_for(value).into_owned();
-        canonical_dsl_values.insert(dsl_value.clone());
-        if seen.insert(dsl_value.clone()) {
-            expected.push(ExpectedEnumVariant::from_namespaced(
-                namespace,
-                &identity.kind,
-                &dsl_value,
-                false,
-            ));
-        }
-    }
-    for (_api, dsl_value) in dsl_aliases {
-        if !canonical_dsl_values.contains(dsl_value) && seen.insert(dsl_value.clone()) {
-            expected.push(ExpectedEnumVariant::from_namespaced(
-                namespace,
-                &identity.kind,
-                dsl_value,
-                true,
-            ));
-        }
-    }
-    expected
 }
 
 #[cfg(test)]
@@ -1070,6 +1152,190 @@ mod tests {
                 "us-east-1"
             )
         );
+    }
+
+    fn assert_spelling(attr: &AttributeType, api: &str, expected: Option<&str>) {
+        let resolver = EnumValueResolver::new(attr);
+        match (resolver.spelling_for(api), expected) {
+            (EnumSpelling::Writable(spelling), Some(expected)) => {
+                assert_eq!(spelling.as_str(), expected);
+                let full = format!("{}.{spelling}", resolver.enum_identity().unwrap());
+                assert_eq!(
+                    resolver
+                        .resolve_raw(&RawEnumIdentifier::parse(full))
+                        .unwrap()
+                        .api_value(),
+                    api,
+                );
+            }
+            (EnumSpelling::Unwritable, None) => {}
+            (actual, expected) => panic!("{api:?}: expected {expected:?}, got {actual:?}"),
+        }
+    }
+
+    #[test]
+    fn closed_enum_spelling_normalizes_unaliased_hyphens() {
+        let attr = AttributeType::enum_(
+            TypeIdentity::from_dotted("sakura.security.EvaluationRule.EvaluationRuleId"),
+            Some(vec![
+                "server-no-public-ip".into(),
+                "disk-encryption-enabled".into(),
+            ]),
+            vec![],
+            None,
+            None,
+        );
+        assert_spelling(&attr, "server-no-public-ip", Some("server_no_public_ip"));
+        assert_spelling(
+            &attr,
+            "disk-encryption-enabled",
+            Some("disk_encryption_enabled"),
+        );
+    }
+
+    #[test]
+    fn closed_enum_spelling_prioritizes_alias_then_transform() {
+        let attr = |aliases, transform| {
+            AttributeType::enum_(
+                TypeIdentity::from_dotted("aws.ec2.VpnGateway.Type"),
+                Some(vec!["ipsec.1".into(), "server-no-public-ip".into()]),
+                aliases,
+                None,
+                transform,
+            )
+        };
+        let aliased = attr(vec![("ipsec.1".into(), "ipsec_1".into())], None);
+        assert_spelling(&aliased, "ipsec.1", Some("ipsec_1"));
+        // An unrelated alias must not disable the no-transform fallback.
+        assert_spelling(&aliased, "server-no-public-ip", Some("server_no_public_ip"));
+        let transformed = attr(
+            vec![("ipsec.1".into(), "ipsec_1".into())],
+            Some(DslTransform::HyphenToUnderscore),
+        );
+        assert_spelling(&transformed, "ipsec.1", Some("ipsec_1"));
+        assert_spelling(
+            &transformed,
+            "server-no-public-ip",
+            Some("server_no_public_ip"),
+        );
+        let invalid_alias = attr(
+            vec![("server-no-public-ip".into(), "a b".into())],
+            Some(DslTransform::HyphenToUnderscore),
+        );
+        assert_spelling(&invalid_alias, "server-no-public-ip", None);
+        let identity_transform = attr(vec![], Some(DslTransform::Identity));
+        assert_spelling(&identity_transform, "server-no-public-ip", None);
+    }
+
+    #[test]
+    fn closed_enum_spelling_checks_the_reference_field_grammar() {
+        let attr = AttributeType::enum_(
+            TypeIdentity::from_dotted("aws.iam.PolicyDocument.Version"),
+            Some(
+                [
+                    "2012-10-17",
+                    "1a",
+                    "ipsec.1",
+                    "safe",
+                    "_hidden",
+                    "a b",
+                    "text/plain",
+                    "a..b",
+                    "-1",
+                ]
+                .map(String::from)
+                .to_vec(),
+            ),
+            vec![],
+            None,
+            None,
+        );
+        for (api, spelling) in [
+            ("2012-10-17", Some("2012_10_17")),
+            ("1a", Some("1a")),
+            ("ipsec.1", Some("ipsec.1")),
+            ("safe", Some("safe")),
+            ("_hidden", None),
+            ("a b", None),
+            ("text/plain", None),
+            ("a..b", None),
+            ("-1", None),
+        ] {
+            assert_spelling(&attr, api, spelling);
+        }
+        let bad_identity = AttributeType::enum_(
+            TypeIdentity::from_dotted("test.bad-name.Mode"),
+            Some(vec!["safe".into()]),
+            vec![],
+            None,
+            None,
+        );
+        assert_spelling(&bad_identity, "safe", None);
+        let reference_namespace = AttributeType::enum_(
+            TypeIdentity::from_dotted("sakura.security_control.EvaluationRule.EvaluationRuleId"),
+            Some(vec!["server-no-public-ip".into()]),
+            vec![],
+            None,
+            None,
+        );
+        assert_spelling(&reference_namespace, "server-no-public-ip", None);
+    }
+
+    #[test]
+    fn closed_enum_spelling_rejects_alias_and_transform_collisions() {
+        let aliases = AttributeType::enum_(
+            TypeIdentity::from_dotted("test.Mode"),
+            Some(vec!["first".into(), "second".into()]),
+            vec![
+                ("first".into(), "shared".into()),
+                ("second".into(), "shared".into()),
+            ],
+            None,
+            None,
+        );
+        assert_spelling(&aliases, "first", Some("shared"));
+        assert_spelling(&aliases, "second", None);
+        let transform = AttributeType::enum_(
+            TypeIdentity::from_dotted("test.Mode"),
+            Some(vec!["a-b".into(), "a_b".into()]),
+            vec![],
+            None,
+            Some(DslTransform::HyphenToUnderscore),
+        );
+        assert_spelling(&transform, "a-b", Some("a_b"));
+        assert_spelling(&transform, "a_b", None);
+        let lossy = AttributeType::enum_(
+            TypeIdentity::from_dotted("test.Mode"),
+            Some(vec!["workerSuffix".into(), "sibling".into()]),
+            vec![],
+            None,
+            Some(DslTransform::StripSuffix("Suffix".into())),
+        );
+        assert_spelling(&lossy, "workerSuffix", None);
+        assert_spelling(&lossy, "sibling", Some("sibling"));
+    }
+
+    #[test]
+    fn closed_enum_spelling_requires_the_same_declared_api_value() {
+        let attr = AttributeType::enum_(
+            TypeIdentity::from_dotted("aws.s3.Bucket.VersioningStatus"),
+            Some(vec!["Enabled".into(), "enabled".into()]),
+            vec![("Enabled".into(), "enabled".into())],
+            None,
+            None,
+        );
+        assert_spelling(&attr, "Enabled", Some("enabled"));
+        assert_spelling(&attr, "enabled", None);
+        assert_spelling(&attr, "ENABLED", None);
+        assert_spelling(&attr, "missing", None);
+        let open = AttributeType::enum_(
+            TypeIdentity::from_dotted("aws.Region"),
+            None,
+            vec![],
+            None,
+            Some(DslTransform::HyphenToUnderscore),
+        );
+        assert_spelling(&open, "us-east-1", None);
     }
 
     #[test]

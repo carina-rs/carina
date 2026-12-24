@@ -96,6 +96,15 @@ pub(crate) fn is_wait_enum_identifier(source: &str) -> bool {
     names.join(".") == source
 }
 
+/// Check a complete qualified enum reference using the runtime grammar,
+/// including digit-led numeric tails in `reference_field`.
+pub(crate) fn is_namespaced_enum_identifier(source: &str) -> bool {
+    CarinaParser::parse(Rule::namespaced_id, source)
+        .ok()
+        .and_then(|mut pairs| pairs.next())
+        .is_some_and(|pair| pair.as_span().start() == 0 && pair.as_span().end() == source.len())
+}
+
 /// An identifier or binding name whose spelling is guaranteed by the parser grammar.
 ///
 /// Construction is limited to grammar-produced identifiers/binding names and the

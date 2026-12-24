@@ -105,7 +105,7 @@ fn enum_ignored_validation_tail_keeps_typed_source_and_retryability() {
         user_typed: "literal".into(),
         attribute: Some("reference".into()),
         type_name: "Reference".into(),
-        expected: vec![ExpectedEnumVariant::from_namespaced(
+        expected: vec![ExpectedEnumVariant::from_namespaced_for_test(
             None,
             "Reference",
             "VALUE",
@@ -5333,7 +5333,7 @@ fn string_literal_expected_enum_candidates_use_dsl_spelling_for_enum_aliases() {
 }
 
 #[test]
-fn enum_candidates_preserve_genuine_extra_aliases() {
+fn enum_candidates_omit_aliases_for_undeclared_api_values() {
     let t = AttributeType::enum_(
         crate::schema::enum_identity("Mode", Some("test.service.Resource")),
         Some(vec!["ALL".to_string()]),
@@ -5354,15 +5354,10 @@ fn enum_candidates_preserve_genuine_extra_aliases() {
     };
 
     let rendered: Vec<String> = expected.iter().map(ToString::to_string).collect();
-    assert_eq!(
-        rendered,
-        vec![
-            "test.service.Resource.Mode.all",
-            "test.service.Resource.Mode.legacy_all",
-        ]
-    );
+    assert_eq!(rendered, vec!["test.service.Resource.Mode.all"]);
     assert!(!expected[0].is_alias);
-    assert!(expected[1].is_alias);
+    // LEGACY_ALL is absent from the closed value set. Its alias cannot
+    // resolve to a declared API value, so it must not be advertised.
 }
 
 #[test]
@@ -5667,7 +5662,7 @@ fn string_literal_expected_enum_formats_shape_message() {
         user_typed: "aaa".into(),
         attribute: Some("target_type".to_string()),
         type_name: "TargetType".to_string(),
-        expected: vec![ExpectedEnumVariant::from_namespaced(
+        expected: vec![ExpectedEnumVariant::from_namespaced_for_test(
             Some("awscc.sso.Assignment"),
             "TargetType",
             "AWS_ACCOUNT",
@@ -5704,7 +5699,7 @@ fn into_string_literal_diagnostic_reshapes_invalid_enum_variant() {
         value_kind: InvalidEnumValueKind::String,
         attribute: Some("target_type".to_string()),
         type_name: Some("TargetType".to_string()),
-        expected: vec![ExpectedEnumVariant::from_namespaced(
+        expected: vec![ExpectedEnumVariant::from_namespaced_for_test(
             Some("awscc.sso.Assignment"),
             "TargetType",
             "AWS_ACCOUNT",
@@ -7600,7 +7595,7 @@ fn secret_structured_string_enum_error_is_masked_without_literal_quotes() {
                     value_kind: InvalidEnumValueKind::String,
                     attribute: None,
                     type_name: Some("Mode".to_string()),
-                    expected: vec![ExpectedEnumVariant::from_namespaced(
+                    expected: vec![ExpectedEnumVariant::from_namespaced_for_test(
                         None, "Mode", "allowed", false,
                     )],
                 })
@@ -13771,7 +13766,7 @@ mod validate_collect_tests {
 fn expected_enum_variant_display_namespaced_matches_legacy_format() {
     // The Display impl must reproduce the pre-#2220 rendered string
     // byte-for-byte so existing CLI / LSP messages stay stable.
-    let v = ExpectedEnumVariant::from_namespaced(
+    let v = ExpectedEnumVariant::from_namespaced_for_test(
         Some("awscc.sso.Assignment"),
         "TargetType",
         "AWS_ACCOUNT",
@@ -13785,14 +13780,14 @@ fn expected_enum_variant_display_bare_when_no_provider() {
     // Non-namespaced enums (`provider = None`) must render only the
     // bare value — matching how the legacy formatter pushed `v.to_string()`
     // when `namespace` was `None`.
-    let v = ExpectedEnumVariant::from_namespaced(None, "Mode", "fast", false);
+    let v = ExpectedEnumVariant::from_namespaced_for_test(None, "Mode", "fast", false);
     assert_eq!(v.to_string(), "fast");
 }
 
 #[test]
 fn expected_enum_variant_construction_splits_namespace() {
     // Namespace head becomes `provider`, the rest become `segments`.
-    let v = ExpectedEnumVariant::from_namespaced(
+    let v = ExpectedEnumVariant::from_namespaced_for_test(
         Some("aws.s3.Bucket"),
         "VersioningStatus",
         "Enabled",
@@ -13937,7 +13932,7 @@ fn expected_enum_variant_serde_round_trip() {
     // `textDocument/codeAction` requests. Lock the serde shape so a
     // refactor that renames a field cannot silently break the LSP
     // payload contract. See #2309.
-    let original = ExpectedEnumVariant::from_namespaced(
+    let original = ExpectedEnumVariant::from_namespaced_for_test(
         Some("awscc.sso.Assignment"),
         "TargetType",
         "AWS_ACCOUNT",
@@ -15200,7 +15195,7 @@ fn quoted_non_enum_validator_error_is_not_reshaped_as_an_enum_attribute() {
         value_kind: InvalidEnumValueKind::String,
         attribute: None,
         type_name: Some("ValidatorEnum".to_string()),
-        expected: vec![ExpectedEnumVariant::from_namespaced(
+        expected: vec![ExpectedEnumVariant::from_namespaced_for_test(
             None,
             "ValidatorEnum",
             "valid",
@@ -15242,7 +15237,7 @@ fn quoted_union_string_validator_error_is_not_reshaped_as_an_enum_arm() {
         value_kind: InvalidEnumValueKind::String,
         attribute: None,
         type_name: Some("ValidatorEnum".to_string()),
-        expected: vec![ExpectedEnumVariant::from_namespaced(
+        expected: vec![ExpectedEnumVariant::from_namespaced_for_test(
             None,
             "ValidatorEnum",
             "valid",
@@ -15880,8 +15875,8 @@ fn custom_validator_returns_structured_type_error_directly() {
                     attribute: None,
                     type_name: Some("Mode".to_string()),
                     expected: vec![
-                        ExpectedEnumVariant::from_namespaced(None, "Mode", "fast", false),
-                        ExpectedEnumVariant::from_namespaced(None, "Mode", "slow", false),
+                        ExpectedEnumVariant::from_namespaced_for_test(None, "Mode", "fast", false),
+                        ExpectedEnumVariant::from_namespaced_for_test(None, "Mode", "slow", false),
                     ],
                 })
             }
@@ -18675,8 +18670,8 @@ fn configuration_located_findings_cover_legacy_errors_without_primary() {
 #[test]
 fn enum_suggestion_prefers_canonical_name_over_alias() {
     let expected = [
-        ExpectedEnumVariant::from_namespaced(None, "Rule", "rules", false),
-        ExpectedEnumVariant::from_namespaced(None, "Rule", "rule", true),
+        ExpectedEnumVariant::from_namespaced_for_test(None, "Rule", "rules", false),
+        ExpectedEnumVariant::from_namespaced_for_test(None, "Rule", "rule", true),
     ];
     let message = format_invalid_enum(
         &"rulez".into(),
