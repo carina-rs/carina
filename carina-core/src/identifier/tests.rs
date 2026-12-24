@@ -18,6 +18,8 @@ use indexmap::IndexMap;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
+mod move_authority;
+
 type LoopValue = crate::resource::Value<LoopSlot>;
 type LoopConcreteValue = crate::resource::ConcreteValue<LoopSlot>;
 type LoopDeferredValue = crate::resource::DeferredValue<LoopSlot>;
@@ -3560,7 +3562,7 @@ fn reconcile_override_hidden_identity_row_with_comparable_mismatch_is_ignored() 
 }
 
 #[test]
-fn full_and_partial_create_only_matches_emit_moves_without_changing_resource_ids() {
+fn create_only_moves_preserve_resource_ids_and_skip_other_instances() {
     let schema = PatternResourceSchema::new("iam.role")
         .attribute(
             PatternAttributeSchema::optional("role_name", PatternAttributeType::string())
@@ -3652,19 +3654,11 @@ fn full_and_partial_create_only_matches_emit_moves_without_changing_resource_ids
     );
     assert_eq!(
         resolved_move_identity_pairs(&moves),
-        vec![
-            (
-                "iam_role_11223344".to_string(),
-                "iam_role_aabbccdd".to_string(),
-            ),
-            (
-                "iam_role_55667788".to_string(),
-                "iam_role_eeff0011".to_string(),
-            ),
-        ]
+        vec![(
+            "iam_role_11223344".to_string(),
+            "iam_role_aabbccdd".to_string(),
+        )]
     );
-    assert_eq!(moves[1].from().provider_instance(), Some("east"));
-    assert_eq!(moves[1].to().provider_instance(), Some("west"));
 }
 
 #[test]

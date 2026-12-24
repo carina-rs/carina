@@ -4301,12 +4301,6 @@ impl AnonymousReconciliationStateView {
                 .loaded_row_id(state_resource.id().as_inner())?
                 .expect("the iterated state row is present");
             let state_row_id = state_row.id();
-            let projected_target = moved_pairs
-                .as_slice()
-                .iter()
-                .rev()
-                .find(|(from, _)| from == state_row_id)
-                .map(|(_, to)| to);
             // Match the legacy-row distinction used by state cleanup: an
             // identifier-bearing or in-flight row remains managed even if a
             // read declaration now occupies its address.
@@ -4367,11 +4361,11 @@ impl AnonymousReconciliationStateView {
 
                 by_type.entry(type_key).or_default().push(state_info);
             }
-            let effective_binding = if let Some(projected_target) = projected_target {
+            let effective_binding = if projected_id != state_row_id {
                 declarations
                     .managed
                     .iter()
-                    .find(|resource| &resource.id == projected_target.as_inner())
+                    .find(|resource| &resource.id == projected_id.as_inner())
                     .and_then(|resource| resource.binding.clone())
             } else {
                 state_resource.binding.clone()

@@ -5,6 +5,56 @@ struct Project {
 }
 
 impl Project {
+    fn automatic(destination_instance: Option<&str>, with_same_instance_row: bool) -> Self {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        std::fs::write(
+            root.join("providers.crn"),
+            "provider mock {}\nlet second = provider mock {}\nlet third = provider mock {}\n",
+        )
+        .unwrap();
+        let directive = destination_instance.map_or(String::new(), |instance| {
+            format!("directives {{ provider = {instance} }}")
+        });
+        std::fs::write(
+            root.join("main.crn"),
+            format!("let b = mock.test.resource {{ name = 'thing' {directive} }}\n"),
+        )
+        .unwrap();
+        let mut state = StateFile::new();
+        for (name, instance) in std::iter::once(("mock_test_resource_11111111", Some("second")))
+            .chain(
+                with_same_instance_row
+                    .then_some(("mock_test_resource_22222222", destination_instance)),
+            )
+        {
+            state
+                .upsert_resource(
+                    carina_state::ResourceState::try_applied(
+                        "test.resource",
+                        name,
+                        "mock",
+                        "thing",
+                    )
+                    .unwrap()
+                    .with_provider_instance_for_test(instance.map(str::to_owned))
+                    .with_attribute("name", serde_json::json!("thing")),
+                )
+                .unwrap();
+        }
+        std::fs::write(
+            root.join("carina.state.json"),
+            serde_json::to_vec(&state).unwrap(),
+        )
+        .unwrap();
+        crate::commands::ensure_backend_lock(
+            &ResolvedPath::new(root).unwrap(),
+            None::<&carina_core::parser::ExpandedBackendConfig>,
+        )
+        .unwrap();
+        Self { directory }
+    }
+
     fn new(route: Option<&str>, in_module: bool, declared: bool) -> Self {
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path();
@@ -95,6 +145,70 @@ impl Project {
                 ),
             )
             .unwrap()
+    }
+}
+
+fn automatic_effect_counts(plan: &crate::commands::plan::PlanFile) -> (usize, usize, usize) {
+    use carina_core::effect::UnresolvedSavedEffect;
+    let effects = plan.plan.effects();
+    (
+        effects
+            .iter()
+            .filter(|effect| matches!(effect, UnresolvedSavedEffect::Create(_)))
+            .count(),
+        effects
+            .iter()
+            .filter(|effect| matches!(effect, UnresolvedSavedEffect::Delete { .. }))
+            .count(),
+        effects
+            .iter()
+            .filter(|effect| matches!(effect, UnresolvedSavedEffect::Move(_)))
+            .count(),
+    )
+}
+
+#[tokio::test]
+async fn anonymous_move_plan_another_named_instance_is_delete_and_create() {
+    let plan = Project::automatic(Some("third"), false)
+        .plan()
+        .await
+        .unwrap();
+    assert_eq!(automatic_effect_counts(&plan), (1, 1, 0));
+}
+
+#[tokio::test]
+async fn anonymous_move_plan_default_instance_is_delete_and_create() {
+    let plan = Project::automatic(None, false).plan().await.unwrap();
+    assert_eq!(automatic_effect_counts(&plan), (1, 1, 0));
+}
+
+#[tokio::test]
+async fn anonymous_move_plan_same_instance_still_moves() {
+    let plan = Project::automatic(Some("second"), false)
+        .plan()
+        .await
+        .unwrap();
+    assert_eq!(automatic_effect_counts(&plan), (0, 0, 1));
+    assert!(plan.plan.effects().iter().any(|effect| matches!(
+        effect,
+        carina_core::effect::UnresolvedSavedEffect::Move(edge)
+            if edge.from().provider_instance() == Some("second")
+                && edge.to().provider_instance() == Some("second")
+    )));
+}
+
+#[tokio::test]
+async fn anonymous_move_plan_foreign_row_does_not_make_same_instance_match_ambiguous() {
+    for instance in [Some("third"), None] {
+        let plan = Project::automatic(instance, true).plan().await.unwrap();
+        assert_eq!(automatic_effect_counts(&plan), (0, 1, 1));
+        assert!(plan.plan.effects().iter().any(|effect| matches!(
+            effect,
+            carina_core::effect::UnresolvedSavedEffect::Move(edge)
+                if edge.from().identity_str() == "mock_test_resource_22222222"
+                    && edge.from().provider_instance() == instance
+                    && edge.to().provider_instance() == instance
+        )));
     }
 }
 

@@ -8853,15 +8853,9 @@ fn resource_move_invariants_anonymous_match_uses_state_row_routing() {
         &StateBlockClaims::empty(),
     );
 
-    assert_eq!(moves.len(), 1);
-    assert_eq!(
-        moves[0].from().provider_instance.as_deref(),
-        Some("persisted-route"),
-        "move.from must be the matched state row's routed address"
-    );
-    assert_eq!(
-        moves[0].to().provider_instance.as_deref(),
-        Some("desired-route")
+    assert!(
+        moves.is_empty(),
+        "another provider instance is not a move candidate"
     );
 }
 
@@ -8921,15 +8915,9 @@ fn resource_move_invariants_named_match_uses_state_row_routing() {
     let (moves, contests) = detection.into_parts();
     assert!(contests.is_empty());
 
-    assert_eq!(moves.len(), 1);
-    assert_eq!(
-        moves[0].from().provider_instance.as_deref(),
-        Some("persisted-route"),
-        "anonymous-to-named move.from must retain the state row's route"
-    );
-    assert_eq!(
-        moves[0].to().provider_instance.as_deref(),
-        Some("desired-route")
+    assert!(
+        moves.is_empty(),
+        "another provider instance is not a move candidate"
     );
 }
 

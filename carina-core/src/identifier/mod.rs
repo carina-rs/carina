@@ -3403,6 +3403,28 @@ pub struct AnonymousIdStateInfo {
     identity_values: StateRowIdentityValues,
 }
 
+impl ScreenedStateEntries<AnonymousIdStateInfo> {
+    /// Screen every automatic detector's rows before matching or reporting
+    /// identity errors. The original entries remain available for occupancy.
+    fn for_resource(
+        &self,
+        desired: &ResolvedResourceId,
+    ) -> ScreenedStateEntries<&AnonymousIdStateInfo> {
+        ScreenedStateEntries {
+            entries: self
+                .entries
+                .iter()
+                .filter(|entry| entry.value.matches_provider_instance(desired))
+                .map(|entry| ScreenedStateEntry {
+                    value: &entry.value,
+                    claimed: entry.claimed,
+                    candidate_eligible: entry.candidate_eligible,
+                })
+                .collect(),
+        }
+    }
+}
+
 impl AnonymousIdStateInfo {
     /// Build one reconciliation row from a decoded origin and its projection
     /// through an already resolved move scope.
@@ -3496,22 +3518,48 @@ impl AnonymousIdStateInfo {
         self.projected_id.provider_instance()
     }
 
+    fn matches_provider_instance(&self, desired: &ResolvedResourceId) -> bool {
+        self.provider_instance() == desired.provider_instance()
+    }
+
     pub fn create_only_values(&self) -> &StateCreateOnlyValues {
         &self.create_only_values
     }
 
-    /// Build a detected move from this validated persisted/projected state row.
+    /// Build a detected move with this row's provider instance. A mismatched
+    /// destination is a typed failure even if a caller bypasses candidate screening.
     ///
     /// Only core reconciliation may choose the destination:
     ///
     /// ```compile_fail,E0624
-    /// use carina_core::{effect::ResolvedMove, identifier::AnonymousIdStateInfo, resource::ResolvedResourceId};
-    /// fn forge(row: &AnonymousIdStateInfo, to: ResolvedResourceId) -> ResolvedMove {
+    /// use carina_core::{effect::ResolvedMove, identifier::{AnonymousIdStateInfo, AnonymousIdentifierReconciliationError}, resource::ResolvedResourceId};
+    /// fn forge(row: &AnonymousIdStateInfo, to: ResolvedResourceId) -> Result<ResolvedMove, AnonymousIdentifierReconciliationError> {
     ///     row.move_to(to)
     /// }
     /// ```
-    pub(crate) fn move_to(&self, to: ResolvedResourceId) -> ResolvedMove {
-        ResolvedMove::from_detected_rename(self.origin_id.clone(), self.projected_id.clone(), to)
+    pub(crate) fn move_to(
+        &self,
+        to: ResolvedResourceId,
+    ) -> Result<ResolvedMove, AnonymousIdentifierReconciliationError> {
+        if !self.matches_provider_instance(&to) {
+            return Err(
+                AnonymousIdentifierReconciliationError::ProviderInstanceMismatch {
+                    from: Box::new(self.projected_id.clone()),
+                    to: Box::new(to),
+                },
+            );
+        }
+        let to = ResolvedResourceId::with_provider_identity(
+            to.provider(),
+            to.resource_type(),
+            to.identity().clone(),
+            self.provider_instance().map(str::to_owned),
+        );
+        Ok(ResolvedMove::from_detected_rename(
+            self.origin_id.clone(),
+            self.projected_id.clone(),
+            to,
+        ))
     }
 }
 
@@ -4057,11 +4105,11 @@ pub fn detect_legacy_loop_address_moves(
         }
 
         let state_entries = find_state_by_type(&group_key.0, &group_key.1);
-        let exact_rows: Vec<&AnonymousIdStateInfo> = state_entries
+        let candidate_entries = state_entries.for_resource(&candidate.destination);
+        let exact_rows: Vec<&AnonymousIdStateInfo> = candidate_entries
             .all()
-            .filter(|entry| {
-                entry.name() == group_key.2 && entry.provider_instance() == group_key.3.as_deref()
-            })
+            .copied()
+            .filter(|entry| entry.name() == group_key.2)
             .collect();
         let [state_entry] = exact_rows.as_slice() else {
             continue;
@@ -4086,10 +4134,9 @@ pub fn detect_legacy_loop_address_moves(
             })
             .filter(|other| {
                 !claims.claims_to(other.destination.as_inner())
-                    && !state_entries.all().any(|entry| {
-                        entry.name() == other.destination.identity_str()
-                            && entry.provider_instance() == other.destination.provider_instance()
-                    })
+                    && !state_entries
+                        .all()
+                        .any(|entry| entry.name() == other.destination.identity_str())
             })
             .collect();
         let selected = match eligible.as_slice() {
@@ -4128,7 +4175,7 @@ pub fn detect_legacy_loop_address_moves(
         };
 
         if let Some(selected) = selected {
-            migrations.push(state_entry.move_to(selected.destination.clone()));
+            migrations.push(state_entry.move_to(selected.destination.clone())?);
             used_sources.insert(source_key);
         }
     }
@@ -4721,6 +4768,11 @@ impl std::error::Error for UnresolvedDeclaredIdentityMigration {}
 /// Failures that prevent safe anonymous-state reconciliation.
 #[derive(Debug, thiserror::Error)]
 pub enum AnonymousIdentifierReconciliationError {
+    #[error("automatic move {from} -> {to} requires the same provider instance")]
+    ProviderInstanceMismatch {
+        from: Box<ResolvedResourceId>,
+        to: Box<ResolvedResourceId>,
+    },
     /// The initialized provider comparison context was unavailable.
     #[error(transparent)]
     Comparison(#[from] ComparisonResolutionError),
@@ -4777,16 +4829,17 @@ pub enum AnonymousIdentifierReconciliationError {
 /// keyed by `ResourceId`; reconciliation must not make those entries alias.
 /// The reservation uses the state-row uniqueness key
 /// `(provider, resource_type, identity)`. It deliberately excludes
-/// `provider_instance`, matching reconciliation candidate lookup and
-/// `StateFile::find_resource`.
+/// `provider_instance`, matching state address uniqueness and
+/// `StateFile::find_resource`. Candidate matching separately requires the
+/// projected row's provider instance to equal the desired resource's instance.
 ///
 /// Every matching branch returns a [`ResolvedMove`] from the matched persisted
 /// row to the resource's resolved current address. This includes SimHash
 /// matches for older identifier formats and unique full or partial create-only
 /// matches. When an earlier move has already projected that row, the move also
 /// retains the projected source used for in-memory transfer. The persisted
-/// origin and projected source each keep their own provider-instance route;
-/// the destination carries the desired resource's route.
+/// origin and projected source keep their provider-instance routes;
+/// the destination inherits the matched projected row's instance.
 pub fn reconcile_anonymous_identifiers(
     resources: &[Resource],
     data_sources: &[DataSource],
@@ -4856,6 +4909,7 @@ pub fn reconcile_anonymous_identifiers(
         {
             continue;
         }
+        let candidate_entries = state_entries.for_resource(&resolved_resource_id);
 
         let candidate_is_available = |entry: &AnonymousIdStateInfo| {
             entry.name() != resource_identity
@@ -4868,8 +4922,9 @@ pub fn reconcile_anonymous_identifiers(
         };
 
         if !validated_schema.identity_paths().is_empty() {
-            let available_candidates = state_entries
+            let available_candidates = candidate_entries
                 .candidates()
+                .copied()
                 .filter(|entry| candidate_is_available(entry));
 
             let desired_identity = DesiredIdentityValues::from_resource(
@@ -4952,7 +5007,7 @@ pub fn reconcile_anonymous_identifiers(
                 .collect::<Vec<_>>();
             match matches.as_slice() {
                 [matched_entry] => {
-                    moves.push(matched_entry.move_to(resolved_resource_id));
+                    moves.push(matched_entry.move_to(resolved_resource_id)?);
                     claimed_names
                         .entry(key)
                         .or_default()
@@ -4991,8 +5046,9 @@ pub fn reconcile_anonymous_identifiers(
                 continue;
             };
 
-            let candidates = state_entries
+            let candidates = candidate_entries
                 .candidates()
+                .copied()
                 .filter(|entry| candidate_is_available(entry))
                 .filter_map(|entry| match extract_hash_from_identifier(entry.name()) {
                     Some(AnonymousHashSuffix::SimHash(hash)) => Some((entry, hash)),
@@ -5006,7 +5062,7 @@ pub fn reconcile_anonymous_identifiers(
                 // pre-provider-prefix). Keep our freshly-computed new-format
                 // name on the resource and record a move so the wiring
                 // layer can re-key the state entry.
-                moves.push(state_entry.move_to(resolved_resource_id.clone()));
+                moves.push(state_entry.move_to(resolved_resource_id.clone())?);
                 claimed_names
                     .entry(key)
                     .or_default()
@@ -5025,7 +5081,7 @@ pub fn reconcile_anonymous_identifiers(
         // so two resources cannot collapse onto the same state row.
         let mut full_matches: Vec<&AnonymousIdStateInfo> = Vec::new();
         let mut partial_matches: Vec<&AnonymousIdStateInfo> = Vec::new();
-        for entry in state_entries.candidates() {
+        for entry in candidate_entries.candidates().copied() {
             if !candidate_is_available(entry) {
                 continue;
             }
@@ -5051,7 +5107,7 @@ pub fn reconcile_anonymous_identifiers(
         };
 
         if let Some(matched_entry) = matched_name {
-            moves.push(matched_entry.move_to(resolved_resource_id));
+            moves.push(matched_entry.move_to(resolved_resource_id)?);
             claimed_names
                 .entry(key)
                 .or_default()
@@ -5247,9 +5303,10 @@ pub fn detect_anonymous_to_named_renames(
         if resource.binding.is_none() {
             continue;
         }
-        let Some(resource_identity) = resource.id.identity_str() else {
+        let Some(to) = ResolvedResourceId::try_new(resource.id.clone()) else {
             continue;
         };
+        let resource_identity = to.identity_str();
         if claims.claims_to(&resource.id) {
             continue;
         }
@@ -5270,6 +5327,7 @@ pub fn detect_anonymous_to_named_renames(
         {
             continue;
         }
+        let candidate_entries = state_entries.for_resource(&to);
 
         let used_in_dsl = used_names
             .get(&(
@@ -5292,8 +5350,9 @@ pub fn detect_anonymous_to_named_renames(
             crate::differ::ObservationComparison::with_observation(|observation| {
                 let resource_hash =
                     compute_resource_simhash(resource, providers, identity_attributes_fn);
-                let candidates = state_entries
+                let candidates = candidate_entries
                     .candidates()
+                    .copied()
                     .filter(|entry| !used_in_dsl.contains(entry.name()))
                     .filter(|entry| !candidates.claimed_origins.contains(entry.origin_id()))
                     .filter(|entry| {
@@ -5320,7 +5379,7 @@ pub fn detect_anonymous_to_named_renames(
             // Create-only path: find orphaned entries whose create-only values all match.
             let mut matches: Vec<&AnonymousIdStateInfo> = Vec::new();
             let mut prior_claimed_matches = Vec::new();
-            for entry in state_entries.candidates() {
+            for entry in candidate_entries.candidates().copied() {
                 let prior_claimant = candidates.claimed_origins.claimant_for(entry.origin_id());
                 let anonymous_identity = prior_claimant
                     .map_or_else(|| entry.name(), |_| entry.origin_id().identity_str());
@@ -5369,10 +5428,7 @@ pub fn detect_anonymous_to_named_renames(
         };
 
         if let Some(entry) = matched_entry {
-            let Some(to) = ResolvedResourceId::try_new(resource.id.clone()) else {
-                continue;
-            };
-            renames.push(entry.move_to(to));
+            renames.push(entry.move_to(to)?);
         }
     }
 
