@@ -105,11 +105,10 @@ fn enum_ignored_validation_tail_keeps_typed_source_and_retryability() {
         user_typed: "literal".into(),
         attribute: Some("reference".into()),
         type_name: "Reference".into(),
-        expected: vec![ExpectedEnumVariant::from_namespaced(
+        expected: vec![ExpectedEnumVariant::from_namespaced_for_test(
             None,
             "Reference",
             "VALUE",
-            false,
         )],
         extra_message: Some(ProviderDiagnostic::new(source).into()),
     };
@@ -5270,10 +5269,6 @@ fn assert_iam_policy_version_candidates(expected: &[ExpectedEnumVariant]) {
         rendered.iter().all(|candidate| !candidate.contains('-')),
         "Version candidates must use DSL spellings only, got: {rendered:?}"
     );
-    assert!(
-        expected.iter().all(|candidate| !candidate.is_alias),
-        "1:1 API-to-DSL alias tables must collapse to canonical DSL candidates: {expected:?}"
-    );
 }
 
 #[test]
@@ -5333,7 +5328,7 @@ fn string_literal_expected_enum_candidates_use_dsl_spelling_for_enum_aliases() {
 }
 
 #[test]
-fn enum_candidates_preserve_genuine_extra_aliases() {
+fn enum_candidates_omit_aliases_for_undeclared_api_values() {
     let t = AttributeType::enum_(
         crate::schema::enum_identity("Mode", Some("test.service.Resource")),
         Some(vec!["ALL".to_string()]),
@@ -5354,15 +5349,9 @@ fn enum_candidates_preserve_genuine_extra_aliases() {
     };
 
     let rendered: Vec<String> = expected.iter().map(ToString::to_string).collect();
-    assert_eq!(
-        rendered,
-        vec![
-            "test.service.Resource.Mode.all",
-            "test.service.Resource.Mode.legacy_all",
-        ]
-    );
-    assert!(!expected[0].is_alias);
-    assert!(expected[1].is_alias);
+    assert_eq!(rendered, vec!["test.service.Resource.Mode.all"]);
+    // LEGACY_ALL is absent from the closed value set. Its alias cannot
+    // resolve to a declared API value, so it must not be advertised.
 }
 
 #[test]
@@ -5667,11 +5656,10 @@ fn string_literal_expected_enum_formats_shape_message() {
         user_typed: "aaa".into(),
         attribute: Some("target_type".to_string()),
         type_name: "TargetType".to_string(),
-        expected: vec![ExpectedEnumVariant::from_namespaced(
+        expected: vec![ExpectedEnumVariant::from_namespaced_for_test(
             Some("awscc.sso.Assignment"),
             "TargetType",
             "AWS_ACCOUNT",
-            false,
         )],
         extra_message: None,
     };
@@ -5704,11 +5692,10 @@ fn into_string_literal_diagnostic_reshapes_invalid_enum_variant() {
         value_kind: InvalidEnumValueKind::String,
         attribute: Some("target_type".to_string()),
         type_name: Some("TargetType".to_string()),
-        expected: vec![ExpectedEnumVariant::from_namespaced(
+        expected: vec![ExpectedEnumVariant::from_namespaced_for_test(
             Some("awscc.sso.Assignment"),
             "TargetType",
             "AWS_ACCOUNT",
-            false,
         )],
     };
     let reshaped = original.into_string_literal_diagnostic();
@@ -7600,8 +7587,8 @@ fn secret_structured_string_enum_error_is_masked_without_literal_quotes() {
                     value_kind: InvalidEnumValueKind::String,
                     attribute: None,
                     type_name: Some("Mode".to_string()),
-                    expected: vec![ExpectedEnumVariant::from_namespaced(
-                        None, "Mode", "allowed", false,
+                    expected: vec![ExpectedEnumVariant::from_namespaced_for_test(
+                        None, "Mode", "allowed",
                     )],
                 })
             }
@@ -13771,11 +13758,10 @@ mod validate_collect_tests {
 fn expected_enum_variant_display_namespaced_matches_legacy_format() {
     // The Display impl must reproduce the pre-#2220 rendered string
     // byte-for-byte so existing CLI / LSP messages stay stable.
-    let v = ExpectedEnumVariant::from_namespaced(
+    let v = ExpectedEnumVariant::from_namespaced_for_test(
         Some("awscc.sso.Assignment"),
         "TargetType",
         "AWS_ACCOUNT",
-        false,
     );
     assert_eq!(v.to_string(), "awscc.sso.Assignment.TargetType.AWS_ACCOUNT");
 }
@@ -13785,32 +13771,28 @@ fn expected_enum_variant_display_bare_when_no_provider() {
     // Non-namespaced enums (`provider = None`) must render only the
     // bare value — matching how the legacy formatter pushed `v.to_string()`
     // when `namespace` was `None`.
-    let v = ExpectedEnumVariant::from_namespaced(None, "Mode", "fast", false);
+    let v = ExpectedEnumVariant::from_namespaced_for_test(None, "Mode", "fast");
     assert_eq!(v.to_string(), "fast");
 }
 
 #[test]
 fn expected_enum_variant_construction_splits_namespace() {
     // Namespace head becomes `provider`, the rest become `segments`.
-    let v = ExpectedEnumVariant::from_namespaced(
+    let v = ExpectedEnumVariant::from_namespaced_for_test(
         Some("aws.s3.Bucket"),
         "VersioningStatus",
         "Enabled",
-        false,
     );
-    assert_eq!(v.provider.as_deref(), Some("aws"));
-    assert_eq!(v.segments, vec!["s3".to_string(), "Bucket".to_string()]);
-    assert_eq!(v.type_name, "VersioningStatus");
-    assert_eq!(v.value, "Enabled");
-    assert!(!v.is_alias);
+    assert_eq!(v.provider(), Some("aws"));
+    assert_eq!(v.segments(), ["s3".to_string(), "Bucket".to_string()]);
+    assert_eq!(v.type_name(), "VersioningStatus");
+    assert_eq!(v.value(), "Enabled");
 }
 
 #[test]
-fn expected_includes_to_dsl_aliases_with_alias_flag() {
+fn expected_includes_to_dsl_aliases() {
     // When the schema declares a 1:1 `to_dsl` mapping for canonical
-    // values, `expected` stores only the DSL spelling. These entries are
-    // still canonical suggestions (`is_alias = false`) because they are
-    // the only spellings users can type.
+    // values, `expected` stores only the DSL spellings users can type.
     let t = AttributeType::enum_(
         crate::schema::enum_identity("VersioningStatus", Some("aws.s3.Bucket")),
         Some(vec!["Enabled".to_string(), "Suspended".to_string()]),
@@ -13833,22 +13815,75 @@ fn expected_includes_to_dsl_aliases_with_alias_flag() {
     let TypeError::InvalidEnumVariant { expected, .. } = err else {
         panic!("expected InvalidEnumVariant, got {err:?}");
     };
-    let canonical: Vec<_> = expected.iter().filter(|e| !e.is_alias).collect();
-    let aliases: Vec<_> = expected.iter().filter(|e| e.is_alias).collect();
     assert_eq!(
-        canonical
-            .iter()
-            .map(|e| e.value.as_str())
-            .collect::<Vec<_>>(),
+        expected.iter().map(|e| e.value()).collect::<Vec<_>>(),
         vec!["enabled", "suspended"],
     );
-    assert!(aliases.is_empty(), "1:1 to_dsl aliases must collapse");
     // Every entry round-trips through Display in the legacy form.
     assert!(
-        canonical
+        expected
             .iter()
             .all(|e| e.to_string().starts_with("aws.s3.Bucket.VersioningStatus."))
     );
+}
+
+#[test]
+fn enum_suggestions_empty_string_literal_omits_clause() {
+    for (attribute, message) in [
+        (
+            Some("value"),
+            "'value' (Mode) expects an enum identifier, got a string literal 'unknown'.",
+        ),
+        (
+            None,
+            "Mode expects an enum identifier, got a string literal 'unknown'.",
+        ),
+    ] {
+        let error = TypeError::StringLiteralExpectedEnum {
+            user_typed: "unknown".into(),
+            attribute: attribute.map(str::to_owned),
+            type_name: "Mode".into(),
+            expected: Vec::new(),
+            extra_message: None,
+        };
+        assert_eq!(error.to_string(), message);
+    }
+}
+
+#[test]
+fn enum_suggestions_empty_invalid_variant_omits_clause() {
+    for (value_kind, value) in [
+        (InvalidEnumValueKind::Identifier, "unknown"),
+        (InvalidEnumValueKind::String, "'unknown'"),
+    ] {
+        for (attribute, type_name, message) in [
+            (
+                Some("value"),
+                Some("Mode"),
+                format!("Invalid value {value} for 'value' (Mode)"),
+            ),
+            (
+                Some("value"),
+                None,
+                format!("Invalid value {value} for 'value'"),
+            ),
+            (
+                None,
+                Some("Mode"),
+                format!("Invalid value {value} for Mode"),
+            ),
+            (None, None, format!("Invalid enum variant {value}")),
+        ] {
+            let error = TypeError::InvalidEnumVariant {
+                value: "unknown".into(),
+                value_kind,
+                attribute: attribute.map(str::to_owned),
+                type_name: type_name.map(str::to_owned),
+                expected: Vec::new(),
+            };
+            assert_eq!(error.to_string(), message);
+        }
+    }
 }
 
 #[test]
@@ -13920,47 +13955,29 @@ fn custom_namespaced_string_literal_routes_validator_text_to_extra_message() {
         "extra_message must carry validator text, got: {msg}"
     );
     let rendered = reshaped.to_string();
-    assert!(
-        rendered.contains(&msg),
-        "Display must surface extra_message text in tail, got: {rendered}"
-    );
-    assert!(
-        rendered.contains("expects an enum identifier"),
-        "Display must keep the shape-mismatch wording, got: {rendered}"
+    assert_eq!(
+        rendered,
+        "'mode' (Mode) expects an enum identifier, got a string literal 'aaa'. Use one of: invalid Mode 'aaa': expected fast"
     );
 }
 
 #[test]
-fn expected_enum_variant_serde_round_trip() {
-    // The LSP carries `Vec<ExpectedEnumVariant>` through
-    // `Diagnostic.data` (an opaque JSON value) and reads it back on
-    // `textDocument/codeAction` requests. Lock the serde shape so a
-    // refactor that renames a field cannot silently break the LSP
-    // payload contract. See #2309.
-    let original = ExpectedEnumVariant::from_namespaced(
+fn expected_enum_variant_serializes_checked_text() {
+    // The LSP writes checked candidates to Diagnostic.data, then reads them
+    // back into an unchecked wire type. Lock the outbound JSON shape (#2309).
+    let original = ExpectedEnumVariant::from_namespaced_for_test(
         Some("awscc.sso.Assignment"),
         "TargetType",
         "AWS_ACCOUNT",
-        false,
     );
     let json = serde_json::to_value(&original).expect("serialize");
-    assert!(
-        json.get("value").is_some_and(serde_json::Value::is_string),
-        "DslSpelling must serialize as a bare string inside ExpectedEnumVariant"
-    );
     assert_eq!(
         json,
         serde_json::json!({
-            "provider": "awscc",
-            "segments": ["sso", "Assignment"],
-            "type_name": "TargetType",
-            "value": "AWS_ACCOUNT",
-            "is_alias": false,
+            "text": "awscc.sso.Assignment.TargetType.AWS_ACCOUNT",
         }),
         "JSON shape changed — LSP payload contract is at risk"
     );
-    let round: ExpectedEnumVariant = serde_json::from_value(json).expect("deserialize");
-    assert_eq!(round, original);
 }
 
 // ---------------------------------------------------------------------------
@@ -15200,11 +15217,10 @@ fn quoted_non_enum_validator_error_is_not_reshaped_as_an_enum_attribute() {
         value_kind: InvalidEnumValueKind::String,
         attribute: None,
         type_name: Some("ValidatorEnum".to_string()),
-        expected: vec![ExpectedEnumVariant::from_namespaced(
+        expected: vec![ExpectedEnumVariant::from_namespaced_for_test(
             None,
             "ValidatorEnum",
             "valid",
-            false,
         )],
     };
     let attr_type = PatternAttributeType::refined_string_with_validator(
@@ -15242,11 +15258,10 @@ fn quoted_union_string_validator_error_is_not_reshaped_as_an_enum_arm() {
         value_kind: InvalidEnumValueKind::String,
         attribute: None,
         type_name: Some("ValidatorEnum".to_string()),
-        expected: vec![ExpectedEnumVariant::from_namespaced(
+        expected: vec![ExpectedEnumVariant::from_namespaced_for_test(
             None,
             "ValidatorEnum",
             "valid",
-            false,
         )],
     };
     let expected = validator_error.clone().with_attribute("value");
@@ -15880,8 +15895,8 @@ fn custom_validator_returns_structured_type_error_directly() {
                     attribute: None,
                     type_name: Some("Mode".to_string()),
                     expected: vec![
-                        ExpectedEnumVariant::from_namespaced(None, "Mode", "fast", false),
-                        ExpectedEnumVariant::from_namespaced(None, "Mode", "slow", false),
+                        ExpectedEnumVariant::from_namespaced_for_test(None, "Mode", "fast"),
+                        ExpectedEnumVariant::from_namespaced_for_test(None, "Mode", "slow"),
                     ],
                 })
             }
@@ -15908,7 +15923,7 @@ fn custom_validator_returns_structured_type_error_directly() {
         } => {
             assert_eq!(value.as_plain(), Some("it's"));
             assert_eq!(type_name.as_deref(), Some("Mode"));
-            let values: Vec<&str> = expected.iter().map(|e| e.value.as_str()).collect();
+            let values: Vec<&str> = expected.iter().map(|e| e.value()).collect();
             assert_eq!(values, vec!["fast", "slow"]);
         }
         other => panic!("expected InvalidEnumVariant, got: {other:?}"),
@@ -16481,10 +16496,10 @@ fn enum_without_dsl_aliases_accepts_api_spelling_as_before() {
 }
 
 #[test]
-fn dsl_aliases_diagnostic_tags_alias_entries_distinct_from_canonical() {
+fn dsl_aliases_diagnostic_uses_only_dsl_spellings() {
     // The `expected` list carried by `TypeError::InvalidEnumVariant`
-    // stores DSL spellings as canonical candidates for 1:1 alias
-    // tables, so LSP code actions suggest writable identifiers.
+    // stores only DSL spellings for 1:1 alias tables, so LSP code actions
+    // suggest writable identifiers.
     let t = AttributeType::enum_(
         crate::schema::enum_identity("VersioningStatus", Some("aws.s3.Bucket")),
         Some(vec!["Enabled".to_string(), "Suspended".to_string()]),
@@ -16496,7 +16511,7 @@ fn dsl_aliases_diagnostic_tags_alias_entries_distinct_from_canonical() {
         None,
     );
     // Use `EnumIdentifier` so the strict-mode validator reaches the
-    // unknown-variant branch (the alias-tagging behavior we want to
+    // unknown-variant branch (the DSL-spelling behavior we want to
     // pin). A `String` here would take the `StringLiteralExpectedEnum`
     // path which is covered by sibling tests.
     let err = t
@@ -16507,18 +16522,8 @@ fn dsl_aliases_diagnostic_tags_alias_entries_distinct_from_canonical() {
     let TypeError::InvalidEnumVariant { expected, .. } = err else {
         panic!("expected InvalidEnumVariant");
     };
-    let canonical: Vec<&str> = expected
-        .iter()
-        .filter(|e| !e.is_alias)
-        .map(|e| e.value.as_str())
-        .collect();
-    let aliases: Vec<&str> = expected
-        .iter()
-        .filter(|e| e.is_alias)
-        .map(|e| e.value.as_str())
-        .collect();
-    assert_eq!(canonical, vec!["enabled", "suspended"]);
-    assert!(aliases.is_empty(), "1:1 aliases must collapse");
+    let spellings: Vec<&str> = expected.iter().map(|e| e.value()).collect();
+    assert_eq!(spellings, vec!["enabled", "suspended"]);
 }
 
 #[test]
@@ -18401,7 +18406,10 @@ fn enum_validation_tail_retains_diagnostic_source_and_quick_fix_category() {
     let error = error.with_secrets(&crate::provider_text::RedactionSet::for_test(&[
         "validation-private",
     ]));
-    assert!(error.to_string().contains("invalid reference: (secret)"));
+    assert_eq!(
+        error.to_string(),
+        "'reference' (Reference) expects an enum identifier, got a string literal 'literal'. Use one of: invalid reference: (secret)"
+    );
     assert!(!error.to_string().contains("validation-private"));
     assert!(error.detail().cause().unwrap().as_cause().matches_for_test(|category: &TypeError| {
         matches!(category, TypeError::StringLiteralExpectedEnum { attribute: Some(attribute), type_name, .. } if attribute == "reference" && type_name == "Reference")
@@ -18716,10 +18724,10 @@ fn configuration_located_findings_cover_legacy_errors_without_primary() {
 }
 
 #[test]
-fn enum_suggestion_prefers_canonical_name_over_alias() {
+fn enum_suggestion_breaks_equal_distance_ties_lexically() {
     let expected = [
-        ExpectedEnumVariant::from_namespaced(None, "Rule", "rules", false),
-        ExpectedEnumVariant::from_namespaced(None, "Rule", "rule", true),
+        ExpectedEnumVariant::from_namespaced_for_test(Some("test"), "Rule", "rules"),
+        ExpectedEnumVariant::from_namespaced_for_test(Some("test"), "Rule", "ruler"),
     ];
     let message = format_invalid_enum(
         &"rulez".into(),
@@ -18728,7 +18736,10 @@ fn enum_suggestion_prefers_canonical_name_over_alias() {
         None,
         &expected,
     );
-    assert!(message.ends_with("did you mean 'rules'?"), "{message}");
+    assert!(
+        message.ends_with("did you mean 'test.Rule.ruler'?"),
+        "{message}"
+    );
 }
 
 #[test]

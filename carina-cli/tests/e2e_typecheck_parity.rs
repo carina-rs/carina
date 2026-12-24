@@ -65,6 +65,9 @@ mod nested_reference;
 #[path = "e2e_typecheck_parity/nested_enum_forwarding.rs"]
 mod nested_enum_forwarding;
 
+#[path = "e2e_typecheck_parity/enum_suggestions.rs"]
+mod enum_suggestions;
+
 #[path = "e2e_typecheck_parity/recovered_composition.rs"]
 mod recovered_composition;
 

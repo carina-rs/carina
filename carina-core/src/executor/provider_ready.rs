@@ -2042,8 +2042,8 @@ mod provider_config_tests {
                 user_typed: input.into(),
                 attribute: None,
                 type_name: "Mode".into(),
-                expected: vec![crate::schema::ExpectedEnumVariant::from_identity(
-                    &identity, "COMMON", false,
+                expected: vec![crate::schema::ExpectedEnumVariant::from_identity_for_test(
+                    &identity, "COMMON",
                 )],
                 extra_message: None,
             },

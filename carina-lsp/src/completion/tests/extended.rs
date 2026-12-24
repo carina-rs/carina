@@ -206,10 +206,6 @@ fn provider_text_completion_display_preserves_raw_insertion_and_filtering() {
         [format!("Widget{attack}")],
         format!("Mode{attack}"),
     );
-    let enum_values = values
-        .iter()
-        .map(|value| format!("{identity}.{value}"))
-        .collect::<Vec<_>>();
     let schema = PatternResourceSchema::new("Widget")
         .attribute(
             PatternAttributeSchema::optional("status", PatternAttributeType::string())
@@ -248,7 +244,7 @@ fn provider_text_completion_display_preserves_raw_insertion_and_filtering() {
     std::fs::write(directory.path().join("providers.crn"), "provider test {}\n").unwrap();
     for (attribute, expected_values) in [
         ("status", values),
-        ("mode", enum_values),
+        ("mode", vec![]),
         ("open", vec![format!("{identity}.")]),
     ] {
         let prefix = format!("  {attribute} = ");
@@ -267,6 +263,16 @@ fn provider_text_completion_display_preserves_raw_insertion_and_filtering() {
             Position::new(1, prefix.len() as u32),
             Some(directory.path()),
         );
+        if attribute == "mode" {
+            // The closed enum's identity and values contain control characters
+            // and cannot be written as references. Generic string completions
+            // and open-enum prefixes still exercise raw insertion below.
+            assert!(
+                items
+                    .iter()
+                    .all(|item| item.kind != Some(CompletionItemKind::ENUM_MEMBER))
+            );
+        }
         for expected in expected_values {
             let item = items
                 .iter()
@@ -803,12 +809,12 @@ fn list_enum_completions() {
 
     let labels: Vec<&str> = completions.iter().map(|c| c.label.as_str()).collect();
     assert!(
-        labels.contains(&"'tcp'"),
+        labels.contains(&"tcp"),
         "Should offer tcp as completion for List(Enum). Got: {:?}",
         labels
     );
     assert!(
-        labels.contains(&"'udp'"),
+        labels.contains(&"udp"),
         "Should offer udp as completion for List(Enum). Got: {:?}",
         labels
     );
@@ -856,13 +862,13 @@ fn union_completions_include_member_types() {
 
     // Should have Enum completions
     assert!(
-        labels.contains(&"'active'"),
-        "Should offer 'active' from Enum member. Got: {:?}",
+        labels.contains(&"active"),
+        "Should offer active from Enum member. Got: {:?}",
         labels
     );
     assert!(
-        labels.contains(&"'passive'"),
-        "Should offer 'passive' from Enum member. Got: {:?}",
+        labels.contains(&"passive"),
+        "Should offer passive from Enum member. Got: {:?}",
         labels
     );
     // Should have Bool completions
