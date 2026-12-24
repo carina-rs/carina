@@ -1,6 +1,6 @@
 use super::*;
 use crate::commands::shared::incremental_state_saver::{
-    ApplyCheckpointWriter, write_apply_checkpoint,
+    ApplyCheckpointWriter, StateWriteSerial, write_apply_checkpoint,
 };
 use crate::commands::shared::state_writeback::ApplyStateSaveInputs;
 use carina_core::executor::{
@@ -15,7 +15,18 @@ use carina_provider_mock::{
     ConfiguredBuiltinMock, CreateEntrySnapshot, MockBehavior, MockObservations, MockScope,
 };
 
-async fn exercise_real_record_write(lose_lock: bool, stop_before_write: bool) {
+#[derive(Clone, Copy)]
+enum RecordWriteCase {
+    Matching,
+    LockLost,
+    StopDuringWrite,
+    BuildFailure,
+}
+
+async fn exercise_real_record_write(case: RecordWriteCase) {
+    let lose_lock = matches!(case, RecordWriteCase::LockLost);
+    let stop_during_write = matches!(case, RecordWriteCase::StopDuringWrite);
+    let fail_build = matches!(case, RecordWriteCase::BuildFailure);
     let directory = tempfile::tempdir().unwrap();
     let provider_entry = directory.path().join("provider-entered.json");
     let mock = ConfiguredBuiltinMock::new(
@@ -96,8 +107,14 @@ async fn exercise_real_record_write(lose_lock: bool, stop_before_write: bool) {
         !provider_entry.exists(),
         "waiting for the write cannot enter the provider"
     );
+    // Duplicate desired definitions make the real state builder reject its upserts.
+    let resources = if fail_build {
+        vec![resource.clone(), resource]
+    } else {
+        vec![resource]
+    };
     let inputs = Arc::new(ApplyStateSaveInputs::new_for_test(
-        vec![resource],
+        resources,
         plan,
         schemas.clone(),
         None,
@@ -113,8 +130,61 @@ async fn exercise_real_record_write(lose_lock: bool, stop_before_write: bool) {
     let writer = MidRunStateWriter::unlocked_for_test(backend.clone());
     let mut base = StateFile::new();
     base.insert_export_json_for_test("checkpoint", serde_json::json!(1));
+    if fail_build {
+        base.serial = 41;
+    }
     let fixed = ApplyCheckpointWriter::new(base, writer, inputs);
-    if stop_before_write {
+    if fail_build {
+        let initial = fixed.base_state.clone();
+        let fixed = Arc::new(fixed);
+        let build_failed = Arc::new(tokio::sync::Notify::new());
+        let failed_notification = Arc::clone(&build_failed);
+        let saver = IncrementalStateSaver::start_with_write(
+            initial,
+            move |snapshot: Arc<ExecutionCheckpoint>, serial| {
+                let fixed = Arc::clone(&fixed);
+                let failed_notification = Arc::clone(&failed_notification);
+                Box::pin(async move {
+                    let error = write_apply_checkpoint(snapshot.as_ref(), fixed.as_ref(), serial)
+                        .await
+                        .expect_err("duplicate desired definitions must fail the real state build");
+                    assert!(
+                        crate::error::format_error_with_source_chain(&error)
+                            .contains("two upserts")
+                    );
+                    failed_notification.notify_one();
+                    Err(error)
+                })
+            },
+        );
+        saver.publisher().send_replace(Some(checkpoint));
+        tokio::time::timeout(std::time::Duration::from_secs(5), build_failed.notified())
+            .await
+            .expect("the checkpoint must fail while building its state");
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(5), execution.as_mut())
+            .await
+            .expect("a build error must reject the create record waiter");
+        let ExecutionOutcome::Completed(owner) = outcome else {
+            panic!("a state build failure is not cancellation")
+        };
+        let final_checkpoint = owner.finish();
+        assert_eq!(
+            (
+                final_checkpoint.success_count,
+                final_checkpoint.failure_count()
+            ),
+            (0, 1)
+        );
+        assert!(!final_checkpoint.applied_states.contains_key(&id));
+        assert!(!provider_entry.exists());
+        assert!(backend.writes().is_empty());
+        assert_eq!(backend.attempts.load(Ordering::SeqCst), 0);
+        assert_eq!(saver.final_state_base().into_state().serial, 41);
+        let final_base = saver.stop(&ShutdownToken::running()).await;
+        assert_eq!(final_base.into_state().serial, 41);
+        return;
+    }
+    if stop_during_write {
         let initial = fixed.base_state.clone();
         let fixed = Arc::new(fixed);
         let saver = IncrementalStateSaver::start_with_write(
@@ -127,12 +197,18 @@ async fn exercise_real_record_write(lose_lock: bool, stop_before_write: bool) {
             },
         );
         saver.publisher().send_replace(Some(checkpoint));
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            backend.first_started.notified(),
+        )
+        .await
+        .expect("the checkpoint must be inside the blocked backend write before stopping");
         let (trigger, shutdown) = carina_core::shutdown::testing::shutdown_channel();
         trigger.prioritize_cleanup();
         saver.stop(&shutdown).await;
         let outcome = tokio::time::timeout(std::time::Duration::from_secs(5), execution.as_mut())
             .await
-            .expect("stopping the saver must reject the queued record wait");
+            .expect("stopping the saver must reject the record wait during a write");
         let ExecutionOutcome::Completed(owner) = outcome else {
             panic!("saver stop is a write failure")
         };
@@ -149,7 +225,10 @@ async fn exercise_real_record_write(lose_lock: bool, stop_before_write: bool) {
         assert!(backend.writes().is_empty());
         return;
     }
-    let writing = write_apply_checkpoint(checkpoint.as_ref(), &fixed, 0);
+    let serial = StateWriteSerial {
+        latest_attempted_serial: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+    };
+    let writing = write_apply_checkpoint(checkpoint.as_ref(), &fixed, serial);
     tokio::pin!(writing);
     if lose_lock {
         let error = tokio::time::timeout(std::time::Duration::from_secs(5), writing.as_mut())
@@ -229,15 +308,20 @@ async fn exercise_real_record_write(lose_lock: bool, stop_before_write: bool) {
 
 #[tokio::test(start_paused = true)]
 async fn matching_create_record_is_acknowledged_only_after_backend_write() {
-    exercise_real_record_write(false, false).await;
+    exercise_real_record_write(RecordWriteCase::Matching).await;
 }
 
 #[tokio::test(start_paused = true)]
 async fn record_write_lock_loss_fails_create_without_dispatch() {
-    exercise_real_record_write(true, false).await;
+    exercise_real_record_write(RecordWriteCase::LockLost).await;
 }
 
 #[tokio::test(start_paused = true)]
-async fn stopping_saver_rejects_queued_create_record_waiters() {
-    exercise_real_record_write(false, true).await;
+async fn stopping_saver_rejects_create_record_waiters_during_a_write() {
+    exercise_real_record_write(RecordWriteCase::StopDuringWrite).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn state_build_failure_rejects_create_without_dispatch_or_serial_consumption() {
+    exercise_real_record_write(RecordWriteCase::BuildFailure).await;
 }

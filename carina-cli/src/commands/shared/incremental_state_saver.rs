@@ -103,6 +103,18 @@ impl<S> Drop for ClearCheckpointOnDrop<S> {
     }
 }
 
+/// A serial is consumed only after a checkpoint state has been built.
+pub(crate) struct StateWriteSerial {
+    latest_attempted_serial: Arc<AtomicU64>,
+}
+
+impl StateWriteSerial {
+    fn assign_to(self, state: &mut StateFile) {
+        state.serial = self.latest_attempted_serial.fetch_add(1, Ordering::SeqCst);
+        state.increment_serial();
+    }
+}
+
 /// Fixed apply-start inputs, retained by the saver for all checkpoint writes.
 pub(crate) struct ApplyCheckpointWriter<S> {
     base_state: StateFile,
@@ -127,7 +139,7 @@ impl<S> ApplyCheckpointWriter<S> {
 pub(crate) async fn write_apply_checkpoint<S: Clone>(
     checkpoint: &carina_core::executor::ExecutionCheckpoint<S>,
     fixed: &ApplyCheckpointWriter<S>,
-    serial: u64,
+    serial: StateWriteSerial,
 ) -> Result<(), AppError> {
     use carina_core::executor::CheckpointWriteError;
     let result = async {
@@ -135,8 +147,7 @@ pub(crate) async fn write_apply_checkpoint<S: Clone>(
             .inputs
             .build_state(fixed.base_state.clone(), checkpoint.result())?
             .into_state();
-        state.serial = serial;
-        state.increment_serial();
+        serial.assign_to(&mut state);
         checkpoint
             .commit(&state, |state| fixed.writer.write_state(state))
             .await
@@ -198,24 +209,26 @@ impl<S: Send + Sync + 'static> IncrementalStateSaver<S> {
     ) -> Self {
         let base = base_state.clone();
         let build_state = Arc::new(build_state);
-        Self::start_with_write(base_state, move |snapshot: Arc<S>, serial| {
-            let base = base.clone();
-            let build_state = Arc::clone(&build_state);
-            let writer = writer.clone();
-            Box::pin(async move {
-                let mut state = build_state(base, snapshot.as_ref())?;
-                state.serial = serial;
-                state.increment_serial();
-                writer.write_state(&state).await.map_err(AppError::Backend)
-            })
-        })
+        Self::start_with_write(
+            base_state,
+            move |snapshot: Arc<S>, serial: StateWriteSerial| {
+                let base = base.clone();
+                let build_state = Arc::clone(&build_state);
+                let writer = writer.clone();
+                Box::pin(async move {
+                    let mut state = build_state(base, snapshot.as_ref())?;
+                    serial.assign_to(&mut state);
+                    writer.write_state(&state).await.map_err(AppError::Backend)
+                })
+            },
+        )
     }
 
     pub(crate) fn start_with_write(
         base_state: StateFile,
         write: impl Fn(
             Arc<S>,
-            u64,
+            StateWriteSerial,
         ) -> std::pin::Pin<
             Box<dyn std::future::Future<Output = Result<(), AppError>> + Send>,
         > + Send
@@ -248,8 +261,10 @@ impl<S: Send + Sync + 'static> IncrementalStateSaver<S> {
                 let Some(snapshot) = receiver.borrow_and_update().clone() else {
                     continue;
                 };
-                let previous_serial = task_serial.fetch_add(1, Ordering::SeqCst);
-                match write(snapshot, previous_serial).await {
+                let serial = StateWriteSerial {
+                    latest_attempted_serial: Arc::clone(&task_serial),
+                };
+                match write(snapshot, serial).await {
                     Ok(()) => warned_for_failure_streak = false,
                     Err(error) if lost_state_lock(&error) => break,
                     Err(error) => {
@@ -514,6 +529,63 @@ mod tests {
                 Ok(state)
             },
         )
+    }
+
+    #[tokio::test]
+    async fn failed_state_build_preserves_the_next_checkpoint_and_final_write_serials() {
+        let backend = Arc::new(RecordingBackend::immediate());
+        let mut base = StateFile::new();
+        base.serial = 41;
+        let build_failed = Arc::new(Notify::new());
+        let failed_notification = Arc::clone(&build_failed);
+        let build_attempts = AtomicUsize::new(0);
+        let saver = IncrementalStateSaver::start(
+            base,
+            MidRunStateWriter::unlocked_for_test(backend.clone()),
+            move |mut state, checkpoint: &u64| {
+                if build_attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                    failed_notification.notify_one();
+                    return Err(crate::error::AppError::Validation(
+                        "first state build failed".into(),
+                    ));
+                }
+                state.insert_export_json_for_test("checkpoint", serde_json::json!(checkpoint));
+                Ok(state)
+            },
+        );
+        let publisher = saver.publisher();
+        publisher.send_replace(Some(Arc::new(1)));
+        build_failed.notified().await;
+        assert!(backend.writes().is_empty());
+        assert_eq!(backend.attempts.load(Ordering::SeqCst), 0);
+        assert_eq!(saver.final_state_base().into_state().serial, 41);
+
+        publisher.send_replace(Some(Arc::new(2)));
+        backend.write_completed.notified().await;
+        assert_eq!(backend.writes(), [2]);
+        assert_eq!(
+            backend.serials(),
+            [42],
+            "a failed build must not reserve a serial"
+        );
+
+        let mut final_state = saver.stop(&ShutdownToken::running()).await.into_state();
+        assert_eq!(
+            final_state.serial, 42,
+            "final state starts at the last attempted write"
+        );
+        final_state.insert_export_json_for_test("checkpoint", serde_json::json!(99));
+        let lock = StateLock::disabled_for_test();
+        let super::super::lock_heartbeat::StateLockMode::Disabled(disabled) = lock.as_ref().mode()
+        else {
+            unreachable!()
+        };
+        save_state_unlocked(backend.as_ref(), disabled, &mut final_state)
+            .await
+            .unwrap();
+        assert_eq!(backend.writes(), [2, 99]);
+        assert_eq!(backend.serials(), [42, 43]);
+        assert_eq!(final_state.serial, 43);
     }
 
     #[tokio::test]
