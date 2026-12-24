@@ -655,6 +655,33 @@ pub struct StateFile {
     loaded_rows: Option<LoadedStateRows>,
 }
 
+/// An immutable state document whose serial was advanced for a write.
+/// Only [`StateFile::prepare_write`] and [`StateFile::prepare_write_after`]
+/// can construct it. The document stays borrowed until the write completes.
+///
+/// ```compile_fail,E0451
+/// use carina_state::{PreparedStateWrite, StateFile};
+/// fn forge(state: &StateFile) -> PreparedStateWrite<'_> {
+///     PreparedStateWrite { state }
+/// }
+/// ```
+#[must_use]
+pub struct PreparedStateWrite<'a> {
+    state: &'a StateFile,
+}
+
+impl AsRef<StateFile> for PreparedStateWrite<'_> {
+    fn as_ref(&self) -> &StateFile {
+        self.state
+    }
+}
+
+impl carina_core::executor::CreateRecordRows for PreparedStateWrite<'_> {
+    fn create_record_rows(&self) -> impl Iterator<Item = (ResourceId, &CurrentInstance)> {
+        carina_core::executor::CreateRecordRows::create_record_rows(self.state)
+    }
+}
+
 impl carina_core::executor::CreateRecordRows for StateFile {
     fn create_record_rows(&self) -> impl Iterator<Item = (ResourceId, &CurrentInstance)> {
         self.resources()
@@ -976,6 +1003,19 @@ impl StateFile {
     pub fn increment_serial(&mut self) {
         self.serial += 1;
         self.carina_version = env!("CARGO_PKG_VERSION").to_string();
+    }
+
+    /// Advance the serial and borrow the resulting document for one write.
+    pub fn prepare_write(&mut self) -> PreparedStateWrite<'_> {
+        self.increment_serial();
+        PreparedStateWrite { state: self }
+    }
+
+    /// Advance past a saver's reserved previous serial without moving this
+    /// document's serial backwards.
+    pub fn prepare_write_after(&mut self, previous_serial: u64) -> PreparedStateWrite<'_> {
+        self.serial = self.serial.max(previous_serial);
+        self.prepare_write()
     }
 
     pub(crate) fn validate_unique_identities(&self) -> Result<(), String> {

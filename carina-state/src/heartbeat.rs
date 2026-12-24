@@ -179,8 +179,19 @@ impl LockHeartbeat {
 impl LockedStateWriter {
     /// Write state with the heartbeat's current lock capability while
     /// excluding renewal from the same capability slot.
-    /// The caller prepares the serial before lending the immutable document.
-    pub async fn write_state(&self, state: &crate::StateFile) -> crate::BackendResult<()> {
+    ///
+    /// A plain state document cannot bypass serial preparation.
+    ///
+    /// ```compile_fail,E0308
+    /// use carina_state::{LockedStateWriter, StateFile};
+    /// async fn unprepared(writer: &LockedStateWriter, state: &StateFile) {
+    ///     writer.write_state(state).await.unwrap();
+    /// }
+    /// ```
+    pub async fn write_state(
+        &self,
+        state: &crate::PreparedStateWrite<'_>,
+    ) -> crate::BackendResult<()> {
         let slot = self.ownership.lock.lock().await;
         if let Some(error) = self.ownership.lock_loss_error() {
             return Err(error);
@@ -188,7 +199,10 @@ impl LockedStateWriter {
         let current = slot
             .as_ref()
             .expect("heartbeat lock must exist while its writer is alive");
-        let result = self.backend.write_state_locked(state, current).await;
+        let result = self
+            .backend
+            .write_state_locked(state.as_ref(), current)
+            .await;
         if let Err(error @ BackendError::LockNotHeld(_)) = &result {
             self.ownership.record_lock_loss(error);
         }
@@ -552,7 +566,7 @@ mod tests {
         let mut state = StateFile::with_lineage("00000000-0000-0000-0000-000000004814".into());
         state.serial = 41;
         state.carina_version = "older-version".into();
-        state.increment_serial();
+        let document = state.prepare_write();
 
         // This exact JSON is the locked writer's pre-refactor output for serial 41.
         let expected = format!(
@@ -567,8 +581,7 @@ mod tests {
 "#,
             env!("CARGO_PKG_VERSION"),
         );
-        let document: &StateFile = &state;
-        writer.write_state(document).await.unwrap();
+        writer.write_state(&document).await.unwrap();
         assert_eq!(std::fs::read_to_string(&state_path).unwrap(), expected);
         assert_eq!(
             state.serial, 42,
@@ -589,9 +602,9 @@ mod tests {
 
         backend.renewal_started.notified().await;
         let mut state = StateFile::new();
-        state.increment_serial();
+        let document = state.prepare_write();
         writer
-            .write_state(&state)
+            .write_state(&document)
             .await
             .expect("writer must wait for the renewal and keep ownership");
         let renewals_after_write = backend.renewals.load(Ordering::SeqCst);

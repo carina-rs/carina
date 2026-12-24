@@ -2,7 +2,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use carina_core::shutdown::{CleanupInterrupted, LoopStep, ShutdownToken};
-use carina_state::{BackendError, LockedStateWriter, StateBackend, StateFile};
+use carina_state::{BackendError, LockedStateWriter, PreparedStateWrite, StateBackend, StateFile};
 use tokio::sync::{oneshot, watch};
 use tokio::task::JoinHandle;
 
@@ -43,12 +43,14 @@ impl MidRunStateWriter {
         }
     }
 
-    /// Write a document whose serial was already prepared by the caller.
-    pub(crate) async fn write_state(&self, state: &StateFile) -> carina_state::BackendResult<()> {
+    pub(crate) async fn write_state(
+        &self,
+        state: &PreparedStateWrite<'_>,
+    ) -> carina_state::BackendResult<()> {
         match self {
             Self::Locked(writer) => writer.write_state(state).await,
             Self::Unlocked { backend, section } => {
-                backend.write_state(state, section.as_ref()).await
+                backend.write_state(state.as_ref(), section.as_ref()).await
             }
         }
     }
@@ -59,8 +61,8 @@ impl MidRunStateWriter {
         removed: &carina_state::RemovedRows,
     ) -> Result<(), AppError> {
         removed.apply_to(state);
-        state.increment_serial();
-        self.write_state(state).await.map_err(AppError::Backend)
+        let prepared = state.prepare_write();
+        self.write_state(&prepared).await.map_err(AppError::Backend)
     }
 }
 
@@ -109,9 +111,9 @@ pub(crate) struct StateWriteSerial {
 }
 
 impl StateWriteSerial {
-    fn assign_to(self, state: &mut StateFile) {
-        state.serial = self.latest_attempted_serial.fetch_add(1, Ordering::SeqCst);
-        state.increment_serial();
+    fn assign_to(self, state: &mut StateFile) -> PreparedStateWrite<'_> {
+        let previous_serial = self.latest_attempted_serial.fetch_add(1, Ordering::SeqCst);
+        state.prepare_write_after(previous_serial)
     }
 }
 
@@ -147,9 +149,9 @@ pub(crate) async fn write_apply_checkpoint<S: Clone>(
             .inputs
             .build_state(fixed.base_state.clone(), checkpoint.result())?
             .into_state();
-        serial.assign_to(&mut state);
+        let prepared = serial.assign_to(&mut state);
         checkpoint
-            .commit(&state, |state| fixed.writer.write_state(state))
+            .commit(&prepared, |state| fixed.writer.write_state(state))
             .await
             .map(|_| ())
             .map_err(AppError::Checkpoint)
@@ -217,8 +219,11 @@ impl<S: Send + Sync + 'static> IncrementalStateSaver<S> {
                 let writer = writer.clone();
                 Box::pin(async move {
                     let mut state = build_state(base, snapshot.as_ref())?;
-                    serial.assign_to(&mut state);
-                    writer.write_state(&state).await.map_err(AppError::Backend)
+                    let prepared = serial.assign_to(&mut state);
+                    writer
+                        .write_state(&prepared)
+                        .await
+                        .map_err(AppError::Backend)
                 })
             },
         )

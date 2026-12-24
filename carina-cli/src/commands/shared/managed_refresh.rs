@@ -478,8 +478,8 @@ impl MissingStateRetirements {
             }
         }
         if !retired.is_empty() {
-            next.increment_serial();
-            writer.write_state(&next).await?;
+            let prepared = next.prepare_write();
+            writer.write_state(&prepared).await?;
             *state = next;
             for (id, protected) in retired {
                 println!(
