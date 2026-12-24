@@ -1082,6 +1082,7 @@ pub(crate) async fn save_state_locked(
     backend
         .write_state_locked(state, &renewed)
         .await
+        .map(|_| ())
         .map_err(AppError::Backend)
 }
 
@@ -1098,6 +1099,7 @@ pub(crate) async fn save_state_locked_after_execute(
             backend
                 .write_state_locked_for_cleanup(state, lock)
                 .await
+                .map(|_| ())
                 .map_err(AppError::Backend)
         }
     }
@@ -1116,6 +1118,7 @@ pub(crate) async fn save_state_unlocked(
     backend
         .write_state(state, unlocked.section())
         .await
+        .map(|_| ())
         .map_err(AppError::Backend)
 }
 
@@ -1132,6 +1135,7 @@ pub(crate) async fn save_state_unlocked_after_execute(
             backend
                 .write_state_for_cleanup(state, disabled.section())
                 .await
+                .map(|_| ())
                 .map_err(AppError::Backend)
         }
     }

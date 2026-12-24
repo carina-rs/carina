@@ -1000,7 +1000,7 @@ impl S3Backend {
         state: &StateFile,
         operation: StateWriteOperation,
         write_lock: StateWriteLock<'_>,
-    ) -> BackendResult<()> {
+    ) -> BackendResult<crate::StateWritten> {
         let body = Self::state_body(state)?;
         let mut cached_etag = self.cached_state_etag();
         if matches!(cached_etag, CachedStateEtag::Unknown) {
@@ -1031,7 +1031,7 @@ impl S3Backend {
             {
                 StatePutOutcome::Written(etag) => {
                     self.set_cached_state_etag(CachedStateEtag::Etag(etag));
-                    return Ok(());
+                    return Ok(crate::StateWritten);
                 }
                 StatePutOutcome::Conflict if attempt < STATE_WRITE_MAX_ATTEMPTS => {
                     cached_etag = self.head_state_etag(operation).await?;
@@ -1125,7 +1125,7 @@ impl S3Backend {
         &self,
         state: &StateFile,
         write_lock: StateWriteLock<'_>,
-    ) -> BackendResult<()> {
+    ) -> BackendResult<crate::StateWritten> {
         self.write_state_conditionally(state, StateWriteOperation::Cleanup, write_lock)
             .await
     }
@@ -1273,7 +1273,7 @@ impl StateBackend for S3Backend {
         &self,
         state: &StateFile,
         _section: &carina_core::shutdown::CleanupSection,
-    ) -> BackendResult<()> {
+    ) -> BackendResult<crate::StateWritten> {
         self.write_state_conditionally(state, StateWriteOperation::Normal, StateWriteLock::Unlocked)
             .await
     }
@@ -1334,7 +1334,7 @@ impl StateBackend for S3Backend {
         &self,
         state: &StateFile,
         lock: &crate::HeldLock,
-    ) -> BackendResult<()> {
+    ) -> BackendResult<crate::StateWritten> {
         self.verify_state_write_lock(lock, StateWriteOperation::Normal)
             .await?;
         self.write_state_conditionally(
@@ -1350,7 +1350,7 @@ impl StateBackend for S3Backend {
         state: &StateFile,
         _permit: &crate::CleanupPermit<'_>,
         _section: &carina_core::shutdown::CleanupSection,
-    ) -> BackendResult<()> {
+    ) -> BackendResult<crate::StateWritten> {
         self.write_state_for_cleanup_operation(state, StateWriteLock::Unlocked)
             .await
     }
@@ -1360,7 +1360,7 @@ impl StateBackend for S3Backend {
         state: &StateFile,
         lock: &crate::HeldLock,
         _permit: &crate::CleanupPermit<'_>,
-    ) -> BackendResult<()> {
+    ) -> BackendResult<crate::StateWritten> {
         // Releasing first, or racing release against this write, is unsafe:
         // another process could acquire the now-free lock after our ownership
         // check but before the state PUT. Keep state-before-release.

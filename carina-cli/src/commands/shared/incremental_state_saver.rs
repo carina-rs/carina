@@ -46,7 +46,7 @@ impl MidRunStateWriter {
     pub(crate) async fn write_state(
         &self,
         state: &PreparedStateWrite<'_>,
-    ) -> carina_state::BackendResult<()> {
+    ) -> carina_state::BackendResult<carina_state::StateWritten> {
         match self {
             Self::Locked(writer) => writer.write_state(state).await,
             Self::Unlocked { backend, section } => {
@@ -62,7 +62,10 @@ impl MidRunStateWriter {
     ) -> Result<(), AppError> {
         removed.apply_to(state);
         let prepared = state.prepare_write();
-        self.write_state(&prepared).await.map_err(AppError::Backend)
+        self.write_state(&prepared)
+            .await
+            .map(|_| ())
+            .map_err(AppError::Backend)
     }
 }
 
@@ -223,6 +226,7 @@ impl<S: Send + Sync + 'static> IncrementalStateSaver<S> {
                     writer
                         .write_state(&prepared)
                         .await
+                        .map(|_| ())
                         .map_err(AppError::Backend)
                 })
             },
@@ -396,6 +400,7 @@ mod tests {
         release_first: Semaphore,
         write_completed: Notify,
         lose_lock: AtomicBool,
+        reject_stale: AtomicBool,
     }
 
     impl RecordingBackend {
@@ -409,6 +414,7 @@ mod tests {
                 release_first: Semaphore::new(0),
                 write_completed: Notify::new(),
                 lose_lock: AtomicBool::new(false),
+                reject_stale: AtomicBool::new(false),
             }
         }
 
@@ -455,8 +461,16 @@ mod tests {
             &self,
             state: &StateFile,
             _section: &carina_core::shutdown::CleanupSection,
-        ) -> BackendResult<()> {
+        ) -> BackendResult<carina_state::StateWritten> {
             let attempt = self.attempts.fetch_add(1, Ordering::SeqCst);
+            if self.reject_stale.load(Ordering::SeqCst) {
+                self.write_completed.notify_one();
+                return Err(BackendError::StaleStateWrite {
+                    lineage: state.lineage.clone(),
+                    serial: state.serial,
+                    last_written: state.serial + 1,
+                });
+            }
             if self.lose_lock.load(Ordering::SeqCst) {
                 self.write_completed.notify_one();
                 return Err(BackendError::LockNotHeld(
@@ -480,7 +494,7 @@ mod tests {
                 .expect("serials lock")
                 .push(state.serial);
             self.write_completed.notify_one();
-            Ok(())
+            Ok(carina_state::StateWritten)
         }
 
         async fn acquire_lock(
@@ -509,7 +523,7 @@ mod tests {
             &self,
             state: &StateFile,
             _lock: &carina_state::HeldLock,
-        ) -> BackendResult<()> {
+        ) -> BackendResult<carina_state::StateWritten> {
             self.write_state(state, &carina_core::shutdown::testing::cleanup_section())
                 .await
         }

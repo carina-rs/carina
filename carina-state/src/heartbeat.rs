@@ -191,7 +191,7 @@ impl LockedStateWriter {
     pub async fn write_state(
         &self,
         state: &crate::PreparedStateWrite<'_>,
-    ) -> crate::BackendResult<()> {
+    ) -> crate::BackendResult<crate::StateWritten> {
         let slot = self.ownership.lock.lock().await;
         if let Some(error) = self.ownership.lock_loss_error() {
             return Err(error);
@@ -421,8 +421,8 @@ mod tests {
             &self,
             _state: &StateFile,
             _section: &carina_core::shutdown::CleanupSection,
-        ) -> BackendResult<()> {
-            Ok(())
+        ) -> BackendResult<crate::StateWritten> {
+            Ok(crate::StateWritten)
         }
 
         async fn acquire_lock(
@@ -478,7 +478,7 @@ mod tests {
             &self,
             _state: &StateFile,
             lock: &crate::HeldLock,
-        ) -> BackendResult<()> {
+        ) -> BackendResult<crate::StateWritten> {
             self.renewals_at_write
                 .store(self.renewals.load(Ordering::SeqCst), Ordering::SeqCst);
             if self.renewing.load(Ordering::SeqCst) {
@@ -491,7 +491,7 @@ mod tests {
                 .is_some_and(|last_updated| last_updated == lock.last_updated());
             self.write_used_latest_lock
                 .store(used_latest, Ordering::SeqCst);
-            Ok(())
+            Ok(crate::StateWritten)
         }
 
         async fn force_unlock(&self, _lock_id: &str) -> BackendResult<()> {

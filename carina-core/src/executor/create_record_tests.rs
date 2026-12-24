@@ -1,6 +1,7 @@
 //! #4814 contracts for executor-owned records and acknowledged state writes.
 use super::*;
 use crate::executor::{ExecutionCheckpoint, ExecutionWriteback};
+use crate::state_document::StateWritten;
 use std::future::Future;
 use std::pin::Pin;
 use tokio::sync::{Semaphore, mpsc};
@@ -114,7 +115,7 @@ async fn create_record_write_failure_fails_all_waiters_without_dispatch() {
     let error = failed
         .commit(&document, |document| {
             assert!(std::ptr::eq(document, expected_document));
-            std::future::ready(Err::<(), _>(std::io::Error::new(
+            std::future::ready(Err::<StateWritten, _>(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
                 "record checkpoint is unwritable",
             )))
@@ -210,7 +211,7 @@ async fn create_record_commit_acknowledges_only_after_immutable_document_write()
         write_started.set(true);
         async {
             release_write.acquire().await.unwrap().forget();
-            Ok::<(), std::io::Error>(())
+            Ok::<_, std::io::Error>(StateWritten)
         }
     });
     let waiting = waiting.wait();
@@ -789,7 +790,7 @@ async fn reject_mismatched_written_record(written: WrittenRecord) {
     let document = crate::test_utils::CreateRecordTestDocument::new(rows);
     let error = checkpoint
         .commit(&document, |_| {
-            std::future::ready(Ok::<(), std::io::Error>(()))
+            std::future::ready(Ok::<_, std::io::Error>(StateWritten))
         })
         .await
         .expect_err("written state is missing this record identity");

@@ -351,7 +351,7 @@ impl StateBackend for LocalBackend {
         &self,
         state: &StateFile,
         _section: &carina_core::shutdown::CleanupSection,
-    ) -> BackendResult<()> {
+    ) -> BackendResult<crate::StateWritten> {
         let state = state.clone();
         let state_path = self.state_path.clone();
         let state_write = Arc::clone(&self.state_write);
@@ -377,16 +377,17 @@ impl StateBackend for LocalBackend {
                 BackendError::Serialization(format!("Failed to serialize state: {error}"))
             })?;
 
-            if write_state
-                .last_written
-                .as_ref()
-                .is_some_and(|last| last.lineage == state.lineage && state.serial <= last.serial)
+            if let Some(last) = &write_state.last_written
+                && last.lineage == state.lineage
+                && state.serial <= last.serial
             {
-                // A cancelled spawn_blocking write may finish after its newer
-                // replacement. The newer same-lineage state is already the
-                // desired durable result, so treating this as success keeps
-                // write retries idempotent without weakening lineage checks.
-                return Ok(());
+                // An abandoned older write cannot overwrite its replacement
+                // or claim that its own document reached durable state.
+                return Err(BackendError::StaleStateWrite {
+                    lineage: state.lineage.clone(),
+                    serial: state.serial,
+                    last_written: last.serial,
+                });
             }
 
             state_path
@@ -399,7 +400,7 @@ impl StateBackend for LocalBackend {
                 lineage: state.lineage.clone(),
                 serial: state.serial,
             });
-            Ok(())
+            Ok(crate::StateWritten)
         })
         .await
         .map_err(|error| BackendError::Io(format!("Local state write task failed: {error}")))?
@@ -579,7 +580,7 @@ impl StateBackend for LocalBackend {
         &self,
         state: &StateFile,
         lock: &crate::HeldLock,
-    ) -> BackendResult<()> {
+    ) -> BackendResult<crate::StateWritten> {
         // Verify the lock is still held by us before writing state
         let content = match self.lock_path.read_to_string_async().await {
             Ok(c) => c,
@@ -1222,11 +1223,50 @@ mod tests {
             *released.lock().unwrap() = true;
             wake.notify_one();
         }
-        older_write.await.unwrap().unwrap();
+        let error = older_write.await.unwrap().unwrap_err();
+        assert!(matches!(
+            error,
+            BackendError::StaleStateWrite {
+                ref lineage,
+                serial: 1,
+                last_written: 2,
+            }
+                if lineage == &newer.lineage
+        ));
 
         let persisted = backend.read_state().await.unwrap().unwrap();
         assert_eq!(persisted.lineage, newer.lineage);
         assert_eq!(persisted.serial, newer.serial);
+    }
+
+    #[tokio::test]
+    async fn same_lineage_serial_not_advanced_is_rejected_without_overwriting() {
+        let dir = tempdir().unwrap();
+        let state_path = dir.path().join("test.state.json");
+        let backend = LocalBackend::with_path(state_path.clone());
+        let mut state = StateFile::new();
+        state.increment_serial();
+        backend
+            .write_state(&state, &cleanup_section())
+            .await
+            .unwrap();
+        let written = std::fs::read(&state_path).unwrap();
+
+        state.insert_export_json_for_test("unwritten", serde_json::json!(true));
+        let error = backend
+            .write_state(&state, &cleanup_section())
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            BackendError::StaleStateWrite {
+                ref lineage,
+                serial: 1,
+                last_written: 1,
+            }
+                if lineage == &state.lineage
+        ));
+        assert_eq!(std::fs::read(&state_path).unwrap(), written);
     }
 
     #[tokio::test]

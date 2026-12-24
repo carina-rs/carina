@@ -253,8 +253,8 @@ mod tests {
             &self,
             _state: &StateFile,
             _section: &carina_core::shutdown::CleanupSection,
-        ) -> BackendResult<()> {
-            Ok(())
+        ) -> BackendResult<carina_state::StateWritten> {
+            Ok(carina_state::StateWritten)
         }
 
         async fn acquire_lock(
@@ -290,8 +290,8 @@ mod tests {
             &self,
             _state: &StateFile,
             _lock: &carina_state::HeldLock,
-        ) -> BackendResult<()> {
-            Ok(())
+        ) -> BackendResult<carina_state::StateWritten> {
+            Ok(carina_state::StateWritten)
         }
 
         async fn force_unlock(&self, _lock_id: &str) -> BackendResult<()> {

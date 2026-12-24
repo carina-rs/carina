@@ -313,7 +313,7 @@ impl PublishedBackend {
         &self,
         state: &crate::StateFile,
         section: &carina_core::shutdown::CleanupSection,
-    ) -> BackendResult<()> {
+    ) -> BackendResult<crate::StateWritten> {
         self.backend
             .write_state_for_cleanup(state, &CleanupPermit::new(self), section)
             .await
@@ -323,7 +323,7 @@ impl PublishedBackend {
         &self,
         state: &crate::StateFile,
         lock: &crate::HeldLock,
-    ) -> BackendResult<()> {
+    ) -> BackendResult<crate::StateWritten> {
         self.backend
             .write_state_locked_for_cleanup(state, lock, &CleanupPermit::new(self))
             .await
@@ -390,7 +390,7 @@ impl MigrationBackends {
         &self,
         state: &crate::StateFile,
         section: &carina_core::shutdown::CleanupSection,
-    ) -> BackendResult<()> {
+    ) -> BackendResult<crate::StateWritten> {
         self.target.write_state(state, section).await
     }
 

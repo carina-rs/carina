@@ -72,7 +72,7 @@ impl carina_state::StateBackend for UnavailableStorageBackend {
         &self,
         _: &carina_state::StateFile,
         _section: &carina_core::shutdown::CleanupSection,
-    ) -> carina_state::BackendResult<()> {
+    ) -> carina_state::BackendResult<carina_state::StateWritten> {
         panic!("unavailable storage must not be written")
     }
 
@@ -80,7 +80,7 @@ impl carina_state::StateBackend for UnavailableStorageBackend {
         &self,
         _: &carina_state::StateFile,
         _: &carina_state::HeldLock,
-    ) -> carina_state::BackendResult<()> {
+    ) -> carina_state::BackendResult<carina_state::StateWritten> {
         panic!("unavailable storage must not be written under a lock")
     }
 

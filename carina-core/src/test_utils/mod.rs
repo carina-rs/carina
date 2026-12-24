@@ -82,7 +82,9 @@ pub fn acknowledge_checkpoint<S>(
     let document = CreateRecordTestDocument::from_checkpoint(checkpoint);
     checkpoint
         .commit(&document, |_| {
-            std::future::ready(Ok::<(), std::convert::Infallible>(()))
+            std::future::ready(Ok::<_, std::convert::Infallible>(
+                crate::state_document::StateWritten,
+            ))
         })
         .now_or_never()
         .expect("fixture document write completes synchronously")

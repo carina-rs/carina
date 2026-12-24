@@ -15,7 +15,7 @@ use crate::provider::{
     HostCreateFailure, HostCreateOutcome, HostError, HostProvider, Timestamp, UnknownCreateOutcome,
 };
 use crate::resource::{ModuleSource, ResourceId};
-use crate::state_document::CurrentInstance;
+use crate::state_document::{CurrentInstance, StateWritten};
 
 /// Internal identity extracted from an outcome-unknown current instance.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -338,9 +338,9 @@ pub trait CreateRecordRows {
 /// Its fields are private, and it cannot be cloned or serialized.
 ///
 /// ```compile_fail,E0451
-/// use carina_core::executor::Written;
+/// use carina_core::{executor::Written, state_document::StateWritten};
 /// fn forge<D>(document: &D) -> Written<'_, D> {
-///     Written { document }
+///     Written { document, _receipt: StateWritten }
 /// }
 /// ```
 ///
@@ -359,6 +359,7 @@ pub trait CreateRecordRows {
 /// ```
 pub struct Written<'d, D: ?Sized> {
     document: &'d D,
+    _receipt: StateWritten,
 }
 
 impl<D: ?Sized> std::fmt::Debug for Written<'_, D> {
@@ -417,10 +418,21 @@ impl<S> ExecutionCheckpoint<S> {
     /// The writer receives a shared reference and cannot mutate the document.
     ///
     /// ```compile_fail,E0308
-    /// use carina_core::executor::{CreateRecordRows, ExecutionCheckpoint};
+    /// use carina_core::{executor::{CreateRecordRows, ExecutionCheckpoint}, state_document::StateWritten};
     /// async fn cannot_mutate_document<D: CreateRecordRows>(checkpoint: &ExecutionCheckpoint, document: &D) {
     ///     let _ = checkpoint.commit(document, |document| {
     ///         let _: &mut D = document;
+    ///         std::future::ready(Ok::<_, std::io::Error>(StateWritten))
+    ///     }).await;
+    /// }
+    /// ```
+    ///
+    /// A unit-valued success cannot stand in for a backend write receipt.
+    ///
+    /// ```compile_fail,E0271
+    /// use carina_core::executor::{CreateRecordRows, ExecutionCheckpoint};
+    /// async fn no_receipt<D: CreateRecordRows>(checkpoint: &ExecutionCheckpoint, document: &D) {
+    ///     let _ = checkpoint.commit(document, |_| {
     ///         std::future::ready(Ok::<(), std::io::Error>(()))
     ///     }).await;
     /// }
@@ -433,14 +445,20 @@ impl<S> ExecutionCheckpoint<S> {
     where
         D: CreateRecordRows + ?Sized,
         E: std::error::Error + Send + Sync + 'static,
-        Fut: std::future::Future<Output = Result<(), E>>,
+        Fut: std::future::Future<Output = Result<StateWritten, E>>,
     {
-        if let Err(error) = write(document).await {
-            let error = CheckpointWriteError::new(error);
-            self.reject(error.clone());
-            return Err(error);
-        }
-        let written = Written { document };
+        let receipt = match write(document).await {
+            Ok(receipt) => receipt,
+            Err(error) => {
+                let error = CheckpointWriteError::new(error);
+                self.reject(error.clone());
+                return Err(error);
+            }
+        };
+        let written = Written {
+            document,
+            _receipt: receipt,
+        };
         let rows: HashSet<_> = written
             .document
             .create_record_rows()

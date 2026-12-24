@@ -19,12 +19,15 @@ use carina_provider_mock::{
 enum RecordWriteCase {
     Matching,
     LockLost,
+    Stale,
     StopDuringWrite,
     BuildFailure,
 }
 
 async fn exercise_real_record_write(case: RecordWriteCase) {
     let lose_lock = matches!(case, RecordWriteCase::LockLost);
+    let stale = matches!(case, RecordWriteCase::Stale);
+    let write_fails = lose_lock || stale;
     let stop_during_write = matches!(case, RecordWriteCase::StopDuringWrite);
     let fail_build = matches!(case, RecordWriteCase::BuildFailure);
     let directory = tempfile::tempdir().unwrap();
@@ -123,6 +126,7 @@ async fn exercise_real_record_write(case: RecordWriteCase) {
     // itself from the same checkpoint whose acknowledgement it will settle.
     let backend = Arc::new(RecordingBackend::slow_first());
     backend.lose_lock.store(lose_lock, Ordering::SeqCst);
+    backend.reject_stale.store(stale, Ordering::SeqCst);
     let writer = MidRunStateWriter::unlocked_for_test(backend.clone());
     let mut base = StateFile::new();
     base.insert_export_json_for_test("checkpoint", serde_json::json!(1));
@@ -215,11 +219,11 @@ async fn exercise_real_record_write(case: RecordWriteCase) {
     };
     let writing = write_apply_checkpoint(checkpoint.as_ref(), &fixed, serial);
     tokio::pin!(writing);
-    if lose_lock {
+    if write_fails {
         let error = writing
             .as_mut()
             .await
-            .expect_err("lost lock rejects the create");
+            .expect_err("a rejected state write must prevent dispatch");
         assert_eq!(error.to_string(), "create record write failed");
         let rendered = crate::error::format_error_with_source_chain(&error);
         assert_eq!(
@@ -227,21 +231,37 @@ async fn exercise_real_record_write(case: RecordWriteCase) {
             1,
             "{rendered}"
         );
-        assert_eq!(
-            rendered.matches("test lock was replaced").count(),
-            1,
-            "{rendered}"
-        );
+        if stale {
+            assert_eq!(
+                rendered.matches("State write rejected").count(),
+                1,
+                "{rendered}"
+            );
+        } else {
+            assert_eq!(
+                rendered.matches("test lock was replaced").count(),
+                1,
+                "{rendered}"
+            );
+        }
         let mut source: Option<&(dyn std::error::Error + 'static)> = Some(&error);
         let mut original = false;
         while let Some(error) = source {
-            original |= matches!(
-                error.downcast_ref::<BackendError>(),
-                Some(BackendError::LockNotHeld(_))
-            );
+            original |= match error.downcast_ref::<BackendError>() {
+                Some(BackendError::LockNotHeld(_)) => lose_lock,
+                Some(BackendError::StaleStateWrite {
+                    serial,
+                    last_written,
+                    ..
+                }) => stale && serial < last_written,
+                _ => false,
+            };
             source = error.source();
         }
-        assert!(original, "lock loss must survive as a typed source");
+        assert!(
+            original,
+            "the write failure must survive as its original typed source"
+        );
         assert!(backend.writes().is_empty());
     } else {
         tokio::select! {
@@ -261,7 +281,7 @@ async fn exercise_real_record_write(case: RecordWriteCase) {
         panic!("write rejection is not cancellation")
     };
     let final_checkpoint = owner.finish();
-    if lose_lock {
+    if write_fails {
         assert!(!provider_entry.exists());
         assert_eq!(
             (
@@ -295,6 +315,11 @@ async fn matching_create_record_is_acknowledged_only_after_backend_write() {
 #[tokio::test]
 async fn record_write_lock_loss_fails_create_without_dispatch() {
     exercise_real_record_write(RecordWriteCase::LockLost).await;
+}
+
+#[tokio::test]
+async fn record_write_stale_state_fails_create_without_dispatch() {
+    exercise_real_record_write(RecordWriteCase::Stale).await;
 }
 
 #[tokio::test]

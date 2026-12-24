@@ -2444,11 +2444,11 @@ impl StateBackend for MockBackend {
         &self,
         _state: &StateFile,
         _section: &carina_core::shutdown::CleanupSection,
-    ) -> carina_state::BackendResult<()> {
+    ) -> carina_state::BackendResult<carina_state::StateWritten> {
         if self.write_state_fails {
             Err(BackendError::Io("simulated write failure".to_string()))
         } else {
-            Ok(())
+            Ok(carina_state::StateWritten)
         }
     }
     async fn acquire_lock(
@@ -2478,7 +2478,7 @@ impl StateBackend for MockBackend {
         &self,
         state: &carina_state::StateFile,
         _lock: &carina_state::HeldLock,
-    ) -> carina_state::BackendResult<()> {
+    ) -> carina_state::BackendResult<carina_state::StateWritten> {
         self.write_state(state, &carina_core::shutdown::testing::cleanup_section())
             .await
     }
@@ -2587,9 +2587,9 @@ impl StateBackend for LockTrackingBackend {
         &self,
         _state: &StateFile,
         _section: &carina_core::shutdown::CleanupSection,
-    ) -> carina_state::BackendResult<()> {
+    ) -> carina_state::BackendResult<carina_state::StateWritten> {
         self.write_state_called.store(true, Ordering::SeqCst);
-        Ok(())
+        Ok(carina_state::StateWritten)
     }
     async fn acquire_lock(
         &self,
@@ -2618,9 +2618,9 @@ impl StateBackend for LockTrackingBackend {
         &self,
         _state: &carina_state::StateFile,
         _lock: &carina_state::HeldLock,
-    ) -> carina_state::BackendResult<()> {
+    ) -> carina_state::BackendResult<carina_state::StateWritten> {
         self.write_state_locked_called.store(true, Ordering::SeqCst);
-        Ok(())
+        Ok(carina_state::StateWritten)
     }
     async fn force_unlock(&self, _lock_id: &str) -> carina_state::BackendResult<()> {
         Ok(())
@@ -2740,9 +2740,9 @@ impl StateBackend for RefreshTestBackend {
         &self,
         state: &StateFile,
         _section: &carina_core::shutdown::CleanupSection,
-    ) -> carina_state::BackendResult<()> {
+    ) -> carina_state::BackendResult<carina_state::StateWritten> {
         *self.written_state.lock().unwrap() = Some(state.clone());
-        Ok(())
+        Ok(carina_state::StateWritten)
     }
     async fn acquire_lock(
         &self,
@@ -2770,7 +2770,7 @@ impl StateBackend for RefreshTestBackend {
         &self,
         state: &carina_state::StateFile,
         _lock: &carina_state::HeldLock,
-    ) -> carina_state::BackendResult<()> {
+    ) -> carina_state::BackendResult<carina_state::StateWritten> {
         self.write_state(state, &carina_core::shutdown::testing::cleanup_section())
             .await
     }
@@ -5211,9 +5211,9 @@ impl StateBackend for CapturingBackend {
         &self,
         state: &StateFile,
         _section: &carina_core::shutdown::CleanupSection,
-    ) -> carina_state::BackendResult<()> {
+    ) -> carina_state::BackendResult<carina_state::StateWritten> {
         *self.captured.lock().unwrap() = Some(state.clone());
-        Ok(())
+        Ok(carina_state::StateWritten)
     }
     async fn acquire_lock(
         &self,
@@ -5241,7 +5241,7 @@ impl StateBackend for CapturingBackend {
         &self,
         state: &carina_state::StateFile,
         _lock: &carina_state::HeldLock,
-    ) -> carina_state::BackendResult<()> {
+    ) -> carina_state::BackendResult<carina_state::StateWritten> {
         self.write_state(state, &carina_core::shutdown::testing::cleanup_section())
             .await
     }

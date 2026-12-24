@@ -2980,8 +2980,8 @@ mod tests {
             &self,
             _state: &StateFile,
             _section: &carina_core::shutdown::CleanupSection,
-        ) -> carina_state::BackendResult<()> {
-            Ok(())
+        ) -> carina_state::BackendResult<carina_state::StateWritten> {
+            Ok(carina_state::StateWritten)
         }
 
         async fn acquire_lock(
@@ -3013,7 +3013,7 @@ mod tests {
             &self,
             state: &StateFile,
             _lock: &carina_state::HeldLock,
-        ) -> carina_state::BackendResult<()> {
+        ) -> carina_state::BackendResult<carina_state::StateWritten> {
             self.write_state(state, &carina_core::shutdown::testing::cleanup_section())
                 .await
         }

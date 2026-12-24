@@ -5129,6 +5129,83 @@ async fn apply_cleanup_priority_persists_completed_state_and_releases_lock() {
 }
 
 #[tokio::test]
+async fn apply_cleanup_final_write_survives_an_abandoned_checkpoint_finishing_late() {
+    let fixture = ApplyCancellationFixture::new().with_resources(["a_completed", "z_waiting"]);
+    let loaded = load_configuration_with_config(
+        &ResolvedPath::new(fixture.config_path()).unwrap(),
+        fixture.provider_context(),
+        &SchemaRegistry::new(),
+    )
+    .expect("fixture must load");
+    let base_dir = get_base_dir(fixture.config_path());
+    let providers = ProviderLoad::load(
+        fixture.runtime(),
+        &loaded.parsed.providers,
+        &ResolvedPath::new(base_dir).unwrap(),
+        &mut crate::commands::human_provider_notices(fixture.runtime().color_mode()),
+    )
+    .expect("mock provider must load");
+    let validated = providers
+        .validate_config_pair(
+            loaded.parsed,
+            loaded.unresolved_parsed,
+            &ResolvedPath::new(base_dir).unwrap(),
+            false,
+            &loaded.duplicate_declarations,
+        )
+        .expect("fixture must validate");
+    let backend = fixture.lock_loss_backend_handle();
+    let held = backend.hold_next_completed_checkpoint();
+    let lock = backend
+        .acquire_lock("apply", carina_core::shutdown::testing::cleanup_section())
+        .await
+        .unwrap();
+    let observer = fixture.observer_factory();
+    let apply = run_apply_locked_canonical(
+        validated,
+        true,
+        backend,
+        StateLock::held(lock),
+        base_dir,
+        fixture.provider_context(),
+        fixture.cancel_token(),
+        &observer,
+        NonZeroUsize::new(1).unwrap(),
+    );
+    tokio::pin!(apply);
+    tokio::select! {
+        () = held.started() => {},
+        outcome = &mut apply => panic!("apply ended before its checkpoint write blocked: {outcome:?}"),
+    }
+    fixture.prioritize_cleanup();
+    let error = apply.await.unwrap_err();
+    assert!(matches!(error, AppError::Interrupted));
+    let state = fixture.read_state().await;
+    assert!(matches!(
+        state
+            .find_resource("mock", "test.resource", "a_completed")
+            .expect("the completed create must survive the interrupted checkpoint")
+            .current(),
+        carina_state::CurrentInstance::Applied { .. }
+    ));
+    assert!(
+        state
+            .find_resource("mock", "test.resource", "z_waiting")
+            .is_none(),
+        "a create whose record write never completed must remain unsent"
+    );
+    assert!(!fixture.lock_path().exists());
+    let final_bytes = std::fs::read(fixture.state_path()).unwrap();
+
+    held.release();
+    let (lineage, serial, last_written) = held.stale_result().await;
+    assert_eq!(lineage, state.lineage);
+    assert_eq!(serial + 1, state.serial);
+    assert_eq!(last_written, state.serial);
+    assert_eq!(std::fs::read(fixture.state_path()).unwrap(), final_bytes);
+}
+
+#[tokio::test]
 async fn run_apply_locked_with_create_failure_persists_resolved_export_only() {
     let fixture = ApplyCancellationFixture::new()
         .with_resources_and_exports(["a", "b"], &[("ax", "a.name"), ("bx", "b.id")]);

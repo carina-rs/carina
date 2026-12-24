@@ -20,6 +20,11 @@ pub const CURRENT_STATE_VERSION: u32 = 23;
 const MIN_READABLE_STATE_VERSION: u32 = 21;
 pub const CURRENT_EXPORTS_VERSION: u32 = 1;
 
+/// A backend's receipt that the requested state document was written.
+/// Backends return this only after completing a write, never for a stale skip.
+#[derive(Debug)]
+pub struct StateWritten;
+
 /// A complete resource ID read from a complete state document.
 ///
 /// Decoding JSON is deliberate evidence of a row, not authentication of its

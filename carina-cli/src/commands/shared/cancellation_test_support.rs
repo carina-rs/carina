@@ -18,6 +18,35 @@ pub(crate) struct LockLossBackend {
     renewal_failed: tokio::sync::Notify,
     locked_writes: AtomicUsize,
     releases: AtomicUsize,
+    held_checkpoint: Arc<HeldCheckpointWrite>,
+}
+
+/// Keeps a backend operation alive after its supervising saver is aborted.
+pub(crate) struct HeldCheckpointWrite {
+    enabled: AtomicBool,
+    started: tokio::sync::Notify,
+    release: tokio::sync::Semaphore,
+    completed: tokio::sync::Notify,
+    stale: std::sync::Mutex<Option<(String, u64, u64)>>,
+}
+
+impl HeldCheckpointWrite {
+    pub(crate) async fn started(&self) {
+        self.started.notified().await;
+    }
+
+    pub(crate) fn release(&self) {
+        self.release.add_permits(1);
+    }
+
+    pub(crate) async fn stale_result(&self) -> (String, u64, u64) {
+        self.completed.notified().await;
+        self.stale
+            .lock()
+            .unwrap()
+            .take()
+            .expect("the abandoned checkpoint must return the typed stale-write error")
+    }
 }
 
 impl LockLossBackend {
@@ -28,7 +57,19 @@ impl LockLossBackend {
             renewal_failed: tokio::sync::Notify::new(),
             locked_writes: AtomicUsize::new(0),
             releases: AtomicUsize::new(0),
+            held_checkpoint: Arc::new(HeldCheckpointWrite {
+                enabled: AtomicBool::new(false),
+                started: tokio::sync::Notify::new(),
+                release: tokio::sync::Semaphore::new(0),
+                completed: tokio::sync::Notify::new(),
+                stale: std::sync::Mutex::new(None),
+            }),
         }
+    }
+
+    pub(crate) fn hold_next_completed_checkpoint(&self) -> Arc<HeldCheckpointWrite> {
+        self.held_checkpoint.enabled.store(true, Ordering::SeqCst);
+        Arc::clone(&self.held_checkpoint)
     }
 
     pub(crate) fn provider_is_blocked(&self) {
@@ -72,7 +113,7 @@ impl StateBackend for LockLossBackend {
         &self,
         state: &StateFile,
         section: &carina_core::shutdown::CleanupSection,
-    ) -> BackendResult<()> {
+    ) -> BackendResult<carina_state::StateWritten> {
         self.inner.write_state(state, section).await
     }
 
@@ -106,12 +147,44 @@ impl StateBackend for LockLossBackend {
         &self,
         state: &StateFile,
         _lock: &carina_state::HeldLock,
-    ) -> BackendResult<()> {
+    ) -> BackendResult<carina_state::StateWritten> {
         self.locked_writes.fetch_add(1, Ordering::SeqCst);
         if self.fail_renewal.load(Ordering::SeqCst) {
             return Err(BackendError::LockNotHeld(
                 "test heartbeat lock was replaced".to_string(),
             ));
+        }
+        if state
+            .resources()
+            .iter()
+            .any(|row| matches!(row.current(), carina_state::CurrentInstance::Applied { .. }))
+            && self.held_checkpoint.enabled.swap(false, Ordering::SeqCst)
+        {
+            let held = Arc::clone(&self.held_checkpoint);
+            let inner = Arc::clone(&self.inner);
+            let state = state.clone();
+            // Dropping this join handle leaves the transport operation alive,
+            // like LocalBackend's already-dispatched spawn_blocking write.
+            let operation = tokio::spawn(async move {
+                held.started.notify_one();
+                held.release.acquire().await.unwrap().forget();
+                let result = inner
+                    .write_state(&state, &carina_core::shutdown::testing::cleanup_section())
+                    .await;
+                if let Err(BackendError::StaleStateWrite {
+                    lineage,
+                    serial,
+                    last_written,
+                }) = &result
+                {
+                    *held.stale.lock().unwrap() = Some((lineage.clone(), *serial, *last_written));
+                }
+                held.completed.notify_one();
+                result
+            });
+            return operation.await.map_err(|error| {
+                BackendError::Io(format!("held checkpoint operation failed: {error}"))
+            })?;
         }
         // The caller supplies a synthetic HeldLock. Allow its pre-send writes
         // under that simulated ownership without requiring a real lock file.
@@ -125,7 +198,7 @@ impl StateBackend for LockLossBackend {
         state: &StateFile,
         lock: &carina_state::HeldLock,
         _permit: &carina_state::CleanupPermit<'_>,
-    ) -> BackendResult<()> {
+    ) -> BackendResult<carina_state::StateWritten> {
         self.write_state_locked(state, lock).await
     }
 
