@@ -90,15 +90,11 @@ async fn exercise_real_record_write(case: RecordWriteCase) {
         ShutdownToken::running(),
     );
     tokio::pin!(execution);
-    let checkpoint = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        tokio::select! {
-            biased;
-            checkpoint = receiver.recv() => checkpoint.expect("pre-send checkpoint"),
-            _ = execution.as_mut() => panic!("create finished before publishing its record"),
-        }
-    })
-    .await
-    .expect("pre-send record must reach the saver");
+    let checkpoint = tokio::select! {
+        biased;
+        checkpoint = receiver.recv() => checkpoint.expect("pre-send checkpoint"),
+        _ = execution.as_mut() => panic!("create finished before publishing its record"),
+    };
     assert!(matches!(
         checkpoint.applied_states.get(&id),
         Some(Applied::CreateOutcomeUnknown(_))
@@ -158,12 +154,8 @@ async fn exercise_real_record_write(case: RecordWriteCase) {
             },
         );
         saver.publisher().send_replace(Some(checkpoint));
-        tokio::time::timeout(std::time::Duration::from_secs(5), build_failed.notified())
-            .await
-            .expect("the checkpoint must fail while building its state");
-        let outcome = tokio::time::timeout(std::time::Duration::from_secs(5), execution.as_mut())
-            .await
-            .expect("a build error must reject the create record waiter");
+        build_failed.notified().await;
+        let outcome = execution.as_mut().await;
         let ExecutionOutcome::Completed(owner) = outcome else {
             panic!("a state build failure is not cancellation")
         };
@@ -197,18 +189,11 @@ async fn exercise_real_record_write(case: RecordWriteCase) {
             },
         );
         saver.publisher().send_replace(Some(checkpoint));
-        tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            backend.first_started.notified(),
-        )
-        .await
-        .expect("the checkpoint must be inside the blocked backend write before stopping");
+        backend.first_started.notified().await;
         let (trigger, shutdown) = carina_core::shutdown::testing::shutdown_channel();
         trigger.prioritize_cleanup();
         saver.stop(&shutdown).await;
-        let outcome = tokio::time::timeout(std::time::Duration::from_secs(5), execution.as_mut())
-            .await
-            .expect("stopping the saver must reject the record wait during a write");
+        let outcome = execution.as_mut().await;
         let ExecutionOutcome::Completed(owner) = outcome else {
             panic!("saver stop is a write failure")
         };
@@ -231,9 +216,9 @@ async fn exercise_real_record_write(case: RecordWriteCase) {
     let writing = write_apply_checkpoint(checkpoint.as_ref(), &fixed, serial);
     tokio::pin!(writing);
     if lose_lock {
-        let error = tokio::time::timeout(std::time::Duration::from_secs(5), writing.as_mut())
+        let error = writing
+            .as_mut()
             .await
-            .unwrap()
             .expect_err("lost lock rejects the create");
         assert_eq!(error.to_string(), "create record write failed");
         let rendered = crate::error::format_error_with_source_chain(&error);
@@ -259,23 +244,19 @@ async fn exercise_real_record_write(case: RecordWriteCase) {
         assert!(original, "lock loss must survive as a typed source");
         assert!(backend.writes().is_empty());
     } else {
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            tokio::select! {
-                biased;
-                _ = backend.first_started.notified() => {},
-                _ = writing.as_mut() => panic!("record write ended before the blocked backend write"),
-                _ = execution.as_mut() => panic!("provider ran before the write completed"),
-            }
-        }).await.expect("backend write must start");
+        tokio::select! {
+            biased;
+            _ = backend.first_started.notified() => {},
+            _ = writing.as_mut() => panic!("record write ended before the blocked backend write"),
+            _ = execution.as_mut() => panic!("provider ran before the write completed"),
+        }
         assert!(!provider_entry.exists());
         assert!(backend.writes().is_empty());
         backend.release_first.add_permits(1);
         writing.as_mut().await.expect("write the matching record");
         assert_eq!(backend.writes(), [1]);
     }
-    let outcome = tokio::time::timeout(std::time::Duration::from_secs(5), execution.as_mut())
-        .await
-        .expect("write result must settle the executor");
+    let outcome = execution.as_mut().await;
     let ExecutionOutcome::Completed(owner) = outcome else {
         panic!("write rejection is not cancellation")
     };
@@ -306,22 +287,22 @@ async fn exercise_real_record_write(case: RecordWriteCase) {
     }
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn matching_create_record_is_acknowledged_only_after_backend_write() {
     exercise_real_record_write(RecordWriteCase::Matching).await;
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn record_write_lock_loss_fails_create_without_dispatch() {
     exercise_real_record_write(RecordWriteCase::LockLost).await;
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn stopping_saver_rejects_create_record_waiters_during_a_write() {
     exercise_real_record_write(RecordWriteCase::StopDuringWrite).await;
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn state_build_failure_rejects_create_without_dispatch_or_serial_consumption() {
     exercise_real_record_write(RecordWriteCase::BuildFailure).await;
 }

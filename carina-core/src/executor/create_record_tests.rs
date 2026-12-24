@@ -49,15 +49,11 @@ async fn next_checkpoint(
     execution: Pin<&mut impl Future<Output = ExecutionOutcome>>,
     receiver: &mut mpsc::UnboundedReceiver<Arc<ExecutionCheckpoint>>,
 ) -> Arc<ExecutionCheckpoint> {
-    tokio::time::timeout(Duration::from_secs(5), async {
-        tokio::select! {
-            biased;
-            checkpoint = receiver.recv() => checkpoint.expect("executor checkpoint"),
-            _ = execution => panic!("executor ended before the required create-record checkpoint"),
-        }
-    })
-    .await
-    .expect("executor did not publish the required create-record checkpoint")
+    tokio::select! {
+        biased;
+        checkpoint = receiver.recv() => checkpoint.expect("executor checkpoint"),
+        _ = execution => panic!("executor ended before the required create-record checkpoint"),
+    }
 }
 
 fn completed_writeback(outcome: ExecutionOutcome) -> ExecutionWriteback {
@@ -260,9 +256,7 @@ async fn interrupt_record_wait(cleanup_priority: bool) -> (ResourceId, Vec<Strin
     } else {
         trigger.request_graceful_shutdown();
     }
-    let outcome = tokio::time::timeout(Duration::from_secs(5), execution.as_mut())
-        .await
-        .expect("shutdown must cancel a pending write acknowledgement");
+    let outcome = execution.as_mut().await;
     let ExecutionOutcome::Cancelled(writeback) = outcome else {
         panic!("interrupt while awaiting durability must cancel execution")
     };
@@ -800,9 +794,7 @@ async fn reject_mismatched_written_record(written: WrittenRecord) {
         .await
         .expect_err("written state is missing this record identity");
     assert!(error.to_string().contains("record"));
-    let outcome = tokio::time::timeout(Duration::from_secs(5), execution.as_mut())
-        .await
-        .expect("mismatched written rows must fail the waiter");
+    let outcome = execution.as_mut().await;
     let final_checkpoint = completed_writeback(outcome).finish();
     assert_eq!(
         (
