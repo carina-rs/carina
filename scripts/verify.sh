@@ -172,6 +172,7 @@ run_kind() {
             bash scripts/check-actions-pinned.sh
             bash scripts/test-check-actions-pinned.sh
             bash scripts/test-release-tag-channel.sh
+            bash scripts/test-release-published-state.sh
             bash scripts/test-classify-ci-diff.sh
             bash scripts/test-rust-cache-key.sh
             bash scripts/test-pre-commit.sh
