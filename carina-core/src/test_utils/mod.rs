@@ -1,6 +1,49 @@
 //! Fixtures available to downstream tests with the `test-utils` feature.
 
+/// Seal one complete fixture result; unavailable in production builds.
+pub fn execution_checkpoint<S>(
+    result: crate::executor::ExecutionResult<S>,
+) -> crate::executor::ExecutionCheckpoint<S> {
+    crate::executor::checkpoint::checkpoint_for_test(result)
+}
+
+/// Retain a complete fixture result with its sole publisher for import tests.
+pub fn execution_writeback<S>(
+    result: crate::executor::ExecutionResult<S>,
+    sink: crate::executor::ExecutionCheckpointSink<S>,
+) -> crate::executor::ExecutionWriteback<S> {
+    crate::executor::checkpoint::writeback_for_test(result, sink)
+}
+
 pub mod configuration;
+
+/// Consume the import owner when a fixture needs to inspect an owned raw result.
+pub fn execution_result<S>(
+    owner: crate::executor::ExecutionWriteback<S>,
+) -> crate::executor::ExecutionResult<S> {
+    owner.into_result_for_test()
+}
+
+/// Simulate a completed write containing exactly the checkpoint's record rows.
+#[allow(clippy::iter_over_hash_type)] // Commutative: acknowledgement compares a set of identities.
+pub fn acknowledge_checkpoint<S>(
+    checkpoint: &crate::executor::ExecutionCheckpoint<S>,
+) -> Result<(), crate::executor::CheckpointWriteError> {
+    let rows = checkpoint
+        .applied_states
+        .values()
+        .filter_map(|applied| match applied {
+            crate::executor::Applied::CreateOutcomeUnknown(record) => Some((
+                record.id().clone(),
+                crate::state_document::CurrentInstance::CreateOutcomeUnknown {
+                    unknown: record.clone(),
+                },
+            )),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    checkpoint.acknowledge_written(rows.iter().map(|(id, current)| (id.clone(), current)))
+}
 #[cfg(not(target_arch = "wasm32"))]
 pub mod loopback;
 #[cfg(not(target_arch = "wasm32"))]

@@ -480,6 +480,7 @@ fn executor_timing_matrix(name: &str) {
         let ExecutionOutcome::Completed(result) = outcome else {
             panic!("fixture apply cancelled")
         };
+        let result = carina_core::test_utils::execution_result(result);
         let creates = creates.lock().unwrap();
         assert_eq!(
             creates

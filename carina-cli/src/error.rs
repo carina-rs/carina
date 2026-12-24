@@ -923,6 +923,8 @@ fn expression_type_display(
 /// Typed error enum for carina-cli operations
 #[derive(Debug, thiserror::Error)]
 pub enum AppError {
+    #[error(transparent)]
+    Checkpoint(#[from] carina_core::executor::CheckpointWriteError),
     #[error("{}", .0.message)]
     ProviderTypeCheck(Box<carina_core::parser::ParseWarning>),
     #[error("{0}")]
@@ -1738,6 +1740,7 @@ fn parse_failures_for_display(error: &AppError) -> Option<Vec<&carina_core::pars
                 .and_then(|(_, error)| module_errors(error.individual_errors()))
         }
         AppError::ProviderTypeCheck(_)
+        | AppError::Checkpoint(_)
         | AppError::UpstreamReference(_)
         | AppError::UpstreamSourceLoad(_)
         | AppError::AttributePrefix(_)

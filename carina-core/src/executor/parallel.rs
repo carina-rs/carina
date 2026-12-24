@@ -970,7 +970,38 @@ pub(super) async fn execute_effects_sequential<
                 _ => Ok(None),
             };
             let check = input_checks.take_write(preparation_write.unwrap_or(idx));
-            let prepared_request = prepared_requests.remove(&idx);
+            let (basic, prepared_request) = match (basic, prepared_requests.remove(&idx)) {
+                (
+                    Some(crate::replacement::ScheduledBasicEffect::Create {
+                        effect,
+                        resource,
+                        create,
+                    }),
+                    Some(PreparedBasicRequest::Create(write)),
+                ) => {
+                    let waiting = accumulated.record_create(create.authorize(write));
+                    (
+                        Some(crate::replacement::ScheduledBasicEffect::RecordingCreate {
+                            effect,
+                            resource,
+                        }),
+                        Some(PreparedBasicRequest::CreateRecording { waiting }),
+                    )
+                }
+                (
+                    Some(crate::replacement::ScheduledBasicEffect::Create {
+                        effect, resource, ..
+                    }),
+                    Some(recording @ PreparedBasicRequest::CreateRecording { .. }),
+                ) => (
+                    Some(crate::replacement::ScheduledBasicEffect::RecordingCreate {
+                        effect,
+                        resource,
+                    }),
+                    Some(recording),
+                ),
+                pair => pair,
+            };
             let completed_ref = &completed;
             let effect_for_future = effect.clone();
             let make_future = move |wait_cancel_rx: Option<
@@ -986,6 +1017,7 @@ pub(super) async fn execute_effects_sequential<
                     type_checks,
                 );
                 let context = BasicEffectCtx {
+                    shutdown,
                     provider,
                     comparison_provider,
                     provider_check_inputs,
@@ -1024,16 +1056,30 @@ pub(super) async fn execute_effects_sequential<
                     );
                 }
                 let result = match basic {
-                    Some(basic) => SingleEffectResult::Basic(Box::new(
-                        Box::pin(execute_basic_effect(
-                            basic,
-                            prepare.await,
-                            &context,
-                            in_flight_start,
-                            observer,
+                    Some(basic) => {
+                        let (basic, prepared) = match (basic, prepare.await) {
+                            (
+                                crate::replacement::ScheduledBasicEffect::Create { create, .. },
+                                Ok(PreparedBasicRequest::Create(write)),
+                            ) => {
+                                return (
+                                    idx,
+                                    SingleEffectResult::RecordCreate(create.authorize(write)),
+                                );
+                            }
+                            pair => pair,
+                        };
+                        SingleEffectResult::Basic(Box::new(
+                            Box::pin(execute_basic_effect(
+                                basic,
+                                prepared,
+                                &context,
+                                in_flight_start,
+                                observer,
+                            ))
+                            .await,
                         ))
-                        .await,
-                    )),
+                    }
                     None => match &effect_for_future {
                         Effect::Create(_)
                         | Effect::ResumeCreate { .. }
@@ -1205,8 +1251,10 @@ pub(super) async fn execute_effects_sequential<
             }
         }
 
+        // Prepared creates have now entered the same cumulative result as the
+        // preceding completions. Publish before polling their write waits.
+        accumulated.publish_if_dirty(&input.checkpoint_sink);
         if completed_synchronous_dispatch {
-            accumulated.publish_if_dirty(&input.checkpoint_sink);
             continue;
         }
 
@@ -1343,6 +1391,15 @@ pub(super) async fn execute_effects_sequential<
 
         // Process the result and update shared state immediately
         match effect_result {
+            SingleEffectResult::RecordCreate(permit) => {
+                let waiting = accumulated.record_create(permit);
+                prepared_requests.insert(
+                    finished_idx,
+                    PreparedBasicRequest::CreateRecording { waiting },
+                );
+                dispatched.remove(&finished_idx);
+                completed_indices.remove(&finished_idx);
+            }
             SingleEffectResult::Preparation { write, outcome } => {
                 match outcome.and_then(|prepared| {
                     input_checks.publish_receipts(prepared.delete_receipts())?;
@@ -1439,6 +1496,10 @@ pub(super) async fn execute_effects_sequential<
                         pending_refreshes: &mut pending_refreshes,
                     },
                 );
+                if completion == BasicEffectCompletion::Interrupted {
+                    cancelled = true;
+                    in_flight.signal_in_flight_waits();
+                }
                 if completion == BasicEffectCompletion::Deleted
                     && let Some(Effect::Delete {
                         id,
@@ -1551,7 +1612,8 @@ pub(super) async fn execute_effects_sequential<
                 }
             },
         }
-        accumulated.publish_if_dirty(&input.checkpoint_sink);
+        // Retain this completion until the next dispatch pass. An already
+        // prepared successor can add its record before the same publication.
         in_flight
             .check_terminal(count_undispatched(&dispatched, &failed_indices))
             .cancel_if_terminal()
@@ -1569,9 +1631,29 @@ pub(super) async fn execute_effects_sequential<
     if abandonment.interrupted_count > 0 {
         accumulated.mutate(|result| result.interrupted_count += abandonment.interrupted_count);
     }
-    for report in abandonment.create_reports {
+    for idx in abandonment.not_sent {
+        if matches!(&effects[idx], Effect::Create(_)) {
+            accumulated.remove_unknown_create(effects[idx].resource_id());
+        }
+    }
+    // A record can also be waiting in the prepared queue when shutdown wins
+    // between preparation and insertion into the in-flight set.
+    #[allow(clippy::iter_over_hash_type)] // Sorted immediately after collection.
+    let mut unsent_prepared: Vec<_> = prepared_requests
+        .iter()
+        .filter_map(|(&idx, request)| {
+            matches!(request, PreparedBasicRequest::CreateRecording { .. }).then_some(idx)
+        })
+        .collect();
+    unsent_prepared.sort_unstable();
+    for idx in unsent_prepared {
+        accumulated.remove_unknown_create(effects[idx].resource_id());
+    }
+    for (idx, report) in abandonment.create_reports {
         match report {
-            CancelledCreateReport::NotCreated => {}
+            CancelledCreateReport::NotCreated => {
+                accumulated.remove_unknown_create(effects[idx].resource_id());
+            }
             CancelledCreateReport::OutcomeUnknown(unknown) => {
                 accumulated.insert_unpublished(
                     unknown.id().clone(),

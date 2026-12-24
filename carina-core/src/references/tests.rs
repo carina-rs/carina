@@ -2350,6 +2350,7 @@ async fn apply_concrete_plan_reference_reresolves_without_widening_equivalent_pa
         let crate::executor::ExecutionOutcome::Completed(result) = outcome else {
             panic!("execution cancelled")
         };
+        let result = crate::test_utils::execution_result(result);
         if create_only && target_key == "key/b" {
             assert_eq!(
                 result.failure_count(),

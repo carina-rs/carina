@@ -2,6 +2,8 @@ use super::*;
 use crate::provider::Provider;
 #[path = "admission_resolution_tests.rs"]
 mod admission_resolution_tests;
+#[path = "create_record_tests.rs"]
+mod create_record_tests;
 #[path = "deferred_child_tests.rs"]
 mod deferred_child_tests;
 #[path = "input_discharge_tests.rs"]
@@ -1378,12 +1380,12 @@ impl ExecutionObserver for MockObserver {
 
 fn completed_result(outcome: ExecutionOutcome) -> ExecutionResult {
     match outcome {
-        ExecutionOutcome::Completed(result) => result,
+        ExecutionOutcome::Completed(result) => result.into_result_for_test(),
         ExecutionOutcome::Cancelled(result) => panic!(
             "uncancelled execution returned Cancelled: success={}, failure={}, skip={}",
-            result.success_count,
-            result.failure_count(),
-            result.skip_count
+            result.result().success_count,
+            result.result().failure_count(),
+            result.result().skip_count
         ),
     }
 }
@@ -2481,11 +2483,18 @@ impl Provider for ControlledReadyCreateProvider {
 
 #[test]
 fn execution_outcome_completed_and_cancelled_are_matchable() {
-    let completed = ExecutionOutcome::Completed(empty_execution_result());
-    let cancelled = ExecutionOutcome::Cancelled(empty_execution_result());
+    let completed = ExecutionOutcome::Completed(crate::test_utils::execution_writeback(
+        empty_execution_result(),
+        ExecutionCheckpointSink::noop(),
+    ));
+    let cancelled = ExecutionOutcome::Cancelled(crate::test_utils::execution_writeback(
+        empty_execution_result(),
+        ExecutionCheckpointSink::noop(),
+    ));
 
     match completed {
         ExecutionOutcome::Completed(result) => {
+            let result = crate::test_utils::execution_result(result);
             assert_eq!(result.success_count, 0);
             assert!(result.applied_states.is_empty());
         }
@@ -2494,6 +2503,7 @@ fn execution_outcome_completed_and_cancelled_are_matchable() {
 
     match cancelled {
         ExecutionOutcome::Cancelled(result) => {
+            let result = crate::test_utils::execution_result(result);
             assert_eq!(result.failure_count(), 0);
             assert!(result.successfully_deleted.is_empty());
         }
@@ -2555,6 +2565,7 @@ async fn unsettled_loaded_type_check_blocks_create_dispatch() {
     let ExecutionOutcome::Completed(result) = outcome else {
         panic!("uncancelled execution")
     };
+    let result = crate::test_utils::execution_result(result);
     assert_eq!(result.failure_count(), 1);
     assert!(
         provider.calls().is_empty(),
@@ -2600,6 +2611,7 @@ async fn execute_plan_returns_completed_when_not_cancelled() {
 
     match outcome {
         ExecutionOutcome::Completed(result) => {
+            let result = crate::test_utils::execution_result(result);
             assert_eq!(result.failure_count(), 0);
             assert_eq!(result.success_count, 1);
         }
@@ -2621,7 +2633,16 @@ async fn checkpoint_sink_receives_each_completed_effect_before_execution_ends() 
     let third_id = third.id.clone();
     let plan = create_independent_create_plan(["first", "second", "third"]);
     let (checkpoint_tx, mut checkpoint_rx) = tokio::sync::mpsc::unbounded_channel();
+    let last_success = AtomicUsize::new(0);
     let checkpoint_sink = ExecutionCheckpointSink::new(move |snapshot| {
+        crate::test_utils::acknowledge_checkpoint(snapshot.as_ref())
+            .expect("fixture state write contains its create records");
+
+        if snapshot.success_count
+            <= last_success.fetch_max(snapshot.success_count, Ordering::SeqCst)
+        {
+            return;
+        }
         checkpoint_tx
             .send(snapshot)
             .expect("checkpoint receiver must remain alive");
@@ -2654,7 +2675,10 @@ async fn checkpoint_sink_receives_each_completed_effect_before_execution_ends() 
     };
     assert_eq!(first_snapshot.success_count, 1);
     assert!(first_snapshot.applied_states.contains_key(&first_id));
-    assert!(!first_snapshot.applied_states.contains_key(&second_id));
+    assert!(!matches!(
+        first_snapshot.applied_states.get(&second_id),
+        Some(Applied::Complete { .. })
+    ));
 
     provider.release_second.notify_one();
     let second_snapshot = tokio::select! {
@@ -2665,7 +2689,10 @@ async fn checkpoint_sink_receives_each_completed_effect_before_execution_ends() 
     assert_eq!(second_snapshot.success_count, 2);
     assert!(second_snapshot.applied_states.contains_key(&first_id));
     assert!(second_snapshot.applied_states.contains_key(&second_id));
-    assert!(!second_snapshot.applied_states.contains_key(&third_id));
+    assert!(!matches!(
+        second_snapshot.applied_states.get(&third_id),
+        Some(Applied::Complete { .. })
+    ));
 
     provider.release_third.notify_one();
     assert!(matches!(execution.await, ExecutionOutcome::Completed(_)));
@@ -2682,6 +2709,7 @@ async fn precompleted_state_only_result_is_checkpointed_before_provider_completi
     let mut plan = Plan::new();
     plan.add(create_effect(resource));
     let (checkpoint_tx, mut checkpoint_rx) = tokio::sync::mpsc::unbounded_channel();
+    let last_success = AtomicUsize::new(0);
     let input = ExecutionInput {
         provider_context: crate::parser::ProviderContext::clone(
             &crate::parser::LoadedProviderContext::empty_for_test(),
@@ -2699,6 +2727,14 @@ async fn precompleted_state_only_result_is_checkpointed_before_provider_completi
         parallelism: NonZeroUsize::new(1).unwrap(),
         precompleted_success_count: 1,
         checkpoint_sink: ExecutionCheckpointSink::new(move |snapshot| {
+            crate::test_utils::acknowledge_checkpoint(snapshot.as_ref())
+                .expect("fixture state write contains its create records");
+
+            if snapshot.success_count
+                <= last_success.fetch_max(snapshot.success_count, Ordering::SeqCst)
+            {
+                return;
+            }
             checkpoint_tx
                 .send(snapshot)
                 .expect("checkpoint receiver must remain alive");
@@ -6601,6 +6637,7 @@ async fn execute_plan_with_pre_cancelled_token_returns_cancelled_at_t4_or_later(
 
     match outcome {
         ExecutionOutcome::Cancelled(result) => {
+            let result = crate::test_utils::execution_result(result);
             assert_eq!(result.success_count, 0);
             assert!(result.applied_states.is_empty());
             assert!(provider.calls().is_empty());
@@ -6632,6 +6669,9 @@ async fn cancelled_skip_batch_publishes_one_cumulative_checkpoint() {
         parallelism: crate::executor::TEST_UNCAPPED,
         precompleted_success_count: 0,
         checkpoint_sink: ExecutionCheckpointSink::new(move |snapshot| {
+            crate::test_utils::acknowledge_checkpoint(snapshot.as_ref())
+                .expect("fixture state write contains its create records");
+
             recorded.lock().unwrap().push(snapshot.skip_count);
         }),
     };
@@ -6643,6 +6683,7 @@ async fn cancelled_skip_batch_publishes_one_cumulative_checkpoint() {
     let ExecutionOutcome::Cancelled(result) = outcome else {
         panic!("pre-cancelled execution must return Cancelled")
     };
+    let result = crate::test_utils::execution_result(result);
     assert_eq!(result.skip_count, 3);
     assert_eq!(
         *published_skip_counts.lock().unwrap(),
@@ -6681,6 +6722,7 @@ async fn execute_plan_with_empty_plan_and_pre_cancelled_token_returns_completed(
 
     match outcome {
         ExecutionOutcome::Completed(result) => {
+            let result = crate::test_utils::execution_result(result);
             assert_eq!(result.success_count, 0);
             assert_eq!(result.skip_count, 0);
         }
@@ -6716,7 +6758,7 @@ async fn execute_plan_cancelled_after_three_completed_keeps_in_flight_and_drops_
     let outcome = execute_plan(&provider, input, &observer, cancel).await;
 
     let result = match outcome {
-        ExecutionOutcome::Cancelled(result) => result,
+        ExecutionOutcome::Cancelled(result) => result.into_result_for_test(),
         ExecutionOutcome::Completed(_) => panic!("cancelled run returned Completed"),
     };
     assert_eq!(result.applied_states.len(), 3);
@@ -6781,7 +6823,7 @@ async fn execute_plan_cancels_in_flight_wait_effect_promptly() {
     let outcome = execute_plan(&provider, input, &observer, cancel).await;
 
     let result = match outcome {
-        ExecutionOutcome::Cancelled(result) => result,
+        ExecutionOutcome::Cancelled(result) => result.into_result_for_test(),
         ExecutionOutcome::Completed(_) => panic!("cancelled wait returned Completed"),
     };
     assert_eq!(result.success_count, 1, "the completed Create is preserved");
@@ -6854,7 +6896,7 @@ async fn execute_plan_cancelled_wait_emits_cancelled_skip_not_unsatisfiable() {
     let outcome = execute_plan(&provider, input, &observer, cancel).await;
 
     let result = match outcome {
-        ExecutionOutcome::Cancelled(result) => result,
+        ExecutionOutcome::Cancelled(result) => result.into_result_for_test(),
         ExecutionOutcome::Completed(_) => panic!("cancelled wait returned Completed"),
     };
     let events = observer.events();
@@ -6918,7 +6960,7 @@ async fn execute_plan_cancelled_while_effect_in_flight_records_that_effect() {
     let outcome = execute_plan(&provider, input, &observer, cancel).await;
 
     let result = match outcome {
-        ExecutionOutcome::Cancelled(result) => result,
+        ExecutionOutcome::Cancelled(result) => result.into_result_for_test(),
         ExecutionOutcome::Completed(_) => panic!("cancelled run returned Completed"),
     };
     assert!(
@@ -6958,7 +7000,7 @@ async fn execute_plan_cleanup_priority_abandons_in_flight_and_keeps_completed_ef
 
     let outcome = execute_plan(&provider, input, &observer, shutdown).await;
     let result = match outcome {
-        ExecutionOutcome::Cancelled(result) => result,
+        ExecutionOutcome::Cancelled(result) => result.into_result_for_test(),
         ExecutionOutcome::Completed(_) => panic!("cleanup-priority run returned Completed"),
     };
 
@@ -6969,15 +7011,21 @@ async fn execute_plan_cleanup_priority_abandons_in_flight_and_keeps_completed_ef
         "the effect completed before escalation must remain available for state writeback"
     );
     assert!(
-        !result
-            .applied_states
-            .contains_key(&ResourceId::with_identity("test", "r2")),
+        matches!(
+            result
+                .applied_states
+                .get(&ResourceId::with_identity("test", "r2")),
+            Some(Applied::CreateOutcomeUnknown(_))
+        ),
         "the abandoned in-flight effect has no trustworthy completion result"
     );
     assert!(
-        !result
-            .applied_states
-            .contains_key(&ResourceId::with_identity("test", "r3")),
+        matches!(
+            result
+                .applied_states
+                .get(&ResourceId::with_identity("test", "r3")),
+            Some(Applied::CreateOutcomeUnknown(_))
+        ),
         "the second abandoned in-flight effect has no trustworthy completion result"
     );
     assert_eq!(provider.started_names(), vec!["r1", "r2", "r3"]);
@@ -7021,7 +7069,7 @@ async fn cleanup_abandonment_checkpoints_unknown_outcome_after_guest_egress() {
     };
 
     let result = match execute_plan(&provider, input, &observer, shutdown).await {
-        ExecutionOutcome::Cancelled(result) => result,
+        ExecutionOutcome::Cancelled(result) => result.into_result_for_test(),
         ExecutionOutcome::Completed(_) => panic!("cleanup-priority run returned Completed"),
     };
     let id = ResourceId::with_identity("test", "unknown");
@@ -7071,7 +7119,7 @@ async fn execute_plan_harvests_ready_effect_before_cleanup_priority() {
     trigger.prioritize_cleanup();
     let outcome = execution.await;
     let result = match outcome {
-        ExecutionOutcome::Cancelled(result) => result,
+        ExecutionOutcome::Cancelled(result) => result.into_result_for_test(),
         ExecutionOutcome::Completed(_) => panic!("cleanup-priority run returned Completed"),
     };
 
@@ -14761,6 +14809,9 @@ async fn review_4283_runtime_authored_name_reaches_checkpoints() {
         parallelism: NonZeroUsize::new(1).unwrap(),
         precompleted_success_count: 0,
         checkpoint_sink: ExecutionCheckpointSink::new(move |result| {
+            crate::test_utils::acknowledge_checkpoint(result.as_ref())
+                .expect("fixture state write contains its create records");
+
             published.lock().unwrap().push(result)
         }),
     };
@@ -14779,7 +14830,12 @@ async fn review_4283_runtime_authored_name_reaches_checkpoints() {
     let snapshots = snapshots.lock().unwrap();
     let checkpoint = snapshots
         .iter()
-        .find(|snapshot| snapshot.applied_states.contains_key(&child_id))
+        .find(|snapshot| {
+            matches!(
+                snapshot.applied_states.get(&child_id),
+                Some(Applied::Complete { .. })
+            )
+        })
         .expect("created child must be checkpointed");
     for saved in [&result, checkpoint] {
         let Applied::Complete { request, .. } = &saved.applied_states[&child_id] else {

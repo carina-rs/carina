@@ -292,6 +292,11 @@ pub(crate) enum ScheduledBasicEffect<S> {
         resource: crate::resource::ResolvedResource<S>,
         create: ReadyCreate<S>,
     },
+    /// The readiness permit is owned by the pending record acknowledgement.
+    RecordingCreate {
+        effect: Effect<S>,
+        resource: crate::resource::ResolvedResource<S>,
+    },
     ResumeCreate {
         effect: Effect<S>,
         resource: crate::resource::ResolvedResource<S>,
@@ -312,6 +317,7 @@ impl<S> ScheduledBasicEffect<S> {
     pub(crate) fn as_effect(&self) -> &Effect<S> {
         match self {
             Self::Create { effect, .. }
+            | Self::RecordingCreate { effect, .. }
             | Self::ResumeCreate { effect, .. }
             | Self::Update { effect, .. }
             | Self::Delete { effect, .. } => effect,

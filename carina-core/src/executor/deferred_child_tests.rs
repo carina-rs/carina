@@ -485,7 +485,11 @@ async fn execute_takeover_case(operation: DeferredChildOperation, missing: bool)
         precompleted_success_count: 0,
         checkpoint_sink: ExecutionCheckpointSink::new({
             let snapshots = Arc::clone(&snapshots);
-            move |snapshot| snapshots.lock().unwrap().push(snapshot)
+            move |snapshot| {
+                crate::test_utils::acknowledge_checkpoint(snapshot.as_ref())
+                    .expect("fixture write contains create records");
+                snapshots.lock().unwrap().push(snapshot)
+            }
         }),
     };
     let result =
@@ -837,7 +841,11 @@ async fn deferred_takeover_import_shutdown_preserves_ownership_and_checkpoints()
         precompleted_success_count: 0,
         checkpoint_sink: ExecutionCheckpointSink::new({
             let checkpoints = Arc::clone(&checkpoints);
-            move |snapshot| checkpoints.lock().unwrap().push(snapshot)
+            move |snapshot| {
+                crate::test_utils::acknowledge_checkpoint(snapshot.as_ref())
+                    .expect("fixture write contains create records");
+                checkpoints.lock().unwrap().push(snapshot)
+            }
         }),
     };
     let (trigger, shutdown) = shutdown_channel();
@@ -866,6 +874,7 @@ async fn deferred_takeover_import_shutdown_preserves_ownership_and_checkpoints()
     let ExecutionOutcome::Cancelled(result) = execution.await else {
         panic!("cleanup-priority takeover must be cancelled");
     };
+    let result = crate::test_utils::execution_result(result);
     assert_eq!(result.failure_count(), 0, "{:?}", observer.events());
     assert_eq!(result.success_count, 0);
     assert!(result.applied_states.is_empty());

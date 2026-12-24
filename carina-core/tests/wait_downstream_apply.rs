@@ -96,12 +96,12 @@ fn plan_input_current(
 
 fn completed_result(outcome: ExecutionOutcome) -> ExecutionResult {
     match outcome {
-        ExecutionOutcome::Completed(result) => result,
+        ExecutionOutcome::Completed(result) => carina_core::test_utils::execution_result(result),
         ExecutionOutcome::Cancelled(result) => panic!(
             "uncancelled execution returned Cancelled: success={}, failure={}, skip={}",
-            result.success_count,
-            result.failure_count(),
-            result.skip_count
+            result.result().success_count,
+            result.result().failure_count(),
+            result.result().skip_count
         ),
     }
 }
@@ -525,7 +525,7 @@ async fn module_wait_binding_survives_expansion_and_synchronizes_downstream() {
         schemas: &registry,
         parallelism: carina_core::executor::TEST_UNCAPPED,
         precompleted_success_count: 0,
-        checkpoint_sink: carina_core::executor::ExecutionCheckpointSink::new(drop),
+        checkpoint_sink: carina_core::executor::ExecutionCheckpointSink::noop(),
     };
 
     let result = completed_result(
@@ -736,7 +736,7 @@ async fn nested_module_wait_binding_survives_two_expansions() {
         schemas: &registry,
         parallelism: carina_core::executor::TEST_UNCAPPED,
         precompleted_success_count: 0,
-        checkpoint_sink: carina_core::executor::ExecutionCheckpointSink::new(drop),
+        checkpoint_sink: carina_core::executor::ExecutionCheckpointSink::noop(),
     };
 
     let result = completed_result(

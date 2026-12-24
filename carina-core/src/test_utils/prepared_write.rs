@@ -6,6 +6,15 @@ use crate::replacement::{CreatePermit, UpdatePermit};
 use crate::resource::{AbsoluteBindingAddress, NoPlaceholder, Resource, SnapshotState};
 use crate::schema::{SchemaKind, SchemaRegistry};
 
+/// Dispatch a transport fixture after a simulated whole-checkpoint write.
+/// The real acknowledgement comparison still mints the dispatch proof.
+pub async fn dispatch_create<P: crate::provider::HostProvider + ?Sized>(
+    provider: &P,
+    permit: CreatePermit,
+) -> Result<crate::executor::CreateWriteback, crate::provider::HostCreateFailure> {
+    crate::executor::checkpoint::dispatch_fixture_create(provider, permit).await
+}
+
 fn desired_resource<S, D>(
     desired: &Resource<S, NoPlaceholder, AbsoluteBindingAddress, D>,
 ) -> Resource {

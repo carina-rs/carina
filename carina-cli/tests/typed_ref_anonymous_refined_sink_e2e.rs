@@ -604,6 +604,9 @@ fn apply_unknown_outputs(attributes: &str, output: Value, port: i64) -> Executio
         parallelism: carina_cli::DEFAULT_PARALLELISM,
         precompleted_success_count: 0,
         checkpoint_sink: ExecutionCheckpointSink::new(move |result| {
+            carina_core::test_utils::acknowledge_checkpoint(result.as_ref())
+                .expect("fixture state write contains its create records");
+
             published.lock().unwrap().push(result)
         }),
     };
@@ -616,7 +619,7 @@ fn apply_unknown_outputs(attributes: &str, output: Value, port: i64) -> Executio
             carina_core::shutdown::ShutdownToken::running(),
         ));
     let result = match outcome {
-        ExecutionOutcome::Completed(result) => result,
+        ExecutionOutcome::Completed(result) => carina_core::test_utils::execution_result(result),
         ExecutionOutcome::Cancelled(_) => panic!("fixture apply was unexpectedly cancelled"),
     };
     assert_eq!(

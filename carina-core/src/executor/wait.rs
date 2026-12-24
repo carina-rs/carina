@@ -324,7 +324,8 @@ struct InterruptedRegistry<S> {
     abandoning: bool,
     effects: Vec<InterruptedEffect<S>>,
     create_cancellations: HashMap<usize, CreateCallCancellationReceiver>,
-    create_reports: Vec<CancelledCreateReport>,
+    create_dispatched: std::collections::HashSet<usize>,
+    create_reports: Vec<(usize, CancelledCreateReport)>,
     fail_safe_count: usize,
 }
 
@@ -334,6 +335,7 @@ impl<S> Default for InterruptedRegistry<S> {
             abandoning: false,
             effects: Vec::new(),
             create_cancellations: HashMap::new(),
+            create_dispatched: std::collections::HashSet::new(),
             create_reports: Vec::new(),
             fail_safe_count: 0,
         }
@@ -341,22 +343,23 @@ impl<S> Default for InterruptedRegistry<S> {
 }
 
 impl<S> InterruptedRegistry<S> {
-    fn retain_create_cancellation_reports(
-        &mut self,
-        receivers: impl IntoIterator<Item = CreateCallCancellationReceiver>,
-    ) {
-        self.create_reports
-            .extend(receivers.into_iter().flat_map(|receiver| receiver.drain()));
-    }
-
     fn retain_create_cancellation_report(&mut self, idx: usize) {
-        let receiver = self.create_cancellations.remove(&idx);
-        self.retain_create_cancellation_reports(receiver);
+        if let Some(receiver) = self.create_cancellations.remove(&idx) {
+            self.create_reports
+                .extend(receiver.drain().into_iter().map(|report| (idx, report)));
+        }
     }
 
+    #[allow(clippy::iter_over_hash_type)] // Sorted immediately after collection.
     fn retain_all_create_cancellation_reports(&mut self) {
-        let receivers = std::mem::take(&mut self.create_cancellations).into_values();
-        self.retain_create_cancellation_reports(receivers);
+        let mut receivers: Vec<_> = std::mem::take(&mut self.create_cancellations)
+            .into_iter()
+            .collect();
+        receivers.sort_by_key(|(idx, _)| *idx);
+        for (idx, receiver) in receivers {
+            self.create_reports
+                .extend(receiver.drain().into_iter().map(|report| (idx, report)));
+        }
     }
 }
 
@@ -431,6 +434,11 @@ impl<S> StartedEffect<'_, S> {
     }
 
     pub(super) fn track_create_cancellation(&mut self, receiver: CreateCallCancellationReceiver) {
+        self.interrupted
+            .lock()
+            .expect("interrupted effect registry poisoned")
+            .create_dispatched
+            .insert(self.idx);
         let previous = self
             .interrupted
             .lock()
@@ -443,7 +451,7 @@ impl<S> StartedEffect<'_, S> {
         );
     }
 
-    fn effect(&self) -> &Effect<S> {
+    pub(super) fn effect(&self) -> &Effect<S> {
         self.effect
             .as_ref()
             .expect("started effect must own its effect")
@@ -633,6 +641,19 @@ impl<'fut, R, S> WaitAwareInFlight<'fut, R, S> {
     /// Drop every unresolved future, emit its interruptions in effect-index
     /// order, and return those plus any fail-safe interruptions emitted earlier.
     pub(super) fn abandon(self, observer: &dyn ExecutionObserver<S>) -> Abandonment {
+        #[allow(clippy::iter_over_hash_type)] // Sorted immediately after collection.
+        let mut not_sent: Vec<_> = {
+            let registry = self
+                .interrupted
+                .lock()
+                .expect("interrupted effect registry poisoned");
+            self.kinds
+                .keys()
+                .filter(|idx| !registry.create_dispatched.contains(idx))
+                .copied()
+                .collect()
+        };
+        not_sent.sort_unstable();
         let interrupted_registry = Arc::clone(&self.interrupted);
         interrupted_registry
             .lock()
@@ -664,6 +685,7 @@ impl<'fut, R, S> WaitAwareInFlight<'fut, R, S> {
         Abandonment {
             interrupted_count: count,
             create_reports,
+            not_sent,
         }
     }
 
@@ -682,7 +704,8 @@ impl<'fut, R, S> WaitAwareInFlight<'fut, R, S> {
 
 pub(super) struct Abandonment {
     pub(super) interrupted_count: usize,
-    pub(super) create_reports: Vec<CancelledCreateReport>,
+    pub(super) create_reports: Vec<(usize, CancelledCreateReport)>,
+    pub(super) not_sent: Vec<usize>,
 }
 
 /// Terminal-check typestate handle that blocks further pushes while alive.
@@ -1238,7 +1261,7 @@ mod tests {
         );
 
         let abandonment = in_flight.abandon(&observer);
-        let [CancelledCreateReport::OutcomeUnknown(unknown)] =
+        let [(1, CancelledCreateReport::OutcomeUnknown(unknown))] =
             abandonment.create_reports.as_slice()
         else {
             panic!("the fail-safe drop lost the queued outcome-unknown report")

@@ -9049,9 +9049,10 @@ async fn dropped_key_create_rows(secret: bool, nested: bool) -> [ResourceState; 
             carina_core::shutdown::ShutdownToken::running(),
         )
         .await;
-        let ExecutionOutcome::Completed(mut result) = outcome else {
+        let ExecutionOutcome::Completed(result) = outcome else {
             panic!("fixture execution must finish");
         };
+        let mut result = carina_core::test_utils::execution_result(result);
         result
             .applied_states
             .remove(&resource.id)

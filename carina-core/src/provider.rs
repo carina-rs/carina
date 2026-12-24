@@ -4683,6 +4683,16 @@ impl Serialize for UnknownCreateOutcome {
 }
 
 impl UnknownCreateOutcome {
+    pub(crate) fn from_prepared_create(
+        write: &crate::executor::PreparedWrite<CreateRequest>,
+    ) -> Self {
+        Self::new(
+            write.request().resource().id.clone(),
+            Timestamp::now(),
+            write.create_writeback().issued_names().clone(),
+            write.request().resource().prefixes.clone(),
+        )
+    }
     /// Prefix provenance captured with this record's issued names and address.
     pub fn prefixes(&self) -> &BTreeMap<String, String> {
         &self.prefixes

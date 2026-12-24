@@ -20,8 +20,9 @@ use carina_core::config_loader::{
 use carina_core::data_source_value::{DataSourceValues, ExecutableDataSourceValues};
 use carina_core::differ::Orphans;
 use carina_core::executor::{
-    ExecutionCheckpointSink, ExecutionObserver, ExecutionOutcome, ExecutionResult,
-    LiveExecutionInput, ProviderCheckInputs, SavedExecutionInput, UnresolvedResource,
+    ExecutionCheckpoint, ExecutionCheckpointSink, ExecutionObserver, ExecutionOutcome,
+    ExecutionResult, ExecutionWriteback, LiveExecutionInput, ProviderCheckInputs,
+    SavedExecutionInput, UnresolvedResource,
 };
 use carina_core::paths::ResolvedPath;
 #[cfg(any(test, feature = "test-utils"))]
@@ -75,7 +76,7 @@ use crate::commands::shared::progress::{
 };
 use crate::commands::shared::state_writeback::{
     ApplyStateSaveInputs, ExportResolutionInputs, FinalizeApplyInput, NoProviderWrites,
-    PostApplyStates, PostWritebackState, ResolveExportValuesPostApplyInput, SkippedExports,
+    PostApplyStates, ResolveExportValuesPostApplyInput, SkippedExports,
     apply_persisted_directive_changes, materialize_exports, persisted_directive_changes,
     resolve_export_values_post_apply,
 };
@@ -254,7 +255,7 @@ fn pre_data_source_read_bindings(
     })
 }
 
-fn split_execution_outcome<S>(outcome: ExecutionOutcome<S>) -> (ExecutionResult<S>, bool) {
+fn split_execution_outcome<S>(outcome: ExecutionOutcome<S>) -> (ExecutionWriteback<S>, bool) {
     match outcome {
         ExecutionOutcome::Completed(result) => (result, false),
         ExecutionOutcome::Cancelled(result) => (result, true),
@@ -265,14 +266,23 @@ fn start_apply_state_saver<S: Clone + Send + Sync + 'static>(
     state_file: Option<StateFile>,
     writer: MidRunStateWriter,
     state_save_inputs: Arc<ApplyStateSaveInputs<S>>,
-) -> IncrementalStateSaver<ExecutionResult<S>> {
-    IncrementalStateSaver::start(
-        state_file.unwrap_or_default(),
+) -> IncrementalStateSaver<ExecutionCheckpoint<S>> {
+    use crate::commands::shared::incremental_state_saver::{
+        ApplyCheckpointWriter, write_apply_checkpoint,
+    };
+    let base = state_file.unwrap_or_default();
+    let fixed = Arc::new(ApplyCheckpointWriter::new(
+        base.clone(),
         writer,
-        move |state, result: &ExecutionResult<S>| {
-            state_save_inputs
-                .build_state(state, result)
-                .map(PostWritebackState::into_state)
+        state_save_inputs,
+    ));
+    IncrementalStateSaver::start_with_write(
+        base,
+        move |checkpoint: Arc<ExecutionCheckpoint<S>>, serial| {
+            let fixed = Arc::clone(&fixed);
+            Box::pin(async move {
+                write_apply_checkpoint(checkpoint.as_ref(), fixed.as_ref(), serial).await
+            })
         },
     )
 }
@@ -558,8 +568,8 @@ async fn execute_effects_with_observer(
     let result = match &outcome {
         ExecutionOutcome::Completed(result) | ExecutionOutcome::Cancelled(result) => result,
     };
-    *managed_current = result.managed_current.clone();
-    *bindings = result.bindings.clone();
+    *managed_current = result.result().managed_current.clone();
+    *bindings = result.result().bindings.clone();
 
     outcome
 }
@@ -616,8 +626,8 @@ async fn execute_rehydrated_saved_plan(
     let result = match &outcome {
         ExecutionOutcome::Completed(result) | ExecutionOutcome::Cancelled(result) => result,
     };
-    *managed_current = result.managed_current.clone();
-    *bindings = result.bindings.clone();
+    *managed_current = result.result().managed_current.clone();
+    *bindings = result.result().bindings.clone();
     outcome
 }
 
@@ -1930,7 +1940,7 @@ pub(super) struct SourceApplyPersistExports {
 }
 
 struct SourceApplyExecuted {
-    result: ExecutionResult,
+    result: ExecutionCheckpoint,
     cancelled: bool,
     resources_finished: Instant,
     apply_phase_started: Instant,
@@ -1956,7 +1966,7 @@ struct SavedPlanPersistStateOnly {
 }
 
 struct SavedPlanApplyExecuted {
-    result: ExecutionResult<SavedModuleSource>,
+    result: ExecutionCheckpoint<SavedModuleSource>,
     cancelled: bool,
     resources_finished: Instant,
     apply_phase_started: Instant,
@@ -2489,10 +2499,7 @@ async fn run_apply_locked_owned(
                 mid_run_writer,
                 Arc::clone(&state_save_inputs),
             );
-            let publisher = saver.publisher();
-            let checkpoint_sink = ExecutionCheckpointSink::new(move |snapshot| {
-                publisher.send_replace(Some(snapshot));
-            });
+            let checkpoint_sink = saver.checkpoint_sink();
             let outcome = execute_effects_with_observer(
                 plan.checked(),
                 &pre_resolve_compositions,
@@ -2514,13 +2521,13 @@ async fn run_apply_locked_owned(
                     unresolved_resources: &unresolved_resources,
                     data_source_origins: &data_sources,
                     precompleted_success_count: state_only_success_count,
-                    checkpoint_sink: checkpoint_sink.clone(),
+                    checkpoint_sink,
                 },
             )
             .await;
             let (mut result, cancelled) = split_execution_outcome(outcome);
             data_source_values
-                .merge_read_states(&result.data_source_states)
+                .merge_read_states(&result.result().data_source_states)
                 .map_err(|error| AppError::Config(error.to_string()))?;
 
             // Execute import effects: read imported resources from the provider
@@ -2530,10 +2537,10 @@ async fn run_apply_locked_owned(
                 provider.as_ref(),
                 &mut result,
                 &cancel,
-                &checkpoint_sink,
                 observer.as_ref(),
             )
             .await;
+            let result = result.finish();
             let state_base = saver.stop(&cancel).await;
             let resources_finished = Instant::now();
 
@@ -2661,7 +2668,7 @@ async fn run_apply_locked_owned(
                         finalize_apply(
                             color_mode,
                             FinalizeApplyInput {
-                                result: &result,
+                                result: result.result(),
                                 state_base,
                                 state_save_inputs,
                                 export_resolution_inputs: Some(ExportResolutionInputs {
@@ -4035,10 +4042,7 @@ async fn run_apply_from_plan_locked_owned(
             ).await?;
             let saver =
                 start_apply_state_saver(state_file, mid_run_writer, Arc::clone(&state_save_inputs));
-            let publisher = saver.publisher();
-            let checkpoint_sink = ExecutionCheckpointSink::new(move |snapshot| {
-                publisher.send_replace(Some(snapshot));
-            });
+            let checkpoint_sink = saver.checkpoint_sink();
             let outcome = execute_rehydrated_saved_plan(
                 &checked_plan_file,
                 plan_compositions,
@@ -4060,13 +4064,13 @@ async fn run_apply_from_plan_locked_owned(
                     unresolved_resources: &unresolved_resources,
                     data_source_origins: plan_data_source_origins,
                     precompleted_success_count: state_only_success_count,
-                    checkpoint_sink: checkpoint_sink.clone(),
+                    checkpoint_sink,
                 },
             )
             .await;
             let (mut result, cancelled) = split_execution_outcome(outcome);
             data_source_values
-                .merge_read_states(&result.data_source_states)
+                .merge_read_states(&result.result().data_source_states)
                 .map_err(|error| AppError::Config(error.to_string()))?;
 
             // Execute import effects: read imported resources from the provider
@@ -4076,10 +4080,10 @@ async fn run_apply_from_plan_locked_owned(
                 provider.as_ref(),
                 &mut result,
                 &cancel,
-                &checkpoint_sink,
                 observer.as_ref(),
             )
             .await;
+            let result = result.finish();
             let state_base = saver.stop(&cancel).await;
 
             Ok(SavedPlanApplyAfterHeartbeat::Executed(Box::new(
@@ -4142,7 +4146,7 @@ async fn run_apply_from_plan_locked_owned(
                         finalize_apply(
                             color_mode,
                             FinalizeApplyInput {
-                                result: &result,
+                                result: result.result(),
                                 state_base,
                                 state_save_inputs,
                                 // Saved plan files do not persist export parameters today, so

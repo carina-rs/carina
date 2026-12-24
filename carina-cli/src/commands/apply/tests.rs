@@ -414,7 +414,7 @@ async fn execute_mock_http_plan(
     let carina_core::executor::ExecutionOutcome::Completed(result) = outcome else {
         panic!("an uncancelled mock HTTP execution must complete");
     };
-    result
+    carina_core::test_utils::execution_result(result)
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -489,12 +489,17 @@ async fn wasm_trap_after_egress_writeback_preserves_fresh_and_replacement_recove
         ApplyStateSave {
             state_file: StateFile::new(),
             sorted_resources: &fresh_resources,
-            runtime_synthesized_resources: &fresh_result.runtime_synthesized_resources,
-            managed_current: &fresh_result.managed_current,
-            applied_states: &fresh_result.applied_states,
+            cumulative: &carina_core::test_utils::execution_checkpoint({
+                let mut result = carina_core::executor::ExecutionResult::empty();
+                result.runtime_synthesized_resources =
+                    fresh_result.runtime_synthesized_resources.to_vec();
+                result.managed_current = fresh_result.managed_current.clone();
+                result.applied_states = fresh_result.applied_states.clone();
+                result.successfully_deleted = fresh_result.successfully_deleted.clone();
+                result.failed_refreshes = fresh_result.failed_refreshes.clone();
+                result
+            }),
             plan: &fresh_plan,
-            successfully_deleted: &fresh_result.successfully_deleted,
-            failed_refreshes: &fresh_result.failed_refreshes,
             schemas: &schemas,
         },
         None,
@@ -626,12 +631,17 @@ async fn wasm_trap_after_egress_writeback_preserves_fresh_and_replacement_recove
         ApplyStateSave {
             state_file: initial_state,
             sorted_resources: &replacement_resources,
-            runtime_synthesized_resources: &replacement_result.runtime_synthesized_resources,
-            managed_current: &replacement_result.managed_current,
-            applied_states: &replacement_result.applied_states,
+            cumulative: &carina_core::test_utils::execution_checkpoint({
+                let mut result = carina_core::executor::ExecutionResult::empty();
+                result.runtime_synthesized_resources =
+                    replacement_result.runtime_synthesized_resources.to_vec();
+                result.managed_current = replacement_result.managed_current.clone();
+                result.applied_states = replacement_result.applied_states.clone();
+                result.successfully_deleted = replacement_result.successfully_deleted.clone();
+                result.failed_refreshes = replacement_result.failed_refreshes.clone();
+                result
+            }),
             plan: &replacement_plan,
-            successfully_deleted: &replacement_result.successfully_deleted,
-            failed_refreshes: &replacement_result.failed_refreshes,
             schemas: &schemas,
         },
         None,
@@ -4796,9 +4806,9 @@ async fn run_apply_cancelled_after_partial_execution_persists_state_and_releases
         1,
         "state must contain exactly the completed resource"
     );
-    assert_eq!(
-        state.serial, 1,
-        "state serial should advance once from the initial empty state"
+    assert!(
+        state.serial >= 2,
+        "the record checkpoint and final state must each advance the serial"
     );
     assert!(
         state
@@ -4864,6 +4874,17 @@ async fn apply_reports_heartbeat_lock_loss_instead_of_user_interrupt() {
         () = fixture.wait_for_blocked_create() => {},
         outcome = &mut apply => panic!("apply returned before the mock create blocked: {outcome:?}"),
     }
+    let writes_before_loss = backend.locked_writes();
+    assert!(writes_before_loss > 0, "create must write its record first");
+    assert!(matches!(
+        fixture
+            .read_state()
+            .await
+            .find_resource("mock", "test.resource", "slow")
+            .expect("pre-send record")
+            .current(),
+        carina_state::CurrentInstance::CreateOutcomeUnknown { .. }
+    ));
     backend.provider_is_blocked();
     backend.wait_for_renewal_failure().await;
     fixture.release_blocked_create();
@@ -4880,7 +4901,11 @@ async fn apply_reports_heartbeat_lock_loss_instead_of_user_interrupt() {
         "{rendered}"
     );
     assert!(std::error::Error::source(&error).is_none());
-    assert_eq!(backend.locked_writes(), 0, "lost lock must not save state");
+    assert_eq!(
+        backend.locked_writes(),
+        writes_before_loss,
+        "lost lock must not save any further state"
+    );
     assert_eq!(backend.releases(), 0, "lost lock must not be released");
 }
 
@@ -4967,6 +4992,17 @@ async fn saved_plan_apply_does_not_save_or_release_after_heartbeat_lock_loss() {
         () = fixture.wait_for_blocked_create() => {},
         outcome = &mut apply => panic!("apply returned before the mock create blocked: {outcome:?}"),
     }
+    let writes_before_loss = backend.locked_writes();
+    assert!(writes_before_loss > 0, "create must write its record first");
+    assert!(matches!(
+        fixture
+            .read_state()
+            .await
+            .find_resource("mock", "test.resource", "slow")
+            .expect("pre-send record")
+            .current(),
+        carina_state::CurrentInstance::CreateOutcomeUnknown { .. }
+    ));
     backend.provider_is_blocked();
     backend.wait_for_renewal_failure().await;
     fixture.release_blocked_create();
@@ -4975,7 +5011,11 @@ async fn saved_plan_apply_does_not_save_or_release_after_heartbeat_lock_loss() {
         .expect_err("heartbeat lock loss must fail saved-plan apply");
 
     assert!(matches!(error, AppError::StateLockLost { .. }));
-    assert_eq!(backend.locked_writes(), 0, "lost lock must not save state");
+    assert_eq!(
+        backend.locked_writes(),
+        writes_before_loss,
+        "lost lock must not save any further state"
+    );
     assert_eq!(backend.releases(), 0, "lost lock must not be released");
 }
 
@@ -5054,6 +5094,15 @@ async fn apply_cleanup_priority_persists_completed_state_and_releases_lock() {
         () = fixture.wait_for_blocked_create() => {}
         result = &mut apply => panic!("apply returned before the blocking create started: {result:?}"),
     }
+    let before = fixture.read_state().await;
+    let recorded = match before
+        .find_resource("mock", "test.resource", "z_blocked")
+        .expect("dispatched create already has a record")
+        .current()
+    {
+        carina_state::CurrentInstance::CreateOutcomeUnknown { unknown } => unknown.clone(),
+        other => panic!("expected the unanswered create record, got {other:?}"),
+    };
     fixture.prioritize_cleanup();
     let err = apply.await.unwrap_err();
 
@@ -5065,12 +5114,14 @@ async fn apply_cleanup_priority_persists_completed_state_and_releases_lock() {
             .is_some(),
         "the result folded before cleanup priority must be flushed"
     );
-    assert!(
-        state
-            .find_resource("mock", "test.resource", "z_blocked")
-            .is_none(),
-        "the abandoned create must not be persisted"
-    );
+    let abandoned = state
+        .find_resource("mock", "test.resource", "z_blocked")
+        .expect("a dispatched create with no cancellation verdict retains its record");
+    let carina_state::CurrentInstance::CreateOutcomeUnknown { unknown } = abandoned.current()
+    else {
+        panic!("an abandoned create cannot be recorded as applied")
+    };
+    assert_eq!(unknown, &recorded, "keep the original timestamp and names");
     assert!(
         !fixture.lock_path().exists(),
         "cleanup must release the lock"
@@ -5147,7 +5198,10 @@ async fn run_apply_locked_with_create_failure_persists_resolved_export_only() {
         Some(&serde_json::json!("a"))
     );
     assert!(!state.exports.contains_key("bx"));
-    assert_eq!(state.serial, 1);
+    assert!(
+        state.serial >= 3,
+        "both create records and final state were written"
+    );
 }
 
 #[tokio::test]
@@ -6666,12 +6720,15 @@ fn build_state_after_apply_finds_write_only_with_provider_prefix() {
         ApplyStateSave {
             state_file: StateFile::new(),
             sorted_resources: &sorted_resources,
-            runtime_synthesized_resources: &[],
-            managed_current: &current_states,
-            applied_states: &applied_states,
+            cumulative: &carina_core::test_utils::execution_checkpoint({
+                let mut result = carina_core::executor::ExecutionResult::empty();
+                result.managed_current = current_states.clone();
+                result.applied_states = applied_states.clone();
+                result.successfully_deleted = successfully_deleted.clone();
+                result.failed_refreshes = failed_refreshes.clone();
+                result
+            }),
             plan: &plan,
-            successfully_deleted: &successfully_deleted,
-            failed_refreshes: &failed_refreshes,
             schemas: &schemas,
         },
         None,
@@ -6806,12 +6863,15 @@ fn build_state_after_apply_preserves_block_unique_name_attribute() {
         ApplyStateSave {
             state_file: StateFile::new(),
             sorted_resources: &sorted_resources,
-            runtime_synthesized_resources: &[],
-            managed_current: &current_states,
-            applied_states: &applied_states,
+            cumulative: &carina_core::test_utils::execution_checkpoint({
+                let mut result = carina_core::executor::ExecutionResult::empty();
+                result.managed_current = current_states.clone();
+                result.applied_states = applied_states.clone();
+                result.successfully_deleted = successfully_deleted.clone();
+                result.failed_refreshes = failed_refreshes.clone();
+                result
+            }),
             plan: &plan,
-            successfully_deleted: &successfully_deleted,
-            failed_refreshes: &failed_refreshes,
             schemas: &schemas,
         },
         None,
@@ -7077,12 +7137,12 @@ fn block_unique_name_attribute_state_roundtrip() {
         ApplyStateSave {
             state_file: StateFile::new(),
             sorted_resources: &sorted_resources,
-            runtime_synthesized_resources: &[],
-            managed_current: &HashMap::new(),
-            applied_states: &applied_states,
+            cumulative: &carina_core::test_utils::execution_checkpoint({
+                let mut result = carina_core::executor::ExecutionResult::empty();
+                result.applied_states = applied_states.clone();
+                result
+            }),
             plan: &Plan::new(),
-            successfully_deleted: &HashSet::new(),
-            failed_refreshes: &HashSet::new(),
             schemas: &schemas,
         },
         None,
@@ -7241,12 +7301,12 @@ fn move_plus_update_keeps_post_update_attributes() {
         ApplyStateSave {
             state_file,
             sorted_resources: &sorted_resources,
-            runtime_synthesized_resources: &[],
-            managed_current: &HashMap::new(),
-            applied_states: &applied_states,
+            cumulative: &carina_core::test_utils::execution_checkpoint({
+                let mut result = carina_core::executor::ExecutionResult::empty();
+                result.applied_states = applied_states.clone();
+                result
+            }),
             plan: &plan,
-            successfully_deleted: &HashSet::new(),
-            failed_refreshes: &HashSet::new(),
             schemas: &schemas,
         },
         None,
@@ -7336,12 +7396,12 @@ fn move_alone_carries_attributes_via_managed_current() {
         ApplyStateSave {
             state_file,
             sorted_resources: &sorted_resources,
-            runtime_synthesized_resources: &[],
-            managed_current: &managed_current,
-            applied_states: &HashMap::new(),
+            cumulative: &carina_core::test_utils::execution_checkpoint({
+                let mut result = carina_core::executor::ExecutionResult::empty();
+                result.managed_current = managed_current.clone();
+                result
+            }),
             plan: &plan,
-            successfully_deleted: &HashSet::new(),
-            failed_refreshes: &HashSet::new(),
             schemas: &schemas,
         },
         None,
@@ -7397,12 +7457,10 @@ fn move_with_absent_from_is_no_op() {
         ApplyStateSave {
             state_file: StateFile::default(),
             sorted_resources: &[],
-            runtime_synthesized_resources: &[],
-            managed_current: &HashMap::new(),
-            applied_states: &HashMap::new(),
+            cumulative: &carina_core::test_utils::execution_checkpoint(
+                carina_core::executor::ExecutionResult::empty(),
+            ),
             plan: &plan,
-            successfully_deleted: &HashSet::new(),
-            failed_refreshes: &HashSet::new(),
             schemas: &schemas,
         },
         None,
@@ -7456,12 +7514,12 @@ fn failed_refresh_preserves_existing_row() {
         ApplyStateSave {
             state_file,
             sorted_resources: &sorted_resources,
-            runtime_synthesized_resources: &[],
-            managed_current: &HashMap::new(),
-            applied_states: &HashMap::new(),
+            cumulative: &carina_core::test_utils::execution_checkpoint({
+                let mut result = carina_core::executor::ExecutionResult::empty();
+                result.failed_refreshes = failed_refreshes.clone();
+                result
+            }),
             plan: &Plan::new(),
-            successfully_deleted: &HashSet::new(),
-            failed_refreshes: &failed_refreshes,
             schemas: &schemas,
         },
         None,
@@ -7529,12 +7587,12 @@ fn move_from_overlapping_desired_resource_errors() {
         ApplyStateSave {
             state_file: StateFile::new(),
             sorted_resources: &sorted_resources,
-            runtime_synthesized_resources: &[],
-            managed_current: &HashMap::new(),
-            applied_states: &applied,
+            cumulative: &carina_core::test_utils::execution_checkpoint({
+                let mut result = carina_core::executor::ExecutionResult::empty();
+                result.applied_states = applied.clone();
+                result
+            }),
             plan: &plan,
-            successfully_deleted: &HashSet::new(),
-            failed_refreshes: &HashSet::new(),
             schemas: &schemas,
         },
         None,
@@ -7596,12 +7654,12 @@ fn remove_overlapping_desired_resource_errors() {
         ApplyStateSave {
             state_file: StateFile::new(),
             sorted_resources: &sorted_resources,
-            runtime_synthesized_resources: &[],
-            managed_current: &HashMap::new(),
-            applied_states: &applied,
+            cumulative: &carina_core::test_utils::execution_checkpoint({
+                let mut result = carina_core::executor::ExecutionResult::empty();
+                result.applied_states = applied.clone();
+                result
+            }),
             plan: &plan,
-            successfully_deleted: &HashSet::new(),
-            failed_refreshes: &HashSet::new(),
             schemas: &schemas,
         },
         None,
@@ -7663,12 +7721,12 @@ fn self_move_overlapping_desired_resource_errors() {
         ApplyStateSave {
             state_file: StateFile::new(),
             sorted_resources: &sorted_resources,
-            runtime_synthesized_resources: &[],
-            managed_current: &HashMap::new(),
-            applied_states: &applied,
+            cumulative: &carina_core::test_utils::execution_checkpoint({
+                let mut result = carina_core::executor::ExecutionResult::empty();
+                result.applied_states = applied.clone();
+                result
+            }),
             plan: &plan,
-            successfully_deleted: &HashSet::new(),
-            failed_refreshes: &HashSet::new(),
             schemas: &schemas,
         },
         None,

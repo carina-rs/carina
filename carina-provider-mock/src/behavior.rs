@@ -113,11 +113,19 @@ pub struct MockObservations {
     pub update_patch_log: Option<PathBuf>,
     pub update_request_log: Option<PathBuf>,
     pub create_ready: Option<PathBuf>,
+    pub create_entry_snapshot: Option<CreateEntrySnapshot>,
     pub read_ready: Option<PathBuf>,
     pub delete_ready: Option<PathBuf>,
     pub read_outcome: Option<PathBuf>,
     pub max_active: Option<PathBuf>,
     pub update_trace: Option<PathBuf>,
+}
+
+/// Copy host state at provider entry, before any create behavior or readiness signal.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CreateEntrySnapshot {
+    pub state_path: PathBuf,
+    pub snapshot_path: PathBuf,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -330,6 +338,12 @@ pub fn decode_controls(
                 update_patch_log: path("UPDATE_PATCH_LOG"),
                 update_request_log: path("UPDATE_REQUEST_LOG"),
                 create_ready: path("CREATE_READY_PATH"),
+                create_entry_snapshot: path("CREATE_ENTRY_STATE_PATH")
+                    .zip(path("CREATE_ENTRY_SNAPSHOT_PATH"))
+                    .map(|(state_path, snapshot_path)| CreateEntrySnapshot {
+                        state_path,
+                        snapshot_path,
+                    }),
                 read_ready: path("READ_READY_PATH"),
                 delete_ready: path("DELETE_READY_PATH"),
                 read_outcome: path("READ_OUTCOME_PATH"),
@@ -557,6 +571,8 @@ mod tests {
             ("DELETE_DELAY_MS", "13"),
             ("DELETE_RELEASE_PATH", "delete.release"),
             ("CREATE_READY_PATH", "create.ready"),
+            ("CREATE_ENTRY_STATE_PATH", "carina.state.json"),
+            ("CREATE_ENTRY_SNAPSHOT_PATH", "create.entry.json"),
             ("READ_READY_PATH", "read.ready"),
             ("DELETE_READY_PATH", "delete.ready"),
             ("READ_OUTCOME_PATH", "read.outcome"),
@@ -649,6 +665,10 @@ mod tests {
                     update_patch_log: Some("patch.log".into()),
                     update_request_log: Some("request.log".into()),
                     create_ready: Some("create.ready".into()),
+                    create_entry_snapshot: Some(CreateEntrySnapshot {
+                        state_path: "carina.state.json".into(),
+                        snapshot_path: "create.entry.json".into(),
+                    }),
                     read_ready: Some("read.ready".into()),
                     delete_ready: Some("delete.ready".into()),
                     read_outcome: Some("read.outcome".into()),

@@ -1,0 +1,786 @@
+//! #4814 contracts for executor-owned records and acknowledged state writes.
+use super::*;
+use crate::executor::{CheckpointWriteError, ExecutionCheckpoint, ExecutionWriteback};
+use std::future::Future;
+use std::pin::Pin;
+use tokio::sync::{Semaphore, mpsc};
+
+fn input<'a>(
+    plan: &'a crate::input_rules::InputCheckedPlan,
+    schemas: &'a SchemaRegistry,
+    configs: &'a ResolvedProviderConfigs,
+    checkpoint_sink: ExecutionCheckpointSink,
+) -> ExecutionInput<'a> {
+    ExecutionInput {
+        plan,
+        provider_context: crate::parser::ProviderContext::clone(
+            &crate::parser::LoadedProviderContext::empty_for_test(),
+        ),
+        provider_check_inputs: ProviderCheckInputs::Authored,
+        compositions: &[],
+        bindings: ResolvedBindings::default(),
+        managed_current: HashMap::new(),
+        data_source_values: ExecutableDataSourceValues::empty(),
+        normalizer: &NoopNormalizer,
+        provider_configs: configs,
+        factories: &[],
+        schemas,
+        parallelism: NonZeroUsize::new(4).unwrap(),
+        precompleted_success_count: 0,
+        checkpoint_sink,
+    }
+}
+
+fn checkpoint_channel() -> (
+    ExecutionCheckpointSink,
+    mpsc::UnboundedReceiver<Arc<ExecutionCheckpoint>>,
+) {
+    let (sender, receiver) = mpsc::unbounded_channel();
+    let sink = ExecutionCheckpointSink::new(move |checkpoint: Arc<ExecutionCheckpoint>| {
+        assert!(
+            sender.send(checkpoint).is_ok(),
+            "checkpoint receiver closed"
+        );
+    });
+    (sink, receiver)
+}
+
+async fn next_checkpoint(
+    execution: Pin<&mut impl Future<Output = ExecutionOutcome>>,
+    receiver: &mut mpsc::UnboundedReceiver<Arc<ExecutionCheckpoint>>,
+) -> Arc<ExecutionCheckpoint> {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::select! {
+            biased;
+            checkpoint = receiver.recv() => checkpoint.expect("executor checkpoint"),
+            _ = execution => panic!("executor ended before the required create-record checkpoint"),
+        }
+    })
+    .await
+    .expect("executor did not publish the required create-record checkpoint")
+}
+
+fn completed_writeback(outcome: ExecutionOutcome) -> ExecutionWriteback {
+    match outcome {
+        ExecutionOutcome::Completed(writeback) => writeback,
+        ExecutionOutcome::Cancelled(_) => panic!("execution unexpectedly cancelled"),
+    }
+}
+
+fn unknown<'a>(result: &'a ExecutionResult, id: &ResourceId) -> &'a UnknownCreateOutcome {
+    match result.applied_states.get(id) {
+        Some(Applied::CreateOutcomeUnknown(record)) => record,
+        entry => panic!("{id} must retain its outstanding create record, got {entry:?}"),
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn create_record_write_failure_fails_all_waiters_without_dispatch() {
+    let provider = MockProvider::new();
+    // No provider responses are installed: an accidental dispatch is a fixture failure.
+    let plan = create_independent_create_plan(["one", "two", "three"]);
+    let ids: Vec<_> = plan
+        .effects()
+        .iter()
+        .map(|effect| effect.resource_id().clone())
+        .collect();
+    let checked = checked_fixture_plan(&plan);
+    let configs = crate::test_utils::resolved_provider_configs(&[]);
+    let (sink, mut receiver) = checkpoint_channel();
+    let observer = MockObserver::new();
+    let execution = execute_plan(
+        &provider,
+        input(&checked, &TEST_SCHEMAS, &configs, sink),
+        &observer,
+        ShutdownToken::running(),
+    );
+    tokio::pin!(execution);
+
+    let mut retained = Vec::new();
+    let failed = loop {
+        let checkpoint = next_checkpoint(execution.as_mut(), &mut receiver).await;
+        if ids.iter().all(|id| {
+            matches!(
+                checkpoint.result().applied_states.get(id),
+                Some(Applied::CreateOutcomeUnknown(_))
+            )
+        }) {
+            break checkpoint;
+        }
+        retained.push(checkpoint);
+    };
+    assert!(
+        provider.calls().is_empty(),
+        "none of the waiting creates may be sent"
+    );
+    failed.reject(CheckpointWriteError::new(std::io::Error::new(
+        std::io::ErrorKind::PermissionDenied,
+        "record checkpoint is unwritable",
+    )));
+
+    let outcome = tokio::time::timeout(Duration::from_secs(5), execution.as_mut())
+        .await
+        .expect("one failed write must release every create waiting on it");
+    let final_checkpoint: ExecutionCheckpoint = completed_writeback(outcome).finish();
+    let result = final_checkpoint.result();
+    assert_eq!(
+        (result.success_count, result.failure_count()),
+        (0, ids.len())
+    );
+    assert!(provider.calls().is_empty());
+    assert!(
+        result.applied_states.is_empty(),
+        "failed writes must remove unsent records"
+    );
+    for failure in result.failures() {
+        // RecordedFailure uses this same rendering for CLI create progress.
+        let rendered = failure.to_string();
+        assert_eq!(
+            rendered.matches("create record write failed").count(),
+            1,
+            "{rendered}"
+        );
+        assert_eq!(
+            rendered.matches("record checkpoint is unwritable").count(),
+            1,
+            "{rendered}"
+        );
+        let mut cause: Option<&(dyn std::error::Error + 'static)> = Some(failure.kind());
+        let mut found_original = false;
+        while let Some(error) = cause {
+            if let Some(original) = error.downcast_ref::<std::io::Error>() {
+                assert_eq!(original.kind(), std::io::ErrorKind::PermissionDenied);
+                assert_eq!(original.to_string(), "record checkpoint is unwritable");
+                found_original = true;
+            }
+            cause = error.source();
+        }
+        assert!(
+            found_original,
+            "the write error must survive as a typed source: {failure:?}"
+        );
+    }
+    drop(retained);
+    let mut last = failed;
+    while let Ok(checkpoint) = receiver.try_recv() {
+        last = checkpoint;
+    }
+    assert!(
+        last.result().applied_states.is_empty(),
+        "the removal must be checkpointed"
+    );
+}
+
+async fn interrupt_record_wait(cleanup_priority: bool) {
+    let provider = MockProvider::new();
+    let plan = create_independent_create_plan(["waiting"]);
+    let id = plan.effects()[0].resource_id().clone();
+    let checked = checked_fixture_plan(&plan);
+    let configs = crate::test_utils::resolved_provider_configs(&[]);
+    let (sink, mut receiver) = checkpoint_channel();
+    let observer = MockObserver::new();
+    let (trigger, shutdown) = shutdown_channel();
+    let execution = execute_plan(
+        &provider,
+        input(&checked, &TEST_SCHEMAS, &configs, sink),
+        &observer,
+        shutdown,
+    );
+    tokio::pin!(execution);
+    let pending = next_checkpoint(execution.as_mut(), &mut receiver).await;
+    unknown(pending.result(), &id);
+    assert!(provider.calls().is_empty());
+    if cleanup_priority {
+        trigger.prioritize_cleanup();
+    } else {
+        trigger.request_graceful_shutdown();
+    }
+    let outcome = tokio::time::timeout(Duration::from_secs(5), execution.as_mut())
+        .await
+        .expect("shutdown must cancel a pending write acknowledgement");
+    let ExecutionOutcome::Cancelled(writeback) = outcome else {
+        panic!("interrupt while awaiting durability must cancel execution")
+    };
+    let final_checkpoint: ExecutionCheckpoint = writeback.finish();
+    let result = final_checkpoint.result();
+    assert_eq!(result.success_count, 0);
+    assert!(
+        !result.applied_states.contains_key(&id),
+        "an unsent create leaves no row"
+    );
+    // A write may settle after cancellation. Its late acknowledgement cannot send.
+    crate::test_utils::acknowledge_checkpoint(pending.as_ref())
+        .expect("simulated state write contains its record rows");
+    assert!(provider.calls().is_empty());
+    let mut last = pending;
+    while let Ok(checkpoint) = receiver.try_recv() {
+        last = checkpoint;
+    }
+    assert!(
+        !last.result().applied_states.contains_key(&id),
+        "the final snapshot must remove the record"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn graceful_interrupt_during_create_record_write_removes_unsent_record() {
+    interrupt_record_wait(false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn cleanup_interrupt_during_create_record_write_removes_unsent_record() {
+    interrupt_record_wait(true).await;
+}
+
+struct ForImportProvider {
+    release_creates: Semaphore,
+    calls: Mutex<Vec<(String, ResourceId)>>,
+}
+
+impl Provider for ForImportProvider {
+    fn name(&self) -> &str {
+        "create-record-for-import"
+    }
+
+    fn read(
+        &self,
+        id: &ResourceId,
+        identifier: &AppliedIdentifier,
+        _request: ReadRequest,
+    ) -> BoxFuture<'_, ProviderResult<ReadOutcome>> {
+        self.calls.lock().unwrap().push(("read".into(), id.clone()));
+        let state = AppliedState::new(id.clone(), identifier.as_str(), HashMap::new()).unwrap();
+        Box::pin(async move { Ok(ReadOutcome::found(state)) })
+    }
+
+    fn read_data_source(
+        &self,
+        _resource: &ProviderReadyDataSource,
+    ) -> BoxFuture<'_, ProviderResult<crate::resource::State>> {
+        Box::pin(async { panic!("fixture has no data sources") })
+    }
+
+    fn create(
+        &self,
+        id: &ResourceId,
+        _request: CreateRequest,
+        _attempt: crate::provider::CreateAttempt,
+    ) -> BoxFuture<'_, Result<crate::provider::CreateOutcome, crate::provider::CreateFailure>> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(("create".into(), id.clone()));
+        let id = id.clone();
+        Box::pin(async move {
+            let state = if id.identity_str() == Some("cert") {
+                cert_state_for_deferred_replace_deadlock(&id)
+            } else {
+                self.release_creates.acquire().await.unwrap().forget();
+                ok_state(&id)
+            };
+            Ok(crate::provider::CreateOutcome::fixture_success(
+                applied_state_for_test(state),
+            ))
+        })
+    }
+
+    fn resume_create(
+        &self,
+        _request: crate::provider::ResumeCreateRequest,
+    ) -> BoxFuture<'_, Result<crate::provider::ResumeOutcome, crate::provider::ResumeFailure>> {
+        Box::pin(async { panic!("fixture does not resume creates") })
+    }
+
+    fn update(
+        &self,
+        _id: &ResourceId,
+        _identifier: &AppliedIdentifier,
+        _request: UpdateRequest,
+        _attempt: crate::provider::UpdateAttempt,
+    ) -> BoxFuture<'_, ProviderResult<crate::provider::UpdateOutcome>> {
+        Box::pin(async { panic!("fixture does not update") })
+    }
+
+    fn delete(
+        &self,
+        _attempt: crate::provider::DeleteAttempt,
+    ) -> BoxFuture<'_, ProviderResult<()>> {
+        Box::pin(async { panic!("fixture does not delete") })
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn every_concurrent_and_for_import_checkpoint_contains_outstanding_create_records() {
+    let provider = ForImportProvider {
+        release_creates: Semaphore::new(0),
+        calls: Mutex::new(Vec::new()),
+    };
+    let managed_resource = |binding: &'static str| -> Resource {
+        Resource::with_provider("mock", "test", binding, None).with_root_binding(binding)
+    };
+    let held = managed_resource("held");
+    let other = managed_resource("other");
+    let cert = managed_resource("cert");
+    let held_id = held.id.clone();
+    let other_id = other.id.clone();
+    let imported_id =
+        ResolvedResourceId::with_provider_identity("mock", "test", "validation_records[0]", None);
+    // Deferred imports require managed row addresses, including a provider.
+    // An empty provider leaves the import outside the loop and creates a child.
+    let template = validation_deferred_for_expression();
+    let mut body = template.template_resource().as_resource().clone();
+    body.id.provider = "mock".to_owned();
+    let template = crate::parser::DeferredForExpression::new(
+        template.file().map(str::to_owned),
+        template.line(),
+        template.header.clone(),
+        template.target().clone(),
+        template.iterable.clone(),
+        template.binding.clone(),
+        body,
+    );
+    let mut plan = create_plan_from_fixture_resources(vec![held, other, cert.clone()]);
+    plan.add(Effect::DeferredCreate(
+        crate::test_support::compiled_loop_with_producers(Box::new(template), vec![cert]),
+    ));
+    plan.add(Effect::Import {
+        id: imported_id.clone(),
+        identifier: Value::Concrete(ConcreteValue::String("existing-id".into())),
+    });
+    let mut schemas = TEST_SCHEMAS.clone();
+    schemas.insert(
+        "mock",
+        PatternResourceSchema::new("test")
+            .attribute(
+                PatternAttributeSchema::optional("name", PatternAttributeType::string()).build(),
+            )
+            .attribute(
+                PatternAttributeSchema::optional("value", PatternAttributeType::string()).build(),
+            )
+            .validate()
+            .unwrap(),
+    );
+    let checked = crate::input_rules::FinalizedPlan::new(plan)
+        .check_inputs(&schemas, &HashMap::new())
+        .expect("managed for-import fixture must admit its creates");
+    assert!(
+        matches!(
+            checked.deferred_child_ops().collect::<Vec<_>>().as_slice(),
+            [crate::effect::DeferredChildOp::Import { id, .. }] if id == &imported_id
+        ),
+        "the runtime loop must own the import before execution"
+    );
+    assert!(
+        !checked
+            .effects()
+            .iter()
+            .any(|effect| matches!(effect, Effect::Import { .. })),
+        "the import must execute inside the loop, not after the executor"
+    );
+    let configs = crate::test_utils::resolved_provider_configs(&[]);
+    let (sink, mut receiver) = checkpoint_channel();
+    let observer = MockObserver::new();
+    let execution = execute_plan(
+        &provider,
+        input(&checked, &schemas, &configs, sink),
+        &observer,
+        ShutdownToken::running(),
+    );
+    tokio::pin!(execution);
+    let mut outstanding = HashMap::<ResourceId, UnknownCreateOutcome>::new();
+    let mut snapshots_with_records = 0;
+    loop {
+        let checkpoint = next_checkpoint(execution.as_mut(), &mut receiver).await;
+        let result = checkpoint.result();
+        for id in [&held_id, &other_id] {
+            if let Some(previous) = outstanding.get(id) {
+                assert_eq!(
+                    unknown(result, id),
+                    previous,
+                    "a later publisher lost or changed {id}'s record"
+                );
+            } else if let Some(Applied::CreateOutcomeUnknown(record)) =
+                result.applied_states.get(id)
+            {
+                outstanding.insert(id.clone(), record.clone());
+            }
+        }
+        if !outstanding.is_empty() {
+            snapshots_with_records += 1;
+        }
+        crate::test_utils::acknowledge_checkpoint(checkpoint.as_ref())
+            .expect("simulated state write contains its record rows");
+        if matches!(
+            result.applied_states.get(imported_id.as_inner()),
+            Some(Applied::Imported(_))
+        ) {
+            assert_eq!(
+                outstanding.len(),
+                2,
+                "both independent creates must still be unanswered"
+            );
+            assert!(
+                result
+                    .runtime_synthesized_resources
+                    .iter()
+                    .any(|resource| resource.id == *imported_id)
+            );
+            break;
+        }
+    }
+    assert!(
+        snapshots_with_records >= 2,
+        "the invariant must span later publications"
+    );
+    let calls = provider.calls.lock().unwrap().clone();
+    assert!(calls.contains(&("read".into(), imported_id.as_inner().clone())));
+    assert!(
+        !calls.contains(&("create".into(), imported_id.as_inner().clone())),
+        "the for child is imported"
+    );
+
+    provider.release_creates.add_permits(2);
+    let outcome = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            tokio::select! {
+                biased;
+                checkpoint = receiver.recv() => {
+                    let checkpoint = checkpoint.expect("checkpoint while executor is alive");
+                    #[allow(clippy::iter_over_hash_type)] // Commutative: each outstanding record must survive unchanged.
+                    for (id, previous) in &outstanding {
+                        match checkpoint.result().applied_states.get(id) {
+                            Some(Applied::CreateOutcomeUnknown(record)) => assert_eq!(record, previous),
+                            Some(Applied::Complete { .. }) => {},
+                            entry => panic!("outstanding record disappeared before completion: {id}: {entry:?}"),
+                        }
+                    }
+                    crate::test_utils::acknowledge_checkpoint(checkpoint.as_ref()).expect("simulated state write contains its record rows");
+                }
+                outcome = execution.as_mut() => break outcome,
+            }
+        }
+    }).await.expect("released creates must finish");
+    let final_checkpoint: ExecutionCheckpoint = completed_writeback(outcome).finish();
+    let result = final_checkpoint.result();
+    assert_eq!((result.success_count, result.failure_count()), (4, 0));
+    assert!(matches!(
+        result.applied_states.get(imported_id.as_inner()),
+        Some(Applied::Imported(_))
+    ));
+}
+
+#[tokio::test(start_paused = true)]
+async fn runtime_delete_first_record_keeps_child_definition_replacement_and_all_deletes() {
+    let (template, bindings, _, child) =
+        anonymous_deferred_collision_fixture_with_attribute(r#"identity_input = "authored-new""#);
+    let mut schemas = SchemaRegistry::new();
+    schemas.insert(
+        "mock",
+        PatternResourceSchema::new("test.Child")
+            .with_conflicting_replacement()
+            .with_unique_name_attribute("identity_input")
+            .attribute(
+                PatternAttributeSchema::optional("identity_input", PatternAttributeType::string())
+                    .create_only()
+                    .build(),
+            )
+            .validate()
+            .unwrap(),
+    );
+    let id = child.id.clone();
+    let generation = crate::resource::DeposedKey::new_unique();
+    let old = State::existing(
+        id.clone(),
+        HashMap::from([(
+            "identity_input".into(),
+            crate::resource::SnapshotValue::Concrete(crate::resource::ConcreteValue::String(
+                "stable".into(),
+            )),
+        )]),
+    )
+    .with_identifier("old-child");
+    let mut plan = Plan::new();
+    for (generation, identifier) in [
+        (EffectGeneration::Current, "old-child"),
+        (
+            EffectGeneration::Deposed(generation.clone()),
+            "deposed-child",
+        ),
+    ] {
+        plan.add(Effect::Delete {
+            id: ResolvedResourceId::new(id.clone()),
+            identifier: fixture_applied_identifier(identifier),
+            generation,
+            directives: Directives::default(),
+            binding: None,
+            dependencies: Default::default(),
+            explicit_dependencies: Default::default(),
+            blocked_by_updates: Default::default(),
+        });
+    }
+    plan.add(Effect::DeferredCreate(crate::test_support::compiled_loop(
+        Box::new(template),
+    )));
+    let checked = plan
+        .clone()
+        .admit(&schemas)
+        .unwrap()
+        .check_inputs(&schemas, &HashMap::new())
+        .unwrap();
+    let provider = MockProvider::new();
+    provider.push_delete(Ok(()));
+    provider.push_delete(Ok(()));
+    provider.push_classified_create(ClassifiedCreateFixture::OutcomeUnknown);
+    let expected_deletes = HashSet::from([
+        DeletedInstanceKey::current(id.clone(), "old-child"),
+        DeletedInstanceKey::new(
+            id.clone(),
+            EffectGeneration::Deposed(generation),
+            "deposed-child",
+        ),
+    ]);
+    let (sink, mut receiver) = checkpoint_channel();
+    let configs = crate::test_utils::resolved_provider_configs(&[]);
+    let mut execution_input = input(&checked, &schemas, &configs, sink);
+    execution_input.bindings = bindings;
+    execution_input
+        .managed_current
+        .insert(id.clone(), Current::from_snapshot(old));
+    let observer = MockObserver::new();
+    let execution = execute_plan(
+        &provider,
+        execution_input,
+        &observer,
+        ShutdownToken::running(),
+    );
+    tokio::pin!(execution);
+    let mut record_seen = None;
+    let outcome = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            tokio::select! {
+                biased;
+                checkpoint = receiver.recv() => {
+                    let checkpoint = checkpoint.unwrap();
+                    let result = checkpoint.result();
+                    if let Some(Applied::CreateOutcomeUnknown(record)) = result.applied_states.get(&id) {
+                        if let Some(previous) = &record_seen {
+                            assert_eq!(record, previous, "the provider's unknown reply must preserve the pre-send record");
+                        } else {
+                            assert!(!provider.calls().iter().any(|(operation, _)| operation == "create"));
+                            record_seen = Some(record.clone());
+                        }
+                        assert!(result.runtime_synthesized_resources.iter().any(|resource| resource.id == id), "S2 must accompany the record");
+                        let replacement = result.replacement_writeback.iter().find(|replacement| replacement.target().as_inner() == &id).expect("S3 must accompany the record");
+                        assert!(replacement.old_instances().iter().any(|old| old.identifier.as_str() == "old-child"));
+                        assert_eq!(result.successfully_deleted, expected_deletes, "S4 includes current and deposed deletes");
+                    } else {
+                        assert!(record_seen.is_none(), "an unknown reply must not drop its record");
+                    }
+                    crate::test_utils::acknowledge_checkpoint(checkpoint.as_ref()).expect("simulated state write contains its record rows");
+                }
+                outcome = execution.as_mut() => break outcome,
+            }
+        }
+    }).await.expect("runtime replacement must finish after write acknowledgements");
+    let mut writeback = completed_writeback(outcome);
+    let record = record_seen.expect("the prepared runtime child must publish a pre-send record");
+    assert_eq!(unknown(writeback.result(), &id), &record);
+
+    let imported = resolved(make_resource("external", &[]));
+    let import = Effect::Import {
+        id: imported.resolved_id(),
+        identifier: Value::Concrete(ConcreteValue::String("external-id".into())),
+    };
+    writeback.record_import_outcome(
+        &import,
+        ImportOutcome::Imported(ok_state(&imported.id)),
+        &observer,
+        ProgressInfo {
+            completed: 4,
+            total: 5,
+        },
+    );
+    let failed_import = Effect::Import {
+        id: resolved(make_resource("failed-import", &[])).resolved_id(),
+        identifier: Value::Concrete(ConcreteValue::String("missing-id".into())),
+    };
+    writeback.record_import_outcome(
+        &failed_import,
+        ImportOutcome::Failed(EffectFailureKind::message("import failed")),
+        &observer,
+        ProgressInfo {
+            completed: 5,
+            total: 5,
+        },
+    );
+    let final_checkpoint: ExecutionCheckpoint = writeback.finish();
+    let result = final_checkpoint.result();
+    let mut import_snapshots = 0;
+    while let Ok(checkpoint) = receiver.try_recv() {
+        let saved = checkpoint.result();
+        assert_eq!(unknown(saved, &id), &record);
+        assert!(
+            saved
+                .runtime_synthesized_resources
+                .iter()
+                .any(|resource| resource.id == id)
+        );
+        assert!(
+            saved
+                .replacement_writeback
+                .iter()
+                .any(|replacement| replacement.target().as_inner() == &id)
+        );
+        assert_eq!(saved.successfully_deleted, expected_deletes);
+        import_snapshots += 1;
+        crate::test_utils::acknowledge_checkpoint(checkpoint.as_ref())
+            .expect("simulated state write contains its record rows");
+    }
+    assert!(
+        import_snapshots >= 2,
+        "both import outcomes must publish the same cumulative result"
+    );
+    assert_eq!(unknown(result, &id), &record);
+    assert_eq!(result.failure_count(), 2);
+}
+
+#[derive(Clone, Copy)]
+enum WrittenRecord {
+    Missing,
+    DifferentStartedAt,
+    Applied,
+}
+
+async fn reject_mismatched_written_record(written: WrittenRecord) {
+    let provider = MockProvider::new();
+    let plan = create_independent_create_plan(["waiting"]);
+    let id = plan.effects()[0].resource_id().clone();
+    let checked = checked_fixture_plan(&plan);
+    let configs = crate::test_utils::resolved_provider_configs(&[]);
+    let (sink, mut receiver) = checkpoint_channel();
+    let observer = MockObserver::new();
+    let execution = execute_plan(
+        &provider,
+        input(&checked, &TEST_SCHEMAS, &configs, sink),
+        &observer,
+        ShutdownToken::running(),
+    );
+    tokio::pin!(execution);
+    let checkpoint = next_checkpoint(execution.as_mut(), &mut receiver).await;
+    let record = unknown(checkpoint.result(), &id);
+    assert!(provider.calls().is_empty());
+    let rows = match written {
+        WrittenRecord::Missing => Vec::new(),
+        WrittenRecord::DifferentStartedAt => {
+            let unknown = serde_json::from_value::<crate::provider::StateRowUnknownCreateOutcome>(
+                serde_json::json!({
+                    "provider": &id.provider,
+                    "resource_type": &id.resource_type,
+                    "identity": id.identity(),
+                    "directives": { "provider_instance": &id.provider_instance },
+                    "prefixes": record.prefixes(),
+                    "current": {
+                        "kind": "create_outcome_unknown",
+                        "started_at": "2000-01-01T00:00:00Z",
+                        "issued_names": record.issued_names(),
+                    },
+                }),
+            )
+            .unwrap()
+            .into_inner();
+            vec![(
+                id.clone(),
+                crate::state_document::CurrentInstance::CreateOutcomeUnknown { unknown },
+            )]
+        }
+        WrittenRecord::Applied => vec![(
+            id.clone(),
+            crate::state_document::CurrentInstance::Applied {
+                identifier: AppliedIdentifier::new("already-created").unwrap(),
+                attributes: crate::provider::PersistedAttributes::default(),
+                write_only_attributes: Vec::new(),
+                nested_write_only: Default::default(),
+                partial_read: None,
+            },
+        )],
+    };
+    let error = checkpoint
+        .acknowledge_written(rows.iter().map(|(id, current)| (id.clone(), current)))
+        .expect_err("written state is missing this record identity");
+    assert!(error.to_string().contains("record"));
+    let outcome = tokio::time::timeout(Duration::from_secs(5), execution.as_mut())
+        .await
+        .expect("mismatched written rows must fail the waiter");
+    let final_checkpoint = completed_writeback(outcome).finish();
+    assert_eq!(
+        (
+            final_checkpoint.success_count,
+            final_checkpoint.failure_count()
+        ),
+        (0, 1)
+    );
+    assert!(provider.calls().is_empty());
+    assert!(!final_checkpoint.applied_states.contains_key(&id));
+}
+
+#[tokio::test(start_paused = true)]
+async fn missing_built_create_record_rejects_acknowledgement_and_prevents_dispatch() {
+    reject_mismatched_written_record(WrittenRecord::Missing).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn different_started_at_rejects_acknowledgement_and_prevents_dispatch() {
+    reject_mismatched_written_record(WrittenRecord::DifferentStartedAt).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn applied_row_cannot_acknowledge_a_create_record() {
+    reject_mismatched_written_record(WrittenRecord::Applied).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn superseded_checkpoint_waiters_are_acknowledged_by_the_newer_write() {
+    let (sink, mut receiver) = checkpoint_channel();
+    let (mut accumulator, _) = ExecutionAccumulator::new(ExecutionResult::empty());
+    let first = crate::test_utils::prepared_write::create_permit(&make_resource("one", &[]));
+    let first_id = first.target().clone();
+    let first_wait = accumulator.record_create(first);
+    accumulator.publish_if_dirty(&sink);
+    let older = receiver.recv().await.unwrap();
+    let second = crate::test_utils::prepared_write::create_permit(&make_resource("two", &[]));
+    let second_id = second.target().clone();
+    let second_wait = accumulator.record_create(second);
+    accumulator.publish_if_dirty(&sink);
+    let newer = receiver.recv().await.unwrap();
+    drop(older);
+    unknown(newer.result(), &first_id);
+    unknown(newer.result(), &second_id);
+    crate::test_utils::acknowledge_checkpoint(&newer).unwrap();
+    assert_eq!(
+        first_wait.wait().await.unwrap().into_permit().target(),
+        &first_id
+    );
+    assert_eq!(
+        second_wait.wait().await.unwrap().into_permit().target(),
+        &second_id
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn dropping_unwritten_checkpoints_rejects_every_record_waiter() {
+    let (sink, mut receiver) = checkpoint_channel();
+    let (mut accumulator, _) = ExecutionAccumulator::new(ExecutionResult::empty());
+    let one = crate::test_utils::prepared_write::create_permit(&make_resource("one", &[]));
+    let two = crate::test_utils::prepared_write::create_permit(&make_resource("two", &[]));
+    let first = accumulator.record_create(one);
+    let second = accumulator.record_create(two);
+    accumulator.publish_if_dirty(&sink);
+    drop(receiver.recv().await.unwrap());
+    let outcome = tokio::time::timeout(Duration::from_secs(5), async {
+        (first.wait().await, second.wait().await)
+    })
+    .await
+    .expect("dropping the last checkpoint must reject its waits");
+    assert!(outcome.0.is_err());
+    assert!(outcome.1.is_err());
+}

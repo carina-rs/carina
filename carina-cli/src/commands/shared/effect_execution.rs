@@ -3,70 +3,10 @@
 use crate::output_style::Colorize;
 use carina_core::effect::Effect;
 use carina_core::executor::{
-    EffectFailureKind, ExecutionCheckpointSink, ExecutionObserver, ExecutionResult,
-    FailureEventContext, FailureReport, ImportOutcome, ProgressInfo, execute_import,
+    ExecutionObserver, ExecutionWriteback, ImportOutcome, ProgressInfo, execute_import,
 };
 use carina_core::provider::HostProvider;
 use carina_core::shutdown::ShutdownToken;
-
-/// Owns all result mutation for one import iteration and publishes at most one
-/// checkpoint when the iteration leaves scope, including through `continue`.
-struct ImportResultIteration<'a, S: Clone> {
-    result: &'a mut ExecutionResult<S>,
-    checkpoint_sink: &'a ExecutionCheckpointSink<S>,
-    dirty: bool,
-}
-
-impl<'a, S: Clone> ImportResultIteration<'a, S> {
-    fn new(
-        result: &'a mut ExecutionResult<S>,
-        checkpoint_sink: &'a ExecutionCheckpointSink<S>,
-    ) -> Self {
-        Self {
-            result,
-            checkpoint_sink,
-            dirty: false,
-        }
-    }
-
-    fn mutate<T>(&mut self, mutation: impl FnOnce(&mut ExecutionResult<S>) -> T) -> T {
-        self.dirty = true;
-        mutation(self.result)
-    }
-}
-
-impl<S: Clone> Drop for ImportResultIteration<'_, S> {
-    fn drop(&mut self) {
-        if self.dirty {
-            // ponytail: this clones the full cumulative result once per import
-            // iteration; use deltas if very large import plans make it material.
-            self.checkpoint_sink.publish(self.result);
-        }
-    }
-}
-
-fn record_import_failure<S: Clone>(
-    iteration: &mut ImportResultIteration<'_, S>,
-    observer: &dyn ExecutionObserver<S>,
-    effect: &Effect<S>,
-    kind: EffectFailureKind,
-    progress: ProgressInfo,
-) {
-    iteration.mutate(|result| {
-        result.failure_sink().record(
-            observer,
-            FailureReport::Effect {
-                effect,
-                kind,
-                context: FailureEventContext {
-                    recovery: None,
-                    duration: std::time::Duration::ZERO,
-                    progress,
-                },
-            },
-        );
-    });
-}
 
 /// Execute import effects by reading the resource from the provider.
 ///
@@ -77,16 +17,15 @@ pub(crate) async fn execute_import_effects<S: Clone>(
     color_mode: crate::output_style::ColorMode,
     plan: &carina_core::plan::AdmittedPlan<S>,
     provider: &dyn HostProvider,
-    result: &mut ExecutionResult<S>,
+    result: &mut ExecutionWriteback<S>,
     shutdown: &ShutdownToken,
-    checkpoint_sink: &ExecutionCheckpointSink<S>,
     observer: &dyn ExecutionObserver<S>,
 ) {
-    let completed_before_imports = result.success_count
-        + result.failure_count()
-        + result.partial_count
-        + result.skip_count
-        + result.interrupted_count;
+    let completed_before_imports = result.result().success_count
+        + result.result().failure_count()
+        + result.result().partial_count
+        + result.result().skip_count
+        + result.result().interrupted_count;
     let imports = || {
         plan.effects()
             .iter()
@@ -99,7 +38,6 @@ pub(crate) async fn execute_import_effects<S: Clone>(
             total,
         };
         if let Effect::Import { id, identifier } = effect {
-            let mut iteration = ImportResultIteration::new(result, checkpoint_sink);
             let outcome =
                 execute_import(id, identifier, provider, shutdown, |identifier_display| {
                     println!(
@@ -110,22 +48,14 @@ pub(crate) async fn execute_import_effects<S: Clone>(
                     );
                 })
                 .await;
-            match outcome {
-                ImportOutcome::Imported(state) => {
-                    println!("  {} Imported {}", "✓".green(color_mode), id);
-                    iteration.mutate(|result| {
-                        result.applied_states.insert(
-                            id.clone().into_inner(),
-                            carina_core::executor::Applied::Imported(state),
-                        );
-                        result.success_count += 1;
-                    });
-                }
-                ImportOutcome::Failed(failure) => {
-                    record_import_failure(&mut iteration, observer, effect, failure, progress);
+            match &outcome {
+                ImportOutcome::Imported(_) => {
+                    println!("  {} Imported {}", "✓".green(color_mode), id)
                 }
                 ImportOutcome::Interrupted => return,
+                ImportOutcome::Failed(_) => {}
             }
+            result.record_import_outcome(effect, outcome, observer, progress);
         }
     }
 }
@@ -222,7 +152,7 @@ pub(crate) fn execute_state_only_effects<S>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use carina_core::executor::ExecutionResult;
+    use carina_core::executor::{EffectFailureKind, ExecutionCheckpointSink, ExecutionResult};
     use carina_core::plan::Plan;
     use carina_core::provider::AppliedIdentifier;
     use carina_core::provider::{
@@ -245,41 +175,44 @@ mod tests {
             let snapshots = std::sync::Arc::clone(&snapshots);
             move |snapshot| snapshots.lock().unwrap().push(snapshot)
         });
-        let mut result = empty_result();
-
+        let mut result = carina_core::test_utils::execution_writeback(empty_result(), sink);
+        let id = ResourceId::with_identity("test.resource", "imported");
+        let effect: Effect = Effect::Import {
+            id: carina_core::resource::ResolvedResourceId::new(id.clone()),
+            identifier: Value::Concrete(ConcreteValue::String("import-id".into())),
+        };
+        result.record_import_outcome(
+            &effect,
+            ImportOutcome::Imported(
+                State::existing(id.clone(), std::collections::BTreeMap::new())
+                    .with_identifier("import-id"),
+            ),
+            &carina_core::executor::NoopExecutionObserver,
+            ProgressInfo {
+                completed: 1,
+                total: 2,
+            },
+        );
         {
-            let mut iteration = ImportResultIteration::new(&mut result, &sink);
-            iteration.mutate(|result| result.success_count += 1);
-            let effect: Effect = Effect::Import {
-                id: carina_core::resource::ResolvedResourceId::new(ResourceId::with_identity(
-                    "test.resource",
-                    "failed",
-                )),
-                identifier: Value::Concrete(ConcreteValue::String("failed".into())),
-            };
-            iteration.mutate(|result| {
-                result.failure_sink().record(
-                    &carina_core::executor::NoopExecutionObserver,
-                    FailureReport::Effect {
-                        effect: &effect,
-                        kind: EffectFailureKind::message("fixture failure"),
-                        context: FailureEventContext {
-                            recovery: None,
-                            duration: std::time::Duration::ZERO,
-                            progress: ProgressInfo {
-                                completed: 1,
-                                total: 1,
-                            },
-                        },
-                    },
-                );
-            });
+            let saved = snapshots.lock().unwrap();
+            assert_eq!(saved.len(), 1);
+            assert_eq!(saved[0].success_count, 1);
+            assert!(saved[0].applied_states.contains_key(&id));
         }
-
-        let snapshots = snapshots.lock().unwrap();
-        assert_eq!(snapshots.len(), 1);
-        assert_eq!(snapshots[0].success_count, 1);
-        assert_eq!(snapshots[0].failure_count(), 1);
+        result.record_import_outcome(
+            &effect,
+            ImportOutcome::Failed(EffectFailureKind::message("fixture failure")),
+            &carina_core::executor::NoopExecutionObserver,
+            ProgressInfo {
+                completed: 2,
+                total: 2,
+            },
+        );
+        let saved = snapshots.lock().unwrap();
+        assert_eq!(saved.len(), 2);
+        assert_eq!(saved[1].success_count, 1);
+        assert_eq!(saved[1].failure_count(), 1);
+        assert!(saved[1].applied_states.contains_key(&id));
     }
 
     /// Mock provider that records every `read` call so the test can
@@ -394,7 +327,10 @@ mod tests {
         let recorder = ReadRecorder::new();
 
         let recorder = std::sync::Arc::new(recorder);
-        let mut result = empty_result();
+        let mut result = carina_core::test_utils::execution_writeback(
+            empty_result(),
+            ExecutionCheckpointSink::noop(),
+        );
         execute_import_effects(
             color_mode,
             &plan
@@ -404,7 +340,6 @@ mod tests {
             &crate::provider_text_fixtures::boundary(Box::new(std::sync::Arc::clone(&recorder))),
             &mut result,
             &ShutdownToken::running(),
-            &ExecutionCheckpointSink::noop(),
             &carina_core::executor::NoopExecutionObserver,
         )
         .await;
@@ -416,12 +351,12 @@ mod tests {
              is still deferred — that is the regression #3329 is preventing"
         );
         assert_eq!(
-            result.failure_count(),
+            result.result().failure_count(),
             1,
             "the deferred import must count as a failure"
         );
-        assert_eq!(result.success_count, 0);
-        let failure = &result.failures()[0];
+        assert_eq!(result.result().success_count, 0);
+        let failure = &result.result().failures()[0];
         let EffectFailureKind::Execution { error } = failure.kind() else {
             panic!("deferred import resolution must retain its typed cause");
         };
@@ -460,6 +395,8 @@ mod tests {
         let mut result = empty_result();
         // These effects completed in the executor before the import phase.
         result.success_count = 2;
+        let mut result =
+            carina_core::test_utils::execution_writeback(result, ExecutionCheckpointSink::noop());
         execute_import_effects(
             color_mode,
             &plan
@@ -469,12 +406,11 @@ mod tests {
             &crate::provider_text_fixtures::boundary(Box::new(ReadRecorder::new())),
             &mut result,
             &ShutdownToken::running(),
-            &ExecutionCheckpointSink::noop(),
             &observer,
         )
         .await;
         assert_eq!(*observer.0.lock().unwrap(), [(3, 5), (4, 5), (5, 5)]);
-        assert_eq!(result.failure_count(), 3);
+        assert_eq!(result.result().failure_count(), 3);
     }
 
     /// A concrete-string identifier still flows through to the provider unchanged.
@@ -491,7 +427,10 @@ mod tests {
         let recorder = ReadRecorder::new();
 
         let recorder = std::sync::Arc::new(recorder);
-        let mut result = empty_result();
+        let mut result = carina_core::test_utils::execution_writeback(
+            empty_result(),
+            ExecutionCheckpointSink::noop(),
+        );
         execute_import_effects(
             color_mode,
             &plan
@@ -501,7 +440,6 @@ mod tests {
             &crate::provider_text_fixtures::boundary(Box::new(std::sync::Arc::clone(&recorder))),
             &mut result,
             &ShutdownToken::running(),
-            &ExecutionCheckpointSink::noop(),
             &carina_core::executor::NoopExecutionObserver,
         )
         .await;

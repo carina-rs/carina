@@ -214,10 +214,10 @@ async fn execute(
         schemas: &schemas,
         parallelism: carina_cli::DEFAULT_PARALLELISM,
         precompleted_success_count: 0,
-        checkpoint_sink: ExecutionCheckpointSink::new(|_| {}),
+        checkpoint_sink: ExecutionCheckpointSink::noop(),
     };
     match execute_live_plan_with_cli_observer_for_test(provider, input, Path::new(".")).await {
-        ExecutionOutcome::Completed(result) => result,
+        ExecutionOutcome::Completed(result) => carina_core::test_utils::execution_result(result),
         ExecutionOutcome::Cancelled(_) => panic!("fixture execution was cancelled"),
     }
 }

@@ -67,6 +67,9 @@ pub(super) enum BasicEffectResult {
         failure: EffectFailureKind,
         refresh: Option<(ResourceId, AppliedIdentifier)>,
     },
+    CreateWaitInterrupted {
+        resource_id: ResourceId,
+    },
     ResumeSuccess {
         completed: HostCompletedResume,
         resource_id: ResourceId,
@@ -98,6 +101,7 @@ pub(super) enum BasicEffectCompletion {
     Succeeded,
     Failed,
     Deleted,
+    Interrupted,
 }
 
 /// A completed basic provider future that still owns the obligation to emit
@@ -830,12 +834,23 @@ pub(super) fn process_basic_result<S: Clone>(
             BasicEffectCompletion::Succeeded
         }
         BasicEffectResult::Failure { failure, refresh } => {
+            if matches!(started.effect(), Effect::Create(_)) {
+                exec.accumulator
+                    .remove_unknown_create(started.effect().resource_id());
+            }
             started.failed(exec.accumulator, failure, duration);
             failed_indices.insert(idx);
             if let Some((id, identifier)) = &refresh {
                 queue_state_refresh(pending_refreshes, id, identifier);
             }
             BasicEffectCompletion::Failed
+        }
+        BasicEffectResult::CreateWaitInterrupted { resource_id } => {
+            exec.accumulator.remove_unknown_create(&resource_id);
+            started.skipped(super::wait::SKIP_REASON_CANCELLED);
+            exec.accumulator.mutate(|result| result.skip_count += 1);
+            failed_indices.insert(idx);
+            BasicEffectCompletion::Interrupted
         }
         BasicEffectResult::ResumeSuccess {
             completed,
@@ -973,6 +988,7 @@ pub(super) fn count_actionable_effects<S>(effects: &[Effect<S>]) -> usize {
 /// `execute_basic_effect`'s arity in check (clippy `too_many_arguments`)
 /// and keeping dispatch context fields grouped consistently.
 pub(super) struct BasicEffectCtx<'a, S> {
+    pub(super) shutdown: &'a crate::shutdown::ShutdownToken,
     pub(super) provider: &'a dyn HostProvider,
     pub(super) comparison_provider: &'a ProviderRouter,
     pub(super) provider_check_inputs: &'a super::ProviderCheckInputs<'a, S>,
@@ -986,6 +1002,10 @@ pub(super) struct BasicEffectCtx<'a, S> {
 /// enter the execution path; construction and discharge happen in preparation.
 pub(super) enum PreparedBasicRequest {
     Create(super::PreparedWrite<CreateRequest>),
+    CreateRecording {
+        waiting: super::checkpoint::PendingRecordedCreate,
+    },
+    RecordedCreate(super::RecordedCreate),
     Resume(super::PreparedWrite<CreateRequest>),
     Update(super::PreparedWrite<UpdateRequest>),
     Delete(super::DeletePermit),
@@ -995,6 +1015,8 @@ impl PreparedBasicRequest {
     pub(super) fn delete_receipts(&self) -> Vec<super::input_discharge::DeleteDischargeReceipt> {
         match self {
             Self::Create(write) | Self::Resume(write) => write.delete_receipts(),
+            Self::CreateRecording { waiting } => waiting.prepared_write().delete_receipts(),
+            Self::RecordedCreate(recorded) => recorded.prepared_write().delete_receipts(),
             Self::Update(write) => write.delete_receipts(),
             Self::Delete(_) => Vec::new(),
         }
@@ -1184,6 +1206,32 @@ pub(super) async fn execute_basic_effect<'observer, S: Clone>(
         total,
     };
     let effect = basic.as_effect();
+    // Waiting for the record is preparation, not a started provider call.
+    // Keep EffectStarted at the dispatch boundary, after durability is known.
+    let prepared = match prepared {
+        Ok(PreparedBasicRequest::CreateRecording { waiting }) => {
+            let acknowledgement = tokio::select! {
+                biased;
+                _ = ctx.shutdown.cancelled() => None,
+                result = waiting.wait() => Some(result),
+            };
+            match acknowledgement {
+                Some(Ok(recorded)) => Ok(PreparedBasicRequest::RecordedCreate(recorded)),
+                Some(Err(error)) => Err(EffectFailureKind::execution(error)),
+                None => {
+                    let started_effect = in_flight_start.emit_started(observer, effect, progress);
+                    return StartedBasicEffectResult::new(
+                        started_effect,
+                        started,
+                        BasicEffectResult::CreateWaitInterrupted {
+                            resource_id: effect.resource_id().clone(),
+                        },
+                    );
+                }
+            }
+        }
+        prepared => prepared,
+    };
     let mut started_effect = in_flight_start.emit_started(observer, effect, progress);
 
     let prepared = match prepared {
@@ -1201,14 +1249,14 @@ pub(super) async fn execute_basic_effect<'observer, S: Clone>(
     };
 
     let outcome = match basic {
-        ScheduledBasicEffect::Create {
-            resource, create, ..
-        } => {
-            let PreparedBasicRequest::Create(write) = prepared else {
-                unreachable!("prepared create variant")
+        ScheduledBasicEffect::Create { .. } => {
+            unreachable!("initial creates enter recording before basic dispatch")
+        }
+        ScheduledBasicEffect::RecordingCreate { resource, .. } => {
+            let PreparedBasicRequest::RecordedCreate(recorded) = prepared else {
+                unreachable!("acknowledged create variant")
             };
-            let (create, cancellation) =
-                super::dispatch_create_for_writeback(provider, create.authorize(write));
+            let (create, cancellation) = super::dispatch_create_for_writeback(provider, recorded);
             started_effect.track_create_cancellation(cancellation);
             match create.await {
                 Ok(super::CreateWriteback {

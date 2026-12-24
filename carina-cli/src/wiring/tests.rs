@@ -9969,7 +9969,7 @@ async fn anonymous_cascade_child_create_uses_unresolved_source_after_state_ident
     )
     .await;
     let result = match outcome {
-        ExecutionOutcome::Completed(result) => result,
+        ExecutionOutcome::Completed(result) => carina_core::test_utils::execution_result(result),
         ExecutionOutcome::Cancelled(_) => panic!("test plan should not be cancelled"),
     };
     assert_eq!(result.failure_count(), 0);

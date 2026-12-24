@@ -47,12 +47,12 @@ use std::sync::Mutex;
 
 fn completed_result(outcome: ExecutionOutcome) -> ExecutionResult {
     match outcome {
-        ExecutionOutcome::Completed(result) => result,
+        ExecutionOutcome::Completed(result) => carina_core::test_utils::execution_result(result),
         ExecutionOutcome::Cancelled(result) => panic!(
             "uncancelled execution returned Cancelled: success={}, failure={}, skip={}",
-            result.success_count,
-            result.failure_count(),
-            result.skip_count
+            result.result().success_count,
+            result.result().failure_count(),
+            result.result().skip_count
         ),
     }
 }

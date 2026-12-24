@@ -88,6 +88,97 @@ impl FinalStateBase {
     }
 }
 
+// A watch sender retains its last value even after its receiver stops. Clear
+// that value on every task exit, including abort, so queued record waits settle.
+struct ClearCheckpointOnDrop<S> {
+    publisher: watch::Sender<Option<Arc<S>>>,
+    accepting: Arc<std::sync::Mutex<bool>>,
+}
+impl<S> Drop for ClearCheckpointOnDrop<S> {
+    fn drop(&mut self) {
+        let mut accepting = self
+            .accepting
+            .lock()
+            .expect("checkpoint publication gate poisoned");
+        *accepting = false;
+        self.publisher.send_replace(None);
+    }
+}
+
+/// Fixed apply-start inputs, retained by the saver for all checkpoint writes.
+pub(crate) struct ApplyCheckpointWriter<S> {
+    base_state: StateFile,
+    writer: MidRunStateWriter,
+    inputs: Arc<super::state_writeback::ApplyStateSaveInputs<S>>,
+}
+
+impl<S> ApplyCheckpointWriter<S> {
+    pub(crate) fn new(
+        base_state: StateFile,
+        writer: MidRunStateWriter,
+        inputs: Arc<super::state_writeback::ApplyStateSaveInputs<S>>,
+    ) -> Self {
+        Self {
+            base_state,
+            writer,
+            inputs,
+        }
+    }
+}
+
+pub(crate) async fn write_apply_checkpoint<S: Clone>(
+    checkpoint: &carina_core::executor::ExecutionCheckpoint<S>,
+    fixed: &ApplyCheckpointWriter<S>,
+    serial: u64,
+) -> Result<(), AppError> {
+    use carina_core::executor::CheckpointWriteError;
+    let result = async {
+        let mut state = fixed
+            .inputs
+            .build_state(fixed.base_state.clone(), checkpoint.result())?
+            .into_state();
+        state.serial = serial;
+        fixed.writer.write_state(&mut state).await?;
+        checkpoint
+            .acknowledge_written(
+                state
+                    .resources()
+                    .iter()
+                    .map(|row| (row.id().into_inner(), row.current())),
+            )
+            .map_err(AppError::Checkpoint)
+    }
+    .await;
+    result.map_err(|error| {
+        let error = match error {
+            AppError::Checkpoint(error) => error,
+            // AppError's transparent backend arm otherwise skips the backend
+            // value in its source chain. Retain the original typed write error.
+            AppError::Backend(error) => CheckpointWriteError::new(error),
+            error => CheckpointWriteError::new(error),
+        };
+        checkpoint.reject(error.clone());
+        AppError::Checkpoint(error)
+    })
+}
+
+fn lost_state_lock(error: &AppError) -> bool {
+    if matches!(error, AppError::Backend(BackendError::LockNotHeld(_))) {
+        return true;
+    }
+    let mut source: Option<&(dyn std::error::Error + 'static)> = Some(error);
+    while let Some(error) = source {
+        if matches!(
+            error.downcast_ref::<BackendError>(),
+            Some(BackendError::LockNotHeld(_))
+        ) {
+            return true;
+        }
+        source = error.source();
+    }
+    false
+}
+
 /// Coalescing background state saver.
 ///
 /// While one write is in progress, a watch channel retains only the newest
@@ -101,6 +192,7 @@ pub(crate) struct IncrementalStateSaver<S> {
     task: Option<JoinHandle<()>>,
     base_state: StateFile,
     latest_attempted_serial: Arc<AtomicU64>,
+    accepting: Arc<std::sync::Mutex<bool>>,
 }
 
 impl<S: Send + Sync + 'static> IncrementalStateSaver<S> {
@@ -109,12 +201,42 @@ impl<S: Send + Sync + 'static> IncrementalStateSaver<S> {
         writer: MidRunStateWriter,
         build_state: impl Fn(StateFile, &S) -> Result<StateFile, AppError> + Send + Sync + 'static,
     ) -> Self {
+        let base = base_state.clone();
+        let build_state = Arc::new(build_state);
+        Self::start_with_write(base_state, move |snapshot: Arc<S>, serial| {
+            let base = base.clone();
+            let build_state = Arc::clone(&build_state);
+            let writer = writer.clone();
+            Box::pin(async move {
+                let mut state = build_state(base, snapshot.as_ref())?;
+                state.serial = serial;
+                writer.write_state(&mut state).await
+            })
+        })
+    }
+
+    pub(crate) fn start_with_write(
+        base_state: StateFile,
+        write: impl Fn(
+            Arc<S>,
+            u64,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<(), AppError>> + Send>,
+        > + Send
+        + Sync
+        + 'static,
+    ) -> Self {
         let (sender, mut receiver) = watch::channel::<Option<Arc<S>>>(None);
         let (stop_tx, mut stop_rx) = oneshot::channel();
         let latest_attempted_serial = Arc::new(AtomicU64::new(base_state.serial));
         let task_serial = Arc::clone(&latest_attempted_serial);
-        let task_base = base_state.clone();
+        let accepting = Arc::new(std::sync::Mutex::new(true));
+        let task_publisher = ClearCheckpointOnDrop {
+            publisher: sender.clone(),
+            accepting: Arc::clone(&accepting),
+        };
         let task = tokio::spawn(async move {
+            let _clear_queued_checkpoints = task_publisher;
             let mut warned_for_failure_streak = false;
             loop {
                 tokio::select! {
@@ -130,28 +252,15 @@ impl<S: Send + Sync + 'static> IncrementalStateSaver<S> {
                 let Some(snapshot) = receiver.borrow_and_update().clone() else {
                     continue;
                 };
-                let mut state = match build_state(task_base.clone(), snapshot.as_ref()) {
-                    Ok(state) => state,
-                    Err(error) => {
-                        if !warned_for_failure_streak {
-                            log::warn!(
-                                "Incremental state checkpoint failed; retrying with the next snapshot: {error}"
-                            );
-                            warned_for_failure_streak = true;
-                        }
-                        continue;
-                    }
-                };
-
                 let previous_serial = task_serial.fetch_add(1, Ordering::SeqCst);
-                state.serial = previous_serial;
-                match writer.write_state(&mut state).await {
+                match write(snapshot, previous_serial).await {
                     Ok(()) => warned_for_failure_streak = false,
-                    Err(AppError::Backend(BackendError::LockNotHeld(_))) => break,
+                    Err(error) if lost_state_lock(&error) => break,
                     Err(error) => {
                         if !warned_for_failure_streak {
                             log::warn!(
-                                "Incremental state checkpoint failed; retrying with the next snapshot: {error}"
+                                "Incremental state checkpoint failed; retrying with the next snapshot: {}",
+                                crate::error::format_error_with_source_chain(&error)
                             );
                             warned_for_failure_streak = true;
                         }
@@ -171,6 +280,7 @@ impl<S: Send + Sync + 'static> IncrementalStateSaver<S> {
             task: Some(task),
             base_state,
             latest_attempted_serial,
+            accepting,
         }
     }
 
@@ -193,6 +303,7 @@ impl<S: Send + Sync + 'static> IncrementalStateSaver<S> {
                 },
             }
         }
+        self.publisher.send_replace(None);
         self.final_state_base()
     }
 
@@ -214,9 +325,35 @@ impl<S: Send + Sync + 'static> IncrementalStateSaver<S> {
 
 impl<S> Drop for IncrementalStateSaver<S> {
     fn drop(&mut self) {
+        *self
+            .accepting
+            .lock()
+            .expect("checkpoint publication gate poisoned") = false;
+        self.publisher.send_replace(None);
         if let Some(task) = self.task.take() {
             task.abort();
         }
+    }
+}
+
+impl<S: Clone + Send + Sync + 'static>
+    IncrementalStateSaver<carina_core::executor::ExecutionCheckpoint<S>>
+{
+    pub(crate) fn checkpoint_sink(&self) -> carina_core::executor::ExecutionCheckpointSink<S> {
+        let publisher = self.publisher.clone();
+        let accepting = Arc::clone(&self.accepting);
+        carina_core::executor::ExecutionCheckpointSink::new(move |checkpoint| {
+            let accepting = accepting
+                .lock()
+                .expect("checkpoint publication gate poisoned");
+            if *accepting {
+                publisher.send_replace(Some(checkpoint));
+            } else {
+                checkpoint.reject(carina_core::executor::CheckpointWriteError::new(
+                    std::io::Error::other("apply state saver stopped"),
+                ));
+            }
+        })
     }
 }
 
@@ -495,5 +632,9 @@ mod tests {
         let _final_base = saver.stop(&ShutdownToken::running()).await;
         assert_eq!(backend.attempts.load(Ordering::SeqCst), 1);
         assert!(backend.writes().is_empty());
+    }
+
+    mod create_record_contracts {
+        include!("create_record_saver_tests.rs");
     }
 }

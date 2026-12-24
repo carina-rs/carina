@@ -2142,6 +2142,23 @@ impl Provider for MockProvider {
         request: CreateRequest,
         attempt: CreateAttempt,
     ) -> BoxFuture<'_, Result<CreateOutcome, CreateFailure>> {
+        if let Some(snapshot) = &self.behavior.observations.create_entry_snapshot {
+            let copied = match std::fs::copy(&snapshot.state_path, &snapshot.snapshot_path) {
+                Ok(_) => Ok(()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    // Missing state is an observation too; never wait for it to appear.
+                    std::fs::write(&snapshot.snapshot_path, b"null\n")
+                }
+                Err(error) => Err(error),
+            };
+            if let Err(error) = copied {
+                return Box::pin(async move {
+                    Err(attempt.not_created(ProviderError::internal(format!(
+                        "failed to capture create-entry state: {error}"
+                    ))))
+                });
+            }
+        }
         let id = id.clone();
         Box::pin(async move {
             let resource = request.resource().as_resource().clone();

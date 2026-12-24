@@ -535,7 +535,7 @@ fn identity_edges_apply_checks_unknown_value_before_consumer_create() {
         schemas: &fixture.schemas,
         parallelism: carina_cli::DEFAULT_PARALLELISM,
         precompleted_success_count: 0,
-        checkpoint_sink: ExecutionCheckpointSink::new(|_| {}),
+        checkpoint_sink: ExecutionCheckpointSink::noop(),
     };
     let outcome = tokio::runtime::Runtime::new()
         .unwrap()
@@ -546,7 +546,7 @@ fn identity_edges_apply_checks_unknown_value_before_consumer_create() {
             carina_core::shutdown::ShutdownToken::running(),
         ));
     let result = match outcome {
-        ExecutionOutcome::Completed(result) => result,
+        ExecutionOutcome::Completed(result) => carina_core::test_utils::execution_result(result),
         ExecutionOutcome::Cancelled(_) => panic!("cancelled"),
     };
     assert_eq!(result.success_count, 1);

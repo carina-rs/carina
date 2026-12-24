@@ -20,7 +20,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use carina_core::executor::{CreateWriteback, dispatch_create_for_writeback};
+use carina_core::executor::CreateWriteback;
 use carina_core::provider::ProviderNormalizer;
 use carina_core::provider::{
     AppliedIdentifier, BoxFuture, CreateRequest, HostCreateFailure as CreateFailure,
@@ -536,11 +536,9 @@ where
             request,
             &fixture_schemas(),
         );
-        let (create, cancellation) = dispatch_create_for_writeback(self, prepared);
-        Box::pin(async move {
-            let _cancellation = cancellation;
-            create.await
-        })
+        Box::pin(carina_core::test_utils::prepared_write::dispatch_create(
+            self, prepared,
+        ))
     }
 }
 
