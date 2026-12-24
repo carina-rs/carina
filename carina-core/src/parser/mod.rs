@@ -60,7 +60,7 @@ pub(crate) mod expressions;
 pub use expressions::validate_expr::{ConstraintStringPosition, ValidateStringLiteral};
 mod functions;
 mod grammar;
-pub(crate) use grammar::{is_namespaced_enum_identifier, is_wait_enum_identifier};
+pub(crate) use grammar::{is_wait_enum_identifier, parse_enum_identifier};
 mod let_binding;
 mod loading;
 pub use loading::{BackendValueNotKnown, DepsConfiguration, InitConfiguration};

@@ -809,10 +809,10 @@ impl CompletionProvider {
                     else {
                         return None;
                     };
-                    let key = if carina_core::utils::is_identifier_safe(spelling.as_str()) {
-                        spelling.as_str().to_owned()
+                    let key = if carina_core::utils::is_identifier_safe(spelling.value()) {
+                        spelling.value().to_owned()
                     } else {
-                        format!("'{spelling}'")
+                        format!("'{}'", spelling.value())
                     };
                     Some(CompletionItem {
                         label: key.clone(),

@@ -100,7 +100,11 @@ impl Case {
     }
 
     fn full(&self, tail: &str) -> String {
-        format!("{}.{tail}", self.identity)
+        if self.identity.contains('.') {
+            format!("{}.{tail}", self.identity)
+        } else {
+            tail.to_owned()
+        }
     }
 
     fn assert_round_trips(&self, fixture: &TempDir, spellings: &[String]) {
@@ -153,6 +157,14 @@ fn aws_ipsec() -> Case {
     }
 }
 
+fn aws_ipsec_without_alias() -> Case {
+    Case {
+        aliases: &[],
+        writable: &["ipsec.1"],
+        ..aws_ipsec()
+    }
+}
+
 fn aws_versioning() -> Case {
     Case {
         identity: "aws.s3.Bucket.VersioningStatus",
@@ -186,16 +198,6 @@ fn bare() -> Case {
         transform: None,
         writable: &["tcp", "udp", "icmp"],
     }
-}
-
-#[test]
-fn enum_suggestions_bare_completion_round_trip() {
-    completion_suggestions(bare());
-}
-
-#[test]
-fn enum_suggestions_bare_curated_completion_round_trip() {
-    curated_completion_suggestions(bare());
 }
 
 fn string_literal_error(case: &Case) -> TypeError {
@@ -263,8 +265,17 @@ fn error_suggestions(case: Case, string_literal: bool) {
 }
 
 fn shadow_suggestions(case: Case) {
+    // Bare enums have no distinct qualified spelling: qualified == name, so
+    // the shadow hint is suppressed because it cannot disambiguate the binding.
+    if !case.identity.contains('.') {
+        return;
+    }
     let fixture = case.fixture();
     for tail in case.writable {
+        // Only identifier-shaped members can collide with a lexical binding.
+        if !carina_core::utils::is_identifier_safe(tail) {
+            continue;
+        }
         std::fs::write(
             fixture.path().join("bindings.crn"),
             format!("let {tail} = {}.Source {{}}\n", case.provider()),
@@ -419,7 +430,17 @@ fn map_key_completion_suggestions(case: Case) {
         tails.push(item.label.as_str());
     }
     tails.sort_unstable();
-    let mut expected = case.writable.to_vec();
+    let mut expected = case
+        .writable
+        .iter()
+        .map(|tail| {
+            if carina_core::utils::is_identifier_safe(tail) {
+                (*tail).to_owned()
+            } else {
+                format!("'{tail}'")
+            }
+        })
+        .collect::<Vec<_>>();
     expected.sort_unstable();
     assert_eq!(tails, expected);
 }
@@ -459,6 +480,8 @@ macro_rules! round_trip_tests {
 
 round_trip_tests!(sakura);
 round_trip_tests!(aws_ipsec);
+round_trip_tests!(aws_ipsec_without_alias);
 round_trip_tests!(aws_versioning);
 round_trip_tests!(transformed);
 round_trip_tests!(unwritable);
+round_trip_tests!(bare);

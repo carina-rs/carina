@@ -41,7 +41,7 @@ pub enum EnumDiagnosticKind {
 /// Payload attached to enum-mismatch `Diagnostic.data`. Round-trips
 /// through JSON so the LSP client can hand it back unchanged on a
 /// `textDocument/codeAction` request.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct EnumDiagnosticData {
     /// Marker discriminator so future payloads on `Diagnostic.data`
     /// (e.g. for `UnknownAttribute` quick-fixes) won't be mistaken
@@ -53,6 +53,76 @@ pub struct EnumDiagnosticData {
     /// candidates remain available as manual quick-fixes, but none may be
     /// preferred for automatic application.
     pub has_non_enum_alternative: bool,
+}
+
+/// Unchecked copy of our Diagnostic.data payload, read only for code actions.
+/// Deserialization never reconstructs a checked core suggestion.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnumDiagnosticWireData {
+    tag: EnumDiagnosticTag,
+    kind: EnumDiagnosticKind,
+    expected: Vec<EnumVariantWireData>,
+    has_non_enum_alternative: bool,
+}
+
+impl EnumDiagnosticWireData {
+    pub fn kind(&self) -> EnumDiagnosticKind {
+        self.kind
+    }
+
+    pub fn expected(&self) -> &[EnumVariantWireData] {
+        &self.expected
+    }
+}
+
+/// Plain strings read back from our diagnostic payload, without a writability
+/// guarantee or a conversion into the checked core types.
+///
+/// ```compile_fail,E0277
+/// use carina_core::schema::ExpectedEnumVariant;
+/// use carina_lsp::code_action::EnumVariantWireData;
+/// fn checked(value: EnumVariantWireData) -> ExpectedEnumVariant {
+///     value.into()
+/// }
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnumVariantWireData {
+    provider: Option<String>,
+    segments: Vec<String>,
+    type_name: String,
+    value: String,
+    is_alias: bool,
+}
+
+impl EnumVariantWireData {
+    pub fn value(&self) -> &str {
+        &self.value
+    }
+
+    pub fn is_alias(&self) -> bool {
+        self.is_alias
+    }
+
+    fn dsl_spelling(&self) -> String {
+        match &self.provider {
+            Some(provider) => std::iter::once(provider.as_str())
+                .chain(self.segments.iter().map(String::as_str))
+                .chain([self.type_name.as_str(), self.value.as_str()])
+                .collect::<Vec<_>>()
+                .join("."),
+            None => self.value.clone(),
+        }
+    }
+}
+
+impl std::fmt::Display for EnumVariantWireData {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{}",
+            carina_core::provider_text::DiagnosticText::new(self.dsl_spelling())
+        )
+    }
 }
 
 /// Static tag value used as a structural marker. `serde` rejects
@@ -77,7 +147,7 @@ impl EnumDiagnosticData {
     /// Try to read an enum-mismatch payload off a `Diagnostic`.
     /// Returns `None` when `data` is missing, was emitted by a
     /// different feature, or fails to deserialize.
-    pub fn from_diagnostic(diag: &Diagnostic) -> Option<Self> {
+    pub fn from_diagnostic(diag: &Diagnostic) -> Option<EnumDiagnosticWireData> {
         let data = diag.data.as_ref()?;
         serde_json::from_value(data.clone()).ok()
     }
@@ -187,7 +257,7 @@ pub fn code_actions_for_diagnostic(uri: &Url, diag: &Diagnostic) -> Vec<CodeActi
     // entry exists". Aliases (e.g. `enabled` for `Enabled`) are valid
     // forms but the canonical name is the preferred fix.
     let has_canonical = payload.expected.iter().any(|e| !e.is_alias);
-    let candidates: Vec<&ExpectedEnumVariant> = if has_canonical {
+    let candidates: Vec<&EnumVariantWireData> = if has_canonical {
         payload.expected.iter().filter(|e| !e.is_alias).collect()
     } else {
         payload.expected.iter().collect()
@@ -301,7 +371,37 @@ mod tests {
         );
         let diag = diag_with_payload(original.clone());
         let read = EnumDiagnosticData::from_diagnostic(&diag).expect("payload present");
-        assert_eq!(read, original);
+        assert_eq!(
+            serde_json::to_value(read).unwrap(),
+            serde_json::to_value(original).unwrap(),
+        );
+    }
+
+    #[test]
+    fn enum_payload_preserves_checked_variant_json_shape() {
+        let original = EnumDiagnosticData::new(
+            EnumDiagnosticKind::BareInvalid,
+            vec![s3_versioning_variant(Some("aws"), "Enabled", false)],
+        );
+        let json = serde_json::to_value(&original).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "tag": "carina_enum_mismatch",
+                "kind": "bare_invalid",
+                "expected": [{
+                    "provider": "aws",
+                    "segments": ["s3", "Bucket"],
+                    "type_name": "VersioningStatus",
+                    "value": "Enabled",
+                    "is_alias": false,
+                }],
+                "has_non_enum_alternative": false,
+            }),
+        );
+        let diagnostic = diag_with_payload(original);
+        let read = EnumDiagnosticData::from_diagnostic(&diagnostic).unwrap();
+        assert_eq!(serde_json::to_value(read).unwrap(), json);
     }
 
     #[test]

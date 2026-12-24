@@ -809,12 +809,12 @@ fn list_enum_completions() {
 
     let labels: Vec<&str> = completions.iter().map(|c| c.label.as_str()).collect();
     assert!(
-        labels.contains(&"Protocol.tcp"),
+        labels.contains(&"tcp"),
         "Should offer tcp as completion for List(Enum). Got: {:?}",
         labels
     );
     assert!(
-        labels.contains(&"Protocol.udp"),
+        labels.contains(&"udp"),
         "Should offer udp as completion for List(Enum). Got: {:?}",
         labels
     );
@@ -862,13 +862,13 @@ fn union_completions_include_member_types() {
 
     // Should have Enum completions
     assert!(
-        labels.contains(&"'active'"),
-        "Should offer 'active' from Enum member. Got: {:?}",
+        labels.contains(&"active"),
+        "Should offer active from Enum member. Got: {:?}",
         labels
     );
     assert!(
-        labels.contains(&"'passive'"),
-        "Should offer 'passive' from Enum member. Got: {:?}",
+        labels.contains(&"passive"),
+        "Should offer passive from Enum member. Got: {:?}",
         labels
     );
     // Should have Bool completions

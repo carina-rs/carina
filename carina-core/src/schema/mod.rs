@@ -7244,14 +7244,14 @@ fn format_invalid_enum(
         let names = |is_alias| {
             expected
                 .iter()
-                .filter(move |candidate| candidate.is_alias == is_alias)
-                .map(|candidate| candidate.value.as_str())
+                .filter(move |candidate| candidate.is_alias() == is_alias)
+                .map(|candidate| candidate.value())
                 .collect::<Vec<_>>()
         };
         let suggested = suggest_similar_name(input, &names(false), &names(true))?;
         expected
             .iter()
-            .find(|candidate| candidate.value.as_str() == suggested)
+            .find(|candidate| candidate.value() == suggested)
             .map(ToString::to_string)
     });
     let value = value.render_enum_value(value_kind);
@@ -7303,89 +7303,91 @@ fn format_pattern_mismatch(
 pub use crate::resource::DslSpelling;
 
 /// One candidate variant carried by `TypeError::InvalidEnumVariant` and
-/// `TypeError::StringLiteralExpectedEnum`. Splits a fully-qualified enum
-/// identifier into structured pieces so IDE / LSP code actions can
-/// synthesize a fix without re-parsing the rendered string. The `Display`
-/// impl re-renders the same form the user should type — fully-qualified
+/// `TypeError::StringLiteralExpectedEnum`. Retains the verified spelling's
+/// structured identity so IDE / LSP code actions can synthesize a fix without
+/// re-parsing the rendered string. The `Display` impl renders the same form
+/// the user should type — fully-qualified
 /// (`awscc.sso.Assignment.TargetType.AWS_ACCOUNT`) when `provider` is set,
 /// bare (`fast`) otherwise. See #2220.
 ///
 /// Serializes via `serde` so the LSP can ferry the structured data
 /// through `Diagnostic.data` for `textDocument/codeAction` consumption
-/// (#2309). Deserialization intentionally remains available to round-trip our
-/// own diagnostic payload; production spelling construction goes through
-/// [`EnumValueResolver::spelling_for`].
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+/// (#2309). The LSP reads that payload into an unchecked wire type; checked
+/// suggestions cannot be deserialized or paired with a different identity.
+///
+/// An arbitrary identity and string cannot construct a suggestion.
+///
+/// ```compile_fail,E0308
+/// use carina_core::schema::{ExpectedEnumVariant, TypeIdentity};
+/// let identity = TypeIdentity::from_dotted("test.Mode");
+/// let text = format!("{identity}.fast");
+/// let _ = ExpectedEnumVariant::new(text, false);
+/// ```
+///
+/// A checked spelling cannot be paired with an arbitrary second identity.
+///
+/// ```compile_fail,E0599
+/// use carina_core::schema::{DslSpelling, ExpectedEnumVariant, TypeIdentity};
+/// fn rebind(spelling: DslSpelling, identity: &TypeIdentity) {
+///     let _ = ExpectedEnumVariant::from_identity(identity, spelling, false);
+/// }
+/// ```
+///
+/// JSON payloads cannot manufacture checked suggestions.
+///
+/// ```compile_fail,E0277
+/// use carina_core::schema::ExpectedEnumVariant;
+/// let _: ExpectedEnumVariant = serde_json::from_str(
+///     r#"{"provider":null,"segments":[],"type_name":"Mode","value":"fast","is_alias":false}"#,
+/// ).unwrap();
+/// ```
+///
+/// Checked suggestions cannot be rewritten after construction.
+///
+/// ```compile_fail,E0616
+/// use carina_core::schema::ExpectedEnumVariant;
+/// fn rewrite(mut variant: ExpectedEnumVariant) {
+///     variant.is_alias = true;
+/// }
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExpectedEnumVariant {
-    /// Provider segment of the namespace (`"awscc"` for
-    /// `awscc.sso.Assignment.TargetType.AWS_ACCOUNT`). `None` for
-    /// non-namespaced enums whose variants are bare identifiers.
-    pub provider: Option<String>,
-    /// Service / resource segments between the provider and the enum
-    /// type name (`["sso", "Assignment"]` for the example above). Empty
-    /// for non-namespaced enums.
-    pub segments: Vec<String>,
-    /// Name of the enum type (`"TargetType"`).
-    pub type_name: String,
-    /// The variant value in the DSL spelling the user can type.
-    pub value: DslSpelling,
-    /// `true` when this entry came from a `to_dsl` alias rather than the
-    /// canonical provider-side variant. Code actions should prefer the
-    /// canonical form (`is_alias = false`) when offering a fix.
-    pub is_alias: bool,
+    spelling: DslSpelling,
+    is_alias: bool,
 }
 
 impl ExpectedEnumVariant {
+    pub fn new(spelling: DslSpelling, is_alias: bool) -> Self {
+        Self { spelling, is_alias }
+    }
+
+    /// Provider segment, or `None` for bare enum members.
+    pub fn provider(&self) -> Option<&str> {
+        self.spelling.identity().provider.as_deref()
+    }
+
+    /// Service and resource segments between the provider and enum type name.
+    pub fn segments(&self) -> &[String] {
+        &self.spelling.identity().segments
+    }
+
+    pub fn type_name(&self) -> &str {
+        &self.spelling.identity().kind
+    }
+
+    /// The member tail in DSL spelling.
+    pub fn value(&self) -> &str {
+        self.spelling.value()
+    }
+
+    /// Whether code actions should prefer a canonical candidate over this one.
+    pub fn is_alias(&self) -> bool {
+        self.is_alias
+    }
+
     /// Original DSL text for edits and matching. Display is a diagnostic label.
     pub fn dsl_spelling(&self) -> String {
-        match &self.provider {
-            Some(provider) => std::iter::once(provider.as_str())
-                .chain(self.segments.iter().map(String::as_str))
-                .chain([self.type_name.as_str(), self.value.as_str()])
-                .collect::<Vec<_>>()
-                .join("."),
-            None => self.value.as_str().to_owned(),
-        }
-    }
-
-    /// Build the accepted fully-qualified DSL spelling directly from the
-    /// structured enum identity. This avoids re-parsing a dotted display name
-    /// at the binding/enum disambiguation seam.
-    pub fn from_identity(identity: &TypeIdentity, value: DslSpelling, is_alias: bool) -> Self {
-        Self {
-            provider: identity.provider.clone(),
-            segments: identity.segments.clone(),
-            type_name: identity.kind.clone(),
-            value,
-            is_alias,
-        }
-    }
-
-    /// `namespace` head becomes `provider`; the rest become `segments`.
-    /// `None` produces a bare-form variant.
-    ///
-    /// The typed spelling must come from [`EnumValueResolver::spelling_for`].
-    pub fn from_namespaced(
-        namespace: Option<&str>,
-        type_name: &str,
-        value: DslSpelling,
-        is_alias: bool,
-    ) -> Self {
-        let (provider, segments) = match namespace {
-            Some(ns) => {
-                let mut parts = ns.split('.').map(String::from);
-                let head = parts.next();
-                (head, parts.collect())
-            }
-            None => (None, Vec::new()),
-        };
-        Self {
-            provider,
-            segments,
-            type_name: type_name.to_string(),
-            value,
-            is_alias,
-        }
+        self.spelling.as_str().to_owned()
     }
 
     /// Unchecked diagnostic text for renderer and payload tests only.
@@ -7396,18 +7398,27 @@ impl ExpectedEnumVariant {
         value: &str,
         is_alias: bool,
     ) -> Self {
-        Self::from_namespaced(
-            namespace,
-            type_name,
-            DslSpelling::new_for_test(value),
-            is_alias,
-        )
+        Self::from_identity_for_test(&enum_identity(type_name, namespace), value, is_alias)
     }
 
     /// Unchecked diagnostic text for renderer and payload tests only.
     #[cfg(any(test, feature = "test-utils"))]
     pub fn from_identity_for_test(identity: &TypeIdentity, value: &str, is_alias: bool) -> Self {
-        Self::from_identity(identity, DslSpelling::new_for_test(value), is_alias)
+        Self::new(DslSpelling::new_for_test(identity.clone(), value), is_alias)
+    }
+}
+
+impl serde::Serialize for ExpectedEnumVariant {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+
+        let mut variant = serializer.serialize_struct("ExpectedEnumVariant", 5)?;
+        variant.serialize_field("provider", &self.provider())?;
+        variant.serialize_field("segments", self.segments())?;
+        variant.serialize_field("type_name", self.type_name())?;
+        variant.serialize_field("value", self.value())?;
+        variant.serialize_field("is_alias", &self.is_alias())?;
+        variant.end()
     }
 }
 

@@ -11,63 +11,119 @@ use crate::schema::{
 };
 use crate::utils::{NamespacedId, extract_enum_value_with_values, validate_enum_namespace};
 
-/// A closed enum's DSL spelling, constructed only by
-/// [`EnumValueResolver::spelling_for`] after checking its full reference.
-/// Serde deserialization is retained to round-trip our own LSP diagnostic data.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(transparent)]
-pub struct DslSpelling(String);
+/// A closed enum's identity, member spelling, and exact accepted DSL text.
+/// Only [`EnumValueResolver::spelling_for`] constructs production values.
+///
+/// Arbitrary identity parts and text cannot manufacture a checked spelling.
+///
+/// ```compile_fail,E0451
+/// use carina_core::resource::DslSpelling;
+/// use carina_core::schema::TypeIdentity;
+/// let _ = DslSpelling {
+///     identity: TypeIdentity::from_dotted("test.Mode"),
+///     value: "fast".to_owned(),
+///     text: "test.Mode.fast".to_owned(),
+/// };
+/// ```
+///
+/// JSON cannot manufacture checked spellings.
+///
+/// ```compile_fail,E0277
+/// use carina_core::resource::DslSpelling;
+/// let _: DslSpelling = serde_json::from_str("\"fast\"").unwrap();
+/// ```
+///
+/// The verified identity cannot be changed while keeping its spelling.
+///
+/// ```compile_fail,E0616
+/// use carina_core::resource::DslSpelling;
+/// use carina_core::schema::TypeIdentity;
+/// fn rebind(mut spelling: DslSpelling) {
+///     spelling.identity = TypeIdentity::from_dotted("other.Mode");
+/// }
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DslSpelling {
+    identity: TypeIdentity,
+    value: String,
+    text: String,
+}
 
 impl DslSpelling {
+    /// The exact text checked by the parser and enum resolver.
     pub fn as_str(&self) -> &str {
-        &self.0
+        &self.text
+    }
+
+    pub fn identity(&self) -> &TypeIdentity {
+        &self.identity
+    }
+
+    /// The member tail, for structured diagnostic payloads and map keys.
+    pub fn value(&self) -> &str {
+        &self.value
     }
 
     #[cfg(any(test, feature = "test-utils"))]
-    pub(crate) fn new_for_test(value: &str) -> Self {
-        Self(value.to_owned())
+    pub(crate) fn new_for_test(identity: TypeIdentity, value: &str) -> Self {
+        let text = if identity.provider.is_some() {
+            format!("{identity}.{value}")
+        } else {
+            value.to_owned()
+        };
+        Self {
+            identity,
+            value: value.to_owned(),
+            text,
+        }
+    }
+}
+
+impl Serialize for DslSpelling {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
     }
 }
 
 impl fmt::Display for DslSpelling {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        DiagnosticText::new(&self.0).fmt(f)
+        DiagnosticText::new(self.as_str()).fmt(f)
     }
 }
 
 impl PartialEq<str> for DslSpelling {
     fn eq(&self, other: &str) -> bool {
-        self.0 == other
+        self.as_str() == other
     }
 }
 
 impl PartialEq<&str> for DslSpelling {
     fn eq(&self, other: &&str) -> bool {
-        self.0 == *other
+        self.as_str() == *other
     }
 }
 
 impl PartialEq<String> for DslSpelling {
     fn eq(&self, other: &String) -> bool {
-        self.0 == *other
+        self.as_str() == other.as_str()
     }
 }
 
 impl PartialEq<DslSpelling> for str {
     fn eq(&self, other: &DslSpelling) -> bool {
-        self == other.0
+        self == other.as_str()
     }
 }
 
 impl PartialEq<DslSpelling> for &str {
     fn eq(&self, other: &DslSpelling) -> bool {
-        *self == other.0
+        *self == other.as_str()
     }
 }
 
 impl PartialEq<DslSpelling> for String {
     fn eq(&self, other: &DslSpelling) -> bool {
-        *self == other.0
+        self.as_str() == other.as_str()
     }
 }
 
@@ -397,7 +453,8 @@ impl EnumValueResolver<'_, Compiled> {
     /// Produce the sole preferred DSL spelling for a declared API value.
     /// Aliases take precedence over transforms; only values with neither use
     /// the legacy hyphen-to-underscore fallback. A spelling is writable only
-    /// when its full reference parses and resolves to the exact same API value.
+    /// when the text to be emitted parses as an enum identifier and resolves
+    /// to the exact same API value.
     pub fn spelling_for(&self, api_value: &str) -> EnumSpelling {
         let Ok((identity, Some(values), aliases, _, dsl_map)) = self.parts() else {
             return EnumSpelling::Unwritable;
@@ -412,28 +469,30 @@ impl EnumValueResolver<'_, Compiled> {
                 Some(transform) => transform.apply(api_value).into_owned(),
                 None => api_value.replace('-', "_"),
             });
-        let full = format!("{identity}.{candidate}");
-        if !crate::parser::is_namespaced_enum_identifier(&full) {
+        let text = if identity.provider.is_some() {
+            format!("{identity}.{candidate}")
+        } else {
+            candidate.clone()
+        };
+        let Some(raw) = crate::parser::parse_enum_identifier(&text) else {
             return EnumSpelling::Unwritable;
-        }
-        let raw = RawEnumIdentifier::parse(full);
-        // The expression parser uses NamespacedId too: an unclassified form
-        // becomes a reference, even if its fields are lexically writable.
-        if matches!(raw.parsed(), RawEnumIdentifierParts::Unclassified) {
-            return EnumSpelling::Unwritable;
-        }
+        };
         // Use the same acceptance path as resolve_raw, suppressing diagnostic
         // suggestions so a rejected candidate cannot recursively suggest itself.
         match self.resolve_raw_without_suggestions(&raw) {
             Ok(resolved) if resolved.api_value() == api_value => {
-                EnumSpelling::Writable(DslSpelling(candidate))
+                EnumSpelling::Writable(DslSpelling {
+                    identity: identity.clone(),
+                    value: candidate,
+                    text,
+                })
             }
             _ => EnumSpelling::Unwritable,
         }
     }
 
     pub(crate) fn expected_variants(&self) -> Vec<ExpectedEnumVariant> {
-        let Ok((identity, Some(values), ..)) = self.parts() else {
+        let Ok((_, Some(values), ..)) = self.parts() else {
             return Vec::new();
         };
         let mut seen = std::collections::HashSet::new();
@@ -444,7 +503,7 @@ impl EnumValueResolver<'_, Compiled> {
                     return None;
                 };
                 seen.insert(spelling.as_str().to_owned())
-                    .then(|| ExpectedEnumVariant::from_identity(identity, spelling, false))
+                    .then(|| ExpectedEnumVariant::new(spelling, false))
             })
             .collect()
     }
@@ -499,7 +558,7 @@ impl EnumValueResolver<'_, Compiled> {
         let EnumSpelling::Writable(spelling) = self.spelling_for(canonical.api_value()) else {
             return None;
         };
-        let qualified = ExpectedEnumVariant::from_identity(canonical.identity(), spelling, false);
+        let qualified = ExpectedEnumVariant::new(spelling, false);
         Some((canonical, qualified))
     }
 
@@ -1158,19 +1217,81 @@ mod tests {
         let resolver = EnumValueResolver::new(attr);
         match (resolver.spelling_for(api), expected) {
             (EnumSpelling::Writable(spelling), Some(expected)) => {
-                assert_eq!(spelling.as_str(), expected);
-                let full = format!("{}.{spelling}", resolver.enum_identity().unwrap());
-                assert_eq!(
-                    resolver
-                        .resolve_raw(&RawEnumIdentifier::parse(full))
-                        .unwrap()
-                        .api_value(),
-                    api,
-                );
+                assert_eq!(spelling.value(), expected);
+                assert_eq!(spelling.identity(), &resolver.enum_identity().unwrap());
+                let raw = crate::parser::parse_enum_identifier(spelling.as_str())
+                    .expect("the emitted text must parse as an enum identifier");
+                assert_eq!(resolver.resolve_raw(&raw).unwrap().api_value(), api,);
+                let value =
+                    crate::resource::ExpandedValue::Concrete(ConcreteValue::EnumIdentifier(raw));
+                assert!(attr.validate(&value).is_ok());
             }
             (EnumSpelling::Unwritable, None) => {}
             (actual, expected) => panic!("{api:?}: expected {expected:?}, got {actual:?}"),
         }
+    }
+
+    #[test]
+    fn closed_enum_spelling_carries_identity_and_exact_emitted_text() {
+        for (identity, emitted) in [
+            ("Protocol", "tcp"),
+            ("test.Protocol", "test.Protocol.tcp"),
+            ("test.net.Holder.Protocol", "test.net.Holder.Protocol.tcp"),
+        ] {
+            let identity = TypeIdentity::from_dotted(identity);
+            let attr = AttributeType::enum_(
+                identity.clone(),
+                Some(vec!["tcp".into()]),
+                vec![],
+                None,
+                None,
+            );
+            let EnumSpelling::Writable(spelling) =
+                EnumValueResolver::new(&attr).spelling_for("tcp")
+            else {
+                panic!("{identity} must have a writable member");
+            };
+            assert_eq!(spelling.identity(), &identity);
+            assert_eq!(spelling.value(), "tcp");
+            assert_eq!(spelling.as_str(), emitted);
+            let expected = ExpectedEnumVariant::new(spelling, false);
+            assert_eq!(expected.dsl_spelling(), emitted);
+            let value = crate::resource::ExpandedValue::Concrete(ConcreteValue::enum_identifier(
+                expected.dsl_spelling(),
+            ));
+            assert!(attr.validate(&value).is_ok());
+        }
+    }
+
+    #[test]
+    fn closed_enum_spelling_bare_members_must_parse_as_enum_identifiers() {
+        let attr = AttributeType::enum_(
+            TypeIdentity::from_dotted("Protocol"),
+            Some(
+                ["tcp", "true", "false", "1", "1a"]
+                    .map(String::from)
+                    .to_vec(),
+            ),
+            vec![],
+            None,
+            None,
+        );
+        assert_spelling(&attr, "tcp", Some("tcp"));
+        for api in ["true", "false", "1", "1a"] {
+            assert_spelling(&attr, api, None);
+        }
+    }
+
+    #[test]
+    fn closed_enum_spelling_dotted_api_value_without_alias() {
+        let attr = AttributeType::enum_(
+            TypeIdentity::from_dotted("aws.ec2.VpnGateway.Type"),
+            Some(vec!["ipsec.1".into()]),
+            vec![],
+            None,
+            None,
+        );
+        assert_spelling(&attr, "ipsec.1", Some("ipsec.1"));
     }
 
     #[test]

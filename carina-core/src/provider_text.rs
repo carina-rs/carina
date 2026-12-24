@@ -3631,8 +3631,8 @@ mod tests {
         };
         let raw = "bad\x1b[2J\x07";
         let expected = ExpectedEnumVariant::from_namespaced_for_test(Some(raw), raw, raw, false);
-        assert_eq!(expected.provider.as_deref(), Some(raw));
-        assert_eq!(expected.value.as_str(), raw);
+        assert_eq!(expected.provider(), Some(raw));
+        assert_eq!(expected.value(), raw);
         assert!(!expected.to_string().contains(['\x1b', '\x07']));
         assert!(expected.to_string().contains("\\u{1b}[2J\\u{7}"));
         let schema = CompiledAttributeType::enum_(

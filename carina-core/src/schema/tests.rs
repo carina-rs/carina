@@ -5271,7 +5271,7 @@ fn assert_iam_policy_version_candidates(expected: &[ExpectedEnumVariant]) {
         "Version candidates must use DSL spellings only, got: {rendered:?}"
     );
     assert!(
-        expected.iter().all(|candidate| !candidate.is_alias),
+        expected.iter().all(|candidate| !candidate.is_alias()),
         "1:1 API-to-DSL alias tables must collapse to canonical DSL candidates: {expected:?}"
     );
 }
@@ -5355,7 +5355,7 @@ fn enum_candidates_omit_aliases_for_undeclared_api_values() {
 
     let rendered: Vec<String> = expected.iter().map(ToString::to_string).collect();
     assert_eq!(rendered, vec!["test.service.Resource.Mode.all"]);
-    assert!(!expected[0].is_alias);
+    assert!(!expected[0].is_alias());
     // LEGACY_ALL is absent from the closed value set. Its alias cannot
     // resolve to a declared API value, so it must not be advertised.
 }
@@ -13793,11 +13793,11 @@ fn expected_enum_variant_construction_splits_namespace() {
         "Enabled",
         false,
     );
-    assert_eq!(v.provider.as_deref(), Some("aws"));
-    assert_eq!(v.segments, vec!["s3".to_string(), "Bucket".to_string()]);
-    assert_eq!(v.type_name, "VersioningStatus");
-    assert_eq!(v.value, "Enabled");
-    assert!(!v.is_alias);
+    assert_eq!(v.provider(), Some("aws"));
+    assert_eq!(v.segments(), ["s3".to_string(), "Bucket".to_string()]);
+    assert_eq!(v.type_name(), "VersioningStatus");
+    assert_eq!(v.value(), "Enabled");
+    assert!(!v.is_alias());
 }
 
 #[test]
@@ -13828,13 +13828,10 @@ fn expected_includes_to_dsl_aliases_with_alias_flag() {
     let TypeError::InvalidEnumVariant { expected, .. } = err else {
         panic!("expected InvalidEnumVariant, got {err:?}");
     };
-    let canonical: Vec<_> = expected.iter().filter(|e| !e.is_alias).collect();
-    let aliases: Vec<_> = expected.iter().filter(|e| e.is_alias).collect();
+    let canonical: Vec<_> = expected.iter().filter(|e| !e.is_alias()).collect();
+    let aliases: Vec<_> = expected.iter().filter(|e| e.is_alias()).collect();
     assert_eq!(
-        canonical
-            .iter()
-            .map(|e| e.value.as_str())
-            .collect::<Vec<_>>(),
+        canonical.iter().map(|e| e.value()).collect::<Vec<_>>(),
         vec!["enabled", "suspended"],
     );
     assert!(aliases.is_empty(), "1:1 to_dsl aliases must collapse");
@@ -13926,12 +13923,9 @@ fn custom_namespaced_string_literal_routes_validator_text_to_extra_message() {
 }
 
 #[test]
-fn expected_enum_variant_serde_round_trip() {
-    // The LSP carries `Vec<ExpectedEnumVariant>` through
-    // `Diagnostic.data` (an opaque JSON value) and reads it back on
-    // `textDocument/codeAction` requests. Lock the serde shape so a
-    // refactor that renames a field cannot silently break the LSP
-    // payload contract. See #2309.
+fn expected_enum_variant_serializes_legacy_shape() {
+    // The LSP writes checked candidates to Diagnostic.data, then reads them
+    // back into an unchecked wire type. Lock the outbound JSON shape (#2309).
     let original = ExpectedEnumVariant::from_namespaced_for_test(
         Some("awscc.sso.Assignment"),
         "TargetType",
@@ -13941,7 +13935,7 @@ fn expected_enum_variant_serde_round_trip() {
     let json = serde_json::to_value(&original).expect("serialize");
     assert!(
         json.get("value").is_some_and(serde_json::Value::is_string),
-        "DslSpelling must serialize as a bare string inside ExpectedEnumVariant"
+        "the member tail must serialize as a bare string"
     );
     assert_eq!(
         json,
@@ -13954,8 +13948,6 @@ fn expected_enum_variant_serde_round_trip() {
         }),
         "JSON shape changed — LSP payload contract is at risk"
     );
-    let round: ExpectedEnumVariant = serde_json::from_value(json).expect("deserialize");
-    assert_eq!(round, original);
 }
 
 // ---------------------------------------------------------------------------
@@ -15903,7 +15895,7 @@ fn custom_validator_returns_structured_type_error_directly() {
         } => {
             assert_eq!(value.as_plain(), Some("it's"));
             assert_eq!(type_name.as_deref(), Some("Mode"));
-            let values: Vec<&str> = expected.iter().map(|e| e.value.as_str()).collect();
+            let values: Vec<&str> = expected.iter().map(|e| e.value()).collect();
             assert_eq!(values, vec!["fast", "slow"]);
         }
         other => panic!("expected InvalidEnumVariant, got: {other:?}"),
@@ -16504,13 +16496,13 @@ fn dsl_aliases_diagnostic_tags_alias_entries_distinct_from_canonical() {
     };
     let canonical: Vec<&str> = expected
         .iter()
-        .filter(|e| !e.is_alias)
-        .map(|e| e.value.as_str())
+        .filter(|e| !e.is_alias())
+        .map(|e| e.value())
         .collect();
     let aliases: Vec<&str> = expected
         .iter()
-        .filter(|e| e.is_alias)
-        .map(|e| e.value.as_str())
+        .filter(|e| e.is_alias())
+        .map(|e| e.value())
         .collect();
     assert_eq!(canonical, vec!["enabled", "suspended"]);
     assert!(aliases.is_empty(), "1:1 aliases must collapse");

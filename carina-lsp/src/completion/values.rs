@@ -820,7 +820,7 @@ impl CompletionProvider {
                         else {
                             return None;
                         };
-                        format!("{identity}.{spelling}")
+                        spelling.as_str().to_owned()
                     } else {
                         c.value.clone()
                     };
@@ -2375,7 +2375,7 @@ impl CompletionProvider {
     }
 
     pub(super) fn enum_completions(&self, attr_type: &AttributeType) -> Vec<CompletionItem> {
-        let Some((identity, Some(values), ..)) = attr_type.enum_parts() else {
+        let Some((_, Some(values), ..)) = attr_type.enum_parts() else {
             return Vec::new();
         };
         let resolver = EnumValueResolver::new(attr_type);
@@ -2385,7 +2385,7 @@ impl CompletionProvider {
                 let EnumSpelling::Writable(spelling) = resolver.spelling_for(api_value) else {
                     return None;
                 };
-                let full = format!("{identity}.{spelling}");
+                let full = spelling.as_str().to_owned();
                 Some(CompletionItem {
                     label: full.clone(),
                     kind: Some(CompletionItemKind::ENUM_MEMBER),
