@@ -1,40 +1,191 @@
 use super::*;
 
-#[test]
-fn anonymous_move_to_rejects_another_provider_instance() {
-    for row_instance in [Some("second"), None] {
-        let row = anonymous_state_entry(
-            &SchemaRegistry::new(),
-            "mock",
-            "test.resource",
-            "old",
-            None,
-            row_instance,
-            std::iter::empty::<(&str, Value)>(),
+fn provider_type_registry() -> SchemaRegistry {
+    let mut registry = SchemaRegistry::new();
+    for (provider, resource_type) in [
+        ("mock", "test.resource"),
+        ("mock", "test.other"),
+        ("other", "test.resource"),
+    ] {
+        registry.insert(
+            provider,
+            PatternResourceSchema::new(resource_type)
+                .attribute(
+                    PatternAttributeSchema::optional("name", PatternAttributeType::string())
+                        .create_only()
+                        .build(),
+                )
+                .validate()
+                .unwrap(),
         );
-        for destination_instance in [Some("second"), Some("third"), None] {
-            let destination = ResolvedResourceId::with_provider_identity(
+    }
+    registry
+}
+
+fn provider_type_row(
+    registry: &SchemaRegistry,
+    provider: &str,
+    resource_type: &str,
+    name: &str,
+) -> AnonymousIdStateInfo {
+    anonymous_state_entry(
+        registry,
+        provider,
+        resource_type,
+        name,
+        None,
+        None,
+        [("name", concrete_string("thing"))],
+    )
+}
+
+#[test]
+fn reconcile_anonymous_candidates_require_same_provider_and_type() {
+    let registry = provider_type_registry();
+    let desired =
+        Resource::with_provider("mock", "test.resource", "mock_test_resource_33333333", None)
+            .with_attribute("name", concrete_string("thing"));
+    let local = provider_type_row(
+        &registry,
+        "mock",
+        "test.resource",
+        "mock_test_resource_22222222",
+    );
+    for (provider, resource_type) in [("mock", "test.other"), ("other", "test.resource")] {
+        let foreign = provider_type_row(
+            &registry,
+            provider,
+            resource_type,
+            "mock_test_resource_11111111",
+        );
+        let detect = |rows: Vec<AnonymousIdStateInfo>| {
+            reconcile_anonymous_identifiers(
+                std::slice::from_ref(&desired),
+                &registry,
+                &|_, _| rows.clone(),
+                &|_| Vec::new(),
+            )
+        };
+        assert!(
+            detect(vec![foreign.clone()]).is_empty(),
+            "{provider}.{resource_type}: foreign row was moved"
+        );
+        let moves = detect(vec![foreign, local.clone()]);
+        assert_eq!(moves.len(), 1, "foreign row caused ambiguity");
+        assert_eq!(moves[0].from(), local.origin_id());
+    }
+}
+
+#[test]
+fn rename_candidates_require_same_provider_and_type() {
+    let registry = provider_type_registry();
+    let desired = Resource::with_provider("mock", "test.resource", "b", None)
+        .with_absolute_binding(absolute_binding("b"))
+        .with_attribute("name", concrete_string("thing"));
+    let local = provider_type_row(
+        &registry,
+        "mock",
+        "test.resource",
+        "mock_test_resource_22222222",
+    );
+    for (provider, resource_type) in [("mock", "test.other"), ("other", "test.resource")] {
+        let foreign = provider_type_row(
+            &registry,
+            provider,
+            resource_type,
+            "mock_test_resource_11111111",
+        );
+        let detect = |rows: Vec<AnonymousIdStateInfo>| {
+            detect_anonymous_to_named_renames_for_test(
+                std::slice::from_ref(&desired),
+                &registry,
+                &|_, _| rows.clone(),
+                &[],
+                &|_| Vec::new(),
+            )
+        };
+        assert!(
+            detect(vec![foreign.clone()]).is_empty(),
+            "{provider}.{resource_type}: foreign row was moved"
+        );
+        let moves = detect(vec![foreign, local.clone()]);
+        assert_eq!(moves.len(), 1, "foreign row caused ambiguity");
+        assert_eq!(&moves[0].0, local.origin_id());
+    }
+}
+
+#[test]
+fn legacy_loop_candidates_require_same_provider_and_type() {
+    let registry = provider_type_registry();
+    let mut resources = parse_loop_fixture(
+        "for name in ['thing'] { mock.test.resource { name = name } }",
+        "legacy.crn",
+    );
+    compute_anonymous_identifiers_for_test(&mut resources, &[], &registry, &|_| Vec::new())
+        .unwrap();
+    let (_, comparison_provider) = crate::provider::comparison_fixture_for_test(
+        &registry,
+        resources.iter().map(|resource| &resource.id),
+    );
+    let claims = StateBlockClaims::empty();
+    let local = provider_type_row(&registry, "mock", "test.resource", "_for0[0]");
+    for (provider, resource_type) in [("mock", "test.other"), ("other", "test.resource")] {
+        let foreign = provider_type_row(&registry, provider, resource_type, "_for0[0]");
+        let detect = |rows: Vec<AnonymousIdStateInfo>| {
+            super::super::detect_legacy_loop_address_moves(
+                &resources,
+                IdentityEvaluationContext {
+                    schemas: &registry,
+                    provider_context: &crate::parser::ProviderContext::new(
+                        crate::EnvironmentSnapshot::empty(),
+                    ),
+                },
+                &comparison_provider,
+                &|provider, resource_type| {
+                    claims.screen_entries(
+                        provider,
+                        resource_type,
+                        rows.clone(),
+                        AnonymousIdStateInfo::name,
+                    )
+                },
+                &|_| Vec::new(),
+                &claims,
+                &[],
+            )
+            .unwrap()
+        };
+        assert!(
+            detect(vec![foreign.clone()]).is_empty(),
+            "{provider}.{resource_type}: foreign row was moved"
+        );
+        let moves = detect(vec![foreign, local.clone()]);
+        assert_eq!(moves.len(), 1, "foreign row caused ambiguity");
+        assert_eq!(moves[0].from(), local.origin_id());
+    }
+}
+
+#[test]
+fn anonymous_move_to_uses_projected_row_provider_type_and_instance() {
+    for row_instance in [Some("second"), None] {
+        for projected_name in [None, Some("projected")] {
+            let row = anonymous_state_entry(
+                &SchemaRegistry::new(),
                 "mock",
-                "test.resource",
-                "b",
-                destination_instance.map(str::to_owned),
+                "test.other",
+                "old",
+                projected_name,
+                row_instance,
+                std::iter::empty::<(&str, Value)>(),
             );
-            let result = row.move_to(destination.clone());
-            if row_instance == destination_instance {
-                let movement = result.unwrap();
-                assert_eq!(movement.from(), row.origin_id());
-                assert_eq!(movement.to(), &destination);
-                assert_eq!(movement.to().provider_instance(), row.provider_instance());
-            } else {
-                let error = result.expect_err("move_to must reject a mismatched instance");
-                let AnonymousIdentifierReconciliationError::ProviderInstanceMismatch { from, to } =
-                    error
-                else {
-                    panic!("expected typed instance mismatch, got {error}");
-                };
-                assert_eq!(&*from, row.projected_id());
-                assert_eq!(*to, destination);
-            }
+            let identity = ResourceIdentity::new("b");
+            let movement = row.move_to(identity.clone());
+            assert_eq!(movement.from(), row.origin_id());
+            assert_eq!(movement.projected_from(), row.projected_id());
+            assert_eq!(movement.to().provider(), "mock");
+            assert_eq!(movement.to().resource_type(), "test.other");
+            assert_eq!(movement.to().provider_instance(), row.provider_instance());
+            assert_eq!(movement.to().identity(), &identity);
         }
     }
 }
