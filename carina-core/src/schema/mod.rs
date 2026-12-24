@@ -7191,12 +7191,66 @@ pub(crate) fn enum_value_matches(input: &str, expected: &str) -> bool {
         || input.replace('_', "-").eq_ignore_ascii_case(expected)
 }
 
-fn join_expected(expected: &[ExpectedEnumVariant]) -> String {
-    expected
+enum EnumSuggestionStyle<'a> {
+    StringLiteral(Option<&'a ProviderValidation>),
+    InvalidValue(&'a DiagnosticValue),
+    InvalidVariant(&'a DiagnosticValue),
+}
+
+enum EnumSuggestionClause<'a> {
+    Candidates(String),
+    // Keep the validator separate so provider_text retains its typed cause.
+    Validator {
+        prefix: &'static str,
+        reason: &'a ProviderValidation,
+    },
+}
+
+impl fmt::Display for EnumSuggestionClause<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Candidates(clause) => f.write_str(clause),
+            Self::Validator { prefix, reason } => write!(f, "{prefix}{reason}"),
+        }
+    }
+}
+
+fn suggestion_clause<'a>(
+    expected: &[ExpectedEnumVariant],
+    style: EnumSuggestionStyle<'a>,
+) -> Option<EnumSuggestionClause<'a>> {
+    let (prefix, extra_message, value) = match style {
+        EnumSuggestionStyle::StringLiteral(extra_message) => (" Use one of: ", extra_message, None),
+        EnumSuggestionStyle::InvalidValue(value) => (": expected one of ", None, Some(value)),
+        EnumSuggestionStyle::InvalidVariant(value) => (", expected one of: ", None, Some(value)),
+    };
+    if expected.is_empty() {
+        // The Custom-namespaced reshape path uses the validator's message
+        // in place of a variants list, preserving its existing prefix.
+        return extra_message.map(|reason| EnumSuggestionClause::Validator { prefix, reason });
+    }
+    let joined = expected
         .iter()
         .map(ToString::to_string)
         .collect::<Vec<_>>()
-        .join(", ")
+        .join(", ");
+    let mut clause = format!("{prefix}{joined}");
+    let suggestion = value.and_then(DiagnosticValue::as_plain).and_then(|value| {
+        let input = value.rsplit('.').next().unwrap_or(value);
+        let names = expected
+            .iter()
+            .map(ExpectedEnumVariant::value)
+            .collect::<Vec<_>>();
+        let suggested = suggest_similar_name(input, &names, &[])?;
+        expected
+            .iter()
+            .find(|candidate| candidate.value() == suggested)
+            .map(ToString::to_string)
+    });
+    if let Some(suggestion) = suggestion {
+        clause.push_str(&format!("; did you mean '{suggestion}'?"));
+    }
+    Some(EnumSuggestionClause::Candidates(clause))
 }
 
 pub(crate) const SECRET_VALUE_MASK: &str = "(secret)";
@@ -7212,20 +7266,17 @@ fn format_string_literal_expected_enum(
         Some(a) => format!("'{}' ({})", a, type_name),
         None => type_name.to_string(),
     };
-    // When `expected` is empty (Custom-namespaced reshape path) the
-    // validator's own message stands in for the variants list, so the
-    // tail reads "Use one of: <validator message>" — byte-identical to
-    // the pre-#2220 string-vec rendering.
-    let tail = if expected.is_empty() {
-        extra_message.map(ToString::to_string).unwrap_or_default()
-    } else {
-        join_expected(expected)
-    };
     let user_typed = user_typed.render_string_literal();
-    format!(
-        "{} expects an enum identifier, got a string literal {}. Use one of: {}",
-        target, user_typed, tail
-    )
+    let mut message = format!(
+        "{} expects an enum identifier, got a string literal {}.",
+        target, user_typed
+    );
+    if let Some(clause) =
+        suggestion_clause(expected, EnumSuggestionStyle::StringLiteral(extra_message))
+    {
+        message.push_str(&clause.to_string());
+    }
+    message
 }
 
 /// Render the `InvalidEnumVariant` message with the richest available
@@ -7239,35 +7290,27 @@ fn format_invalid_enum(
     type_name: Option<&str>,
     expected: &[ExpectedEnumVariant],
 ) -> String {
-    let suggestion = value.as_plain().and_then(|value| {
-        let input = value.rsplit('.').next().unwrap_or(value);
-        let names = expected
-            .iter()
-            .map(ExpectedEnumVariant::value)
-            .collect::<Vec<_>>();
-        let suggested = suggest_similar_name(input, &names, &[])?;
-        expected
-            .iter()
-            .find(|candidate| candidate.value() == suggested)
-            .map(ToString::to_string)
-    });
-    let value = value.render_enum_value(value_kind);
-    let joined = join_expected(expected);
+    let rendered_value = value.render_enum_value(value_kind);
     let qualifier = match (attribute, type_name) {
-        (Some(a), Some(t)) => format!(" for '{}' ({})", a, t),
-        (Some(a), None) => format!(" for '{}'", a),
-        (None, Some(t)) => format!(" for {}", t),
-        (None, None) => String::new(),
+        (Some(a), Some(t)) => Some(format!(" for '{}' ({})", a, t)),
+        (Some(a), None) => Some(format!(" for '{}'", a)),
+        (None, Some(t)) => Some(format!(" for {}", t)),
+        (None, None) => None,
     };
-    let message = if qualifier.is_empty() {
-        format!("Invalid enum variant {value}, expected one of: {joined}")
-    } else {
-        format!("Invalid value {value}{qualifier}: expected one of {joined}")
+    let (mut message, style) = match qualifier {
+        None => (
+            format!("Invalid enum variant {rendered_value}"),
+            EnumSuggestionStyle::InvalidVariant(value),
+        ),
+        Some(qualifier) => (
+            format!("Invalid value {rendered_value}{qualifier}"),
+            EnumSuggestionStyle::InvalidValue(value),
+        ),
     };
-    match suggestion {
-        Some(suggestion) => format!("{message}; did you mean '{suggestion}'?"),
-        None => message,
+    if let Some(clause) = suggestion_clause(expected, style) {
+        message.push_str(&clause.to_string());
     }
+    message
 }
 
 fn format_invalid_value_intro(
@@ -8399,9 +8442,14 @@ impl TypeError {
                         expected,
                         None,
                     );
-                    if expected.is_empty() {
+                    if let Some(EnumSuggestionClause::Validator { prefix, reason }) =
+                        suggestion_clause(
+                            expected,
+                            EnumSuggestionStyle::StringLiteral(Some(reason)),
+                        )
+                    {
                         ValidationDiagnostic::Reason {
-                            prefix: message,
+                            prefix: format!("{message}{prefix}"),
                             reason,
                         }
                     } else {

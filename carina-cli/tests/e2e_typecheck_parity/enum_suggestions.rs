@@ -5,7 +5,9 @@ use carina_core::resource::{EnumValueResolver, RawEnumIdentifier};
 use carina_core::schema::{
     CompiledAttributeType, DslTransform, PatternAttributeType, PatternForm, TypeError, TypeIdentity,
 };
-use carina_lsp::code_action::{EnumDiagnosticData, code_actions_for_diagnostic};
+use carina_lsp::code_action::{
+    EnumDiagnosticData, EnumDiagnosticKind, code_actions_for_diagnostic,
+};
 use carina_lsp::completion::CompletionProvider;
 use tower_lsp::lsp_types::{CompletionItemKind, Url};
 
@@ -414,6 +416,61 @@ fn completion_suggestions(case: Case) {
         })
         .collect::<Vec<_>>();
     case.assert_round_trips(&fixture, &spellings);
+}
+
+#[test]
+fn enum_suggestions_all_unwritable_omit_clauses_and_lsp_candidates() {
+    let case = Case {
+        identity: "test.Holder.Mode",
+        values: &["a b", "text/plain"],
+        aliases: &[],
+        transform: None,
+        writable: &[],
+    };
+    let fixture = case.fixture();
+    let schemas = case.schemas();
+    let engine = engine_with_schemas(schemas.clone());
+    let uri = Url::from_file_path(fixture.path().join("main.crn")).unwrap();
+
+    for (input, message, kind) in [
+        (
+            "'unknown'",
+            "'value' (Mode) expects an enum identifier, got a string literal 'unknown'.",
+            EnumDiagnosticKind::StringLiteral,
+        ),
+        (
+            "test.Holder.Mode.unknown",
+            "Invalid value test.Holder.Mode.unknown for 'value' (Mode)",
+            EnumDiagnosticKind::BareInvalid,
+        ),
+    ] {
+        case.write_value(&fixture, input);
+        let errors = cli_diagnostics(factories_for(&schemas), &fixture);
+        assert_eq!(errors.len(), 1, "{input}: {errors:#?}");
+        assert!(
+            errors[0].ends_with(&format!(": {message}")),
+            "{input}: {errors:#?}"
+        );
+
+        let diagnostics = lsp_diagnostics(&engine, &fixture, "main.crn");
+        assert_eq!(diagnostics.len(), 1, "{input}: {diagnostics:#?}");
+        let diagnostic = &diagnostics[0];
+        assert_eq!(diagnostic.message, message, "{input}");
+        let payload = EnumDiagnosticData::from_diagnostic(diagnostic)
+            .expect("enum diagnostic must retain its empty expected list");
+        assert_eq!(payload.kind(), kind);
+        assert!(payload.expected().is_empty(), "{payload:#?}");
+        assert!(code_actions_for_diagnostic(&uri, diagnostic).is_empty());
+    }
+
+    case.write_value(&fixture, "");
+    let items = completion_items(&case, &fixture, schemas, Position::new(1, 10));
+    assert!(
+        items
+            .iter()
+            .all(|item| item.kind != Some(CompletionItemKind::ENUM_MEMBER)),
+        "no enum member can be written: {items:#?}"
+    );
 }
 
 fn curated_completion_suggestions(case: Case) {

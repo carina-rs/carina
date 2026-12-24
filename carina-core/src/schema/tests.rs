@@ -13828,6 +13828,65 @@ fn expected_includes_to_dsl_aliases() {
 }
 
 #[test]
+fn enum_suggestions_empty_string_literal_omits_clause() {
+    for (attribute, message) in [
+        (
+            Some("value"),
+            "'value' (Mode) expects an enum identifier, got a string literal 'unknown'.",
+        ),
+        (
+            None,
+            "Mode expects an enum identifier, got a string literal 'unknown'.",
+        ),
+    ] {
+        let error = TypeError::StringLiteralExpectedEnum {
+            user_typed: "unknown".into(),
+            attribute: attribute.map(str::to_owned),
+            type_name: "Mode".into(),
+            expected: Vec::new(),
+            extra_message: None,
+        };
+        assert_eq!(error.to_string(), message);
+    }
+}
+
+#[test]
+fn enum_suggestions_empty_invalid_variant_omits_clause() {
+    for (value_kind, value) in [
+        (InvalidEnumValueKind::Identifier, "unknown"),
+        (InvalidEnumValueKind::String, "'unknown'"),
+    ] {
+        for (attribute, type_name, message) in [
+            (
+                Some("value"),
+                Some("Mode"),
+                format!("Invalid value {value} for 'value' (Mode)"),
+            ),
+            (
+                Some("value"),
+                None,
+                format!("Invalid value {value} for 'value'"),
+            ),
+            (
+                None,
+                Some("Mode"),
+                format!("Invalid value {value} for Mode"),
+            ),
+            (None, None, format!("Invalid enum variant {value}")),
+        ] {
+            let error = TypeError::InvalidEnumVariant {
+                value: "unknown".into(),
+                value_kind,
+                attribute: attribute.map(str::to_owned),
+                type_name: type_name.map(str::to_owned),
+                expected: Vec::new(),
+            };
+            assert_eq!(error.to_string(), message);
+        }
+    }
+}
+
+#[test]
 fn custom_namespaced_string_literal_routes_validator_text_to_extra_message() {
     // For `AttributeType::Custom` namespaced types the validator
     // produces an unstructured message. Pre-#2220 it rode in the
@@ -13896,13 +13955,9 @@ fn custom_namespaced_string_literal_routes_validator_text_to_extra_message() {
         "extra_message must carry validator text, got: {msg}"
     );
     let rendered = reshaped.to_string();
-    assert!(
-        rendered.contains(&msg),
-        "Display must surface extra_message text in tail, got: {rendered}"
-    );
-    assert!(
-        rendered.contains("expects an enum identifier"),
-        "Display must keep the shape-mismatch wording, got: {rendered}"
+    assert_eq!(
+        rendered,
+        "'mode' (Mode) expects an enum identifier, got a string literal 'aaa'. Use one of: invalid Mode 'aaa': expected fast"
     );
 }
 
@@ -18351,7 +18406,10 @@ fn enum_validation_tail_retains_diagnostic_source_and_quick_fix_category() {
     let error = error.with_secrets(&crate::provider_text::RedactionSet::for_test(&[
         "validation-private",
     ]));
-    assert!(error.to_string().contains("invalid reference: (secret)"));
+    assert_eq!(
+        error.to_string(),
+        "'reference' (Reference) expects an enum identifier, got a string literal 'literal'. Use one of: invalid reference: (secret)"
+    );
     assert!(!error.to_string().contains("validation-private"));
     assert!(error.detail().cause().unwrap().as_cause().matches_for_test(|category: &TypeError| {
         matches!(category, TypeError::StringLiteralExpectedEnum { attribute: Some(attribute), type_name, .. } if attribute == "reference" && type_name == "Reference")
