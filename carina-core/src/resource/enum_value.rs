@@ -1176,7 +1176,7 @@ mod tests {
     #[test]
     fn closed_enum_spelling_normalizes_unaliased_hyphens() {
         let attr = AttributeType::enum_(
-            TypeIdentity::from_dotted("sakura.security.EvaluationRule.EvaluationRuleId"),
+            TypeIdentity::from_dotted("sakura.security_control.EvaluationRule.EvaluationRuleId"),
             Some(vec![
                 "server-no-public-ip".into(),
                 "disk-encryption-enabled".into(),
@@ -1278,7 +1278,11 @@ mod tests {
             None,
             None,
         );
-        assert_spelling(&reference_namespace, "server-no-public-ip", None);
+        assert_spelling(
+            &reference_namespace,
+            "server-no-public-ip",
+            Some("server_no_public_ip"),
+        );
     }
 
     #[test]

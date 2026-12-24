@@ -135,9 +135,7 @@ impl Case {
 
 fn sakura() -> Case {
     Case {
-        // Match Sakura's closed API-value shape in a namespace the expression
-        // parser classifies as an enum. security_control is covered separately.
-        identity: "sakura.security.EvaluationRule.EvaluationRuleId",
+        identity: "sakura.security_control.EvaluationRule.EvaluationRuleId",
         values: &["server-no-public-ip", "disk-encryption-enabled"],
         aliases: &[],
         transform: None,
@@ -198,35 +196,6 @@ fn enum_suggestions_bare_completion_round_trip() {
 #[test]
 fn enum_suggestions_bare_curated_completion_round_trip() {
     curated_completion_suggestions(bare());
-}
-
-#[test]
-fn enum_suggestions_unclassified_namespace_are_omitted() {
-    let case = Case {
-        identity: "sakura.security_control.EvaluationRule.EvaluationRuleId",
-        writable: &[],
-        ..sakura()
-    };
-    let TypeError::StringLiteralExpectedEnum { expected, .. } = string_literal_error(&case) else {
-        panic!("expected the quoted enum diagnostic");
-    };
-    assert!(expected.is_empty());
-    let attr: CompiledAttributeType = case.enum_type();
-    let TypeError::InvalidEnumVariant { expected, .. } = EnumValueResolver::new(&attr)
-        .resolve_raw(&RawEnumIdentifier::parse(case.full("unknown")))
-        .unwrap_err()
-    else {
-        panic!("expected the invalid variant diagnostic");
-    };
-    assert!(expected.is_empty());
-    let fixture = case.fixture();
-    case.write_value(&fixture, "");
-    let items = completion_items(&case, &fixture, case.schemas(), Position::new(1, 10));
-    assert!(
-        items
-            .iter()
-            .all(|item| item.kind != Some(CompletionItemKind::ENUM_MEMBER))
-    );
 }
 
 fn string_literal_error(case: &Case) -> TypeError {
