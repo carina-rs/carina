@@ -106,7 +106,7 @@ impl<'a> NamespacedId<'a> {
                 let (provider, service, resource, type_name) =
                     (parts[0], parts[1], parts[2], parts[3]);
                 if !is_provider_segment(provider)
-                    || !is_service_segment(service)
+                    || !is_snake_segment(service)
                     || !is_intermediate_segment(resource)
                     || !is_type_name_segment(type_name)
                 {
@@ -250,24 +250,20 @@ fn is_provider_segment(s: &str) -> bool {
     !s.is_empty() && s.chars().all(|c| c.is_ascii_lowercase())
 }
 
-/// A `service` segment (5+ part shape, sits at index 1) — lowercase ASCII
-/// or digits; mirrors the legacy namespaced-text rule.
-fn is_service_segment(s: &str) -> bool {
+/// A snake_case segment — lowercase ASCII, digits, or underscores.
+fn is_snake_segment(s: &str) -> bool {
     !s.is_empty()
         && s.chars()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
 }
 
 /// A segment that sits between `provider` and `TypeName` — accepts the
 /// snake_case form (`s3`, `vpn_gateway`, `ipam_pool`) and the PascalCase
 /// resource form (`Vpc`, `HostedZone`).
 fn is_intermediate_segment(s: &str) -> bool {
-    let snake = !s.is_empty()
-        && s.chars()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
     let pascal = s.chars().next().is_some_and(|c| c.is_ascii_uppercase())
         && s.chars().all(|c| c.is_ascii_alphanumeric());
-    snake || pascal
+    is_snake_segment(s) || pascal
 }
 
 /// Expand a user-written enum value into its fully-qualified DSL form.
@@ -1309,6 +1305,54 @@ mod tests {
                 assert_eq!(value, "2012_10_17");
             }
             other => panic!("expected FullyQualified, got {:?}", other),
+        }
+    }
+
+    fn assert_service_spelling_pair(resource: &str, type_name: &str, value: &str) {
+        for service in ["securitycontrol", "security_control"] {
+            let input = format!("sakura.{service}.{resource}.{type_name}.{value}");
+            let segments = format!("{service}.{resource}");
+            assert_eq!(
+                NamespacedId::parse(&input),
+                Some(NamespacedId::FullyQualified {
+                    provider: "sakura",
+                    segments_str: &segments,
+                    type_name,
+                    value,
+                }),
+                "{input}",
+            );
+        }
+    }
+
+    #[test]
+    fn test_namespaced_id_service_underscore_five_part() {
+        assert_service_spelling_pair("EvaluationRule", "EvaluationRuleId", "server_no_public_ip");
+    }
+
+    #[test]
+    fn test_namespaced_id_service_underscore_six_part() {
+        assert_service_spelling_pair("EvaluationRule", "EvaluationRuleId", "ipsec.1");
+        assert_service_spelling_pair("EvaluationRule", "EvaluationRuleId", "v.extra");
+    }
+
+    #[test]
+    fn test_namespaced_id_service_underscore_type_name_underscore() {
+        assert_service_spelling_pair("EvaluationRule", "EvaluationRule_Id", "v");
+    }
+
+    #[test]
+    fn test_namespaced_id_service_underscore_unknown_types() {
+        // Classification is syntactic and must not depend on a schema catalog.
+        assert_service_spelling_pair("NoSuch", "Kind", "v");
+        assert_service_spelling_pair("EvaluationRule", "NoSuch", "v");
+        assert_service_spelling_pair("Qux", "Kind", "v");
+    }
+
+    #[test]
+    fn test_namespaced_id_service_underscore_provider_rule_unchanged() {
+        for service in ["securitycontrol", "security_control"] {
+            assert!(NamespacedId::parse(&format!("sak_ura.{service}.X.Kind.v")).is_none());
         }
     }
 
