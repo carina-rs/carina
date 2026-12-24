@@ -1290,7 +1290,11 @@ fn lower_file_with_seeded_bindings(
                                 state_blocks.push(parse_removed_block(stmt)?);
                             }
                             Rule::moved_block => {
-                                state_blocks.push(parse_moved_block(stmt, &preprocessed_file)?);
+                                state_blocks.push(parse_moved_block(
+                                    stmt,
+                                    &preprocessed_file,
+                                    source_file,
+                                )?);
                             }
                             Rule::for_expr => {
                                 let iterable_name =

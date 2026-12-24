@@ -27,8 +27,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::non_empty::NonEmptyVec;
 use crate::parser::{
-    CompiledDeferredForExpression as DeferredForExpression, MovedAddresses, StateBlock,
-    StateBlockAddress,
+    CompiledDeferredForExpression as DeferredForExpression, DeclarationLocation, MovedAddresses,
+    StateBlock, StateBlockAddress,
 };
 use crate::provider::AppliedIdentifier;
 #[cfg(test)]
@@ -1199,13 +1199,15 @@ pub enum ResolvedMoveMismatch {
         declared_to: Box<StateBlockAddress>,
     },
     #[error(
-        "moved block {from} (provider instance {from_instance}) -> {to} (provider instance {to_instance}) cannot move a resource between provider instances; use `removed` plus `import` instead",
+        "{location_prefix}moved block {from} (provider instance {from_instance}) -> {to} (provider instance {to_instance}) cannot move a resource between provider instances; use `removed` plus `import` instead; the destination provider instance must be able to read the existing object",
+        location_prefix = .location.as_ref().map_or_else(String::new, |location| format!("{location}: ")),
         from_instance = .from.provider_instance().unwrap_or("<default>"),
         to_instance = .to.provider_instance().unwrap_or("<default>")
     )]
     ProviderInstance {
         from: Box<ResolvedResourceId>,
         to: Box<ResolvedResourceId>,
+        location: Option<DeclarationLocation>,
     },
 }
 
@@ -1369,6 +1371,7 @@ impl AddressedMoves {
                         return Err(ResolvedMoveMismatch::ProviderInstance {
                             from: Box::new(source.id().clone()),
                             to: Box::new(desired.clone()),
+                            location: declared.to_location().cloned(),
                         }
                         .into());
                     }
@@ -3619,9 +3622,10 @@ mod tests {
         })
         .err()
         .expect("an explicit move cannot change provider instance");
+        assert!(mismatch.to_string().starts_with("moved block "));
         assert!(matches!(
             mismatch,
-            ResolvedMoveMismatch::ProviderInstance { .. }
+            ResolvedMoveMismatch::ProviderInstance { location: None, .. }
         ));
 
         let desired = ResolvedResourceId::with_provider_identity(
@@ -3647,6 +3651,71 @@ mod tests {
             }),
             Err(ResolvedMoveMismatch::Address { .. })
         ));
+    }
+
+    #[test]
+    fn resolved_move_provider_instance_mismatch_keeps_moved_destination_location() {
+        let path = std::path::Path::new("moved.crn");
+        let parsed = crate::parser::parse_file(
+            concat!(
+                "\n",
+                "moved {\n",
+                "    from = awscc.s3.Bucket 'old'\n",
+                "    to = awscc.s3.Bucket 'new'\n",
+                "}\n",
+            ),
+            path,
+            &crate::parser::ProviderContext::new(crate::EnvironmentSnapshot::empty()),
+        )
+        .expect("parse the moved block with its source file");
+        let [StateBlock::Moved { addresses }] = parsed.state_blocks.as_slice() else {
+            panic!("expected one moved block");
+        };
+        let blocks = [StateBlock::Moved {
+            addresses: addresses.clone(),
+        }];
+        let from = crate::state_document::StateRowId::for_test(
+            ResolvedResourceId::with_provider_identity(
+                "awscc",
+                "s3.Bucket",
+                "old",
+                Some("source".into()),
+            ),
+        );
+        let desired = ResolvedResourceId::with_provider_identity(
+            "awscc",
+            "s3.Bucket",
+            "new",
+            Some("destination".into()),
+        );
+        let mismatch = AddressedMoves::resolve(&blocks, &[desired], |_| {
+            Ok::<_, ResolvedMoveMismatch>(Some(&from))
+        })
+        .err()
+        .expect("an explicit move cannot change provider instance");
+        let ResolvedMoveMismatch::ProviderInstance {
+            location: Some(location),
+            ..
+        } = &mismatch
+        else {
+            panic!("expected a provider-instance mismatch with the moved block's location");
+        };
+        assert_eq!(Some(location), addresses.to_location());
+        assert_eq!(location.file().path(), path);
+        assert_eq!(location.span().start_line(), 4);
+        assert_eq!(location.span().start_column(), 10);
+        assert_eq!(addresses.to_span(), Some(location.span()));
+        let message = mismatch.to_string();
+        assert!(
+            message.starts_with("moved.crn:4:10: moved block "),
+            "{message}"
+        );
+        assert!(
+            message.contains(
+                "use `removed` plus `import` instead; the destination provider instance must be able to read the existing object"
+            ),
+            "{message}"
+        );
     }
 
     fn deferred_for_template() -> crate::parser::DeferredForExpression {

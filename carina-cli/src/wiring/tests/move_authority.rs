@@ -112,6 +112,28 @@ impl Project {
         Self { directory }
     }
 
+    fn cross_instance_with_separate_moved_file() -> Self {
+        let project = Self::new(Some("second"), false, true);
+        let root = project.directory.path();
+        std::fs::write(
+            root.join("main.crn"),
+            "let target = mock.test.resource { name = 'thing' directives { provider = second } }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("moved.crn"),
+            concat!(
+                "\n",
+                "moved {\n",
+                "    from = mock.test.resource 'old'\n",
+                "    to = mock.test.resource 'target'\n",
+                "}\n",
+            ),
+        )
+        .unwrap();
+        project
+    }
+
     async fn plan(&self) -> Result<crate::commands::plan::PlanFile, AppError> {
         let output = self.directory.path().join("saved-plan.json");
         crate::commands::plan::run_plan(
@@ -213,6 +235,25 @@ async fn anonymous_move_plan_foreign_row_does_not_make_same_instance_match_ambig
 }
 
 #[tokio::test]
+async fn moved_plan_cross_instance_error_names_the_moved_block_location() {
+    let project = Project::cross_instance_with_separate_moved_file();
+    let error = project
+        .plan()
+        .await
+        .expect_err("cross-instance moved block must fail plan");
+    let message = error.to_string();
+    assert!(
+        message.contains("moved.crn:4:10:"),
+        "expected moved destination address location moved.crn:4:10: in error: {message}"
+    );
+    assert!(
+        message
+            .contains("the destination provider instance must be able to read the existing object"),
+        "{message}"
+    );
+}
+
+#[tokio::test]
 async fn moved_plan_rejects_another_named_provider_instance() {
     let result = Project::new(Some("second"), false, true).plan().await;
     let error = result.expect_err("cross-instance moved block must fail plan");
@@ -227,6 +268,7 @@ async fn moved_plan_rejects_another_named_provider_instance() {
     let AppError::ResolvedMove(carina_core::effect::ResolvedMoveMismatch::ProviderInstance {
         from,
         to,
+        ..
     }) = error
     else {
         panic!("expected typed provider-instance mismatch: {message}");
@@ -252,6 +294,7 @@ async fn moved_plan_rejects_named_to_default_provider_instance() {
     let AppError::ResolvedMove(carina_core::effect::ResolvedMoveMismatch::ProviderInstance {
         from,
         to,
+        ..
     }) = error
     else {
         panic!("expected typed provider-instance mismatch: {message}");
