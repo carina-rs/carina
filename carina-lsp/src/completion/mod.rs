@@ -19,7 +19,7 @@ use crate::enclosing_block::{
     EnclosingBlock, SchemaSelector, StructPath, cursor_line_segment, enclosing_block,
 };
 use carina_core::paths::ResolvedPath;
-use carina_core::resource::ResourceDirective;
+use carina_core::resource::{EnumSpelling, EnumValueResolver, ResourceDirective};
 use carina_core::schema::{
     CompiledAttributeType as AttributeType, CompletionValue, SchemaRegistry, Shape,
     ValidatedResourceSchema,
@@ -803,12 +803,24 @@ impl CompletionProvider {
                 ..
             }) => values
                 .iter()
-                .map(|v| CompletionItem {
-                    label: v.clone(),
-                    kind: Some(CompletionItemKind::ENUM_MEMBER),
-                    insert_text: Some(format!("{} = ", v)),
-                    command: Some(trigger_suggest.clone()),
-                    ..Default::default()
+                .filter_map(|api_value| {
+                    let EnumSpelling::Writable(spelling) =
+                        EnumValueResolver::new(key_type).spelling_for(api_value)
+                    else {
+                        return None;
+                    };
+                    let key = if carina_core::utils::is_identifier_safe(spelling.value()) {
+                        spelling.value().to_owned()
+                    } else {
+                        format!("'{}'", spelling.value())
+                    };
+                    Some(CompletionItem {
+                        label: key.clone(),
+                        kind: Some(CompletionItemKind::ENUM_MEMBER),
+                        insert_text: Some(format!("{key} = ")),
+                        command: Some(trigger_suggest.clone()),
+                        ..Default::default()
+                    })
                 })
                 .collect(),
             Ok(_) | Err(_) => vec![],

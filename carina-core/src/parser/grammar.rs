@@ -96,6 +96,28 @@ pub(crate) fn is_wait_enum_identifier(source: &str) -> bool {
     names.join(".") == source
 }
 
+/// Classify one complete spelling through the runtime expression grammar.
+/// Only forms the expression parser treats as enum identifiers are admitted.
+pub(crate) fn parse_enum_identifier(source: &str) -> Option<crate::resource::RawEnumIdentifier> {
+    let primary = CarinaParser::parse(Rule::primary, source).ok()?.next()?;
+    if primary.as_span().start() != 0 || primary.as_span().end() != source.len() {
+        return None;
+    }
+    let token = primary.into_inner().next()?;
+    match token.as_rule() {
+        Rule::namespaced_id if crate::utils::NamespacedId::parse(source).is_some() => {
+            Some(crate::resource::RawEnumIdentifier::parse(source))
+        }
+        Rule::variable_ref => {
+            let mut parts = token.into_inner();
+            let identifier = parts.next()?;
+            (identifier.as_rule() == Rule::identifier && parts.next().is_none())
+                .then(|| crate::resource::RawEnumIdentifier::parse(source))
+        }
+        _ => None,
+    }
+}
+
 /// An identifier or binding name whose spelling is guaranteed by the parser grammar.
 ///
 /// Construction is limited to grammar-produced identifiers/binding names and the

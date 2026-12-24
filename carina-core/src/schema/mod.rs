@@ -664,6 +664,10 @@ impl<'a> DslMap<'a> {
         Self { aliases, to_dsl }
     }
 
+    pub(crate) fn transform(&self) -> Option<&'a DslTransform> {
+        self.to_dsl
+    }
+
     /// Translate an API spelling to its DSL spelling. Returns the
     /// input unchanged when no mapping applies.
     pub fn dsl_for<'b>(&self, api: &'b str) -> Cow<'b, str> {
@@ -2886,9 +2890,9 @@ pub(crate) fn lift_map_key<P: crate::resource::ValueKind, B: BindingAddress>(
         .is_ok_and(|resolution| matches!(&resolution.attr.kind, AttrTypeKind::Enum { .. }));
     if is_enum {
         EnumValueResolver::with_defs(key_type, defs)
-            .resolve_state_text(key)
+            .probe_state_text(key)
             .map(|c| Value::Concrete(ConcreteValue::CanonicalEnum(c)))
-            .unwrap_or_else(|_| Value::Concrete(ConcreteValue::enum_identifier(key.to_string())))
+            .unwrap_or_else(|| Value::Concrete(ConcreteValue::enum_identifier(key.to_string())))
     } else {
         Value::Concrete(ConcreteValue::String(key.to_string().into()))
     }
@@ -4010,9 +4014,6 @@ impl PatternAttributeType<Compiled> {
         let prefix = identity.dotted_prefix();
         let prefix_ref = prefix.as_deref();
         let name = identity.kind.as_str();
-        let expected = values
-            .map(|values| enum_expected_variants(prefix_ref, name, values, dsl_aliases))
-            .unwrap_or_default();
         let enumerated = values.map(|_| true).unwrap_or(false);
         if let ConcreteValueRef::CanonicalEnum(c) = value {
             if c.identity().same_type(identity) {
@@ -4023,20 +4024,19 @@ impl PatternAttributeType<Compiled> {
                 c.identity().to_string(),
             ));
         }
-        if let ConcreteValueRef::EnumIdentifier(raw) = value {
-            let enum_attr = CompiledAttributeType::enum_(
-                identity.clone(),
-                values.map(<[_]>::to_vec),
-                dsl_aliases.to_vec(),
-                validate.cloned(),
-                to_dsl.cloned(),
-            );
-            if EnumValueResolver::new(&enum_attr)
+        let enum_attr = CompiledAttributeType::enum_(
+            identity.clone(),
+            values.map(<[_]>::to_vec),
+            dsl_aliases.to_vec(),
+            validate.cloned(),
+            to_dsl.cloned(),
+        );
+        if let ConcreteValueRef::EnumIdentifier(raw) = value
+            && EnumValueResolver::new(&enum_attr)
                 .resolve_raw(&RawEnumIdentifier::parse(raw.as_str()))
                 .is_ok()
-            {
-                return Ok(());
-            }
+        {
+            return Ok(());
         }
         let resolved_value = Self::resolve_enum_input(identity, value);
         let validation_result = validate.map(|validate| validate(&resolved_value));
@@ -4052,7 +4052,7 @@ impl PatternAttributeType<Compiled> {
                 user_typed: s.into(),
                 attribute: None,
                 type_name: name.to_string(),
-                expected,
+                expected: EnumValueResolver::new(&enum_attr).expected_variants(),
                 extra_message: validation_result
                     .and_then(Result::err)
                     .map(validation_error_message),
@@ -4151,7 +4151,7 @@ impl PatternAttributeType<Compiled> {
                     value_kind: InvalidEnumValueKind::Identifier,
                     attribute: None,
                     type_name: Some(name.to_string()),
-                    expected,
+                    expected: EnumValueResolver::new(&enum_attr).expected_variants(),
                 })
             }
         } else {
@@ -7191,46 +7191,66 @@ pub(crate) fn enum_value_matches(input: &str, expected: &str) -> bool {
         || input.replace('_', "-").eq_ignore_ascii_case(expected)
 }
 
-fn enum_expected_variants(
-    namespace: Option<&str>,
-    type_name: &str,
-    values: &[String],
-    dsl_aliases: &[(String, String)],
-) -> Vec<ExpectedEnumVariant> {
-    let dsl_map = DslMap::new(dsl_aliases, None);
-    let mut expected = Vec::new();
-    let mut seen_values = HashSet::new();
-    let mut canonical_dsl_values = HashSet::new();
-
-    for value in values {
-        let dsl_value = dsl_map.dsl_for(value);
-        let owned = dsl_value.into_owned();
-        canonical_dsl_values.insert(owned.clone());
-        if !seen_values.contains(&owned) {
-            expected.push(ExpectedEnumVariant::from_namespaced(
-                namespace, type_name, &owned, false,
-            ));
-            seen_values.insert(owned);
-        }
-    }
-
-    for (_api, dsl_value) in dsl_aliases {
-        if !canonical_dsl_values.contains(dsl_value) && seen_values.insert(dsl_value.clone()) {
-            expected.push(ExpectedEnumVariant::from_namespaced(
-                namespace, type_name, dsl_value, true,
-            ));
-        }
-    }
-
-    expected
+enum EnumSuggestionStyle<'a> {
+    StringLiteral(Option<&'a ProviderValidation>),
+    InvalidValue(&'a DiagnosticValue),
+    InvalidVariant(&'a DiagnosticValue),
 }
 
-fn join_expected(expected: &[ExpectedEnumVariant]) -> String {
-    expected
+enum EnumSuggestionClause<'a> {
+    Candidates(String),
+    // Keep the validator separate so provider_text retains its typed cause.
+    Validator {
+        prefix: &'static str,
+        reason: &'a ProviderValidation,
+    },
+}
+
+impl fmt::Display for EnumSuggestionClause<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Candidates(clause) => f.write_str(clause),
+            Self::Validator { prefix, reason } => write!(f, "{prefix}{reason}"),
+        }
+    }
+}
+
+fn suggestion_clause<'a>(
+    expected: &[ExpectedEnumVariant],
+    style: EnumSuggestionStyle<'a>,
+) -> Option<EnumSuggestionClause<'a>> {
+    let (prefix, extra_message, value) = match style {
+        EnumSuggestionStyle::StringLiteral(extra_message) => (" Use one of: ", extra_message, None),
+        EnumSuggestionStyle::InvalidValue(value) => (": expected one of ", None, Some(value)),
+        EnumSuggestionStyle::InvalidVariant(value) => (", expected one of: ", None, Some(value)),
+    };
+    if expected.is_empty() {
+        // The Custom-namespaced reshape path uses the validator's message
+        // in place of a variants list, preserving its existing prefix.
+        return extra_message.map(|reason| EnumSuggestionClause::Validator { prefix, reason });
+    }
+    let joined = expected
         .iter()
         .map(ToString::to_string)
         .collect::<Vec<_>>()
-        .join(", ")
+        .join(", ");
+    let mut clause = format!("{prefix}{joined}");
+    let suggestion = value.and_then(DiagnosticValue::as_plain).and_then(|value| {
+        let input = value.rsplit('.').next().unwrap_or(value);
+        let names = expected
+            .iter()
+            .map(ExpectedEnumVariant::value)
+            .collect::<Vec<_>>();
+        let suggested = suggest_similar_name(input, &names, &[])?;
+        expected
+            .iter()
+            .find(|candidate| candidate.value() == suggested)
+            .map(ToString::to_string)
+    });
+    if let Some(suggestion) = suggestion {
+        clause.push_str(&format!("; did you mean '{suggestion}'?"));
+    }
+    Some(EnumSuggestionClause::Candidates(clause))
 }
 
 pub(crate) const SECRET_VALUE_MASK: &str = "(secret)";
@@ -7246,20 +7266,17 @@ fn format_string_literal_expected_enum(
         Some(a) => format!("'{}' ({})", a, type_name),
         None => type_name.to_string(),
     };
-    // When `expected` is empty (Custom-namespaced reshape path) the
-    // validator's own message stands in for the variants list, so the
-    // tail reads "Use one of: <validator message>" — byte-identical to
-    // the pre-#2220 string-vec rendering.
-    let tail = if expected.is_empty() {
-        extra_message.map(ToString::to_string).unwrap_or_default()
-    } else {
-        join_expected(expected)
-    };
     let user_typed = user_typed.render_string_literal();
-    format!(
-        "{} expects an enum identifier, got a string literal {}. Use one of: {}",
-        target, user_typed, tail
-    )
+    let mut message = format!(
+        "{} expects an enum identifier, got a string literal {}.",
+        target, user_typed
+    );
+    if let Some(clause) =
+        suggestion_clause(expected, EnumSuggestionStyle::StringLiteral(extra_message))
+    {
+        message.push_str(&clause.to_string());
+    }
+    message
 }
 
 /// Render the `InvalidEnumVariant` message with the richest available
@@ -7273,38 +7290,27 @@ fn format_invalid_enum(
     type_name: Option<&str>,
     expected: &[ExpectedEnumVariant],
 ) -> String {
-    let suggestion = value.as_plain().and_then(|value| {
-        let input = value.rsplit('.').next().unwrap_or(value);
-        let names = |is_alias| {
-            expected
-                .iter()
-                .filter(move |candidate| candidate.is_alias == is_alias)
-                .map(|candidate| candidate.value.0.as_str())
-                .collect::<Vec<_>>()
-        };
-        let suggested = suggest_similar_name(input, &names(false), &names(true))?;
-        expected
-            .iter()
-            .find(|candidate| candidate.value.0 == suggested)
-            .map(ToString::to_string)
-    });
-    let value = value.render_enum_value(value_kind);
-    let joined = join_expected(expected);
+    let rendered_value = value.render_enum_value(value_kind);
     let qualifier = match (attribute, type_name) {
-        (Some(a), Some(t)) => format!(" for '{}' ({})", a, t),
-        (Some(a), None) => format!(" for '{}'", a),
-        (None, Some(t)) => format!(" for {}", t),
-        (None, None) => String::new(),
+        (Some(a), Some(t)) => Some(format!(" for '{}' ({})", a, t)),
+        (Some(a), None) => Some(format!(" for '{}'", a)),
+        (None, Some(t)) => Some(format!(" for {}", t)),
+        (None, None) => None,
     };
-    let message = if qualifier.is_empty() {
-        format!("Invalid enum variant {value}, expected one of: {joined}")
-    } else {
-        format!("Invalid value {value}{qualifier}: expected one of {joined}")
+    let (mut message, style) = match qualifier {
+        None => (
+            format!("Invalid enum variant {rendered_value}"),
+            EnumSuggestionStyle::InvalidVariant(value),
+        ),
+        Some(qualifier) => (
+            format!("Invalid value {rendered_value}{qualifier}"),
+            EnumSuggestionStyle::InvalidValue(value),
+        ),
     };
-    match suggestion {
-        Some(suggestion) => format!("{message}; did you mean '{suggestion}'?"),
-        None => message,
+    if let Some(clause) = suggestion_clause(expected, style) {
+        message.push_str(&clause.to_string());
     }
+    message
 }
 
 fn format_invalid_value_intro(
@@ -7334,147 +7340,109 @@ fn format_pattern_mismatch(
     text.finish()
 }
 
-/// A DSL-spelled enum value that can be typed in a `.crn` file.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(transparent)]
-pub struct DslSpelling(String);
-
-impl DslSpelling {
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-impl fmt::Display for DslSpelling {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        DiagnosticText::new(&self.0).fmt(f)
-    }
-}
-
-impl PartialEq<str> for DslSpelling {
-    fn eq(&self, other: &str) -> bool {
-        self.0 == other
-    }
-}
-
-impl PartialEq<&str> for DslSpelling {
-    fn eq(&self, other: &&str) -> bool {
-        self.0 == *other
-    }
-}
-
-impl PartialEq<String> for DslSpelling {
-    fn eq(&self, other: &String) -> bool {
-        self.0 == *other
-    }
-}
-
-impl PartialEq<DslSpelling> for str {
-    fn eq(&self, other: &DslSpelling) -> bool {
-        self == other.0
-    }
-}
-
-impl PartialEq<DslSpelling> for &str {
-    fn eq(&self, other: &DslSpelling) -> bool {
-        *self == other.0
-    }
-}
-
-impl PartialEq<DslSpelling> for String {
-    fn eq(&self, other: &DslSpelling) -> bool {
-        *self == other.0
-    }
-}
+pub use crate::resource::DslSpelling;
 
 /// One candidate variant carried by `TypeError::InvalidEnumVariant` and
-/// `TypeError::StringLiteralExpectedEnum`. Splits a fully-qualified enum
-/// identifier into structured pieces so IDE / LSP code actions can
-/// synthesize a fix without re-parsing the rendered string. The `Display`
-/// impl re-renders the same form the user should type — fully-qualified
+/// `TypeError::StringLiteralExpectedEnum`. Retains the verified spelling's
+/// structured identity and exact DSL text for diagnostics and IDE edits.
+/// The `Display` impl renders the same form the user should type — fully-qualified
 /// (`awscc.sso.Assignment.TargetType.AWS_ACCOUNT`) when `provider` is set,
 /// bare (`fast`) otherwise. See #2220.
 ///
 /// Serializes via `serde` so the LSP can ferry the structured data
 /// through `Diagnostic.data` for `textDocument/codeAction` consumption
-/// (#2309).
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+/// (#2309). The LSP reads that payload into an unchecked wire type; checked
+/// suggestions cannot be deserialized or paired with a different identity.
+///
+/// An arbitrary identity and string cannot construct a suggestion.
+///
+/// ```compile_fail,E0308
+/// use carina_core::schema::{ExpectedEnumVariant, TypeIdentity};
+/// let identity = TypeIdentity::from_dotted("test.Mode");
+/// let text = format!("{identity}.fast");
+/// let _ = ExpectedEnumVariant::new(text);
+/// ```
+///
+/// A checked spelling cannot be paired with an arbitrary second identity.
+///
+/// ```compile_fail,E0599
+/// use carina_core::schema::{DslSpelling, ExpectedEnumVariant, TypeIdentity};
+/// fn rebind(spelling: DslSpelling, identity: &TypeIdentity) {
+///     let _ = ExpectedEnumVariant::from_identity(identity, spelling);
+/// }
+/// ```
+///
+/// JSON payloads cannot manufacture checked suggestions.
+///
+/// ```compile_fail,E0277
+/// use carina_core::schema::ExpectedEnumVariant;
+/// let _: ExpectedEnumVariant = serde_json::from_str(
+///     r#"{"text":"fast"}"#,
+/// ).unwrap();
+/// ```
+///
+/// Checked suggestions cannot be rewritten after construction.
+///
+/// ```compile_fail,E0616
+/// use carina_core::schema::{DslSpelling, ExpectedEnumVariant};
+/// fn rewrite(mut variant: ExpectedEnumVariant, spelling: DslSpelling) {
+///     variant.spelling = spelling;
+/// }
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExpectedEnumVariant {
-    /// Provider segment of the namespace (`"awscc"` for
-    /// `awscc.sso.Assignment.TargetType.AWS_ACCOUNT`). `None` for
-    /// non-namespaced enums whose variants are bare identifiers.
-    pub provider: Option<String>,
-    /// Service / resource segments between the provider and the enum
-    /// type name (`["sso", "Assignment"]` for the example above). Empty
-    /// for non-namespaced enums.
-    pub segments: Vec<String>,
-    /// Name of the enum type (`"TargetType"`).
-    pub type_name: String,
-    /// The variant value in the DSL spelling the user can type.
-    pub value: DslSpelling,
-    /// `true` when this entry came from a `to_dsl` alias rather than the
-    /// canonical provider-side variant. Code actions should prefer the
-    /// canonical form (`is_alias = false`) when offering a fix.
-    pub is_alias: bool,
+    spelling: DslSpelling,
 }
 
 impl ExpectedEnumVariant {
+    pub fn new(spelling: DslSpelling) -> Self {
+        Self { spelling }
+    }
+
+    /// Provider segment, or `None` for bare enum members.
+    pub fn provider(&self) -> Option<&str> {
+        self.spelling.identity().provider.as_deref()
+    }
+
+    /// Service and resource segments between the provider and enum type name.
+    pub fn segments(&self) -> &[String] {
+        &self.spelling.identity().segments
+    }
+
+    pub fn type_name(&self) -> &str {
+        &self.spelling.identity().kind
+    }
+
+    /// The member tail in DSL spelling.
+    pub fn value(&self) -> &str {
+        self.spelling.value()
+    }
+
     /// Original DSL text for edits and matching. Display is a diagnostic label.
     pub fn dsl_spelling(&self) -> String {
-        match &self.provider {
-            Some(provider) => std::iter::once(provider.as_str())
-                .chain(self.segments.iter().map(String::as_str))
-                .chain([self.type_name.as_str(), self.value.as_str()])
-                .collect::<Vec<_>>()
-                .join("."),
-            None => self.value.as_str().to_owned(),
-        }
+        self.spelling.as_str().to_owned()
     }
 
-    /// Build the accepted fully-qualified DSL spelling directly from the
-    /// structured enum identity. This avoids re-parsing a dotted display name
-    /// at the binding/enum disambiguation seam.
-    pub fn from_identity(
-        identity: &TypeIdentity,
-        value: impl Into<String>,
-        is_alias: bool,
-    ) -> Self {
-        Self {
-            provider: identity.provider.clone(),
-            segments: identity.segments.clone(),
-            type_name: identity.kind.clone(),
-            value: DslSpelling(value.into()),
-            is_alias,
-        }
+    /// Unchecked diagnostic text for renderer and payload tests only.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn from_namespaced_for_test(namespace: Option<&str>, type_name: &str, value: &str) -> Self {
+        Self::from_identity_for_test(&enum_identity(type_name, namespace), value)
     }
 
-    /// `namespace` head becomes `provider`; the rest become `segments`.
-    /// `None` produces a bare-form variant.
-    ///
-    /// Callers must pass a DSL-spelled value; the sole production
-    /// producer `enum_expected_variants` guarantees this via
-    /// `DslMap::dsl_for`.
-    pub fn from_namespaced(
-        namespace: Option<&str>,
-        type_name: &str,
-        value: &str,
-        is_alias: bool,
-    ) -> Self {
-        let (provider, segments) = match namespace {
-            Some(ns) => {
-                let mut parts = ns.split('.').map(String::from);
-                let head = parts.next();
-                (head, parts.collect())
-            }
-            None => (None, Vec::new()),
-        };
-        Self {
-            provider,
-            segments,
-            type_name: type_name.to_string(),
-            value: DslSpelling(value.to_string()),
-            is_alias,
-        }
+    /// Unchecked diagnostic text for renderer and payload tests only.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn from_identity_for_test(identity: &TypeIdentity, value: &str) -> Self {
+        Self::new(DslSpelling::new_for_test(identity.clone(), value))
+    }
+}
+
+impl serde::Serialize for ExpectedEnumVariant {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+
+        let mut variant = serializer.serialize_struct("ExpectedEnumVariant", 1)?;
+        variant.serialize_field("text", self.spelling.as_str())?;
+        variant.end()
     }
 }
 
@@ -8474,9 +8442,14 @@ impl TypeError {
                         expected,
                         None,
                     );
-                    if expected.is_empty() {
+                    if let Some(EnumSuggestionClause::Validator { prefix, reason }) =
+                        suggestion_clause(
+                            expected,
+                            EnumSuggestionStyle::StringLiteral(Some(reason)),
+                        )
+                    {
                         ValidationDiagnostic::Reason {
-                            prefix: message,
+                            prefix: format!("{message}{prefix}"),
                             reason,
                         }
                     } else {
@@ -10601,6 +10574,78 @@ impl std::fmt::Debug for ValidatedResourceSchema {
 }
 
 impl ValidatedResourceSchema {
+    /// Attach host-only closed-enum metadata to a native test fixture.
+    /// Protocol v30 cannot carry this combination, so ordinary provider-schema
+    /// admission still rejects it. This changes only the requested enum's
+    /// transform after all other declaration rules have been checked.
+    #[cfg(any(test, feature = "test-utils"))]
+    #[doc(hidden)]
+    pub fn with_closed_enum_transform_for_test(
+        mut self,
+        identity: &TypeIdentity,
+        transform: DslTransform,
+    ) -> Self {
+        fn install(
+            ty: &mut CompiledAttributeType,
+            identity: &TypeIdentity,
+            transform: &DslTransform,
+        ) -> usize {
+            match &mut ty.kind {
+                AttrTypeKind::Enum {
+                    identity: actual,
+                    values: Some(_),
+                    to_dsl,
+                    ..
+                } if actual == identity => {
+                    *to_dsl = Some(transform.clone());
+                    1
+                }
+                AttrTypeKind::List { element_type, .. } => {
+                    install(element_type, identity, transform)
+                }
+                AttrTypeKind::Map { key, value, .. } => {
+                    install(key, identity, transform) + install(value, identity, transform)
+                }
+                AttrTypeKind::Struct { fields, .. } => {
+                    let mut changed = 0;
+                    *fields = std::mem::take(fields)
+                        .into_iter()
+                        .map(|mut field| {
+                            changed += install(&mut field.field_type, identity, transform);
+                            field
+                        })
+                        .collect();
+                    changed
+                }
+                AttrTypeKind::Union(members) => {
+                    let mut raw = members.clone().into_raw_vec();
+                    let changed = raw
+                        .iter_mut()
+                        .map(|ty| install(ty, identity, transform))
+                        .sum();
+                    *members = UnionMemberTypes::new(raw);
+                    changed
+                }
+                _ => 0,
+            }
+        }
+        let schema = Arc::make_mut(&mut self.schema);
+        let mut changed = 0;
+        for attribute in schema.attributes.values_mut() {
+            changed += install(&mut attribute.attr_type, identity, &transform);
+        }
+        for definition in schema.defs.values_mut() {
+            changed += install(definition, identity, &transform);
+        }
+        assert!(
+            changed > 0,
+            "fixture must contain the requested closed enum"
+        );
+        self.input_rule_declarations =
+            Arc::new(crate::input_rules::InputRuleDeclarations::new(&self.schema));
+        self
+    }
+
     pub(crate) fn input_rule_declarations(&self) -> &crate::input_rules::InputRuleDeclarations {
         &self.input_rule_declarations
     }

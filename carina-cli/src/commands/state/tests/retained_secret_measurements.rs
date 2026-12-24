@@ -675,10 +675,12 @@ async fn assert_public_desired_commands(shape: PublicDesiredCase) {
             if step == "refresh" {
                 assert!(error.is_none(), "{case}: {error:?}; steps: {outcomes:?}");
             } else {
+                // No candidates: fully qualified enums under a provider with a digit
+                // cannot be written (carina-rs/carina#4861).
                 assert_eq!(
                     error.as_deref(),
                     Some(
-                        "round6.test.Resource.sink: 'computed' (Mode) expects an enum identifier, got a string literal 'public'. Use one of: round6.test.Resource.Mode.public"
+                        "round6.test.Resource.sink: 'computed' (Mode) expects an enum identifier, got a string literal 'public'."
                     ),
                     "the same invalid enum string is rejected on main"
                 );

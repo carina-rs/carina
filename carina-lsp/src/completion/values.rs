@@ -11,7 +11,9 @@ use carina_core::builtins;
 use carina_core::parser::{ResourceTypePath, TypeExpr, snake_to_pascal};
 use carina_core::paths::{CanonicalPath, ResolvedPath};
 use carina_core::provider_text::DiagnosticText;
-use carina_core::resource::{EnumValueResolver, LifecycleDirective, ResourceDirective};
+use carina_core::resource::{
+    EnumSpelling, EnumValueResolver, LifecycleDirective, RawEnumIdentifier, ResourceDirective,
+};
 use carina_core::schema::{
     AssignmentSink, CompiledAttributeType as AttributeType, EffectiveType, SchemaRegistry, Shape,
     TypeIdentity, TypeInSchema,
@@ -794,12 +796,41 @@ impl CompletionProvider {
 
             // First check if schema defines completions for this attribute
             if let Some(schema_completions) = attr_schema.completions() {
-                completions.extend(schema_completions.iter().map(|c| CompletionItem {
-                    label: c.value.clone(),
-                    kind: Some(CompletionItemKind::ENUM_MEMBER),
-                    detail: Some(c.description.to_string()),
-                    insert_text: Some(c.value.clone()),
-                    ..Default::default()
+                let attr_type = attr_schema.attr_type();
+                let owner_schema = schema.schema().as_schema();
+                let resolver = EnumValueResolver::with_defs(attr_type, owner_schema.defs());
+                let closed_identity = match owner_schema.shape_of(attr_type) {
+                    Shape::Enum {
+                        identity,
+                        values: Some(_),
+                        ..
+                    } => Some(identity),
+                    _ => None,
+                };
+                completions.extend(schema_completions.iter().filter_map(|c| {
+                    let value = if let Some(identity) = closed_identity {
+                        let prefix = format!("{identity}.");
+                        let api_text = c.value.strip_prefix(&prefix).unwrap_or(&c.value);
+                        let canonical = resolver
+                            .resolve_raw(&RawEnumIdentifier::parse(&c.value))
+                            .or_else(|_| resolver.resolve_state_text(api_text))
+                            .ok()?;
+                        let EnumSpelling::Writable(spelling) =
+                            resolver.spelling_for(canonical.api_value())
+                        else {
+                            return None;
+                        };
+                        spelling.as_str().to_owned()
+                    } else {
+                        c.value.clone()
+                    };
+                    Some(CompletionItem {
+                        label: value.clone(),
+                        kind: Some(CompletionItemKind::ENUM_MEMBER),
+                        detail: Some(c.description.to_string()),
+                        insert_text: Some(value),
+                        ..Default::default()
+                    })
                 }));
                 return completions;
             }
@@ -1001,16 +1032,11 @@ impl CompletionProvider {
                 ]
             }
             Shape::Enum {
-                identity,
-                values,
-                dsl_aliases,
-                ..
+                identity, values, ..
             } => {
-                // Derive the dotted prefix from the structured
-                // identity. Fall back to the surrounding resource
-                // type when the enum has no provider scope of its
-                // own — this matches the pre-#3222 `namespace`
-                // fallback rule for bare enums.
+                // Open enums retain the surrounding resource's namespace
+                // fallback for prefixes. Closed values use the exact identity
+                // whose full spelling is verified by the enum resolver.
                 let name = identity.kind.as_str();
                 let id_prefix = identity.dotted_prefix();
                 let effective_ns = id_prefix.as_deref().or(if !name.is_empty() {
@@ -1019,7 +1045,7 @@ impl CompletionProvider {
                     None
                 });
                 match values {
-                    Some(values) => self.enum_completions(name, values, effective_ns, dsl_aliases),
+                    Some(_) => self.enum_completions(attr_type),
                     None => effective_ns
                         .map(|ns| {
                             let prefix = format!("{ns}.{name}.");
@@ -2348,56 +2374,27 @@ impl CompletionProvider {
         completions
     }
 
-    pub(super) fn enum_completions(
-        &self,
-        type_name: &str,
-        values: &[String],
-        namespace: Option<&str>,
-        dsl_aliases: &[(String, String)],
-    ) -> Vec<CompletionItem> {
-        match namespace {
-            Some(ns) => {
-                // Offer the fully-qualified form
-                // `<namespace>.<TypeName>.<Variant>`. With `namespace`
-                // carrying the dotted `{provider}.{segments...}` prefix
-                // (e.g. `"aws.s3.Bucket"`) and `type_name` the enum's
-                // kind (e.g. `"VersioningStatus"`), this composes the
-                // unified `{provider}.{segments...}.{kind}.{value}`
-                // value form established by S2.5a/b. Cases with no
-                // segments (e.g. `aws.Region`) render as
-                // `aws.Region.<v>` — still the new form, since `segments`
-                // is allowed to be empty. The bare tail alone used to
-                // leak into sibling-attribute popups via the generic
-                // identifier pool; the qualified form is always valid
-                // and unambiguous.
-                values
-                    .iter()
-                    .map(|value| {
-                        let dsl_value = dsl_aliases
-                            .iter()
-                            .find_map(|(api, dsl)| (api == value).then(|| dsl.clone()))
-                            .unwrap_or_else(|| value.clone());
-                        let full = format!("{}.{}.{}", ns, type_name, dsl_value);
-                        CompletionItem {
-                            label: full.clone(),
-                            kind: Some(CompletionItemKind::ENUM_MEMBER),
-                            detail: Some(value.clone()),
-                            insert_text: Some(full),
-                            ..Default::default()
-                        }
-                    })
-                    .collect()
-            }
-            None => values
-                .iter()
-                .map(|value| CompletionItem {
-                    label: format!("'{}'", value),
+    pub(super) fn enum_completions(&self, attr_type: &AttributeType) -> Vec<CompletionItem> {
+        let Some((_, Some(values), ..)) = attr_type.enum_parts() else {
+            return Vec::new();
+        };
+        let resolver = EnumValueResolver::new(attr_type);
+        values
+            .iter()
+            .filter_map(|api_value| {
+                let EnumSpelling::Writable(spelling) = resolver.spelling_for(api_value) else {
+                    return None;
+                };
+                let full = spelling.as_str().to_owned();
+                Some(CompletionItem {
+                    label: full.clone(),
                     kind: Some(CompletionItemKind::ENUM_MEMBER),
-                    insert_text: Some(format!("'{}'", value)),
+                    detail: Some(api_value.clone()),
+                    insert_text: Some(full),
                     ..Default::default()
                 })
-                .collect(),
-        }
+            })
+            .collect()
     }
 }
 

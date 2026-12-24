@@ -80,17 +80,15 @@ fn bare_identifier_invalid_emits_payload_and_quick_fix() {
     let diag = first_enum_diagnostic(&diags);
 
     let payload = EnumDiagnosticData::from_diagnostic(diag).expect("payload present");
-    assert_eq!(payload.kind, EnumDiagnosticKind::BareInvalid);
-    // 1:1 `to_dsl` mappings collapse to canonical DSL-spelled entries.
-    let canonicals: Vec<_> = payload
-        .expected
-        .iter()
-        .filter(|e| !e.is_alias)
-        .map(|e| e.value.clone())
-        .collect();
+    assert_eq!(payload.kind(), EnumDiagnosticKind::BareInvalid);
+    // 1:1 `to_dsl` mappings retain only the accepted DSL spellings.
+    let spellings: Vec<_> = payload.expected().iter().map(ToString::to_string).collect();
     assert_eq!(
-        canonicals,
-        vec!["enabled".to_string(), "suspended".to_string()]
+        spellings,
+        vec![
+            "aws.s3.Bucket.VersioningStatus.enabled",
+            "aws.s3.Bucket.VersioningStatus.suspended",
+        ]
     );
 
     let actions = code_actions_for_diagnostic(&dummy_uri(), diag);
@@ -121,7 +119,7 @@ fn string_literal_emits_string_literal_kind_and_replaces_quotes() {
     let diags = analyze(&engine, &fixture, "main.crn");
     let diag = first_enum_diagnostic(&diags);
     let payload = EnumDiagnosticData::from_diagnostic(diag).expect("payload present");
-    assert_eq!(payload.kind, EnumDiagnosticKind::StringLiteral);
+    assert_eq!(payload.kind(), EnumDiagnosticKind::StringLiteral);
 
     // The diagnostic range must cover both quote characters so the
     // applied edit drops them when writing the bare identifier.
