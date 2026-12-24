@@ -17131,6 +17131,49 @@ fn dynamic_enum_lift_raw_string_requires_transform_and_structural_dsl_member() {
 }
 
 #[test]
+fn dynamic_enum_lift_service_underscore_matches_plain_service() {
+    use crate::test_support::lift_state_enum_leaves;
+
+    let lifted = ["securitycontrol", "security_control"].map(|service| {
+        let identity = TypeIdentity::new(
+            Some("sakura"),
+            [service, "EvaluationRule"],
+            "EvaluationRuleId",
+        );
+        let rule_id = AttributeType::enum_(
+            identity.clone(),
+            None,
+            vec![],
+            None,
+            Some(crate::schema::DslTransform::HyphenToUnderscore),
+        );
+        let schema = ResourceSchema::new(format!("{service}.EvaluationRule"))
+            .attribute(AttributeSchema::optional("rule_id", rule_id).build());
+        // A transformed member with a digit reaches the structural namespace check.
+        let mut attrs = HashMap::from([(
+            "rule_id".to_string(),
+            Value::Concrete(ConcreteValue::String("server-no-public-ip-1".into())),
+        )]);
+
+        lift_state_enum_leaves(&mut attrs, &schema);
+
+        let Value::Concrete(ConcreteValue::CanonicalEnum(value)) = &attrs["rule_id"] else {
+            panic!("{service}: expected a lifted enum, got {attrs:#?}");
+        };
+        assert_eq!(value.identity(), &identity);
+        assert_eq!(value.api_value(), "server-no-public-ip-1");
+        (
+            value
+                .identity()
+                .to_string()
+                .replace("security_control", "securitycontrol"),
+            value.api_value().to_string(),
+        )
+    });
+    assert_eq!(lifted[0], lifted[1]);
+}
+
+#[test]
 fn dsl_map_is_empty_means_no_aliases_and_no_transform() {
     let empty_aliases: Vec<(String, String)> = Vec::new();
     assert!(

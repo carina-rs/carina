@@ -34,6 +34,49 @@ fn diagnostics(service: &str, main: &str) -> Vec<Diagnostic> {
     engine.analyze(&create_document_at(main, path.clone()), Some(&path))
 }
 
+fn paired_diagnostics(value: impl Fn(&str) -> String, prefix: &str) -> [Vec<Diagnostic>; 2] {
+    let reports = ["securitycontrol", "security_control"].map(|service| {
+        let main = format!(
+            "{prefix}sakura.{service}.EvaluationRule {{\n  rule_id = {}\n}}\n",
+            value(service),
+        );
+        diagnostics(service, &main)
+    });
+    let normalized = |diagnostics: &[Diagnostic]| {
+        diagnostics
+            .iter()
+            .map(|diagnostic| {
+                (
+                    diagnostic
+                        .message
+                        .replace("security_control", "securitycontrol"),
+                    diagnostic.severity,
+                    diagnostic.code.clone(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(normalized(&reports[0]), normalized(&reports[1]));
+    reports
+}
+
+fn assert_namespace_error(diagnostics: &[Diagnostic]) {
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:#?}");
+    let diagnostic = &diagnostics[0];
+    assert!(
+        diagnostic.message.contains("expected format"),
+        "{diagnostic:#?}"
+    );
+    assert!(
+        !diagnostic.message.contains("Undefined resource"),
+        "{diagnostic:#?}"
+    );
+    assert!(
+        !diagnostic.message.contains("Undefined identifier"),
+        "{diagnostic:#?}"
+    );
+}
+
 #[test]
 fn enum_service_underscore_full_form_has_no_diagnostics() {
     for service in ["securitycontrol", "security_control"] {
@@ -42,6 +85,51 @@ fn enum_service_underscore_full_form_has_no_diagnostics() {
         );
         let diagnostics = diagnostics(service, &main);
         assert!(diagnostics.is_empty(), "{service}: {diagnostics:#?}");
+    }
+}
+
+#[test]
+fn enum_service_underscore_extra_segment_is_namespace_error() {
+    for diagnostics in paired_diagnostics(
+        |service| {
+            format!("sakura.{service}.EvaluationRule.EvaluationRuleId.server_no_public_ip.extra")
+        },
+        "",
+    ) {
+        assert_namespace_error(&diagnostics);
+    }
+}
+
+#[test]
+fn enum_service_underscore_type_name_underscore_is_namespace_error() {
+    for diagnostics in paired_diagnostics(
+        |service| format!("sakura.{service}.EvaluationRule.EvaluationRule_Id.server_no_public_ip"),
+        "",
+    ) {
+        assert_namespace_error(&diagnostics);
+    }
+}
+
+#[test]
+fn enum_service_underscore_binding_still_wins() {
+    for diagnostics in paired_diagnostics(
+        |service| format!("sakura.{service}.EvaluationRule.EvaluationRuleId.server_no_public_ip"),
+        "let sakura = 'x'\n",
+    ) {
+        assert!(
+            diagnostics.iter().any(|diagnostic| {
+                diagnostic.message.contains("cannot apply access")
+                    && diagnostic.message.contains("to string")
+                    && diagnostic.severity == Some(DiagnosticSeverity::ERROR)
+            }),
+            "expected a string access error: {diagnostics:#?}",
+        );
+        assert!(
+            diagnostics
+                .iter()
+                .all(|diagnostic| !diagnostic.message.contains("expected format")),
+            "{diagnostics:#?}",
+        );
     }
 }
 

@@ -528,7 +528,7 @@ Enum values use namespaced identifiers like `aws.s3.BucketVersioning.VersioningS
    intermediate segments accept digits and underscores, as in `s3` and
    `security_control`). Do not write a new
    `chars().all(..)` predicate elsewhere; if one is unavoidable, accept
-   `c.is_ascii_digit()` too.
+   digits and `_` too.
 
 2. **Treat `TypeIdentity` as the source of truth when one is available.**
    `NamespacedId::parse` in `carina-core/src/utils.rs` remains the
