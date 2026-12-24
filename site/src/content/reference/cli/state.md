@@ -46,7 +46,7 @@ aws.ec2.Vpc main_vpc
 aws.ec2.Subnet public_subnet
 ```
 
-Rows whose state is not a plain applied resource carry a marker: `(no current instance)`, `(missing provider identifier)`, `(create in flight since <time>)`, `(create outcome unknown since <time>; the create may have reached the cloud)`, or `(deposed <key> <identifier>)` for a pre-replacement instance pending delete.
+Rows whose state is not a plain applied resource carry a marker: `(no current instance)`, `(missing provider identifier)`, `(create in flight since <time>)`, `(create outcome unknown since <time>; the create may have reached the cloud or been recorded but never sent)`, or `(deposed <key> <identifier>)` for a pre-replacement instance pending delete.
 
 Prints "No resources in state." if the state is empty.
 

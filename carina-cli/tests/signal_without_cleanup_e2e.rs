@@ -151,9 +151,13 @@ fn unlocked_apply_keeps_cleanup_obligation_after_first_sigterm() {
             .is_some()
     );
     assert!(
-        state
-            .find_resource("mock", "test.resource", "z_blocked")
-            .is_none()
+        matches!(
+            state
+                .find_resource("mock", "test.resource", "z_blocked")
+                .map(|row| row.current()),
+            Some(carina_state::CurrentInstance::CreateOutcomeUnknown { .. })
+        ),
+        "the dispatched create abandoned during cleanup must retain its outcome-unknown record"
     );
     assert!(stderr.contains("Cancellation cleanup: state flushed."));
 }

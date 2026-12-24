@@ -808,7 +808,7 @@ fn create_in_flight_status(pending: &InFlightCreate) -> String {
 
 fn create_outcome_unknown_status(unknown: &UnknownCreateOutcome) -> String {
     format!(
-        "create outcome unknown since {}; the create may have reached the cloud",
+        "create outcome unknown since {}; the create may have reached the cloud or been recorded but never sent",
         unknown.started_at().as_str()
     )
 }
