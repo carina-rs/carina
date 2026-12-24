@@ -90,8 +90,9 @@ with tempfile.TemporaryDirectory(prefix="carina-published-release-") as temporar
         assert result.stdout == "", (case, result.stdout)
         assert result.stderr == (
             f"::error::Asset '{name}' is missing from the published release or has a different digest.\n"
-            '::error::The published release was left untouched. To retry a later job, use "Re-run failed jobs" '
-            'on the original attempt; tag a new version only if the published assets are wrong.\n'
+            '::error::The published release was left untouched. "Re-run all jobs" rebuilt the archives, '
+            'so re-running this workflow run again cannot succeed. If the published assets are complete, '
+            'only the Homebrew tap may need a manual update; otherwise tag a new version.\n'
         ), (case, result.stderr)
 
     empty = root / "empty"

@@ -52,7 +52,7 @@ for file in "${files[@]}"; do
     fi
 done
 if [[ $failed -ne 0 ]]; then
-    echo '::error::The published release was left untouched. To retry a later job, use "Re-run failed jobs" on the original attempt; tag a new version only if the published assets are wrong.' >&2
+    echo '::error::The published release was left untouched. "Re-run all jobs" rebuilt the archives, so re-running this workflow run again cannot succeed. If the published assets are complete, only the Homebrew tap may need a manual update; otherwise tag a new version.' >&2
     exit 1
 fi
 echo published=true
