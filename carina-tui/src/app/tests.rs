@@ -820,17 +820,17 @@ fn create_effect_attributes_preserve_dotted_string_values() {
 fn move_suppressed_when_update_exists_for_same_target() {
     let mut plan = Plan::new();
     // Move from old name to new name
-    plan.add(Effect::Move {
-        from: carina_core::resource::ResolvedResourceId::new(ResourceId::with_identity(
+    plan.add(Effect::Move(carina_core::effect::MoveEdge::for_test(
+        carina_core::resource::ResolvedResourceId::new(ResourceId::with_identity(
             "s3.Bucket",
             "old-name",
         )),
-        to: carina_core::resource::ResolvedResourceId::new(ResourceId::with_identity(
+        carina_core::resource::ResolvedResourceId::new(ResourceId::with_identity(
             "s3.Bucket",
             "new-name",
         )),
-        origin: None,
-    });
+        None,
+    )));
     // Update for the same target
     plan.add(Effect::Update {
         identifier: crate::fixture_applied_identifier("new-name-id"),
@@ -862,17 +862,17 @@ fn move_suppressed_when_update_exists_for_same_target() {
 #[test]
 fn pure_move_not_suppressed() {
     let mut plan = Plan::new();
-    plan.add(Effect::Move {
-        from: carina_core::resource::ResolvedResourceId::new(ResourceId::with_identity(
+    plan.add(Effect::Move(carina_core::effect::MoveEdge::for_test(
+        carina_core::resource::ResolvedResourceId::new(ResourceId::with_identity(
             "s3.Bucket",
             "old-name",
         )),
-        to: carina_core::resource::ResolvedResourceId::new(ResourceId::with_identity(
+        carina_core::resource::ResolvedResourceId::new(ResourceId::with_identity(
             "s3.Bucket",
             "new-name",
         )),
-        origin: None,
-    });
+        None,
+    )));
 
     let app = App::for_plan(&plan, &SchemaRegistry::new());
     // Pure move (no Update/Replace for same target) should be kept
@@ -906,11 +906,11 @@ fn deferred_child_takeover_plan() -> Plan {
             None,
         )
     };
-    plan.add(Effect::Move {
-        from: id("old"),
-        to: id("rs[0]"),
-        origin: None,
-    });
+    plan.add(Effect::Move(carina_core::effect::MoveEdge::for_test(
+        id("old"),
+        id("rs[0]"),
+        None,
+    )));
     plan.add(Effect::Import {
         id: id("rs[1]"),
         identifier: Value::Concrete(ConcreteValue::String("existing-id".into())),

@@ -238,11 +238,7 @@ impl App {
                     identifier: _,
                 }
                 | PlanAction::Remove { id: _ }
-                | PlanAction::Move {
-                    from: _,
-                    to: _,
-                    origin: _,
-                }
+                | PlanAction::Move(_)
                 | PlanAction::ReleaseListKeys {
                     id: _,
                     attribute: _,
@@ -269,12 +265,8 @@ impl App {
             effects
                 .indexed()
                 .filter_map(|(i, e)| {
-                    if let PlanAction::Move {
-                        to,
-                        from: _,
-                        origin: _,
-                    } = e
-                        && update_or_replace_targets.contains(to)
+                    if let PlanAction::Move(edge) = e
+                        && update_or_replace_targets.contains(edge.to())
                     {
                         return Some(i);
                     }
@@ -878,12 +870,8 @@ fn shorten_effect_labels<S, V: carina_core::resource::PlanValueKind>(
             node.resource_type = display_type.clone();
             node.name_part = name_part.clone();
             node.effect_label = format!("{} {}", display_type, name_part);
-        } else if let PlanAction::Move {
-            to,
-            from: _,
-            origin: _,
-        } = effect
-        {
+        } else if let PlanAction::Move(edge) = effect {
+            let to = edge.to();
             let display_type = to.display_type();
             let mut name_part = to.identity_str().to_string();
             if let Some(origin) = effect.loop_origin() {
@@ -1083,21 +1071,21 @@ fn effect_to_node<S: Clone, V: carina_core::resource::PlanValueKind>(
             depth: 0,
             parent: None,
         },
-        PlanAction::Move {
-            from,
-            to,
-            origin: _,
-        } => TreeNode {
-            effect_label: format!("{} -> {}", from.human(), to.human()),
-            resource_type: to.display_type(),
-            name_part: to.identity_str().to_string(),
-            symbol: effect.display_glyph().to_string(),
-            kind: EffectKind::Update,
-            detail_rows,
-            children: Vec::new(),
-            depth: 0,
-            parent: None,
-        },
+        PlanAction::Move(move_edge) => {
+            let from = move_edge.from();
+            let to = move_edge.to();
+            TreeNode {
+                effect_label: format!("{} -> {}", from.human(), to.human()),
+                resource_type: to.display_type(),
+                name_part: to.identity_str().to_string(),
+                symbol: effect.display_glyph().to_string(),
+                kind: EffectKind::Update,
+                detail_rows,
+                children: Vec::new(),
+                depth: 0,
+                parent: None,
+            }
+        }
         PlanAction::ReleaseListKeys {
             id,
             attribute: _,

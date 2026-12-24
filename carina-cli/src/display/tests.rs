@@ -1598,15 +1598,15 @@ fn format_effect_remove_separates_type_and_name_with_space() {
 
 #[test]
 fn format_effect_move_separates_type_and_name_with_space() {
-    let effect: Effect = Effect::Move {
-        from: carina_core::resource::ResolvedResourceId::new(ResourceId::with_provider_identity(
+    let effect: Effect = Effect::Move(carina_core::effect::MoveEdge::for_test(
+        carina_core::resource::ResolvedResourceId::new(ResourceId::with_provider_identity(
             "awscc", "ec2.Vpc", "vpc_a", None,
         )),
-        to: carina_core::resource::ResolvedResourceId::new(ResourceId::with_provider_identity(
+        carina_core::resource::ResolvedResourceId::new(ResourceId::with_provider_identity(
             "awscc", "ec2.Vpc", "vpc_b", None,
         )),
-        origin: None,
-    };
+        None,
+    ));
     assert_eq!(
         format_effect(&effect),
         "Move awscc.ec2.Vpc vpc_a -> awscc.ec2.Vpc vpc_b"
@@ -2543,11 +2543,11 @@ fn module_group_with_only_suppressed_move_does_not_emit_orphan_gutter() {
     updated.id = to_id.clone();
 
     let mut plan = Plan::new();
-    plan.add(Effect::Move {
-        from: carina_core::resource::ResolvedResourceId::new(from_id),
-        to: carina_core::resource::ResolvedResourceId::new(to_id.clone()),
-        origin: None,
-    });
+    plan.add(Effect::Move(carina_core::effect::MoveEdge::for_test(
+        carina_core::resource::ResolvedResourceId::new(from_id),
+        carina_core::resource::ResolvedResourceId::new(to_id.clone()),
+        None,
+    )));
     plan.add(Effect::Update {
         identifier: crate::fixture_applied_identifier("logs-id"),
         from: Box::new(
@@ -2644,11 +2644,11 @@ fn resource_with_only_suppressed_move_dependent_does_not_emit_orphan_gutter() {
 
     let mut plan = Plan::new();
     plan.add(Effect::Create(resolved(parent)));
-    plan.add(Effect::Move {
-        from: carina_core::resource::ResolvedResourceId::new(from_id),
-        to: carina_core::resource::ResolvedResourceId::new(to_id.clone()),
-        origin: None,
-    });
+    plan.add(Effect::Move(carina_core::effect::MoveEdge::for_test(
+        carina_core::resource::ResolvedResourceId::new(from_id),
+        carina_core::resource::ResolvedResourceId::new(to_id.clone()),
+        None,
+    )));
     plan.add(Effect::Update {
         identifier: crate::fixture_applied_identifier("child-id"),
         from: Box::new(

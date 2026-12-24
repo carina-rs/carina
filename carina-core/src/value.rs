@@ -2969,7 +2969,7 @@ pub(crate) fn unresolved_effect_contains_redacted_secret(
             crate::effect::DeferredChildOp::Import { identifier, .. } => {
                 contains_redacted_secret(identifier)
             }
-            crate::effect::DeferredChildOp::Move { .. } => false,
+            crate::effect::DeferredChildOp::Move(_) => false,
         })
     {
         return true;
@@ -3006,7 +3006,7 @@ pub(crate) fn unresolved_effect_contains_redacted_secret(
         }
         UnresolvedSavedEffect::Delete { .. }
         | UnresolvedSavedEffect::Remove { .. }
-        | UnresolvedSavedEffect::Move { .. } => false,
+        | UnresolvedSavedEffect::Move(_) => false,
     }
 }
 
@@ -3022,7 +3022,7 @@ pub(crate) fn effect_contains_redacted_secret<S, V: crate::resource::PlanValueKi
             crate::effect::DeferredChildOp::Import { identifier, .. } => {
                 contains_redacted_secret(identifier)
             }
-            crate::effect::DeferredChildOp::Move { .. } => false,
+            crate::effect::DeferredChildOp::Move(_) => false,
         })
     {
         return true;
@@ -3062,11 +3062,7 @@ pub(crate) fn effect_contains_redacted_secret<S, V: crate::resource::PlanValueKi
             identifier,
         } => contains_redacted_secret(identifier),
         Effect::Remove { id: _id } => false,
-        Effect::Move {
-            from: _from,
-            to: _to,
-            origin: _origin,
-        } => false,
+        Effect::Move(_) => false,
         Effect::ReleaseListKeys {
             id: _id,
             attribute: _attribute,
@@ -4286,7 +4282,7 @@ fn create_effect_ids<S, V: crate::resource::PlanValueKind>(
             | crate::effect::Effect::Delete { .. }
             | crate::effect::Effect::Import { .. }
             | crate::effect::Effect::Remove { .. }
-            | crate::effect::Effect::Move { .. }
+            | crate::effect::Effect::Move(_)
             | crate::effect::Effect::ReleaseListKeys { .. }
             | crate::effect::Effect::Wait { .. }
             | crate::effect::Effect::DeferredCreate(_)
@@ -4360,7 +4356,7 @@ pub(crate) fn redact_secrets_in_plan_with_desired_and_historical<D>(
                 | crate::effect::Effect::Delete { .. }
                 | crate::effect::Effect::Import { .. }
                 | crate::effect::Effect::Remove { .. }
-                | crate::effect::Effect::Move { .. }
+                | crate::effect::Effect::Move(_)
                 | crate::effect::Effect::ReleaseListKeys { .. }
                 | crate::effect::Effect::Wait { .. }
                 | crate::effect::Effect::DeferredCreate(_)
@@ -4697,7 +4693,7 @@ pub fn rehydrate_plan_historical_secrets_from_verified_states<
             | Effect::Delete { .. }
             | Effect::Import { .. }
             | Effect::Remove { .. }
-            | Effect::Move { .. }
+            | Effect::Move(_)
             | Effect::ReleaseListKeys { .. }
             | Effect::Wait { .. }
             | Effect::DeferredCreate(_) => Ok(effect.clone()),

@@ -567,12 +567,10 @@ async fn review2_4283_legacy_unbound_runtime_writeback_retires_old_address() {
         "_options[0]",
         child.provider_instance().map(str::to_owned),
     );
-    let moved: carina_core::effect::Effect = carina_core::effect::Effect::Move {
-        from: child.id(),
-        to: target,
-        origin: None,
-    };
-    child = child.moved(&moved.move_authority().unwrap());
+    let moved: carina_core::effect::Effect = carina_core::effect::Effect::Move(
+        carina_core::effect::MoveEdge::for_test(child.id(), target, None),
+    );
+    child = child.moved(&moved.move_authority().unwrap()).unwrap();
     child.binding = Some(carina_core::resource::absolute_binding_address_for_test(
         "_options[0]",
     ));

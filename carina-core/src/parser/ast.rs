@@ -4151,7 +4151,14 @@ pub struct MovedAddresses {
 
 impl MovedAddresses {
     /// Construct same-type source and destination addresses for a move.
-    pub fn new(
+    ///
+    /// Only core parsing may construct addresses from loose names:
+    ///
+    /// ```compile_fail,E0624
+    /// use carina_core::parser::MovedAddresses;
+    /// let _ = MovedAddresses::new("mock", "test.resource", "old", "new");
+    /// ```
+    pub(crate) fn new(
         provider: impl Into<String>,
         resource_type: impl Into<String>,
         from_name: impl Into<crate::resource::ResourceIdentity>,
@@ -4170,6 +4177,17 @@ impl MovedAddresses {
             ),
             to_span: None,
         }
+    }
+
+    #[cfg(any(test, feature = "test-utils"))]
+    #[doc(hidden)]
+    pub fn for_test(
+        provider: impl Into<String>,
+        resource_type: impl Into<String>,
+        from_name: impl Into<crate::resource::ResourceIdentity>,
+        to_name: impl Into<crate::resource::ResourceIdentity>,
+    ) -> Self {
+        Self::new(provider, resource_type, from_name, to_name)
     }
 
     pub(in crate::parser) fn with_to_span(mut self, to_span: SourceSpan) -> Self {

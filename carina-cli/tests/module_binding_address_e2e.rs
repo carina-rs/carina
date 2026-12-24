@@ -446,7 +446,7 @@ m { label = "consumer-a2" }
             | UnresolvedSavedEffect::Delete { .. }
             | UnresolvedSavedEffect::Import { .. }
             | UnresolvedSavedEffect::Remove { .. }
-            | UnresolvedSavedEffect::Move { .. }
+            | UnresolvedSavedEffect::Move(_)
             | UnresolvedSavedEffect::ReleaseListKeys { .. }
             | UnresolvedSavedEffect::Wait { .. }
             | UnresolvedSavedEffect::DeferredCreate { .. }
@@ -479,7 +479,7 @@ m { label = "consumer-a2" }
             | UnresolvedSavedEffect::Delete { .. }
             | UnresolvedSavedEffect::Import { .. }
             | UnresolvedSavedEffect::Remove { .. }
-            | UnresolvedSavedEffect::Move { .. }
+            | UnresolvedSavedEffect::Move(_)
             | UnresolvedSavedEffect::ReleaseListKeys { .. }
             | UnresolvedSavedEffect::Wait { .. }
             | UnresolvedSavedEffect::DeferredCreate { .. }

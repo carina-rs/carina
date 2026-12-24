@@ -105,11 +105,7 @@ impl<S: Clone, P: PlanValueKind> EffectWithSource<S, P> {
                 blocked_by_updates: blocked_by_updates.clone(),
             },
             Effect::Remove { id } => Effect::Remove { id: id.clone() },
-            Effect::Move { from, to, origin } => Effect::Move {
-                from: from.clone(),
-                to: to.clone(),
-                origin: origin.clone(),
-            },
+            Effect::Move(edge) => Effect::Move(edge.clone()),
             Effect::ReleaseListKeys {
                 id,
                 attribute,

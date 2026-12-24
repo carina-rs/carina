@@ -479,14 +479,10 @@ mock.test.short_budget {
         assert_success("WASM resume plan", &output);
         assert_resume_count(&plan, 2);
         assert!(
-            plan.plan.effects().iter().any(|effect| matches!(
-                effect,
-                Effect::Move {
-                    from: _from,
-                    to: _to,
-                    ..
-                }
-            )),
+            plan.plan
+                .effects()
+                .iter()
+                .any(|effect| matches!(effect, Effect::Move(_))),
             "WASM plan must retain the in-flight move"
         );
         assert!(
@@ -551,14 +547,10 @@ let new = mock.test.resource {
     assert_success("moved resume plan", &plan_output);
     assert_resume_only(&plan);
     assert!(
-        plan.plan.effects().iter().any(|effect| matches!(
-            effect,
-            Effect::Move {
-                from: _from,
-                to: _to,
-                ..
-            }
-        )),
+        plan.plan
+            .effects()
+            .iter()
+            .any(|effect| matches!(effect, Effect::Move(_))),
         "moved in-flight plan must retain its explicit state move"
     );
 
@@ -868,9 +860,13 @@ let new = mock.test.resource {
     assert_failed("moved provider-routing plan", &output);
     let rendered = combined_output(&output);
     assert!(
-        rendered.contains("saved create continuation belongs to provider route")
-            && rendered.contains("east"),
-        "plan must report ResumeCreateRoutingMismatch for the issuing route:\n{rendered}"
+        rendered.contains("cannot move a resource between provider instances")
+            && rendered.contains("mock.test.resource.old")
+            && rendered.contains("mock.test.resource.new")
+            && rendered.contains("east")
+            && rendered.contains("west")
+            && rendered.contains("`removed` plus `import`"),
+        "plan must reject the moved block before planning a resume:\n{rendered}"
     );
     assert!(
         !rendered.contains("resume create"),

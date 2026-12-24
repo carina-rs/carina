@@ -4284,9 +4284,9 @@ impl AnonymousReconciliationStateView {
     fn new(
         ctx: &WiringContext,
         state_file: &StateFile,
-        moved_pairs: &[(ResolvedResourceId, ResolvedResourceId)],
+        moved_pairs: &ResolvedMovePairs,
         declarations: AnonymousIdentityDeclarations<'_>,
-    ) -> Self {
+    ) -> Result<Self, AppError> {
         let mut by_type = HashMap::<_, Vec<_>>::new();
         let mut existence_only_by_type = HashMap::<_, HashSet<_>>::new();
         let mut origins_by_projected_name = HashMap::<_, HashMap<String, Vec<ResourceId>>>::new();
@@ -4296,13 +4296,11 @@ impl AnonymousReconciliationStateView {
             .iter()
             .map(|source| &source.id)
             .collect::<HashSet<_>>();
-        let moved_targets = moved_pairs
-            .iter()
-            .map(|(from, to)| (from.as_inner().clone(), to.clone()))
-            .collect::<HashMap<_, _>>();
         for state_resource in state_file.resources() {
-            let state_row_id = state_resource.id();
-            let projected_target = moved_targets.get(state_row_id.as_inner());
+            let state_row = state_file
+                .loaded_row_id(state_resource.id().as_inner())?
+                .expect("the iterated state row is present");
+            let state_row_id = state_row.id();
             // Match the legacy-row distinction used by state cleanup: an
             // identifier-bearing or in-flight row remains managed even if a
             // read declaration now occupies its address.
@@ -4321,9 +4319,7 @@ impl AnonymousReconciliationStateView {
                     }
                 }
             };
-            let projected_id = projected_target
-                .cloned()
-                .unwrap_or_else(|| state_row_id.clone());
+            let projected_id = moved_pairs.projected_id(state_row);
             let has_persisted_attributes = state_resource.persisted_attributes().is_some();
             let attribute_values = state_resource
                 .persisted_attributes()
@@ -4339,17 +4335,14 @@ impl AnonymousReconciliationStateView {
                 carina_core::schema::SchemaKind::Resource,
             ) {
                 AnonymousIdStateInfo::try_from_state_row(
-                    state_row_id.clone(),
-                    projected_target.cloned(),
+                    state_row,
+                    moved_pairs,
                     schema.schema(),
                     &attribute_values,
                     &state_resource.name_overrides,
                 )
             } else {
-                AnonymousIdStateInfo::try_without_comparable_attributes(
-                    state_row_id.clone(),
-                    projected_target.cloned(),
-                )
+                AnonymousIdStateInfo::try_without_comparable_attributes(state_row, moved_pairs)
             };
             let projected_name = projected_id.identity_str().to_string();
             if let Some(state_info) = state_info {
@@ -4368,11 +4361,11 @@ impl AnonymousReconciliationStateView {
 
                 by_type.entry(type_key).or_default().push(state_info);
             }
-            let effective_binding = if let Some(projected_target) = projected_target {
+            let effective_binding = if projected_id != state_row_id {
                 declarations
                     .managed
                     .iter()
-                    .find(|resource| &resource.id == projected_target.as_inner())
+                    .find(|resource| &resource.id == projected_id.as_inner())
                     .and_then(|resource| resource.binding.clone())
             } else {
                 state_resource.binding.clone()
@@ -4392,12 +4385,23 @@ impl AnonymousReconciliationStateView {
             }
         }
 
-        Self {
+        Ok(Self {
             by_type,
             existence_only_by_type,
             origins_by_projected_name,
             by_binding,
-        }
+        })
+    }
+
+    #[cfg(test)]
+    fn for_test(
+        ctx: &WiringContext,
+        state_file: &StateFile,
+        moved_pairs: &ResolvedMovePairs,
+        declarations: AnonymousIdentityDeclarations<'_>,
+    ) -> Self {
+        let loaded = carina_state::load_state(&serde_json::to_string(state_file).unwrap()).unwrap();
+        Self::new(ctx, &loaded, moved_pairs, declarations).expect("fixture rows were decoded")
     }
 
     fn entries_by_type(
@@ -4541,14 +4545,14 @@ fn detect_anonymous_to_named_moves_to_fixed_point(
     declarations: AnonymousIdentityDeclarations<'_>,
     providers: &[ExpandedProviderConfig],
     state_file: &StateFile,
-    initial_moved_pairs: &[(ResolvedResourceId, ResolvedResourceId)],
+    initial_moved_pairs: &ResolvedMovePairs,
     claims: &StateBlockClaims,
 ) -> Result<Vec<ResolvedMove>, AppError> {
     let resources = declarations.managed;
     let mut contested_resources = HashSet::new();
 
     'recompute: loop {
-        let mut projected_pairs = initial_moved_pairs.to_vec();
+        let mut projected_pairs = initial_moved_pairs.clone();
         let mut detected = Vec::new();
         let mut unsatisfied = resources
             .iter()
@@ -4563,7 +4567,7 @@ fn detect_anonymous_to_named_moves_to_fixed_point(
                 state_file,
                 &projected_pairs,
                 declarations,
-            );
+            )?;
             let claimed_origins = identifier::AnonymousToNamedClaimedOrigins::from_moves(&detected);
             let detection = detect_anonymous_to_named_moves_with_ctx(
                 ctx,
@@ -4599,11 +4603,7 @@ fn detect_anonymous_to_named_moves_to_fixed_point(
                 .map(|resolved_move| resolved_move.to().as_inner())
                 .collect::<HashSet<_>>();
             unsatisfied.retain(|resource_id| !satisfied.contains(resource_id));
-            projected_pairs.extend(
-                pass.iter().map(|resolved_move| {
-                    (resolved_move.from().clone(), resolved_move.to().clone())
-                }),
-            );
+            projected_pairs = with_detected_moves(&projected_pairs, &pass)?;
             detected.extend(pass);
         }
 
@@ -4647,7 +4647,7 @@ pub(crate) fn reconcile_late_anonymous_identities<'d>(
                 managed: inputs.resources.resources(),
                 data_sources: inputs.data_sources,
             },
-        );
+        )?;
         moves = detect_legacy_loop_moves_with_ctx(
             ctx,
             inputs.comparison_provider,
@@ -4656,12 +4656,7 @@ pub(crate) fn reconcile_late_anonymous_identities<'d>(
             inputs.state_block_claims,
             &[],
         )?;
-        let mut projected_pairs = inputs.addressed.moved_pairs.as_slice().to_vec();
-        projected_pairs.extend(
-            moves
-                .iter()
-                .map(|migration| (migration.from().clone(), migration.to().clone())),
-        );
+        let projected_pairs = with_detected_moves(&inputs.addressed.moved_pairs, &moves)?;
         let state_view = AnonymousReconciliationStateView::new(
             ctx,
             state_file,
@@ -4670,7 +4665,7 @@ pub(crate) fn reconcile_late_anonymous_identities<'d>(
                 managed: inputs.resources.resources(),
                 data_sources: inputs.data_sources,
             },
-        );
+        )?;
         moves.extend(reconcile_anonymous_identifiers_with_ctx(
             ctx,
             inputs.comparison_provider,
@@ -4679,12 +4674,7 @@ pub(crate) fn reconcile_late_anonymous_identities<'d>(
             &state_view,
             inputs.state_block_claims,
         )?);
-        let mut projected_pairs = inputs.addressed.moved_pairs.as_slice().to_vec();
-        projected_pairs.extend(
-            moves
-                .iter()
-                .map(|resolved_move| (resolved_move.from().clone(), resolved_move.to().clone())),
-        );
+        let projected_pairs = with_detected_moves(&inputs.addressed.moved_pairs, &moves)?;
         moves.extend(detect_anonymous_to_named_moves_to_fixed_point(
             ctx,
             inputs.comparison_provider,
@@ -6265,6 +6255,18 @@ fn updated_move_pairs(
     Ok(updated)
 }
 
+fn with_detected_moves(
+    initial: &ResolvedMovePairs,
+    moves: &[ResolvedMove],
+) -> Result<ResolvedMovePairs, AppError> {
+    let mut projected = initial.clone();
+    for resolved_move in moves {
+        projected =
+            updated_move_pairs(&projected, resolved_move, MoveOverlapPolicy::ComposeForward)?;
+    }
+    Ok(projected)
+}
+
 fn apply_detected_resource_moves(
     addressed: &mut AddressedState,
     moves: Vec<ResolvedMove>,
@@ -6574,15 +6576,17 @@ impl<'state> DeferredForExpansionPrelude<'state> {
         claims: &StateBlockClaims,
     ) -> Result<DetectedDeferredForExpansionPrelude<'state>, AppError> {
         let moves = if let Some(state_file) = self.state_file.as_ref() {
+            let initial_pairs =
+                ResolvedMovePairs::from_addressed_moves(AddressedMoves::preserve_addresses(&[]));
             let state_view = AnonymousReconciliationStateView::new(
                 ctx,
                 state_file,
-                &[],
+                &initial_pairs,
                 AnonymousIdentityDeclarations {
                     managed: &self.sorted_resources,
                     data_sources,
                 },
-            );
+            )?;
             let mut moves = detect_legacy_loop_moves_with_ctx(
                 ctx,
                 comparison_provider,
@@ -6591,10 +6595,7 @@ impl<'state> DeferredForExpansionPrelude<'state> {
                 claims,
                 &[],
             )?;
-            let projected_pairs = moves
-                .iter()
-                .map(|resolved_move| (resolved_move.from().clone(), resolved_move.to().clone()))
-                .collect::<Vec<_>>();
+            let projected_pairs = with_detected_moves(&initial_pairs, &moves)?;
             let state_view = AnonymousReconciliationStateView::new(
                 ctx,
                 state_file,
@@ -6603,7 +6604,7 @@ impl<'state> DeferredForExpansionPrelude<'state> {
                     managed: &self.sorted_resources,
                     data_sources,
                 },
-            );
+            )?;
             moves.extend(reconcile_anonymous_identifiers_with_ctx(
                 ctx,
                 comparison_provider,
@@ -6612,10 +6613,7 @@ impl<'state> DeferredForExpansionPrelude<'state> {
                 &state_view,
                 claims,
             )?);
-            let projected_pairs = moves
-                .iter()
-                .map(|resolved_move| (resolved_move.from().clone(), resolved_move.to().clone()))
-                .collect::<Vec<_>>();
+            let projected_pairs = with_detected_moves(&initial_pairs, &moves)?;
             moves.extend(detect_anonymous_to_named_moves_to_fixed_point(
                 ctx,
                 comparison_provider,
@@ -8482,11 +8480,11 @@ pub(crate) fn expand_same_config_deferred_for<E: Clone>(
     // commutative: hash order in the Plan effects Vec is harmless; only ResolvedMovePairs::from_saved_plan consumes it, pairing moves by key
     for target in moved_targets {
         let target = ResolvedResourceId::new(target.clone());
-        move_plan.add(Effect::Move {
-            from: target.clone(),
-            to: target,
-            origin: None,
-        });
+        move_plan.add(Effect::Move(carina_core::effect::MoveEdge::for_test(
+            target.clone(),
+            target,
+            None,
+        )));
     }
     let moved_pairs = ResolvedMovePairs::from_saved_plan(move_plan.move_effects());
     let prepared = PreparedAddressPreservingDeferredForExpansion(DeferredForExpansionInputs {
@@ -9264,23 +9262,29 @@ fn resolved_state_row_id(
 /// Keeping destination membership with the validated move lets the mutating
 /// plan path transfer state while read-only consumers reuse the
 /// exact same address resolution without fabricating a move pair themselves.
-fn resolve_explicit_moved_blocks(
+fn resolve_explicit_moved_blocks<'a>(
     state_blocks: &[StateBlock],
     state_file: &Option<StateFile>,
-    mut desired_id: impl FnMut(&StateBlockAddress) -> Option<ResolvedResourceId>,
+    desired_ids: impl IntoIterator<Item = &'a ResourceId>,
     warn_missing: &mut dyn FnMut(String),
 ) -> Result<AddressedMoves, AppError> {
-    AddressedMoves::resolve(state_blocks, |addresses| {
+    let desired_ids = desired_ids
+        .into_iter()
+        .cloned()
+        .filter_map(ResolvedResourceId::try_new)
+        .collect::<Vec<_>>();
+    AddressedMoves::resolve(state_blocks, &desired_ids, |addresses| {
         let from = addresses.from();
         let to = addresses.to();
-        // `from`/`to` syntax has no provider-instance slot. Recover source
-        // routing from state and destination routing from the finalized
-        // desired resource set before minting the typed move.
-        let resolved_from = state_file.as_ref().and_then(|state| {
-            state
-                .find_resource_by_state_block_address(&from)
-                .map(|row| row.id())
-        });
+        let resolved_from = state_file
+            .as_ref()
+            .and_then(|state| {
+                state
+                    .find_resource_by_state_block_address(&from)
+                    .map(|row| state.loaded_row_id(row.id().as_inner()))
+            })
+            .transpose()?
+            .flatten();
         let Some(resolved_from) = resolved_from else {
             let to_exists = state_file
                 .as_ref()
@@ -9297,10 +9301,7 @@ fn resolve_explicit_moved_blocks(
             }
             return Ok(None);
         };
-        let desired_to = desired_id(&to);
-        let target_is_desired = desired_to.is_some();
-        let resolved_to = desired_to.unwrap_or_else(|| to.to_unrouted_resource_id());
-        Ok(Some((resolved_from, resolved_to, target_is_desired)))
+        Ok(Some(resolved_from))
     })
 }
 
@@ -9318,7 +9319,7 @@ pub(crate) fn resolve_moved_pairs<E>(
     let explicit = resolve_explicit_moved_blocks(
         &parsed.state_blocks,
         state_file,
-        |to| find_desired_id(to, resources.iter().map(|resource| &resource.id)),
+        resources.iter().map(|resource| &resource.id),
         &mut suppress_warning,
     )?;
     let mut moved_pairs = ResolvedMovePairs::from_addressed_moves(explicit);
@@ -9333,7 +9334,7 @@ pub(crate) fn resolve_moved_pairs<E>(
         state_file: state_file.as_ref(),
         state_block_claims: &state_block_claims,
         providers: &parsed.providers,
-        initial_moved_pairs: moved_pairs.as_slice(),
+        initial_moved_pairs: &moved_pairs,
     })?;
     for resolved_move in automatic {
         moved_pairs = updated_move_pairs(
@@ -9369,13 +9370,16 @@ fn materialize_moved_states(
     state_blocks: &[StateBlock],
     state_file: &Option<StateFile>,
 ) -> Result<ResolvedMovePairs, AppError> {
+    let state_file = state_file
+        .as_ref()
+        .map(|state| carina_state::load_state(&serde_json::to_string(state).unwrap()).unwrap());
     materialize_moved_states_with_warning_sink(
         managed_current,
         orphans,
         prev_explicit,
         saved_attrs,
         state_blocks,
-        state_file,
+        &state_file,
         &mut |warning| eprintln!("{}", warning.yellow(color_mode)),
     )
 }
@@ -9392,7 +9396,7 @@ fn materialize_moved_states_with_warning_sink(
     let resolved_moves = resolve_explicit_moved_blocks(
         state_blocks,
         state_file,
-        |to| find_desired_id(to, managed_current.keys()),
+        managed_current.keys(),
         warn_missing,
     )?;
 
@@ -9412,7 +9416,7 @@ fn materialize_moved_states_with_warning_sink(
                 &authority,
                 state_file.as_ref(),
             )?
-        } else if orphans.rekey(&authority) || rekey_current_for_move(managed_current, &authority)?
+        } else if orphans.rekey(&authority)? || rekey_current_for_move(managed_current, &authority)?
         {
             MoveTransferOutcome::Transferred
         } else {
@@ -9448,7 +9452,7 @@ fn promote_orphan_or_move_current_state(
     authority: &MoveAuthority<'_>,
     state_file: Option<&StateFile>,
 ) -> Result<MoveTransferOutcome, carina_core::differ::CurrentMoveRoutingMismatch> {
-    if let Some(current) = orphans.take_rebound(authority) {
+    if let Some(current) = orphans.take_rebound(authority)? {
         managed_current.insert(authority.to().clone(), current);
         Ok(MoveTransferOutcome::Transferred)
     } else if rekey_current_for_move(managed_current, authority)? {
@@ -9628,23 +9632,6 @@ pub fn validate_plan_time_state_block_collisions(
     Ok(())
 }
 
-/// Look up `to`'s full id (with any routed `provider_instance`) in
-/// `desired` by matching a [`StateBlockAddress`] against the routed
-/// `ResourceId` keys. `StateBlockAddress` is routing-agnostic by
-/// construction, so this is the only place the routing for the
-/// destination of a `moved { ... }` block can be derived. Returns
-/// `None` when no matching key exists, so callers can chain across
-/// multiple maps with `.or_else(...)` (carina#3324).
-fn find_desired_id<'a>(
-    to: &StateBlockAddress,
-    mut desired: impl Iterator<Item = &'a ResourceId>,
-) -> Option<ResolvedResourceId> {
-    desired
-        .find(|resource_id| to.matches_resource_id(resource_id))
-        .cloned()
-        .and_then(ResolvedResourceId::try_new)
-}
-
 fn outcome_unknown_import_replacements(
     state_blocks: &[StateBlock],
     state_file: &Option<StateFile>,
@@ -9741,7 +9728,7 @@ pub fn add_state_block_effects<D>(
     plan: &mut impl carina_core::planning_state::StatePlanEdits,
     state_blocks: &[StateBlock],
     state_file: &Option<StateFile>,
-    moved_pairs: &[(ResolvedResourceId, ResolvedResourceId)],
+    moved_pairs: &ResolvedMovePairs,
     desired_resources: &[Resource<
         ModuleSource,
         carina_core::resource::NoPlaceholder,
@@ -9858,19 +9845,17 @@ pub fn add_state_block_effects<D>(
     // "(moved from: ...)" annotation already conveys the information.
     // Also suppress orphan Delete for `to` when there is no desired resource
     // for the target (the moved state entry would otherwise appear as an orphan).
-    for (from, to) in moved_pairs {
-        if !desired_ids.contains(to.as_inner()) {
-            suppress_delete.insert(to.as_inner().clone());
+    for effect in moved_pairs.effects_with_origin(|to| {
+        desired_resources
+            .iter()
+            .find(|resource| resource.id == *to.as_inner())
+            .and_then(|resource| resource.loop_provenance.display_origin())
+            .cloned()
+    }) {
+        if !desired_ids.contains(effect.resource_id()) {
+            suppress_delete.insert(effect.resource_id().clone());
         }
-        new_effects.push(Effect::Move {
-            from: from.clone(),
-            to: to.clone(),
-            origin: desired_resources
-                .iter()
-                .find(|resource| resource.id == *to.as_inner())
-                .and_then(|resource| resource.loop_provenance.display_origin())
-                .cloned(),
-        });
+        new_effects.push(effect);
     }
 
     // Remove Delete effects for resources covered by removed blocks,
@@ -11385,7 +11370,7 @@ struct LateAnonymousMoveDetectionInputs<'a> {
     state_file: Option<&'a StateFile>,
     state_block_claims: &'a StateBlockClaims,
     providers: &'a [ExpandedProviderConfig],
-    initial_moved_pairs: &'a [(ResolvedResourceId, ResolvedResourceId)],
+    initial_moved_pairs: &'a ResolvedMovePairs,
 }
 
 fn detect_late_anonymous_moves(
@@ -11402,7 +11387,7 @@ fn detect_late_anonymous_moves(
             managed: inputs.resources,
             data_sources: inputs.data_sources,
         },
-    );
+    )?;
     let mut moves = detect_legacy_loop_moves_with_ctx(
         inputs.ctx,
         inputs.comparison,
@@ -11411,12 +11396,7 @@ fn detect_late_anonymous_moves(
         inputs.state_block_claims,
         &[],
     )?;
-    let mut projected_pairs = inputs.initial_moved_pairs.to_vec();
-    projected_pairs.extend(
-        moves
-            .iter()
-            .map(|migration| (migration.from().clone(), migration.to().clone())),
-    );
+    let projected_pairs = with_detected_moves(inputs.initial_moved_pairs, &moves)?;
     let state_view = AnonymousReconciliationStateView::new(
         inputs.ctx,
         state_file,
@@ -11425,7 +11405,7 @@ fn detect_late_anonymous_moves(
             managed: inputs.resources,
             data_sources: inputs.data_sources,
         },
-    );
+    )?;
     moves.extend(reconcile_anonymous_identifiers_with_ctx(
         inputs.ctx,
         inputs.comparison,
@@ -11434,12 +11414,7 @@ fn detect_late_anonymous_moves(
         &state_view,
         inputs.state_block_claims,
     )?);
-    projected_pairs = inputs.initial_moved_pairs.to_vec();
-    projected_pairs.extend(
-        moves
-            .iter()
-            .map(|resolved_move| (resolved_move.from().clone(), resolved_move.to().clone())),
-    );
+    let projected_pairs = with_detected_moves(inputs.initial_moved_pairs, &moves)?;
     moves.extend(detect_anonymous_to_named_moves_to_fixed_point(
         inputs.ctx,
         inputs.comparison,

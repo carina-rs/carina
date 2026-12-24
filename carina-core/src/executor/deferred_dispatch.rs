@@ -138,8 +138,7 @@ pub(super) enum DeferredChildAction<S> {
     Create(crate::resource::ResolvedResource<S>),
     Move {
         resource: Box<crate::resource::ResolvedResource<S>>,
-        from: crate::resource::ResolvedResourceId,
-        origin: Option<crate::resource::LoopElementOrigin>,
+        edge: crate::effect::MoveEdge,
     },
     Import {
         resource: crate::resource::ResolvedResource<S>,
@@ -158,15 +157,7 @@ impl<S: Clone> DeferredChildAction<S> {
     pub(super) fn effect(&self) -> Effect<S> {
         match self {
             Self::Create(resource) => Effect::Create(resource.clone()),
-            Self::Move {
-                resource,
-                from,
-                origin,
-            } => Effect::Move {
-                from: from.clone(),
-                to: resource.resolved_id(),
-                origin: origin.clone(),
-            },
+            Self::Move { edge, .. } => Effect::Move(edge.clone()),
             Self::Import {
                 resource,
                 identifier,
@@ -193,7 +184,8 @@ pub(super) async fn execute_deferred_takeover<S: Clone>(
 
     match action {
         DeferredChildAction::Create(_) => unreachable!("only takeovers execute at the gate"),
-        DeferredChildAction::Move { resource, from, .. } => {
+        DeferredChildAction::Move { resource, edge } => {
+            let from = edge.from();
             // Live and saved-plan planning project moved rows to their target.
             // Core callers can also supply the unprojected source row.
             let Some(crate::resource::Current::Present(present)) = current
@@ -265,7 +257,7 @@ pub(super) fn pair_deferred_children<S: Clone>(
         .map(|(index, operation)| (operation.target(), index))
         .collect::<std::collections::HashMap<_, _>>();
     let operation_kind = |operation: &DeferredChildOp| match operation {
-        DeferredChildOp::Move { .. } => DeferredChildOperation::Move,
+        DeferredChildOp::Move(_) => DeferredChildOperation::Move,
         DeferredChildOp::Import { .. } => DeferredChildOperation::Import,
     };
     let mut failures = Vec::new();
@@ -287,10 +279,9 @@ pub(super) fn pair_deferred_children<S: Clone>(
                 return DeferredChildAction::Create(resource);
             };
             match pending[index].take().expect("one operation per child") {
-                DeferredChildOp::Move { from, origin, .. } => DeferredChildAction::Move {
+                DeferredChildOp::Move(edge) => DeferredChildAction::Move {
                     resource: Box::new(resource),
-                    from: from.clone(),
-                    origin: origin.as_deref().cloned(),
+                    edge: edge.clone(),
                 },
                 DeferredChildOp::Import { identifier, .. } => DeferredChildAction::Import {
                     resource,

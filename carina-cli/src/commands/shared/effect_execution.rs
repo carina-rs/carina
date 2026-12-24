@@ -149,12 +149,16 @@ fn format_state_only_effect_line<S>(
             "~".yellow(color_mode),
             id
         )),
-        Effect::Move { from, to, .. } => Some(format!(
-            "  {} Moving {} -> {}",
-            "->".yellow(color_mode),
-            from,
-            to
-        )),
+        Effect::Move(move_edge) => {
+            let from = move_edge.from();
+            let to = move_edge.to();
+            Some(format!(
+                "  {} Moving {} -> {}",
+                "->".yellow(color_mode),
+                from,
+                to
+            ))
+        }
         Effect::ReleaseListKeys {
             id,
             attribute,
@@ -562,11 +566,13 @@ mod tests {
         let to = ResourceId::with_identity("aws.s3.Bucket", "new");
         let line = format_state_only_effect_line(
             color_mode,
-            &Effect::<carina_core::resource::ModuleSource>::Move {
-                from: carina_core::resource::ResolvedResourceId::new(from.clone()),
-                to: carina_core::resource::ResolvedResourceId::new(to.clone()),
-                origin: None,
-            },
+            &Effect::<carina_core::resource::ModuleSource>::Move(
+                carina_core::effect::MoveEdge::for_test(
+                    carina_core::resource::ResolvedResourceId::new(from.clone()),
+                    carina_core::resource::ResolvedResourceId::new(to.clone()),
+                    None,
+                ),
+            ),
         )
         .expect("Move must render a line");
 

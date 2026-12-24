@@ -973,16 +973,16 @@ for account_id in orgs.accounts {
 
     let mut plan = Plan::new();
     plan.add(Effect::Create(resolved(resource.clone())));
-    plan.add(Effect::Move {
-        from: carina_core::resource::ResolvedResourceId::new(ResourceId::with_provider_identity(
+    plan.add(Effect::Move(carina_core::effect::MoveEdge::for_test(
+        carina_core::resource::ResolvedResourceId::new(ResourceId::with_provider_identity(
             "mock",
             "test.resource",
             "legacy",
             None,
         )),
-        to: carina_core::resource::ResolvedResourceId::new(resource.id.clone()),
-        origin: Some(origin.clone()),
-    });
+        carina_core::resource::ResolvedResourceId::new(resource.id.clone()),
+        Some(origin.clone()),
+    )));
     plan.add(Effect::DeferredCreate(crate::test_support::compiled_loop(
         Box::new(bound),
     )));
@@ -1055,7 +1055,7 @@ for account_id in orgs.accounts {
         .effects()
         .iter()
         .find_map(|effect| match effect {
-            UnresolvedSavedEffect::Move { origin, .. } => origin.as_ref(),
+            UnresolvedSavedEffect::Move(edge) => edge.origin(),
             _ => None,
         })
         .expect("Move origin after round-trip");
@@ -7231,11 +7231,11 @@ fn move_plus_update_keeps_post_update_attributes() {
         to: sorted_resources[0].clone(),
         changed_attributes: vec!["value".to_string()],
     });
-    plan.add(Effect::Move {
-        from: carina_core::resource::ResolvedResourceId::new(from_id),
-        to: carina_core::resource::ResolvedResourceId::new(new_id.clone()),
-        origin: None,
-    });
+    plan.add(Effect::Move(carina_core::effect::MoveEdge::for_test(
+        carina_core::resource::ResolvedResourceId::new(from_id),
+        carina_core::resource::ResolvedResourceId::new(new_id.clone()),
+        None,
+    )));
 
     let saved = build_state_after_apply(
         ApplyStateSave {
@@ -7326,11 +7326,11 @@ fn move_alone_carries_attributes_via_managed_current() {
         .expect("test state setup must be valid");
 
     let mut plan = Plan::new();
-    plan.add(Effect::Move {
-        from: carina_core::resource::ResolvedResourceId::new(from_id),
-        to: carina_core::resource::ResolvedResourceId::new(new_id.clone()),
-        origin: None,
-    });
+    plan.add(Effect::Move(carina_core::effect::MoveEdge::for_test(
+        carina_core::resource::ResolvedResourceId::new(from_id),
+        carina_core::resource::ResolvedResourceId::new(new_id.clone()),
+        None,
+    )));
 
     let saved = build_state_after_apply(
         ApplyStateSave {
@@ -7387,11 +7387,11 @@ fn move_with_absent_from_is_no_op() {
     let to_id = ResourceId::with_provider_identity("awscc", "s3.Bucket", "stale_to", None);
 
     let mut plan = Plan::new();
-    plan.add(Effect::Move {
-        from: carina_core::resource::ResolvedResourceId::new(from_id.clone()),
-        to: carina_core::resource::ResolvedResourceId::new(to_id.clone()),
-        origin: None,
-    });
+    plan.add(Effect::Move(carina_core::effect::MoveEdge::for_test(
+        carina_core::resource::ResolvedResourceId::new(from_id.clone()),
+        carina_core::resource::ResolvedResourceId::new(to_id.clone()),
+        None,
+    )));
 
     let saved = build_state_after_apply(
         ApplyStateSave {
@@ -7519,11 +7519,11 @@ fn move_from_overlapping_desired_resource_errors() {
 
     let to_id = ResourceId::with_provider_identity("awscc", "s3.Bucket", "elsewhere", None);
     let mut plan = Plan::new();
-    plan.add(Effect::Move {
-        from: carina_core::resource::ResolvedResourceId::new(id.clone()),
-        to: carina_core::resource::ResolvedResourceId::new(to_id),
-        origin: None,
-    });
+    plan.add(Effect::Move(carina_core::effect::MoveEdge::for_test(
+        carina_core::resource::ResolvedResourceId::new(id.clone()),
+        carina_core::resource::ResolvedResourceId::new(to_id),
+        None,
+    )));
 
     let result = build_state_after_apply(
         ApplyStateSave {
@@ -7614,7 +7614,7 @@ fn remove_overlapping_desired_resource_errors() {
     );
 }
 
-/// A self-move (`Effect::Move { from: X, to: X }`) where the
+/// A self-move (a MoveEdge with identical source and destination) where the
 /// resource is in `sorted_resources` must error. Phase 1 upserts the
 /// row, Phase 2 then tries to clean it up at the same id — surfacing
 /// the upstream planner bug rather than silently deleting the row.
@@ -7653,11 +7653,11 @@ fn self_move_overlapping_desired_resource_errors() {
     );
 
     let mut plan = Plan::new();
-    plan.add(Effect::Move {
-        from: carina_core::resource::ResolvedResourceId::new(id.clone()),
-        to: carina_core::resource::ResolvedResourceId::new(id.clone()),
-        origin: None,
-    });
+    plan.add(Effect::Move(carina_core::effect::MoveEdge::for_test(
+        carina_core::resource::ResolvedResourceId::new(id.clone()),
+        carina_core::resource::ResolvedResourceId::new(id.clone()),
+        None,
+    )));
 
     let result = build_state_after_apply(
         ApplyStateSave {

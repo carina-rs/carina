@@ -29,6 +29,8 @@ mod enum_value;
 mod ignore_changes;
 pub mod knowledge;
 mod loop_origin;
+#[cfg(test)]
+mod move_tests;
 mod public_value;
 mod reference_visit;
 mod secret_diagnostic;
@@ -72,7 +74,7 @@ use subtle::ConstantTimeEq;
 
 use crate::ValueDescription;
 use crate::diff_helpers::{list_element_type, map_entry_subtype, schema_aware_equal};
-use crate::differ::{ComparisonContext, ReferenceEquality};
+use crate::differ::{ComparisonContext, CurrentMoveRoutingMismatch, ReferenceEquality};
 use crate::effect::MoveAuthority;
 use crate::explicit::ExplicitFieldsViewNode;
 use crate::parser::display_string_literal;
@@ -11556,7 +11558,13 @@ impl Current {
             .map(|projection| &mut projection.state.attributes)
     }
 
-    pub(crate) fn rebind_for_move(&mut self, authority: &MoveAuthority<'_>) {
+    pub(crate) fn rebind_for_move(
+        &mut self,
+        authority: &MoveAuthority<'_>,
+    ) -> Result<(), CurrentMoveRoutingMismatch> {
+        if self.id() != authority.from() {
+            return Err(CurrentMoveRoutingMismatch::new(self.id(), authority.from()));
+        }
         let to = authority.to();
         match self {
             Self::Absent(state) => state.0.id = to.clone(),
@@ -11571,9 +11579,16 @@ impl Current {
             }
             Self::MissingIdentifier(state) => state.0.id = to.clone(),
         }
+        Ok(())
     }
 
-    pub(crate) fn restore_move_source(&mut self, authority: &MoveAuthority<'_>) {
+    pub(crate) fn restore_move_source(
+        &mut self,
+        authority: &MoveAuthority<'_>,
+    ) -> Result<(), CurrentMoveRoutingMismatch> {
+        if self.id() != authority.to() {
+            return Err(CurrentMoveRoutingMismatch::new(self.id(), authority.to()));
+        }
         let from = authority.from();
         match self {
             Self::Absent(state) => state.0.id = from.clone(),
@@ -11586,6 +11601,7 @@ impl Current {
             }
             Self::MissingIdentifier(state) => state.0.id = from.clone(),
         }
+        Ok(())
     }
 
     pub fn set_dependency_bindings(&mut self, dependency_bindings: StateDestroyDependencies) {

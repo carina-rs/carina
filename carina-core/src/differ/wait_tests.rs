@@ -78,16 +78,16 @@ let lookup = read mock.iam.Roles { name_regex = cert_issued.identifier }
     pending
         .finish(&schemas, &provider, |plan| match fixture {
             WaitFixture::MovedCompletedRead | WaitFixture::MovedDeferredRead => {
-                plan.add(Effect::Move {
-                    from: ResolvedResourceId::with_provider_identity(
+                plan.add(Effect::Move(crate::effect::MoveEdge::for_test(
+                    ResolvedResourceId::with_provider_identity(
                         "mock",
                         "test.resource",
                         "old_cert",
                         None,
                     ),
-                    to: cert.resolved_id(),
-                    origin: None,
-                })
+                    cert.resolved_id(),
+                    None,
+                )))
             }
             WaitFixture::UnavailableSecret => {}
         })
@@ -106,7 +106,7 @@ fn wait_omitted_for_moved_target_with_completed_reader() {
     assert!(
         plan.effects()
             .iter()
-            .any(|effect| matches!(effect, Effect::Move { .. })),
+            .any(|effect| matches!(effect, Effect::Move(_))),
         "{plan:?}"
     );
 }
@@ -265,16 +265,11 @@ let lookup = read mock.iam.Roles { name_regex = ready.identifier }
             to: v.clone(),
             changed_attributes: vec!["status".into()],
         }),
-        WaitDependencyChange::Move => plan.add(Effect::Move {
-            from: ResolvedResourceId::with_provider_identity(
-                "mock",
-                "test.resource",
-                "old_v",
-                None,
-            ),
-            to: v.resolved_id(),
-            origin: None,
-        }),
+        WaitDependencyChange::Move => plan.add(Effect::Move(crate::effect::MoveEdge::for_test(
+            ResolvedResourceId::with_provider_identity("mock", "test.resource", "old_v", None),
+            v.resolved_id(),
+            None,
+        ))),
         WaitDependencyChange::DeferredReplace => {
             let template: crate::parser::DeferredForExpression =
                 crate::parser::DeferredForExpression::new(

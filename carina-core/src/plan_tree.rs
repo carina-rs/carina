@@ -95,7 +95,7 @@ pub(crate) fn deferred_summary_for_plan<S, V: crate::resource::PlanValueKind>(
             | Effect::Delete { .. }
             | Effect::Import { .. }
             | Effect::Remove { .. }
-            | Effect::Move { .. }
+            | Effect::Move(_)
             | Effect::ReleaseListKeys { .. }
             | Effect::Wait { .. } => None,
         })
@@ -181,11 +181,7 @@ pub fn deferred_summary_for_classified_plan<S, V: crate::resource::PlanValueKind
                 identifier: _,
             }
             | PlanAction::Remove { id: _ }
-            | PlanAction::Move {
-                from: _,
-                to: _,
-                origin: _,
-            }
+            | PlanAction::Move(_)
             | PlanAction::ReleaseListKeys {
                 id: _,
                 attribute: _,
@@ -354,7 +350,7 @@ impl PlanTreeDependencies {
             }
             Effect::Import { .. }
             | Effect::Remove { .. }
-            | Effect::Move { .. }
+            | Effect::Move(_)
             | Effect::ReleaseListKeys { .. } => (Default::default(), None),
         };
         if let Some(attributes) = attributes {
@@ -498,7 +494,7 @@ where
             } | Effect::ReleaseListKeys { .. }
         );
         if owns_current_address {
-            if matches!(effect, Effect::Move { .. }) {
+            if matches!(effect, Effect::Move(_)) {
                 graph.id_to_effect.entry(id.clone()).or_insert(index);
             } else {
                 graph.id_to_effect.insert(id.clone(), index);
@@ -535,7 +531,7 @@ where
             | Effect::Delete { .. }
             | Effect::Import { .. }
             | Effect::Remove { .. }
-            | Effect::Move { .. }
+            | Effect::Move(_)
             | Effect::ReleaseListKeys { .. }
             | Effect::Wait { .. } => {}
         }
@@ -551,7 +547,7 @@ where
             | Effect::Delete { .. }
             | Effect::Import { .. }
             | Effect::Remove { .. }
-            | Effect::Move { .. }
+            | Effect::Move(_)
             | Effect::ReleaseListKeys { .. } => (
                 visible_binding
                     .map(|binding| binding.to_string())

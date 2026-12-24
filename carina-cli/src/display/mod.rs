@@ -161,12 +161,9 @@ impl Sigil {
             // Use `~` (yellow, bold) — the same family as Move's `->`
             // and the trailing `(remove from state)` annotation
             // disambiguates from Update's `~` line.
-            PlanAction::Remove { id: _ }
-            | PlanAction::Move {
-                from: _,
-                to: _,
-                origin: _,
-            } => raw.yellow(color_mode).bold(color_mode),
+            PlanAction::Remove { id: _ } | PlanAction::Move(_) => {
+                raw.yellow(color_mode).bold(color_mode)
+            }
             PlanAction::ReleaseListKeys {
                 id: _,
                 attribute: _,
@@ -1228,11 +1225,10 @@ impl<'a, S> TreeRenderContext<'a, S> {
                     has_displayed_attrs = true;
                 }
             }
-            PlanAction::Move {
-                from,
-                to,
-                origin: _,
-            } => {
+            PlanAction::Move(move_edge) => {
+                let from = move_edge.from();
+                let to = move_edge.to();
+
                 // Skip Move line display when an Update/Replace effect already exists
                 // for this target — those effects show "(moved from: ...)" annotation.
                 // Pure moves (no Update/Replace) must be displayed.
@@ -1487,11 +1483,7 @@ impl<'a, S> TreeRenderContext<'a, S> {
         };
 
         match effect {
-            PlanAction::Move {
-                to,
-                from: _,
-                origin: _,
-            } => !self.update_or_replace_targets.contains(to),
+            PlanAction::Move(move_edge) => !self.update_or_replace_targets.contains(move_edge.to()),
             PlanAction::Create(_)
             | PlanAction::ResumeCreate {
                 resource: _,
@@ -1550,8 +1542,8 @@ impl<'a, S> TreeRenderContext<'a, S> {
                     && !self.printed.contains(idx)
                     && matches!(
                         self.display.actions().get(*idx),
-                        Some(PlanAction::Move { to, from: _, origin: _ })
-                            if self.update_or_replace_targets.contains(to)
+                        Some(PlanAction::Move(edge))
+                            if self.update_or_replace_targets.contains(edge.to())
                     )
                 {
                     self.printed.insert(*idx);
@@ -1701,11 +1693,7 @@ fn format_plan_tree<'a, S: Clone>(
                 identifier: _,
             }
             | PlanAction::Remove { id: _ }
-            | PlanAction::Move {
-                from: _,
-                to: _,
-                origin: _,
-            }
+            | PlanAction::Move(_)
             | PlanAction::ReleaseListKeys {
                 id: _,
                 attribute: _,
@@ -2845,7 +2833,10 @@ pub fn format_effect<S>(effect: &Effect<S>) -> String {
         Effect::Remove { id } => {
             format!("Remove {} from state", id.human())
         }
-        Effect::Move { from, to, .. } => {
+        Effect::Move(move_edge) => {
+            let from = move_edge.from();
+            let to = move_edge.to();
+
             format!("Move {} -> {}", from.human(), to.human())
         }
         Effect::ReleaseListKeys { id, keys, .. } => {

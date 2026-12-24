@@ -415,7 +415,7 @@ fn writeback_comparison_ids<'a, S>(
             | Effect::Delete { .. }
             | Effect::Import { .. }
             | Effect::Remove { .. }
-            | Effect::Move { .. }
+            | Effect::Move(_)
             | Effect::ReleaseListKeys { .. }
             | Effect::Wait { .. } => {}
         }
@@ -1536,7 +1536,7 @@ fn create_side_upsert_ids<S>(plan: &Plan<S>) -> HashSet<ResourceId> {
             | Effect::Update { .. }
             | Effect::Delete { .. }
             | Effect::Remove { .. }
-            | Effect::Move { .. }
+            | Effect::Move(_)
             | Effect::ReleaseListKeys { .. }
             | Effect::Import { .. }
             | Effect::DeferredCreate(_)
@@ -1841,8 +1841,8 @@ fn decompose_with_moved_origins<'a, S>(
             wb.add_remove_deposed(id.clone(), key.clone());
         }
 
-        if let Effect::Move { from, .. } = effect {
-            wb.add_moved_from_row(from.clone())?;
+        if let Effect::Move(edge) = effect {
+            wb.add_moved_from_row(edge.from().clone())?;
         } else if let Effect::Remove { id } = effect {
             match removals.authority(id)? {
                 RemovalAuthority::Explicit => wb.add_cleanup(id.clone())?,
@@ -5062,11 +5062,11 @@ mod apply_state_save_tests {
                 .expect("source continuation exists"),
         )
         .expect("source row serializes");
-        let move_effect = Effect::Move {
-            from: ResolvedResourceId::new(source.clone()),
-            to: ResolvedResourceId::new(destination.clone()),
-            origin: None,
-        };
+        let move_effect = Effect::Move(carina_core::effect::MoveEdge::for_test(
+            ResolvedResourceId::new(source.clone()),
+            ResolvedResourceId::new(destination.clone()),
+            None,
+        ));
         let authority = move_effect
             .move_authority()
             .expect("the fixture effect is a move");
@@ -5170,11 +5170,11 @@ mod apply_state_save_tests {
             to: destination_resource.clone(),
             changed_attributes: vec!["name".to_string()],
         });
-        plan.add(Effect::Move {
-            from: ResolvedResourceId::new(source.clone()),
-            to: ResolvedResourceId::new(destination.clone()),
-            origin: None,
-        });
+        plan.add(Effect::Move(carina_core::effect::MoveEdge::for_test(
+            ResolvedResourceId::new(source.clone()),
+            ResolvedResourceId::new(destination.clone()),
+            None,
+        )));
 
         // Crash-shaped checkpoint: the provider Update on `b` has completed,
         // but the old post-executor state-only phase has not run yet.
@@ -5494,11 +5494,11 @@ mod apply_state_save_tests {
         );
 
         let mut plan = Plan::new();
-        plan.add(Effect::Move {
-            from: ResolvedResourceId::new(source.clone()),
-            to: ResolvedResourceId::new(destination.clone()),
-            origin: None,
-        });
+        plan.add(Effect::Move(carina_core::effect::MoveEdge::for_test(
+            ResolvedResourceId::new(source.clone()),
+            ResolvedResourceId::new(destination.clone()),
+            None,
+        )));
         let saved = build_state_after_apply(
             ApplyStateSave {
                 state_file: initial,
@@ -8491,6 +8491,14 @@ mod apply_state_save_tests {
             .iter()
             .map(|resource| resource.as_resource().clone())
             .collect();
+        let mut move_plan: carina_core::plan::Plan = carina_core::plan::Plan::new();
+        move_plan.add(Effect::Move(carina_core::effect::MoveEdge::for_test(
+            ResolvedResourceId::new(from_id.clone()),
+            ResolvedResourceId::new(id.clone()),
+            None,
+        )));
+        let moved_pairs =
+            carina_core::effect::ResolvedMovePairs::from_saved_plan(move_plan.move_effects());
         carina_core::validation::deferred_types::with_session_for_test(
             &carina_core::parser::LoadedProviderContext::empty_for_test(),
             |session| {
@@ -8498,10 +8506,7 @@ mod apply_state_save_tests {
                     &mut plan,
                     &state_blocks,
                     &state_file_for_wiring,
-                    &[(
-                        ResolvedResourceId::new(from_id.clone()),
-                        ResolvedResourceId::new(id.clone()),
-                    )],
+                    &moved_pairs,
                     &raw_sorted_resources,
                     crate::wiring::StateBlockEvaluationContext {
                         removed: &carina_state::ResolvedRemovedClaims::resolve(
@@ -8623,16 +8628,16 @@ mod apply_state_save_tests {
             State::<carina_core::resource::NoPlaceholder>::existing(id.clone(), HashMap::new())
                 .with_identifier("new-record-id");
         let mut plan = Plan::new();
-        plan.add(Effect::Move {
-            from: carina_core::resource::ResolvedResourceId::new(id.clone()),
-            to: carina_core::resource::ResolvedResourceId::new(ResourceId::with_provider_identity(
+        plan.add(Effect::Move(carina_core::effect::MoveEdge::for_test(
+            carina_core::resource::ResolvedResourceId::new(id.clone()),
+            carina_core::resource::ResolvedResourceId::new(ResourceId::with_provider_identity(
                 "aws",
                 "route53.Record",
                 "validation_records[1]",
                 None,
             )),
-            origin: None,
-        });
+            None,
+        )));
         let current_states = HashMap::new();
         let applied_states =
             HashMap::from([(id.clone(), complete_create(applied_state, &desired))]);

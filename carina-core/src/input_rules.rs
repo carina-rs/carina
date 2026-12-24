@@ -628,7 +628,7 @@ fn classify_write_site<'a, S>(
                 | Effect::Delete { .. }
                 | Effect::Import { .. }
                 | Effect::Remove { .. }
-                | Effect::Move { .. }
+                | Effect::Move(_)
                 | Effect::ReleaseListKeys { .. }
                 | Effect::Wait { .. } => return Ok(None),
             };

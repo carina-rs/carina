@@ -20,6 +20,77 @@ pub const CURRENT_STATE_VERSION: u32 = 23;
 const MIN_READABLE_STATE_VERSION: u32 = 21;
 pub const CURRENT_EXPORTS_VERSION: u32 = 1;
 
+/// A complete resource ID read from a complete state document.
+///
+/// Decoding JSON is deliberate evidence of a row, not authentication of its
+/// bytes or backend origin. Single-row deserialization does not mint a token.
+/// Addresses use the same canonical map-key spelling as state loading.
+///
+/// Loose IDs cannot become row tokens:
+///
+/// ```compile_fail,E0277
+/// use carina_core::{resource::ResolvedResourceId, state_document::StateRowId};
+/// fn forge(id: ResolvedResourceId) -> StateRowId { id.into() }
+/// ```
+///
+/// ```compile_fail,E0451
+/// use carina_core::{resource::ResolvedResourceId, state_document::StateRowId};
+/// fn forge(id: ResolvedResourceId) -> StateRowId { StateRowId { id } }
+/// ```
+///
+/// Tokens have no wire representation:
+///
+/// ```compile_fail,E0277
+/// use carina_core::state_document::StateRowId;
+/// fn decode() { let _ = serde_json::from_str::<StateRowId>("{}"); }
+/// ```
+///
+/// ```compile_fail,E0277
+/// use carina_core::state_document::StateRowId;
+/// fn encode(row: &StateRowId) { let _ = serde_json::to_string(row); }
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StateRowId {
+    id: ResolvedResourceId,
+}
+
+impl StateRowId {
+    pub fn id(&self) -> &ResolvedResourceId {
+        &self.id
+    }
+
+    #[cfg(any(test, feature = "test-utils"))]
+    #[doc(hidden)]
+    pub fn for_test(id: ResolvedResourceId) -> Self {
+        Self { id }
+    }
+}
+
+/// Immutable row evidence minted only by the complete state-document decoder.
+/// This collection is never serialized.
+///
+/// ```compile_fail,E0277
+/// use carina_core::state_document::{LoadedStateRows, StateRowId};
+/// fn forge(rows: Vec<StateRowId>) -> LoadedStateRows { rows.into() }
+/// ```
+///
+/// ```compile_fail,E0277
+/// use carina_core::state_document::LoadedStateRows;
+/// fn encode(rows: &LoadedStateRows) { let _ = serde_json::to_string(rows); }
+/// ```
+#[derive(Debug, Clone)]
+pub struct LoadedStateRows(Vec<StateRowId>);
+
+impl LoadedStateRows {
+    pub fn get(&self, id: &crate::resource::ResourceId) -> Option<&StateRowId> {
+        self.0.iter().find(|row| row.id().as_inner() == id)
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &StateRowId> {
+        self.0.iter()
+    }
+}
+
 /// Check the state body version before exports-version validation or row decoding.
 fn validate_state_header(bytes: &[u8]) -> Result<u32, StateDocumentDecodeError> {
     #[derive(Deserialize)]
@@ -55,12 +126,17 @@ pub struct DecodedStateDocument {
     pub(crate) resources: Vec<DecodedResourceState>,
     pub exports: HashMap<String, PersistedExportValue>,
     pub wire_order: std::sync::Arc<crate::json_field_order::JsonFieldOrder>,
+    loaded_rows: LoadedStateRows,
 }
 
 impl DecodedStateDocument {
     /// Rows minted by the complete document decoder.
     pub fn resources(&self) -> &[DecodedResourceState] {
         &self.resources
+    }
+
+    pub fn loaded_rows(&self) -> &LoadedStateRows {
+        &self.loaded_rows
     }
 }
 
@@ -236,9 +312,9 @@ pub enum CurrentInstance {
 }
 
 impl CurrentInstance {
-    /// Rebind the current payload and return the address it actually owns.
-    /// An in-flight create retains its issuing provider instance.
-    /// The destination must come from a validated move edge.
+    /// Move a fixture current payload and return the address it actually owns.
+    /// A create record must match the complete source ID and stays unchanged
+    /// on mismatch. In-flight creates retain their issuing provider instance.
     ///
     /// ```compile_fail,E0308
     /// use carina_core::{resource::ResolvedResourceId, state_document::CurrentInstance};
@@ -246,11 +322,26 @@ impl CurrentInstance {
     ///     current.rebind_for_move(other);
     /// }
     /// ```
+    #[cfg(any(test, feature = "test-utils"))]
+    #[doc(hidden)]
     pub fn rebind_for_move(
         &mut self,
         authority: &crate::effect::MoveAuthority<'_>,
-    ) -> ResolvedResourceId {
-        self.rebind_to(&ResolvedResourceId::new(authority.to().clone()))
+    ) -> Result<ResolvedResourceId, crate::differ::CurrentMoveRoutingMismatch> {
+        let id = match self {
+            Self::CreateInFlight { pending } => Some(pending.id()),
+            Self::CreateOutcomeUnknown { unknown } => Some(unknown.id()),
+            Self::None | Self::Applied { .. } | Self::MissingIdentifier { .. } => None,
+        };
+        if let Some(id) = id
+            && id != authority.from()
+        {
+            return Err(crate::differ::CurrentMoveRoutingMismatch::new(
+                id,
+                authority.from(),
+            ));
+        }
+        Ok(self.rebind_to(&ResolvedResourceId::new(authority.to().clone())))
     }
 
     /// Normalize a create record's own map-key address without accepting a
@@ -902,15 +993,7 @@ pub(crate) fn decode_state_document(
         })
         .collect::<Result<Vec<DecodedResourceState>, StateDocumentDecodeError>>()?;
     let exports = decode_persisted_exports(unchecked.exports)?;
-    let state = DecodedStateDocument {
-        wire_order: std::sync::Arc::new(wire_order),
-        serial: unchecked.serial,
-        lineage: unchecked.lineage,
-        carina_version: unchecked.carina_version,
-        resources,
-        exports,
-    };
-    validate_resource_identities(state.resources.iter().map(|row| {
+    validate_resource_identities(resources.iter().map(|row| {
         (
             (
                 row.provider.as_str(),
@@ -927,7 +1010,39 @@ pub(crate) fn decode_state_document(
         )
     }))
     .map_err(StateDocumentDecodeError::Validation)?;
-    Ok(state)
+    let loaded_rows = resources
+        .iter()
+        .enumerate()
+        .map(|(index, row)| {
+            let identity = ResourceIdentity::try_from(crate::utils::canonicalize_map_key_address(
+                row.identity().as_str(),
+            ))
+            .map_err(|source| StateDocumentDecodeError::InvalidResourceIdentity {
+                resource_index: index,
+                provider: row.provider().to_owned(),
+                resource_type: row.resource_type().to_owned(),
+                identifier: None,
+                source,
+            })?;
+            Ok(StateRowId {
+                id: ResolvedResourceId::with_provider_identity(
+                    row.provider(),
+                    row.resource_type(),
+                    identity,
+                    row.directives().provider_instance.clone(),
+                ),
+            })
+        })
+        .collect::<Result<Vec<_>, StateDocumentDecodeError>>()?;
+    Ok(DecodedStateDocument {
+        wire_order: std::sync::Arc::new(wire_order),
+        serial: unchecked.serial,
+        lineage: unchecked.lineage,
+        carina_version: unchecked.carina_version,
+        resources,
+        exports,
+        loaded_rows: LoadedStateRows(loaded_rows),
+    })
 }
 
 #[cfg(test)]

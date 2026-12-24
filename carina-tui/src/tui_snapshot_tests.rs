@@ -466,16 +466,16 @@ fn snapshot_anonymous_loop_origin_effect_labels() {
         .expect("loop resource carries an origin");
 
     let mut plan = Plan::new();
-    plan.add(Effect::Move {
-        from: carina_core::resource::ResolvedResourceId::new(ResourceId::with_provider_identity(
+    plan.add(Effect::Move(carina_core::effect::MoveEdge::for_test(
+        carina_core::resource::ResolvedResourceId::new(ResourceId::with_provider_identity(
             "mock",
             "test.resource",
             "_for0[0]",
             None,
         )),
-        to: carina_core::resource::ResolvedResourceId::new(resource.id.clone()),
-        origin: Some(origin),
-    });
+        carina_core::resource::ResolvedResourceId::new(resource.id.clone()),
+        Some(origin),
+    )));
     plan.add(create(resource));
     let labels = App::for_plan(&plan, &SchemaRegistry::new())
         .nodes
@@ -698,15 +698,15 @@ fn build_moved_with_changes_plan() -> Plan {
     let subnet = desired.next().expect("resolved moved subnet fixture");
 
     let mut plan = Plan::new();
-    plan.add(Effect::Move {
-        from: carina_core::resource::ResolvedResourceId::new(ResourceId::with_identity(
+    plan.add(Effect::Move(carina_core::effect::MoveEdge::for_test(
+        carina_core::resource::ResolvedResourceId::new(ResourceId::with_identity(
             "ec2.Vpc", "old_vpc",
         )),
-        to: carina_core::resource::ResolvedResourceId::new(ResourceId::with_identity(
+        carina_core::resource::ResolvedResourceId::new(ResourceId::with_identity(
             "ec2.Vpc", "new_vpc",
         )),
-        origin: None,
-    });
+        None,
+    )));
     plan.add(Effect::Update {
         identifier: crate::fixture_applied_identifier("new-vpc-id"),
         from: Box::new(
@@ -731,15 +731,15 @@ fn build_moved_with_changes_plan() -> Plan {
 /// Build a plan with a pure Move (no Update/Replace, Move should be kept).
 fn build_moved_pure_plan() -> Plan {
     let mut plan = Plan::new();
-    plan.add(Effect::Move {
-        from: carina_core::resource::ResolvedResourceId::new(ResourceId::with_identity(
+    plan.add(Effect::Move(carina_core::effect::MoveEdge::for_test(
+        carina_core::resource::ResolvedResourceId::new(ResourceId::with_identity(
             "ec2.Vpc", "old_vpc",
         )),
-        to: carina_core::resource::ResolvedResourceId::new(ResourceId::with_identity(
+        carina_core::resource::ResolvedResourceId::new(ResourceId::with_identity(
             "ec2.Vpc", "new_vpc",
         )),
-        origin: None,
-    });
+        None,
+    )));
     plan
 }
 

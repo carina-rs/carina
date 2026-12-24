@@ -456,11 +456,7 @@ impl<S, V: PlanValueKind> ClassifiedPlan<S, V> {
                     identifier: _,
                 }
                 | PlanAction::Remove { id: _ }
-                | PlanAction::Move {
-                    from: _,
-                    to: _,
-                    origin: _,
-                }
+                | PlanAction::Move(_)
                 | PlanAction::ReleaseListKeys {
                     id: _,
                     attribute: _,

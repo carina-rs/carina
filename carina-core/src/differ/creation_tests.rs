@@ -169,11 +169,11 @@ fn creation_admission_exempts_noncreating_effects_and_adoption() {
     plan.add(Effect::Remove {
         id: resource.resolved_id().clone(),
     });
-    plan.add(Effect::Move {
-        from: resource.resolved_id().clone(),
-        to: resource.resolved_id().clone(),
-        origin: None,
-    });
+    plan.add(Effect::Move(crate::effect::MoveEdge::for_test(
+        resource.resolved_id().clone(),
+        resource.resolved_id().clone(),
+        None,
+    )));
     plan.add(Effect::Read {
         resource: crate::resource::ResolvedDataSource::collect_resolved([
             crate::resource::DataSource::with_provider("mock", "Bucket", "lookup", None)
@@ -667,11 +667,11 @@ fn input_scope_classification_table_covers_every_effect_variant() {
         ),
         (
             "move",
-            Effect::Move {
-                from: resource.resolved_id().clone(),
-                to: resource.resolved_id().clone(),
-                origin: None,
-            },
+            Effect::Move(crate::effect::MoveEdge::for_test(
+                resource.resolved_id().clone(),
+                resource.resolved_id().clone(),
+                None,
+            )),
             None,
             0,
             0,
@@ -754,7 +754,7 @@ fn input_scope_classification_table_covers_every_effect_variant() {
             | Effect::Delete { .. }
             | Effect::Import { .. }
             | Effect::Remove { .. }
-            | Effect::Move { .. }
+            | Effect::Move(_)
             | Effect::ReleaseListKeys { .. }
             | Effect::Wait { .. }
             | Effect::DeferredCreate(_)

@@ -512,11 +512,6 @@ impl Orphan {
         self.current
     }
 
-    fn rebound_for_move(mut self, authority: &MoveAuthority<'_>) -> Self {
-        self.current.rebind_for_move(authority);
-        self
-    }
-
     /// Replace only provider-observed state while retaining the dependency
     /// bindings carried by the prior state and the orphan's typed binding and
     /// directive metadata.
@@ -548,6 +543,15 @@ pub struct CurrentMoveRoutingMismatch {
     expected: Box<ResourceId>,
 }
 
+impl CurrentMoveRoutingMismatch {
+    pub(crate) fn new(actual: &ResourceId, expected: &ResourceId) -> Self {
+        Self {
+            actual: Box::new(actual.clone()),
+            expected: Box::new(expected.clone()),
+        }
+    }
+}
+
 /// Rebind current state through the explicit move seam while checking that
 /// the caller named its actual source route.
 ///
@@ -565,13 +569,7 @@ pub fn rebind_current_for_move(
     mut current: Current,
     authority: &MoveAuthority<'_>,
 ) -> Result<Current, CurrentMoveRoutingMismatch> {
-    if current.id() != authority.from() {
-        return Err(CurrentMoveRoutingMismatch {
-            actual: Box::new(current.id().clone()),
-            expected: Box::new(authority.from().clone()),
-        });
-    }
-    current.rebind_for_move(authority);
+    current.rebind_for_move(authority)?;
     Ok(current)
 }
 
@@ -581,13 +579,7 @@ pub fn restore_current_move_source(
     mut current: Current,
     authority: &MoveAuthority<'_>,
 ) -> Result<Current, CurrentMoveRoutingMismatch> {
-    if current.id() != authority.to() {
-        return Err(CurrentMoveRoutingMismatch {
-            actual: Box::new(current.id().clone()),
-            expected: Box::new(authority.to().clone()),
-        });
-    }
-    current.restore_move_source(authority);
+    current.restore_move_source(authority)?;
     Ok(current)
 }
 
@@ -597,18 +589,13 @@ pub fn rekey_current_for_move(
     current: &mut HashMap<ResourceId, Current>,
     authority: &MoveAuthority<'_>,
 ) -> Result<bool, CurrentMoveRoutingMismatch> {
-    let Some(mut value) = current.remove(authority.from()) else {
+    let Some(value) = current.get_mut(authority.from()) else {
         return Ok(false);
     };
-    if value.id() != authority.from() {
-        let actual = value.id().clone();
-        current.insert(authority.from().clone(), value);
-        return Err(CurrentMoveRoutingMismatch {
-            actual: Box::new(actual),
-            expected: Box::new(authority.from().clone()),
-        });
-    }
-    value.rebind_for_move(authority);
+    value.rebind_for_move(authority)?;
+    let Some(value) = current.remove(authority.from()) else {
+        return Ok(false);
+    };
     current.insert(authority.to().clone(), value);
     Ok(true)
 }

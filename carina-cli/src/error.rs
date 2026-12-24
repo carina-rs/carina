@@ -1104,6 +1104,9 @@ pub enum AppError {
     #[error(transparent)]
     ResolvedMove(#[from] carina_core::effect::ResolvedMoveMismatch),
 
+    #[error(transparent)]
+    MoveStateRow(#[from] carina_state::state::StateRowNotLoaded),
+
     /// A backend schema failure at its authored attribute.
     #[error("{0}")]
     BackendAttribute(
@@ -1775,6 +1778,7 @@ fn parse_failures_for_display(error: &AppError) -> Option<Vec<&carina_core::pars
         | AppError::MoveSourceNotLoaded { .. }
         | AppError::DetectedMoveConflict { .. }
         | AppError::ResolvedMove(_)
+        | AppError::MoveStateRow(_)
         | AppError::BackendAttribute(_)
         | AppError::UnlocatedBackend(_)
         | AppError::UnsupportedBackend(_)

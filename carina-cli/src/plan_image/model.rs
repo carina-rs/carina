@@ -612,11 +612,7 @@ fn effect_owned_resource_id(effect: &PlanAction) -> Option<&ResourceId> {
         } => Some(id.as_inner()),
         PlanAction::Import { id, identifier: _ } => Some(id.as_inner()),
         PlanAction::Remove { id } => Some(id.as_inner()),
-        PlanAction::Move {
-            to,
-            from: _,
-            origin: _,
-        } => Some(to.as_inner()),
+        PlanAction::Move(move_edge) => Some(move_edge.to().as_inner()),
         PlanAction::ReleaseListKeys {
             id,
             attribute: _,
@@ -682,11 +678,7 @@ fn effect_module_source(effect: &PlanAction) -> Option<&ModuleSource> {
             identifier: _,
         }
         | PlanAction::Remove { id: _ }
-        | PlanAction::Move {
-            from: _,
-            to: _,
-            origin: _,
-        }
+        | PlanAction::Move(_)
         | PlanAction::ReleaseListKeys {
             id: _,
             attribute: _,
@@ -818,17 +810,17 @@ fn node_from_effect(
             Vec::new(),
             Some("remove from state".to_string()),
         ),
-        PlanAction::Move {
-            from,
-            to,
-            origin: _,
-        } => (
-            to.identity_str().to_string(),
-            to.display_type(),
-            EffectKind::Move,
-            Vec::new(),
-            Some(format!("from {from}")),
-        ),
+        PlanAction::Move(move_edge) => {
+            let from = move_edge.from();
+            let to = move_edge.to();
+            (
+                to.identity_str().to_string(),
+                to.display_type(),
+                EffectKind::Move,
+                Vec::new(),
+                Some(format!("from {from}")),
+            )
+        }
         PlanAction::ReleaseListKeys {
             id,
             attribute,
@@ -956,11 +948,7 @@ fn effect_anonymous_discriminator(effect: &PlanAction) -> Option<String> {
             identifier: _,
         }
         | PlanAction::Remove { id: _ }
-        | PlanAction::Move {
-            from: _,
-            to: _,
-            origin: _,
-        }
+        | PlanAction::Move(_)
         | PlanAction::Wait {
             id: _,
             target_id: _,

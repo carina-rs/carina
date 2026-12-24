@@ -1841,7 +1841,7 @@ impl<S, V: PlanValueKind> Plan<S, V> {
                             crate::effect::DeferredChildOp::Import { id, identifier } => {
                                 Some((id, identifier))
                             }
-                            crate::effect::DeferredChildOp::Move { .. } => None,
+                            crate::effect::DeferredChildOp::Move(_) => None,
                         }),
                 )
         })
@@ -1881,7 +1881,7 @@ impl<S, V: PlanValueKind> Plan<S, V> {
         let mut remove = HashSet::new();
         for (index, effect) in self.effects.iter().enumerate() {
             let target = match effect {
-                Effect::Move { to, .. } => to,
+                Effect::Move(move_edge) => move_edge.to(),
                 Effect::Import { id, .. } => id,
                 _ => continue,
             };
@@ -1905,11 +1905,7 @@ impl<S, V: PlanValueKind> Plan<S, V> {
                 continue;
             };
             let operation = match effect {
-                Effect::Move { from, to, origin } => DeferredChildOp::Move {
-                    from: from.clone(),
-                    to: to.clone(),
-                    origin: origin.as_ref().map(|origin| Box::new(origin.clone())),
-                },
+                Effect::Move(edge) => DeferredChildOp::Move(edge.clone()),
                 Effect::Import { id, identifier } => DeferredChildOp::Import {
                     id: id.clone(),
                     identifier: identifier.clone(),
@@ -2308,7 +2304,7 @@ impl<S, V: PlanValueKind> Plan<S, V> {
                 Effect::DeferredReplace(_) => {}
                 Effect::Import { .. } => summary.import += 1,
                 Effect::Remove { .. } => summary.remove += 1,
-                Effect::Move { .. } => summary.moved += 1,
+                Effect::Move(_) => summary.moved += 1,
                 Effect::ReleaseListKeys { keys, .. } => summary.release += keys.len(),
                 Effect::Wait { .. } => summary.wait += 1,
                 Effect::DeferredCreate(_) => {}
@@ -2316,7 +2312,7 @@ impl<S, V: PlanValueKind> Plan<S, V> {
         }
         for operation in self.deferred_child_ops() {
             match operation {
-                crate::effect::DeferredChildOp::Move { .. } => summary.moved += 1,
+                crate::effect::DeferredChildOp::Move(_) => summary.moved += 1,
                 crate::effect::DeferredChildOp::Import { .. } => summary.import += 1,
             }
         }

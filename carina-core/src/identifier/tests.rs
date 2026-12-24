@@ -18,6 +18,8 @@ use indexmap::IndexMap;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
+mod move_authority;
+
 type LoopValue = crate::resource::Value<LoopSlot>;
 type LoopConcreteValue = crate::resource::ConcreteValue<LoopSlot>;
 type LoopDeferredValue = crate::resource::DeferredValue<LoopSlot>;
@@ -66,12 +68,25 @@ where
             None,
         )
     });
+    let mut moves = crate::effect::ResolvedMovePairs::from_addressed_moves(
+        crate::effect::AddressedMoves::preserve_addresses(&[]),
+    );
+    if let Some(projected_id) = projected_id {
+        moves
+            .compose_forward(ResolvedMove::for_test(
+                origin_id.clone(),
+                origin_id.clone(),
+                projected_id,
+            ))
+            .unwrap();
+    }
+    let origin = crate::state_document::StateRowId::for_test(origin_id);
     let state_info = registry
         .get(provider, resource_type, crate::schema::SchemaKind::Resource)
         .map(|schema| {
             AnonymousIdStateInfo::try_from_state_row(
-                origin_id.clone(),
-                projected_id.clone(),
+                &origin,
+                &moves,
                 schema.schema(),
                 &attributes,
                 &HashMap::new(),
@@ -82,7 +97,7 @@ where
                 attributes.is_empty(),
                 "state fixtures with comparable attributes require a resource schema"
             );
-            AnonymousIdStateInfo::try_without_comparable_attributes(origin_id, projected_id)
+            AnonymousIdStateInfo::try_without_comparable_attributes(&origin, &moves)
         });
     state_info.expect("state fixture projection keeps its provider and resource type")
 }
@@ -3400,8 +3415,10 @@ fn reconcile_unknown_override_origin_requires_move_until_real_name_matches() {
         None,
     );
     let state_entry = AnonymousIdStateInfo::try_from_state_row(
-        origin_id,
-        None,
+        &crate::state_document::StateRowId::for_test(origin_id),
+        &crate::effect::ResolvedMovePairs::from_addressed_moves(
+            crate::effect::AddressedMoves::preserve_addresses(&[]),
+        ),
         registry
             .get(
                 "mock",
@@ -3507,8 +3524,10 @@ fn reconcile_override_hidden_identity_row_with_comparable_mismatch_is_ignored() 
         None,
     );
     let state_entry = AnonymousIdStateInfo::try_from_state_row(
-        origin_id,
-        None,
+        &crate::state_document::StateRowId::for_test(origin_id),
+        &crate::effect::ResolvedMovePairs::from_addressed_moves(
+            crate::effect::AddressedMoves::preserve_addresses(&[]),
+        ),
         registry
             .get(
                 "mock",
@@ -3543,7 +3562,7 @@ fn reconcile_override_hidden_identity_row_with_comparable_mismatch_is_ignored() 
 }
 
 #[test]
-fn full_and_partial_create_only_matches_emit_moves_without_changing_resource_ids() {
+fn create_only_moves_preserve_resource_ids_and_skip_other_instances() {
     let schema = PatternResourceSchema::new("iam.role")
         .attribute(
             PatternAttributeSchema::optional("role_name", PatternAttributeType::string())
@@ -3635,19 +3654,11 @@ fn full_and_partial_create_only_matches_emit_moves_without_changing_resource_ids
     );
     assert_eq!(
         resolved_move_identity_pairs(&moves),
-        vec![
-            (
-                "iam_role_11223344".to_string(),
-                "iam_role_aabbccdd".to_string(),
-            ),
-            (
-                "iam_role_55667788".to_string(),
-                "iam_role_eeff0011".to_string(),
-            ),
-        ]
+        vec![(
+            "iam_role_11223344".to_string(),
+            "iam_role_aabbccdd".to_string(),
+        )]
     );
-    assert_eq!(moves[1].from().provider_instance(), Some("east"));
-    assert_eq!(moves[1].to().provider_instance(), Some("west"));
 }
 
 #[test]

@@ -289,7 +289,7 @@ pub fn build_destroy_wait_aliases(
             | Effect::Update { .. }
             | Effect::Import { .. }
             | Effect::Remove { .. }
-            | Effect::Move { .. }
+            | Effect::Move(_)
             | Effect::ReleaseListKeys { .. }
             | Effect::Wait { .. }
             | Effect::DeferredCreate { .. }
@@ -479,7 +479,7 @@ impl StateOnlyEffect {
     pub fn try_new(effect: Effect) -> Option<Self> {
         matches!(
             effect,
-            Effect::Import { .. } | Effect::Remove { .. } | Effect::Move { .. }
+            Effect::Import { .. } | Effect::Remove { .. } | Effect::Move(_)
         )
         .then_some(Self(effect))
     }

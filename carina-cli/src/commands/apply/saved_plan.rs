@@ -276,7 +276,10 @@ impl ProviderBoundPlanFile {
             .effects()
             .iter()
             .filter_map(|effect| match effect {
-                carina_core::effect::UnresolvedSavedEffect::Move { from, to, .. } => {
+                carina_core::effect::UnresolvedSavedEffect::Move(move_edge) => {
+                    let from = move_edge.from();
+                    let to = move_edge.to();
+
                     Some((from.clone(), to.clone()))
                 }
                 _ => None,
@@ -2026,11 +2029,13 @@ mod tests {
         current: Current,
     ) -> (SchemaCheckedPendingPlanFile, Option<StateFile>) {
         let mut contents = empty_plan_contents(Vec::new());
-        contents.plan.add(Effect::Move {
-            from: ResolvedResourceId::new(from.clone()),
-            to: ResolvedResourceId::new(to.clone()),
-            origin: None,
-        });
+        contents
+            .plan
+            .add(Effect::Move(carina_core::effect::MoveEdge::for_test(
+                ResolvedResourceId::new(from.clone()),
+                ResolvedResourceId::new(to.clone()),
+                None,
+            )));
         contents.current_states.push(CurrentStateEntry::Managed {
             id: to,
             current: SavedManagedCurrent::from_current(current),
@@ -2092,11 +2097,13 @@ mod tests {
         contents
             .sorted_explicit_destroy_dependencies
             .push(Default::default());
-        contents.plan.add(Effect::Move {
-            from: ResolvedResourceId::new(from.clone()),
-            to: ResolvedResourceId::new(to.clone()),
-            origin: None,
-        });
+        contents
+            .plan
+            .add(Effect::Move(carina_core::effect::MoveEdge::for_test(
+                ResolvedResourceId::new(from.clone()),
+                ResolvedResourceId::new(to.clone()),
+                None,
+            )));
         contents.current_states.push(CurrentStateEntry::managed(
             to.clone(),
             State::<carina_core::resource::NoPlaceholder>::existing(to, HashMap::new())
