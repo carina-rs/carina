@@ -3,7 +3,7 @@ title: "Publishing"
 description: "Publishing third-party providers to the Carina provider registry is not open yet."
 ---
 
-Publishing to the provider registry (`registry.carina-rs.dev`) is not open to third-party providers yet. Only the official `carina-rs/aws` and `carina-rs/awscc` providers are published there.
+Publishing to the provider registry (`registry.carina-rs.dev`) is not open to third-party providers yet. Only the official `carina-rs` providers, such as `carina-rs/aws`, `carina-rs/awscc` and `carina-rs/github`, are published there.
 
 This page will describe the process once it opens. Until then you can run your own registry; see [Registries](/providers/writing/registries/).
 
