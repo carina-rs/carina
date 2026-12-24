@@ -2890,9 +2890,9 @@ pub(crate) fn lift_map_key<P: crate::resource::ValueKind, B: BindingAddress>(
         .is_ok_and(|resolution| matches!(&resolution.attr.kind, AttrTypeKind::Enum { .. }));
     if is_enum {
         EnumValueResolver::with_defs(key_type, defs)
-            .resolve_state_text_without_suggestions(key)
+            .probe_state_text(key)
             .map(|c| Value::Concrete(ConcreteValue::CanonicalEnum(c)))
-            .unwrap_or_else(|_| Value::Concrete(ConcreteValue::enum_identifier(key.to_string())))
+            .unwrap_or_else(|| Value::Concrete(ConcreteValue::enum_identifier(key.to_string())))
     } else {
         Value::Concrete(ConcreteValue::String(key.to_string().into()))
     }
@@ -7241,14 +7241,11 @@ fn format_invalid_enum(
 ) -> String {
     let suggestion = value.as_plain().and_then(|value| {
         let input = value.rsplit('.').next().unwrap_or(value);
-        let names = |is_alias| {
-            expected
-                .iter()
-                .filter(move |candidate| candidate.is_alias() == is_alias)
-                .map(|candidate| candidate.value())
-                .collect::<Vec<_>>()
-        };
-        let suggested = suggest_similar_name(input, &names(false), &names(true))?;
+        let names = expected
+            .iter()
+            .map(ExpectedEnumVariant::value)
+            .collect::<Vec<_>>();
+        let suggested = suggest_similar_name(input, &names, &[])?;
         expected
             .iter()
             .find(|candidate| candidate.value() == suggested)
@@ -7304,9 +7301,8 @@ pub use crate::resource::DslSpelling;
 
 /// One candidate variant carried by `TypeError::InvalidEnumVariant` and
 /// `TypeError::StringLiteralExpectedEnum`. Retains the verified spelling's
-/// structured identity so IDE / LSP code actions can synthesize a fix without
-/// re-parsing the rendered string. The `Display` impl renders the same form
-/// the user should type — fully-qualified
+/// structured identity and exact DSL text for diagnostics and IDE edits.
+/// The `Display` impl renders the same form the user should type — fully-qualified
 /// (`awscc.sso.Assignment.TargetType.AWS_ACCOUNT`) when `provider` is set,
 /// bare (`fast`) otherwise. See #2220.
 ///
@@ -7321,7 +7317,7 @@ pub use crate::resource::DslSpelling;
 /// use carina_core::schema::{ExpectedEnumVariant, TypeIdentity};
 /// let identity = TypeIdentity::from_dotted("test.Mode");
 /// let text = format!("{identity}.fast");
-/// let _ = ExpectedEnumVariant::new(text, false);
+/// let _ = ExpectedEnumVariant::new(text);
 /// ```
 ///
 /// A checked spelling cannot be paired with an arbitrary second identity.
@@ -7329,7 +7325,7 @@ pub use crate::resource::DslSpelling;
 /// ```compile_fail,E0599
 /// use carina_core::schema::{DslSpelling, ExpectedEnumVariant, TypeIdentity};
 /// fn rebind(spelling: DslSpelling, identity: &TypeIdentity) {
-///     let _ = ExpectedEnumVariant::from_identity(identity, spelling, false);
+///     let _ = ExpectedEnumVariant::from_identity(identity, spelling);
 /// }
 /// ```
 ///
@@ -7338,27 +7334,26 @@ pub use crate::resource::DslSpelling;
 /// ```compile_fail,E0277
 /// use carina_core::schema::ExpectedEnumVariant;
 /// let _: ExpectedEnumVariant = serde_json::from_str(
-///     r#"{"text":"fast","value":"fast","is_alias":false}"#,
+///     r#"{"text":"fast"}"#,
 /// ).unwrap();
 /// ```
 ///
 /// Checked suggestions cannot be rewritten after construction.
 ///
 /// ```compile_fail,E0616
-/// use carina_core::schema::ExpectedEnumVariant;
-/// fn rewrite(mut variant: ExpectedEnumVariant) {
-///     variant.is_alias = true;
+/// use carina_core::schema::{DslSpelling, ExpectedEnumVariant};
+/// fn rewrite(mut variant: ExpectedEnumVariant, spelling: DslSpelling) {
+///     variant.spelling = spelling;
 /// }
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExpectedEnumVariant {
     spelling: DslSpelling,
-    is_alias: bool,
 }
 
 impl ExpectedEnumVariant {
-    pub fn new(spelling: DslSpelling, is_alias: bool) -> Self {
-        Self { spelling, is_alias }
+    pub fn new(spelling: DslSpelling) -> Self {
+        Self { spelling }
     }
 
     /// Provider segment, or `None` for bare enum members.
@@ -7380,11 +7375,6 @@ impl ExpectedEnumVariant {
         self.spelling.value()
     }
 
-    /// Whether code actions should prefer a canonical candidate over this one.
-    pub fn is_alias(&self) -> bool {
-        self.is_alias
-    }
-
     /// Original DSL text for edits and matching. Display is a diagnostic label.
     pub fn dsl_spelling(&self) -> String {
         self.spelling.as_str().to_owned()
@@ -7392,19 +7382,14 @@ impl ExpectedEnumVariant {
 
     /// Unchecked diagnostic text for renderer and payload tests only.
     #[cfg(any(test, feature = "test-utils"))]
-    pub fn from_namespaced_for_test(
-        namespace: Option<&str>,
-        type_name: &str,
-        value: &str,
-        is_alias: bool,
-    ) -> Self {
-        Self::from_identity_for_test(&enum_identity(type_name, namespace), value, is_alias)
+    pub fn from_namespaced_for_test(namespace: Option<&str>, type_name: &str, value: &str) -> Self {
+        Self::from_identity_for_test(&enum_identity(type_name, namespace), value)
     }
 
     /// Unchecked diagnostic text for renderer and payload tests only.
     #[cfg(any(test, feature = "test-utils"))]
-    pub fn from_identity_for_test(identity: &TypeIdentity, value: &str, is_alias: bool) -> Self {
-        Self::new(DslSpelling::new_for_test(identity.clone(), value), is_alias)
+    pub fn from_identity_for_test(identity: &TypeIdentity, value: &str) -> Self {
+        Self::new(DslSpelling::new_for_test(identity.clone(), value))
     }
 }
 
@@ -7412,10 +7397,8 @@ impl serde::Serialize for ExpectedEnumVariant {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeStruct;
 
-        let mut variant = serializer.serialize_struct("ExpectedEnumVariant", 3)?;
+        let mut variant = serializer.serialize_struct("ExpectedEnumVariant", 1)?;
         variant.serialize_field("text", self.spelling.as_str())?;
-        variant.serialize_field("value", self.value())?;
-        variant.serialize_field("is_alias", &self.is_alias())?;
         variant.end()
     }
 }

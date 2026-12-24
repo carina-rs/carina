@@ -3630,7 +3630,7 @@ mod tests {
             TypeError, TypeIdentity,
         };
         let raw = "bad\x1b[2J\x07";
-        let expected = ExpectedEnumVariant::from_namespaced_for_test(Some(raw), raw, raw, false);
+        let expected = ExpectedEnumVariant::from_namespaced_for_test(Some(raw), raw, raw);
         assert_eq!(expected.provider(), Some(raw));
         assert_eq!(expected.value(), raw);
         assert!(!expected.to_string().contains(['\x1b', '\x07']));

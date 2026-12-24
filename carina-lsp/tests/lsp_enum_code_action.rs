@@ -81,16 +81,14 @@ fn bare_identifier_invalid_emits_payload_and_quick_fix() {
 
     let payload = EnumDiagnosticData::from_diagnostic(diag).expect("payload present");
     assert_eq!(payload.kind(), EnumDiagnosticKind::BareInvalid);
-    // 1:1 `to_dsl` mappings collapse to canonical DSL-spelled entries.
-    let canonicals: Vec<_> = payload
-        .expected()
-        .iter()
-        .filter(|e| !e.is_alias())
-        .map(|e| e.value().to_owned())
-        .collect();
+    // 1:1 `to_dsl` mappings retain only the accepted DSL spellings.
+    let spellings: Vec<_> = payload.expected().iter().map(ToString::to_string).collect();
     assert_eq!(
-        canonicals,
-        vec!["enabled".to_string(), "suspended".to_string()]
+        spellings,
+        vec![
+            "aws.s3.Bucket.VersioningStatus.enabled",
+            "aws.s3.Bucket.VersioningStatus.suspended",
+        ]
     );
 
     let actions = code_actions_for_diagnostic(&dummy_uri(), diag);

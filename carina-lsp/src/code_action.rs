@@ -88,18 +88,6 @@ impl EnumDiagnosticWireData {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EnumVariantWireData {
     text: String,
-    value: String,
-    is_alias: bool,
-}
-
-impl EnumVariantWireData {
-    pub fn value(&self) -> &str {
-        &self.value
-    }
-
-    pub fn is_alias(&self) -> bool {
-        self.is_alias
-    }
 }
 
 impl std::fmt::Display for EnumVariantWireData {
@@ -163,7 +151,7 @@ pub(crate) fn enum_diagnostic_data_for_error(error: &TypeError) -> Option<EnumDi
         )),
         TypeError::UnionAlternativesMismatch { failures } => {
             let mut merged: Option<EnumDiagnosticData> = None;
-            // Alias metadata can differ while rendering the same edit text.
+            // Deduplicate candidates by the exact replacement text.
             let mut replacements = Vec::new();
             let mut has_non_enum_alternative = false;
 
@@ -239,19 +227,9 @@ pub fn code_actions_for_diagnostic(uri: &Url, diag: &Diagnostic) -> Vec<CodeActi
     };
     let has_non_enum_alternative = payload.has_non_enum_alternative;
 
-    // Drop alias entries when at least one canonical entry is present.
-    // The issue's spec: "skipping `is_alias = true` unless no canonical
-    // entry exists". Aliases (e.g. `enabled` for `Enabled`) are valid
-    // forms but the canonical name is the preferred fix.
-    let has_canonical = payload.expected.iter().any(|e| !e.is_alias);
-    let candidates: Vec<&EnumVariantWireData> = if has_canonical {
-        payload.expected.iter().filter(|e| !e.is_alias).collect()
-    } else {
-        payload.expected.iter().collect()
-    };
-
-    candidates
-        .into_iter()
+    payload
+        .expected
+        .iter()
         .map(|variant| {
             let title = format!("Replace with `{variant}`");
             let edit = TextEdit {
@@ -268,7 +246,7 @@ pub fn code_actions_for_diagnostic(uri: &Url, diag: &Diagnostic) -> Vec<CodeActi
                     changes: Some(changes),
                     ..Default::default()
                 }),
-                is_preferred: Some(!has_non_enum_alternative && !variant.is_alias),
+                is_preferred: Some(!has_non_enum_alternative),
                 ..Default::default()
             }
         })
@@ -297,17 +275,12 @@ mod tests {
     /// .VersioningStatus` shape stable across these tests so `Display`
     /// renders `aws.s3.Bucket.VersioningStatus.<value>` and the
     /// snapshot assertions stay readable.
-    fn s3_versioning_variant(
-        provider: Option<&str>,
-        value: &str,
-        is_alias: bool,
-    ) -> ExpectedEnumVariant {
+    fn s3_versioning_variant(provider: Option<&str>, value: &str) -> ExpectedEnumVariant {
         let namespace = provider.map(|provider| format!("{provider}.s3.Bucket"));
         ExpectedEnumVariant::from_namespaced_for_test(
             namespace.as_deref(),
             "VersioningStatus",
             value,
-            is_alias,
         )
     }
 
@@ -335,7 +308,7 @@ mod tests {
     #[test]
     fn provider_text_enum_quick_fix_preserves_raw_edit_and_sanitizes_title() {
         for raw in ["value\x1b[2J".to_string(), "a".repeat(9000)] {
-            let variant = ExpectedEnumVariant::from_namespaced_for_test(None, "Mode", &raw, false);
+            let variant = ExpectedEnumVariant::from_namespaced_for_test(None, "Mode", &raw);
             let diagnostic = diag_with_payload(EnumDiagnosticData::new(
                 EnumDiagnosticKind::BareInvalid,
                 vec![variant],
@@ -353,7 +326,7 @@ mod tests {
     fn payload_round_trips_via_diagnostic_data() {
         let original = EnumDiagnosticData::new(
             EnumDiagnosticKind::BareInvalid,
-            vec![s3_versioning_variant(Some("aws"), "Enabled", false)],
+            vec![s3_versioning_variant(Some("aws"), "Enabled")],
         );
         let diag = diag_with_payload(original.clone());
         let read = EnumDiagnosticData::from_diagnostic(&diag).expect("payload present");
@@ -367,7 +340,7 @@ mod tests {
     fn enum_payload_preserves_checked_variant_json_shape() {
         let original = EnumDiagnosticData::new(
             EnumDiagnosticKind::BareInvalid,
-            vec![s3_versioning_variant(Some("aws"), "Enabled", false)],
+            vec![s3_versioning_variant(Some("aws"), "Enabled")],
         );
         let json = serde_json::to_value(&original).unwrap();
         assert_eq!(
@@ -377,8 +350,6 @@ mod tests {
                 "kind": "bare_invalid",
                 "expected": [{
                     "text": "aws.s3.Bucket.VersioningStatus.Enabled",
-                    "value": "Enabled",
-                    "is_alias": false,
                 }],
                 "has_non_enum_alternative": false,
             }),
@@ -392,7 +363,7 @@ mod tests {
     fn code_action_inserts_payload_text_verbatim() {
         let mut diagnostic = diag_with_payload(EnumDiagnosticData::new(
             EnumDiagnosticKind::BareInvalid,
-            vec![s3_versioning_variant(Some("aws"), "Enabled", false)],
+            vec![s3_versioning_variant(Some("aws"), "Enabled")],
         ));
         let text = "sakura.security_control.EvaluationRule.EvaluationRuleId.server_no_public_ip";
         diagnostic.data.as_mut().unwrap()["expected"][0]["text"] = text.into();
@@ -420,7 +391,7 @@ mod tests {
             data: Some(serde_json::json!({
                 "tag": "carina_enum_mismatch",
                 "kind": "bare_invalid",
-                "expected": [s3_versioning_variant(Some("aws"), "Enabled", false)],
+                "expected": [s3_versioning_variant(Some("aws"), "Enabled")],
             })),
             ..Default::default()
         };
@@ -447,14 +418,12 @@ mod tests {
     }
 
     #[test]
-    fn aliases_are_skipped_when_canonical_entry_exists() {
+    fn all_candidates_produce_code_actions_in_declaration_order() {
         let payload = EnumDiagnosticData::new(
             EnumDiagnosticKind::BareInvalid,
             vec![
-                s3_versioning_variant(Some("aws"), "Enabled", false),
-                s3_versioning_variant(Some("aws"), "enabled", true),
-                s3_versioning_variant(Some("aws"), "Suspended", false),
-                s3_versioning_variant(Some("aws"), "suspended", true),
+                s3_versioning_variant(Some("aws"), "enabled"),
+                s3_versioning_variant(Some("aws"), "suspended"),
             ],
         );
         let diag = diag_with_payload(payload);
@@ -463,27 +432,10 @@ mod tests {
         assert_eq!(
             titles,
             vec![
-                "Replace with `aws.s3.Bucket.VersioningStatus.Enabled`",
-                "Replace with `aws.s3.Bucket.VersioningStatus.Suspended`",
+                "Replace with `aws.s3.Bucket.VersioningStatus.enabled`",
+                "Replace with `aws.s3.Bucket.VersioningStatus.suspended`",
             ],
-            "alias entries should be filtered out when canonicals are present"
-        );
-    }
-
-    #[test]
-    fn aliases_are_kept_when_no_canonical_entry_exists() {
-        // Defensive: if a malformed payload contains only aliases, the
-        // user should still get *something* actionable.
-        let payload = EnumDiagnosticData::new(
-            EnumDiagnosticKind::BareInvalid,
-            vec![s3_versioning_variant(Some("aws"), "enabled", true)],
-        );
-        let diag = diag_with_payload(payload);
-        let actions = code_actions_for_diagnostic(&dummy_uri(), &diag);
-        assert_eq!(actions.len(), 1);
-        assert_eq!(
-            actions[0].title,
-            "Replace with `aws.s3.Bucket.VersioningStatus.enabled`"
+            "all checked candidates should produce a code action in declaration order"
         );
     }
 
@@ -495,7 +447,7 @@ mod tests {
         // identifier in that range drops the quotes too.
         let payload = EnumDiagnosticData::new(
             EnumDiagnosticKind::StringLiteral,
-            vec![s3_versioning_variant(Some("aws"), "Enabled", false)],
+            vec![s3_versioning_variant(Some("aws"), "Enabled")],
         );
         let diag = diag_with_payload(payload);
         let actions = code_actions_for_diagnostic(&dummy_uri(), &diag);
@@ -513,7 +465,7 @@ mod tests {
         let payload = EnumDiagnosticData::new(
             EnumDiagnosticKind::BareInvalid,
             vec![ExpectedEnumVariant::from_namespaced_for_test(
-                None, "Mode", "fast", false,
+                None, "Mode", "fast",
             )],
         );
         let diag = diag_with_payload(payload);
@@ -522,10 +474,10 @@ mod tests {
     }
 
     #[test]
-    fn canonical_action_is_marked_preferred() {
+    fn enum_action_is_marked_preferred() {
         let payload = EnumDiagnosticData::new(
             EnumDiagnosticKind::BareInvalid,
-            vec![s3_versioning_variant(Some("aws"), "Enabled", false)],
+            vec![s3_versioning_variant(Some("aws"), "Enabled")],
         );
         let diag = diag_with_payload(payload);
         let actions = code_actions_for_diagnostic(&dummy_uri(), &diag);

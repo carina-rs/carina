@@ -59,7 +59,7 @@ impl DslSpelling {
         &self.identity
     }
 
-    /// The member tail, for structured diagnostic payloads and map keys.
+    /// The member tail in DSL spelling, for suggestions and map keys.
     pub fn value(&self) -> &str {
         &self.value
     }
@@ -479,8 +479,8 @@ impl EnumValueResolver<'_, Compiled> {
         };
         // Use the same acceptance path as resolve_raw, suppressing diagnostic
         // suggestions so a rejected candidate cannot recursively suggest itself.
-        match self.resolve_raw_without_suggestions(&raw) {
-            Ok(resolved) if resolved.api_value() == api_value => {
+        match self.probe_raw(&raw) {
+            Some(resolved) if resolved.api_value() == api_value => {
                 EnumSpelling::Writable(DslSpelling {
                     identity: identity.clone(),
                     value: candidate,
@@ -503,7 +503,7 @@ impl EnumValueResolver<'_, Compiled> {
                     return None;
                 };
                 seen.insert(spelling.as_str().to_owned())
-                    .then(|| ExpectedEnumVariant::new(spelling, false))
+                    .then(|| ExpectedEnumVariant::new(spelling))
             })
             .collect()
     }
@@ -520,15 +520,12 @@ impl EnumValueResolver<'_, Compiled> {
     }
 
     pub fn resolve_raw(&self, raw: &RawEnumIdentifier) -> Result<CanonicalEnumValue, TypeError> {
-        self.resolve_raw_without_suggestions(raw)
+        self.resolve_text(raw.as_str(), EnumInputPhase::RawDsl)
             .map_err(|error| self.with_expected_variants(error))
     }
 
-    fn resolve_raw_without_suggestions(
-        &self,
-        raw: &RawEnumIdentifier,
-    ) -> Result<CanonicalEnumValue, TypeError> {
-        self.resolve_text(raw.as_str(), EnumInputPhase::RawDsl)
+    fn probe_raw(&self, raw: &RawEnumIdentifier) -> Option<CanonicalEnumValue> {
+        self.resolve_text(raw.as_str(), EnumInputPhase::RawDsl).ok()
     }
 
     /// Resolve one authored DSL member and return both its canonical API value
@@ -541,9 +538,9 @@ impl EnumValueResolver<'_, Compiled> {
         &self,
         raw: &RawEnumIdentifier,
     ) -> Option<(CanonicalEnumValue, ExpectedEnumVariant)> {
-        let canonical = match self.resolve_raw_without_suggestions(raw) {
-            Ok(canonical) => canonical,
-            Err(_) if matches!(raw.parsed(), RawEnumIdentifierParts::Bare { .. }) => {
+        let canonical = match self.probe_raw(raw) {
+            Some(canonical) => canonical,
+            None if matches!(raw.parsed(), RawEnumIdentifierParts::Bare { .. }) => {
                 // Binding-shadow detection is intentionally broader than
                 // normal DSL value acceptance: a lexical binding can collide
                 // with either the preferred DSL alias (`vpc`) or the
@@ -551,29 +548,25 @@ impl EnumValueResolver<'_, Compiled> {
                 // still rejected as an ordinary authored enum value, but it
                 // must be recognized here so the diagnostic can offer the
                 // TypeIdentity-derived accepted spelling.
-                self.resolve_state_text_without_suggestions(raw.as_str())
-                    .ok()?
+                self.probe_state_text(raw.as_str())?
             }
-            Err(_) => return None,
+            None => return None,
         };
         let EnumSpelling::Writable(spelling) = self.spelling_for(canonical.api_value()) else {
             return None;
         };
-        let qualified = ExpectedEnumVariant::new(spelling, false);
+        let qualified = ExpectedEnumVariant::new(spelling);
         Some((canonical, qualified))
     }
 
     pub fn resolve_state_text(&self, text: &str) -> Result<CanonicalEnumValue, TypeError> {
-        self.resolve_state_text_without_suggestions(text)
+        self.resolve_text(text, EnumInputPhase::StateText)
             .map_err(|error| self.with_expected_variants(error))
     }
 
-    /// Resolve state text for internal probes whose callers discard errors.
-    pub(crate) fn resolve_state_text_without_suggestions(
-        &self,
-        text: &str,
-    ) -> Result<CanonicalEnumValue, TypeError> {
-        self.resolve_text(text, EnumInputPhase::StateText)
+    /// Probe state text without constructing diagnostic suggestions.
+    pub(crate) fn probe_state_text(&self, text: &str) -> Option<CanonicalEnumValue> {
+        self.resolve_text(text, EnumInputPhase::StateText).ok()
     }
 
     fn with_expected_variants(&self, mut error: TypeError) -> TypeError {
@@ -1338,7 +1331,7 @@ mod tests {
             assert_eq!(spelling.identity(), &identity);
             assert_eq!(spelling.value(), "tcp");
             assert_eq!(spelling.as_str(), emitted);
-            let expected = ExpectedEnumVariant::new(spelling, false);
+            let expected = ExpectedEnumVariant::new(spelling);
             assert_eq!(expected.dsl_spelling(), emitted);
             let value = crate::resource::ExpandedValue::Concrete(ConcreteValue::enum_identifier(
                 expected.dsl_spelling(),

@@ -2043,7 +2043,7 @@ mod provider_config_tests {
                 attribute: None,
                 type_name: "Mode".into(),
                 expected: vec![crate::schema::ExpectedEnumVariant::from_identity_for_test(
-                    &identity, "COMMON", false,
+                    &identity, "COMMON",
                 )],
                 extra_message: None,
             },
