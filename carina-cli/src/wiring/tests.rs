@@ -5655,7 +5655,7 @@ fn moved_block_resolves_routed_instance_on_from_and_to() {
     // `moved` block addresses are routing-agnostic by construction
     // (the type makes routing unrepresentable here).
     let state_blocks: Vec<carina_core::parser::ExpandedStateBlock> = vec![StateBlock::Moved {
-        addresses: MovedAddresses::new("aws", "route53.RecordSet", "old_record", "new_record"),
+        addresses: MovedAddresses::for_test("aws", "route53.RecordSet", "old_record", "new_record"),
     }];
 
     let moved_pairs = materialize_moved_states(
@@ -6756,7 +6756,7 @@ fn test_materialize_moved_states_warns_on_missing_from() {
     use carina_state::state::{ResourceState, StateFile};
 
     let state_blocks: Vec<carina_core::parser::ExpandedStateBlock> = vec![StateBlock::Moved {
-        addresses: MovedAddresses::new("awscc", "s3.Bucket", "old_bucket", "new_bucket"),
+        addresses: MovedAddresses::for_test("awscc", "s3.Bucket", "old_bucket", "new_bucket"),
     }];
     let mut warnings = Vec::new();
     let moved_pairs = materialize_moved_states_with_warning_sink(
@@ -7030,12 +7030,7 @@ fn detected_move_identity_pairs(moves: &[ResolvedMove]) -> Vec<(String, String)>
 }
 
 fn test_detected_bucket_move(origin: &str, projected_from: &str, to: &str) -> ResolvedMove {
-    AnonymousIdStateInfo::try_without_comparable_attributes(
-        bucket_id(origin),
-        Some(bucket_id(projected_from)),
-    )
-    .expect("test move source and projection have the same provider and resource type")
-    .move_to(bucket_id(to))
+    ResolvedMove::for_test(bucket_id(origin), bucket_id(projected_from), bucket_id(to))
 }
 
 #[test]
@@ -7601,7 +7596,7 @@ fn test_plan_allows_from_absent_to_present_idempotent_noop() {
     let desired = Vec::new();
     let state_file = Some(bucket_state_file(&["already_moved"]));
     let state_blocks: Vec<carina_core::parser::ExpandedStateBlock> = vec![StateBlock::Moved {
-        addresses: MovedAddresses::new("awscc", "s3.Bucket", "old_name", "already_moved"),
+        addresses: MovedAddresses::for_test("awscc", "s3.Bucket", "old_name", "already_moved"),
     }];
     let mut warnings = Vec::new();
 
@@ -9566,7 +9561,7 @@ fn test_stale_moved_block_releases_claims() {
         "subnet-a",
     )];
     let state_blocks: Vec<carina_core::parser::ExpandedStateBlock> = vec![StateBlock::Moved {
-        addresses: MovedAddresses::new(
+        addresses: MovedAddresses::for_test(
             "awscc",
             "ec2.SubnetRouteTableAssociation",
             "does_not_exist",
@@ -9644,7 +9639,7 @@ fn moved_blocks_are_honored_before_heuristic_reconciliation_for_five_renames() {
             .expect("test state setup must be valid");
         resources.push(desired_association(&desired_name, &binding, &subnet_id));
         state_blocks.push(StateBlock::Moved {
-            addresses: MovedAddresses::new(
+            addresses: MovedAddresses::for_test(
                 "awscc",
                 "ec2.SubnetRouteTableAssociation",
                 test_identity(old_name.clone()),

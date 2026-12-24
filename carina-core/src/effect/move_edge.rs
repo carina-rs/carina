@@ -5,7 +5,8 @@ use crate::resource::{LoopElementOrigin, ResolvedResourceId, ResourceId};
 
 /// A move emitted by address reconciliation or decoded from a saved plan.
 ///
-/// Loose IDs cannot construct an edge:
+/// JSON deserialization deliberately remains a way to obtain an edge for saved plans.
+/// The public production Rust API exposes no constructor from loose IDs:
 ///
 /// ```compile_fail,E0451
 /// use carina_core::{effect::MoveEdge, resource::ResolvedResourceId};
@@ -70,10 +71,11 @@ impl MoveEdge {
     }
 }
 
-/// Capability to rebind current state along one real move edge.
+/// Capability to rebind current state along one move edge.
 ///
-/// Only [`MoveEdge::authority`] and [`super::ResolvedMove::authority`] mint it.
-/// Rebinding checks the record's complete source ID before changing it.
+/// Obtain it through [`MoveEdge::authority`] or [`super::ResolvedMove::authority`].
+/// Rebinding checks the record's complete source ID; restoring checks its complete
+/// destination ID before changing it.
 ///
 /// ```compile_fail,E0451
 /// use carina_core::{effect::MoveAuthority, resource::ResolvedResourceId};

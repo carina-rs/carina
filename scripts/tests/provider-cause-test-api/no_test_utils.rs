@@ -23,6 +23,18 @@ pub fn move_edge(
     let _ = carina_core::effect::MoveEdge::for_test(from, to, None);
 }
 
+pub fn resolved_move(
+    origin: carina_core::resource::ResolvedResourceId,
+    projected_from: carina_core::resource::ResolvedResourceId,
+    to: carina_core::resource::ResolvedResourceId,
+) {
+    let _ = carina_core::effect::ResolvedMove::for_test(origin, projected_from, to);
+}
+
+pub fn moved_addresses() {
+    let _ = carina_core::parser::MovedAddresses::for_test("mock", "test.resource", "old", "new");
+}
+
 pub fn persisted_move(
     mut current: carina_core::state_document::CurrentInstance,
     authority: carina_core::effect::MoveAuthority<'_>,

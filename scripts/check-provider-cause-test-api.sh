@@ -73,9 +73,14 @@ with tempfile.TemporaryDirectory(prefix="carina-provider-cause-api-") as tempora
     missing_methods = {
         name for error in errors for name in expected_methods if f"`{name}`" in error["message"]
     }
+    expected_fixtures = {("MoveEdge", "for_test"), ("ResolvedMove", "for_test"), ("MovedAddresses", "for_test")}
+    missing_fixtures = {
+        (type_name, method) for error in errors for type_name, method in expected_fixtures
+        if f"`{type_name}`" in error["message"] and f"`{method}`" in error["message"]
+    }
     if result.returncode == 0:
         sys.exit("ERROR: provider predicates, native encoding or move fixtures are exposed")
-    if result.returncode != 101 or missing_methods != expected_methods or any(
+    if result.returncode != 101 or missing_methods != expected_methods or missing_fixtures != expected_fixtures or any(
         (error.get("code") or {}).get("code") != "E0599"
         or not any(f"`{name}`" in error["message"] for name in expected_methods)
         for error in errors

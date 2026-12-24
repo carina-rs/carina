@@ -3485,7 +3485,16 @@ impl AnonymousIdStateInfo {
     }
 
     /// Build a detected move from this validated persisted/projected state row.
-    pub fn move_to(&self, to: ResolvedResourceId) -> ResolvedMove {
+    ///
+    /// Only core reconciliation may choose the destination:
+    ///
+    /// ```compile_fail,E0624
+    /// use carina_core::{effect::ResolvedMove, identifier::AnonymousIdStateInfo, resource::ResolvedResourceId};
+    /// fn forge(row: &AnonymousIdStateInfo, to: ResolvedResourceId) -> ResolvedMove {
+    ///     row.move_to(to)
+    /// }
+    /// ```
+    pub(crate) fn move_to(&self, to: ResolvedResourceId) -> ResolvedMove {
         ResolvedMove::from_detected_rename(self.origin_id.clone(), self.projected_id.clone(), to)
     }
 }

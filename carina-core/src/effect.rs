@@ -1164,7 +1164,8 @@ impl From<ChangedCreateOnly> for Vec<String> {
 /// It retains the persisted origin separately from the projected source and
 /// mints authority for transferring current state from that projected source.
 ///
-/// Arbitrary resolved IDs are not sufficient to mint move authority:
+/// Production callers obtain moves through core address resolution or rename
+/// detection; its production constructors accepting loose IDs are crate-private:
 ///
 /// ```compile_fail
 /// use carina_core::effect::ResolvedMove;
@@ -1204,7 +1205,18 @@ impl ResolvedMove {
     /// Provider-instance routing is deliberately inherited from the resolved
     /// ids because the DSL addresses do not carry it. Provider, resource type,
     /// and identity must agree with the block on both sides.
-    pub fn from_moved_block(
+    ///
+    /// Only core address resolution may construct this capability:
+    ///
+    /// ```compile_fail,E0624
+    /// use carina_core::{effect::{ResolvedMove, ResolvedMoveMismatch}, parser::MovedAddresses, resource::ResolvedResourceId};
+    /// fn forge(addresses: &MovedAddresses, from: ResolvedResourceId, to: ResolvedResourceId)
+    ///     -> Result<ResolvedMove, ResolvedMoveMismatch>
+    /// {
+    ///     ResolvedMove::from_moved_block(addresses, from, to)
+    /// }
+    /// ```
+    pub(crate) fn from_moved_block(
         addresses: &MovedAddresses,
         from: ResolvedResourceId,
         to: ResolvedResourceId,
@@ -1240,6 +1252,16 @@ impl ResolvedMove {
             projected_from,
             to,
         }
+    }
+
+    #[cfg(any(test, feature = "test-utils"))]
+    #[doc(hidden)]
+    pub fn for_test(
+        origin: ResolvedResourceId,
+        projected_from: ResolvedResourceId,
+        to: ResolvedResourceId,
+    ) -> Self {
+        Self::from_detected_rename(origin, projected_from, to)
     }
 
     fn matches_address(resolved: &ResolvedResourceId, declared: &StateBlockAddress) -> bool {
