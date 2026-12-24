@@ -4146,7 +4146,7 @@ pub struct MovedAddresses {
     from_name: crate::resource::ResourceIdentity,
     to_name: crate::resource::ResourceIdentity,
     #[serde(skip, default)]
-    to_span: Option<SourceSpan>,
+    to_location: Option<super::DeclarationLocation>,
 }
 
 impl MovedAddresses {
@@ -4175,7 +4175,7 @@ impl MovedAddresses {
             to_name: crate::resource::ResourceIdentity::new(
                 crate::utils::canonicalize_map_key_address(to_name.as_str()),
             ),
-            to_span: None,
+            to_location: None,
         }
     }
 
@@ -4190,8 +4190,11 @@ impl MovedAddresses {
         Self::new(provider, resource_type, from_name, to_name)
     }
 
-    pub(in crate::parser) fn with_to_span(mut self, to_span: SourceSpan) -> Self {
-        self.to_span = Some(to_span);
+    pub(in crate::parser) fn with_to_location(
+        mut self,
+        to_location: super::DeclarationLocation,
+    ) -> Self {
+        self.to_location = Some(to_location);
         self
     }
 
@@ -4213,9 +4216,14 @@ impl MovedAddresses {
         }
     }
 
+    /// Parser location of the authored destination address, when available.
+    pub fn to_location(&self) -> Option<&super::DeclarationLocation> {
+        self.to_location.as_ref()
+    }
+
     /// Parser span of the authored destination address, when available.
     pub fn to_span(&self) -> Option<SourceSpan> {
-        self.to_span
+        self.to_location().map(super::DeclarationLocation::span)
     }
 }
 
