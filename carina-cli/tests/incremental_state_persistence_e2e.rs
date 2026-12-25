@@ -46,18 +46,25 @@ fn apply_persists_a_completed_create_before_sigkill() {
     .unwrap();
     assert!(provider["states"][identifier.as_str()].is_object());
     assert!(
-        state
-            .find_resource("mock", "test.resource", BLOCKED)
-            .is_none(),
-        "the provider operation that never returned must not be persisted"
+        matches!(
+            state
+                .find_resource("mock", "test.resource", BLOCKED)
+                .map(|row| row.current()),
+            Some(carina_state::CurrentInstance::CreateOutcomeUnknown { .. })
+        ),
+        "the dispatched create that never returned must retain its outcome-unknown record"
     );
 
     let plan = fixture.output(&["plan", "."], &[]);
-    assert!(plan.status.success(), "plan failed: {}", output_text(&plan));
-    let stdout = String::from_utf8_lossy(&plan.stdout);
+    let text = output_text(&plan);
     assert!(
-        stdout.contains("Plan: 1 to add, 0 to change, 0 to destroy."),
-        "the follow-up plan must create only the unfinished resource:\n{stdout}"
+        !plan.status.success(),
+        "the unanswered create must block the next plan\n{text}"
+    );
+    assert!(text.contains("outcome is unknown"), "{text}");
+    assert!(
+        text.contains(&format!("mock.test.resource.{BLOCKED}")),
+        "the blocked plan must identify {BLOCKED}\n{text}"
     );
 }
 

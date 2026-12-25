@@ -1,5 +1,5 @@
 use super::{
-    AppError, ApplyStateSave, ApplyStateSaveInputs, DeletedInstanceKey, ExecutionResult, HashSet,
+    AppError, ApplyStateSave, ApplyStateSaveInputs, CheckpointResult, DeletedInstanceKey, HashSet,
     ResourceId, StateFile, build_state_after_apply_with_comparisons,
 };
 use crate::commands::shared::managed_refresh::{MissingStateRetirements, SkippedRetirement};
@@ -38,7 +38,7 @@ impl<S: Clone> ApplyStateSaveInputs<S> {
     pub(crate) fn build_state(
         &self,
         mut state: StateFile,
-        result: &ExecutionResult<S>,
+        result: &CheckpointResult<S>,
     ) -> Result<PostWritebackState, AppError> {
         #[allow(clippy::iter_over_hash_type)]
         // commutative: evidence is indexed by routed identity into an ordered map
@@ -54,18 +54,13 @@ impl<S: Clone> ApplyStateSaveInputs<S> {
             ApplyStateSave {
                 state_file: state,
                 sorted_resources: &self.sorted_resources,
-                runtime_synthesized_resources: &result.runtime_synthesized_resources,
-                managed_current: &result.managed_current,
-                applied_states: &result.applied_states,
+                cumulative: result,
                 plan: &self.plan,
-                successfully_deleted: &result.successfully_deleted,
-                failed_refreshes: &result.failed_refreshes,
                 schemas: &self.schemas,
             },
             self.planned_secret_hashes.as_ref(),
             &self.comparisons,
             self.references.as_ref(),
-            &result.replacement_writeback,
             self.final_desired.as_ref(),
             &self.removals,
         )?;

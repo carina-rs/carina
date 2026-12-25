@@ -9049,9 +9049,10 @@ async fn dropped_key_create_rows(secret: bool, nested: bool) -> [ResourceState; 
             carina_core::shutdown::ShutdownToken::running(),
         )
         .await;
-        let ExecutionOutcome::Completed(mut result) = outcome else {
+        let ExecutionOutcome::Completed(result) = outcome else {
             panic!("fixture execution must finish");
         };
+        let mut result = carina_core::test_utils::execution_result(result);
         result
             .applied_states
             .remove(&resource.id)
@@ -9282,7 +9283,8 @@ fn in_flight_create_records_only_prepared_sent_prefix_names() {
                 .preserve(ProviderError::internal("create remains in flight")))))
         });
         let boundary = crate::provider_text_fixtures::boundary(Box::new(provider));
-        let (create, _cancellation) = carina_core::executor::dispatch_create(&boundary, prepared);
+        let (create, _cancellation) =
+            carina_core::test_utils::prepared_write::dispatch_create_outcome(&boundary, prepared);
         let Err(failure) = ready_for_test(create) else {
             panic!("fixture create must remain in flight");
         };
@@ -9422,7 +9424,8 @@ fn in_flight_create_explicit_matches_applied_after_request_canonicalization() {
             .preserve(ProviderError::internal("create remains in flight")))))
     });
     let boundary = crate::provider_text_fixtures::boundary(Box::new(provider));
-    let (create, _cancellation) = carina_core::executor::dispatch_create(&boundary, prepared);
+    let (create, _cancellation) =
+        carina_core::test_utils::prepared_write::dispatch_create_outcome(&boundary, prepared);
     let Err(failure) = ready_for_test(create) else {
         panic!("fixture create must remain in flight")
     };

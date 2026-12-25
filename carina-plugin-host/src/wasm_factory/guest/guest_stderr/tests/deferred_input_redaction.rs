@@ -154,7 +154,7 @@ async fn guest_stderr_round5_deferred_ref_grows_during_and_after_create() {
         schemas: &schemas,
         parallelism: std::num::NonZeroUsize::new(1).unwrap(),
         precompleted_success_count: 0,
-        checkpoint_sink: ExecutionCheckpointSink::new(|_| {}),
+        checkpoint_sink: ExecutionCheckpointSink::noop(),
     };
     let ExecutionOutcome::Completed(result) = execute_live_plan_for_test(
         provider.provider(),
@@ -166,7 +166,7 @@ async fn guest_stderr_round5_deferred_ref_grows_during_and_after_create() {
     else {
         panic!("execution cancelled")
     };
-    assert_eq!(result.failure_count(), 1);
+    assert_eq!(result.result().failure_count(), 1);
     stderr.write_line(&format!("after {SECRET}")).unwrap();
     stderr.flush_pending().unwrap();
     let text = capture.text();

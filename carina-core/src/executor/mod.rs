@@ -12,6 +12,7 @@
 //! - `replace`: Shared update patch helpers
 
 pub(crate) mod basic;
+pub(crate) mod checkpoint;
 mod deferred_dispatch;
 mod delete;
 mod import;
@@ -27,6 +28,11 @@ mod replace;
 pub(super) mod scheduler;
 pub(crate) mod wait;
 
+pub use checkpoint::{
+    CheckpointResult, CheckpointWriteError, CreateRecordRows, ExecutionCheckpoint,
+    ExecutionCheckpointSink, ExecutionWriteback, RecordedCreate, Written,
+    dispatch_create_for_writeback,
+};
 pub use deferred_dispatch::{
     AnonymousIdentityCollisionSource, DeferredChildOperation, DeferredCreateFailure,
 };
@@ -142,11 +148,10 @@ use crate::binding_index::{ResolvedBindings, SecretPreservingAttributes};
 use crate::effect::{DeletedInstanceKey, Effect};
 use crate::parser::ResolvedProviderConfigs;
 use crate::provider::{
-    AppliedIdentifier, CreateRequest, HostCreateFailure, HostCreateOutcome, HostError,
-    HostIdentifiedCreate, HostNormalizer, HostPartialReadDiagnostic, HostProvider,
-    HostResumeFailure, HostResumeOutcome, InFlightCreate, PlannedPatchOp, ProviderReadyDataSource,
-    ResumeCreateRequest, SentAttributes, SentDesiredAttributes, UnknownCreateOutcome,
-    UpdateRequest,
+    AppliedIdentifier, CreateRequest, HostCreateOutcome, HostError, HostIdentifiedCreate,
+    HostNormalizer, HostPartialReadDiagnostic, HostProvider, HostResumeFailure, HostResumeOutcome,
+    InFlightCreate, PlannedPatchOp, ProviderReadyDataSource, ResumeCreateRequest, SentAttributes,
+    SentDesiredAttributes, UnknownCreateOutcome, UpdateRequest,
 };
 #[cfg(test)]
 use crate::resource::ApplyTimeUnknown;
@@ -161,34 +166,6 @@ use parallel::execute_effects_sequential;
 
 pub const TEST_UNCAPPED: NonZeroUsize = NonZeroUsize::new(usize::MAX).unwrap();
 
-mod create_dispatch {
-    use super::{HostCreateFailure, HostCreateOutcome, HostProvider, dispatch_create_with_attempt};
-
-    /// Dispatch a permitted create with its cancellation receiver and raw host outcome.
-    pub fn dispatch_create<'a, P: HostProvider + ?Sized>(
-        provider: &'a P,
-        permit: crate::replacement::CreatePermit,
-    ) -> (
-        impl std::future::Future<Output = Result<HostCreateOutcome, HostCreateFailure>> + 'a,
-        crate::provider::CreateCallCancellationReceiver,
-    ) {
-        let (reporter, cancellation) = crate::provider::CreateCallCancellationReporter::channel();
-        (
-            async move {
-                let attempt = crate::provider::CreateAttempt::from_permit(&permit, reporter);
-                dispatch_create_with_attempt(provider, permit, attempt).await
-            },
-            cancellation,
-        )
-    }
-}
-
-#[cfg(any(test, feature = "test-utils"))]
-#[doc(hidden)]
-pub use create_dispatch::dispatch_create;
-#[cfg(not(any(test, feature = "test-utils")))]
-pub(crate) use create_dispatch::dispatch_create;
-
 /// A completed create's identifier, provider state, and prepared writeback evidence.
 #[derive(Debug)]
 pub struct CreateWriteback {
@@ -197,87 +174,6 @@ pub struct CreateWriteback {
     pub request: AcceptedRequest,
     pub diagnostic: Option<HostPartialReadDiagnostic>,
     pub read_back_end: crate::provider::ReadBackEnd,
-}
-
-/// Dispatch a prepared create and retain its desired values for every writeback result.
-///
-/// Core mints the initial-attempt witness and cancellation receiver during
-/// dispatch. The supervising caller must retain the receiver until the returned
-/// future settles. Executor-owned abandonment paths drain it before saving
-/// the cancellation classification.
-/// A caller cannot replace the admitted request, even at the same identity:
-///
-/// ```compile_fail,E0061
-/// use carina_core::{executor::dispatch_create_for_writeback, provider::{CreateRequest, HostProvider}, replacement::CreatePermit};
-/// fn create_dispatch_rejects_a_permit_for_another_target(provider: &dyn HostProvider, permit: CreatePermit, other: CreateRequest) {
-///     let _ = dispatch_create_for_writeback(provider, permit, other);
-/// }
-/// ```
-///
-/// Raw resource IDs cannot authorize a create, including a replacement:
-///
-/// ```compile_fail,E0308
-/// use carina_core::{executor::dispatch_create_for_writeback, provider::HostProvider, resource::ResourceId};
-/// fn bypass(provider: &dyn HostProvider, target: &ResourceId) {
-///     let _ = dispatch_create_for_writeback(provider, target);
-/// }
-/// ```
-/// The former raw dispatch shape cannot bypass either admission check:
-///
-/// ```compile_fail,E0061
-/// use carina_core::{executor::dispatch_create_for_writeback, provider::{CreateRequest, HostProvider}, resource::ResourceId};
-/// fn bypass(provider: &dyn HostProvider, id: &ResourceId, request: CreateRequest) {
-///     let _ = dispatch_create_for_writeback(provider, id, request);
-/// }
-/// ```
-///
-/// A discharged request alone cannot bypass scheduler readiness:
-///
-/// ```compile_fail,E0308
-/// use carina_core::{executor::{dispatch_create_for_writeback, PreparedWrite}, provider::{CreateRequest, HostProvider}};
-/// fn bypass(provider: &dyn HostProvider, discharged: PreparedWrite<CreateRequest>) {
-///     let _ = dispatch_create_for_writeback(provider, discharged);
-/// }
-/// ```
-///
-/// Preparing and checking a raw request cannot manufacture scheduler readiness:
-///
-/// ```compile_fail,E0277
-/// use carina_core::{
-///     executor::{prepare_create_request, ProviderPreparationContext},
-///     replacement::CreatePermit, resource::Resource,
-/// };
-/// async fn bypass(raw: Resource, context: &ProviderPreparationContext<'_>) -> CreatePermit {
-///     let request = prepare_create_request(raw, context).await.unwrap();
-///     request.into()
-/// }
-/// ```
-pub fn dispatch_create_for_writeback<'a, P: HostProvider + ?Sized>(
-    provider: &'a P,
-    permit: crate::replacement::CreatePermit,
-) -> (
-    impl std::future::Future<Output = Result<CreateWriteback, HostCreateFailure>> + 'a,
-    crate::provider::CreateCallCancellationReceiver,
-) {
-    let request = AcceptedRequest::from_prepared_create(permit.prepared_write());
-    let (create, cancellation) = dispatch_create(provider, permit);
-    (
-        async move {
-            create.await.map(|outcome| {
-                let identifier = outcome.identifier().clone();
-                let (state, request, diagnostic, read_back_end) =
-                    complete_create_for_writeback(outcome, request);
-                CreateWriteback {
-                    identifier,
-                    state,
-                    request,
-                    diagnostic,
-                    read_back_end,
-                }
-            })
-        },
-        cancellation,
-    )
 }
 
 /// Scheduled update dispatch also consumes the exact checked patch.
@@ -310,55 +206,6 @@ pub async fn dispatch_update<P: HostProvider + ?Sized>(
     let identifier = permit.identifier.clone();
     let attempt = crate::provider::UpdateAttempt::new(permit);
     provider.update(&id, &identifier, request, attempt).await
-}
-
-async fn dispatch_create_with_attempt<P: HostProvider + ?Sized>(
-    provider: &P,
-    permit: crate::replacement::CreatePermit,
-    attempt: crate::provider::CreateAttempt,
-) -> Result<HostCreateOutcome, HostCreateFailure> {
-    let (request, writeback) = permit.into_write().into_parts();
-    let id = request.resource().id.clone();
-    let request_attributes = writeback.sent_attributes().as_set();
-    match provider.create(&id, request, attempt).await {
-        Ok(outcome) => Ok(outcome),
-        Err(failure) => match failure.into_kind() {
-            crate::provider::CreateFailureKind::OutcomeUnknown { unknown, error } => Err(
-                HostCreateFailure::outcome_unknown_at_dispatch(unknown, error),
-            ),
-            crate::provider::CreateFailureKind::IdentifierReported { identified, error } => {
-                let (identified, valid) = identified.validate_request_sent(request_attributes);
-                let identified = identified.into_writeback(writeback);
-                let error = if valid {
-                    error
-                } else {
-                    HostError::internal_caused_by(
-                        "provider returned sent attributes outside the checked create request",
-                        error,
-                    )
-                    .for_resource(id.clone())
-                };
-                Err(HostCreateFailure::identifier_reported(identified, error))
-            }
-            crate::provider::CreateFailureKind::InFlight { pending, error } => {
-                let (pending, valid) = pending.validate_fresh_sent(request_attributes);
-                let pending = pending.into_writeback(writeback);
-                let error = if valid {
-                    error
-                } else {
-                    HostError::internal_caused_by(
-                        "provider returned sent attributes outside the checked create request",
-                        error,
-                    )
-                    .for_resource(id.clone())
-                };
-                Err(HostCreateFailure::in_flight(pending, error))
-            }
-            crate::provider::CreateFailureKind::NoResource(error) => {
-                Err(HostCreateFailure::not_created_at_dispatch(error))
-            }
-        },
-    }
 }
 
 /// Dispatch a checked resume request through the same sent-attribute
@@ -969,49 +816,6 @@ pub async fn read_data_source_with_retry_observed(
         }
     }
     unreachable!()
-}
-
-/// Non-blocking handoff for accumulated execution snapshots.
-///
-/// The executor only clones the accumulated result into an `Arc` and invokes
-/// this synchronous callback. Implementations must hand the snapshot to a
-/// background consumer and must not perform state I/O in the callback.
-#[derive(Clone)]
-pub struct ExecutionCheckpointSink<S = ModuleSource> {
-    publish: Arc<dyn Fn(Arc<ExecutionResult<S>>) + Send + Sync>,
-}
-
-impl<S: Clone> ExecutionCheckpointSink<S> {
-    pub fn new(publish: impl Fn(Arc<ExecutionResult<S>>) + Send + Sync + 'static) -> Self {
-        Self {
-            publish: Arc::new(publish),
-        }
-    }
-
-    /// Explicit sink for callers that do not persist executor results.
-    #[cfg(any(test, feature = "test-utils"))]
-    #[doc(hidden)]
-    pub fn noop() -> Self
-    where
-        S: 'static,
-    {
-        Self::new(drop)
-    }
-
-    pub fn publish(&self, result: &ExecutionResult<S>) {
-        (self.publish)(Arc::new(result.clone()));
-    }
-
-    fn publish_owned(&self, result: ExecutionResult<S>) {
-        (self.publish)(Arc::new(result));
-    }
-}
-
-impl<S> std::fmt::Debug for ExecutionCheckpointSink<S> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ExecutionCheckpointSink")
-            .finish_non_exhaustive()
-    }
 }
 
 /// Public reporting context constructed from labels owned by the executor.
@@ -1789,9 +1593,15 @@ impl<S> ExecutionResultFields<S> {
 /// checkpoint dirtiness attached.
 pub(super) struct ExecutionAccumulator<S = ModuleSource> {
     fields: ExecutionResultFields<S>,
-    applied_states: std::collections::HashMap<ResourceId, Applied>,
+    applied_states: std::collections::HashMap<ResourceId, checkpoint::AccumulatedApplied>,
     wait_identifiers: wait::SharedWaitIdentifiers,
     dirty: bool,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("cannot record create for {id}: this execution already has state for it")]
+pub(super) struct CreateRecordConflict {
+    id: Box<ResourceId>,
 }
 
 impl<S: Clone> ExecutionAccumulator<S> {
@@ -1835,7 +1645,7 @@ impl<S: Clone> ExecutionAccumulator<S> {
                 bindings,
                 failed_refreshes,
             },
-            applied_states,
+            applied_states: HashMap::new(),
             wait_identifiers: wait_identifiers.clone(),
             dirty: false,
         };
@@ -1847,8 +1657,16 @@ impl<S: Clone> ExecutionAccumulator<S> {
     }
 
     #[cfg(test)]
-    pub(super) fn applied_states(&self) -> &HashMap<ResourceId, Applied> {
-        &self.applied_states
+    pub(super) fn applied_states(&self) -> HashMap<ResourceId, Applied> {
+        self.snapshot_states()
+    }
+
+    #[allow(clippy::iter_over_hash_type)] // Keyed projection: each entry retains its own identity.
+    fn snapshot_states(&self) -> HashMap<ResourceId, Applied> {
+        self.applied_states
+            .iter()
+            .map(|(id, entry)| (id.clone(), entry.snapshot()))
+            .collect()
     }
 
     pub(super) fn mutate<T>(
@@ -1894,13 +1712,51 @@ impl<S: Clone> ExecutionAccumulator<S> {
             }
             Applied::DataSource(_) => {}
         }
-        self.applied_states.insert(id, applied);
-        self.dirty = true;
+        self.insert_unpublished(id, applied);
     }
 
     pub(super) fn insert_unpublished(&mut self, id: ResourceId, applied: Applied) {
-        self.applied_states.insert(id, applied);
+        let retained = self
+            .applied_states
+            .get(&id)
+            .is_some_and(|entry| entry.retains_record(&applied));
+        if !retained {
+            self.applied_states.insert(
+                id,
+                checkpoint::AccumulatedApplied::Settled(Box::new(applied)),
+            );
+        }
         self.dirty = true;
+    }
+
+    fn record_create(
+        &mut self,
+        permit: crate::replacement::CreatePermit,
+    ) -> Result<checkpoint::PendingRecordedCreate, CreateRecordConflict> {
+        match self.applied_states.entry(permit.target().clone()) {
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                let (create, pending) = checkpoint::CreateEntry::register(permit);
+                entry.insert(checkpoint::AccumulatedApplied::Create(create));
+                self.dirty = true;
+                Ok(pending)
+            }
+            std::collections::hash_map::Entry::Occupied(entry) => Err(CreateRecordConflict {
+                id: Box::new(entry.key().clone()),
+            }),
+        }
+    }
+
+    fn reconcile_creates(&mut self) {
+        let mut changed = false;
+        self.applied_states.retain(|_, entry| {
+            let checkpoint::AccumulatedApplied::Create(create) = entry else {
+                return true;
+            };
+            let retained = create.slot.reconcile();
+            changed |= !retained;
+            retained
+        });
+        self.dirty |= changed;
     }
 
     pub(super) fn mark_dirty(&mut self) {
@@ -1908,35 +1764,55 @@ impl<S: Clone> ExecutionAccumulator<S> {
     }
 
     pub(super) fn publish_if_dirty(&mut self, sink: &ExecutionCheckpointSink<S>) {
+        // Slot transitions can require a write even if no result field changed.
+        self.reconcile_creates();
         if !std::mem::take(&mut self.dirty) {
             return;
         }
         // ponytail: this still clones the full cumulative result once per
         // executor iteration; use delta checkpoints if very large plans make
         // that remaining ceiling material.
-        sink.publish_owned(self.fields.clone().into_result(self.applied_states.clone()));
+        #[allow(clippy::iter_over_hash_type)] // Sorted immediately after collection.
+        let mut creates: Vec<_> = self
+            .applied_states
+            .iter_mut()
+            .filter_map(|(id, entry)| match entry {
+                checkpoint::AccumulatedApplied::Create(create) => {
+                    let acknowledgement = create.acknowledgement();
+                    create.published();
+                    acknowledgement.map(|ack| (id.to_string(), ack))
+                }
+                _ => None,
+            })
+            .collect();
+        creates.sort_by(|left, right| left.0.cmp(&right.0));
+        sink.publish_checkpoint(ExecutionCheckpoint::from_cumulative(
+            self.fields.clone().into_result(self.snapshot_states()),
+            creates.into_iter().map(|(_, ack)| ack).collect(),
+        ));
     }
 
     pub(super) fn finish(mut self, sink: &ExecutionCheckpointSink<S>) -> ExecutionResult<S> {
         self.publish_if_dirty(sink);
-        self.fields.into_result(self.applied_states)
+        let states = self.snapshot_states();
+        self.fields.into_result(states)
     }
 }
 
 /// Outcome of executing a plan: either it ran to completion, or a
 /// cancel request was observed and the run unwound after in-flight
-/// effects finished. Both variants carry the `ExecutionResult` of
+/// effects finished. Both variants carry the sole writeback owner of
 /// whatever the run produced; callers must destructure to decide
 /// whether to surface an `Interrupted` error after persisting state.
 ///
 /// The enum intentionally provides no `?` shortcut and no `From` /
-/// `Into` to `Result<ExecutionResult, _>`. A future caller cannot
+/// `Into` to `Result<ExecutionWriteback, _>`. A future caller cannot
 /// silently drop the `Cancelled` arm — the compiler forces explicit
 /// handling. See [`ExecutionOutcomeCannotBeQuestionMarked`] for the
 /// compile-fail evidence.
 pub enum ExecutionOutcome<S = ModuleSource> {
-    Completed(ExecutionResult<S>),
-    Cancelled(ExecutionResult<S>),
+    Completed(ExecutionWriteback<S>),
+    Cancelled(ExecutionWriteback<S>),
 }
 
 /// Marker type whose `compile_fail` doctest is the type-safety evidence
@@ -2210,23 +2086,7 @@ fn publish_execution_checks<S>(
     let result = match &mut outcome {
         ExecutionOutcome::Completed(result) | ExecutionOutcome::Cancelled(result) => result,
     };
-    for diagnostic in sink.diagnostics {
-        let message = match diagnostic {
-            crate::validation::deferred_types::ProviderTypeCheckDiagnostic::Deferred(warning)
-            | crate::validation::deferred_types::ProviderTypeCheckDiagnostic::UnsettledLoadedCheck(warning) => warning.into_warning().message,
-        };
-        if !result
-            .failures
-            .failures
-            .iter()
-            .any(|failure| failure.kind.to_string().contains(&message))
-        {
-            result.failures.failures.push(EffectFailure {
-                endpoint: None,
-                kind: EffectFailureKind::message(message),
-            });
-        }
-    }
+    result.record_type_check_diagnostics(sink.diagnostics);
     outcome
 }
 
@@ -2257,10 +2117,11 @@ async fn execute_runtime_plan<S: Clone + crate::resource::AnonymousIdentityModul
         &shutdown,
     )
     .await;
+    let writeback = ExecutionWriteback::from_execution(result, input.checkpoint_sink);
     if was_cancelled {
-        ExecutionOutcome::Cancelled(result)
+        ExecutionOutcome::Cancelled(writeback)
     } else {
-        ExecutionOutcome::Completed(result)
+        ExecutionOutcome::Completed(writeback)
     }
 }
 

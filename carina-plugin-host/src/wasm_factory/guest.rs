@@ -5323,7 +5323,10 @@ pub(super) mod tests {
                     std::sync::Arc::clone(&provider),
                 ));
                 let (create, _cancellation) =
-                    carina_core::executor::dispatch_create(&provider_boundary, prepared);
+                    carina_core::test_utils::prepared_write::dispatch_create_outcome(
+                        &provider_boundary,
+                        prepared,
+                    );
                 let mut create = std::pin::pin!(create);
                 assert!(
                     create
@@ -5379,7 +5382,10 @@ pub(super) mod tests {
                     }));
                 let prepared = carina_core::replacement::create_permit_for_test(request);
                 let (create, _cancellation) =
-                    carina_core::executor::dispatch_create(&provider_boundary, prepared);
+                    carina_core::test_utils::prepared_write::dispatch_create_outcome(
+                        &provider_boundary,
+                        prepared,
+                    );
                 let failure = create.await.expect_err("fixture create remains pending");
                 let pending = match failure.into_kind() {
                     CreateFailureKind::InFlight {

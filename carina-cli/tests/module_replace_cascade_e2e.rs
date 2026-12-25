@@ -8,6 +8,9 @@ use std::process::{Command, Output};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
+#[path = "support/replacement_order.rs"]
+mod replacement_order;
+
 struct Scenario {
     _temp: TempDir,
     project: PathBuf,
@@ -334,13 +337,18 @@ fn check_apply(checks: &mut Checks, scenario: &Scenario, label: &str) {
     for consumer in scenario.consumers.keys() {
         let delete_c = position("delete", consumer);
         let create_c = position("create", consumer);
-        let ordered = [create_r, delete_c, create_c, delete_r]
-            .into_iter()
-            .collect::<Option<Vec<_>>>()
-            .is_some_and(|order| order.windows(2).all(|pair| pair[0] < pair[1]));
+        let mut constraints = vec![
+            (create_r, delete_c),
+            (delete_c, create_c),
+            (delete_c, delete_r),
+        ];
+        if !scenario.read {
+            constraints.push((create_c, delete_r));
+        }
+        let ordered = replacement_order::pairwise_ordered(constraints);
         checks.check(
             if scenario.replacement { ordered } else { delete_c.is_none() && create_c.is_none() },
-            format!("{label}: expected create upstream, delete/create {consumer}, delete upstream (constant output keeps consumer):\n{operations}"),
+            format!("{label}: expected create upstream before delete {consumer}, delete {consumer} before both create {consumer} and delete upstream{} (constant output keeps consumer):\n{operations}", if scenario.read { String::new() } else { format!(", and create {consumer} before delete upstream") }),
         );
         if scenario.read {
             let read = lines.iter().rposition(|line| *line == "read iam.Roles.q");

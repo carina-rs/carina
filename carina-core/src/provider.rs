@@ -31,7 +31,7 @@ pub use carina_provider_protocol::types::{
 
 use crate::binding_index::SecretPreservingAttributes;
 use crate::executor::PreparedCreateWriteback;
-use crate::parser::{ProviderConfig, StateBlockAddress};
+use crate::parser::ProviderConfig;
 #[cfg(test)]
 use crate::provider_text::OpaqueFixtureDisplay as _;
 use crate::provider_text::{
@@ -3386,6 +3386,7 @@ impl FreshPendingCreate {
             )),
             started_at: self.started_at.clone(),
             dependency_bindings: Default::default(),
+            loaded_row: None,
         }
     }
 
@@ -3522,6 +3523,11 @@ impl PendingCreate {
             )),
             started_at: self.started_at.clone(),
             dependency_bindings: Default::default(),
+            loaded_row: Some(Arc::new(crate::state_document::LoadedCreateRow::for_test(
+                crate::state_document::StateRowId::for_test(
+                    crate::resource::ResolvedResourceId::new(self.id.clone()),
+                ),
+            ))),
         }
     }
 
@@ -4100,14 +4106,97 @@ pub enum InFlightPersistence<'a, W = PreparedCreateWriteback> {
 /// use carina_core::provider::StateRowInFlightCreate;
 /// let _: StateRowInFlightCreate = serde_json::from_str("{}").unwrap();
 /// ```
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct InFlightCreate<W = PreparedCreateWriteback> {
     prefixes: BTreeMap<String, String>,
     id: ResourceId,
     pending: PendingRecord<W>,
     started_at: Timestamp,
+    // Host-only decode evidence; deliberately absent from the wire encoding.
+    loaded_row: Option<Arc<crate::state_document::LoadedCreateRow>>,
     // Host-owned destroy metadata; the containing state row persists it.
     pub(crate) dependency_bindings: Box<crate::resource::StateDestroyDependencies>,
+}
+
+impl<W: PartialEq> PartialEq for InFlightCreate<W> {
+    fn eq(&self, other: &Self) -> bool {
+        let Self {
+            prefixes: left_prefixes,
+            id: left_id,
+            pending: left_pending,
+            started_at: left_started_at,
+            loaded_row: _,
+            dependency_bindings: left_dependency_bindings,
+        } = self;
+        let Self {
+            prefixes: right_prefixes,
+            id: right_id,
+            pending: right_pending,
+            started_at: right_started_at,
+            loaded_row: _,
+            dependency_bindings: right_dependency_bindings,
+        } = other;
+        left_prefixes == right_prefixes
+            && left_id == right_id
+            && left_pending == right_pending
+            && left_started_at == right_started_at
+            && left_dependency_bindings == right_dependency_bindings
+    }
+}
+
+/// A continuation authorized by a row decoded from a complete state document.
+/// Its host-only row witness survives checked moves but is never serialized.
+///
+/// Only core can check the loaded row and mint resume authority.
+///
+/// ```compile_fail,E0624
+/// use carina_core::provider::{InFlightCreate, ResumableCreate};
+/// fn bypass(pending: &InFlightCreate) {
+///     let _ = ResumableCreate::from_loaded(pending);
+/// }
+/// ```
+#[derive(Debug, Clone)]
+pub struct ResumableCreate {
+    pending: InFlightCreate,
+}
+impl ResumableCreate {
+    pub(crate) fn from_loaded(pending: &InFlightCreate) -> Option<Self> {
+        let row = pending.loaded_row.as_ref()?.row();
+        let id = row.id().as_inner();
+        if id.provider != pending.id.provider
+            || id.resource_type != pending.id.resource_type
+            || id.provider_instance != pending.id.provider_instance
+            || crate::utils::canonicalize_map_key_address(id.identity_str()?)
+                != crate::utils::canonicalize_map_key_address(pending.id.identity_str()?)
+        {
+            return None;
+        }
+        Some(Self {
+            pending: pending.clone(),
+        })
+    }
+    pub(crate) fn into_pending(self) -> InFlightCreate {
+        self.pending
+    }
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn for_test(mut pending: InFlightCreate) -> Self {
+        let row = crate::state_document::StateRowId::for_test(
+            crate::resource::ResolvedResourceId::new(pending.id.clone()),
+        );
+        pending.attach_loaded_row(crate::state_document::LoadedCreateRow::for_test(row));
+        Self::from_loaded(&pending).expect("fixture continuation matches its loaded row")
+    }
+}
+impl std::ops::Deref for ResumableCreate {
+    type Target = InFlightCreate;
+    fn deref(&self) -> &Self::Target {
+        &self.pending
+    }
+}
+impl InFlightCreate {
+    pub(crate) fn attach_loaded_row(&mut self, loaded: crate::state_document::LoadedCreateRow) {
+        self.loaded_row = Some(Arc::new(loaded));
+    }
 }
 
 impl<W: crate::resource::DifferEq> crate::resource::DifferEq for InFlightCreate<W> {
@@ -4118,6 +4207,7 @@ impl<W: crate::resource::DifferEq> crate::resource::DifferEq for InFlightCreate<
             pending: left_pending,
             started_at: left_started_at,
             dependency_bindings: left_dependency_bindings,
+            loaded_row: _,
         } = self;
         let Self {
             prefixes: right_prefixes,
@@ -4125,6 +4215,7 @@ impl<W: crate::resource::DifferEq> crate::resource::DifferEq for InFlightCreate<
             pending: right_pending,
             started_at: right_started_at,
             dependency_bindings: right_dependency_bindings,
+            loaded_row: _,
         } = other;
         left_id == right_id
             && left_prefixes == right_prefixes
@@ -4236,6 +4327,7 @@ impl<'de> Deserialize<'de> for StateRowInFlightCreate {
             )),
             started_at,
             dependency_bindings: Default::default(),
+            loaded_row: None,
         }))
     }
 }
@@ -4250,6 +4342,7 @@ impl InFlightCreate<ProviderCreateRecord> {
             pending: PendingRecord::Fresh(pending.into()),
             started_at,
             dependency_bindings: Default::default(),
+            loaded_row: None,
         }
     }
 
@@ -4286,6 +4379,7 @@ impl<W> InFlightCreate<W> {
             pending,
             started_at: self.started_at,
             dependency_bindings: self.dependency_bindings,
+            loaded_row: self.loaded_row,
         }
     }
 
@@ -4379,6 +4473,7 @@ impl<W> InFlightCreate<W> {
                 pending: PendingRecord::Persisted(envelope),
                 started_at: self.started_at,
                 dependency_bindings: self.dependency_bindings,
+                loaded_row: self.loaded_row,
             })),
         }
     }
@@ -4413,6 +4508,7 @@ impl<W> InFlightCreate<W> {
             pending,
             started_at: self.started_at,
             dependency_bindings: self.dependency_bindings,
+            loaded_row: self.loaded_row,
         }
     }
 
@@ -4453,23 +4549,44 @@ impl<W> InFlightCreate<W> {
             pending,
             started_at: self.started_at,
             dependency_bindings: self.dependency_bindings,
+            loaded_row: self.loaded_row,
         }
     }
 
-    /// Re-key a continuation only inside core's checked move seams.
-    ///
-    /// `StateBlockAddress` has no provider-instance field. The issuing route
-    /// is therefore preserved by construction while the persisted address is
-    /// changed.
+    /// Re-key a continuation and its decode evidence along its authorized move.
+    /// The issuing provider instance is preserved. All source checks finish
+    /// before either the payload or its evidence changes.
     ///
     /// ```compile_fail,E0624
-    /// use carina_core::provider::InFlightCreate;
-    /// use carina_core::parser::StateBlockAddress;
-    /// fn bypass_route_check(pending: InFlightCreate, to: StateBlockAddress) {
-    ///     let _ = pending.rebind_for_move(to);
+    /// use carina_core::{effect::MoveAuthority, provider::InFlightCreate};
+    /// fn bypass_route_check(mut pending: InFlightCreate, authority: &MoveAuthority<'_>) {
+    ///     let _ = pending.rebind_for_move(authority);
     /// }
     /// ```
-    pub(crate) fn rebind_for_move(mut self, to: StateBlockAddress) -> Self {
+    pub(crate) fn rebind_for_move(
+        &mut self,
+        authority: &crate::effect::MoveAuthority<'_>,
+    ) -> Result<(), crate::differ::CurrentMoveRoutingMismatch> {
+        if self.id != *authority.from() {
+            return Err(crate::differ::CurrentMoveRoutingMismatch::new(
+                &self.id,
+                authority.from(),
+            ));
+        }
+        if let PendingRecord::Fresh(pending) = &self.pending
+            && pending.id != *authority.from()
+        {
+            return Err(crate::differ::CurrentMoveRoutingMismatch::new(
+                &pending.id,
+                authority.from(),
+            ));
+        }
+        let loaded_row = self
+            .loaded_row
+            .as_ref()
+            .map(|loaded| loaded.rebind_for_move(authority).map(Arc::new))
+            .transpose()?;
+        let to = authority.destination_address();
         let to = ResourceId::with_provider_identity(
             to.provider,
             to.resource_type,
@@ -4480,7 +4597,20 @@ impl<W> InFlightCreate<W> {
         if let PendingRecord::Fresh(pending) = &mut self.pending {
             pending.id = to;
         }
-        self
+        self.loaded_row = loaded_row;
+        Ok(())
+    }
+
+    /// Normalize each owned address without introducing another identity.
+    pub(crate) fn canonicalize_address(&mut self) {
+        canonicalize_create_address(&mut self.id);
+        if let PendingRecord::Fresh(pending) = &mut self.pending {
+            canonicalize_create_address(&mut pending.id);
+        }
+        self.loaded_row = self
+            .loaded_row
+            .as_ref()
+            .map(|loaded| Arc::new(loaded.canonicalize_address()));
     }
 
     pub(crate) fn validate_fresh_sent(
@@ -4628,15 +4758,16 @@ impl Drop for PendingCallEgress {
     }
 }
 
-/// Address, start time, and sent names retained when a create may have reached
-/// the cloud but returned no identifier or continuation.
+/// Address, start time, and sent names retained for a create recorded before
+/// sending. It may never have been sent, or may have reached the cloud without
+/// returning an identifier or continuation.
 ///
 /// ```compile_fail,E0603
 /// use carina_core::provider::StateRowUnknownCreateOutcome;
 /// let _: StateRowUnknownCreateOutcome = serde_json::from_str("{}").unwrap();
 /// ```
 ///
-/// Neither construction nor rebinding accepts an arbitrary ID outside core.
+/// Construction is private; core can rebind only through matching move authority.
 ///
 /// ```compile_fail,E0624
 /// use std::collections::BTreeMap;
@@ -4683,6 +4814,16 @@ impl Serialize for UnknownCreateOutcome {
 }
 
 impl UnknownCreateOutcome {
+    pub(crate) fn from_prepared_create(
+        write: &crate::executor::PreparedWrite<CreateRequest>,
+    ) -> Self {
+        Self::new(
+            write.request().resource().id.clone(),
+            Timestamp::now(),
+            write.create_writeback().issued_names().clone(),
+            write.request().resource().prefixes.clone(),
+        )
+    }
     /// Prefix provenance captured with this record's issued names and address.
     pub fn prefixes(&self) -> &BTreeMap<String, String> {
         &self.prefixes
@@ -4715,8 +4856,32 @@ impl UnknownCreateOutcome {
         &self.issued_names
     }
 
-    pub(crate) fn rebind_for_move(&mut self, id: ResourceId) {
-        self.id = id;
+    pub(crate) fn rebind_for_move(
+        &mut self,
+        authority: &crate::effect::MoveAuthority<'_>,
+    ) -> Result<(), crate::differ::CurrentMoveRoutingMismatch> {
+        if self.id != *authority.from() {
+            return Err(crate::differ::CurrentMoveRoutingMismatch::new(
+                &self.id,
+                authority.from(),
+            ));
+        }
+        self.id = authority.to().clone();
+        Ok(())
+    }
+
+    pub(crate) fn canonicalize_address(&mut self) {
+        canonicalize_create_address(&mut self.id);
+    }
+}
+
+/// Canonicalization accepts only the address being normalized, never a target.
+fn canonicalize_create_address(id: &mut ResourceId) {
+    if let Some(identity) = id.identity_str() {
+        let canonical = crate::utils::canonicalize_map_key_address(identity);
+        id.identity = crate::resource::ResourceIdentityState::Resolved(
+            crate::resource::ResourceIdentity::new(canonical),
+        );
     }
 }
 
@@ -4733,10 +4898,11 @@ impl CreateCallCancellationReporter {
 }
 
 /// The only two states a dropped started guest create can report.
+/// Neither status carries an address or a replacement record.
 #[derive(Debug)]
 pub(crate) enum CancelledCreateReport {
     NotCreated,
-    OutcomeUnknown(UnknownCreateOutcome),
+    OutcomeUnknown,
 }
 
 /// Executor-owned receiver for a classified create failure emitted when a
@@ -4904,13 +5070,12 @@ impl GuestCallFailure {
 }
 
 fn report_cancelled_guest_create(attempt: CreateAttempt, may_have_dispatched: bool) {
-    let (report, cancellation) = if may_have_dispatched {
-        let (unknown, cancellation) = attempt.into_unknown_outcome();
-        (CancelledCreateReport::OutcomeUnknown(unknown), cancellation)
+    let status = if may_have_dispatched {
+        CancelledCreateReport::OutcomeUnknown
     } else {
-        (CancelledCreateReport::NotCreated, attempt.cancellation)
+        CancelledCreateReport::NotCreated
     };
-    let _send_result = cancellation.sender.send(report);
+    let _send_result = attempt.cancellation.sender.send(status);
 }
 
 /// Inspectable classification carried by an opaque [`CreateFailure`].
@@ -5508,21 +5673,20 @@ pub struct CreateAttempt {
 }
 
 impl CreateAttempt {
-    pub(crate) fn from_permit(
-        permit: &crate::replacement::CreatePermit,
-        cancellation: CreateCallCancellationReporter,
-    ) -> Self {
-        Self {
-            prefixes: permit.request().resource().prefixes.clone(),
-            id: permit.target().clone(),
-            started_at: Timestamp::now(),
-            issued_names: permit
-                .prepared_write()
-                .create_writeback()
-                .issued_names()
-                .clone(),
+    pub(crate) fn from_dispatched(
+        dispatched: crate::executor::checkpoint::DispatchedCreate,
+    ) -> (crate::replacement::CreatePermit, Self) {
+        let started_at = dispatched.started_at().clone();
+        let (permit, cancellation) = dispatched.into_parts();
+        let write = permit.prepared_write();
+        let attempt = Self {
+            prefixes: write.request().resource().prefixes.clone(),
+            id: write.request().resource().id.clone(),
+            started_at,
+            issued_names: write.create_writeback().issued_names().clone(),
             cancellation,
-        }
+        };
+        (permit, attempt)
     }
 
     #[cfg(test)]
@@ -5755,6 +5919,14 @@ pub struct ResumeRoutingMismatch {
 ///     repend
 /// }
 /// ```
+/// A bare continuation cannot grant resend authority.
+///
+/// ```compile_fail,E0308
+/// use carina_core::{provider::{InFlightCreate, ResumeCreateRequest}, replacement::CreatePermit};
+/// fn bare(pending: InFlightCreate, permit: CreatePermit) {
+///     let _ = ResumeCreateRequest::new(pending, permit);
+/// }
+/// ```
 #[derive(Debug)]
 pub struct ResumeCreateRequest {
     pending: InFlightCreate<ProviderCreateRecord>,
@@ -5779,6 +5951,14 @@ enum ResumeAuthorization {
 ///     poll.resend();
 /// }
 /// ```
+/// Only core can construct polling requests from loaded continuation authority.
+///
+/// ```compile_fail,E0624
+/// use carina_core::{executor::PreparedWrite, provider::{CreateRequest, ResumableCreate, PollCreateRequest}};
+/// fn bypass(pending: ResumableCreate, write: PreparedWrite<CreateRequest>) {
+///     let _ = PollCreateRequest::new(pending, write);
+/// }
+/// ```
 #[derive(Debug)]
 pub struct PollCreateRequest {
     resumed: ResumedCreate,
@@ -5788,9 +5968,10 @@ pub struct PollCreateRequest {
 
 impl PollCreateRequest {
     pub(crate) fn new(
-        pending: InFlightCreate,
+        pending: ResumableCreate,
         write: crate::executor::PreparedWrite<CreateRequest>,
     ) -> Result<Self, HostError> {
+        let pending = pending.into_pending();
         if pending.id() != &write.request().resource().id {
             return Err(
                 HostError::internal("poll request belongs to another resource")
@@ -6089,9 +6270,10 @@ impl ResumeCreateRequest {
     /// }
     /// ```
     pub fn new(
-        pending: InFlightCreate,
+        pending: ResumableCreate,
         permit: crate::replacement::CreatePermit,
     ) -> Result<Self, ResumeRoutingMismatch> {
+        let pending = pending.into_pending();
         let request = permit.request().clone();
         let desired = request.resource().id.clone();
         if pending.id != desired {
@@ -6116,7 +6298,7 @@ impl ResumeCreateRequest {
         request: CreateRequest,
     ) -> Result<Self, ResumeRoutingMismatch> {
         let permit = crate::replacement::create_permit_for_test(request);
-        Self::new(pending, permit)
+        Self::new(ResumableCreate::for_test(pending), permit)
     }
 
     pub fn id(&self) -> &ResourceId {
@@ -12497,6 +12679,340 @@ mod tests {
         };
     }
 
+    fn loaded_create_for_resume_test(identifier: Option<&str>) -> InFlightCreate {
+        loaded_create_at_for_resume_test("source", identifier)
+    }
+
+    fn loaded_create_at_for_resume_test(
+        identity: &str,
+        identifier: Option<&str>,
+    ) -> InFlightCreate {
+        let document = serde_json::json!({
+            "version": crate::state_document::CURRENT_STATE_VERSION,
+            "exports_version": crate::state_document::CURRENT_EXPORTS_VERSION,
+            "serial": 1, "lineage": "resume-proof", "carina_version": "test",
+            "resources": [{
+                "provider": "mock", "resource_type": "test.resource", "identity": identity,
+                "directives": {"provider_instance": "east"},
+                "prefixes": {"name": "issued-"},
+                "current": {
+                    "kind": "create_in_flight", "started_at": "2026-10-23T08:00:00Z",
+                    "envelope": {
+                        "token": "loaded-create-token", "identifier": identifier,
+                        "write_only": {}, "secrets": {},
+                        "issued_names": {"name": "issued-source"}
+                    }
+                }
+            }]
+        });
+        let decoded =
+            crate::state_document::decode_state_document(&serde_json::to_vec(&document).unwrap())
+                .unwrap();
+        let crate::state_document::CurrentInstance::CreateInFlight { pending } =
+            decoded.resources()[0].current()
+        else {
+            panic!("fixture must load an in-flight create");
+        };
+        pending.clone()
+    }
+
+    #[test]
+    fn moved_loaded_continuations_keep_matching_resume_authority() {
+        use crate::effect::{Effect, MoveEdge};
+        use crate::resource::{Current, ResolvedResourceId};
+        for identifier in [None, Some("issued-id")] {
+            let pending = loaded_create_for_resume_test(identifier);
+            let before = serde_json::to_value(&pending).unwrap();
+            let from = ResolvedResourceId::new(pending.id().clone());
+            let to = ResolvedResourceId::with_provider_identity(
+                "mock",
+                "test.resource",
+                "destination",
+                Some("east".into()),
+            );
+            let effect: Effect = Effect::Move(MoveEdge::for_test(from.clone(), to.clone(), None));
+            let authority = effect.move_authority().unwrap();
+            let mut unknown = UnknownCreateOutcome::new(
+                pending.id().clone(),
+                pending.started_at().clone(),
+                pending.issued_names().clone(),
+                pending.prefixes().clone(),
+            );
+            let unknown_before = unknown.clone();
+            unknown.rebind_for_move(&authority).unwrap();
+            assert_eq!(unknown.id(), to.as_inner());
+            assert_eq!(
+                serde_json::to_value(&unknown).unwrap(),
+                serde_json::to_value(&unknown_before).unwrap()
+            );
+            let mut unknown_current = Current::CreateOutcomeUnknown(unknown);
+            unknown_current.restore_move_source(&authority).unwrap();
+            let Current::CreateOutcomeUnknown(unknown) = unknown_current else {
+                panic!("restore must retain the outcome-unknown record");
+            };
+            assert_eq!(unknown, unknown_before);
+            let mut current = Current::CreateInFlight(pending);
+            current.rebind_for_move(&authority).unwrap();
+            let Current::CreateInFlight(moved) = &current else {
+                panic!("move must retain the create continuation");
+            };
+            assert_eq!(moved.id(), to.as_inner());
+            assert_eq!(
+                moved.loaded_row.as_ref().unwrap().row().id().as_inner(),
+                moved.id()
+            );
+            let resumable = ResumableCreate::from_loaded(moved)
+                .expect("a checked move must preserve immediate resume authority");
+            assert_eq!(resumable.id(), to.as_inner());
+            assert_eq!(
+                resumable.identifier().map(AppliedIdentifier::as_str),
+                identifier
+            );
+            assert_eq!(serde_json::to_value(moved).unwrap(), before);
+            current.restore_move_source(&authority).unwrap();
+            let Current::CreateInFlight(restored) = &current else {
+                panic!("restore must retain the create continuation");
+            };
+            assert_eq!(restored.id(), from.as_inner());
+            assert_eq!(
+                restored.loaded_row.as_ref().unwrap().row().id().as_inner(),
+                restored.id()
+            );
+            assert!(ResumableCreate::from_loaded(restored).is_some());
+        }
+    }
+
+    #[test]
+    fn create_payload_moves_require_matching_authority_and_preserve_mismatches() {
+        use crate::effect::MoveEdge;
+        use crate::resource::ResolvedResourceId;
+        for from in [
+            ResolvedResourceId::with_provider_identity(
+                "mock",
+                "test.resource",
+                "other",
+                Some("east".into()),
+            ),
+            ResolvedResourceId::with_provider_identity(
+                "mock",
+                "test.resource",
+                "source",
+                Some("west".into()),
+            ),
+        ] {
+            let mut pending = loaded_create_for_resume_test(None);
+            let before = pending.clone();
+            let edge = MoveEdge::for_test(
+                from,
+                ResolvedResourceId::with_provider_identity(
+                    "mock",
+                    "test.resource",
+                    "destination",
+                    Some("east".into()),
+                ),
+                None,
+            );
+            let authority = edge.authority();
+            assert!(pending.rebind_for_move(&authority).is_err());
+            assert_eq!(pending.id(), before.id());
+            assert_eq!(pending.prefixes(), before.prefixes());
+            assert_eq!(pending.dependency_bindings, before.dependency_bindings);
+            assert_eq!(
+                serde_json::to_value(&pending).unwrap(),
+                serde_json::to_value(&before).unwrap()
+            );
+            assert!(Arc::ptr_eq(
+                pending.loaded_row.as_ref().unwrap(),
+                before.loaded_row.as_ref().unwrap()
+            ));
+            let loaded = pending.loaded_row.as_ref().unwrap();
+            assert!(loaded.rebind_for_move(&authority).is_err());
+            assert_eq!(loaded.row().id().as_inner(), before.id());
+            let mut unknown = UnknownCreateOutcome::new(
+                pending.id().clone(),
+                pending.started_at().clone(),
+                pending.issued_names().clone(),
+                pending.prefixes().clone(),
+            );
+            let unknown_before = unknown.clone();
+            assert!(unknown.rebind_for_move(&authority).is_err());
+            assert_eq!(unknown, unknown_before);
+        }
+    }
+
+    #[test]
+    fn move_rejects_loaded_evidence_for_another_source_without_mutation() {
+        use crate::effect::MoveEdge;
+        use crate::resource::ResolvedResourceId;
+        let mut pending = loaded_create_for_resume_test(None);
+        pending.loaded_row = loaded_create_at_for_resume_test("other", None).loaded_row;
+        let before = pending.clone();
+        let edge = MoveEdge::for_test(
+            ResolvedResourceId::new(pending.id().clone()),
+            ResolvedResourceId::with_provider_identity(
+                "mock",
+                "test.resource",
+                "destination",
+                Some("east".into()),
+            ),
+            None,
+        );
+        let authority = edge.authority();
+        assert_eq!(
+            pending.rebind_for_move(&authority),
+            Err(crate::differ::CurrentMoveRoutingMismatch::new(
+                before.loaded_row.as_ref().unwrap().row().id().as_inner(),
+                authority.from(),
+            ))
+        );
+        assert_eq!(pending.id(), before.id());
+        assert_eq!(pending.prefixes(), before.prefixes());
+        assert_eq!(pending.dependency_bindings, before.dependency_bindings);
+        assert_eq!(
+            serde_json::to_value(&pending).unwrap(),
+            serde_json::to_value(&before).unwrap()
+        );
+        assert!(Arc::ptr_eq(
+            pending.loaded_row.as_ref().unwrap(),
+            before.loaded_row.as_ref().unwrap()
+        ));
+    }
+
+    #[test]
+    fn create_payload_canonicalization_preserves_its_own_identity_and_evidence() {
+        use crate::state_document::CurrentInstance;
+        let raw = "source['entry']";
+        let canonical = crate::utils::canonicalize_map_key_address(raw);
+        assert_ne!(canonical, raw, "fixture must exercise a spelling change");
+        let pending = loaded_create_at_for_resume_test(raw, None);
+        let before = serde_json::to_value(&pending).unwrap();
+        let mut current = CurrentInstance::CreateInFlight { pending };
+        current.canonicalize_address();
+        let CurrentInstance::CreateInFlight { pending } = current else {
+            panic!("canonicalization must keep the continuation");
+        };
+        assert_eq!(pending.id().identity_str(), Some(canonical.as_str()));
+        assert_eq!(pending.id().provider, "mock");
+        assert_eq!(pending.id().resource_type, "test.resource");
+        assert_eq!(pending.id().provider_instance.as_deref(), Some("east"));
+        assert_eq!(
+            pending.loaded_row.as_ref().unwrap().row().id().as_inner(),
+            pending.id()
+        );
+        assert!(ResumableCreate::from_loaded(&pending).is_some());
+        assert_eq!(serde_json::to_value(&pending).unwrap(), before);
+        let mut unknown = UnknownCreateOutcome::new(
+            ResourceId::with_provider_identity("mock", "test.resource", raw, Some("east".into())),
+            pending.started_at().clone(),
+            pending.issued_names().clone(),
+            pending.prefixes().clone(),
+        );
+        let unknown_before = serde_json::to_value(&unknown).unwrap();
+        let mut current = CurrentInstance::CreateOutcomeUnknown {
+            unknown: unknown.clone(),
+        };
+        current.canonicalize_address();
+        let CurrentInstance::CreateOutcomeUnknown {
+            unknown: canonical_unknown,
+        } = current
+        else {
+            panic!("canonicalization must keep the unknown create");
+        };
+        assert_eq!(canonical_unknown.id(), pending.id());
+        assert_eq!(
+            serde_json::to_value(&canonical_unknown).unwrap(),
+            unknown_before
+        );
+        unknown.canonicalize_address();
+        assert_eq!(unknown, canonical_unknown);
+    }
+
+    #[test]
+    fn canonicalization_cannot_readdress_loaded_evidence_to_another_identity() {
+        use crate::state_document::CurrentInstance;
+        let mut pending = loaded_create_for_resume_test(None);
+        let loaded = Arc::clone(pending.loaded_row.as_ref().unwrap());
+        let canonical = crate::utils::canonicalize_map_key_address("other['entry']");
+        pending.id = ResourceId::with_provider_identity(
+            "mock",
+            "test.resource",
+            "other['entry']",
+            Some("east".into()),
+        );
+        let mut current = CurrentInstance::CreateInFlight { pending };
+        current.canonicalize_address();
+        let CurrentInstance::CreateInFlight { pending } = current else {
+            panic!("canonicalization must keep the continuation");
+        };
+        assert_eq!(pending.id().identity_str(), Some(canonical.as_str()));
+        assert_eq!(pending.loaded_row.as_ref().unwrap().row(), loaded.row());
+        assert!(
+            ResumableCreate::from_loaded(&pending).is_none(),
+            "normalizing spelling must not grant another row's resume authority"
+        );
+    }
+
+    #[test]
+    fn cancellation_status_stays_with_its_create_call() {
+        let id = ResourceId::with_provider_identity("mock", "test.resource", "source", None);
+        let other = ResourceId::with_provider_identity("mock", "test.resource", "other", None);
+        let (attempt, receiver) = CreateAttempt::new(id);
+        let (other_attempt, other_receiver) = CreateAttempt::new(other);
+        let call = attempt.start_guest_call();
+        call.egress_recorder().begin_request().dispatched();
+        drop(call);
+        assert!(matches!(
+            receiver.drain().as_slice(),
+            [CancelledCreateReport::OutcomeUnknown]
+        ));
+        assert!(other_receiver.drain().is_empty());
+        drop(other_attempt.start_guest_call());
+        assert!(matches!(
+            other_receiver.drain().as_slice(),
+            [CancelledCreateReport::NotCreated]
+        ));
+        assert!(receiver.drain().is_empty());
+    }
+
+    #[test]
+    fn mismatched_loaded_row_cannot_authorize_resume() {
+        for id in [
+            ResourceId::with_provider_identity(
+                "other",
+                "test.resource",
+                "source",
+                Some("east".into()),
+            ),
+            ResourceId::with_provider_identity(
+                "mock",
+                "other.resource",
+                "source",
+                Some("east".into()),
+            ),
+            ResourceId::with_provider_identity(
+                "mock",
+                "test.resource",
+                "other",
+                Some("east".into()),
+            ),
+            ResourceId::with_provider_identity(
+                "mock",
+                "test.resource",
+                "source",
+                Some("west".into()),
+            ),
+        ] {
+            let mut pending = loaded_create_for_resume_test(None);
+            assert!(pending.loaded_row.is_some());
+            pending.id = id;
+            assert!(
+                ResumableCreate::from_loaded(&pending).is_none(),
+                "a mismatched row must not authorize {}",
+                pending.id()
+            );
+        }
+    }
+
     #[test]
     fn fresh_pending_keeps_the_first_accepted_timestamp_through_poll_and_persistence() {
         let id = ResourceId::with_provider_identity("test", "widget", "example", None);
@@ -12781,30 +13297,28 @@ mod tests {
         assert_eq!(error.to_string(), "returned value could not be decoded");
 
         let pending_id = ResourceId::with_provider_identity("test", "widget", "pending", None);
-        let (attempt, receiver) = CreateAttempt::new(pending_id.clone());
+        let (attempt, receiver) = CreateAttempt::new(pending_id);
         let started = attempt.start_guest_call();
         let pending = started.egress_recorder().begin_request();
         drop(started);
         let reports = receiver.drain();
-        let [CancelledCreateReport::OutcomeUnknown(unknown)] = reports.as_slice() else {
+        let [CancelledCreateReport::OutcomeUnknown] = reports.as_slice() else {
             panic!("a dropped call with an unresolved dispatch must report one unknown outcome")
         };
-        assert_eq!(unknown.id(), &pending_id);
         drop(pending);
     }
 
     #[test]
     fn dropped_started_guest_create_reports_only_the_two_cancellation_states() {
         let sent_id = ResourceId::with_provider_identity("test", "widget", "sent", None);
-        let (attempt, receiver) = CreateAttempt::new(sent_id.clone());
+        let (attempt, receiver) = CreateAttempt::new(sent_id);
         let started = attempt.start_guest_call();
         started.egress_recorder().begin_request().dispatched();
         drop(started);
         let reports = receiver.drain();
-        let [CancelledCreateReport::OutcomeUnknown(unknown)] = reports.as_slice() else {
+        let [CancelledCreateReport::OutcomeUnknown] = reports.as_slice() else {
             panic!("a dropped call after dispatch must report one unknown outcome")
         };
-        assert_eq!(unknown.id(), &sent_id);
 
         let unsent_id = ResourceId::with_provider_identity("test", "widget", "unsent", None);
         let (attempt, receiver) = CreateAttempt::new(unsent_id);
@@ -14997,8 +15511,10 @@ mod tests {
         let prepared = crate::replacement::create_permit_for_test(CreateRequest::checked(
             resolved_for_test(resource),
         ));
-        let (create, _cancellation) =
-            crate::executor::dispatch_create(&provider_boundary, prepared);
+        let (create, _cancellation) = crate::test_utils::prepared_write::dispatch_create_outcome(
+            &provider_boundary,
+            prepared,
+        );
         let state = create.await.unwrap().into_state_for_writeback();
         assert!(state.exists);
         assert_eq!(state.identifier, Some("mock-id-123".to_string()));
@@ -15075,7 +15591,8 @@ mod tests {
         let prepared = crate::replacement::create_permit_for_test(CreateRequest::checked(
             resolved_for_test(resource),
         ));
-        let (create, _cancellation) = crate::executor::dispatch_create(&router, prepared);
+        let (create, _cancellation) =
+            crate::test_utils::prepared_write::dispatch_create_outcome(&router, prepared);
         let state = create.await.unwrap().into_state_for_writeback();
         assert!(state.exists);
         assert_eq!(state.identifier, Some("mock-id-123".to_string()));

@@ -55,10 +55,14 @@ the new ordering before planning again. The saved-plan format is unchanged.
 
 Current instances distinguish applied
 resources, resumable creates, missing identifiers, deposed-only rows, and
-`create_outcome_unknown` recovery rows. A token-less unknown create may have
-reached the cloud; Carina does not refresh, destroy, or re-create it automatically.
-If the resource exists, add the import block shown by `carina plan`. If it does
-not exist, use `carina state forget <TYPE> <IDENTITY>` and plan again.
+`create_outcome_unknown` recovery rows. Before sending an initial create to the
+provider, Carina writes its `create_outcome_unknown` row and waits for the state
+write to be acknowledged. A row left after termination can mean that the create
+was recorded but never sent, or that it reached the cloud and its outcome is unknown.
+Carina does not refresh, destroy, or re-create it automatically.
+If the resource exists, add the import block shown by `carina plan` and run
+`carina apply`. If it does not exist, use
+`carina state forget <TYPE> <IDENTITY>` and plan again.
 `prevent_destroy` distinguishes an unspecified directive from explicit `false`,
 so provider-schema defaults can protect an unspecified resource.
 

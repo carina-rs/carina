@@ -392,6 +392,7 @@ async fn github_round3_lost_reply_resurrection_keeps_the_existing_matching_bytes
                     &carina_core::shutdown::testing::cleanup_section(),
                 )
                 .await
+                .map(|_| ())
         };
         let result = if lease {
             result
@@ -1360,6 +1361,7 @@ async fn github_rate_limits_carry_retry_hints_and_cleanup_deadlines_are_bounded(
                     &carina_core::shutdown::testing::cleanup_section(),
                 )
                 .await
+                .map(|_| ())
         };
         assert!(matches!(
             result,
@@ -2874,19 +2876,17 @@ async fn github_round1_cleanup_never_waits_on_rate_limits() {
         fake.0.lock().unwrap().response = Some(rate_limit(429, "retry-after", "0".into()));
         let start = Instant::now();
         let result = match operation {
-            0 => {
-                backend
-                    .write_state_for_cleanup(
-                        &StateFile::new(),
-                        &carina_core::shutdown::testing::cleanup_section(),
-                    )
-                    .await
-            }
-            1 => {
-                backend
-                    .write_state_locked_for_cleanup(&StateFile::new(), &lock)
-                    .await
-            }
+            0 => backend
+                .write_state_for_cleanup(
+                    &StateFile::new(),
+                    &carina_core::shutdown::testing::cleanup_section(),
+                )
+                .await
+                .map(|_| ()),
+            1 => backend
+                .write_state_locked_for_cleanup(&StateFile::new(), &lock)
+                .await
+                .map(|_| ()),
             _ => backend.release_lock_for_cleanup(&lock).await,
         };
         assert!(matches!(

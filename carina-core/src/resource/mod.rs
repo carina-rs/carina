@@ -11570,36 +11570,12 @@ impl Current {
             Self::Absent(state) => state.0.id = to.clone(),
             Self::Present(present) => present.state.id = to.clone(),
             Self::CreateInFlight(pending) => {
-                *pending = pending
-                    .clone()
-                    .rebind_for_move(authority.destination_address());
+                pending.rebind_for_move(authority)?;
             }
             Self::CreateOutcomeUnknown(unknown) => {
-                unknown.rebind_for_move(to.clone());
+                unknown.rebind_for_move(authority)?;
             }
             Self::MissingIdentifier(state) => state.0.id = to.clone(),
-        }
-        Ok(())
-    }
-
-    pub(crate) fn restore_move_source(
-        &mut self,
-        authority: &MoveAuthority<'_>,
-    ) -> Result<(), CurrentMoveRoutingMismatch> {
-        if self.id() != authority.to() {
-            return Err(CurrentMoveRoutingMismatch::new(self.id(), authority.to()));
-        }
-        let from = authority.from();
-        match self {
-            Self::Absent(state) => state.0.id = from.clone(),
-            Self::Present(present) => present.state.id = from.clone(),
-            Self::CreateInFlight(pending) => {
-                *pending = pending.clone().rebind_for_move(authority.source_address());
-            }
-            Self::CreateOutcomeUnknown(unknown) => {
-                unknown.rebind_for_move(from.clone());
-            }
-            Self::MissingIdentifier(state) => state.0.id = from.clone(),
         }
         Ok(())
     }

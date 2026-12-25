@@ -242,10 +242,10 @@ impl<S: Clone> ReadyCreate<S> {
 
 pub(crate) enum ScheduledResume<S> {
     Resend {
-        pending: Box<crate::provider::InFlightCreate>,
+        pending: Box<crate::provider::ResumableCreate>,
         create: ReadyCreate<S>,
     },
-    Poll(Box<crate::provider::InFlightCreate>),
+    Poll(Box<crate::provider::ResumableCreate>),
     Missing,
 }
 
@@ -292,6 +292,11 @@ pub(crate) enum ScheduledBasicEffect<S> {
         resource: crate::resource::ResolvedResource<S>,
         create: ReadyCreate<S>,
     },
+    /// The readiness permit is owned by the pending record acknowledgement.
+    RecordingCreate {
+        effect: Effect<S>,
+        resource: crate::resource::ResolvedResource<S>,
+    },
     ResumeCreate {
         effect: Effect<S>,
         resource: crate::resource::ResolvedResource<S>,
@@ -312,6 +317,7 @@ impl<S> ScheduledBasicEffect<S> {
     pub(crate) fn as_effect(&self) -> &Effect<S> {
         match self {
             Self::Create { effect, .. }
+            | Self::RecordingCreate { effect, .. }
             | Self::ResumeCreate { effect, .. }
             | Self::Update { effect, .. }
             | Self::Delete { effect, .. } => effect,
@@ -321,7 +327,7 @@ impl<S> ScheduledBasicEffect<S> {
 
 pub(super) struct ReadyEffect<S> {
     effect: Effect<S>,
-    continuation: Option<crate::provider::InFlightCreate>,
+    continuation: Option<crate::provider::ResumableCreate>,
 }
 impl<S: Clone> ReadyEffect<S> {
     pub(super) fn into_basic(self) -> Option<ScheduledBasicEffect<S>> {

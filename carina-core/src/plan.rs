@@ -372,8 +372,8 @@ pub enum PlanErrorKind {
     CreateInFlightOrphan,
     /// Destroy cannot identify an unfinished create yet; apply must resume it.
     DestroyCreateInFlight,
-    /// The initial create may have reached the provider, but returned neither
-    /// an identifier nor a continuation that could classify its outcome.
+    /// The create may have reached the cloud or been recorded but never sent;
+    /// its outcome is unknown.
     CreateOutcomeUnknown(UnknownCreateRecovery),
     /// Desired provider routing no longer matches the route that issued the
     /// persisted create.
@@ -719,7 +719,7 @@ impl PlanErrorKind {
                 let address = create_outcome_unknown_address(resource);
                 let absent =
                     create_outcome_unknown_absent_resolution().hint(resource, project_dir);
-                f.write_str("the create may have reached the cloud, but its outcome is unknown")?;
+                f.write_str("the create may have reached the cloud or been recorded but never sent; its outcome is unknown")?;
                 if let IssuedNames::Recorded(names) = issued_names {
                     let names = names.attributes();
                     for key in names.keys() {
@@ -3357,7 +3357,7 @@ mod tests {
 
         assert_eq!(
             rendered,
-            "awscc.ec2.Vpc.main-vpc: the create may have reached the cloud, but its outcome is unknown; if it exists: import { to = awscc.ec2.Vpc \"main-vpc\" id = \"…\" }; if it doesn't: carina state forget awscc.ec2.Vpc main-vpc"
+            "awscc.ec2.Vpc.main-vpc: the create may have reached the cloud or been recorded but never sent; its outcome is unknown; if it exists: import { to = awscc.ec2.Vpc \"main-vpc\" id = \"…\" }; if it doesn't: carina state forget awscc.ec2.Vpc main-vpc"
         );
         let import = rendered
             .split_once("if it exists: ")
@@ -3416,7 +3416,7 @@ mod tests {
             assert_eq!(
                 rendered,
                 format!(
-                    "mock.test.resource.r: the create may have reached the cloud, but its outcome is unknown{sent}; if it exists: import {{ to = mock.test.resource \"r\" id = \"…\" }}; if it doesn't: carina state forget mock.test.resource r"
+                    "mock.test.resource.r: the create may have reached the cloud or been recorded but never sent; its outcome is unknown{sent}; if it exists: import {{ to = mock.test.resource \"r\" id = \"…\" }}; if it doesn't: carina state forget mock.test.resource r"
                 )
             );
             assert!(!rendered.contains(&hash.encoded_digest()));

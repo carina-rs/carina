@@ -73,8 +73,8 @@ pub use refresh::{
 // Re-export main types for convenience
 pub use backend::{
     BackendError, BackendResult, InvalidResourceIdentityError, LOCAL_BACKEND_TYPE, RawState,
-    S3_BACKEND_TYPE, SaveFailureKind, StateBackend, StorageReadiness, StorageReadinessStatus,
-    StorageUnavailable, read_published_exports,
+    S3_BACKEND_TYPE, SaveFailureKind, StateBackend, StateWritten, StorageReadiness,
+    StorageReadinessStatus, StorageUnavailable, read_published_exports,
 };
 pub use backend_config::{
     BackendAttributeError, BackendConfig, BackendConfigError, BackendConfigErrors, GitBranch,
@@ -101,9 +101,9 @@ pub use state::{
     CreateRowResources, CurrentInstance, DeposedAttributes, DeposedInstance, DeposedKey,
     DuplicateCreateResource, ImportTargetDisposition, InFlightResource, LoadedOrphans,
     NameOverride, NotOutcomeUnknown, NotOutcomeUnknownKind, ObservationStateAuthority,
-    ObservedStateFile, OutcomeUnknownRow, PrefixReconciliationError, PublishedExports,
-    ResourceState, ResourceStateEncodingError, ResourceStateWrite, RowBasis, StateFile,
-    UnknownCreateResource, load_state, load_state_bytes,
+    ObservedStateFile, OutcomeUnknownRow, PrefixReconciliationError, PreparedStateWrite,
+    PublishedExports, ResourceState, ResourceStateEncodingError, ResourceStateWrite, RowBasis,
+    StateFile, UnknownCreateResource, load_state, load_state_bytes,
 };
 
 #[cfg(any(test, feature = "test-utils"))]

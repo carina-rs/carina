@@ -10,6 +10,7 @@ use crate::binding_index::SecretPreservingAttributes;
 
 /// Result of executing a single effect.
 pub(super) enum SingleEffectResult<'a, S> {
+    RecordCreate(crate::replacement::CreatePermit),
     Preparation {
         write: usize,
         outcome: Result<super::basic::PreparedBasicRequest, super::EffectFailureKind>,

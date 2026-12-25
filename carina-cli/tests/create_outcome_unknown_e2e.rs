@@ -194,7 +194,7 @@ fn unknown_row_plan_hint_shows_recorded_issued_name() {
     let text = output_text(&plan);
     assert!(!plan.status.success(), "{text}");
     assert!(text.contains(
-        "the create may have reached the cloud, but its outcome is unknown; sent name = \"a-804a0f92\"; if it exists: import { to = mock.test.resource \"r\" id = \"…\" }; if it doesn't: carina state forget mock.test.resource r"
+        "the create may have reached the cloud or been recorded but never sent; its outcome is unknown; sent name = \"a-804a0f92\"; if it exists: import { to = mock.test.resource \"r\" id = \"…\" }; if it doesn't: carina state forget mock.test.resource r"
     ), "{text}");
     assert_eq!(
         project.read_state_json(),
@@ -216,7 +216,7 @@ fn v22_unknown_row_plan_hint_is_unchanged() {
     let text = output_text(&plan);
     assert!(!plan.status.success(), "{text}");
     assert!(text.contains(
-        "the create may have reached the cloud, but its outcome is unknown; if it exists: import { to = mock.test.resource \"r\" id = \"…\" }; if it doesn't: carina state forget mock.test.resource r"
+        "the create may have reached the cloud or been recorded but never sent; its outcome is unknown; if it exists: import { to = mock.test.resource \"r\" id = \"…\" }; if it doesn't: carina state forget mock.test.resource r"
     ), "{text}");
     assert!(!text.contains("sent name"), "{text}");
     assert_eq!(

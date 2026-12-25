@@ -3,7 +3,9 @@ use std::collections::HashMap;
 use std::ops::Deref;
 
 use crate::effect::Effect;
+#[cfg(test)]
 use crate::provider::InFlightCreate;
+use crate::provider::ResumableCreate;
 use crate::resource::{Current, ResourceId};
 
 use super::{AdmittedReplacementEffects, ContinuationOrder};
@@ -26,7 +28,7 @@ impl<S> ScheduledEffect<S> {
 #[derive(Debug, Clone)]
 pub struct ScheduledEffects<S = crate::resource::ModuleSource> {
     admitted: AdmittedReplacementEffects<S>,
-    continuations: HashMap<ResourceId, InFlightCreate>,
+    continuations: HashMap<ResourceId, ResumableCreate>,
 }
 
 impl<S> Deref for ScheduledEffects<S> {
@@ -62,7 +64,7 @@ impl<S: Clone> ScheduledEffects<S> {
         }
     }
 
-    pub(crate) fn continuation(&self, id: &ResourceId) -> Option<&InFlightCreate> {
+    pub(crate) fn continuation(&self, id: &ResourceId) -> Option<&ResumableCreate> {
         self.continuations.get(id)
     }
 }
@@ -73,12 +75,16 @@ impl<S: Clone> AdmittedReplacementEffects<S> {
         self,
         continuations: &HashMap<ResourceId, InFlightCreate>,
     ) -> ScheduledEffects<S> {
-        self.into_scheduled(continuations)
+        let continuations = continuations
+            .iter()
+            .map(|(id, pending)| (id.clone(), ResumableCreate::for_test(pending.clone())))
+            .collect();
+        self.into_scheduled(&continuations)
     }
 
     fn into_scheduled(
         mut self,
-        continuations: &HashMap<ResourceId, InFlightCreate>,
+        continuations: &HashMap<ResourceId, ResumableCreate>,
     ) -> ScheduledEffects<S> {
         for replacement in &mut self.scheduling.replacements {
             if replacement.order.continuation.is_none() {
@@ -180,7 +186,9 @@ impl<S: Clone> crate::plan::AdmittedPlan<S> {
         let continuations = current
             .iter()
             .filter_map(|(id, current)| match current {
-                Current::CreateInFlight(pending) => Some((id.clone(), pending.clone())),
+                Current::CreateInFlight(pending) => {
+                    ResumableCreate::from_loaded(pending).map(|pending| (id.clone(), pending))
+                }
                 _ => None,
             })
             .collect();

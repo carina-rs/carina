@@ -13,7 +13,9 @@ use carina_core::effect::{
     DeferredReplaceDelete, DeletedInstanceKey, Effect, EffectGeneration,
     PriorInstanceDestroyDependencies,
 };
-use carina_core::executor::{AcceptedRequest, Applied, ExecutionResult};
+#[cfg(test)]
+use carina_core::executor::ExecutionResult;
+use carina_core::executor::{AcceptedRequest, Applied, CheckpointResult};
 use carina_core::parser::StateBlockAddress;
 use carina_core::plan::{Plan, ReplaceDisplayInfo, ReplacementPreviousAttributesForStateWriteback};
 #[cfg(test)]
@@ -67,7 +69,10 @@ pub(crate) fn post_writeback_fixture(
             Default::default(),
         ),
     )
-    .build_state(state, result)
+    .build_state(
+        state,
+        &carina_core::test_utils::execution_checkpoint(result.clone()),
+    )
     .expect("observation fixture must pass the actual state-building boundary")
 }
 
@@ -568,7 +573,7 @@ pub(crate) struct ExportResolutionInputs<'a> {
 /// Groups the execution result, resource data, and backend configuration
 /// needed to save state after an apply operation.
 pub(crate) struct FinalizeApplyInput<'a, S = ModuleSource> {
-    pub result: &'a ExecutionResult<S>,
+    pub result: &'a CheckpointResult<S>,
     pub state_base: FinalStateBase,
     pub state_save_inputs: Arc<ApplyStateSaveInputs<S>>,
     /// `Some(inputs)` rebuilds `state.exports` from the source
@@ -973,12 +978,8 @@ pub(crate) fn materialize_exports(
 pub(crate) struct ApplyStateSave<'a, S = ModuleSource> {
     pub state_file: StateFile,
     pub sorted_resources: &'a [ResolvedResource<S>],
-    pub runtime_synthesized_resources: &'a [ResolvedResource<S>],
-    pub managed_current: &'a HashMap<ResourceId, Current>,
-    pub applied_states: &'a HashMap<ResourceId, Applied>,
+    pub cumulative: &'a CheckpointResult<S>,
     pub plan: &'a Plan<S>,
-    pub successfully_deleted: &'a HashSet<DeletedInstanceKey>,
-    pub failed_refreshes: &'a HashSet<ResourceId>,
     pub schemas: &'a SchemaRegistry,
 }
 
@@ -1881,14 +1882,11 @@ pub(crate) fn build_state_after_apply<S: Clone>(
     let ApplyStateSave {
         state_file,
         sorted_resources,
-        runtime_synthesized_resources,
-        managed_current,
-        applied_states,
+        cumulative,
         plan,
-        successfully_deleted,
-        failed_refreshes,
         schemas,
     } = save;
+    let runtime_synthesized_resources = &cumulative.runtime_synthesized_resources;
     let resources = sorted_resources
         .iter()
         .chain(runtime_synthesized_resources.iter())
@@ -1909,18 +1907,13 @@ pub(crate) fn build_state_after_apply<S: Clone>(
         ApplyStateSave {
             state_file,
             sorted_resources,
-            runtime_synthesized_resources,
-            managed_current,
-            applied_states,
+            cumulative,
             plan,
-            successfully_deleted,
-            failed_refreshes,
             schemas: &complete_schemas,
         },
         planned_secret_hashes,
         &comparisons,
         None,
-        &[],
         None,
         &explicit_removals_for_test(plan),
     )
@@ -1931,21 +1924,21 @@ fn build_state_after_apply_with_comparisons<S: Clone>(
     planned_secret_hashes: Option<&HashMap<ResourceId, PersistedAttributes>>,
     comparisons: &ResolvedComparisonTable,
     references: Option<&carina_core::references::ResolvedReferences>,
-    runtime_replacements: &[carina_core::replacement::ReplacementWriteback],
     final_desired: Option<&crate::wiring::ReleaseWitness>,
     removals: &ApplyStateRemovals,
 ) -> Result<StateFile, AppError> {
     let ApplyStateSave {
         state_file,
         sorted_resources,
-        runtime_synthesized_resources,
-        managed_current,
-        applied_states,
+        cumulative,
         plan,
-        successfully_deleted,
-        failed_refreshes,
         schemas,
     } = save;
+    let runtime_synthesized_resources = &cumulative.runtime_synthesized_resources;
+    let managed_current = &cumulative.managed_current;
+    let applied_states = &cumulative.applied_states;
+    let successfully_deleted = &cumulative.successfully_deleted;
+    let failed_refreshes = &cumulative.failed_refreshes;
     let mut state = state_file;
     removals.apply_to(&mut state, plan.effects())?;
     let moved_origins = MovedOrigins::from_plan(plan);
@@ -1963,7 +1956,7 @@ fn build_state_after_apply_with_comparisons<S: Clone>(
             schemas,
         },
         &moved_origins,
-        runtime_replacements,
+        &cumulative.replacement_writeback,
         removals,
     )?;
     let create_resources = carina_state::CreateRowResources::new(
@@ -2269,7 +2262,10 @@ mod post_apply_states_tests {
                 Default::default(),
             ),
         )
-        .build_state(StateFile::new(), &result)
+        .build_state(
+            StateFile::new(),
+            &carina_core::test_utils::execution_checkpoint(result.clone()),
+        )
         .unwrap();
         drop(result);
 
@@ -2739,12 +2735,12 @@ mod apply_state_save_tests {
             ApplyStateSave {
                 state_file: state,
                 sorted_resources: std::slice::from_ref(&resource),
-                runtime_synthesized_resources: &[],
-                managed_current: &absent,
-                applied_states: &HashMap::new(),
+                cumulative: &carina_core::test_utils::execution_checkpoint({
+                    let mut result = carina_core::executor::ExecutionResult::empty();
+                    result.managed_current = absent.clone();
+                    result
+                }),
                 plan: &Plan::new(),
-                successfully_deleted: &HashSet::new(),
-                failed_refreshes: &HashSet::new(),
                 schemas: &SchemaRegistry::new(),
             },
             None,
@@ -2775,12 +2771,13 @@ mod apply_state_save_tests {
             ApplyStateSave {
                 state_file: state_with_default_directives(),
                 sorted_resources: std::slice::from_ref(&resource),
-                runtime_synthesized_resources: &[],
-                managed_current: &absent,
-                applied_states: &applied,
+                cumulative: &carina_core::test_utils::execution_checkpoint({
+                    let mut result = carina_core::executor::ExecutionResult::empty();
+                    result.managed_current = absent.clone();
+                    result.applied_states = applied.clone();
+                    result
+                }),
                 plan: &plan,
-                successfully_deleted: &HashSet::new(),
-                failed_refreshes: &HashSet::new(),
                 schemas: &SchemaRegistry::new(),
             },
             None,
@@ -3191,7 +3188,13 @@ mod apply_state_save_tests {
                 .with_reference_evidence(Some(references));
         let mut result = ExecutionResult::empty();
         result.managed_current = current;
-        let state = inputs.build_state(state, &result).unwrap().into_state();
+        let state = inputs
+            .build_state(
+                state,
+                &carina_core::test_utils::execution_checkpoint(result.clone()),
+            )
+            .unwrap()
+            .into_state();
         let row = state
             .find_resource("mock", "keys.Resource", "example")
             .unwrap();
@@ -3365,15 +3368,13 @@ mod apply_state_save_tests {
             ApplyStateSave {
                 state_file: StateFile::new(),
                 sorted_resources: std::slice::from_ref(&resolved_resource),
-                runtime_synthesized_resources: &[],
-                managed_current: &HashMap::new(),
-                applied_states: &HashMap::from([(
-                    id.clone(),
-                    Applied::CreateOutcomeUnknown(unknown),
-                )]),
+                cumulative: &carina_core::test_utils::execution_checkpoint({
+                    let mut result = carina_core::executor::ExecutionResult::empty();
+                    result.applied_states =
+                        HashMap::from([(id.clone(), Applied::CreateOutcomeUnknown(unknown))]);
+                    result
+                }),
                 plan: &Plan::new(),
-                successfully_deleted: &HashSet::new(),
-                failed_refreshes: &HashSet::new(),
                 schemas: &SchemaRegistry::new(),
             },
             None,
@@ -3431,21 +3432,21 @@ mod apply_state_save_tests {
                 ApplyStateSave {
                     state_file: StateFile::new(),
                     sorted_resources: std::slice::from_ref(&resolved_resource),
-                    runtime_synthesized_resources: &[],
-                    managed_current: &HashMap::new(),
-                    applied_states: &HashMap::from([(
-                        id.clone(),
-                        Applied::CreateInFlight(fresh_in_flight(
-                            &id,
-                            "persisted-token",
-                            Some("pending-id"),
-                            carina_core::provider::Sent::AllRequestAttributes,
-                            &resolved_resource.attributes,
-                        )),
-                    )]),
+                    cumulative: &carina_core::test_utils::execution_checkpoint({
+                        let mut result = carina_core::executor::ExecutionResult::empty();
+                        result.applied_states = HashMap::from([(
+                            id.clone(),
+                            Applied::CreateInFlight(fresh_in_flight(
+                                &id,
+                                "persisted-token",
+                                Some("pending-id"),
+                                carina_core::provider::Sent::AllRequestAttributes,
+                                &resolved_resource.attributes,
+                            )),
+                        )]);
+                        result
+                    }),
                     plan: &Plan::new(),
-                    successfully_deleted: &HashSet::new(),
-                    failed_refreshes: &HashSet::new(),
                     schemas: &SchemaRegistry::new(),
                 },
                 None,
@@ -3532,12 +3533,16 @@ mod apply_state_save_tests {
             ApplyStateSave {
                 state_file: state,
                 sorted_resources: &[],
-                runtime_synthesized_resources: std::slice::from_ref(&resolved_resource),
-                managed_current: &managed_current,
-                applied_states: &HashMap::from([(id, applied)]),
+                cumulative: &carina_core::test_utils::execution_checkpoint({
+                    let mut result = carina_core::executor::ExecutionResult::empty();
+                    result.runtime_synthesized_resources =
+                        (std::slice::from_ref(&resolved_resource)).to_vec();
+                    result.managed_current = managed_current.clone();
+                    result.applied_states = HashMap::from([(id, applied)]);
+                    result.successfully_deleted = successfully_deleted.clone();
+                    result
+                }),
                 plan: &plan,
-                successfully_deleted: &successfully_deleted,
-                failed_refreshes: &HashSet::new(),
                 schemas: &SchemaRegistry::new(),
             },
             None,
@@ -3734,12 +3739,16 @@ mod apply_state_save_tests {
             ApplyStateSave {
                 state_file: initial,
                 sorted_resources: &[],
-                runtime_synthesized_resources: std::slice::from_ref(&resolved_desired),
-                managed_current: &managed_current,
-                applied_states: &HashMap::from([(id.clone(), Applied::CreateInFlight(repended))]),
+                cumulative: &carina_core::test_utils::execution_checkpoint({
+                    let mut result = carina_core::executor::ExecutionResult::empty();
+                    result.runtime_synthesized_resources =
+                        (std::slice::from_ref(&resolved_desired)).to_vec();
+                    result.managed_current = managed_current.clone();
+                    result.applied_states =
+                        HashMap::from([(id.clone(), Applied::CreateInFlight(repended))]);
+                    result
+                }),
                 plan: &plan,
-                successfully_deleted: &HashSet::new(),
-                failed_refreshes: &HashSet::new(),
                 schemas: &SchemaRegistry::new(),
             },
             None,
@@ -3845,22 +3854,22 @@ mod apply_state_save_tests {
             ApplyStateSave {
                 state_file: StateFile::new(),
                 sorted_resources: std::slice::from_ref(&resolved(resource.clone())),
-                runtime_synthesized_resources: &[],
-                managed_current: &HashMap::new(),
-                applied_states: &HashMap::from([(
-                    id.clone(),
-                    complete_create(
-                        State::<carina_core::resource::NoPlaceholder>::existing(
-                            id,
-                            provider_attributes,
-                        )
-                        .with_identifier("provider-id"),
-                        resource,
-                    ),
-                )]),
+                cumulative: &carina_core::test_utils::execution_checkpoint({
+                    let mut result = carina_core::executor::ExecutionResult::empty();
+                    result.applied_states = HashMap::from([(
+                        id.clone(),
+                        complete_create(
+                            State::<carina_core::resource::NoPlaceholder>::existing(
+                                id,
+                                provider_attributes,
+                            )
+                            .with_identifier("provider-id"),
+                            resource,
+                        ),
+                    )]);
+                    result
+                }),
                 plan: &Plan::new(),
-                successfully_deleted: &HashSet::new(),
-                failed_refreshes: &HashSet::new(),
                 schemas,
             },
             None,
@@ -3915,12 +3924,13 @@ mod apply_state_save_tests {
             ApplyStateSave {
                 state_file: existing,
                 sorted_resources: std::slice::from_ref(&resolved(desired.clone())),
-                runtime_synthesized_resources: &[],
-                managed_current: &HashMap::from([(id.clone(), Current::from_state(refreshed))]),
-                applied_states: &HashMap::new(),
+                cumulative: &carina_core::test_utils::execution_checkpoint({
+                    let mut result = carina_core::executor::ExecutionResult::empty();
+                    result.managed_current =
+                        HashMap::from([(id.clone(), Current::from_state(refreshed))]);
+                    result
+                }),
                 plan: &Plan::new(),
-                successfully_deleted: &HashSet::new(),
-                failed_refreshes: &HashSet::new(),
                 schemas: &schemas,
             },
             None,
@@ -3991,12 +4001,12 @@ mod apply_state_save_tests {
             ApplyStateSave {
                 state_file: existing,
                 sorted_resources: std::slice::from_ref(&resolved(desired.clone())),
-                runtime_synthesized_resources: &[],
-                managed_current: &managed_current,
-                applied_states: &HashMap::new(),
+                cumulative: &carina_core::test_utils::execution_checkpoint({
+                    let mut result = carina_core::executor::ExecutionResult::empty();
+                    result.managed_current = managed_current.clone();
+                    result
+                }),
                 plan: &failed_plan,
-                successfully_deleted: &HashSet::new(),
-                failed_refreshes: &HashSet::new(),
                 schemas: &schemas,
             },
             None,
@@ -4073,12 +4083,12 @@ mod apply_state_save_tests {
             ApplyStateSave {
                 state_file: existing,
                 sorted_resources: std::slice::from_ref(&resolved(desired.clone())),
-                runtime_synthesized_resources: &[],
-                managed_current: &managed_current,
-                applied_states: &HashMap::new(),
+                cumulative: &carina_core::test_utils::execution_checkpoint({
+                    let mut result = carina_core::executor::ExecutionResult::empty();
+                    result.managed_current = managed_current.clone();
+                    result
+                }),
                 plan: &failed_plan,
-                successfully_deleted: &HashSet::new(),
-                failed_refreshes: &HashSet::new(),
                 schemas: &schemas,
             },
             None,
@@ -4168,12 +4178,12 @@ mod apply_state_save_tests {
             ApplyStateSave {
                 state_file: existing,
                 sorted_resources: std::slice::from_ref(&resolved(desired.clone())),
-                runtime_synthesized_resources: &[],
-                managed_current: &managed_current,
-                applied_states: &HashMap::new(),
+                cumulative: &carina_core::test_utils::execution_checkpoint({
+                    let mut result = carina_core::executor::ExecutionResult::empty();
+                    result.managed_current = managed_current.clone();
+                    result
+                }),
                 plan: &failed_plan,
-                successfully_deleted: &HashSet::new(),
-                failed_refreshes: &HashSet::new(),
                 schemas: &schemas,
             },
             None,
@@ -4244,12 +4254,14 @@ mod apply_state_save_tests {
             ApplyStateSave {
                 state_file: existing,
                 sorted_resources: std::slice::from_ref(&resolved(desired.clone())),
-                runtime_synthesized_resources: &[],
-                managed_current: &managed_current,
-                applied_states: &HashMap::from([(id.clone(), complete_create(applied, &desired))]),
+                cumulative: &carina_core::test_utils::execution_checkpoint({
+                    let mut result = carina_core::executor::ExecutionResult::empty();
+                    result.managed_current = managed_current.clone();
+                    result.applied_states =
+                        HashMap::from([(id.clone(), complete_create(applied, &desired))]);
+                    result
+                }),
                 plan: &plan,
-                successfully_deleted: &HashSet::new(),
-                failed_refreshes: &HashSet::new(),
                 schemas: &schemas,
             },
             None,
@@ -4289,12 +4301,13 @@ mod apply_state_save_tests {
             ApplyStateSave {
                 state_file: existing,
                 sorted_resources: std::slice::from_ref(&resolved(desired.clone())),
-                runtime_synthesized_resources: &[],
-                managed_current: &HashMap::from([(id.clone(), Current::from_state(refreshed))]),
-                applied_states: &HashMap::new(),
+                cumulative: &carina_core::test_utils::execution_checkpoint({
+                    let mut result = carina_core::executor::ExecutionResult::empty();
+                    result.managed_current =
+                        HashMap::from([(id.clone(), Current::from_state(refreshed))]);
+                    result
+                }),
                 plan: &Plan::new(),
-                successfully_deleted: &HashSet::new(),
-                failed_refreshes: &HashSet::new(),
                 schemas: &schemas,
             },
             None,
@@ -4352,23 +4365,23 @@ mod apply_state_save_tests {
             ApplyStateSave {
                 state_file: existing,
                 sorted_resources: std::slice::from_ref(&resolved(desired.clone())),
-                runtime_synthesized_resources: &[],
-                managed_current: &HashMap::new(),
-                applied_states: &HashMap::from([(
-                    id.clone(),
-                    complete_update(
-                        carina_core::resource::SnapshotState::existing(
-                            desired.id.clone(),
-                            std::collections::BTreeMap::new(),
+                cumulative: &carina_core::test_utils::execution_checkpoint({
+                    let mut result = carina_core::executor::ExecutionResult::empty();
+                    result.applied_states = HashMap::from([(
+                        id.clone(),
+                        complete_update(
+                            carina_core::resource::SnapshotState::existing(
+                                desired.id.clone(),
+                                std::collections::BTreeMap::new(),
+                            ),
+                            applied,
+                            &["comment"],
+                            &desired,
                         ),
-                        applied,
-                        &["comment"],
-                        &desired,
-                    ),
-                )]),
+                    )]);
+                    result
+                }),
                 plan: &Plan::new(),
-                successfully_deleted: &HashSet::new(),
-                failed_refreshes: &HashSet::new(),
                 schemas: &schemas,
             },
             None,
@@ -4396,23 +4409,23 @@ mod apply_state_save_tests {
             ApplyStateSave {
                 state_file: existing,
                 sorted_resources: std::slice::from_ref(&resolved(desired.clone())),
-                runtime_synthesized_resources: &[],
-                managed_current: &HashMap::new(),
-                applied_states: &HashMap::from([(
-                    id.clone(),
-                    complete_update(
-                        carina_core::resource::SnapshotState::existing(
-                            desired.id.clone(),
-                            std::collections::BTreeMap::new(),
+                cumulative: &carina_core::test_utils::execution_checkpoint({
+                    let mut result = carina_core::executor::ExecutionResult::empty();
+                    result.applied_states = HashMap::from([(
+                        id.clone(),
+                        complete_update(
+                            carina_core::resource::SnapshotState::existing(
+                                desired.id.clone(),
+                                std::collections::BTreeMap::new(),
+                            ),
+                            applied,
+                            &["password"],
+                            &desired,
                         ),
-                        applied,
-                        &["password"],
-                        &desired,
-                    ),
-                )]),
+                    )]);
+                    result
+                }),
                 plan: &Plan::new(),
-                successfully_deleted: &HashSet::new(),
-                failed_refreshes: &HashSet::new(),
                 schemas: &schemas,
             },
             None,
@@ -4440,12 +4453,13 @@ mod apply_state_save_tests {
             ApplyStateSave {
                 state_file: existing,
                 sorted_resources: std::slice::from_ref(&resolved(desired)),
-                runtime_synthesized_resources: &[],
-                managed_current: &HashMap::from([(id.clone(), Current::from_state(refreshed))]),
-                applied_states: &HashMap::new(),
+                cumulative: &carina_core::test_utils::execution_checkpoint({
+                    let mut result = carina_core::executor::ExecutionResult::empty();
+                    result.managed_current =
+                        HashMap::from([(id.clone(), Current::from_state(refreshed))]);
+                    result
+                }),
                 plan: &Plan::new(),
-                successfully_deleted: &HashSet::new(),
-                failed_refreshes: &HashSet::new(),
                 schemas: &schemas,
             },
             None,
@@ -4483,15 +4497,15 @@ mod apply_state_save_tests {
             ApplyStateSave {
                 state_file: existing,
                 sorted_resources: std::slice::from_ref(&resolved(desired.clone())),
-                runtime_synthesized_resources: &[],
-                managed_current: &HashMap::new(),
-                applied_states: &HashMap::from([(
-                    id.clone(),
-                    complete_update(applied.to_snapshot(), applied, &["password"], &desired),
-                )]),
+                cumulative: &carina_core::test_utils::execution_checkpoint({
+                    let mut result = carina_core::executor::ExecutionResult::empty();
+                    result.applied_states = HashMap::from([(
+                        id.clone(),
+                        complete_update(applied.to_snapshot(), applied, &["password"], &desired),
+                    )]);
+                    result
+                }),
                 plan: &Plan::new(),
-                successfully_deleted: &HashSet::new(),
-                failed_refreshes: &HashSet::new(),
                 schemas: &schemas,
             },
             None,
@@ -4557,21 +4571,22 @@ mod apply_state_save_tests {
             ApplyStateSave {
                 state_file: existing,
                 sorted_resources: std::slice::from_ref(&resolved(desired.clone())),
-                runtime_synthesized_resources: &[],
-                managed_current: &managed_current,
-                applied_states: &HashMap::from([(
-                    id.clone(),
-                    complete_update(
-                        State::existing(before.id.clone(), before.resolved_attributes())
-                            .to_snapshot(),
-                        applied,
-                        &["comment", "password"],
-                        &desired,
-                    ),
-                )]),
+                cumulative: &carina_core::test_utils::execution_checkpoint({
+                    let mut result = carina_core::executor::ExecutionResult::empty();
+                    result.managed_current = managed_current.clone();
+                    result.applied_states = HashMap::from([(
+                        id.clone(),
+                        complete_update(
+                            State::existing(before.id.clone(), before.resolved_attributes())
+                                .to_snapshot(),
+                            applied,
+                            &["comment", "password"],
+                            &desired,
+                        ),
+                    )]);
+                    result
+                }),
                 plan: &plan,
-                successfully_deleted: &HashSet::new(),
-                failed_refreshes: &HashSet::new(),
                 schemas: &schemas,
             },
             None,
@@ -4608,15 +4623,13 @@ mod apply_state_save_tests {
             ApplyStateSave {
                 state_file: StateFile::new(),
                 sorted_resources: std::slice::from_ref(&resolved(desired.clone())),
-                runtime_synthesized_resources: &[],
-                managed_current: &HashMap::new(),
-                applied_states: &HashMap::from([(
-                    id.clone(),
-                    Applied::Imported(imported.to_snapshot()),
-                )]),
+                cumulative: &carina_core::test_utils::execution_checkpoint({
+                    let mut result = carina_core::executor::ExecutionResult::empty();
+                    result.applied_states =
+                        HashMap::from([(id.clone(), Applied::Imported(imported.to_snapshot()))]);
+                    result
+                }),
                 plan: &Plan::new(),
-                successfully_deleted: &HashSet::new(),
-                failed_refreshes: &HashSet::new(),
                 schemas: &schemas,
             },
             None,
@@ -4675,15 +4688,13 @@ mod apply_state_save_tests {
             ApplyStateSave {
                 state_file: StateFile::new(),
                 sorted_resources: std::slice::from_ref(&resolved(desired.clone())),
-                runtime_synthesized_resources: &[],
-                managed_current: &HashMap::new(),
-                applied_states: &HashMap::from([(
-                    id.clone(),
-                    Applied::Imported(imported.to_snapshot()),
-                )]),
+                cumulative: &carina_core::test_utils::execution_checkpoint({
+                    let mut result = carina_core::executor::ExecutionResult::empty();
+                    result.applied_states =
+                        HashMap::from([(id.clone(), Applied::Imported(imported.to_snapshot()))]);
+                    result
+                }),
                 plan: &Plan::new(),
-                successfully_deleted: &HashSet::new(),
-                failed_refreshes: &HashSet::new(),
                 schemas: &schemas,
             },
             None,
@@ -4709,12 +4720,13 @@ mod apply_state_save_tests {
             ApplyStateSave {
                 state_file: StateFile::new(),
                 sorted_resources: std::slice::from_ref(&resolved(resource.clone())),
-                runtime_synthesized_resources: &[],
-                managed_current: &HashMap::new(),
-                applied_states: &HashMap::from([(id, Applied::Observed(identified.into()))]),
+                cumulative: &carina_core::test_utils::execution_checkpoint({
+                    let mut result = carina_core::executor::ExecutionResult::empty();
+                    result.applied_states =
+                        HashMap::from([(id, Applied::Observed(identified.into()))]);
+                    result
+                }),
                 plan: &Plan::new(),
-                successfully_deleted: &HashSet::new(),
-                failed_refreshes: &HashSet::new(),
                 schemas,
             },
             None,
@@ -4972,12 +4984,13 @@ mod apply_state_save_tests {
             ApplyStateSave {
                 state_file: StateFile::new(),
                 sorted_resources: std::slice::from_ref(&resolved_resource),
-                runtime_synthesized_resources: &[],
-                managed_current: &HashMap::new(),
-                applied_states: &HashMap::from([(id.clone(), Applied::CreateInFlight(pending))]),
+                cumulative: &carina_core::test_utils::execution_checkpoint({
+                    let mut result = carina_core::executor::ExecutionResult::empty();
+                    result.applied_states =
+                        HashMap::from([(id.clone(), Applied::CreateInFlight(pending))]);
+                    result
+                }),
                 plan: &Plan::new(),
-                successfully_deleted: &HashSet::new(),
-                failed_refreshes: &HashSet::new(),
                 schemas: &SchemaRegistry::new(),
             },
             None,
@@ -4996,12 +5009,12 @@ mod apply_state_save_tests {
             ApplyStateSave {
                 state_file: initial,
                 sorted_resources: std::slice::from_ref(&resolved_resource),
-                runtime_synthesized_resources: &[],
-                managed_current: &managed_current,
-                applied_states: &HashMap::new(),
+                cumulative: &carina_core::test_utils::execution_checkpoint({
+                    let mut result = carina_core::executor::ExecutionResult::empty();
+                    result.managed_current = managed_current.clone();
+                    result
+                }),
                 plan: &Plan::new(),
-                successfully_deleted: &HashSet::new(),
-                failed_refreshes: &HashSet::new(),
                 schemas: &SchemaRegistry::new(),
             },
             None,
@@ -5042,15 +5055,13 @@ mod apply_state_save_tests {
             ApplyStateSave {
                 state_file: StateFile::new(),
                 sorted_resources: std::slice::from_ref(&source_resource),
-                runtime_synthesized_resources: &[],
-                managed_current: &HashMap::new(),
-                applied_states: &HashMap::from([(
-                    source.clone(),
-                    Applied::CreateInFlight(pending),
-                )]),
+                cumulative: &carina_core::test_utils::execution_checkpoint({
+                    let mut result = carina_core::executor::ExecutionResult::empty();
+                    result.applied_states =
+                        HashMap::from([(source.clone(), Applied::CreateInFlight(pending))]);
+                    result
+                }),
                 plan: &Plan::new(),
-                successfully_deleted: &HashSet::new(),
-                failed_refreshes: &HashSet::new(),
                 schemas: &SchemaRegistry::new(),
             },
             None,
@@ -5093,15 +5104,13 @@ mod apply_state_save_tests {
             ApplyStateSave {
                 state_file: initial,
                 sorted_resources: std::slice::from_ref(&destination_resource),
-                runtime_synthesized_resources: &[],
-                managed_current: &HashMap::from([(
-                    destination.clone(),
-                    Current::CreateInFlight(rebound),
-                )]),
-                applied_states: &HashMap::new(),
+                cumulative: &carina_core::test_utils::execution_checkpoint({
+                    let mut result = carina_core::executor::ExecutionResult::empty();
+                    result.managed_current =
+                        HashMap::from([(destination.clone(), Current::CreateInFlight(rebound))]);
+                    result
+                }),
                 plan: &plan,
-                successfully_deleted: &HashSet::new(),
-                failed_refreshes: &HashSet::new(),
                 schemas: &SchemaRegistry::new(),
             },
             None,
@@ -5182,23 +5191,23 @@ mod apply_state_save_tests {
             ApplyStateSave {
                 state_file: initial,
                 sorted_resources: std::slice::from_ref(&destination_resource),
-                runtime_synthesized_resources: &[],
-                managed_current: &HashMap::new(),
-                applied_states: &HashMap::from([(
-                    destination.clone(),
-                    complete_update(
-                        carina_core::resource::SnapshotState::existing(
-                            destination_resource.id.clone(),
-                            std::collections::BTreeMap::new(),
+                cumulative: &carina_core::test_utils::execution_checkpoint({
+                    let mut result = carina_core::executor::ExecutionResult::empty();
+                    result.applied_states = HashMap::from([(
+                        destination.clone(),
+                        complete_update(
+                            carina_core::resource::SnapshotState::existing(
+                                destination_resource.id.clone(),
+                                std::collections::BTreeMap::new(),
+                            ),
+                            applied,
+                            &["name"],
+                            &destination_resource,
                         ),
-                        applied,
-                        &["name"],
-                        &destination_resource,
-                    ),
-                )]),
+                    )]);
+                    result
+                }),
                 plan: &plan,
-                successfully_deleted: &HashSet::new(),
-                failed_refreshes: &HashSet::new(),
                 schemas: &schemas,
             },
             None,
@@ -5263,12 +5272,13 @@ mod apply_state_save_tests {
             ApplyStateSave {
                 state_file: StateFile::new(),
                 sorted_resources: std::slice::from_ref(&resolved_resource),
-                runtime_synthesized_resources: &[],
-                managed_current: &HashMap::new(),
-                applied_states: &HashMap::from([(id.clone(), Applied::CreateInFlight(pending))]),
+                cumulative: &carina_core::test_utils::execution_checkpoint({
+                    let mut result = carina_core::executor::ExecutionResult::empty();
+                    result.applied_states =
+                        HashMap::from([(id.clone(), Applied::CreateInFlight(pending))]);
+                    result
+                }),
                 plan: &Plan::new(),
-                successfully_deleted: &HashSet::new(),
-                failed_refreshes: &HashSet::new(),
                 schemas: &schemas,
             },
             None,
@@ -5312,12 +5322,13 @@ mod apply_state_save_tests {
             ApplyStateSave {
                 state_file: initial,
                 sorted_resources: std::slice::from_ref(&resolved(changed_resource)),
-                runtime_synthesized_resources: &[],
-                managed_current: &HashMap::new(),
-                applied_states: &HashMap::from([(id.clone(), Applied::CreateInFlight(repended))]),
+                cumulative: &carina_core::test_utils::execution_checkpoint({
+                    let mut result = carina_core::executor::ExecutionResult::empty();
+                    result.applied_states =
+                        HashMap::from([(id.clone(), Applied::CreateInFlight(repended))]);
+                    result
+                }),
                 plan: &Plan::new(),
-                successfully_deleted: &HashSet::new(),
-                failed_refreshes: &HashSet::new(),
                 schemas: &schemas,
             },
             None,
@@ -5503,15 +5514,13 @@ mod apply_state_save_tests {
             ApplyStateSave {
                 state_file: initial,
                 sorted_resources: std::slice::from_ref(&destination_resource),
-                runtime_synthesized_resources: &[],
-                managed_current: &HashMap::new(),
-                applied_states: &HashMap::from([(
-                    destination.clone(),
-                    Applied::CreateInFlight(repended),
-                )]),
+                cumulative: &carina_core::test_utils::execution_checkpoint({
+                    let mut result = carina_core::executor::ExecutionResult::empty();
+                    result.applied_states =
+                        HashMap::from([(destination.clone(), Applied::CreateInFlight(repended))]);
+                    result
+                }),
                 plan: &plan,
-                successfully_deleted: &HashSet::new(),
-                failed_refreshes: &HashSet::new(),
                 schemas: &SchemaRegistry::new(),
             },
             None,
@@ -5545,12 +5554,13 @@ mod apply_state_save_tests {
             ApplyStateSave {
                 state_file: StateFile::new(),
                 sorted_resources: std::slice::from_ref(&resolved_resource),
-                runtime_synthesized_resources: &[],
-                managed_current: &HashMap::new(),
-                applied_states: &HashMap::from([(id.clone(), Applied::CreateInFlight(pending))]),
+                cumulative: &carina_core::test_utils::execution_checkpoint({
+                    let mut result = carina_core::executor::ExecutionResult::empty();
+                    result.applied_states =
+                        HashMap::from([(id.clone(), Applied::CreateInFlight(pending))]);
+                    result
+                }),
                 plan: &Plan::new(),
-                successfully_deleted: &HashSet::new(),
-                failed_refreshes: &HashSet::new(),
                 schemas: &SchemaRegistry::new(),
             },
             None,
@@ -5588,12 +5598,12 @@ mod apply_state_save_tests {
             ApplyStateSave {
                 state_file: initial,
                 sorted_resources: std::slice::from_ref(&resolved_resource),
-                runtime_synthesized_resources: &[],
-                managed_current: &HashMap::new(),
-                applied_states: &HashMap::from([(id.clone(), Applied::CreateEnded)]),
+                cumulative: &carina_core::test_utils::execution_checkpoint({
+                    let mut result = carina_core::executor::ExecutionResult::empty();
+                    result.applied_states = HashMap::from([(id.clone(), Applied::CreateEnded)]);
+                    result
+                }),
                 plan: &Plan::new(),
-                successfully_deleted: &HashSet::new(),
-                failed_refreshes: &HashSet::new(),
                 schemas: &SchemaRegistry::new(),
             },
             None,
@@ -5681,12 +5691,12 @@ mod apply_state_save_tests {
             ApplyStateSave {
                 state_file: StateFile::new(),
                 sorted_resources: &resources,
-                runtime_synthesized_resources: &[],
-                managed_current: &HashMap::new(),
-                applied_states: &applied_states,
+                cumulative: &carina_core::test_utils::execution_checkpoint({
+                    let mut result = carina_core::executor::ExecutionResult::empty();
+                    result.applied_states = applied_states.clone();
+                    result
+                }),
                 plan: &Plan::new(),
-                successfully_deleted: &HashSet::new(),
-                failed_refreshes: &HashSet::new(),
                 schemas: &SchemaRegistry::new(),
             },
             None,
@@ -5768,12 +5778,13 @@ mod apply_state_save_tests {
             ApplyStateSave {
                 state_file: round_tripped,
                 sorted_resources: &resources,
-                runtime_synthesized_resources: &[],
-                managed_current: &managed_current,
-                applied_states: &applied_states,
+                cumulative: &carina_core::test_utils::execution_checkpoint({
+                    let mut result = carina_core::executor::ExecutionResult::empty();
+                    result.managed_current = managed_current.clone();
+                    result.applied_states = applied_states.clone();
+                    result
+                }),
                 plan: &Plan::new(),
-                successfully_deleted: &HashSet::new(),
-                failed_refreshes: &HashSet::new(),
                 schemas: &SchemaRegistry::new(),
             },
             None,
@@ -5839,9 +5850,18 @@ mod apply_state_save_tests {
             id.clone(),
             complete_create(applied_name_state(&id, "dsl-new"), &resources[0]),
         );
-        let checkpoint = inputs.build_state(base, &result).unwrap().into_state();
+        let checkpoint = inputs
+            .build_state(
+                base,
+                &carina_core::test_utils::execution_checkpoint(result.clone()),
+            )
+            .unwrap()
+            .into_state();
         let final_state = inputs
-            .build_state(checkpoint.clone(), &result)
+            .build_state(
+                checkpoint.clone(),
+                &carina_core::test_utils::execution_checkpoint(result.clone()),
+            )
             .unwrap()
             .into_state();
         for state in [checkpoint, final_state] {
@@ -5885,12 +5905,12 @@ mod apply_state_save_tests {
                 state_file,
                 sorted_resources: &ResolvedResource::collect_resolved(sorted_resources.clone())
                     .unwrap(),
-                runtime_synthesized_resources: &[],
-                managed_current: &HashMap::new(),
-                applied_states: &applied_states,
+                cumulative: &carina_core::test_utils::execution_checkpoint({
+                    let mut result = carina_core::executor::ExecutionResult::empty();
+                    result.applied_states = applied_states.clone();
+                    result
+                }),
                 plan: &plan,
-                successfully_deleted: &HashSet::new(),
-                failed_refreshes: &HashSet::new(),
                 schemas: &carina_core::schema::SchemaRegistry::new(),
             },
             None,
@@ -5930,17 +5950,17 @@ mod apply_state_save_tests {
             ApplyStateSave {
                 state_file: StateFile::new(),
                 sorted_resources: &[],
-                managed_current: &HashMap::new(),
-                applied_states: &HashMap::from([(
-                    child_id.clone(),
-                    complete_create(child_state, &runtime_child),
-                )]),
-                runtime_synthesized_resources: std::slice::from_ref(&resolved(
-                    runtime_child.clone(),
-                )),
+                cumulative: &carina_core::test_utils::execution_checkpoint({
+                    let mut result = carina_core::executor::ExecutionResult::empty();
+                    result.runtime_synthesized_resources =
+                        (std::slice::from_ref(&resolved(runtime_child.clone()))).to_vec();
+                    result.applied_states = HashMap::from([(
+                        child_id.clone(),
+                        complete_create(child_state, &runtime_child),
+                    )]);
+                    result
+                }),
                 plan: &Plan::new(),
-                successfully_deleted: &HashSet::new(),
-                failed_refreshes: &HashSet::new(),
                 schemas: &carina_core::schema::SchemaRegistry::new(),
             },
             None,
@@ -5994,12 +6014,12 @@ mod apply_state_save_tests {
             ApplyStateSave {
                 state_file,
                 sorted_resources: &[],
-                runtime_synthesized_resources: &[],
-                managed_current: &HashMap::new(),
-                applied_states: &HashMap::new(),
+                cumulative: &carina_core::test_utils::execution_checkpoint({
+                    let mut result = carina_core::executor::ExecutionResult::empty();
+                    result.successfully_deleted = successfully_deleted.clone();
+                    result
+                }),
                 plan: &plan,
-                successfully_deleted: &successfully_deleted,
-                failed_refreshes: &HashSet::new(),
                 schemas: &SchemaRegistry::new(),
             },
             None,
@@ -6086,12 +6106,12 @@ mod apply_state_save_tests {
             ApplyStateSave {
                 state_file,
                 sorted_resources: &[],
-                runtime_synthesized_resources: &[],
-                managed_current: &HashMap::new(),
-                applied_states: &HashMap::new(),
+                cumulative: &carina_core::test_utils::execution_checkpoint({
+                    let mut result = carina_core::executor::ExecutionResult::empty();
+                    result.successfully_deleted = successfully_deleted.clone();
+                    result
+                }),
                 plan: &plan,
-                successfully_deleted: &successfully_deleted,
-                failed_refreshes: &HashSet::new(),
                 schemas: &SchemaRegistry::new(),
             },
             None,
@@ -6262,14 +6282,16 @@ mod apply_state_save_tests {
             ApplyStateSave {
                 state_file,
                 sorted_resources: &[],
-                runtime_synthesized_resources: std::slice::from_ref(&resolved(
-                    runtime_child.clone(),
-                )),
-                managed_current: &crate::managed_current_from_states(current_states.clone()),
-                applied_states: &applied_states,
+                cumulative: &carina_core::test_utils::execution_checkpoint({
+                    let mut result = carina_core::executor::ExecutionResult::empty();
+                    result.runtime_synthesized_resources =
+                        (std::slice::from_ref(&resolved(runtime_child.clone()))).to_vec();
+                    result.managed_current =
+                        (crate::managed_current_from_states(current_states.clone())).clone();
+                    result.applied_states = applied_states.clone();
+                    result
+                }),
                 plan: &plan,
-                successfully_deleted: &HashSet::new(),
-                failed_refreshes: &HashSet::new(),
                 schemas: &carina_core::schema::SchemaRegistry::new(),
             },
             None,
@@ -6326,14 +6348,16 @@ mod apply_state_save_tests {
             ApplyStateSave {
                 state_file: StateFile::new(),
                 sorted_resources: &[],
-                runtime_synthesized_resources: std::slice::from_ref(&resolved(
-                    runtime_child.clone(),
-                )),
-                managed_current: &crate::managed_current_from_states(current_states.clone()),
-                applied_states: &applied_states,
+                cumulative: &carina_core::test_utils::execution_checkpoint({
+                    let mut result = carina_core::executor::ExecutionResult::empty();
+                    result.runtime_synthesized_resources =
+                        (std::slice::from_ref(&resolved(runtime_child.clone()))).to_vec();
+                    result.managed_current =
+                        (crate::managed_current_from_states(current_states.clone())).clone();
+                    result.applied_states = applied_states.clone();
+                    result
+                }),
                 plan: &plan,
-                successfully_deleted: &HashSet::new(),
-                failed_refreshes: &HashSet::new(),
                 schemas: &carina_core::schema::SchemaRegistry::new(),
             },
             None,
@@ -6397,23 +6421,23 @@ mod apply_state_save_tests {
             ApplyStateSave {
                 state_file,
                 sorted_resources: std::slice::from_ref(&resolved(desired.clone())),
-                runtime_synthesized_resources: &[],
-                managed_current: &HashMap::new(),
-                applied_states: &HashMap::from([(
-                    id,
-                    complete_update(
-                        carina_core::resource::SnapshotState::existing(
-                            desired.id.clone(),
-                            std::collections::BTreeMap::new(),
+                cumulative: &carina_core::test_utils::execution_checkpoint({
+                    let mut result = carina_core::executor::ExecutionResult::empty();
+                    result.applied_states = HashMap::from([(
+                        id,
+                        complete_update(
+                            carina_core::resource::SnapshotState::existing(
+                                desired.id.clone(),
+                                std::collections::BTreeMap::new(),
+                            ),
+                            applied_state,
+                            &["cidr_block"],
+                            &desired,
                         ),
-                        applied_state,
-                        &["cidr_block"],
-                        &desired,
-                    ),
-                )]),
+                    )]);
+                    result
+                }),
                 plan: &plan,
-                successfully_deleted: &HashSet::new(),
-                failed_refreshes: &HashSet::new(),
                 schemas: &SchemaRegistry::new(),
             },
             None,
@@ -6473,12 +6497,13 @@ mod apply_state_save_tests {
             ApplyStateSave {
                 state_file,
                 sorted_resources: std::slice::from_ref(&resolved(desired.clone())),
-                runtime_synthesized_resources: &[],
-                managed_current: &HashMap::new(),
-                applied_states: &HashMap::from([(id, complete_create(applied_state, &desired))]),
+                cumulative: &carina_core::test_utils::execution_checkpoint({
+                    let mut result = carina_core::executor::ExecutionResult::empty();
+                    result.applied_states =
+                        HashMap::from([(id, complete_create(applied_state, &desired))]);
+                    result
+                }),
                 plan: &plan,
-                successfully_deleted: &HashSet::new(),
-                failed_refreshes: &HashSet::new(),
                 schemas: &SchemaRegistry::new(),
             },
             None,
@@ -6581,7 +6606,10 @@ mod apply_state_save_tests {
             .applied_states
             .insert(id, complete_create(applied_state, &desired));
         let state = inputs
-            .build_state(state_file, &result)
+            .build_state(
+                state_file,
+                &carina_core::test_utils::execution_checkpoint(result.clone()),
+            )
             .expect("writeback should treat the old identifier as already absent")
             .into_state();
 
@@ -6633,12 +6661,13 @@ mod apply_state_save_tests {
             ApplyStateSave {
                 state_file,
                 sorted_resources: std::slice::from_ref(&resolved(desired.clone())),
-                runtime_synthesized_resources: &[],
-                managed_current: &HashMap::new(),
-                applied_states: &HashMap::from([(id, complete_create(applied_state, &desired))]),
+                cumulative: &carina_core::test_utils::execution_checkpoint({
+                    let mut result = carina_core::executor::ExecutionResult::empty();
+                    result.applied_states =
+                        HashMap::from([(id, complete_create(applied_state, &desired))]);
+                    result
+                }),
                 plan: &plan,
-                successfully_deleted: &HashSet::new(),
-                failed_refreshes: &HashSet::new(),
                 schemas: &SchemaRegistry::new(),
             },
             None,
@@ -6745,15 +6774,16 @@ mod apply_state_save_tests {
             ApplyStateSave {
                 state_file,
                 sorted_resources: std::slice::from_ref(&saved_desired),
-                runtime_synthesized_resources: &[],
-                managed_current: &HashMap::new(),
-                applied_states: &HashMap::from([(
-                    create_id,
-                    complete_create(applied_state, &saved_desired),
-                )]),
+                cumulative: &carina_core::test_utils::execution_checkpoint({
+                    let mut result = carina_core::executor::ExecutionResult::empty();
+                    result.applied_states = HashMap::from([(
+                        create_id,
+                        complete_create(applied_state, &saved_desired),
+                    )]);
+                    result.successfully_deleted = successfully_deleted.clone();
+                    result
+                }),
                 plan: &plan,
-                successfully_deleted: &successfully_deleted,
-                failed_refreshes: &HashSet::new(),
                 schemas: &SchemaRegistry::new(),
             },
             None,
@@ -6810,15 +6840,14 @@ mod apply_state_save_tests {
             ApplyStateSave {
                 state_file,
                 sorted_resources: std::slice::from_ref(&resolved(desired.clone())),
-                runtime_synthesized_resources: &[],
-                managed_current: &HashMap::new(),
-                applied_states: &HashMap::from([(
-                    create_id,
-                    complete_create(applied_state, &desired),
-                )]),
+                cumulative: &carina_core::test_utils::execution_checkpoint({
+                    let mut result = carina_core::executor::ExecutionResult::empty();
+                    result.applied_states =
+                        HashMap::from([(create_id, complete_create(applied_state, &desired))]);
+                    result.successfully_deleted = successfully_deleted.clone();
+                    result
+                }),
                 plan: &plan,
-                successfully_deleted: &successfully_deleted,
-                failed_refreshes: &HashSet::new(),
                 schemas: &SchemaRegistry::new(),
             },
             None,
@@ -6933,15 +6962,13 @@ mod apply_state_save_tests {
             ApplyStateSave {
                 state_file,
                 sorted_resources: std::slice::from_ref(&saved_desired),
-                runtime_synthesized_resources: &[],
-                managed_current: &HashMap::new(),
-                applied_states: &HashMap::from([(
-                    id,
-                    complete_create(applied_state, &saved_desired),
-                )]),
+                cumulative: &carina_core::test_utils::execution_checkpoint({
+                    let mut result = carina_core::executor::ExecutionResult::empty();
+                    result.applied_states =
+                        HashMap::from([(id, complete_create(applied_state, &saved_desired))]);
+                    result
+                }),
                 plan: &plan,
-                successfully_deleted: &HashSet::new(),
-                failed_refreshes: &HashSet::new(),
                 schemas: &SchemaRegistry::new(),
             },
             None,
@@ -7071,15 +7098,14 @@ mod apply_state_save_tests {
             ApplyStateSave {
                 state_file,
                 sorted_resources: std::slice::from_ref(&saved_desired),
-                runtime_synthesized_resources: &[],
-                managed_current: &HashMap::new(),
-                applied_states: &HashMap::from([(
-                    id,
-                    complete_create(applied_state, &saved_desired),
-                )]),
+                cumulative: &carina_core::test_utils::execution_checkpoint({
+                    let mut result = carina_core::executor::ExecutionResult::empty();
+                    result.applied_states =
+                        HashMap::from([(id, complete_create(applied_state, &saved_desired))]);
+                    result.successfully_deleted = successfully_deleted.clone();
+                    result
+                }),
                 plan: &plan,
-                successfully_deleted: &successfully_deleted,
-                failed_refreshes: &HashSet::new(),
                 schemas: &SchemaRegistry::new(),
             },
             None,
@@ -7143,12 +7169,13 @@ mod apply_state_save_tests {
             ApplyStateSave {
                 state_file,
                 sorted_resources: std::slice::from_ref(&resolved(desired.clone())),
-                runtime_synthesized_resources: &[],
-                managed_current: &HashMap::from([(id, Current::from_state(refreshed_state))]),
-                applied_states: &HashMap::new(),
+                cumulative: &carina_core::test_utils::execution_checkpoint({
+                    let mut result = carina_core::executor::ExecutionResult::empty();
+                    result.managed_current =
+                        HashMap::from([(id, Current::from_state(refreshed_state))]);
+                    result
+                }),
                 plan: &Plan::new(),
-                successfully_deleted: &HashSet::new(),
-                failed_refreshes: &HashSet::new(),
                 schemas: &SchemaRegistry::new(),
             },
             None,
@@ -7210,23 +7237,23 @@ mod apply_state_save_tests {
             ApplyStateSave {
                 state_file,
                 sorted_resources: std::slice::from_ref(&resolved(desired.clone())),
-                runtime_synthesized_resources: &[],
-                managed_current: &HashMap::new(),
-                applied_states: &HashMap::from([(
-                    id.clone(),
-                    complete_update(
-                        carina_core::resource::SnapshotState::existing(
-                            desired.id.clone(),
-                            std::collections::BTreeMap::new(),
+                cumulative: &carina_core::test_utils::execution_checkpoint({
+                    let mut result = carina_core::executor::ExecutionResult::empty();
+                    result.applied_states = HashMap::from([(
+                        id.clone(),
+                        complete_update(
+                            carina_core::resource::SnapshotState::existing(
+                                desired.id.clone(),
+                                std::collections::BTreeMap::new(),
+                            ),
+                            applied_state,
+                            &["password"],
+                            &desired,
                         ),
-                        applied_state,
-                        &["password"],
-                        &desired,
-                    ),
-                )]),
+                    )]);
+                    result
+                }),
                 plan: &plan,
-                successfully_deleted: &HashSet::new(),
-                failed_refreshes: &HashSet::new(),
                 schemas: &SchemaRegistry::new(),
             },
             None,
@@ -7311,15 +7338,13 @@ mod apply_state_save_tests {
             ApplyStateSave {
                 state_file: StateFile::new(),
                 sorted_resources: std::slice::from_ref(&resolved(desired.clone())),
-                runtime_synthesized_resources: &[],
-                managed_current: &HashMap::new(),
-                applied_states: &HashMap::from([(
-                    id.clone(),
-                    complete_create(applied_state, &desired),
-                )]),
+                cumulative: &carina_core::test_utils::execution_checkpoint({
+                    let mut result = carina_core::executor::ExecutionResult::empty();
+                    result.applied_states =
+                        HashMap::from([(id.clone(), complete_create(applied_state, &desired))]);
+                    result
+                }),
                 plan: &Plan::new(),
-                successfully_deleted: &HashSet::new(),
-                failed_refreshes: &HashSet::new(),
                 schemas: &schemas,
             },
             None,
@@ -7382,23 +7407,23 @@ mod apply_state_save_tests {
             ApplyStateSave {
                 state_file,
                 sorted_resources: std::slice::from_ref(&resolved(desired.clone())),
-                runtime_synthesized_resources: &[],
-                managed_current: &HashMap::new(),
-                applied_states: &HashMap::from([(
-                    id.clone(),
-                    complete_update(
-                        carina_core::resource::SnapshotState::existing(
-                            desired.id.clone(),
-                            std::collections::BTreeMap::new(),
+                cumulative: &carina_core::test_utils::execution_checkpoint({
+                    let mut result = carina_core::executor::ExecutionResult::empty();
+                    result.applied_states = HashMap::from([(
+                        id.clone(),
+                        complete_update(
+                            carina_core::resource::SnapshotState::existing(
+                                desired.id.clone(),
+                                std::collections::BTreeMap::new(),
+                            ),
+                            applied_state,
+                            &["password"],
+                            &desired,
                         ),
-                        applied_state,
-                        &["password"],
-                        &desired,
-                    ),
-                )]),
+                    )]);
+                    result
+                }),
                 plan: &plan,
-                successfully_deleted: &HashSet::new(),
-                failed_refreshes: &HashSet::new(),
                 schemas: &schemas,
             },
             None,
@@ -7595,20 +7620,21 @@ mod apply_state_save_tests {
             ApplyStateSave {
                 state_file,
                 sorted_resources: &[],
-                runtime_synthesized_resources: std::slice::from_ref(&resolved(
-                    runtime_child.clone(),
-                )),
-                managed_current: &crate::managed_current_from_states(HashMap::from([(
-                    id.clone(),
-                    current_state,
-                )])),
-                applied_states: &HashMap::from([(
-                    id.clone(),
-                    complete_create(applied_state, &runtime_child),
-                )]),
+                cumulative: &carina_core::test_utils::execution_checkpoint({
+                    let mut result = carina_core::executor::ExecutionResult::empty();
+                    result.runtime_synthesized_resources =
+                        (std::slice::from_ref(&resolved(runtime_child.clone()))).to_vec();
+                    result.managed_current = crate::managed_current_from_states(HashMap::from([(
+                        id.clone(),
+                        current_state,
+                    )]));
+                    result.applied_states = HashMap::from([(
+                        id.clone(),
+                        complete_create(applied_state, &runtime_child),
+                    )]);
+                    result
+                }),
                 plan: &plan,
-                successfully_deleted: &HashSet::new(),
-                failed_refreshes: &HashSet::new(),
                 schemas: &schemas,
             },
             None,
@@ -7710,15 +7736,17 @@ mod apply_state_save_tests {
             ApplyStateSave {
                 state_file: StateFile::new(),
                 sorted_resources: &sorted_resources,
-                runtime_synthesized_resources: &[],
-                managed_current: &crate::managed_current_from_states(current_states),
-                applied_states: &HashMap::from([(
-                    id.clone(),
-                    complete_create(applied_state, &sorted_resources[0]),
-                )]),
+                cumulative: &carina_core::test_utils::execution_checkpoint({
+                    let mut result = carina_core::executor::ExecutionResult::empty();
+                    result.managed_current =
+                        (crate::managed_current_from_states(current_states)).clone();
+                    result.applied_states = HashMap::from([(
+                        id.clone(),
+                        complete_create(applied_state, &sorted_resources[0]),
+                    )]);
+                    result
+                }),
                 plan: &plan,
-                successfully_deleted: &HashSet::new(),
-                failed_refreshes: &HashSet::new(),
                 schemas: &schemas,
             },
             None,
@@ -7786,14 +7814,16 @@ mod apply_state_save_tests {
             ApplyStateSave {
                 state_file: StateFile::new(),
                 sorted_resources: &[],
-                runtime_synthesized_resources: std::slice::from_ref(&resolved(
-                    runtime_child.clone(),
-                )),
-                managed_current: &crate::managed_current_from_states(current_states.clone()),
-                applied_states: &applied_states,
+                cumulative: &carina_core::test_utils::execution_checkpoint({
+                    let mut result = carina_core::executor::ExecutionResult::empty();
+                    result.runtime_synthesized_resources =
+                        (std::slice::from_ref(&resolved(runtime_child.clone()))).to_vec();
+                    result.managed_current =
+                        (crate::managed_current_from_states(current_states.clone())).clone();
+                    result.applied_states = applied_states.clone();
+                    result
+                }),
                 plan: &plan,
-                successfully_deleted: &HashSet::new(),
-                failed_refreshes: &HashSet::new(),
                 schemas: &carina_core::schema::SchemaRegistry::new(),
             },
             None,
@@ -7875,14 +7905,16 @@ mod apply_state_save_tests {
             ApplyStateSave {
                 state_file,
                 sorted_resources: &[],
-                runtime_synthesized_resources: std::slice::from_ref(&resolved(
-                    runtime_child.clone(),
-                )),
-                managed_current: &crate::managed_current_from_states(current_states.clone()),
-                applied_states: &applied_states,
+                cumulative: &carina_core::test_utils::execution_checkpoint({
+                    let mut result = carina_core::executor::ExecutionResult::empty();
+                    result.runtime_synthesized_resources =
+                        (std::slice::from_ref(&resolved(runtime_child.clone()))).to_vec();
+                    result.managed_current =
+                        (crate::managed_current_from_states(current_states.clone())).clone();
+                    result.applied_states = applied_states.clone();
+                    result
+                }),
                 plan: &plan,
-                successfully_deleted: &HashSet::new(),
-                failed_refreshes: &HashSet::new(),
                 schemas: &SchemaRegistry::new(),
             },
             None,
@@ -7958,14 +7990,16 @@ mod apply_state_save_tests {
             ApplyStateSave {
                 state_file: StateFile::new(),
                 sorted_resources: &[],
-                runtime_synthesized_resources: std::slice::from_ref(&resolved(
-                    runtime_child.clone(),
-                )),
-                managed_current: &crate::managed_current_from_states(current_states.clone()),
-                applied_states: &applied_states,
+                cumulative: &carina_core::test_utils::execution_checkpoint({
+                    let mut result = carina_core::executor::ExecutionResult::empty();
+                    result.runtime_synthesized_resources =
+                        (std::slice::from_ref(&resolved(runtime_child.clone()))).to_vec();
+                    result.managed_current =
+                        (crate::managed_current_from_states(current_states.clone())).clone();
+                    result.applied_states = applied_states.clone();
+                    result
+                }),
                 plan: &plan,
-                successfully_deleted: &HashSet::new(),
-                failed_refreshes: &HashSet::new(),
                 schemas: &schemas,
             },
             None,
@@ -8199,14 +8233,16 @@ mod apply_state_save_tests {
             ApplyStateSave {
                 state_file,
                 sorted_resources: &[],
-                runtime_synthesized_resources: std::slice::from_ref(&resolved(
-                    runtime_child.clone(),
-                )),
-                managed_current: &crate::managed_current_from_states(current_states.clone()),
-                applied_states: &applied_states,
+                cumulative: &carina_core::test_utils::execution_checkpoint({
+                    let mut result = carina_core::executor::ExecutionResult::empty();
+                    result.runtime_synthesized_resources =
+                        (std::slice::from_ref(&resolved(runtime_child.clone()))).to_vec();
+                    result.managed_current =
+                        (crate::managed_current_from_states(current_states.clone())).clone();
+                    result.applied_states = applied_states.clone();
+                    result
+                }),
                 plan: &plan,
-                successfully_deleted: &HashSet::new(),
-                failed_refreshes: &HashSet::new(),
                 schemas: &carina_core::schema::SchemaRegistry::new(),
             },
             None,
@@ -8322,12 +8358,12 @@ mod apply_state_save_tests {
                 ApplyStateSave {
                     state_file: initial,
                     sorted_resources: &[],
-                    runtime_synthesized_resources: &[],
-                    managed_current: &HashMap::new(),
-                    applied_states: &HashMap::new(),
+                    cumulative: &carina_core::test_utils::execution_checkpoint({
+                        let mut result = carina_core::executor::ExecutionResult::empty();
+                        result.successfully_deleted = deleted.clone();
+                        result
+                    }),
                     plan: &plan,
-                    successfully_deleted: &deleted,
-                    failed_refreshes: &HashSet::new(),
                     schemas: &SchemaRegistry::new(),
                 },
                 None,
@@ -8577,12 +8613,14 @@ mod apply_state_save_tests {
             ApplyStateSave {
                 state_file,
                 sorted_resources: &sorted_resources,
-                runtime_synthesized_resources: &[],
-                managed_current: &crate::managed_current_from_states(current_states.clone()),
-                applied_states: &applied_states,
+                cumulative: &carina_core::test_utils::execution_checkpoint({
+                    let mut result = carina_core::executor::ExecutionResult::empty();
+                    result.managed_current =
+                        (crate::managed_current_from_states(current_states.clone())).clone();
+                    result.applied_states = applied_states.clone();
+                    result
+                }),
                 plan: &plan,
-                successfully_deleted: &HashSet::new(),
-                failed_refreshes: &HashSet::new(),
                 schemas: &schemas,
             },
             None,
@@ -8716,11 +8754,17 @@ mod apply_state_save_tests {
             ),
         );
         let checkpoint = inputs
-            .build_state(StateFile::new(), &result)
+            .build_state(
+                StateFile::new(),
+                &carina_core::test_utils::execution_checkpoint(result.clone()),
+            )
             .unwrap()
             .into_state();
         let final_state = inputs
-            .build_state(checkpoint.clone(), &result)
+            .build_state(
+                checkpoint.clone(),
+                &carina_core::test_utils::execution_checkpoint(result.clone()),
+            )
             .unwrap()
             .into_state();
         for state in [&checkpoint, &final_state] {

@@ -98,22 +98,53 @@ pub(super) enum BasicEffectCompletion {
     Succeeded,
     Failed,
     Deleted,
+    Interrupted,
 }
 
-/// A completed basic provider future that still owns the obligation to emit
-/// its one terminal effect event.
-pub(super) struct StartedBasicEffectResult<'a, S> {
-    started: StartedEffect<'a, S>,
-    duration: Duration,
-    outcome: BasicEffectResult,
+/// A completed basic operation, including a create that never received its
+/// record-write proof. Only the started variant owns a terminal-event token.
+pub(super) enum StartedBasicEffectResult<'a, S> {
+    Started {
+        started: StartedEffect<'a, S>,
+        duration: Duration,
+        outcome: Box<BasicEffectResult>,
+    },
+    NotSent {
+        effect: Effect<S>,
+        observer: &'a dyn ExecutionObserver<S>,
+        duration: Duration,
+        progress: ProgressInfo,
+        reason: CreateNotSentReason,
+    },
+}
+
+pub(super) enum CreateNotSentReason {
+    Interrupted,
+    WriteFailed(EffectFailureKind),
 }
 
 impl<'a, S> StartedBasicEffectResult<'a, S> {
     fn new(started: StartedEffect<'a, S>, began: Instant, outcome: BasicEffectResult) -> Self {
-        Self {
+        Self::Started {
             started,
             duration: began.elapsed(),
-            outcome,
+            outcome: Box::new(outcome),
+        }
+    }
+
+    fn not_sent(
+        effect: Effect<S>,
+        observer: &'a dyn ExecutionObserver<S>,
+        began: Instant,
+        progress: ProgressInfo,
+        reason: CreateNotSentReason,
+    ) -> Self {
+        Self::NotSent {
+            effect,
+            observer,
+            duration: began.elapsed(),
+            progress,
+            reason,
         }
     }
 }
@@ -790,16 +821,53 @@ pub(super) fn process_basic_result<S: Clone>(
     result: StartedBasicEffectResult<'_, S>,
     exec: &mut ExecutionState<'_, S>,
 ) -> BasicEffectCompletion {
-    let StartedBasicEffectResult {
-        started,
-        duration,
-        outcome,
-    } = result;
+    let (started, duration, outcome) = match result {
+        StartedBasicEffectResult::Started {
+            started,
+            duration,
+            outcome,
+        } => (started, duration, outcome),
+        StartedBasicEffectResult::NotSent {
+            effect,
+            observer,
+            duration,
+            progress,
+            reason,
+        } => {
+            let completion = match reason {
+                CreateNotSentReason::Interrupted => {
+                    observer.on_event(&ExecutionEvent::EffectSkipped {
+                        effect: &effect,
+                        reason: super::wait::SKIP_REASON_CANCELLED,
+                        progress,
+                    });
+                    exec.accumulator.mutate(|result| result.skip_count += 1);
+                    BasicEffectCompletion::Interrupted
+                }
+                CreateNotSentReason::WriteFailed(failure) => {
+                    super::record_effect_failure(
+                        exec.accumulator,
+                        observer,
+                        &effect,
+                        failure,
+                        super::FailureEventContext {
+                            recovery: None,
+                            duration,
+                            progress,
+                        },
+                    );
+                    BasicEffectCompletion::Failed
+                }
+            };
+            exec.failed_indices.insert(exec.idx);
+            return completion;
+        }
+    };
     let idx = exec.idx;
     let schemas = exec.schemas;
     let failed_indices = &mut *exec.failed_indices;
     let pending_refreshes = &mut *exec.pending_refreshes;
-    match outcome {
+    match *outcome {
         BasicEffectResult::Success {
             completed,
             resource_id,
@@ -973,6 +1041,7 @@ pub(super) fn count_actionable_effects<S>(effects: &[Effect<S>]) -> usize {
 /// `execute_basic_effect`'s arity in check (clippy `too_many_arguments`)
 /// and keeping dispatch context fields grouped consistently.
 pub(super) struct BasicEffectCtx<'a, S> {
+    pub(super) shutdown: &'a crate::shutdown::ShutdownToken,
     pub(super) provider: &'a dyn HostProvider,
     pub(super) comparison_provider: &'a ProviderRouter,
     pub(super) provider_check_inputs: &'a super::ProviderCheckInputs<'a, S>,
@@ -986,6 +1055,10 @@ pub(super) struct BasicEffectCtx<'a, S> {
 /// enter the execution path; construction and discharge happen in preparation.
 pub(super) enum PreparedBasicRequest {
     Create(super::PreparedWrite<CreateRequest>),
+    CreateRecording {
+        waiting: super::checkpoint::PendingRecordedCreate,
+    },
+    RecordedCreate(super::RecordedCreate),
     Resume(super::PreparedWrite<CreateRequest>),
     Update(super::PreparedWrite<UpdateRequest>),
     Delete(super::DeletePermit),
@@ -995,6 +1068,8 @@ impl PreparedBasicRequest {
     pub(super) fn delete_receipts(&self) -> Vec<super::input_discharge::DeleteDischargeReceipt> {
         match self {
             Self::Create(write) | Self::Resume(write) => write.delete_receipts(),
+            Self::CreateRecording { waiting } => waiting.delete_receipts(),
+            Self::RecordedCreate(recorded) => recorded.prepared_write().delete_receipts(),
             Self::Update(write) => write.delete_receipts(),
             Self::Delete(_) => Vec::new(),
         }
@@ -1164,8 +1239,8 @@ async fn prepare_update_request_for_dispatch<S: Clone>(
 /// (carina#3164) panicked apply with `execute_basic_effect called
 /// with non-basic effect`. The type now enforces it.
 ///
-/// Returns a started result whose token must be consumed to emit the terminal
-/// event before callers process its state changes.
+/// Returns a started result or an unsent create result. Processing either
+/// outcome reports its terminal event and folds its state changes together.
 pub(super) async fn execute_basic_effect<'observer, S: Clone>(
     basic: ScheduledBasicEffect<S>,
     prepared: Result<PreparedBasicRequest, EffectFailureKind>,
@@ -1184,7 +1259,40 @@ pub(super) async fn execute_basic_effect<'observer, S: Clone>(
         total,
     };
     let effect = basic.as_effect();
-    let mut started_effect = in_flight_start.emit_started(observer, effect, progress);
+    // Waiting for the record is preparation, not a started provider call.
+    // Keep EffectStarted at the dispatch boundary, after durability is known.
+    let prepared = match prepared {
+        Ok(PreparedBasicRequest::CreateRecording { waiting }) => {
+            let acknowledgement = tokio::select! {
+                biased;
+                _ = ctx.shutdown.cancelled() => None,
+                result = waiting.wait() => Some(result),
+            };
+            match acknowledgement {
+                Some(Ok(recorded)) => Ok(PreparedBasicRequest::RecordedCreate(recorded)),
+                Some(Err(error)) => {
+                    return StartedBasicEffectResult::not_sent(
+                        effect.clone(),
+                        observer,
+                        started,
+                        progress,
+                        CreateNotSentReason::WriteFailed(EffectFailureKind::execution(error)),
+                    );
+                }
+                None => {
+                    return StartedBasicEffectResult::not_sent(
+                        effect.clone(),
+                        observer,
+                        started,
+                        progress,
+                        CreateNotSentReason::Interrupted,
+                    );
+                }
+            }
+        }
+        prepared => prepared,
+    };
+    let started_effect = in_flight_start.emit_started(observer, effect, progress);
 
     let prepared = match prepared {
         Ok(prepared) => prepared,
@@ -1201,16 +1309,14 @@ pub(super) async fn execute_basic_effect<'observer, S: Clone>(
     };
 
     let outcome = match basic {
-        ScheduledBasicEffect::Create {
-            resource, create, ..
-        } => {
-            let PreparedBasicRequest::Create(write) = prepared else {
-                unreachable!("prepared create variant")
+        ScheduledBasicEffect::Create { .. } => {
+            unreachable!("initial creates enter recording before basic dispatch")
+        }
+        ScheduledBasicEffect::RecordingCreate { resource, .. } => {
+            let PreparedBasicRequest::RecordedCreate(recorded) = prepared else {
+                unreachable!("acknowledged create variant")
             };
-            let (create, cancellation) =
-                super::dispatch_create_for_writeback(provider, create.authorize(write));
-            started_effect.track_create_cancellation(cancellation);
-            match create.await {
+            match recorded.dispatch(provider).await {
                 Ok(super::CreateWriteback {
                     state,
                     request,
@@ -1571,8 +1677,8 @@ mod process_basic_result_tests {
             result.partial_diagnostics,
             vec![(id.clone(), diagnostic.clone())]
         );
-        let applied = accumulator
-            .applied_states()
+        let applied_states = accumulator.applied_states();
+        let applied = applied_states
             .get(&id)
             .expect("partial state must be recorded");
         let applied = match applied {

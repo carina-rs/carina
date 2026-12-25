@@ -2009,8 +2009,10 @@ impl StateBackend for GitHubBackend {
         &self,
         state: &StateFile,
         _section: &carina_core::shutdown::CleanupSection,
-    ) -> BackendResult<()> {
-        self.write_with_budget(state, None, None).await
+    ) -> BackendResult<crate::StateWritten> {
+        self.write_with_budget(state, None, None)
+            .await
+            .map(|()| crate::StateWritten)
     }
     async fn acquire_lock(
         &self,
@@ -2071,25 +2073,30 @@ impl StateBackend for GitHubBackend {
         &self,
         state: &StateFile,
         lock: &crate::HeldLock,
-    ) -> BackendResult<()> {
-        self.write_with_budget(state, Some(lock), None).await
+    ) -> BackendResult<crate::StateWritten> {
+        self.write_with_budget(state, Some(lock), None)
+            .await
+            .map(|()| crate::StateWritten)
     }
     async fn write_state_for_cleanup(
         &self,
         state: &StateFile,
         permit: &crate::CleanupPermit<'_>,
         _section: &carina_core::shutdown::CleanupSection,
-    ) -> BackendResult<()> {
-        self.write_with_budget(state, None, Some(permit)).await
+    ) -> BackendResult<crate::StateWritten> {
+        self.write_with_budget(state, None, Some(permit))
+            .await
+            .map(|()| crate::StateWritten)
     }
     async fn write_state_locked_for_cleanup(
         &self,
         state: &StateFile,
         lock: &crate::HeldLock,
         permit: &crate::CleanupPermit<'_>,
-    ) -> BackendResult<()> {
+    ) -> BackendResult<crate::StateWritten> {
         self.write_with_budget(state, Some(lock), Some(permit))
             .await
+            .map(|()| crate::StateWritten)
     }
     async fn release_lock_for_cleanup(
         &self,

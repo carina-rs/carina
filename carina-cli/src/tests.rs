@@ -607,6 +607,7 @@ async fn ignored_write_only_parent_is_not_in_sent_attributes_and_writeback_keeps
     let ExecutionOutcome::Completed(execution) = outcome else {
         panic!("uncancelled update must complete");
     };
+    let execution = carina_core::test_utils::execution_result(execution);
     let Some(Applied::Complete { request, .. }) = execution.applied_states.get(&id) else {
         panic!("successful update must retain accepted-request evidence");
     };
@@ -620,12 +621,12 @@ async fn ignored_write_only_parent_is_not_in_sent_attributes_and_writeback_keeps
         ApplyStateSave {
             state_file: existing,
             sorted_resources: std::slice::from_ref(&updated),
-            runtime_synthesized_resources: &[],
-            managed_current: &HashMap::new(),
-            applied_states: &execution.applied_states,
+            cumulative: &carina_core::test_utils::execution_checkpoint({
+                let mut result = carina_core::executor::ExecutionResult::empty();
+                result.applied_states = execution.applied_states.clone();
+                result
+            }),
             plan: &crate::test_support::creation_fixture::checked(plan.clone(), &schemas),
-            successfully_deleted: &HashSet::new(),
-            failed_refreshes: &HashSet::new(),
             schemas: &schemas,
         },
         None,
@@ -709,7 +710,10 @@ async fn refresh_pending_states_updates_saved_state_from_provider_read() {
     )
     .with_recovery_state(Some(&existing_state));
     let saved = inputs
-        .build_state(existing_state, &refresh)
+        .build_state(
+            existing_state,
+            &carina_core::test_utils::execution_checkpoint(refresh.clone()),
+        )
         .unwrap()
         .into_state();
 
@@ -785,7 +789,10 @@ async fn refresh_pending_states_removes_not_found_resource_from_saved_state() {
     )
     .with_recovery_state(Some(&existing_state));
     let saved = inputs
-        .build_state(existing_state, &refresh)
+        .build_state(
+            existing_state,
+            &carina_core::test_utils::execution_checkpoint(refresh.clone()),
+        )
         .unwrap()
         .into_state();
 
@@ -848,7 +855,10 @@ async fn refresh_pending_states_does_not_overwrite_with_stale_snapshot_when_refr
     )
     .with_recovery_state(Some(&existing_state));
     let saved = inputs
-        .build_state(existing_state, &refresh)
+        .build_state(
+            existing_state,
+            &carina_core::test_utils::execution_checkpoint(refresh.clone()),
+        )
         .unwrap()
         .into_state();
 
@@ -2434,11 +2444,11 @@ impl StateBackend for MockBackend {
         &self,
         _state: &StateFile,
         _section: &carina_core::shutdown::CleanupSection,
-    ) -> carina_state::BackendResult<()> {
+    ) -> carina_state::BackendResult<carina_state::StateWritten> {
         if self.write_state_fails {
             Err(BackendError::Io("simulated write failure".to_string()))
         } else {
-            Ok(())
+            Ok(carina_state::StateWritten)
         }
     }
     async fn acquire_lock(
@@ -2468,7 +2478,7 @@ impl StateBackend for MockBackend {
         &self,
         state: &carina_state::StateFile,
         _lock: &carina_state::HeldLock,
-    ) -> carina_state::BackendResult<()> {
+    ) -> carina_state::BackendResult<carina_state::StateWritten> {
         self.write_state(state, &carina_core::shutdown::testing::cleanup_section())
             .await
     }
@@ -2505,7 +2515,7 @@ async fn lock_released_on_write_state_failure() {
     let op_result = finalize_apply(
         color_mode,
         FinalizeApplyInput {
-            result: &result,
+            result: &carina_core::test_utils::execution_checkpoint(result.clone()),
             state_base: crate::commands::shared::incremental_state_saver::FinalStateBase::for_test(
                 Some(StateFile::new()),
             ),
@@ -2577,9 +2587,9 @@ impl StateBackend for LockTrackingBackend {
         &self,
         _state: &StateFile,
         _section: &carina_core::shutdown::CleanupSection,
-    ) -> carina_state::BackendResult<()> {
+    ) -> carina_state::BackendResult<carina_state::StateWritten> {
         self.write_state_called.store(true, Ordering::SeqCst);
-        Ok(())
+        Ok(carina_state::StateWritten)
     }
     async fn acquire_lock(
         &self,
@@ -2608,9 +2618,9 @@ impl StateBackend for LockTrackingBackend {
         &self,
         _state: &carina_state::StateFile,
         _lock: &carina_state::HeldLock,
-    ) -> carina_state::BackendResult<()> {
+    ) -> carina_state::BackendResult<carina_state::StateWritten> {
         self.write_state_locked_called.store(true, Ordering::SeqCst);
-        Ok(())
+        Ok(carina_state::StateWritten)
     }
     async fn force_unlock(&self, _lock_id: &str) -> carina_state::BackendResult<()> {
         Ok(())
@@ -2656,7 +2666,7 @@ async fn finalize_apply_uses_write_state_locked() {
     let op_result = finalize_apply(
         color_mode,
         FinalizeApplyInput {
-            result: &result,
+            result: &carina_core::test_utils::execution_checkpoint(result.clone()),
             state_base: crate::commands::shared::incremental_state_saver::FinalStateBase::for_test(
                 Some(StateFile::new()),
             ),
@@ -2730,9 +2740,9 @@ impl StateBackend for RefreshTestBackend {
         &self,
         state: &StateFile,
         _section: &carina_core::shutdown::CleanupSection,
-    ) -> carina_state::BackendResult<()> {
+    ) -> carina_state::BackendResult<carina_state::StateWritten> {
         *self.written_state.lock().unwrap() = Some(state.clone());
-        Ok(())
+        Ok(carina_state::StateWritten)
     }
     async fn acquire_lock(
         &self,
@@ -2760,7 +2770,7 @@ impl StateBackend for RefreshTestBackend {
         &self,
         state: &carina_state::StateFile,
         _lock: &carina_state::HeldLock,
-    ) -> carina_state::BackendResult<()> {
+    ) -> carina_state::BackendResult<carina_state::StateWritten> {
         self.write_state(state, &carina_core::shutdown::testing::cleanup_section())
             .await
     }
@@ -3030,7 +3040,7 @@ async fn finalize_apply_without_lock_uses_write_state() {
     let op_result = finalize_apply(
         color_mode,
         FinalizeApplyInput {
-            result: &result,
+            result: &carina_core::test_utils::execution_checkpoint(result.clone()),
             state_base: crate::commands::shared::incremental_state_saver::FinalStateBase::for_test(
                 Some(StateFile::new()),
             ),
@@ -3112,7 +3122,7 @@ async fn finalize_apply_resolves_exports_from_execution_result_data_sources() {
     let _ = finalize_apply(
         color_mode,
         FinalizeApplyInput {
-            result: &result,
+            result: &carina_core::test_utils::execution_checkpoint(result.clone()),
             state_base: crate::commands::shared::incremental_state_saver::FinalStateBase::for_test(
                 Some(StateFile::new()),
             ),
@@ -3553,15 +3563,15 @@ fn import_effect_preserves_resource_metadata_in_state() {
         ApplyStateSave {
             state_file: StateFile::new(),
             sorted_resources: &[resolved(resource)],
-            runtime_synthesized_resources: &[],
-            managed_current: &HashMap::new(),
-            applied_states: &applied_states,
+            cumulative: &carina_core::test_utils::execution_checkpoint({
+                let mut result = carina_core::executor::ExecutionResult::empty();
+                result.applied_states = applied_states.clone();
+                result
+            }),
             plan: &crate::test_support::creation_fixture::checked(
                 plan.clone(),
                 &SchemaRegistry::new(),
             ),
-            successfully_deleted: &HashSet::new(),
-            failed_refreshes: &HashSet::new(),
             schemas: &SchemaRegistry::new(),
         },
         None,
@@ -3669,12 +3679,12 @@ fn build_state_after_apply_persists_write_only_attributes() {
         ApplyStateSave {
             state_file: StateFile::new(),
             sorted_resources: &[resolved(resource)],
-            runtime_synthesized_resources: &[],
-            managed_current: &HashMap::new(),
-            applied_states: &applied_states,
+            cumulative: &carina_core::test_utils::execution_checkpoint({
+                let mut result = carina_core::executor::ExecutionResult::empty();
+                result.applied_states = applied_states.clone();
+                result
+            }),
             plan: &Plan::new(),
-            successfully_deleted: &HashSet::new(),
-            failed_refreshes: &HashSet::new(),
             schemas: &schemas,
         },
         None,
@@ -3772,12 +3782,12 @@ fn write_only_canonical_enum_state_roundtrip_converges_without_diff() {
         ApplyStateSave {
             state_file: StateFile::new(),
             sorted_resources: &[resolved(resource.clone())],
-            runtime_synthesized_resources: &[],
-            managed_current: &HashMap::new(),
-            applied_states: &applied_states,
+            cumulative: &carina_core::test_utils::execution_checkpoint({
+                let mut result = carina_core::executor::ExecutionResult::empty();
+                result.applied_states = applied_states.clone();
+                result
+            }),
             plan: &Plan::new(),
-            successfully_deleted: &HashSet::new(),
-            failed_refreshes: &HashSet::new(),
             schemas: &schemas,
         },
         None,
@@ -3897,12 +3907,12 @@ fn build_state_after_apply_write_only_detects_value_change() {
         ApplyStateSave {
             state_file: existing_state,
             sorted_resources: &[resolved(resource)],
-            runtime_synthesized_resources: &[],
-            managed_current: &HashMap::new(),
-            applied_states: &applied_states,
+            cumulative: &carina_core::test_utils::execution_checkpoint({
+                let mut result = carina_core::executor::ExecutionResult::empty();
+                result.applied_states = applied_states.clone();
+                result
+            }),
             plan: &Plan::new(),
-            successfully_deleted: &HashSet::new(),
-            failed_refreshes: &HashSet::new(),
             schemas: &schemas,
         },
         None,
@@ -5201,9 +5211,9 @@ impl StateBackend for CapturingBackend {
         &self,
         state: &StateFile,
         _section: &carina_core::shutdown::CleanupSection,
-    ) -> carina_state::BackendResult<()> {
+    ) -> carina_state::BackendResult<carina_state::StateWritten> {
         *self.captured.lock().unwrap() = Some(state.clone());
-        Ok(())
+        Ok(carina_state::StateWritten)
     }
     async fn acquire_lock(
         &self,
@@ -5231,7 +5241,7 @@ impl StateBackend for CapturingBackend {
         &self,
         state: &carina_state::StateFile,
         _lock: &carina_state::HeldLock,
-    ) -> carina_state::BackendResult<()> {
+    ) -> carina_state::BackendResult<carina_state::StateWritten> {
         self.write_state(state, &carina_core::shutdown::testing::cleanup_section())
             .await
     }
@@ -5428,7 +5438,7 @@ async fn finalize_apply_clears_state_exports_when_params_empty() {
     let op_result = finalize_apply(
         color_mode,
         FinalizeApplyInput {
-            result: &result,
+            result: &carina_core::test_utils::execution_checkpoint(result.clone()),
             state_base: crate::commands::shared::incremental_state_saver::FinalStateBase::for_test(
                 Some(state_in),
             ),
@@ -5486,7 +5496,7 @@ async fn finalize_apply_preserves_state_exports_when_params_none() {
     let op_result = finalize_apply(
         color_mode,
         FinalizeApplyInput {
-            result: &result,
+            result: &carina_core::test_utils::execution_checkpoint(result.clone()),
             state_base: crate::commands::shared::incremental_state_saver::FinalStateBase::for_test(
                 Some(state_in),
             ),
@@ -5592,7 +5602,7 @@ async fn finalize_apply_persists_successful_state_when_one_export_is_unresolved(
     let op_result = finalize_apply(
         color_mode,
         FinalizeApplyInput {
-            result: &result,
+            result: &carina_core::test_utils::execution_checkpoint(result.clone()),
             state_base: crate::commands::shared::incremental_state_saver::FinalStateBase::for_test(
                 Some(StateFile::new()),
             ),
@@ -5712,7 +5722,7 @@ async fn finalize_apply_persists_resource_state_before_reporting_export_error() 
     let error = finalize_apply(
         color_mode,
         FinalizeApplyInput {
-            result: &result,
+            result: &carina_core::test_utils::execution_checkpoint(result.clone()),
             state_base: crate::commands::shared::incremental_state_saver::FinalStateBase::for_test(
                 Some(StateFile::new()),
             ),

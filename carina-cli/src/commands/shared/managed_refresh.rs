@@ -478,7 +478,8 @@ impl MissingStateRetirements {
             }
         }
         if !retired.is_empty() {
-            writer.write_state(&mut next).await?;
+            let prepared = next.prepare_write();
+            writer.write_state(&prepared).await?;
             *state = next;
             for (id, protected) in retired {
                 println!(
@@ -938,7 +939,10 @@ mod tests {
                 assert!(changed.find_resource_for_id(&written.id).is_none());
                 for save in ["checkpoint", "final save"] {
                     let writeback = inputs
-                        .build_state(changed.clone(), &result)
+                        .build_state(
+                            changed.clone(),
+                            &carina_core::test_utils::execution_checkpoint(result.clone()),
+                        )
                         .unwrap_or_else(|error| panic!("{save} must keep writing: {error}"));
                     let saved = writeback.state();
                     assert_eq!(
@@ -979,10 +983,23 @@ mod tests {
                     );
                 }
             }
-            let checkpoint = inputs.build_state(original.clone(), &result).unwrap();
-            let final_state = inputs.build_state(original, &result).unwrap();
+            let checkpoint = inputs
+                .build_state(
+                    original.clone(),
+                    &carina_core::test_utils::execution_checkpoint(result.clone()),
+                )
+                .unwrap();
+            let final_state = inputs
+                .build_state(
+                    original,
+                    &carina_core::test_utils::execution_checkpoint(result.clone()),
+                )
+                .unwrap();
             let repeated = inputs
-                .build_state(checkpoint.state().clone(), &result)
+                .build_state(
+                    checkpoint.state().clone(),
+                    &carina_core::test_utils::execution_checkpoint(result.clone()),
+                )
                 .unwrap();
             for writeback in [checkpoint, final_state, repeated] {
                 assert!(!writeback.state().resources()[0].has_current_instance());
@@ -1060,7 +1077,7 @@ mod tests {
                 let (skipped_exports, warnings) = finalize_apply(
                     crate::output_style::ColorMode::Plain,
                     FinalizeApplyInput {
-                        result: &result,
+                        result: &carina_core::test_utils::execution_checkpoint(result.clone()),
                         state_base: FinalStateBase::for_test(Some(changed)),
                         state_save_inputs: Arc::clone(&inputs),
                         export_resolution_inputs: None,
@@ -1361,12 +1378,24 @@ mod tests {
         );
         let result = carina_core::executor::ExecutionResult::empty();
         let checkpoint = inputs
-            .build_state(state.clone(), &result)
+            .build_state(
+                state.clone(),
+                &carina_core::test_utils::execution_checkpoint(result.clone()),
+            )
             .unwrap()
             .into_state();
-        let final_state = inputs.build_state(state, &result).unwrap().into_state();
+        let final_state = inputs
+            .build_state(
+                state,
+                &carina_core::test_utils::execution_checkpoint(result.clone()),
+            )
+            .unwrap()
+            .into_state();
         let repeated = inputs
-            .build_state(checkpoint.clone(), &result)
+            .build_state(
+                checkpoint.clone(),
+                &carina_core::test_utils::execution_checkpoint(result.clone()),
+            )
             .unwrap()
             .into_state();
         for state in [checkpoint, final_state, repeated] {

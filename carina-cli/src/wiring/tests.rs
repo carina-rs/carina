@@ -9969,7 +9969,7 @@ async fn anonymous_cascade_child_create_uses_unresolved_source_after_state_ident
     )
     .await;
     let result = match outcome {
-        ExecutionOutcome::Completed(result) => result,
+        ExecutionOutcome::Completed(result) => carina_core::test_utils::execution_result(result),
         ExecutionOutcome::Cancelled(_) => panic!("test plan should not be cancelled"),
     };
     assert_eq!(result.failure_count(), 0);
@@ -16679,7 +16679,9 @@ async fn builtin_wiring_keeps_alias_storage_and_normalizer_observations_scoped()
                     ctx.schemas(),
                 );
                 let (create, cancellation) =
-                    carina_core::executor::dispatch_create(&provider, prepared);
+                    carina_core::test_utils::prepared_write::dispatch_create_outcome(
+                        &provider, prepared,
+                    );
                 let identifier = create.await.unwrap().identifier().clone();
                 drop(cancellation);
                 let read_id = if explicit {

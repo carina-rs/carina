@@ -4,6 +4,7 @@ use async_trait::async_trait;
 use carina_core::hint::ProjectCommand;
 use carina_core::paths::DisplayPath;
 use carina_core::resource::{AbsoluteBindingAddress, ResourceIdentityError};
+pub use carina_core::state_document::StateWritten;
 use chrono::{DateTime, Utc};
 use std::path::Path;
 use thiserror::Error;
@@ -291,6 +292,16 @@ pub enum BackendError {
     #[error("State write failed after {attempts} conditional-write conflicts")]
     StateWriteConflict { attempts: usize },
 
+    /// This backend instance already wrote an equal or newer same-lineage state.
+    #[error(
+        "State write rejected for lineage {lineage}: serial {serial} is not newer than last written serial {last_written}"
+    )]
+    StaleStateWrite {
+        lineage: String,
+        serial: u64,
+        last_written: u64,
+    },
+
     /// A local state address could not be pinned.
     #[error(transparent)]
     LocateLocal(#[from] crate::LocalStateLocateError),
@@ -353,6 +364,7 @@ impl BackendError {
             | Self::ExportsVersionTooNew { .. }
             | Self::LineageMismatch { .. }
             | Self::StateWriteConflict { .. }
+            | Self::StaleStateWrite { .. }
             | Self::LocateLocal(_)
             | Self::Io(_)
             | Self::Storage(_)
@@ -627,11 +639,13 @@ pub trait StateBackend: Send + Sync {
     /// Write the state to the backend
     ///
     /// The state's serial number should be incremented before calling this
+    /// method. Success confirms that this document was written; a stale skip
+    /// returns [`BackendError::StaleStateWrite`] instead of a receipt.
     async fn write_state(
         &self,
         state: &StateFile,
         section: &carina_core::shutdown::CleanupSection,
-    ) -> BackendResult<()>;
+    ) -> BackendResult<crate::StateWritten>;
 
     /// Acquire a lock for the given operation
     ///
@@ -663,7 +677,7 @@ pub trait StateBackend: Send + Sync {
         &self,
         state: &StateFile,
         lock: &crate::HeldLock,
-    ) -> BackendResult<()>;
+    ) -> BackendResult<crate::StateWritten>;
 
     /// Write state during cancellation cleanup.
     ///
@@ -675,7 +689,7 @@ pub trait StateBackend: Send + Sync {
         state: &StateFile,
         _permit: &crate::CleanupPermit<'_>,
         section: &carina_core::shutdown::CleanupSection,
-    ) -> BackendResult<()> {
+    ) -> BackendResult<crate::StateWritten> {
         self.write_state(state, section).await
     }
 
@@ -689,7 +703,7 @@ pub trait StateBackend: Send + Sync {
         state: &StateFile,
         lock: &crate::HeldLock,
         _permit: &crate::CleanupPermit<'_>,
-    ) -> BackendResult<()> {
+    ) -> BackendResult<crate::StateWritten> {
         let renewed = self.renew_lock(lock).await?;
         self.write_state_locked(state, &renewed).await
     }

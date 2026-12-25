@@ -1035,12 +1035,15 @@ the field fails to load instead of silently disabling protection. This is a
 JSON schema-record change only; the WIT world and protocol version remain 13.
 
 State format 20 adds `create_outcome_unknown`, a token-less current instance
-containing only the create's UTC `started_at` timestamp. The host writes this
-row when an initial guest create fails after at least one host-approved request
-was dispatched and no identifier or continuation was returned. Plan, apply,
-and destroy block on the row. Refresh carries it forward unchanged without a
-provider read. Recovery is explicit: import replaces it when the resource
-exists, while `carina state forget` clears only the current instance after the
+containing the create's UTC `started_at` timestamp and any recorded issued names.
+Before sending an initial create to the provider, the executor adds this record
+to its cumulative result and waits for acknowledgement that state containing
+the matching row was written. A row left after termination can therefore mean
+that the create was recorded but never sent, or that its outcome is unknown.
+Plan, apply, and destroy block on the row. Refresh carries it forward unchanged
+without a provider read. Recovery is explicit: an `import` block followed by
+`carina apply` replaces it when the resource exists, while `carina state forget`
+clears only the current instance after the
 operator confirms the resource is absent; any deposed generations remain
 tracked for deletion.
 

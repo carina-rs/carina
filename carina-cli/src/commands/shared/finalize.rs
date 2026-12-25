@@ -684,7 +684,7 @@ mod tests {
             &self,
             _state: &StateFile,
             _section: &carina_core::shutdown::CleanupSection,
-        ) -> BackendResult<()> {
+        ) -> BackendResult<carina_state::StateWritten> {
             panic!("normal state write must not serve cancellation cleanup")
         }
 
@@ -714,7 +714,7 @@ mod tests {
             &self,
             _state: &StateFile,
             _lock: &carina_state::HeldLock,
-        ) -> BackendResult<()> {
+        ) -> BackendResult<carina_state::StateWritten> {
             panic!("normal locked write must not serve cancellation cleanup")
         }
 
@@ -723,7 +723,7 @@ mod tests {
             _state: &StateFile,
             lock: &carina_state::HeldLock,
             _permit: &carina_state::CleanupPermit<'_>,
-        ) -> BackendResult<()> {
+        ) -> BackendResult<carina_state::StateWritten> {
             self.operation("cleanup lock GET", self.state_operation_latency)
                 .await;
             self.operation("cleanup lock renewal PUT", self.state_operation_latency)
@@ -736,7 +736,7 @@ mod tests {
             self.state_written.store(true, Ordering::SeqCst);
             assert!(self.lock_held.load(Ordering::SeqCst));
             let _ = lock;
-            Ok(())
+            Ok(carina_state::StateWritten)
         }
 
         async fn release_lock_for_cleanup(
