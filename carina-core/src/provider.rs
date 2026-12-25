@@ -4887,33 +4887,22 @@ fn canonicalize_create_address(id: &mut ResourceId) {
 
 #[derive(Debug)]
 pub(crate) struct CreateCallCancellationReporter {
-    sender: mpsc::Sender<CancelledCreateStatus>,
+    sender: mpsc::Sender<CancelledCreateReport>,
 }
 
 impl CreateCallCancellationReporter {
-    pub(crate) fn channel(
-        record: Arc<UnknownCreateOutcome>,
-    ) -> (Self, CreateCallCancellationReceiver) {
+    pub(crate) fn channel() -> (Self, CreateCallCancellationReceiver) {
         let (sender, receiver) = mpsc::channel();
-        (
-            Self { sender },
-            CreateCallCancellationReceiver { record, receiver },
-        )
+        (Self { sender }, CreateCallCancellationReceiver { receiver })
     }
 }
 
-/// The sender cannot substitute a record or address in a cancellation report.
-#[derive(Debug)]
-enum CancelledCreateStatus {
-    NotCreated,
-    OutcomeUnknown,
-}
-
 /// The only two states a dropped started guest create can report.
+/// Neither status carries an address or a replacement record.
 #[derive(Debug)]
 pub(crate) enum CancelledCreateReport {
     NotCreated,
-    OutcomeUnknown(UnknownCreateOutcome),
+    OutcomeUnknown,
 }
 
 /// Executor-owned receiver for a classified create failure emitted when a
@@ -4921,21 +4910,12 @@ pub(crate) enum CancelledCreateReport {
 #[derive(Debug)]
 #[doc(hidden)]
 pub struct CreateCallCancellationReceiver {
-    record: Arc<UnknownCreateOutcome>,
-    receiver: mpsc::Receiver<CancelledCreateStatus>,
+    receiver: mpsc::Receiver<CancelledCreateReport>,
 }
 
 impl CreateCallCancellationReceiver {
     pub(crate) fn drain(&self) -> Vec<CancelledCreateReport> {
-        self.receiver
-            .try_iter()
-            .map(|status| match status {
-                CancelledCreateStatus::NotCreated => CancelledCreateReport::NotCreated,
-                CancelledCreateStatus::OutcomeUnknown => {
-                    CancelledCreateReport::OutcomeUnknown(self.record.as_ref().clone())
-                }
-            })
-            .collect()
+        self.receiver.try_iter().collect()
     }
 }
 
@@ -5091,9 +5071,9 @@ impl GuestCallFailure {
 
 fn report_cancelled_guest_create(attempt: CreateAttempt, may_have_dispatched: bool) {
     let status = if may_have_dispatched {
-        CancelledCreateStatus::OutcomeUnknown
+        CancelledCreateReport::OutcomeUnknown
     } else {
-        CancelledCreateStatus::NotCreated
+        CancelledCreateReport::NotCreated
     };
     let _send_result = attempt.cancellation.sender.send(status);
 }
@@ -5711,19 +5691,14 @@ impl CreateAttempt {
 
     #[cfg(test)]
     pub(crate) fn new(id: ResourceId) -> (Self, CreateCallCancellationReceiver) {
-        let record = Arc::new(UnknownCreateOutcome::new(
-            id,
-            Timestamp::now(),
-            serde_json::from_str("{}").expect("empty issued-name fixture must decode"),
-            BTreeMap::new(),
-        ));
-        let (reporter, receiver) = CreateCallCancellationReporter::channel(Arc::clone(&record));
+        let (reporter, receiver) = CreateCallCancellationReporter::channel();
         (
             Self {
-                prefixes: record.prefixes.clone(),
-                id: record.id.clone(),
-                started_at: record.started_at.clone(),
-                issued_names: record.issued_names.clone(),
+                prefixes: BTreeMap::new(),
+                id,
+                started_at: Timestamp::now(),
+                issued_names: serde_json::from_str("{}")
+                    .expect("empty issued-name fixture must decode"),
                 cancellation: reporter,
             },
             receiver,
@@ -12770,7 +12745,11 @@ mod tests {
                 serde_json::to_value(&unknown).unwrap(),
                 serde_json::to_value(&unknown_before).unwrap()
             );
-            unknown.rebind_for_move(&authority.reversed()).unwrap();
+            let mut unknown_current = Current::CreateOutcomeUnknown(unknown);
+            unknown_current.restore_move_source(&authority).unwrap();
+            let Current::CreateOutcomeUnknown(unknown) = unknown_current else {
+                panic!("restore must retain the outcome-unknown record");
+            };
             assert_eq!(unknown, unknown_before);
             let mut current = Current::CreateInFlight(pending);
             current.rebind_for_move(&authority).unwrap();
@@ -12974,31 +12953,25 @@ mod tests {
     }
 
     #[test]
-    fn cancellation_reports_materialize_only_the_bound_record() {
-        let pending = loaded_create_for_resume_test(None);
-        let original = UnknownCreateOutcome::new(
-            pending.id().clone(),
-            pending.started_at().clone(),
-            pending.issued_names().clone(),
-            pending.prefixes().clone(),
-        );
-        let (cancellation, receiver) =
-            CreateCallCancellationReporter::channel(Arc::new(original.clone()));
-        let attempt = CreateAttempt {
-            prefixes: BTreeMap::new(),
-            id: ResourceId::with_provider_identity("mock", "test.resource", "other", None),
-            started_at: Timestamp::now(),
-            issued_names: IssuedNames::NotRecorded,
-            cancellation,
-        };
+    fn cancellation_status_stays_with_its_create_call() {
+        let id = ResourceId::with_provider_identity("mock", "test.resource", "source", None);
+        let other = ResourceId::with_provider_identity("mock", "test.resource", "other", None);
+        let (attempt, receiver) = CreateAttempt::new(id);
+        let (other_attempt, other_receiver) = CreateAttempt::new(other);
         let call = attempt.start_guest_call();
         call.egress_recorder().begin_request().dispatched();
         drop(call);
-        let reports = receiver.drain();
-        let [CancelledCreateReport::OutcomeUnknown(unknown)] = reports.as_slice() else {
-            panic!("the sent cancellation must retain its bound record");
-        };
-        assert_eq!(unknown, &original);
+        assert!(matches!(
+            receiver.drain().as_slice(),
+            [CancelledCreateReport::OutcomeUnknown]
+        ));
+        assert!(other_receiver.drain().is_empty());
+        drop(other_attempt.start_guest_call());
+        assert!(matches!(
+            other_receiver.drain().as_slice(),
+            [CancelledCreateReport::NotCreated]
+        ));
+        assert!(receiver.drain().is_empty());
     }
 
     #[test]
@@ -13324,30 +13297,28 @@ mod tests {
         assert_eq!(error.to_string(), "returned value could not be decoded");
 
         let pending_id = ResourceId::with_provider_identity("test", "widget", "pending", None);
-        let (attempt, receiver) = CreateAttempt::new(pending_id.clone());
+        let (attempt, receiver) = CreateAttempt::new(pending_id);
         let started = attempt.start_guest_call();
         let pending = started.egress_recorder().begin_request();
         drop(started);
         let reports = receiver.drain();
-        let [CancelledCreateReport::OutcomeUnknown(unknown)] = reports.as_slice() else {
+        let [CancelledCreateReport::OutcomeUnknown] = reports.as_slice() else {
             panic!("a dropped call with an unresolved dispatch must report one unknown outcome")
         };
-        assert_eq!(unknown.id(), &pending_id);
         drop(pending);
     }
 
     #[test]
     fn dropped_started_guest_create_reports_only_the_two_cancellation_states() {
         let sent_id = ResourceId::with_provider_identity("test", "widget", "sent", None);
-        let (attempt, receiver) = CreateAttempt::new(sent_id.clone());
+        let (attempt, receiver) = CreateAttempt::new(sent_id);
         let started = attempt.start_guest_call();
         started.egress_recorder().begin_request().dispatched();
         drop(started);
         let reports = receiver.drain();
-        let [CancelledCreateReport::OutcomeUnknown(unknown)] = reports.as_slice() else {
+        let [CancelledCreateReport::OutcomeUnknown] = reports.as_slice() else {
             panic!("a dropped call after dispatch must report one unknown outcome")
         };
-        assert_eq!(unknown.id(), &sent_id);
 
         let unsent_id = ResourceId::with_provider_identity("test", "widget", "unsent", None);
         let (attempt, receiver) = CreateAttempt::new(unsent_id);

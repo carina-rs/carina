@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::parser::StateBlockAddress;
-use crate::resource::{LoopElementOrigin, ResolvedResourceId, ResourceId};
+use crate::resource::{Current, LoopElementOrigin, ResolvedResourceId, ResourceId};
 
 /// A move emitted by address reconciliation or decoded from a saved plan.
 ///
@@ -87,6 +87,15 @@ impl MoveEdge {
 ///     MoveAuthority { from, to }
 /// }
 /// ```
+///
+/// Restoration cannot expose authority for a reversed edge.
+///
+/// ```compile_fail,E0599
+/// use carina_core::effect::MoveAuthority;
+/// fn reverse(authority: &MoveAuthority<'_>) {
+///     let _ = authority.reversed();
+/// }
+/// ```
 #[derive(Debug, Clone, Copy)]
 pub struct MoveAuthority<'a> {
     from: &'a ResolvedResourceId,
@@ -114,12 +123,19 @@ impl<'a> MoveAuthority<'a> {
             self.to.identity().clone(),
         )
     }
+}
 
-    /// Restore through the same checked move seam, with this edge reversed.
-    pub(crate) fn reversed(&self) -> Self {
-        Self {
-            from: self.to,
-            to: self.from,
-        }
+impl Current {
+    pub(crate) fn restore_move_source(
+        &mut self,
+        authority: &MoveAuthority<'_>,
+    ) -> Result<(), crate::differ::CurrentMoveRoutingMismatch> {
+        // The temporary direction is local to restoring this payload and
+        // cannot escape as authority for another planned effect.
+        let restoring = MoveAuthority {
+            from: authority.to,
+            to: authority.from,
+        };
+        self.rebind_for_move(&restoring)
     }
 }

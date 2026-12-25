@@ -29,7 +29,7 @@ pub fn dispatch_create_outcome<'a, P: crate::provider::HostProvider + ?Sized>(
     crate::executor::checkpoint::dispatch_fixture_create_outcome(provider, permit)
 }
 
-/// Test-only access to cancellation reports retained by the real create slot.
+/// Test-only access to cancellation statuses and their slot's retained record.
 pub struct CreateCancellationFixture {
     _slot: std::sync::Arc<crate::executor::checkpoint::CreateSlot>,
 }
@@ -38,7 +38,12 @@ impl CreateCancellationFixture {
         Self { _slot: slot }
     }
     #[cfg(test)]
-    pub(crate) fn drain(&self) -> Vec<crate::provider::CancelledCreateReport> {
+    pub(crate) fn drain(
+        &self,
+    ) -> Vec<(
+        crate::provider::CancelledCreateReport,
+        crate::provider::UnknownCreateOutcome,
+    )> {
         self._slot.cancellation_reports()
     }
 }

@@ -11580,13 +11580,6 @@ impl Current {
         Ok(())
     }
 
-    pub(crate) fn restore_move_source(
-        &mut self,
-        authority: &MoveAuthority<'_>,
-    ) -> Result<(), CurrentMoveRoutingMismatch> {
-        self.rebind_for_move(&authority.reversed())
-    }
-
     pub fn set_dependency_bindings(&mut self, dependency_bindings: StateDestroyDependencies) {
         match self {
             Self::Absent(state) => state.0.dependency_bindings = dependency_bindings.into(),

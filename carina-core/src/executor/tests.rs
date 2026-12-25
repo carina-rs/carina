@@ -3720,7 +3720,7 @@ async fn cancelled_create_outcome_unknown_records_prepared_issued_names() {
     drop(create);
 
     let reports = cancellation.drain();
-    let [crate::provider::CancelledCreateReport::OutcomeUnknown(unknown)] = reports.as_slice()
+    let [(crate::provider::CancelledCreateReport::OutcomeUnknown, unknown)] = reports.as_slice()
     else {
         panic!("a cancelled call after egress must report one unknown create outcome");
     };

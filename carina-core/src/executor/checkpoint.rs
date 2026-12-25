@@ -1,7 +1,7 @@
 //! Cumulative apply checkpoints and per-record write acknowledgements.
 use std::collections::HashSet;
 use std::ops::Deref;
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use tokio::sync::Notify;
 
@@ -125,9 +125,7 @@ impl RecordedCreate {
             guard,
             _written,
         } = self;
-        let (cancellation, receiver) = crate::provider::CreateCallCancellationReporter::channel(
-            Arc::clone(&guard.slot.record),
-        );
+        let (cancellation, receiver) = crate::provider::CreateCallCancellationReporter::channel();
         // This consuming proof path alone transitions Recorded to Dispatched.
         // The guard cannot withdraw after this transition, including on drop.
         *guard
@@ -366,7 +364,7 @@ impl CreateSlot {
     }
 
     fn withdraw(&self) {
-        let mut progress = self.progress.lock().expect("create progress poisoned");
+        let mut progress = self.progress.lock().unwrap_or_else(PoisonError::into_inner);
         if matches!(
             *progress,
             CreateProgress::Recording { .. } | CreateProgress::Recorded
@@ -409,7 +407,7 @@ impl CreateSlot {
     }
 
     fn acknowledge(&self, result: Result<WrittenCreate, CheckpointWriteError>) {
-        let mut progress = self.progress.lock().expect("create progress poisoned");
+        let mut progress = self.progress.lock().unwrap_or_else(PoisonError::into_inner);
         if let CreateProgress::Recording { written, .. } = &mut *progress
             && written.is_none()
         {
@@ -435,9 +433,8 @@ impl CreateSlot {
         for report in reports {
             progress.settle(match report {
                 crate::provider::CancelledCreateReport::NotCreated => CreateSettlement::NotCreated,
-                crate::provider::CancelledCreateReport::OutcomeUnknown(_unknown) => {
-                    // The installed receiver is bound to this slot's original
-                    // record; its sender carries only a status, with no address.
+                crate::provider::CancelledCreateReport::OutcomeUnknown => {
+                    // The status cannot replace this slot's original record.
                     CreateSettlement::Unknown
                 }
             });
@@ -468,15 +465,21 @@ impl CreateSlot {
     }
 
     #[cfg(test)]
-    pub(crate) fn cancellation_reports(&self) -> Vec<crate::provider::CancelledCreateReport> {
-        match &*self.progress.lock().expect("create progress poisoned") {
+    pub(crate) fn cancellation_reports(
+        &self,
+    ) -> Vec<(crate::provider::CancelledCreateReport, UnknownCreateOutcome)> {
+        let reports = match &*self.progress.lock().expect("create progress poisoned") {
             CreateProgress::Dispatched(receiver)
             | CreateProgress::Settled {
                 cancellation: receiver,
                 ..
             } => receiver.drain(),
             _ => Vec::new(),
-        }
+        };
+        reports
+            .into_iter()
+            .map(|report| (report, self.record.as_ref().clone()))
+            .collect()
     }
 }
 
@@ -1036,4 +1039,71 @@ pub(crate) fn dispatch_fixture_create_outcome<'a, P: HostProvider + ?Sized>(
         Arc::clone(&recorded.guard.slot),
     );
     (dispatch_recorded_create(provider, recorded), cancellation)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    fn create_entry() -> (CreateEntry, PendingRecordedCreate) {
+        let resource = crate::resource::Resource::with_provider("mock", "test", "poisoned", None);
+        CreateEntry::register(crate::test_utils::prepared_write::create_permit(&resource))
+    }
+
+    fn poison_progress(slot: &CreateSlot) {
+        assert!(
+            catch_unwind(AssertUnwindSafe(|| {
+                let _progress = slot.progress.lock().unwrap();
+                panic!("poison create progress for the Drop regression test");
+            }))
+            .is_err()
+        );
+        assert!(slot.progress.is_poisoned());
+    }
+
+    #[test]
+    fn create_record_guard_drop_recovers_poisoned_progress() {
+        let (entry, pending) = create_entry();
+        poison_progress(&entry.slot);
+        let dropped = catch_unwind(AssertUnwindSafe(|| drop(pending)));
+        let withdrawn = matches!(
+            *entry
+                .slot
+                .progress
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            CreateProgress::Withdrawn
+        );
+        // Remaining fixture destructors must also be safe if an assertion fails.
+        entry.slot.progress.clear_poison();
+        assert!(dropped.is_ok(), "dropping the create guard must not panic");
+        assert!(withdrawn, "the unsent create must still be withdrawn");
+    }
+
+    #[test]
+    fn record_acknowledgement_drop_recovers_poisoned_progress() {
+        let (mut entry, pending) = create_entry();
+        let acknowledgement = entry.unpublished.take().unwrap();
+        poison_progress(&entry.slot);
+        let dropped = catch_unwind(AssertUnwindSafe(|| drop(acknowledgement)));
+        let rejected = matches!(
+            &*entry
+                .slot
+                .progress
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            CreateProgress::Recording {
+                written: Some(Err(_)),
+                ..
+            }
+        );
+        entry.slot.progress.clear_poison();
+        drop(pending);
+        assert!(
+            dropped.is_ok(),
+            "dropping the acknowledgement must not panic"
+        );
+        assert!(rejected, "the unwritten create must still be rejected");
+    }
 }
