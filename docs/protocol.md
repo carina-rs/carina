@@ -3,9 +3,9 @@
 The current protocol and minimum supported provider protocol are both **30**.
 
 Carina v0.21.0 is the first release with protocol 30 (WIT
-`carina:provider@0.5.0`), and v0.22.0 keeps it. Providers built for protocol 29 or
-earlier must rebuild. Carina v0.20.0 is the first release with protocol 29 (WIT
-`carina:provider@0.4.0`).
+`carina:provider@0.5.0`), and both v0.22.0 and v0.23.0 keep it. Providers built for
+protocol 29 or earlier must rebuild. Carina v0.20.0 is the first release with
+protocol 29 (WIT `carina:provider@0.4.0`).
 
 Protocol 28 adds typed provider error retryability after protocol 27's
 refinement layers and protocol 26's conditional input rules. Carina v0.14.0 is
@@ -609,9 +609,9 @@ separate. AWS, AWSCC, and GitHub providers must rebuild against protocol 28 to
 load in Carina v0.14.0, v0.14.1, v0.15.0, v0.16.0, v0.17.0, v0.18.0 and v0.19.0.
 Carina v0.20.0 requires protocol 29 and WIT 0.4.0 (see Version 29), so AWS,
 AWSCC, and GitHub providers must rebuild again to load in it.
-Carina v0.21.0 and v0.22.0 require protocol 30 and WIT 0.5.0 (see Version 30),
-so AWS, AWSCC, and GitHub providers built for protocol 29 or earlier must rebuild
-again to load in them.
+Carina v0.21.0, v0.22.0 and v0.23.0 require protocol 30 and WIT 0.5.0 (see Version
+30), so AWS, AWSCC, and GitHub providers built for protocol 29 or earlier must
+rebuild again to load in them.
 
 ## Version 22
 
