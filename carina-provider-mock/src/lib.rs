@@ -1529,23 +1529,8 @@ impl MockProvider {
             None
         };
 
-        if let Some(delay) = self
-            .behavior
-            .create_delay
-            .as_ref()
-            .and_then(|delay| delay.for_resource(&id))
-        {
-            if let Err(error) = Self::signal_ready(&self.behavior.observations.create_ready) {
-                return Err(attempt.not_created(error));
-            }
-            if let Some(release) = &self.behavior.create_release {
-                // Readiness/release files order tests without a finite sleep.
-                while !release.exists() {
-                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-                }
-            } else {
-                tokio::time::sleep(delay).await;
-            }
+        if let Err(error) = self.wait_for_create_release(&id).await {
+            return Err(attempt.not_created(error));
         }
 
         let state_guard = match self.lock_state_file() {
@@ -1667,6 +1652,41 @@ impl MockProvider {
     fn mint_identifier() -> AppliedIdentifier {
         AppliedIdentifier::new(uuid::Uuid::new_v4().to_string())
             .expect("a UUID is a non-empty provider identifier")
+    }
+
+    async fn wait_for_create_release(&self, id: &ResourceId) -> ProviderResult<()> {
+        if let Some(delay) = self
+            .behavior
+            .create_delay
+            .as_ref()
+            .and_then(|delay| delay.for_resource(id))
+        {
+            Self::signal_ready(&self.behavior.observations.create_ready)?;
+            if let Some(release) = &self.behavior.create_release {
+                while !release.exists() {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            } else {
+                tokio::time::sleep(delay).await;
+            }
+        }
+        Ok(())
+    }
+
+    fn capture_create_entry(&self) -> ProviderResult<()> {
+        if let Some(snapshot) = &self.behavior.observations.create_entry_snapshot {
+            let copied = match std::fs::copy(&snapshot.state_path, &snapshot.snapshot_path) {
+                Ok(_) => Ok(()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    std::fs::write(&snapshot.snapshot_path, b"null\n")
+                }
+                Err(error) => Err(error),
+            };
+            copied.map_err(|error| {
+                ProviderError::internal(format!("failed to capture create-entry state: {error}"))
+            })?;
+        }
+        Ok(())
     }
 
     fn persist_resumed_resource<S, D>(
@@ -2142,22 +2162,8 @@ impl Provider for MockProvider {
         request: CreateRequest,
         attempt: CreateAttempt,
     ) -> BoxFuture<'_, Result<CreateOutcome, CreateFailure>> {
-        if let Some(snapshot) = &self.behavior.observations.create_entry_snapshot {
-            let copied = match std::fs::copy(&snapshot.state_path, &snapshot.snapshot_path) {
-                Ok(_) => Ok(()),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    // Missing state is an observation too; never wait for it to appear.
-                    std::fs::write(&snapshot.snapshot_path, b"null\n")
-                }
-                Err(error) => Err(error),
-            };
-            if let Err(error) = copied {
-                return Box::pin(async move {
-                    Err(attempt.not_created(ProviderError::internal(format!(
-                        "failed to capture create-entry state: {error}"
-                    ))))
-                });
-            }
+        if let Err(error) = self.capture_create_entry() {
+            return Box::pin(async move { Err(attempt.not_created(error)) });
         }
         let id = id.clone();
         Box::pin(async move {
@@ -2231,6 +2237,12 @@ impl Provider for MockProvider {
                         )));
                     }
                 };
+                if let Err(error) = self.capture_create_entry() {
+                    return Err(attempt.preserve(error));
+                }
+                if let Err(error) = self.wait_for_create_release(&id).await {
+                    return Err(attempt.preserve(error));
+                }
                 let identifier = Self::mint_identifier();
                 let attributes = match self.persist_resumed_resource(&id, &identifier, &resource) {
                     Ok(attributes) => attributes,

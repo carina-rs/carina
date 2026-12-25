@@ -1,9 +1,9 @@
 //! Cumulative apply checkpoints and per-record write acknowledgements.
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::ops::Deref;
 use std::sync::{Arc, Mutex, Weak};
 
-use tokio::sync::oneshot;
+use tokio::sync::Notify;
 
 use super::{
     AcceptedRequest, CreateWriteback, EffectFailure, EffectFailureKind, ExecutionObserver,
@@ -109,25 +109,79 @@ struct MissingCreateRecord {
 /// use carina_core::executor::dispatch_create;
 /// ```
 pub struct RecordedCreate {
-    permit: crate::replacement::CreatePermit,
+    permit: Option<crate::replacement::CreatePermit>,
+    slot: Option<Arc<CreateSlot>>,
     _written: WrittenCreate,
 }
 
 impl RecordedCreate {
-    pub(crate) fn into_permit(self) -> crate::replacement::CreatePermit {
+    pub(crate) fn prepared_write(&self) -> &super::PreparedWrite<crate::provider::CreateRequest> {
         self.permit
+            .as_ref()
+            .expect("recorded create owns its permit")
+            .prepared_write()
     }
+
+    /// Dispatch and classify this create through its single progress slot.
+    pub async fn dispatch<P: HostProvider + ?Sized>(
+        self,
+        provider: &P,
+    ) -> Result<CreateWriteback, HostCreateFailure> {
+        let request = AcceptedRequest::from_prepared_create(self.prepared_write());
+        dispatch_recorded_create(provider, self)
+            .await
+            .map(|outcome| {
+                let identifier = outcome.identifier().clone();
+                let (state, request, diagnostic, read_back_end) =
+                    complete_create_for_writeback(outcome, request);
+                CreateWriteback {
+                    identifier,
+                    state,
+                    request,
+                    diagnostic,
+                    read_back_end,
+                }
+            })
+    }
+
+    #[cfg(test)]
+    pub(super) fn target(&self) -> &ResourceId {
+        self.permit.as_ref().unwrap().target()
+    }
+}
+
+impl Drop for RecordedCreate {
+    fn drop(&mut self) {
+        if let Some(slot) = &self.slot {
+            slot.withdraw();
+        }
+    }
+}
+
+/// A permit whose slot already owns the provider cancellation receiver.
+/// Only the recorded dispatcher can construct this value.
+pub(crate) struct DispatchedCreate {
+    permit: crate::replacement::CreatePermit,
+    started_at: Timestamp,
+}
+
+impl DispatchedCreate {
     pub(crate) fn prepared_write(&self) -> &super::PreparedWrite<crate::provider::CreateRequest> {
         self.permit.prepared_write()
+    }
+    pub(crate) fn started_at(&self) -> &Timestamp {
+        &self.started_at
+    }
+    pub(crate) fn into_permit(self) -> crate::replacement::CreatePermit {
+        self.permit
     }
 }
 
 /// Dispatch a prepared create and retain its desired values for every writeback result.
 ///
-/// Core mints the initial-attempt witness and cancellation receiver during
-/// dispatch. The supervising caller must retain the receiver until the returned
-/// future settles. Executor-owned abandonment paths drain it before saving
-/// the cancellation classification.
+/// The recorded value atomically binds dispatch and cancellation reporting to
+/// its slot before entering the provider. Callers cannot dispatch and forget
+/// to register the cancellation receiver.
 /// A caller cannot replace the admitted request, even at the same identity:
 ///
 /// ```compile_fail,E0061
@@ -175,118 +229,266 @@ impl RecordedCreate {
 ///     request.into()
 /// }
 /// ```
-pub fn dispatch_create_for_writeback<'a, P: HostProvider + ?Sized>(
-    provider: &'a P,
+pub async fn dispatch_create_for_writeback<P: HostProvider + ?Sized>(
+    provider: &P,
     recorded: RecordedCreate,
-) -> (
-    impl std::future::Future<Output = Result<CreateWriteback, HostCreateFailure>> + 'a,
-    crate::provider::CreateCallCancellationReceiver,
-) {
-    let (create, request, cancellation) = dispatch_recorded_create(provider, recorded);
-    (
-        async move {
-            create.await.map(|outcome| {
-                let identifier = outcome.identifier().clone();
-                let (state, request, diagnostic, read_back_end) =
-                    complete_create_for_writeback(outcome, request);
-                CreateWriteback {
-                    identifier,
-                    state,
-                    request,
-                    diagnostic,
-                    read_back_end,
-                }
-            })
-        },
-        cancellation,
-    )
+) -> Result<CreateWriteback, HostCreateFailure> {
+    recorded.dispatch(provider).await
 }
 
-fn dispatch_recorded_create<'a, P: HostProvider + ?Sized>(
-    provider: &'a P,
-    recorded: RecordedCreate,
-) -> (
-    impl std::future::Future<Output = Result<HostCreateOutcome, HostCreateFailure>> + 'a,
-    AcceptedRequest,
-    crate::provider::CreateCallCancellationReceiver,
-) {
-    let request = AcceptedRequest::from_prepared_create(recorded.prepared_write());
+async fn dispatch_recorded_create<P: HostProvider + ?Sized>(
+    provider: &P,
+    mut recorded: RecordedCreate,
+) -> Result<HostCreateOutcome, HostCreateFailure> {
+    let slot = recorded
+        .slot
+        .take()
+        .expect("recorded create owns its progress slot");
     let (reporter, cancellation) = crate::provider::CreateCallCancellationReporter::channel();
-    let create = async move {
-        let (permit, attempt) = crate::provider::CreateAttempt::from_recorded(recorded, reporter);
-        let (request, writeback) = permit.into_write().into_parts();
-        let id = request.resource().id.clone();
-        let request_attributes = writeback.sent_attributes().as_set();
-        match provider.create(&id, request, attempt).await {
-            Ok(outcome) => Ok(outcome),
-            Err(failure) => match failure.into_kind() {
-                crate::provider::CreateFailureKind::OutcomeUnknown { unknown, error } => Err(
-                    HostCreateFailure::outcome_unknown_at_dispatch(unknown, error),
-                ),
-                crate::provider::CreateFailureKind::IdentifierReported { identified, error } => {
-                    let (identified, valid) = identified.validate_request_sent(request_attributes);
-                    let identified = identified.into_writeback(writeback);
-                    let error = if valid {
-                        error
-                    } else {
-                        HostError::internal_caused_by(
-                            "provider returned sent attributes outside the checked create request",
-                            error,
-                        )
-                        .for_resource(id.clone())
-                    };
-                    Err(HostCreateFailure::identifier_reported(identified, error))
-                }
-                crate::provider::CreateFailureKind::InFlight { pending, error } => {
-                    let (pending, valid) = pending.validate_fresh_sent(request_attributes);
-                    let pending = pending.into_writeback(writeback);
-                    let error = if valid {
-                        error
-                    } else {
-                        HostError::internal_caused_by(
-                            "provider returned sent attributes outside the checked create request",
-                            error,
-                        )
-                        .for_resource(id.clone())
-                    };
-                    Err(HostCreateFailure::in_flight(pending, error))
-                }
-                crate::provider::CreateFailureKind::NoResource(error) => {
-                    Err(HostCreateFailure::not_created_at_dispatch(error))
-                }
-            },
-        }
+    slot.dispatch(cancellation);
+    let dispatched = DispatchedCreate {
+        permit: recorded
+            .permit
+            .take()
+            .expect("recorded create owns its permit"),
+        started_at: slot.record.started_at().clone(),
     };
-    (create, request, cancellation)
+    let (permit, attempt) = crate::provider::CreateAttempt::from_dispatched(dispatched, reporter);
+    let (request, writeback) = permit.into_write().into_parts();
+    let id = request.resource().id.clone();
+    let request_attributes = writeback.sent_attributes().as_set();
+    let outcome = match provider.create(&id, request, attempt).await {
+        Ok(outcome) => Ok(outcome),
+        Err(failure) => match failure.into_kind() {
+            crate::provider::CreateFailureKind::OutcomeUnknown { unknown, error } => Err(
+                HostCreateFailure::outcome_unknown_at_dispatch(unknown, error),
+            ),
+            crate::provider::CreateFailureKind::IdentifierReported { identified, error } => {
+                let (identified, valid) = identified.validate_request_sent(request_attributes);
+                let identified = identified.into_writeback(writeback);
+                let error = if valid {
+                    error
+                } else {
+                    HostError::internal_caused_by(
+                        "provider returned sent attributes outside the checked create request",
+                        error,
+                    )
+                    .for_resource(id.clone())
+                };
+                Err(HostCreateFailure::identifier_reported(identified, error))
+            }
+            crate::provider::CreateFailureKind::InFlight { pending, error } => {
+                let (pending, valid) = pending.validate_fresh_sent(request_attributes);
+                let pending = pending.into_writeback(writeback);
+                let error = if valid {
+                    error
+                } else {
+                    HostError::internal_caused_by(
+                        "provider returned sent attributes outside the checked create request",
+                        error,
+                    )
+                    .for_resource(id.clone())
+                };
+                Err(HostCreateFailure::in_flight(pending, error))
+            }
+            crate::provider::CreateFailureKind::NoResource(error) => {
+                Err(HostCreateFailure::not_created_at_dispatch(error))
+            }
+        },
+    };
+    slot.settle(&outcome);
+    outcome
 }
 
 /// Minted only by comparison against the written current instance.
 struct WrittenCreate;
 
-pub(super) struct RecordAcknowledgement {
-    row: CreateRecordRow,
-    sender: Mutex<Option<oneshot::Sender<Result<WrittenCreate, CheckpointWriteError>>>>,
+/// One synchronized value owns durability, dispatch and terminal classification.
+enum CreateProgress {
+    Recorded {
+        permit: Option<Box<crate::replacement::CreatePermit>>,
+        written: Option<Result<WrittenCreate, CheckpointWriteError>>,
+    },
+    Dispatched(crate::provider::CreateCallCancellationReceiver),
+    Settled {
+        outcome: CreateSettlement,
+        cancellation: crate::provider::CreateCallCancellationReceiver,
+    },
+    Withdrawn,
 }
 
-impl RecordAcknowledgement {
-    fn is_pending(&self) -> bool {
-        self.sender
-            .lock()
-            .expect("create acknowledgement poisoned")
-            .is_some()
+impl CreateProgress {
+    fn settle(&mut self, outcome: CreateSettlement) {
+        let cancellation = match std::mem::replace(self, Self::Withdrawn) {
+            Self::Dispatched(cancellation) | Self::Settled { cancellation, .. } => cancellation,
+            _ => unreachable!("only a dispatched create can settle"),
+        };
+        *self = Self::Settled {
+            outcome,
+            cancellation,
+        };
     }
-    fn settle(&self, result: Result<WrittenCreate, CheckpointWriteError>) {
-        if let Some(sender) = self
-            .sender
+}
+
+enum CreateSettlement {
+    NotCreated,
+    Unknown,
+    Reported,
+}
+
+pub(crate) struct CreateSlot {
+    record: UnknownCreateOutcome,
+    progress: Mutex<CreateProgress>,
+    changed: Notify,
+}
+
+impl CreateSlot {
+    pub(super) fn record(&self) -> &UnknownCreateOutcome {
+        &self.record
+    }
+
+    fn withdraw(&self) {
+        let mut progress = self.progress.lock().expect("create progress poisoned");
+        if matches!(*progress, CreateProgress::Recorded { .. }) {
+            *progress = CreateProgress::Withdrawn;
+            self.changed.notify_one();
+        }
+    }
+
+    fn dispatch(&self, cancellation: crate::provider::CreateCallCancellationReceiver) {
+        let mut progress = self.progress.lock().expect("create progress poisoned");
+        assert!(
+            matches!(*progress, CreateProgress::Recorded { permit: None, .. }),
+            "only a written permit can dispatch its recorded slot"
+        );
+        *progress = CreateProgress::Dispatched(cancellation);
+    }
+
+    fn settle(&self, outcome: &Result<HostCreateOutcome, HostCreateFailure>) {
+        let settlement = match outcome {
+            Err(failure) => match failure.kind() {
+                crate::provider::HostCreateFailureKind::NoResource(_) => {
+                    CreateSettlement::NotCreated
+                }
+                crate::provider::HostCreateFailureKind::OutcomeUnknown { .. } => {
+                    CreateSettlement::Unknown
+                }
+                crate::provider::HostCreateFailureKind::IdentifierReported { .. }
+                | crate::provider::HostCreateFailureKind::InFlight { .. } => {
+                    CreateSettlement::Reported
+                }
+            },
+            Ok(_) => CreateSettlement::Reported,
+        };
+        self.progress
             .lock()
-            .expect("create acknowledgement poisoned")
-            .take()
+            .expect("create progress poisoned")
+            .settle(settlement);
+    }
+
+    fn has_replacement_outcome(&self) -> bool {
+        matches!(
+            *self.progress.lock().expect("create progress poisoned"),
+            CreateProgress::Settled {
+                outcome: CreateSettlement::Reported,
+                ..
+            }
+        )
+    }
+
+    fn acknowledge(&self, result: Result<WrittenCreate, CheckpointWriteError>) {
+        let mut progress = self.progress.lock().expect("create progress poisoned");
+        if let CreateProgress::Recorded {
+            permit: Some(_),
+            written,
+        } = &mut *progress
+            && written.is_none()
         {
-            let _ = sender.send(result);
+            *written = Some(result);
+            self.changed.notify_one();
+        }
+    }
+
+    fn pending_write(&self) -> bool {
+        matches!(
+            *self.progress.lock().expect("create progress poisoned"),
+            CreateProgress::Recorded {
+                permit: Some(_),
+                written: None
+            }
+        )
+    }
+
+    /// Drain cancellation reports and retain only records still required by this slot.
+    pub(super) fn reconcile(&self) -> bool {
+        let mut progress = self.progress.lock().expect("create progress poisoned");
+        let reports = match &*progress {
+            CreateProgress::Dispatched(receiver) => receiver.drain(),
+            _ => Vec::new(),
+        };
+        for report in reports {
+            progress.settle(match report {
+                crate::provider::CancelledCreateReport::NotCreated => CreateSettlement::NotCreated,
+                crate::provider::CancelledCreateReport::OutcomeUnknown(unknown) => {
+                    debug_assert_eq!(unknown.id(), self.record.id());
+                    // Retain the original durable timestamp and issued names.
+                    CreateSettlement::Unknown
+                }
+            });
+        }
+        !matches!(
+            &*progress,
+            CreateProgress::Withdrawn
+                | CreateProgress::Settled {
+                    outcome: CreateSettlement::NotCreated,
+                    ..
+                }
+        )
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_dispatched(&self) -> bool {
+        matches!(
+            *self.progress.lock().unwrap(),
+            CreateProgress::Dispatched(_)
+        )
+    }
+    #[cfg(test)]
+    pub(super) fn is_settled(&self) -> bool {
+        matches!(
+            *self.progress.lock().unwrap(),
+            CreateProgress::Settled { .. }
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cancellation_reports(&self) -> Vec<crate::provider::CancelledCreateReport> {
+        match &*self.progress.lock().expect("create progress poisoned") {
+            CreateProgress::Dispatched(receiver)
+            | CreateProgress::Settled {
+                cancellation: receiver,
+                ..
+            } => receiver.drain(),
+            _ => Vec::new(),
         }
     }
 }
 
+pub(super) struct RecordAcknowledgement {
+    row: CreateRecordRow,
+    slot: Weak<CreateSlot>,
+}
+
+impl RecordAcknowledgement {
+    fn is_pending(&self) -> bool {
+        self.slot.upgrade().is_some_and(|slot| slot.pending_write())
+    }
+    fn settle(&self, result: Result<WrittenCreate, CheckpointWriteError>) {
+        if let Some(slot) = self.slot.upgrade() {
+            slot.acknowledge(result);
+        }
+    }
+}
 impl Drop for RecordAcknowledgement {
     fn drop(&mut self) {
         self.settle(Err(CheckpointWriteError::new(CheckpointNotWritten)));
@@ -294,24 +496,143 @@ impl Drop for RecordAcknowledgement {
 }
 
 pub(super) struct PendingRecordedCreate {
-    permit: crate::replacement::CreatePermit,
-    receiver: oneshot::Receiver<Result<WrittenCreate, CheckpointWriteError>>,
+    slot: Option<Arc<CreateSlot>>,
 }
-
 impl PendingRecordedCreate {
-    pub(super) fn prepared_write(&self) -> &super::PreparedWrite<crate::provider::CreateRequest> {
-        self.permit.prepared_write()
+    #[cfg(test)]
+    pub(super) fn slot(&self) -> &Arc<CreateSlot> {
+        self.slot.as_ref().unwrap()
     }
 
-    pub(super) async fn wait(self) -> Result<RecordedCreate, CheckpointWriteError> {
-        let written = self
-            .receiver
-            .await
-            .unwrap_or_else(|_| Err(CheckpointWriteError::new(CheckpointNotWritten)))?;
-        Ok(RecordedCreate {
-            permit: self.permit,
-            _written: written,
-        })
+    pub(super) fn delete_receipts(&self) -> Vec<super::input_discharge::DeleteDischargeReceipt> {
+        let progress = self
+            .slot
+            .as_ref()
+            .unwrap()
+            .progress
+            .lock()
+            .expect("create progress poisoned");
+        match &*progress {
+            CreateProgress::Recorded {
+                permit: Some(permit),
+                ..
+            } => permit.prepared_write().delete_receipts(),
+            _ => Vec::new(),
+        }
+    }
+
+    pub(super) async fn wait(mut self) -> Result<RecordedCreate, CheckpointWriteError> {
+        let slot = Arc::clone(self.slot.as_ref().expect("pending create owns its slot"));
+        loop {
+            let changed = slot.changed.notified();
+            let ready = {
+                let mut progress = slot.progress.lock().expect("create progress poisoned");
+                match &mut *progress {
+                    CreateProgress::Recorded { permit, written } => match written.take() {
+                        Some(Ok(written)) => Some(Ok((
+                            *permit.take().expect("one waiter owns the recorded permit"),
+                            written,
+                        ))),
+                        Some(Err(error)) => Some(Err(error)),
+                        None => None,
+                    },
+                    _ => Some(Err(CheckpointWriteError::new(CheckpointNotWritten))),
+                }
+            };
+            if let Some(ready) = ready {
+                drop(changed);
+                let (permit, written) = ready?;
+                self.slot = None;
+                return Ok(RecordedCreate {
+                    permit: Some(permit),
+                    slot: Some(slot),
+                    _written: written,
+                });
+            }
+            changed.await;
+        }
+    }
+}
+impl Drop for PendingRecordedCreate {
+    fn drop(&mut self) {
+        if let Some(slot) = &self.slot {
+            slot.withdraw();
+        }
+    }
+}
+
+/// The accumulator's single entry for an initial create, including publication ownership.
+pub(super) struct CreateEntry {
+    pub(super) slot: Arc<CreateSlot>,
+    acknowledgement: Weak<RecordAcknowledgement>,
+    unpublished: Option<Arc<RecordAcknowledgement>>,
+}
+impl CreateEntry {
+    pub(super) fn register(
+        permit: crate::replacement::CreatePermit,
+    ) -> (Self, PendingRecordedCreate) {
+        let record = UnknownCreateOutcome::from_prepared_create(permit.prepared_write());
+        let slot = Arc::new(CreateSlot {
+            record,
+            progress: Mutex::new(CreateProgress::Recorded {
+                permit: Some(Box::new(permit)),
+                written: None,
+            }),
+            changed: Notify::new(),
+        });
+        let acknowledgement = Arc::new(RecordAcknowledgement {
+            row: CreateRecordRow::from_record(&slot.record),
+            slot: Arc::downgrade(&slot),
+        });
+        let pending = PendingRecordedCreate {
+            slot: Some(Arc::clone(&slot)),
+        };
+        (
+            Self {
+                slot,
+                acknowledgement: Arc::downgrade(&acknowledgement),
+                unpublished: Some(acknowledgement),
+            },
+            pending,
+        )
+    }
+    pub(super) fn acknowledgement(&self) -> Option<Arc<RecordAcknowledgement>> {
+        self.acknowledgement
+            .upgrade()
+            .filter(|ack| ack.is_pending())
+    }
+    pub(super) fn published(&mut self) {
+        self.unpublished = None;
+    }
+}
+
+pub(super) enum AccumulatedApplied {
+    Settled(Box<super::Applied>),
+    Create(CreateEntry),
+}
+impl AccumulatedApplied {
+    pub(super) fn snapshot(&self) -> super::Applied {
+        match self {
+            Self::Settled(applied) => applied.as_ref().clone(),
+            Self::Create(entry) => super::Applied::CreateOutcomeUnknown(entry.slot.record.clone()),
+        }
+    }
+
+    /// Ordinary effect outcomes cannot erase a live or unanswered create record.
+    pub(super) fn retains_record(&self, next: &super::Applied) -> bool {
+        match self {
+            Self::Create(entry) => {
+                !entry.slot.has_replacement_outcome()
+                    || matches!(next, super::Applied::CreateOutcomeUnknown(_))
+            }
+            Self::Settled(applied) => matches!(
+                (applied.as_ref(), next),
+                (
+                    super::Applied::CreateOutcomeUnknown(_),
+                    super::Applied::CreateOutcomeUnknown(_)
+                )
+            ),
+        }
     }
 }
 
@@ -658,48 +979,6 @@ impl<S: Clone> ExecutionWriteback<S> {
     }
 }
 
-#[derive(Default)]
-pub(super) struct CreateAcknowledgements {
-    published: HashMap<ResourceId, Weak<RecordAcknowledgement>>,
-    unpublished: Vec<Arc<RecordAcknowledgement>>,
-}
-
-impl CreateAcknowledgements {
-    pub(super) fn register(
-        &mut self,
-        permit: crate::replacement::CreatePermit,
-    ) -> (UnknownCreateOutcome, PendingRecordedCreate) {
-        let record = UnknownCreateOutcome::from_prepared_create(permit.prepared_write());
-        let (sender, receiver) = oneshot::channel();
-        let acknowledgement = Arc::new(RecordAcknowledgement {
-            row: CreateRecordRow::from_record(&record),
-            sender: Mutex::new(Some(sender)),
-        });
-        self.published
-            .insert(record.id().clone(), Arc::downgrade(&acknowledgement));
-        self.unpublished.push(acknowledgement);
-        (record, PendingRecordedCreate { permit, receiver })
-    }
-    #[allow(clippy::iter_over_hash_type)] // Sorted immediately after collection.
-    pub(super) fn for_checkpoint(&self) -> Vec<Arc<RecordAcknowledgement>> {
-        let mut acknowledgements: Vec<_> = self
-            .published
-            .values()
-            .filter_map(Weak::upgrade)
-            .filter(|ack| ack.is_pending())
-            .collect();
-        acknowledgements.sort_by_key(|ack| ack.row.id.to_string());
-        acknowledgements
-    }
-    pub(super) fn published(&mut self) {
-        self.unpublished.clear();
-    }
-    pub(super) fn remove(&mut self, id: &ResourceId) {
-        self.published.remove(id);
-        self.unpublished.retain(|ack| &ack.row.id != id);
-    }
-}
-
 #[cfg(any(test, feature = "test-utils"))]
 pub(crate) fn checkpoint_for_test<S>(result: ExecutionResult<S>) -> ExecutionCheckpoint<S> {
     ExecutionCheckpoint::from_cumulative(result, Vec::new())
@@ -723,9 +1002,7 @@ pub(crate) async fn dispatch_fixture_create<P: crate::provider::HostProvider + ?
     let waiting = accumulator.record_create(permit);
     accumulator.publish_if_dirty(&ExecutionCheckpointSink::noop());
     let recorded = waiting.wait().await.expect("fixture record was written");
-    let (create, cancellation) = dispatch_create_for_writeback(provider, recorded);
-    let _cancellation = cancellation;
-    create.await
+    recorded.dispatch(provider).await
 }
 
 #[cfg(all(any(test, feature = "test-utils"), not(target_arch = "wasm32")))]
@@ -734,7 +1011,7 @@ pub(crate) fn dispatch_fixture_create_outcome<'a, P: HostProvider + ?Sized>(
     permit: crate::replacement::CreatePermit,
 ) -> (
     impl std::future::Future<Output = Result<HostCreateOutcome, HostCreateFailure>> + 'a,
-    crate::provider::CreateCallCancellationReceiver,
+    crate::test_utils::prepared_write::CreateCancellationFixture,
 ) {
     let (mut accumulator, _) =
         super::ExecutionAccumulator::<ModuleSource>::new(ExecutionResult::empty());
@@ -743,6 +1020,8 @@ pub(crate) fn dispatch_fixture_create_outcome<'a, P: HostProvider + ?Sized>(
     // The fixture sink acknowledges synchronously before the waiter is polled.
     let recorded = crate::test_utils::provider_text::block_on(waiting.wait())
         .expect("fixture record was written");
-    let (create, _request, cancellation) = dispatch_recorded_create(provider, recorded);
-    (create, cancellation)
+    let cancellation = crate::test_utils::prepared_write::CreateCancellationFixture::new(
+        Arc::clone(recorded.slot.as_ref().unwrap()),
+    );
+    (dispatch_recorded_create(provider, recorded), cancellation)
 }

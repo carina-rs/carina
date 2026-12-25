@@ -11,7 +11,7 @@ use std::time::Instant;
 use crate::effect::Effect;
 #[cfg(test)]
 use crate::effect::deps::UnresolvedResource;
-use crate::provider::{AppliedIdentifier, CancelledCreateReport, HostProvider, ProviderRouter};
+use crate::provider::{AppliedIdentifier, HostProvider, ProviderRouter};
 use crate::resource::{ResourceId, ResourceIdentity};
 use crate::shutdown::{CleanupInterrupted, LoopShutdownPhase, LoopStep, ShutdownToken};
 
@@ -1631,37 +1631,8 @@ pub(super) async fn execute_effects_sequential<
     if abandonment.interrupted_count > 0 {
         accumulated.mutate(|result| result.interrupted_count += abandonment.interrupted_count);
     }
-    for idx in abandonment.not_sent {
-        if matches!(&effects[idx], Effect::Create(_)) {
-            accumulated.remove_unknown_create(effects[idx].resource_id());
-        }
-    }
-    // A record can also be waiting in the prepared queue when shutdown wins
-    // between preparation and insertion into the in-flight set.
-    #[allow(clippy::iter_over_hash_type)] // Sorted immediately after collection.
-    let mut unsent_prepared: Vec<_> = prepared_requests
-        .iter()
-        .filter_map(|(&idx, request)| {
-            matches!(request, PreparedBasicRequest::CreateRecording { .. }).then_some(idx)
-        })
-        .collect();
-    unsent_prepared.sort_unstable();
-    for idx in unsent_prepared {
-        accumulated.remove_unknown_create(effects[idx].resource_id());
-    }
-    for (idx, report) in abandonment.create_reports {
-        match report {
-            CancelledCreateReport::NotCreated => {
-                accumulated.remove_unknown_create(effects[idx].resource_id());
-            }
-            CancelledCreateReport::OutcomeUnknown(unknown) => {
-                accumulated.insert_unpublished(
-                    unknown.id().clone(),
-                    Applied::CreateOutcomeUnknown(unknown),
-                );
-            }
-        }
-    }
+    // Dropping every remaining handle withdraws only recorded, unsent creates.
+    drop(prepared_requests);
     accumulated.publish_if_dirty(&input.checkpoint_sink);
     let refresh_cancelled = match cleanup_loop.step() {
         LoopStep::Abandon => true,

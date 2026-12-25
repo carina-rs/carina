@@ -3386,6 +3386,7 @@ impl FreshPendingCreate {
             )),
             started_at: self.started_at.clone(),
             dependency_bindings: Default::default(),
+            loaded_row: None,
         }
     }
 
@@ -3522,6 +3523,11 @@ impl PendingCreate {
             )),
             started_at: self.started_at.clone(),
             dependency_bindings: Default::default(),
+            loaded_row: Some(Arc::new(crate::state_document::LoadedCreateRow::for_test(
+                crate::state_document::StateRowId::for_test(
+                    crate::resource::ResolvedResourceId::new(self.id.clone()),
+                ),
+            ))),
         }
     }
 
@@ -4100,14 +4106,97 @@ pub enum InFlightPersistence<'a, W = PreparedCreateWriteback> {
 /// use carina_core::provider::StateRowInFlightCreate;
 /// let _: StateRowInFlightCreate = serde_json::from_str("{}").unwrap();
 /// ```
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct InFlightCreate<W = PreparedCreateWriteback> {
     prefixes: BTreeMap<String, String>,
     id: ResourceId,
     pending: PendingRecord<W>,
     started_at: Timestamp,
+    // Host-only decode evidence; deliberately absent from the wire encoding.
+    loaded_row: Option<Arc<crate::state_document::LoadedCreateRow>>,
     // Host-owned destroy metadata; the containing state row persists it.
     pub(crate) dependency_bindings: Box<crate::resource::StateDestroyDependencies>,
+}
+
+impl<W: PartialEq> PartialEq for InFlightCreate<W> {
+    fn eq(&self, other: &Self) -> bool {
+        self.prefixes == other.prefixes
+            && self.id == other.id
+            && self.pending == other.pending
+            && self.started_at == other.started_at
+            && self.dependency_bindings == other.dependency_bindings
+    }
+}
+
+/// A continuation authorized by a row decoded from a complete state document.
+/// Its host-only row witness survives checked moves but is never serialized.
+#[derive(Debug, Clone)]
+pub struct ResumableCreate {
+    row: crate::state_document::StateRowId,
+    pending: InFlightCreate,
+}
+impl ResumableCreate {
+    pub fn from_loaded(
+        row: &crate::state_document::StateRowId,
+        current: &crate::state_document::CurrentInstance,
+    ) -> Option<Self> {
+        let crate::state_document::CurrentInstance::CreateInFlight { pending } = current else {
+            return None;
+        };
+        if pending
+            .loaded_row
+            .as_ref()
+            .is_none_or(|loaded| loaded.row() != row)
+        {
+            return None;
+        }
+        let id = row.id().as_inner();
+        if id.provider != pending.id.provider
+            || id.resource_type != pending.id.resource_type
+            || id.provider_instance != pending.id.provider_instance
+            || crate::utils::canonicalize_map_key_address(id.identity_str()?)
+                != crate::utils::canonicalize_map_key_address(pending.id.identity_str()?)
+        {
+            return None;
+        }
+        Some(Self {
+            row: row.clone(),
+            pending: pending.clone(),
+        })
+    }
+    pub fn row(&self) -> &crate::state_document::StateRowId {
+        &self.row
+    }
+    pub(crate) fn into_pending(self) -> InFlightCreate {
+        self.pending
+    }
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn for_test(mut pending: InFlightCreate) -> Self {
+        let row = crate::state_document::StateRowId::for_test(
+            crate::resource::ResolvedResourceId::new(pending.id.clone()),
+        );
+        pending.attach_loaded_row(crate::state_document::LoadedCreateRow::for_test(
+            row.clone(),
+        ));
+        Self { row, pending }
+    }
+}
+impl std::ops::Deref for ResumableCreate {
+    type Target = InFlightCreate;
+    fn deref(&self) -> &Self::Target {
+        &self.pending
+    }
+}
+impl InFlightCreate {
+    pub(crate) fn resumable(&self) -> Option<ResumableCreate> {
+        self.loaded_row.as_ref().map(|loaded| ResumableCreate {
+            row: loaded.row().clone(),
+            pending: self.clone(),
+        })
+    }
+    pub(crate) fn attach_loaded_row(&mut self, loaded: crate::state_document::LoadedCreateRow) {
+        self.loaded_row = Some(Arc::new(loaded));
+    }
 }
 
 impl<W: crate::resource::DifferEq> crate::resource::DifferEq for InFlightCreate<W> {
@@ -4118,6 +4207,7 @@ impl<W: crate::resource::DifferEq> crate::resource::DifferEq for InFlightCreate<
             pending: left_pending,
             started_at: left_started_at,
             dependency_bindings: left_dependency_bindings,
+            loaded_row: _,
         } = self;
         let Self {
             prefixes: right_prefixes,
@@ -4125,6 +4215,7 @@ impl<W: crate::resource::DifferEq> crate::resource::DifferEq for InFlightCreate<
             pending: right_pending,
             started_at: right_started_at,
             dependency_bindings: right_dependency_bindings,
+            loaded_row: _,
         } = other;
         left_id == right_id
             && left_prefixes == right_prefixes
@@ -4236,6 +4327,7 @@ impl<'de> Deserialize<'de> for StateRowInFlightCreate {
             )),
             started_at,
             dependency_bindings: Default::default(),
+            loaded_row: None,
         }))
     }
 }
@@ -4250,6 +4342,7 @@ impl InFlightCreate<ProviderCreateRecord> {
             pending: PendingRecord::Fresh(pending.into()),
             started_at,
             dependency_bindings: Default::default(),
+            loaded_row: None,
         }
     }
 
@@ -4286,6 +4379,7 @@ impl<W> InFlightCreate<W> {
             pending,
             started_at: self.started_at,
             dependency_bindings: self.dependency_bindings,
+            loaded_row: self.loaded_row,
         }
     }
 
@@ -4379,6 +4473,7 @@ impl<W> InFlightCreate<W> {
                 pending: PendingRecord::Persisted(envelope),
                 started_at: self.started_at,
                 dependency_bindings: self.dependency_bindings,
+                loaded_row: self.loaded_row,
             })),
         }
     }
@@ -4413,6 +4508,7 @@ impl<W> InFlightCreate<W> {
             pending,
             started_at: self.started_at,
             dependency_bindings: self.dependency_bindings,
+            loaded_row: self.loaded_row,
         }
     }
 
@@ -4453,6 +4549,7 @@ impl<W> InFlightCreate<W> {
             pending,
             started_at: self.started_at,
             dependency_bindings: self.dependency_bindings,
+            loaded_row: self.loaded_row,
         }
     }
 
@@ -5519,19 +5616,19 @@ pub struct CreateAttempt {
 }
 
 impl CreateAttempt {
-    pub(crate) fn from_recorded(
-        recorded: crate::executor::RecordedCreate,
+    pub(crate) fn from_dispatched(
+        dispatched: crate::executor::checkpoint::DispatchedCreate,
         cancellation: CreateCallCancellationReporter,
     ) -> (crate::replacement::CreatePermit, Self) {
-        let write = recorded.prepared_write();
+        let write = dispatched.prepared_write();
         let attempt = Self {
             prefixes: write.request().resource().prefixes.clone(),
             id: write.request().resource().id.clone(),
-            started_at: Timestamp::now(),
+            started_at: dispatched.started_at().clone(),
             issued_names: write.create_writeback().issued_names().clone(),
             cancellation,
         };
-        (recorded.into_permit(), attempt)
+        (dispatched.into_permit(), attempt)
     }
 
     #[cfg(test)]
@@ -5764,6 +5861,14 @@ pub struct ResumeRoutingMismatch {
 ///     repend
 /// }
 /// ```
+/// A bare continuation cannot grant resend authority.
+///
+/// ```compile_fail,E0308
+/// use carina_core::{provider::{InFlightCreate, ResumeCreateRequest}, replacement::CreatePermit};
+/// fn bare(pending: InFlightCreate, permit: CreatePermit) {
+///     let _ = ResumeCreateRequest::new(pending, permit);
+/// }
+/// ```
 #[derive(Debug)]
 pub struct ResumeCreateRequest {
     pending: InFlightCreate<ProviderCreateRecord>,
@@ -5788,6 +5893,14 @@ enum ResumeAuthorization {
 ///     poll.resend();
 /// }
 /// ```
+/// A bare continuation cannot grant polling authority.
+///
+/// ```compile_fail,E0308
+/// use carina_core::{executor::PreparedWrite, provider::{CreateRequest, InFlightCreate, PollCreateRequest}};
+/// fn bare(pending: InFlightCreate, write: PreparedWrite<CreateRequest>) {
+///     let _ = PollCreateRequest::new(pending, write);
+/// }
+/// ```
 #[derive(Debug)]
 pub struct PollCreateRequest {
     resumed: ResumedCreate,
@@ -5796,10 +5909,11 @@ pub struct PollCreateRequest {
 }
 
 impl PollCreateRequest {
-    pub(crate) fn new(
-        pending: InFlightCreate,
+    pub fn new(
+        pending: ResumableCreate,
         write: crate::executor::PreparedWrite<CreateRequest>,
     ) -> Result<Self, HostError> {
+        let pending = pending.into_pending();
         if pending.id() != &write.request().resource().id {
             return Err(
                 HostError::internal("poll request belongs to another resource")
@@ -6098,9 +6212,10 @@ impl ResumeCreateRequest {
     /// }
     /// ```
     pub fn new(
-        pending: InFlightCreate,
+        pending: ResumableCreate,
         permit: crate::replacement::CreatePermit,
     ) -> Result<Self, ResumeRoutingMismatch> {
+        let pending = pending.into_pending();
         let request = permit.request().clone();
         let desired = request.resource().id.clone();
         if pending.id != desired {
@@ -6125,7 +6240,7 @@ impl ResumeCreateRequest {
         request: CreateRequest,
     ) -> Result<Self, ResumeRoutingMismatch> {
         let permit = crate::replacement::create_permit_for_test(request);
-        Self::new(pending, permit)
+        Self::new(ResumableCreate::for_test(pending), permit)
     }
 
     pub fn id(&self) -> &ResourceId {

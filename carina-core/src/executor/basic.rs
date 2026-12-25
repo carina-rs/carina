@@ -834,7 +834,6 @@ pub(super) fn process_basic_result<S: Clone>(
             progress,
             reason,
         } => {
-            exec.accumulator.remove_unknown_create(effect.resource_id());
             let completion = match reason {
                 CreateNotSentReason::Interrupted => {
                     observer.on_event(&ExecutionEvent::EffectSkipped {
@@ -899,10 +898,6 @@ pub(super) fn process_basic_result<S: Clone>(
             BasicEffectCompletion::Succeeded
         }
         BasicEffectResult::Failure { failure, refresh } => {
-            if matches!(started.effect(), Effect::Create(_)) {
-                exec.accumulator
-                    .remove_unknown_create(started.effect().resource_id());
-            }
             started.failed(exec.accumulator, failure, duration);
             failed_indices.insert(idx);
             if let Some((id, identifier)) = &refresh {
@@ -1073,7 +1068,7 @@ impl PreparedBasicRequest {
     pub(super) fn delete_receipts(&self) -> Vec<super::input_discharge::DeleteDischargeReceipt> {
         match self {
             Self::Create(write) | Self::Resume(write) => write.delete_receipts(),
-            Self::CreateRecording { waiting } => waiting.prepared_write().delete_receipts(),
+            Self::CreateRecording { waiting } => waiting.delete_receipts(),
             Self::RecordedCreate(recorded) => recorded.prepared_write().delete_receipts(),
             Self::Update(write) => write.delete_receipts(),
             Self::Delete(_) => Vec::new(),
@@ -1297,7 +1292,7 @@ pub(super) async fn execute_basic_effect<'observer, S: Clone>(
         }
         prepared => prepared,
     };
-    let mut started_effect = in_flight_start.emit_started(observer, effect, progress);
+    let started_effect = in_flight_start.emit_started(observer, effect, progress);
 
     let prepared = match prepared {
         Ok(prepared) => prepared,
@@ -1321,9 +1316,7 @@ pub(super) async fn execute_basic_effect<'observer, S: Clone>(
             let PreparedBasicRequest::RecordedCreate(recorded) = prepared else {
                 unreachable!("acknowledged create variant")
             };
-            let (create, cancellation) = super::dispatch_create_for_writeback(provider, recorded);
-            started_effect.track_create_cancellation(cancellation);
-            match create.await {
+            match recorded.dispatch(provider).await {
                 Ok(super::CreateWriteback {
                     state,
                     request,
@@ -1684,8 +1677,8 @@ mod process_basic_result_tests {
             result.partial_diagnostics,
             vec![(id.clone(), diagnostic.clone())]
         );
-        let applied = accumulator
-            .applied_states()
+        let applied_states = accumulator.applied_states();
+        let applied = applied_states
             .get(&id)
             .expect("partial state must be recorded");
         let applied = match applied {

@@ -576,8 +576,11 @@ pub(crate) fn fixture_repend_in_flight_create<'a>(
         .map(|(key, value)| (key.clone(), value.clone()))
         .collect();
     let permit = prepare_fixture_create(resource);
-    let request = carina_core::provider::ResumeCreateRequest::new(pending, permit)
-        .expect("resume fixture route agrees with its checked request");
+    let request = carina_core::provider::ResumeCreateRequest::new(
+        carina_core::provider::ResumableCreate::for_test(pending),
+        permit,
+    )
+    .expect("resume fixture route agrees with its checked request");
     let provider = FixtureCreateProvider {
         result: std::sync::Mutex::new(Some(FixtureCreateResult::Pending {
             token: carina_core::provider::PendingToken::new(token),

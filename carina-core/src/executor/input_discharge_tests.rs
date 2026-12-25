@@ -2357,7 +2357,11 @@ async fn prefix_request_retry_and_resume_reuse_value() {
         );
     }
     let pending = persisted_unissued_create_for_executor(permit.target());
-    let continuation = crate::provider::ResumeCreateRequest::new(pending, permit).unwrap();
+    let continuation = crate::provider::ResumeCreateRequest::new(
+        crate::provider::ResumableCreate::for_test(pending),
+        permit,
+    )
+    .unwrap();
     let (mut resume, request) = continuation.into_parts();
     // A held continuation retains its exact PreparedWrite through repending.
     for _ in 0..3 {

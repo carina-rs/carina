@@ -18,6 +18,85 @@ struct Scenario {
     provider_block: String,
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn sigkill_during_resend_keeps_loaded_in_flight_row_and_plans_only_resume() {
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::{Child, Stdio};
+
+    struct ReapChild(Child);
+    impl Drop for ReapChild {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let scenario = Scenario::new(r#"let pending = mock.test.resource { name = "resend-pending" }"#);
+    scenario.init();
+    assert_failed(
+        "leave unissued create in state",
+        &scenario.apply_with_modes("pending", "resumed"),
+    );
+    let before = scenario.state_json();
+    let original = only_current(&before).clone();
+    assert_eq!(original["kind"], "create_in_flight");
+    assert!(original["envelope"]["identifier"].is_null());
+
+    let ready = scenario.project.join("resend.ready");
+    let release = scenario.project.join("resend.release");
+    let stderr = scenario.project.join("resend.stderr");
+    let mut child = ReapChild(
+        scenario
+            .carina(&["apply", ".", "--auto-approve", "--lock=false"])
+            .env("CARINA_MOCK_CREATE_MODE", "success")
+            .env("CARINA_MOCK_RESUME_MODE", "resend")
+            .env("CARINA_MOCK_CREATE_DELAY_MS", "60000")
+            .env("CARINA_MOCK_CREATE_DELAY_MS_FOR", "test.resource.pending")
+            .env("CARINA_MOCK_CREATE_READY_PATH", &ready)
+            .env("CARINA_MOCK_CREATE_RELEASE_PATH", &release)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::from(fs::File::create(&stderr).unwrap()))
+            .spawn()
+            .expect("spawn resend apply"),
+    );
+    while !ready.is_file() {
+        assert!(
+            child.0.try_wait().unwrap().is_none(),
+            "resend exited before provider readiness: {}",
+            fs::read_to_string(&stderr).unwrap()
+        );
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        only_current(&scenario.state_json()),
+        &original,
+        "resend must retain its loaded row before the provider answers"
+    );
+    child.0.kill().expect("SIGKILL resend apply");
+    assert_eq!(child.0.wait().unwrap().signal(), Some(libc::SIGKILL));
+    assert_eq!(
+        only_current(&scenario.state_json()),
+        &original,
+        "SIGKILL during resend must preserve its in-flight token and timestamp"
+    );
+
+    for (refresh, file) in [
+        (true, "after-resend-live.plan"),
+        (false, "after-resend-cached.plan"),
+    ] {
+        let (output, plan, _) = scenario.save_plan(refresh, file);
+        assert_success("plan after killed resend", &output);
+        assert_resume_only(&plan);
+        let rendered = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            rendered.contains("resume create") && rendered.contains("(in flight since "),
+            "{rendered}"
+        );
+    }
+}
+
 impl Scenario {
     fn new(resource: &str) -> Self {
         Self::new_with_provider(resource, "provider mock {}".to_string())

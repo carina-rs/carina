@@ -71,6 +71,21 @@ impl StateRowId {
     }
 }
 
+/// Private construction ties continuation provenance to complete-document decoding.
+#[derive(Debug, Clone)]
+pub(crate) struct LoadedCreateRow {
+    row: StateRowId,
+}
+impl LoadedCreateRow {
+    pub(crate) fn row(&self) -> &StateRowId {
+        &self.row
+    }
+    #[cfg(any(test, feature = "test-utils"))]
+    pub(crate) fn for_test(row: StateRowId) -> Self {
+        Self { row }
+    }
+}
+
 /// Immutable row evidence minted only by the complete state-document decoder.
 /// This collection is never serialized.
 ///
@@ -948,7 +963,7 @@ pub(crate) fn decode_state_document(
     deserializer
         .end()
         .map_err(StateDocumentDecodeError::json_at_root)?;
-    let resources = unchecked
+    let mut resources = unchecked
         .resources
         .into_iter()
         .enumerate()
@@ -1039,6 +1054,11 @@ pub(crate) fn decode_state_document(
             })
         })
         .collect::<Result<Vec<_>, StateDocumentDecodeError>>()?;
+    for (resource, row) in resources.iter_mut().zip(&loaded_rows) {
+        if let CurrentInstance::CreateInFlight { pending } = &mut resource.current {
+            pending.attach_loaded_row(LoadedCreateRow { row: row.clone() });
+        }
+    }
     Ok(DecodedStateDocument {
         wire_order: std::sync::Arc::new(wire_order),
         serial: unchecked.serial,

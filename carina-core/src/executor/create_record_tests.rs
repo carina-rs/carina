@@ -6,6 +6,297 @@ use std::future::Future;
 use std::pin::Pin;
 use tokio::sync::{Semaphore, mpsc};
 
+#[derive(Clone, Copy)]
+enum SlotProviderOutcome {
+    Hold,
+    NotCreatedOnDrop,
+    UnknownOnDrop,
+    Failure,
+}
+
+#[test]
+fn resume_authority_requires_a_complete_decoded_in_flight_row() {
+    use crate::provider::{ResumableCreate, StateRowInFlightCreate};
+    use crate::state_document::{CurrentInstance, StateRowId};
+    let id = ResourceId::with_provider_identity("mock", "test", "resumable", None);
+    let pending = persisted_unissued_create_for_executor(&id);
+    let row = serde_json::json!({
+        "provider": "mock", "resource_type": "test", "identity": "resumable",
+        "current": serde_json::to_value(CurrentInstance::CreateInFlight { pending }).unwrap()
+    });
+    let bare = serde_json::from_value::<StateRowInFlightCreate>(row.clone())
+        .unwrap()
+        .into_inner();
+    assert!(
+        bare.resumable().is_none(),
+        "a bare continuation cannot be scheduled"
+    );
+    let token = StateRowId::for_test(ResolvedResourceId::new(id.clone()));
+    assert!(
+        ResumableCreate::from_loaded(&token, &CurrentInstance::CreateInFlight { pending: bare })
+            .is_none(),
+        "a row token alone cannot relabel a bare pending value as a loaded continuation"
+    );
+    let document = serde_json::json!({
+        "version": crate::state_document::CURRENT_STATE_VERSION,
+        "exports_version": crate::state_document::CURRENT_EXPORTS_VERSION,
+        "serial": 1, "lineage": "resume-fixture", "carina_version": "test",
+        "resources": [row]
+    });
+    let loaded =
+        crate::state_document::decode_state_document(&serde_json::to_vec(&document).unwrap())
+            .unwrap();
+    let token = loaded.loaded_rows().get(&id).unwrap();
+    let current = loaded.resources()[0].current();
+    assert!(ResumableCreate::from_loaded(token, current).is_some());
+    let CurrentInstance::CreateInFlight { pending } = current else {
+        panic!("fixture must load an in-flight create");
+    };
+    assert!(pending.resumable().is_some());
+    assert_eq!(
+        serde_json::to_value(current).unwrap(),
+        document["resources"][0]["current"]
+    );
+}
+
+struct SlotObservingProvider {
+    slot: Arc<super::super::checkpoint::CreateSlot>,
+    outcome: SlotProviderOutcome,
+}
+
+impl Provider for SlotObservingProvider {
+    fn name(&self) -> &str {
+        "slot-observer"
+    }
+    fn read(
+        &self,
+        _id: &ResourceId,
+        _identifier: &AppliedIdentifier,
+        _request: ReadRequest,
+    ) -> BoxFuture<'_, ProviderResult<ReadOutcome>> {
+        Box::pin(async { panic!("slot fixture does not read") })
+    }
+    fn read_data_source(
+        &self,
+        _resource: &ProviderReadyDataSource,
+    ) -> BoxFuture<'_, ProviderResult<crate::resource::State>> {
+        Box::pin(async { panic!("slot fixture has no data sources") })
+    }
+    fn create(
+        &self,
+        _id: &ResourceId,
+        _request: CreateRequest,
+        attempt: crate::provider::CreateAttempt,
+    ) -> BoxFuture<'_, Result<crate::provider::CreateOutcome, crate::provider::CreateFailure>> {
+        assert!(
+            self.slot.is_dispatched(),
+            "dispatch must update the slot before entering the provider"
+        );
+        Box::pin(async move {
+            match self.outcome {
+                SlotProviderOutcome::Failure => {
+                    Err(attempt
+                        .not_created(ProviderError::api_error("slot fixture rejected create")))
+                }
+                SlotProviderOutcome::Hold => {
+                    let result = std::future::pending().await;
+                    drop(attempt);
+                    result
+                }
+                SlotProviderOutcome::NotCreatedOnDrop | SlotProviderOutcome::UnknownOnDrop => {
+                    let call = attempt.start_guest_call();
+                    if matches!(self.outcome, SlotProviderOutcome::UnknownOnDrop) {
+                        call.egress_recorder().begin_request().dispatched();
+                    }
+                    let result = std::future::pending().await;
+                    drop(call);
+                    result
+                }
+            }
+        })
+    }
+    fn resume_create(
+        &self,
+        _request: crate::provider::ResumeCreateRequest,
+    ) -> BoxFuture<'_, Result<crate::provider::ResumeOutcome, crate::provider::ResumeFailure>> {
+        Box::pin(async { panic!("slot fixture does not resume creates") })
+    }
+    fn update(
+        &self,
+        _id: &ResourceId,
+        _identifier: &AppliedIdentifier,
+        _request: UpdateRequest,
+        _attempt: crate::provider::UpdateAttempt,
+    ) -> BoxFuture<'_, ProviderResult<crate::provider::UpdateOutcome>> {
+        Box::pin(async { panic!("slot fixture does not update") })
+    }
+    fn delete(
+        &self,
+        _attempt: crate::provider::DeleteAttempt,
+    ) -> BoxFuture<'_, ProviderResult<()>> {
+        Box::pin(async { panic!("slot fixture does not delete") })
+    }
+}
+
+async fn abandon_slot_fixture(outcome: SlotProviderOutcome, keep_record: bool) {
+    let (mut accumulator, _) = ExecutionAccumulator::<ModuleSource>::new(ExecutionResult::empty());
+    let pending = accumulator.record_create(crate::test_utils::prepared_write::create_permit(
+        &make_resource("slot", &[]),
+    ));
+    let slot = Arc::clone(pending.slot());
+    let original = slot.record().clone();
+    accumulator.publish_if_dirty(&ExecutionCheckpointSink::noop());
+    let recorded = pending.wait().await.unwrap();
+    let provider = SlotObservingProvider {
+        slot: Arc::clone(&slot),
+        outcome,
+    };
+    let boundary = crate::provider::ProviderBoundary::fixture(&provider);
+    let mut create = Box::pin(recorded.dispatch(&boundary));
+    assert!(futures::poll!(create.as_mut()).is_pending());
+    assert!(slot.is_dispatched());
+    accumulator.insert_unpublished(original.id().clone(), Applied::CreateEnded);
+    assert!(
+        matches!(accumulator.applied_states().get(original.id()), Some(Applied::CreateOutcomeUnknown(record)) if record == &original)
+    );
+    accumulator.publish_if_dirty(&ExecutionCheckpointSink::noop());
+    drop(create);
+    accumulator.publish_if_dirty(&ExecutionCheckpointSink::noop());
+    assert_eq!(
+        accumulator.applied_states().contains_key(original.id()),
+        keep_record
+    );
+    let result = accumulator.finish(&ExecutionCheckpointSink::noop());
+    if keep_record {
+        assert_eq!(unknown(&result, original.id()), &original);
+    } else {
+        assert!(!result.applied_states.contains_key(original.id()));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn dispatch_marks_slot_before_provider_entry_and_abandonment_keeps_unanswered_create() {
+    abandon_slot_fixture(SlotProviderOutcome::Hold, true).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn not_created_cancellation_settles_slot_and_removes_record() {
+    abandon_slot_fixture(SlotProviderOutcome::NotCreatedOnDrop, false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn outcome_unknown_cancellation_keeps_original_slot_record() {
+    abandon_slot_fixture(SlotProviderOutcome::UnknownOnDrop, true).await;
+}
+
+#[test]
+fn publishing_after_handle_drop_removes_only_its_own_create_record() {
+    let (sink, mut receiver) = checkpoint_channel();
+    let (mut accumulator, _) = ExecutionAccumulator::<ModuleSource>::new(ExecutionResult::empty());
+    let first = accumulator.record_create(crate::test_utils::prepared_write::create_permit(
+        &make_resource("first", &[]),
+    ));
+    let first_id = first.slot().record().id().clone();
+    let second = accumulator.record_create(crate::test_utils::prepared_write::create_permit(
+        &make_resource("second", &[]),
+    ));
+    let second_id = second.slot().record().id().clone();
+    accumulator.publish_if_dirty(&sink);
+    let initial = receiver
+        .try_recv()
+        .expect("both create records were published");
+    assert!(initial.applied_states.contains_key(&first_id));
+    assert!(initial.applied_states.contains_key(&second_id));
+    drop(first);
+    accumulator.publish_if_dirty(&sink);
+    let withdrawn = receiver
+        .try_recv()
+        .expect("withdrawal must dirty and publish the checkpoint");
+    assert!(!withdrawn.applied_states.contains_key(&first_id));
+    assert!(withdrawn.applied_states.contains_key(&second_id));
+    assert!(!accumulator.applied_states().contains_key(&first_id));
+    assert!(accumulator.applied_states().contains_key(&second_id));
+    drop(second);
+    let result = accumulator.finish(&sink);
+    assert!(result.applied_states.is_empty());
+    assert!(
+        receiver
+            .try_recv()
+            .expect("finish must publish the final withdrawal")
+            .applied_states
+            .is_empty()
+    );
+}
+
+#[test]
+fn dropping_record_waiter_withdraws_record_without_sending() {
+    let (mut accumulator, _) = ExecutionAccumulator::<ModuleSource>::new(ExecutionResult::empty());
+    let pending = accumulator.record_create(crate::test_utils::prepared_write::create_permit(
+        &make_resource("withdrawn", &[]),
+    ));
+    accumulator.publish_if_dirty(&ExecutionCheckpointSink::noop());
+    drop(pending);
+    let result = accumulator.finish(&ExecutionCheckpointSink::noop());
+    assert!(result.applied_states.is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn finish_reconciles_a_recorded_create_dropped_before_dispatch() {
+    let (mut accumulator, _) = ExecutionAccumulator::<ModuleSource>::new(ExecutionResult::empty());
+    let pending = accumulator.record_create(crate::test_utils::prepared_write::create_permit(
+        &make_resource("recorded-withdrawal", &[]),
+    ));
+    accumulator.publish_if_dirty(&ExecutionCheckpointSink::noop());
+    let recorded = pending.wait().await.unwrap();
+    drop(recorded);
+    let result = accumulator.finish(&ExecutionCheckpointSink::noop());
+    assert!(result.applied_states.is_empty());
+}
+
+#[test]
+fn unrelated_applied_outcome_cannot_remove_an_unsettled_create_record() {
+    let (mut accumulator, _) = ExecutionAccumulator::<ModuleSource>::new(ExecutionResult::empty());
+    let pending = accumulator.record_create(crate::test_utils::prepared_write::create_permit(
+        &make_resource("unsettled", &[]),
+    ));
+    let original = pending.slot().record().clone();
+    accumulator.insert_unpublished(original.id().clone(), Applied::CreateEnded);
+    let states = accumulator.applied_states();
+    assert!(
+        matches!(states.get(original.id()), Some(Applied::CreateOutcomeUnknown(record)) if record == &original)
+    );
+    drop(pending);
+    let result = accumulator.finish(&ExecutionCheckpointSink::noop());
+    assert!(result.applied_states.is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn provider_failure_settles_slot_before_basic_result_processing() {
+    let (mut accumulator, _) = ExecutionAccumulator::<ModuleSource>::new(ExecutionResult::empty());
+    let pending = accumulator.record_create(crate::test_utils::prepared_write::create_permit(
+        &make_resource("failure", &[]),
+    ));
+    let slot = Arc::clone(pending.slot());
+    accumulator.publish_if_dirty(&ExecutionCheckpointSink::noop());
+    let provider = SlotObservingProvider {
+        slot: Arc::clone(&slot),
+        outcome: SlotProviderOutcome::Failure,
+    };
+    let boundary = crate::provider::ProviderBoundary::fixture(&provider);
+    assert!(
+        pending
+            .wait()
+            .await
+            .unwrap()
+            .dispatch(&boundary)
+            .await
+            .is_err()
+    );
+    assert!(slot.is_settled());
+    accumulator.publish_if_dirty(&ExecutionCheckpointSink::noop());
+    assert!(accumulator.applied_states().is_empty());
+}
+
 fn input<'a>(
     plan: &'a crate::input_rules::InputCheckedPlan,
     schemas: &'a SchemaRegistry,
@@ -196,7 +487,7 @@ async fn create_record_write_failure_fails_all_waiters_without_dispatch() {
 #[tokio::test(start_paused = true)]
 async fn create_record_commit_acknowledges_only_after_immutable_document_write() {
     let (sink, mut receiver) = checkpoint_channel();
-    let (mut accumulator, _) = ExecutionAccumulator::new(ExecutionResult::empty());
+    let (mut accumulator, _) = ExecutionAccumulator::<ModuleSource>::new(ExecutionResult::empty());
     let permit = crate::test_utils::prepared_write::create_permit(&make_resource("waiting", &[]));
     let id = permit.target().clone();
     let waiting = accumulator.record_create(permit);
@@ -230,7 +521,7 @@ async fn create_record_commit_acknowledges_only_after_immutable_document_write()
     let recorded = waiting
         .await
         .expect("the completed write acknowledges the record");
-    assert_eq!(recorded.into_permit().target(), &id);
+    assert_eq!(recorded.target(), &id);
 }
 
 async fn interrupt_record_wait(cleanup_priority: bool) -> (ResourceId, Vec<String>) {
@@ -826,7 +1117,7 @@ async fn applied_row_cannot_acknowledge_a_create_record() {
 #[tokio::test(start_paused = true)]
 async fn superseded_checkpoint_waiters_are_acknowledged_by_the_newer_write() {
     let (sink, mut receiver) = checkpoint_channel();
-    let (mut accumulator, _) = ExecutionAccumulator::new(ExecutionResult::empty());
+    let (mut accumulator, _) = ExecutionAccumulator::<ModuleSource>::new(ExecutionResult::empty());
     let first = crate::test_utils::prepared_write::create_permit(&make_resource("one", &[]));
     let first_id = first.target().clone();
     let first_wait = accumulator.record_create(first);
@@ -841,20 +1132,14 @@ async fn superseded_checkpoint_waiters_are_acknowledged_by_the_newer_write() {
     unknown(newer.result(), &first_id);
     unknown(newer.result(), &second_id);
     crate::test_utils::acknowledge_checkpoint(&newer).unwrap();
-    assert_eq!(
-        first_wait.wait().await.unwrap().into_permit().target(),
-        &first_id
-    );
-    assert_eq!(
-        second_wait.wait().await.unwrap().into_permit().target(),
-        &second_id
-    );
+    assert_eq!(first_wait.wait().await.unwrap().target(), &first_id);
+    assert_eq!(second_wait.wait().await.unwrap().target(), &second_id);
 }
 
 #[tokio::test(start_paused = true)]
 async fn dropping_unwritten_checkpoints_rejects_every_record_waiter() {
     let (sink, mut receiver) = checkpoint_channel();
-    let (mut accumulator, _) = ExecutionAccumulator::new(ExecutionResult::empty());
+    let (mut accumulator, _) = ExecutionAccumulator::<ModuleSource>::new(ExecutionResult::empty());
     let one = crate::test_utils::prepared_write::create_permit(&make_resource("one", &[]));
     let two = crate::test_utils::prepared_write::create_permit(&make_resource("two", &[]));
     let first = accumulator.record_create(one);

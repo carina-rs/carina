@@ -21,10 +21,7 @@ use tokio::time::Instant;
 use crate::effect::Effect;
 use crate::executor::scheduler::FailureView;
 use crate::executor::{ExecutionEvent, ExecutionObserver, ProgressInfo};
-use crate::provider::{
-    AppliedIdentifier, CancelledCreateReport, CreateCallCancellationReceiver, HostError,
-    HostPartialReadDiagnostic, HostProvider,
-};
+use crate::provider::{AppliedIdentifier, HostError, HostPartialReadDiagnostic, HostProvider};
 #[cfg(test)]
 use crate::provider::{ReadOutcome, fixture_read_outcome_for_identifier};
 use crate::resource::{Current, ResolvedResourceId, ResourceId, SnapshotState as State};
@@ -323,9 +320,6 @@ struct InterruptedEffect<S> {
 struct InterruptedRegistry<S> {
     abandoning: bool,
     effects: Vec<InterruptedEffect<S>>,
-    create_cancellations: HashMap<usize, CreateCallCancellationReceiver>,
-    create_dispatched: std::collections::HashSet<usize>,
-    create_reports: Vec<(usize, CancelledCreateReport)>,
     fail_safe_count: usize,
 }
 
@@ -334,31 +328,7 @@ impl<S> Default for InterruptedRegistry<S> {
         Self {
             abandoning: false,
             effects: Vec::new(),
-            create_cancellations: HashMap::new(),
-            create_dispatched: std::collections::HashSet::new(),
-            create_reports: Vec::new(),
             fail_safe_count: 0,
-        }
-    }
-}
-
-impl<S> InterruptedRegistry<S> {
-    fn retain_create_cancellation_report(&mut self, idx: usize) {
-        if let Some(receiver) = self.create_cancellations.remove(&idx) {
-            self.create_reports
-                .extend(receiver.drain().into_iter().map(|report| (idx, report)));
-        }
-    }
-
-    #[allow(clippy::iter_over_hash_type)] // Sorted immediately after collection.
-    fn retain_all_create_cancellation_reports(&mut self) {
-        let mut receivers: Vec<_> = std::mem::take(&mut self.create_cancellations)
-            .into_iter()
-            .collect();
-        receivers.sort_by_key(|(idx, _)| *idx);
-        for (idx, receiver) in receivers {
-            self.create_reports
-                .extend(receiver.drain().into_iter().map(|report| (idx, report)));
         }
     }
 }
@@ -424,31 +394,8 @@ pub(super) fn started_effect_for_test<'a, S: Clone>(
 
 impl<S> StartedEffect<'_, S> {
     fn finish(&mut self) -> ProgressInfo {
-        self.interrupted
-            .lock()
-            .expect("interrupted effect registry poisoned")
-            .create_cancellations
-            .remove(&self.idx);
         self.terminal_emitted = true;
         self.progress
-    }
-
-    pub(super) fn track_create_cancellation(&mut self, receiver: CreateCallCancellationReceiver) {
-        self.interrupted
-            .lock()
-            .expect("interrupted effect registry poisoned")
-            .create_dispatched
-            .insert(self.idx);
-        let previous = self
-            .interrupted
-            .lock()
-            .expect("interrupted effect registry poisoned")
-            .create_cancellations
-            .insert(self.idx, receiver);
-        assert!(
-            previous.is_none(),
-            "one started effect may own only one guest-create cancellation reporter"
-        );
     }
 
     pub(super) fn effect(&self) -> &Effect<S> {
@@ -565,7 +512,6 @@ impl<S> Drop for StartedEffect<'_, S> {
             return;
         }
         registry.fail_safe_count += 1;
-        registry.retain_create_cancellation_report(self.idx);
         drop(registry);
 
         debug_assert!(
@@ -641,34 +587,19 @@ impl<'fut, R, S> WaitAwareInFlight<'fut, R, S> {
     /// Drop every unresolved future, emit its interruptions in effect-index
     /// order, and return those plus any fail-safe interruptions emitted earlier.
     pub(super) fn abandon(self, observer: &dyn ExecutionObserver<S>) -> Abandonment {
-        #[allow(clippy::iter_over_hash_type)] // Sorted immediately after collection.
-        let mut not_sent: Vec<_> = {
-            let registry = self
-                .interrupted
-                .lock()
-                .expect("interrupted effect registry poisoned");
-            self.kinds
-                .keys()
-                .filter(|idx| !registry.create_dispatched.contains(idx))
-                .copied()
-                .collect()
-        };
-        not_sent.sort_unstable();
         let interrupted_registry = Arc::clone(&self.interrupted);
         interrupted_registry
             .lock()
             .expect("interrupted effect registry poisoned")
             .abandoning = true;
         drop(self);
-        let (mut interrupted, fail_safe_count, create_reports) = {
+        let (mut interrupted, fail_safe_count) = {
             let mut registry = interrupted_registry
                 .lock()
                 .expect("interrupted effect registry poisoned");
-            registry.retain_all_create_cancellation_reports();
             (
                 std::mem::take(&mut registry.effects),
                 std::mem::take(&mut registry.fail_safe_count),
-                std::mem::take(&mut registry.create_reports),
             )
         };
         interrupted.sort_by_key(|entry| entry.idx);
@@ -684,8 +615,6 @@ impl<'fut, R, S> WaitAwareInFlight<'fut, R, S> {
         }
         Abandonment {
             interrupted_count: count,
-            create_reports,
-            not_sent,
         }
     }
 
@@ -704,8 +633,6 @@ impl<'fut, R, S> WaitAwareInFlight<'fut, R, S> {
 
 pub(super) struct Abandonment {
     pub(super) interrupted_count: usize,
-    pub(super) create_reports: Vec<(usize, CancelledCreateReport)>,
-    pub(super) not_sent: Vec<usize>,
 }
 
 /// Terminal-check typestate handle that blocks further pushes while alive.
@@ -1085,11 +1012,18 @@ mod tests {
             &self,
             id: &ResourceId,
             _request: CreateRequest,
-            _attempt: crate::provider::CreateAttempt,
+            attempt: crate::provider::CreateAttempt,
         ) -> BoxFuture<'_, Result<crate::provider::CreateOutcome, crate::provider::CreateFailure>>
         {
             let id = id.clone();
             Box::pin(async move {
+                if self.pending {
+                    let call = attempt.start_guest_call();
+                    call.egress_recorder().begin_request().dispatched();
+                    let result = std::future::pending().await;
+                    drop(call);
+                    return result;
+                }
                 Ok(crate::provider::CreateOutcome::fixture_success(
                     AppliedState::new(id, "created-id", HashMap::new())
                         .expect("fixture identifier is non-empty"),
@@ -1220,11 +1154,16 @@ mod tests {
         );
         let abandonment = in_flight.abandon(&observer);
         assert_eq!(abandonment.interrupted_count, 1);
-        assert!(abandonment.create_reports.is_empty());
+        let (accumulator, _) =
+            super::super::ExecutionAccumulator::<crate::resource::ModuleSource>::new(
+                super::super::ExecutionResult::empty(),
+            );
+        let result = accumulator.finish(&super::super::ExecutionCheckpointSink::noop());
+        assert!(result.applied_states.is_empty());
     }
 
-    #[test]
-    fn fail_safe_drop_retains_unknown_create_report_for_checkpoint() {
+    #[tokio::test]
+    async fn fail_safe_drop_retains_unknown_create_report_for_checkpoint() {
         let observer = NoopWaitObserver;
         let in_flight: WaitAwareInFlight<'_, (), crate::resource::ModuleSource> =
             WaitAwareInFlight::new();
@@ -1234,17 +1173,30 @@ mod tests {
             "unknown-after-fail-safe",
             None,
         );
-        let (attempt, receiver) = crate::provider::CreateAttempt::new(id.clone());
-        let guest_call = attempt.start_guest_call();
-        guest_call.egress_recorder().begin_request().dispatched();
-        drop(guest_call);
+        let resource = crate::resource::Resource::with_provider(
+            "test",
+            "test.resource",
+            "unknown-after-fail-safe",
+            None,
+        );
+        let (mut accumulator, _) = super::super::ExecutionAccumulator::<
+            crate::resource::ModuleSource,
+        >::new(super::super::ExecutionResult::empty());
+        let pending =
+            accumulator.record_create(crate::test_utils::prepared_write::create_permit(&resource));
+        accumulator.publish_if_dirty(&super::super::ExecutionCheckpointSink::noop());
+        let provider = ReadSequenceProvider::pending();
+        let boundary = crate::provider::ProviderBoundary::fixture(&provider);
+        let mut create = Box::pin(pending.wait().await.unwrap().dispatch(&boundary));
+        assert!(futures::poll!(create.as_mut()).is_pending());
+        drop(create);
 
         let start = InFlightStart {
             idx: 1,
             interrupted: Arc::clone(&in_flight.interrupted),
         };
         let effect = wait_effect(Duration::from_secs(60), Duration::from_secs(5));
-        let mut started = start.emit_started(
+        let started = start.emit_started(
             &observer,
             &effect,
             ProgressInfo {
@@ -1252,7 +1204,6 @@ mod tests {
                 total: 1,
             },
         );
-        started.track_create_cancellation(receiver);
 
         let dropped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(started)));
         assert!(
@@ -1261,10 +1212,13 @@ mod tests {
         );
 
         let abandonment = in_flight.abandon(&observer);
-        let [(1, CancelledCreateReport::OutcomeUnknown(unknown))] =
-            abandonment.create_reports.as_slice()
-        else {
-            panic!("the fail-safe drop lost the queued outcome-unknown report")
+        assert_eq!(abandonment.interrupted_count, 1);
+        let states = accumulator
+            .finish(&super::super::ExecutionCheckpointSink::noop())
+            .applied_states;
+        assert_eq!(states.len(), 1);
+        let Some(super::super::Applied::CreateOutcomeUnknown(unknown)) = states.get(&id) else {
+            panic!("the fail-safe drop lost the slot's outcome-unknown record");
         };
         assert_eq!(unknown.id(), &id);
     }

@@ -1593,10 +1593,9 @@ impl<S> ExecutionResultFields<S> {
 /// checkpoint dirtiness attached.
 pub(super) struct ExecutionAccumulator<S = ModuleSource> {
     fields: ExecutionResultFields<S>,
-    applied_states: std::collections::HashMap<ResourceId, Applied>,
+    applied_states: std::collections::HashMap<ResourceId, checkpoint::AccumulatedApplied>,
     wait_identifiers: wait::SharedWaitIdentifiers,
     dirty: bool,
-    create_acknowledgements: checkpoint::CreateAcknowledgements,
 }
 
 impl<S: Clone> ExecutionAccumulator<S> {
@@ -1640,10 +1639,9 @@ impl<S: Clone> ExecutionAccumulator<S> {
                 bindings,
                 failed_refreshes,
             },
-            applied_states,
+            applied_states: HashMap::new(),
             wait_identifiers: wait_identifiers.clone(),
             dirty: false,
-            create_acknowledgements: checkpoint::CreateAcknowledgements::default(),
         };
         (accumulator, wait_identifiers)
     }
@@ -1653,8 +1651,16 @@ impl<S: Clone> ExecutionAccumulator<S> {
     }
 
     #[cfg(test)]
-    pub(super) fn applied_states(&self) -> &HashMap<ResourceId, Applied> {
-        &self.applied_states
+    pub(super) fn applied_states(&self) -> HashMap<ResourceId, Applied> {
+        self.snapshot_states()
+    }
+
+    #[allow(clippy::iter_over_hash_type)] // Keyed projection: each entry retains its own identity.
+    fn snapshot_states(&self) -> HashMap<ResourceId, Applied> {
+        self.applied_states
+            .iter()
+            .map(|(id, entry)| (id.clone(), entry.snapshot()))
+            .collect()
     }
 
     pub(super) fn mutate<T>(
@@ -1675,9 +1681,6 @@ impl<S: Clone> ExecutionAccumulator<S> {
     }
 
     pub(super) fn insert_published(&mut self, id: ResourceId, applied: Applied, state: &State) {
-        if !matches!(applied, Applied::CreateOutcomeUnknown(_)) {
-            self.create_acknowledgements.remove(&id);
-        }
         match &applied {
             Applied::Complete {
                 state: _,
@@ -1703,21 +1706,20 @@ impl<S: Clone> ExecutionAccumulator<S> {
             }
             Applied::DataSource(_) => {}
         }
-        self.applied_states.insert(id, applied);
-        self.dirty = true;
+        self.insert_unpublished(id, applied);
     }
 
     pub(super) fn insert_unpublished(&mut self, id: ResourceId, applied: Applied) {
-        if !matches!(applied, Applied::CreateOutcomeUnknown(_)) {
-            self.create_acknowledgements.remove(&id);
+        let retained = self
+            .applied_states
+            .get(&id)
+            .is_some_and(|entry| entry.retains_record(&applied));
+        if !retained {
+            self.applied_states.insert(
+                id,
+                checkpoint::AccumulatedApplied::Settled(Box::new(applied)),
+            );
         }
-        let applied = match (&applied, self.applied_states.get(&id)) {
-            (Applied::CreateOutcomeUnknown(_), Some(Applied::CreateOutcomeUnknown(original))) => {
-                Applied::CreateOutcomeUnknown(original.clone())
-            }
-            _ => applied,
-        };
-        self.applied_states.insert(id, applied);
         self.dirty = true;
     }
 
@@ -1725,20 +1727,26 @@ impl<S: Clone> ExecutionAccumulator<S> {
         &mut self,
         permit: crate::replacement::CreatePermit,
     ) -> checkpoint::PendingRecordedCreate {
-        let (record, waiting) = self.create_acknowledgements.register(permit);
-        self.insert_unpublished(record.id().clone(), Applied::CreateOutcomeUnknown(record));
-        waiting
+        let (entry, pending) = checkpoint::CreateEntry::register(permit);
+        self.applied_states.insert(
+            entry.slot.record().id().clone(),
+            checkpoint::AccumulatedApplied::Create(entry),
+        );
+        self.dirty = true;
+        pending
     }
 
-    pub(super) fn remove_unknown_create(&mut self, id: &ResourceId) {
-        if matches!(
-            self.applied_states.get(id),
-            Some(Applied::CreateOutcomeUnknown(_))
-        ) {
-            self.applied_states.remove(id);
-            self.create_acknowledgements.remove(id);
-            self.dirty = true;
-        }
+    fn reconcile_creates(&mut self) {
+        let mut changed = false;
+        self.applied_states.retain(|_, entry| {
+            let checkpoint::AccumulatedApplied::Create(create) = entry else {
+                return true;
+            };
+            let retained = create.slot.reconcile();
+            changed |= !retained;
+            retained
+        });
+        self.dirty |= changed;
     }
 
     pub(super) fn mark_dirty(&mut self) {
@@ -1746,22 +1754,38 @@ impl<S: Clone> ExecutionAccumulator<S> {
     }
 
     pub(super) fn publish_if_dirty(&mut self, sink: &ExecutionCheckpointSink<S>) {
+        // Slot transitions can require a write even if no result field changed.
+        self.reconcile_creates();
         if !std::mem::take(&mut self.dirty) {
             return;
         }
         // ponytail: this still clones the full cumulative result once per
         // executor iteration; use delta checkpoints if very large plans make
         // that remaining ceiling material.
+        #[allow(clippy::iter_over_hash_type)] // Sorted immediately after collection.
+        let mut creates: Vec<_> = self
+            .applied_states
+            .iter_mut()
+            .filter_map(|(id, entry)| match entry {
+                checkpoint::AccumulatedApplied::Create(create) => {
+                    let acknowledgement = create.acknowledgement();
+                    create.published();
+                    acknowledgement.map(|ack| (id.to_string(), ack))
+                }
+                _ => None,
+            })
+            .collect();
+        creates.sort_by(|left, right| left.0.cmp(&right.0));
         sink.publish_checkpoint(ExecutionCheckpoint::from_cumulative(
-            self.fields.clone().into_result(self.applied_states.clone()),
-            self.create_acknowledgements.for_checkpoint(),
+            self.fields.clone().into_result(self.snapshot_states()),
+            creates.into_iter().map(|(_, ack)| ack).collect(),
         ));
-        self.create_acknowledgements.published();
     }
 
     pub(super) fn finish(mut self, sink: &ExecutionCheckpointSink<S>) -> ExecutionResult<S> {
         self.publish_if_dirty(sink);
-        self.fields.into_result(self.applied_states)
+        let states = self.snapshot_states();
+        self.fields.into_result(states)
     }
 }
 

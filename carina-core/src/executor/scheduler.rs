@@ -242,10 +242,10 @@ impl<S: Clone> ReadyCreate<S> {
 
 pub(crate) enum ScheduledResume<S> {
     Resend {
-        pending: Box<crate::provider::InFlightCreate>,
+        pending: Box<crate::provider::ResumableCreate>,
         create: ReadyCreate<S>,
     },
-    Poll(Box<crate::provider::InFlightCreate>),
+    Poll(Box<crate::provider::ResumableCreate>),
     Missing,
 }
 
@@ -327,7 +327,7 @@ impl<S> ScheduledBasicEffect<S> {
 
 pub(super) struct ReadyEffect<S> {
     effect: Effect<S>,
-    continuation: Option<crate::provider::InFlightCreate>,
+    continuation: Option<crate::provider::ResumableCreate>,
 }
 impl<S: Clone> ReadyEffect<S> {
     pub(super) fn into_basic(self) -> Option<ScheduledBasicEffect<S>> {
