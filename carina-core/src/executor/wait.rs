@@ -1182,8 +1182,9 @@ mod tests {
         let (mut accumulator, _) = super::super::ExecutionAccumulator::<
             crate::resource::ModuleSource,
         >::new(super::super::ExecutionResult::empty());
-        let pending =
-            accumulator.record_create(crate::test_utils::prepared_write::create_permit(&resource));
+        let pending = accumulator
+            .record_create(crate::test_utils::prepared_write::create_permit(&resource))
+            .expect("fixture create entry must be vacant");
         accumulator.publish_if_dirty(&super::super::ExecutionCheckpointSink::noop());
         let provider = ReadSequenceProvider::pending();
         let boundary = crate::provider::ProviderBoundary::fixture(&provider);

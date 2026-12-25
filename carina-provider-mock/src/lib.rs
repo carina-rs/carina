@@ -1683,7 +1683,7 @@ impl MockProvider {
                 Err(error) => Err(error),
             };
             copied.map_err(|error| {
-                ProviderError::internal(format!("failed to capture create-entry state: {error}"))
+                ProviderError::internal_caused_by("failed to capture create-entry state", error)
             })?;
         }
         Ok(())
@@ -2237,9 +2237,6 @@ impl Provider for MockProvider {
                         )));
                     }
                 };
-                if let Err(error) = self.capture_create_entry() {
-                    return Err(attempt.preserve(error));
-                }
                 if let Err(error) = self.wait_for_create_release(&id).await {
                     return Err(attempt.preserve(error));
                 }

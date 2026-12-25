@@ -28,13 +28,12 @@ fn resume_authority_requires_a_complete_decoded_in_flight_row() {
         .unwrap()
         .into_inner();
     assert!(
-        bare.resumable().is_none(),
+        ResumableCreate::from_loaded(&bare).is_none(),
         "a bare continuation cannot be scheduled"
     );
     let token = StateRowId::for_test(ResolvedResourceId::new(id.clone()));
     assert!(
-        ResumableCreate::from_loaded(&token, &CurrentInstance::CreateInFlight { pending: bare })
-            .is_none(),
+        token.id().as_inner() == bare.id() && ResumableCreate::from_loaded(&bare).is_none(),
         "a row token alone cannot relabel a bare pending value as a loaded continuation"
     );
     let document = serde_json::json!({
@@ -48,11 +47,11 @@ fn resume_authority_requires_a_complete_decoded_in_flight_row() {
             .unwrap();
     let token = loaded.loaded_rows().get(&id).unwrap();
     let current = loaded.resources()[0].current();
-    assert!(ResumableCreate::from_loaded(token, current).is_some());
     let CurrentInstance::CreateInFlight { pending } = current else {
         panic!("fixture must load an in-flight create");
     };
-    assert!(pending.resumable().is_some());
+    assert!(ResumableCreate::from_loaded(pending).is_some());
+    assert_eq!(token.id().as_inner(), pending.id());
     assert_eq!(
         serde_json::to_value(current).unwrap(),
         document["resources"][0]["current"]
@@ -140,9 +139,11 @@ impl Provider for SlotObservingProvider {
 
 async fn abandon_slot_fixture(outcome: SlotProviderOutcome, keep_record: bool) {
     let (mut accumulator, _) = ExecutionAccumulator::<ModuleSource>::new(ExecutionResult::empty());
-    let pending = accumulator.record_create(crate::test_utils::prepared_write::create_permit(
-        &make_resource("slot", &[]),
-    ));
+    let pending = accumulator
+        .record_create(crate::test_utils::prepared_write::create_permit(
+            &make_resource("slot", &[]),
+        ))
+        .expect("fixture create entry must be vacant");
     let slot = Arc::clone(pending.slot());
     let original = slot.record().clone();
     accumulator.publish_if_dirty(&ExecutionCheckpointSink::noop());
@@ -189,17 +190,81 @@ async fn outcome_unknown_cancellation_keeps_original_slot_record() {
     abandon_slot_fixture(SlotProviderOutcome::UnknownOnDrop, true).await;
 }
 
+#[tokio::test(start_paused = true)]
+async fn duplicate_create_record_preserves_the_original_slot_and_waiter() {
+    let (sink, mut receiver) = checkpoint_channel();
+    let (mut accumulator, _) = ExecutionAccumulator::<ModuleSource>::new(ExecutionResult::empty());
+    let resource = make_resource("duplicate", &[]);
+    let first = accumulator
+        .record_create(crate::test_utils::prepared_write::create_permit(&resource))
+        .expect("first create owns the vacant entry");
+    let slot = Arc::clone(first.slot());
+    let original = slot.record().clone();
+    accumulator.publish_if_dirty(&sink);
+    let checkpoint = receiver.recv().await.unwrap();
+    let error = accumulator
+        .record_create(crate::test_utils::prepared_write::create_permit(&resource))
+        .err()
+        .expect("a second create for the same ID must be rejected");
+    assert!(error.to_string().contains(&resource.id.to_string()));
+    let Some(super::super::checkpoint::AccumulatedApplied::Create(entry)) =
+        accumulator.applied_states.get(&resource.id)
+    else {
+        panic!("duplicate registration must preserve the original entry");
+    };
+    assert!(Arc::ptr_eq(&entry.slot, &slot));
+    assert!(
+        matches!(accumulator.applied_states().get(&resource.id), Some(Applied::CreateOutcomeUnknown(record)) if record == &original)
+    );
+    accumulator.publish_if_dirty(&sink);
+    assert!(
+        receiver.try_recv().is_err(),
+        "a rejected registration must not dirty the result"
+    );
+    crate::test_utils::acknowledge_checkpoint(&checkpoint).unwrap();
+    let recorded = first
+        .wait()
+        .await
+        .expect("the original waiter must still be acknowledged");
+    assert_eq!(recorded.target(), &resource.id);
+    drop(recorded);
+    assert!(accumulator.finish(&sink).applied_states.is_empty());
+}
+
+#[test]
+fn create_record_cannot_replace_an_existing_applied_outcome() {
+    let (mut accumulator, _) = ExecutionAccumulator::<ModuleSource>::new(ExecutionResult::empty());
+    let resource = make_resource("imported", &[]);
+    let existing =
+        State::existing(resource.id.clone(), HashMap::new()).with_identifier("imported-id");
+    accumulator.insert_unpublished(resource.id.clone(), Applied::Imported(existing));
+    let result =
+        accumulator.record_create(crate::test_utils::prepared_write::create_permit(&resource));
+    assert!(
+        result.is_err(),
+        "an occupied entry must never be silently overwritten"
+    );
+    let result = accumulator.finish(&ExecutionCheckpointSink::noop());
+    assert!(
+        matches!(result.applied_states.get(&resource.id), Some(Applied::Imported(state)) if state.identifier.as_deref() == Some("imported-id"))
+    );
+}
+
 #[test]
 fn publishing_after_handle_drop_removes_only_its_own_create_record() {
     let (sink, mut receiver) = checkpoint_channel();
     let (mut accumulator, _) = ExecutionAccumulator::<ModuleSource>::new(ExecutionResult::empty());
-    let first = accumulator.record_create(crate::test_utils::prepared_write::create_permit(
-        &make_resource("first", &[]),
-    ));
+    let first = accumulator
+        .record_create(crate::test_utils::prepared_write::create_permit(
+            &make_resource("first", &[]),
+        ))
+        .expect("fixture create entry must be vacant");
     let first_id = first.slot().record().id().clone();
-    let second = accumulator.record_create(crate::test_utils::prepared_write::create_permit(
-        &make_resource("second", &[]),
-    ));
+    let second = accumulator
+        .record_create(crate::test_utils::prepared_write::create_permit(
+            &make_resource("second", &[]),
+        ))
+        .expect("fixture create entry must be vacant");
     let second_id = second.slot().record().id().clone();
     accumulator.publish_if_dirty(&sink);
     let initial = receiver
@@ -231,9 +296,11 @@ fn publishing_after_handle_drop_removes_only_its_own_create_record() {
 #[test]
 fn dropping_record_waiter_withdraws_record_without_sending() {
     let (mut accumulator, _) = ExecutionAccumulator::<ModuleSource>::new(ExecutionResult::empty());
-    let pending = accumulator.record_create(crate::test_utils::prepared_write::create_permit(
-        &make_resource("withdrawn", &[]),
-    ));
+    let pending = accumulator
+        .record_create(crate::test_utils::prepared_write::create_permit(
+            &make_resource("withdrawn", &[]),
+        ))
+        .expect("fixture create entry must be vacant");
     accumulator.publish_if_dirty(&ExecutionCheckpointSink::noop());
     drop(pending);
     let result = accumulator.finish(&ExecutionCheckpointSink::noop());
@@ -243,9 +310,11 @@ fn dropping_record_waiter_withdraws_record_without_sending() {
 #[tokio::test(start_paused = true)]
 async fn finish_reconciles_a_recorded_create_dropped_before_dispatch() {
     let (mut accumulator, _) = ExecutionAccumulator::<ModuleSource>::new(ExecutionResult::empty());
-    let pending = accumulator.record_create(crate::test_utils::prepared_write::create_permit(
-        &make_resource("recorded-withdrawal", &[]),
-    ));
+    let pending = accumulator
+        .record_create(crate::test_utils::prepared_write::create_permit(
+            &make_resource("recorded-withdrawal", &[]),
+        ))
+        .expect("fixture create entry must be vacant");
     accumulator.publish_if_dirty(&ExecutionCheckpointSink::noop());
     let recorded = pending.wait().await.unwrap();
     drop(recorded);
@@ -256,9 +325,11 @@ async fn finish_reconciles_a_recorded_create_dropped_before_dispatch() {
 #[test]
 fn unrelated_applied_outcome_cannot_remove_an_unsettled_create_record() {
     let (mut accumulator, _) = ExecutionAccumulator::<ModuleSource>::new(ExecutionResult::empty());
-    let pending = accumulator.record_create(crate::test_utils::prepared_write::create_permit(
-        &make_resource("unsettled", &[]),
-    ));
+    let pending = accumulator
+        .record_create(crate::test_utils::prepared_write::create_permit(
+            &make_resource("unsettled", &[]),
+        ))
+        .expect("fixture create entry must be vacant");
     let original = pending.slot().record().clone();
     accumulator.insert_unpublished(original.id().clone(), Applied::CreateEnded);
     let states = accumulator.applied_states();
@@ -273,9 +344,11 @@ fn unrelated_applied_outcome_cannot_remove_an_unsettled_create_record() {
 #[tokio::test(start_paused = true)]
 async fn provider_failure_settles_slot_before_basic_result_processing() {
     let (mut accumulator, _) = ExecutionAccumulator::<ModuleSource>::new(ExecutionResult::empty());
-    let pending = accumulator.record_create(crate::test_utils::prepared_write::create_permit(
-        &make_resource("failure", &[]),
-    ));
+    let pending = accumulator
+        .record_create(crate::test_utils::prepared_write::create_permit(
+            &make_resource("failure", &[]),
+        ))
+        .expect("fixture create entry must be vacant");
     let slot = Arc::clone(pending.slot());
     accumulator.publish_if_dirty(&ExecutionCheckpointSink::noop());
     let provider = SlotObservingProvider {
@@ -490,7 +563,9 @@ async fn create_record_commit_acknowledges_only_after_immutable_document_write()
     let (mut accumulator, _) = ExecutionAccumulator::<ModuleSource>::new(ExecutionResult::empty());
     let permit = crate::test_utils::prepared_write::create_permit(&make_resource("waiting", &[]));
     let id = permit.target().clone();
-    let waiting = accumulator.record_create(permit);
+    let waiting = accumulator
+        .record_create(permit)
+        .expect("fixture create entry must be vacant");
     accumulator.publish_if_dirty(&sink);
     let checkpoint = receiver.recv().await.unwrap();
     let document = crate::test_utils::CreateRecordTestDocument::from_checkpoint(&checkpoint);
@@ -1120,12 +1195,16 @@ async fn superseded_checkpoint_waiters_are_acknowledged_by_the_newer_write() {
     let (mut accumulator, _) = ExecutionAccumulator::<ModuleSource>::new(ExecutionResult::empty());
     let first = crate::test_utils::prepared_write::create_permit(&make_resource("one", &[]));
     let first_id = first.target().clone();
-    let first_wait = accumulator.record_create(first);
+    let first_wait = accumulator
+        .record_create(first)
+        .expect("fixture create entry must be vacant");
     accumulator.publish_if_dirty(&sink);
     let older = receiver.recv().await.unwrap();
     let second = crate::test_utils::prepared_write::create_permit(&make_resource("two", &[]));
     let second_id = second.target().clone();
-    let second_wait = accumulator.record_create(second);
+    let second_wait = accumulator
+        .record_create(second)
+        .expect("fixture create entry must be vacant");
     accumulator.publish_if_dirty(&sink);
     let newer = receiver.recv().await.unwrap();
     drop(older);
@@ -1142,8 +1221,12 @@ async fn dropping_unwritten_checkpoints_rejects_every_record_waiter() {
     let (mut accumulator, _) = ExecutionAccumulator::<ModuleSource>::new(ExecutionResult::empty());
     let one = crate::test_utils::prepared_write::create_permit(&make_resource("one", &[]));
     let two = crate::test_utils::prepared_write::create_permit(&make_resource("two", &[]));
-    let first = accumulator.record_create(one);
-    let second = accumulator.record_create(two);
+    let first = accumulator
+        .record_create(one)
+        .expect("fixture create entry must be vacant");
+    let second = accumulator
+        .record_create(two)
+        .expect("fixture create entry must be vacant");
     accumulator.publish_if_dirty(&sink);
     drop(receiver.recv().await.unwrap());
     let outcome = tokio::time::timeout(Duration::from_secs(5), async {

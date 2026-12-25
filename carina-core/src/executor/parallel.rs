@@ -979,7 +979,30 @@ pub(super) async fn execute_effects_sequential<
                     }),
                     Some(PreparedBasicRequest::Create(write)),
                 ) => {
-                    let waiting = accumulated.record_create(create.authorize(write));
+                    let waiting = match accumulated.record_create(create.authorize(write)) {
+                        Ok(waiting) => waiting,
+                        Err(error) => {
+                            record_effect_failure(
+                                &mut accumulated,
+                                observer,
+                                &effect,
+                                EffectFailureKind::execution(error),
+                                FailureEventContext {
+                                    recovery: None,
+                                    duration: std::time::Duration::ZERO,
+                                    progress: ProgressInfo {
+                                        completed: completed.fetch_add(1, Ordering::Relaxed) + 1,
+                                        total,
+                                    },
+                                },
+                            );
+                            failed_indices.insert(idx);
+                            failure_view.record_failure(idx);
+                            completed_indices.insert(idx);
+                            completed_synchronous_dispatch = true;
+                            continue;
+                        }
+                    };
                     (
                         Some(crate::replacement::ScheduledBasicEffect::RecordingCreate {
                             effect,
@@ -1391,15 +1414,33 @@ pub(super) async fn execute_effects_sequential<
 
         // Process the result and update shared state immediately
         match effect_result {
-            SingleEffectResult::RecordCreate(permit) => {
-                let waiting = accumulated.record_create(permit);
-                prepared_requests.insert(
-                    finished_idx,
-                    PreparedBasicRequest::CreateRecording { waiting },
-                );
-                dispatched.remove(&finished_idx);
-                completed_indices.remove(&finished_idx);
-            }
+            SingleEffectResult::RecordCreate(permit) => match accumulated.record_create(permit) {
+                Ok(waiting) => {
+                    prepared_requests.insert(
+                        finished_idx,
+                        PreparedBasicRequest::CreateRecording { waiting },
+                    );
+                    dispatched.remove(&finished_idx);
+                    completed_indices.remove(&finished_idx);
+                }
+                Err(error) => {
+                    failed_indices.insert(finished_idx);
+                    record_effect_failure(
+                        &mut accumulated,
+                        observer,
+                        &effects[finished_idx],
+                        EffectFailureKind::execution(error),
+                        FailureEventContext {
+                            recovery: None,
+                            duration: std::time::Duration::ZERO,
+                            progress: ProgressInfo {
+                                completed: completed.fetch_add(1, Ordering::Relaxed) + 1,
+                                total,
+                            },
+                        },
+                    );
+                }
+            },
             SingleEffectResult::Preparation { write, outcome } => {
                 match outcome.and_then(|prepared| {
                     input_checks.publish_receipts(prepared.delete_receipts())?;

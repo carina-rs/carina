@@ -343,6 +343,7 @@ pub(crate) struct CreateSlot {
 }
 
 impl CreateSlot {
+    #[cfg(test)]
     pub(super) fn record(&self) -> &UnknownCreateOutcome {
         &self.record
     }
@@ -999,7 +1000,9 @@ pub(crate) async fn dispatch_fixture_create<P: crate::provider::HostProvider + ?
 ) -> Result<super::CreateWriteback, crate::provider::HostCreateFailure> {
     let (mut accumulator, _) =
         super::ExecutionAccumulator::<ModuleSource>::new(ExecutionResult::empty());
-    let waiting = accumulator.record_create(permit);
+    let waiting = accumulator
+        .record_create(permit)
+        .expect("fixture create entry must be vacant");
     accumulator.publish_if_dirty(&ExecutionCheckpointSink::noop());
     let recorded = waiting.wait().await.expect("fixture record was written");
     recorded.dispatch(provider).await
@@ -1015,7 +1018,9 @@ pub(crate) fn dispatch_fixture_create_outcome<'a, P: HostProvider + ?Sized>(
 ) {
     let (mut accumulator, _) =
         super::ExecutionAccumulator::<ModuleSource>::new(ExecutionResult::empty());
-    let waiting = accumulator.record_create(permit);
+    let waiting = accumulator
+        .record_create(permit)
+        .expect("fixture create entry must be vacant");
     accumulator.publish_if_dirty(&ExecutionCheckpointSink::noop());
     // The fixture sink acknowledges synchronously before the waiter is polled.
     let recorded = crate::test_utils::provider_text::block_on(waiting.wait())

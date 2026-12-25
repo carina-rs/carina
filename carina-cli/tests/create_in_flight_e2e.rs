@@ -67,7 +67,7 @@ async fn sigkill_during_resend_keeps_loaded_in_flight_row_and_plans_only_resume(
             "resend exited before provider readiness: {}",
             fs::read_to_string(&stderr).unwrap()
         );
-        tokio::task::yield_now().await;
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
     assert_eq!(
         only_current(&scenario.state_json()),

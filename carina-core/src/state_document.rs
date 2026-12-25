@@ -80,6 +80,19 @@ impl LoadedCreateRow {
     pub(crate) fn row(&self) -> &StateRowId {
         &self.row
     }
+    /// Preserve loaded-row authority while a checked move changes its address.
+    pub(crate) fn rebind_for_move(&self, to: &crate::parser::StateBlockAddress) -> Self {
+        Self {
+            row: StateRowId {
+                id: ResolvedResourceId::with_provider_identity(
+                    to.provider.clone(),
+                    to.resource_type.clone(),
+                    to.name.clone(),
+                    self.row.id().as_inner().provider_instance.clone(),
+                ),
+            },
+        }
+    }
     #[cfg(any(test, feature = "test-utils"))]
     pub(crate) fn for_test(row: StateRowId) -> Self {
         Self { row }

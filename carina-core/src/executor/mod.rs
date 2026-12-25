@@ -1598,6 +1598,12 @@ pub(super) struct ExecutionAccumulator<S = ModuleSource> {
     dirty: bool,
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("cannot record create for {id}: this execution already has state for it")]
+pub(super) struct CreateRecordConflict {
+    id: Box<ResourceId>,
+}
+
 impl<S: Clone> ExecutionAccumulator<S> {
     pub(super) fn new(result: ExecutionResult<S>) -> (Self, wait::SharedWaitIdentifiers) {
         let ExecutionResult {
@@ -1726,14 +1732,18 @@ impl<S: Clone> ExecutionAccumulator<S> {
     fn record_create(
         &mut self,
         permit: crate::replacement::CreatePermit,
-    ) -> checkpoint::PendingRecordedCreate {
-        let (entry, pending) = checkpoint::CreateEntry::register(permit);
-        self.applied_states.insert(
-            entry.slot.record().id().clone(),
-            checkpoint::AccumulatedApplied::Create(entry),
-        );
-        self.dirty = true;
-        pending
+    ) -> Result<checkpoint::PendingRecordedCreate, CreateRecordConflict> {
+        match self.applied_states.entry(permit.target().clone()) {
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                let (create, pending) = checkpoint::CreateEntry::register(permit);
+                entry.insert(checkpoint::AccumulatedApplied::Create(create));
+                self.dirty = true;
+                Ok(pending)
+            }
+            std::collections::hash_map::Entry::Occupied(entry) => Err(CreateRecordConflict {
+                id: Box::new(entry.key().clone()),
+            }),
+        }
     }
 
     fn reconcile_creates(&mut self) {

@@ -187,7 +187,7 @@ impl<S: Clone> crate::plan::AdmittedPlan<S> {
             .iter()
             .filter_map(|(id, current)| match current {
                 Current::CreateInFlight(pending) => {
-                    pending.resumable().map(|pending| (id.clone(), pending))
+                    ResumableCreate::from_loaded(pending).map(|pending| (id.clone(), pending))
                 }
                 _ => None,
             })

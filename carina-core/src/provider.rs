@@ -4120,36 +4120,48 @@ pub struct InFlightCreate<W = PreparedCreateWriteback> {
 
 impl<W: PartialEq> PartialEq for InFlightCreate<W> {
     fn eq(&self, other: &Self) -> bool {
-        self.prefixes == other.prefixes
-            && self.id == other.id
-            && self.pending == other.pending
-            && self.started_at == other.started_at
-            && self.dependency_bindings == other.dependency_bindings
+        let Self {
+            prefixes: left_prefixes,
+            id: left_id,
+            pending: left_pending,
+            started_at: left_started_at,
+            loaded_row: _,
+            dependency_bindings: left_dependency_bindings,
+        } = self;
+        let Self {
+            prefixes: right_prefixes,
+            id: right_id,
+            pending: right_pending,
+            started_at: right_started_at,
+            loaded_row: _,
+            dependency_bindings: right_dependency_bindings,
+        } = other;
+        left_prefixes == right_prefixes
+            && left_id == right_id
+            && left_pending == right_pending
+            && left_started_at == right_started_at
+            && left_dependency_bindings == right_dependency_bindings
     }
 }
 
 /// A continuation authorized by a row decoded from a complete state document.
 /// Its host-only row witness survives checked moves but is never serialized.
+///
+/// Only core can check the loaded row and mint resume authority.
+///
+/// ```compile_fail,E0624
+/// use carina_core::provider::{InFlightCreate, ResumableCreate};
+/// fn bypass(pending: &InFlightCreate) {
+///     let _ = ResumableCreate::from_loaded(pending);
+/// }
+/// ```
 #[derive(Debug, Clone)]
 pub struct ResumableCreate {
-    row: crate::state_document::StateRowId,
     pending: InFlightCreate,
 }
 impl ResumableCreate {
-    pub fn from_loaded(
-        row: &crate::state_document::StateRowId,
-        current: &crate::state_document::CurrentInstance,
-    ) -> Option<Self> {
-        let crate::state_document::CurrentInstance::CreateInFlight { pending } = current else {
-            return None;
-        };
-        if pending
-            .loaded_row
-            .as_ref()
-            .is_none_or(|loaded| loaded.row() != row)
-        {
-            return None;
-        }
+    pub(crate) fn from_loaded(pending: &InFlightCreate) -> Option<Self> {
+        let row = pending.loaded_row.as_ref()?.row();
         let id = row.id().as_inner();
         if id.provider != pending.id.provider
             || id.resource_type != pending.id.resource_type
@@ -4160,12 +4172,8 @@ impl ResumableCreate {
             return None;
         }
         Some(Self {
-            row: row.clone(),
             pending: pending.clone(),
         })
-    }
-    pub fn row(&self) -> &crate::state_document::StateRowId {
-        &self.row
     }
     pub(crate) fn into_pending(self) -> InFlightCreate {
         self.pending
@@ -4175,10 +4183,8 @@ impl ResumableCreate {
         let row = crate::state_document::StateRowId::for_test(
             crate::resource::ResolvedResourceId::new(pending.id.clone()),
         );
-        pending.attach_loaded_row(crate::state_document::LoadedCreateRow::for_test(
-            row.clone(),
-        ));
-        Self { row, pending }
+        pending.attach_loaded_row(crate::state_document::LoadedCreateRow::for_test(row));
+        Self::from_loaded(&pending).expect("fixture continuation matches its loaded row")
     }
 }
 impl std::ops::Deref for ResumableCreate {
@@ -4188,12 +4194,6 @@ impl std::ops::Deref for ResumableCreate {
     }
 }
 impl InFlightCreate {
-    pub(crate) fn resumable(&self) -> Option<ResumableCreate> {
-        self.loaded_row.as_ref().map(|loaded| ResumableCreate {
-            row: loaded.row().clone(),
-            pending: self.clone(),
-        })
-    }
     pub(crate) fn attach_loaded_row(&mut self, loaded: crate::state_document::LoadedCreateRow) {
         self.loaded_row = Some(Arc::new(loaded));
     }
@@ -4567,6 +4567,10 @@ impl<W> InFlightCreate<W> {
     /// }
     /// ```
     pub(crate) fn rebind_for_move(mut self, to: StateBlockAddress) -> Self {
+        self.loaded_row = self
+            .loaded_row
+            .as_ref()
+            .map(|loaded| Arc::new(loaded.rebind_for_move(&to)));
         let to = ResourceId::with_provider_identity(
             to.provider,
             to.resource_type,
@@ -12619,6 +12623,122 @@ mod tests {
                 Box::pin(async { panic!("unexpected resume_create") })
             }
         };
+    }
+
+    fn loaded_create_for_resume_test(identifier: Option<&str>) -> InFlightCreate {
+        let document = serde_json::json!({
+            "version": crate::state_document::CURRENT_STATE_VERSION,
+            "exports_version": crate::state_document::CURRENT_EXPORTS_VERSION,
+            "serial": 1, "lineage": "resume-proof", "carina_version": "test",
+            "resources": [{
+                "provider": "mock", "resource_type": "test.resource", "identity": "source",
+                "directives": {"provider_instance": "east"},
+                "prefixes": {"name": "issued-"},
+                "current": {
+                    "kind": "create_in_flight", "started_at": "2026-10-23T08:00:00Z",
+                    "envelope": {
+                        "token": "loaded-create-token", "identifier": identifier,
+                        "write_only": {}, "secrets": {},
+                        "issued_names": {"name": "issued-source"}
+                    }
+                }
+            }]
+        });
+        let decoded =
+            crate::state_document::decode_state_document(&serde_json::to_vec(&document).unwrap())
+                .unwrap();
+        let crate::state_document::CurrentInstance::CreateInFlight { pending } =
+            decoded.resources()[0].current()
+        else {
+            panic!("fixture must load an in-flight create");
+        };
+        pending.clone()
+    }
+
+    #[test]
+    fn moved_loaded_continuations_keep_matching_resume_authority() {
+        use crate::effect::{Effect, MoveEdge};
+        use crate::resource::{Current, ResolvedResourceId};
+        for identifier in [None, Some("issued-id")] {
+            let pending = loaded_create_for_resume_test(identifier);
+            let before = serde_json::to_value(&pending).unwrap();
+            let from = ResolvedResourceId::new(pending.id().clone());
+            let to = ResolvedResourceId::with_provider_identity(
+                "mock",
+                "test.resource",
+                "destination",
+                Some("east".into()),
+            );
+            let effect: Effect = Effect::Move(MoveEdge::for_test(from.clone(), to.clone(), None));
+            let authority = effect.move_authority().unwrap();
+            let mut current = Current::CreateInFlight(pending);
+            current.rebind_for_move(&authority).unwrap();
+            let Current::CreateInFlight(moved) = &current else {
+                panic!("move must retain the create continuation");
+            };
+            assert_eq!(moved.id(), to.as_inner());
+            assert_eq!(
+                moved.loaded_row.as_ref().unwrap().row().id().as_inner(),
+                moved.id()
+            );
+            let resumable = ResumableCreate::from_loaded(moved)
+                .expect("a checked move must preserve immediate resume authority");
+            assert_eq!(resumable.id(), to.as_inner());
+            assert_eq!(
+                resumable.identifier().map(AppliedIdentifier::as_str),
+                identifier
+            );
+            assert_eq!(serde_json::to_value(moved).unwrap(), before);
+            current.restore_move_source(&authority).unwrap();
+            let Current::CreateInFlight(restored) = &current else {
+                panic!("restore must retain the create continuation");
+            };
+            assert_eq!(restored.id(), from.as_inner());
+            assert_eq!(
+                restored.loaded_row.as_ref().unwrap().row().id().as_inner(),
+                restored.id()
+            );
+            assert!(ResumableCreate::from_loaded(restored).is_some());
+        }
+    }
+
+    #[test]
+    fn mismatched_loaded_row_cannot_authorize_resume() {
+        for id in [
+            ResourceId::with_provider_identity(
+                "other",
+                "test.resource",
+                "source",
+                Some("east".into()),
+            ),
+            ResourceId::with_provider_identity(
+                "mock",
+                "other.resource",
+                "source",
+                Some("east".into()),
+            ),
+            ResourceId::with_provider_identity(
+                "mock",
+                "test.resource",
+                "other",
+                Some("east".into()),
+            ),
+            ResourceId::with_provider_identity(
+                "mock",
+                "test.resource",
+                "source",
+                Some("west".into()),
+            ),
+        ] {
+            let mut pending = loaded_create_for_resume_test(None);
+            assert!(pending.loaded_row.is_some());
+            pending.id = id;
+            assert!(
+                ResumableCreate::from_loaded(&pending).is_none(),
+                "a mismatched row must not authorize {}",
+                pending.id()
+            );
+        }
     }
 
     #[test]
