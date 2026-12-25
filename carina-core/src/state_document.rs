@@ -80,15 +80,42 @@ impl LoadedCreateRow {
     pub(crate) fn row(&self) -> &StateRowId {
         &self.row
     }
-    /// Preserve loaded-row authority while a checked move changes its address.
-    pub(crate) fn rebind_for_move(&self, to: &crate::parser::StateBlockAddress) -> Self {
+    /// Preserve decode evidence only along the move that names this exact row.
+    pub(crate) fn rebind_for_move(
+        &self,
+        authority: &crate::effect::MoveAuthority<'_>,
+    ) -> Result<Self, crate::differ::CurrentMoveRoutingMismatch> {
+        if self.row.id().as_inner() != authority.from() {
+            return Err(crate::differ::CurrentMoveRoutingMismatch::new(
+                self.row.id().as_inner(),
+                authority.from(),
+            ));
+        }
+        let to = authority.destination_address();
+        Ok(Self {
+            row: StateRowId {
+                id: ResolvedResourceId::with_provider_identity(
+                    to.provider,
+                    to.resource_type,
+                    to.name,
+                    self.row.id().as_inner().provider_instance.clone(),
+                ),
+            },
+        })
+    }
+
+    /// Normalize only this row's own address, preserving its provider route.
+    pub(crate) fn canonicalize_address(&self) -> Self {
+        let id = self.row.id();
         Self {
             row: StateRowId {
                 id: ResolvedResourceId::with_provider_identity(
-                    to.provider.clone(),
-                    to.resource_type.clone(),
-                    to.name.clone(),
-                    self.row.id().as_inner().provider_instance.clone(),
+                    id.provider.clone(),
+                    id.resource_type.clone(),
+                    ResourceIdentity::new(crate::utils::canonicalize_map_key_address(
+                        id.identity().as_str(),
+                    )),
+                    id.provider_instance.clone(),
                 ),
             },
         }
@@ -361,59 +388,35 @@ impl CurrentInstance {
         &mut self,
         authority: &crate::effect::MoveAuthority<'_>,
     ) -> Result<ResolvedResourceId, crate::differ::CurrentMoveRoutingMismatch> {
-        let id = match self {
-            Self::CreateInFlight { pending } => Some(pending.id()),
-            Self::CreateOutcomeUnknown { unknown } => Some(unknown.id()),
-            Self::None | Self::Applied { .. } | Self::MissingIdentifier { .. } => None,
-        };
-        if let Some(id) = id
-            && id != authority.from()
-        {
-            return Err(crate::differ::CurrentMoveRoutingMismatch::new(
-                id,
-                authority.from(),
-            ));
+        match self {
+            Self::CreateInFlight { pending } => {
+                pending.rebind_for_move(authority)?;
+                Ok(ResolvedResourceId::new(pending.id().clone()))
+            }
+            Self::CreateOutcomeUnknown { unknown } => {
+                unknown.rebind_for_move(authority)?;
+                Ok(ResolvedResourceId::new(unknown.id().clone()))
+            }
+            Self::None | Self::Applied { .. } | Self::MissingIdentifier { .. } => {
+                Ok(ResolvedResourceId::new(authority.to().clone()))
+            }
         }
-        Ok(self.rebind_to(&ResolvedResourceId::new(authority.to().clone())))
     }
 
     /// Normalize a create record's own map-key address without accepting a
     /// replacement address or changing its issuing provider instance.
+    ///
+    /// ```compile_fail,E0061
+    /// use carina_core::{resource::ResolvedResourceId, state_document::CurrentInstance};
+    /// fn readdress(mut current: CurrentInstance, other: &ResolvedResourceId) {
+    ///     current.canonicalize_address(other);
+    /// }
+    /// ```
     pub fn canonicalize_address(&mut self) {
-        let id = match self {
-            Self::CreateInFlight { pending } => pending.id(),
-            Self::CreateOutcomeUnknown { unknown } => unknown.id(),
-            Self::None | Self::Applied { .. } | Self::MissingIdentifier { .. } => return,
-        };
-        let id = ResolvedResourceId::new(id.clone());
-        let identity = ResourceIdentity::new(crate::utils::canonicalize_map_key_address(
-            id.identity().as_str(),
-        ));
-        self.rebind_to(&ResolvedResourceId::with_provider_identity(
-            id.provider.clone(),
-            id.resource_type.clone(),
-            identity,
-            id.provider_instance.clone(),
-        ));
-    }
-
-    fn rebind_to(&mut self, to: &ResolvedResourceId) -> ResolvedResourceId {
         match self {
-            Self::CreateInFlight { pending } => {
-                *pending = pending
-                    .clone()
-                    .rebind_for_move(crate::parser::StateBlockAddress {
-                        provider: to.provider.clone(),
-                        resource_type: to.resource_type.clone(),
-                        name: to.identity().clone(),
-                    });
-                ResolvedResourceId::new(pending.id().clone())
-            }
-            Self::CreateOutcomeUnknown { unknown } => {
-                unknown.rebind_for_move(to.as_inner().clone());
-                ResolvedResourceId::new(unknown.id().clone())
-            }
-            Self::None | Self::Applied { .. } | Self::MissingIdentifier { .. } => to.clone(),
+            Self::CreateInFlight { pending } => pending.canonicalize_address(),
+            Self::CreateOutcomeUnknown { unknown } => unknown.canonicalize_address(),
+            Self::None | Self::Applied { .. } | Self::MissingIdentifier { .. } => {}
         }
     }
 }

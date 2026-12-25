@@ -109,17 +109,37 @@ struct MissingCreateRecord {
 /// use carina_core::executor::dispatch_create;
 /// ```
 pub struct RecordedCreate {
-    permit: Option<crate::replacement::CreatePermit>,
-    slot: Option<Arc<CreateSlot>>,
+    permit: crate::replacement::CreatePermit,
+    guard: CreateRecordGuard,
     _written: WrittenCreate,
 }
 
 impl RecordedCreate {
     pub(crate) fn prepared_write(&self) -> &super::PreparedWrite<crate::provider::CreateRequest> {
-        self.permit
-            .as_ref()
-            .expect("recorded create owns its permit")
-            .prepared_write()
+        self.permit.prepared_write()
+    }
+
+    fn into_dispatched(self) -> DispatchedCreate {
+        let Self {
+            permit,
+            guard,
+            _written,
+        } = self;
+        let (cancellation, receiver) = crate::provider::CreateCallCancellationReporter::channel(
+            Arc::clone(&guard.slot.record),
+        );
+        // This consuming proof path alone transitions Recorded to Dispatched.
+        // The guard cannot withdraw after this transition, including on drop.
+        *guard
+            .slot
+            .progress
+            .lock()
+            .expect("create progress poisoned") = CreateProgress::Dispatched(receiver);
+        DispatchedCreate {
+            permit,
+            slot: Arc::clone(&guard.slot),
+            cancellation,
+        }
     }
 
     /// Dispatch and classify this create through its single progress slot.
@@ -146,15 +166,19 @@ impl RecordedCreate {
 
     #[cfg(test)]
     pub(super) fn target(&self) -> &ResourceId {
-        self.permit.as_ref().unwrap().target()
+        self.permit.target()
     }
 }
 
-impl Drop for RecordedCreate {
+/// Owns withdrawal until the recorded permit is consumed by dispatch.
+/// Keeping Drop on this field lets the permit and slot move without Options.
+struct CreateRecordGuard {
+    slot: Arc<CreateSlot>,
+}
+
+impl Drop for CreateRecordGuard {
     fn drop(&mut self) {
-        if let Some(slot) = &self.slot {
-            slot.withdraw();
-        }
+        self.slot.withdraw();
     }
 }
 
@@ -162,18 +186,21 @@ impl Drop for RecordedCreate {
 /// Only the recorded dispatcher can construct this value.
 pub(crate) struct DispatchedCreate {
     permit: crate::replacement::CreatePermit,
-    started_at: Timestamp,
+    slot: Arc<CreateSlot>,
+    cancellation: crate::provider::CreateCallCancellationReporter,
 }
 
 impl DispatchedCreate {
-    pub(crate) fn prepared_write(&self) -> &super::PreparedWrite<crate::provider::CreateRequest> {
-        self.permit.prepared_write()
-    }
     pub(crate) fn started_at(&self) -> &Timestamp {
-        &self.started_at
+        self.slot.record.started_at()
     }
-    pub(crate) fn into_permit(self) -> crate::replacement::CreatePermit {
-        self.permit
+    pub(crate) fn into_parts(
+        self,
+    ) -> (
+        crate::replacement::CreatePermit,
+        crate::provider::CreateCallCancellationReporter,
+    ) {
+        (self.permit, self.cancellation)
     }
 }
 
@@ -238,22 +265,11 @@ pub async fn dispatch_create_for_writeback<P: HostProvider + ?Sized>(
 
 async fn dispatch_recorded_create<P: HostProvider + ?Sized>(
     provider: &P,
-    mut recorded: RecordedCreate,
+    recorded: RecordedCreate,
 ) -> Result<HostCreateOutcome, HostCreateFailure> {
-    let slot = recorded
-        .slot
-        .take()
-        .expect("recorded create owns its progress slot");
-    let (reporter, cancellation) = crate::provider::CreateCallCancellationReporter::channel();
-    slot.dispatch(cancellation);
-    let dispatched = DispatchedCreate {
-        permit: recorded
-            .permit
-            .take()
-            .expect("recorded create owns its permit"),
-        started_at: slot.record.started_at().clone(),
-    };
-    let (permit, attempt) = crate::provider::CreateAttempt::from_dispatched(dispatched, reporter);
+    let dispatched = recorded.into_dispatched();
+    let slot = Arc::clone(&dispatched.slot);
+    let (permit, attempt) = crate::provider::CreateAttempt::from_dispatched(dispatched);
     let (request, writeback) = permit.into_write().into_parts();
     let id = request.resource().id.clone();
     let request_attributes = writeback.sent_attributes().as_set();
@@ -305,10 +321,11 @@ struct WrittenCreate;
 
 /// One synchronized value owns durability, dispatch and terminal classification.
 enum CreateProgress {
-    Recorded {
-        permit: Option<Box<crate::replacement::CreatePermit>>,
+    Recording {
+        permit: Box<crate::replacement::CreatePermit>,
         written: Option<Result<WrittenCreate, CheckpointWriteError>>,
     },
+    Recorded,
     Dispatched(crate::provider::CreateCallCancellationReceiver),
     Settled {
         outcome: CreateSettlement,
@@ -337,7 +354,7 @@ enum CreateSettlement {
 }
 
 pub(crate) struct CreateSlot {
-    record: UnknownCreateOutcome,
+    record: Arc<UnknownCreateOutcome>,
     progress: Mutex<CreateProgress>,
     changed: Notify,
 }
@@ -350,19 +367,13 @@ impl CreateSlot {
 
     fn withdraw(&self) {
         let mut progress = self.progress.lock().expect("create progress poisoned");
-        if matches!(*progress, CreateProgress::Recorded { .. }) {
+        if matches!(
+            *progress,
+            CreateProgress::Recording { .. } | CreateProgress::Recorded
+        ) {
             *progress = CreateProgress::Withdrawn;
             self.changed.notify_one();
         }
-    }
-
-    fn dispatch(&self, cancellation: crate::provider::CreateCallCancellationReceiver) {
-        let mut progress = self.progress.lock().expect("create progress poisoned");
-        assert!(
-            matches!(*progress, CreateProgress::Recorded { permit: None, .. }),
-            "only a written permit can dispatch its recorded slot"
-        );
-        *progress = CreateProgress::Dispatched(cancellation);
     }
 
     fn settle(&self, outcome: &Result<HostCreateOutcome, HostCreateFailure>) {
@@ -399,10 +410,7 @@ impl CreateSlot {
 
     fn acknowledge(&self, result: Result<WrittenCreate, CheckpointWriteError>) {
         let mut progress = self.progress.lock().expect("create progress poisoned");
-        if let CreateProgress::Recorded {
-            permit: Some(_),
-            written,
-        } = &mut *progress
+        if let CreateProgress::Recording { written, .. } = &mut *progress
             && written.is_none()
         {
             *written = Some(result);
@@ -413,10 +421,7 @@ impl CreateSlot {
     fn pending_write(&self) -> bool {
         matches!(
             *self.progress.lock().expect("create progress poisoned"),
-            CreateProgress::Recorded {
-                permit: Some(_),
-                written: None
-            }
+            CreateProgress::Recording { written: None, .. }
         )
     }
 
@@ -430,9 +435,9 @@ impl CreateSlot {
         for report in reports {
             progress.settle(match report {
                 crate::provider::CancelledCreateReport::NotCreated => CreateSettlement::NotCreated,
-                crate::provider::CancelledCreateReport::OutcomeUnknown(unknown) => {
-                    debug_assert_eq!(unknown.id(), self.record.id());
-                    // Retain the original durable timestamp and issued names.
+                crate::provider::CancelledCreateReport::OutcomeUnknown(_unknown) => {
+                    // The installed receiver is bound to this slot's original
+                    // record; its sender carries only a status, with no address.
                     CreateSettlement::Unknown
                 }
             });
@@ -497,56 +502,60 @@ impl Drop for RecordAcknowledgement {
 }
 
 pub(super) struct PendingRecordedCreate {
-    slot: Option<Arc<CreateSlot>>,
+    guard: CreateRecordGuard,
 }
 impl PendingRecordedCreate {
     #[cfg(test)]
     pub(super) fn slot(&self) -> &Arc<CreateSlot> {
-        self.slot.as_ref().unwrap()
+        &self.guard.slot
     }
 
     pub(super) fn delete_receipts(&self) -> Vec<super::input_discharge::DeleteDischargeReceipt> {
         let progress = self
+            .guard
             .slot
-            .as_ref()
-            .unwrap()
             .progress
             .lock()
             .expect("create progress poisoned");
         match &*progress {
-            CreateProgress::Recorded {
-                permit: Some(permit),
-                ..
-            } => permit.prepared_write().delete_receipts(),
+            CreateProgress::Recording { permit, .. } => permit.prepared_write().delete_receipts(),
             _ => Vec::new(),
         }
     }
 
-    pub(super) async fn wait(mut self) -> Result<RecordedCreate, CheckpointWriteError> {
-        let slot = Arc::clone(self.slot.as_ref().expect("pending create owns its slot"));
+    pub(super) async fn wait(self) -> Result<RecordedCreate, CheckpointWriteError> {
+        let slot = Arc::clone(&self.guard.slot);
         loop {
             let changed = slot.changed.notified();
             let ready = {
                 let mut progress = slot.progress.lock().expect("create progress poisoned");
-                match &mut *progress {
-                    CreateProgress::Recorded { permit, written } => match written.take() {
-                        Some(Ok(written)) => Some(Ok((
-                            *permit.take().expect("one waiter owns the recorded permit"),
-                            written,
-                        ))),
+                match std::mem::replace(&mut *progress, CreateProgress::Withdrawn) {
+                    CreateProgress::Recording { permit, written } => match written {
+                        Some(Ok(written)) => {
+                            *progress = CreateProgress::Recorded;
+                            Some(Ok((*permit, written)))
+                        }
                         Some(Err(error)) => Some(Err(error)),
-                        None => None,
+                        None => {
+                            *progress = CreateProgress::Recording {
+                                permit,
+                                written: None,
+                            };
+                            None
+                        }
                     },
-                    _ => Some(Err(CheckpointWriteError::new(CheckpointNotWritten))),
+                    other => {
+                        *progress = other;
+                        Some(Err(CheckpointWriteError::new(CheckpointNotWritten)))
+                    }
                 }
             };
             if let Some(ready) = ready {
                 drop(changed);
                 let (permit, written) = ready?;
-                self.slot = None;
                 return Ok(RecordedCreate {
-                    permit: Some(permit),
-                    slot: Some(slot),
+                    permit,
+                    guard: self.guard,
                     _written: written,
                 });
             }
@@ -554,14 +563,6 @@ impl PendingRecordedCreate {
         }
     }
 }
-impl Drop for PendingRecordedCreate {
-    fn drop(&mut self) {
-        if let Some(slot) = &self.slot {
-            slot.withdraw();
-        }
-    }
-}
-
 /// The accumulator's single entry for an initial create, including publication ownership.
 pub(super) struct CreateEntry {
     pub(super) slot: Arc<CreateSlot>,
@@ -572,11 +573,13 @@ impl CreateEntry {
     pub(super) fn register(
         permit: crate::replacement::CreatePermit,
     ) -> (Self, PendingRecordedCreate) {
-        let record = UnknownCreateOutcome::from_prepared_create(permit.prepared_write());
+        let record = Arc::new(UnknownCreateOutcome::from_prepared_create(
+            permit.prepared_write(),
+        ));
         let slot = Arc::new(CreateSlot {
             record,
-            progress: Mutex::new(CreateProgress::Recorded {
-                permit: Some(Box::new(permit)),
+            progress: Mutex::new(CreateProgress::Recording {
+                permit: Box::new(permit),
                 written: None,
             }),
             changed: Notify::new(),
@@ -586,7 +589,9 @@ impl CreateEntry {
             slot: Arc::downgrade(&slot),
         });
         let pending = PendingRecordedCreate {
-            slot: Some(Arc::clone(&slot)),
+            guard: CreateRecordGuard {
+                slot: Arc::clone(&slot),
+            },
         };
         (
             Self {
@@ -615,7 +620,9 @@ impl AccumulatedApplied {
     pub(super) fn snapshot(&self) -> super::Applied {
         match self {
             Self::Settled(applied) => applied.as_ref().clone(),
-            Self::Create(entry) => super::Applied::CreateOutcomeUnknown(entry.slot.record.clone()),
+            Self::Create(entry) => {
+                super::Applied::CreateOutcomeUnknown(entry.slot.record.as_ref().clone())
+            }
         }
     }
 
@@ -1026,7 +1033,7 @@ pub(crate) fn dispatch_fixture_create_outcome<'a, P: HostProvider + ?Sized>(
     let recorded = crate::test_utils::provider_text::block_on(waiting.wait())
         .expect("fixture record was written");
     let cancellation = crate::test_utils::prepared_write::CreateCancellationFixture::new(
-        Arc::clone(recorded.slot.as_ref().unwrap()),
+        Arc::clone(&recorded.guard.slot),
     );
     (dispatch_recorded_create(provider, recorded), cancellation)
 }

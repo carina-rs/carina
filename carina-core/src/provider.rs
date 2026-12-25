@@ -31,7 +31,7 @@ pub use carina_provider_protocol::types::{
 
 use crate::binding_index::SecretPreservingAttributes;
 use crate::executor::PreparedCreateWriteback;
-use crate::parser::{ProviderConfig, StateBlockAddress};
+use crate::parser::ProviderConfig;
 #[cfg(test)]
 use crate::provider_text::OpaqueFixtureDisplay as _;
 use crate::provider_text::{
@@ -4553,24 +4553,40 @@ impl<W> InFlightCreate<W> {
         }
     }
 
-    /// Re-key a continuation only inside core's checked move seams.
-    ///
-    /// `StateBlockAddress` has no provider-instance field. The issuing route
-    /// is therefore preserved by construction while the persisted address is
-    /// changed.
+    /// Re-key a continuation and its decode evidence along its authorized move.
+    /// The issuing provider instance is preserved. All source checks finish
+    /// before either the payload or its evidence changes.
     ///
     /// ```compile_fail,E0624
-    /// use carina_core::provider::InFlightCreate;
-    /// use carina_core::parser::StateBlockAddress;
-    /// fn bypass_route_check(pending: InFlightCreate, to: StateBlockAddress) {
-    ///     let _ = pending.rebind_for_move(to);
+    /// use carina_core::{effect::MoveAuthority, provider::InFlightCreate};
+    /// fn bypass_route_check(mut pending: InFlightCreate, authority: &MoveAuthority<'_>) {
+    ///     let _ = pending.rebind_for_move(authority);
     /// }
     /// ```
-    pub(crate) fn rebind_for_move(mut self, to: StateBlockAddress) -> Self {
-        self.loaded_row = self
+    pub(crate) fn rebind_for_move(
+        &mut self,
+        authority: &crate::effect::MoveAuthority<'_>,
+    ) -> Result<(), crate::differ::CurrentMoveRoutingMismatch> {
+        if self.id != *authority.from() {
+            return Err(crate::differ::CurrentMoveRoutingMismatch::new(
+                &self.id,
+                authority.from(),
+            ));
+        }
+        if let PendingRecord::Fresh(pending) = &self.pending
+            && pending.id != *authority.from()
+        {
+            return Err(crate::differ::CurrentMoveRoutingMismatch::new(
+                &pending.id,
+                authority.from(),
+            ));
+        }
+        let loaded_row = self
             .loaded_row
             .as_ref()
-            .map(|loaded| Arc::new(loaded.rebind_for_move(&to)));
+            .map(|loaded| loaded.rebind_for_move(authority).map(Arc::new))
+            .transpose()?;
+        let to = authority.destination_address();
         let to = ResourceId::with_provider_identity(
             to.provider,
             to.resource_type,
@@ -4581,7 +4597,20 @@ impl<W> InFlightCreate<W> {
         if let PendingRecord::Fresh(pending) = &mut self.pending {
             pending.id = to;
         }
-        self
+        self.loaded_row = loaded_row;
+        Ok(())
+    }
+
+    /// Normalize each owned address without introducing another identity.
+    pub(crate) fn canonicalize_address(&mut self) {
+        canonicalize_create_address(&mut self.id);
+        if let PendingRecord::Fresh(pending) = &mut self.pending {
+            canonicalize_create_address(&mut pending.id);
+        }
+        self.loaded_row = self
+            .loaded_row
+            .as_ref()
+            .map(|loaded| Arc::new(loaded.canonicalize_address()));
     }
 
     pub(crate) fn validate_fresh_sent(
@@ -4738,7 +4767,7 @@ impl Drop for PendingCallEgress {
 /// let _: StateRowUnknownCreateOutcome = serde_json::from_str("{}").unwrap();
 /// ```
 ///
-/// Neither construction nor rebinding accepts an arbitrary ID outside core.
+/// Construction is private; core can rebind only through matching move authority.
 ///
 /// ```compile_fail,E0624
 /// use std::collections::BTreeMap;
@@ -4827,21 +4856,57 @@ impl UnknownCreateOutcome {
         &self.issued_names
     }
 
-    pub(crate) fn rebind_for_move(&mut self, id: ResourceId) {
-        self.id = id;
+    pub(crate) fn rebind_for_move(
+        &mut self,
+        authority: &crate::effect::MoveAuthority<'_>,
+    ) -> Result<(), crate::differ::CurrentMoveRoutingMismatch> {
+        if self.id != *authority.from() {
+            return Err(crate::differ::CurrentMoveRoutingMismatch::new(
+                &self.id,
+                authority.from(),
+            ));
+        }
+        self.id = authority.to().clone();
+        Ok(())
+    }
+
+    pub(crate) fn canonicalize_address(&mut self) {
+        canonicalize_create_address(&mut self.id);
+    }
+}
+
+/// Canonicalization accepts only the address being normalized, never a target.
+fn canonicalize_create_address(id: &mut ResourceId) {
+    if let Some(identity) = id.identity_str() {
+        let canonical = crate::utils::canonicalize_map_key_address(identity);
+        id.identity = crate::resource::ResourceIdentityState::Resolved(
+            crate::resource::ResourceIdentity::new(canonical),
+        );
     }
 }
 
 #[derive(Debug)]
 pub(crate) struct CreateCallCancellationReporter {
-    sender: mpsc::Sender<CancelledCreateReport>,
+    sender: mpsc::Sender<CancelledCreateStatus>,
 }
 
 impl CreateCallCancellationReporter {
-    pub(crate) fn channel() -> (Self, CreateCallCancellationReceiver) {
+    pub(crate) fn channel(
+        record: Arc<UnknownCreateOutcome>,
+    ) -> (Self, CreateCallCancellationReceiver) {
         let (sender, receiver) = mpsc::channel();
-        (Self { sender }, CreateCallCancellationReceiver { receiver })
+        (
+            Self { sender },
+            CreateCallCancellationReceiver { record, receiver },
+        )
     }
+}
+
+/// The sender cannot substitute a record or address in a cancellation report.
+#[derive(Debug)]
+enum CancelledCreateStatus {
+    NotCreated,
+    OutcomeUnknown,
 }
 
 /// The only two states a dropped started guest create can report.
@@ -4856,12 +4921,21 @@ pub(crate) enum CancelledCreateReport {
 #[derive(Debug)]
 #[doc(hidden)]
 pub struct CreateCallCancellationReceiver {
-    receiver: mpsc::Receiver<CancelledCreateReport>,
+    record: Arc<UnknownCreateOutcome>,
+    receiver: mpsc::Receiver<CancelledCreateStatus>,
 }
 
 impl CreateCallCancellationReceiver {
     pub(crate) fn drain(&self) -> Vec<CancelledCreateReport> {
-        self.receiver.try_iter().collect()
+        self.receiver
+            .try_iter()
+            .map(|status| match status {
+                CancelledCreateStatus::NotCreated => CancelledCreateReport::NotCreated,
+                CancelledCreateStatus::OutcomeUnknown => {
+                    CancelledCreateReport::OutcomeUnknown(self.record.as_ref().clone())
+                }
+            })
+            .collect()
     }
 }
 
@@ -5016,13 +5090,12 @@ impl GuestCallFailure {
 }
 
 fn report_cancelled_guest_create(attempt: CreateAttempt, may_have_dispatched: bool) {
-    let (report, cancellation) = if may_have_dispatched {
-        let (unknown, cancellation) = attempt.into_unknown_outcome();
-        (CancelledCreateReport::OutcomeUnknown(unknown), cancellation)
+    let status = if may_have_dispatched {
+        CancelledCreateStatus::OutcomeUnknown
     } else {
-        (CancelledCreateReport::NotCreated, attempt.cancellation)
+        CancelledCreateStatus::NotCreated
     };
-    let _send_result = cancellation.sender.send(report);
+    let _send_result = attempt.cancellation.sender.send(status);
 }
 
 /// Inspectable classification carried by an opaque [`CreateFailure`].
@@ -5622,29 +5695,35 @@ pub struct CreateAttempt {
 impl CreateAttempt {
     pub(crate) fn from_dispatched(
         dispatched: crate::executor::checkpoint::DispatchedCreate,
-        cancellation: CreateCallCancellationReporter,
     ) -> (crate::replacement::CreatePermit, Self) {
-        let write = dispatched.prepared_write();
+        let started_at = dispatched.started_at().clone();
+        let (permit, cancellation) = dispatched.into_parts();
+        let write = permit.prepared_write();
         let attempt = Self {
             prefixes: write.request().resource().prefixes.clone(),
             id: write.request().resource().id.clone(),
-            started_at: dispatched.started_at().clone(),
+            started_at,
             issued_names: write.create_writeback().issued_names().clone(),
             cancellation,
         };
-        (dispatched.into_permit(), attempt)
+        (permit, attempt)
     }
 
     #[cfg(test)]
     pub(crate) fn new(id: ResourceId) -> (Self, CreateCallCancellationReceiver) {
-        let (reporter, receiver) = CreateCallCancellationReporter::channel();
+        let record = Arc::new(UnknownCreateOutcome::new(
+            id,
+            Timestamp::now(),
+            serde_json::from_str("{}").expect("empty issued-name fixture must decode"),
+            BTreeMap::new(),
+        ));
+        let (reporter, receiver) = CreateCallCancellationReporter::channel(Arc::clone(&record));
         (
             Self {
-                prefixes: BTreeMap::new(),
-                id,
-                started_at: Timestamp::now(),
-                issued_names: serde_json::from_str("{}")
-                    .expect("empty issued-name fixture must decode"),
+                prefixes: record.prefixes.clone(),
+                id: record.id.clone(),
+                started_at: record.started_at.clone(),
+                issued_names: record.issued_names.clone(),
                 cancellation: reporter,
             },
             receiver,
@@ -5897,11 +5976,11 @@ enum ResumeAuthorization {
 ///     poll.resend();
 /// }
 /// ```
-/// A bare continuation cannot grant polling authority.
+/// Only core can construct polling requests from loaded continuation authority.
 ///
-/// ```compile_fail,E0308
-/// use carina_core::{executor::PreparedWrite, provider::{CreateRequest, InFlightCreate, PollCreateRequest}};
-/// fn bare(pending: InFlightCreate, write: PreparedWrite<CreateRequest>) {
+/// ```compile_fail,E0624
+/// use carina_core::{executor::PreparedWrite, provider::{CreateRequest, ResumableCreate, PollCreateRequest}};
+/// fn bypass(pending: ResumableCreate, write: PreparedWrite<CreateRequest>) {
 ///     let _ = PollCreateRequest::new(pending, write);
 /// }
 /// ```
@@ -5913,7 +5992,7 @@ pub struct PollCreateRequest {
 }
 
 impl PollCreateRequest {
-    pub fn new(
+    pub(crate) fn new(
         pending: ResumableCreate,
         write: crate::executor::PreparedWrite<CreateRequest>,
     ) -> Result<Self, HostError> {
@@ -12626,12 +12705,19 @@ mod tests {
     }
 
     fn loaded_create_for_resume_test(identifier: Option<&str>) -> InFlightCreate {
+        loaded_create_at_for_resume_test("source", identifier)
+    }
+
+    fn loaded_create_at_for_resume_test(
+        identity: &str,
+        identifier: Option<&str>,
+    ) -> InFlightCreate {
         let document = serde_json::json!({
             "version": crate::state_document::CURRENT_STATE_VERSION,
             "exports_version": crate::state_document::CURRENT_EXPORTS_VERSION,
             "serial": 1, "lineage": "resume-proof", "carina_version": "test",
             "resources": [{
-                "provider": "mock", "resource_type": "test.resource", "identity": "source",
+                "provider": "mock", "resource_type": "test.resource", "identity": identity,
                 "directives": {"provider_instance": "east"},
                 "prefixes": {"name": "issued-"},
                 "current": {
@@ -12671,6 +12757,21 @@ mod tests {
             );
             let effect: Effect = Effect::Move(MoveEdge::for_test(from.clone(), to.clone(), None));
             let authority = effect.move_authority().unwrap();
+            let mut unknown = UnknownCreateOutcome::new(
+                pending.id().clone(),
+                pending.started_at().clone(),
+                pending.issued_names().clone(),
+                pending.prefixes().clone(),
+            );
+            let unknown_before = unknown.clone();
+            unknown.rebind_for_move(&authority).unwrap();
+            assert_eq!(unknown.id(), to.as_inner());
+            assert_eq!(
+                serde_json::to_value(&unknown).unwrap(),
+                serde_json::to_value(&unknown_before).unwrap()
+            );
+            unknown.rebind_for_move(&authority.reversed()).unwrap();
+            assert_eq!(unknown, unknown_before);
             let mut current = Current::CreateInFlight(pending);
             current.rebind_for_move(&authority).unwrap();
             let Current::CreateInFlight(moved) = &current else {
@@ -12700,6 +12801,204 @@ mod tests {
             );
             assert!(ResumableCreate::from_loaded(restored).is_some());
         }
+    }
+
+    #[test]
+    fn create_payload_moves_require_matching_authority_and_preserve_mismatches() {
+        use crate::effect::MoveEdge;
+        use crate::resource::ResolvedResourceId;
+        for from in [
+            ResolvedResourceId::with_provider_identity(
+                "mock",
+                "test.resource",
+                "other",
+                Some("east".into()),
+            ),
+            ResolvedResourceId::with_provider_identity(
+                "mock",
+                "test.resource",
+                "source",
+                Some("west".into()),
+            ),
+        ] {
+            let mut pending = loaded_create_for_resume_test(None);
+            let before = pending.clone();
+            let edge = MoveEdge::for_test(
+                from,
+                ResolvedResourceId::with_provider_identity(
+                    "mock",
+                    "test.resource",
+                    "destination",
+                    Some("east".into()),
+                ),
+                None,
+            );
+            let authority = edge.authority();
+            assert!(pending.rebind_for_move(&authority).is_err());
+            assert_eq!(pending.id(), before.id());
+            assert_eq!(pending.prefixes(), before.prefixes());
+            assert_eq!(pending.dependency_bindings, before.dependency_bindings);
+            assert_eq!(
+                serde_json::to_value(&pending).unwrap(),
+                serde_json::to_value(&before).unwrap()
+            );
+            assert!(Arc::ptr_eq(
+                pending.loaded_row.as_ref().unwrap(),
+                before.loaded_row.as_ref().unwrap()
+            ));
+            let loaded = pending.loaded_row.as_ref().unwrap();
+            assert!(loaded.rebind_for_move(&authority).is_err());
+            assert_eq!(loaded.row().id().as_inner(), before.id());
+            let mut unknown = UnknownCreateOutcome::new(
+                pending.id().clone(),
+                pending.started_at().clone(),
+                pending.issued_names().clone(),
+                pending.prefixes().clone(),
+            );
+            let unknown_before = unknown.clone();
+            assert!(unknown.rebind_for_move(&authority).is_err());
+            assert_eq!(unknown, unknown_before);
+        }
+    }
+
+    #[test]
+    fn move_rejects_loaded_evidence_for_another_source_without_mutation() {
+        use crate::effect::MoveEdge;
+        use crate::resource::ResolvedResourceId;
+        let mut pending = loaded_create_for_resume_test(None);
+        pending.loaded_row = loaded_create_at_for_resume_test("other", None).loaded_row;
+        let before = pending.clone();
+        let edge = MoveEdge::for_test(
+            ResolvedResourceId::new(pending.id().clone()),
+            ResolvedResourceId::with_provider_identity(
+                "mock",
+                "test.resource",
+                "destination",
+                Some("east".into()),
+            ),
+            None,
+        );
+        let authority = edge.authority();
+        assert_eq!(
+            pending.rebind_for_move(&authority),
+            Err(crate::differ::CurrentMoveRoutingMismatch::new(
+                before.loaded_row.as_ref().unwrap().row().id().as_inner(),
+                authority.from(),
+            ))
+        );
+        assert_eq!(pending.id(), before.id());
+        assert_eq!(pending.prefixes(), before.prefixes());
+        assert_eq!(pending.dependency_bindings, before.dependency_bindings);
+        assert_eq!(
+            serde_json::to_value(&pending).unwrap(),
+            serde_json::to_value(&before).unwrap()
+        );
+        assert!(Arc::ptr_eq(
+            pending.loaded_row.as_ref().unwrap(),
+            before.loaded_row.as_ref().unwrap()
+        ));
+    }
+
+    #[test]
+    fn create_payload_canonicalization_preserves_its_own_identity_and_evidence() {
+        use crate::state_document::CurrentInstance;
+        let raw = "source['entry']";
+        let canonical = crate::utils::canonicalize_map_key_address(raw);
+        assert_ne!(canonical, raw, "fixture must exercise a spelling change");
+        let pending = loaded_create_at_for_resume_test(raw, None);
+        let before = serde_json::to_value(&pending).unwrap();
+        let mut current = CurrentInstance::CreateInFlight { pending };
+        current.canonicalize_address();
+        let CurrentInstance::CreateInFlight { pending } = current else {
+            panic!("canonicalization must keep the continuation");
+        };
+        assert_eq!(pending.id().identity_str(), Some(canonical.as_str()));
+        assert_eq!(pending.id().provider, "mock");
+        assert_eq!(pending.id().resource_type, "test.resource");
+        assert_eq!(pending.id().provider_instance.as_deref(), Some("east"));
+        assert_eq!(
+            pending.loaded_row.as_ref().unwrap().row().id().as_inner(),
+            pending.id()
+        );
+        assert!(ResumableCreate::from_loaded(&pending).is_some());
+        assert_eq!(serde_json::to_value(&pending).unwrap(), before);
+        let mut unknown = UnknownCreateOutcome::new(
+            ResourceId::with_provider_identity("mock", "test.resource", raw, Some("east".into())),
+            pending.started_at().clone(),
+            pending.issued_names().clone(),
+            pending.prefixes().clone(),
+        );
+        let unknown_before = serde_json::to_value(&unknown).unwrap();
+        let mut current = CurrentInstance::CreateOutcomeUnknown {
+            unknown: unknown.clone(),
+        };
+        current.canonicalize_address();
+        let CurrentInstance::CreateOutcomeUnknown {
+            unknown: canonical_unknown,
+        } = current
+        else {
+            panic!("canonicalization must keep the unknown create");
+        };
+        assert_eq!(canonical_unknown.id(), pending.id());
+        assert_eq!(
+            serde_json::to_value(&canonical_unknown).unwrap(),
+            unknown_before
+        );
+        unknown.canonicalize_address();
+        assert_eq!(unknown, canonical_unknown);
+    }
+
+    #[test]
+    fn canonicalization_cannot_readdress_loaded_evidence_to_another_identity() {
+        use crate::state_document::CurrentInstance;
+        let mut pending = loaded_create_for_resume_test(None);
+        let loaded = Arc::clone(pending.loaded_row.as_ref().unwrap());
+        let canonical = crate::utils::canonicalize_map_key_address("other['entry']");
+        pending.id = ResourceId::with_provider_identity(
+            "mock",
+            "test.resource",
+            "other['entry']",
+            Some("east".into()),
+        );
+        let mut current = CurrentInstance::CreateInFlight { pending };
+        current.canonicalize_address();
+        let CurrentInstance::CreateInFlight { pending } = current else {
+            panic!("canonicalization must keep the continuation");
+        };
+        assert_eq!(pending.id().identity_str(), Some(canonical.as_str()));
+        assert_eq!(pending.loaded_row.as_ref().unwrap().row(), loaded.row());
+        assert!(
+            ResumableCreate::from_loaded(&pending).is_none(),
+            "normalizing spelling must not grant another row's resume authority"
+        );
+    }
+
+    #[test]
+    fn cancellation_reports_materialize_only_the_bound_record() {
+        let pending = loaded_create_for_resume_test(None);
+        let original = UnknownCreateOutcome::new(
+            pending.id().clone(),
+            pending.started_at().clone(),
+            pending.issued_names().clone(),
+            pending.prefixes().clone(),
+        );
+        let (cancellation, receiver) =
+            CreateCallCancellationReporter::channel(Arc::new(original.clone()));
+        let attempt = CreateAttempt {
+            prefixes: BTreeMap::new(),
+            id: ResourceId::with_provider_identity("mock", "test.resource", "other", None),
+            started_at: Timestamp::now(),
+            issued_names: IssuedNames::NotRecorded,
+            cancellation,
+        };
+        let call = attempt.start_guest_call();
+        call.egress_recorder().begin_request().dispatched();
+        drop(call);
+        let reports = receiver.drain();
+        let [CancelledCreateReport::OutcomeUnknown(unknown)] = reports.as_slice() else {
+            panic!("the sent cancellation must retain its bound record");
+        };
+        assert_eq!(unknown, &original);
     }
 
     #[test]

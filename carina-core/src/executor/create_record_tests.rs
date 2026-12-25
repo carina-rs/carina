@@ -342,6 +342,29 @@ fn unrelated_applied_outcome_cannot_remove_an_unsettled_create_record() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn dropping_an_unpolled_dispatch_future_withdraws_the_unsent_record() {
+    let (mut accumulator, _) = ExecutionAccumulator::<ModuleSource>::new(ExecutionResult::empty());
+    let pending = accumulator
+        .record_create(crate::test_utils::prepared_write::create_permit(
+            &make_resource("unpolled", &[]),
+        ))
+        .expect("fixture create entry is vacant");
+    accumulator.publish_if_dirty(&ExecutionCheckpointSink::noop());
+    let recorded = pending.wait().await.unwrap();
+    let provider = MockProvider::new();
+    let boundary = crate::provider::ProviderBoundary::fixture(&provider);
+    let dispatch = recorded.dispatch(&boundary);
+    drop(dispatch);
+    assert!(provider.calls().is_empty());
+    assert!(
+        accumulator
+            .finish(&ExecutionCheckpointSink::noop())
+            .applied_states
+            .is_empty()
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn provider_failure_settles_slot_before_basic_result_processing() {
     let (mut accumulator, _) = ExecutionAccumulator::<ModuleSource>::new(ExecutionResult::empty());
     let pending = accumulator

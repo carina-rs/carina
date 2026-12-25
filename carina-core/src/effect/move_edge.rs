@@ -115,12 +115,11 @@ impl<'a> MoveAuthority<'a> {
         )
     }
 
-    /// Restore the source address before replaying this saved move.
-    pub(crate) fn source_address(&self) -> StateBlockAddress {
-        StateBlockAddress::new(
-            self.from.provider().to_string(),
-            self.from.resource_type().to_string(),
-            self.from.identity().clone(),
-        )
+    /// Restore through the same checked move seam, with this edge reversed.
+    pub(crate) fn reversed(&self) -> Self {
+        Self {
+            from: self.to,
+            to: self.from,
+        }
     }
 }
