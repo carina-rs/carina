@@ -517,21 +517,40 @@ pub(crate) fn fixture_unknown_create_outcome(
 }
 
 #[cfg(test)]
+/// A persisted continuation loaded through the real state-document decoder.
 pub(crate) fn fixture_in_flight_create(
     id: &carina_core::resource::ResourceId,
     token: impl Into<String>,
     identifier: Option<&str>,
     sent: carina_core::provider::Sent,
 ) -> carina_core::provider::InFlightCreate {
-    fixture_in_flight_create_for_resource(
-        fixture_create_resource(id, &sent),
-        token,
-        identifier,
-        sent,
+    let resource = fixture_create_resource(id, &sent);
+    let resolved =
+        carina_core::resource::ResolvedResource::new(resource.clone().into_value_snapshot());
+    let pending = fixture_in_flight_create_for_resource(resource, token, identifier, sent);
+    let row = carina_state::ResourceState::from_in_flight(
+        carina_state::CreateRowResources::new([&resolved])
+            .expect("fixture has one resource")
+            .in_flight(&pending)
+            .expect("fixture continuation matches its resource"),
+        None,
+        None,
+        None,
+        &carina_core::differ::exact_comparison_context_for_tests(),
     )
+    .expect("fixture continuation can be persisted");
+    let mut state = carina_state::StateFile::new();
+    state.upsert_resource(row).expect("fixture state is valid");
+    let encoded = serde_json::to_string(&state).expect("fixture state serializes");
+    let decoded = carina_state::state::load_state(&encoded).expect("fixture state decodes");
+    match decoded.build_state_for_resource(id) {
+        carina_core::resource::Current::CreateInFlight(pending) => pending,
+        current => panic!("decoded fixture must contain an in-flight create: {current:?}"),
+    }
 }
 
 #[cfg(test)]
+/// A fresh provider outcome for writeback tests that exercise first persistence.
 pub(crate) fn fixture_in_flight_create_for_resource(
     resource: carina_core::resource::Resource,
     token: impl Into<String>,
