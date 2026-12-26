@@ -1,4 +1,4 @@
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 /// Shared terminal progress, including effects materialized while calls run.
 #[derive(Debug, Clone)]
@@ -17,14 +17,18 @@ impl ProgressCounter {
         }
     }
 
+    fn lock(&self) -> MutexGuard<'_, ProgressInfo> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     pub fn add_total(&self, additional: usize) {
-        self.state.lock().expect("progress counter poisoned").total += additional;
+        self.lock().total += additional;
     }
 
     /// Assign the number immediately before emitting a terminal event.
     pub fn emit_terminal<R>(&self, emit: impl for<'a> FnOnce(&'a ProgressInfo) -> R) -> R {
         let progress = {
-            let mut state = self.state.lock().expect("progress counter poisoned");
+            let mut state = self.lock();
             state.completed += 1;
             ProgressInfo {
                 completed: state.completed,
@@ -37,7 +41,7 @@ impl ProgressCounter {
     /// Meta effects report progress without consuming an actionable number.
     pub fn emit_without_number<R>(&self, emit: impl for<'a> FnOnce(&'a ProgressInfo) -> R) -> R {
         let progress = {
-            let state = self.state.lock().expect("progress counter poisoned");
+            let state = self.lock();
             ProgressInfo {
                 completed: state.completed,
                 total: state.total,
@@ -82,6 +86,27 @@ impl ProgressInfo {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::panic::catch_unwind;
+
+    #[test]
+    fn poisoned_counter_numbers_the_next_emission() {
+        let counter = ProgressCounter::with_completed(1, 3);
+        assert!(
+            catch_unwind(|| {
+                let _guard = counter.state.lock().unwrap();
+                panic!("poison progress counter");
+            })
+            .is_err()
+        );
+        assert!(counter.state.is_poisoned());
+        counter.add_total(1);
+        counter.emit_without_number(|progress| {
+            assert_eq!((progress.completed(), progress.total()), (1, 4));
+        });
+        counter.emit_terminal(|progress| {
+            assert_eq!((progress.completed(), progress.total()), (2, 4));
+        });
+    }
 
     #[test]
     fn completion_uses_the_current_materialized_total() {

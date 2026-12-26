@@ -1,7 +1,7 @@
 //! Provider-call time, excluding waits for a shared guest instance.
 
 use std::future::Future;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 use tokio::time::Instant;
 
@@ -70,10 +70,11 @@ struct InstanceWait(Arc<Mutex<PausedTime>>);
 
 impl Drop for InstanceWait {
     fn drop(&mut self) {
-        let mut paused = self.0.lock().expect("call clock poisoned");
-        paused.depth -= 1;
-        if paused.depth == 0 {
-            let since = paused.since.take().expect("active instance wait");
+        let mut paused = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        paused.depth = paused.depth.saturating_sub(1);
+        if paused.depth == 0
+            && let Some(since) = paused.since.take()
+        {
             paused.total += since.elapsed();
         }
     }
@@ -98,8 +99,65 @@ pub async fn while_waiting_for_instance<F: Future>(future: F) -> F::Output {
 mod tests {
     use super::*;
     use futures::{StreamExt, stream::FuturesUnordered};
+    use std::panic::catch_unwind;
     use std::time::Duration;
     use tokio::sync::Mutex;
+
+    fn poisoned_call_clock() -> Arc<std::sync::Mutex<PausedTime>> {
+        let clock = Arc::new(std::sync::Mutex::new(PausedTime {
+            since: Some(Instant::now()),
+            depth: 1,
+            ..Default::default()
+        }));
+        assert!(
+            catch_unwind(|| {
+                let _guard = clock.lock().unwrap();
+                panic!("poison call clock");
+            })
+            .is_err()
+        );
+        assert!(clock.is_poisoned());
+        clock
+    }
+
+    #[test]
+    fn instance_wait_drop_recovers_a_poisoned_clock() {
+        let clock = poisoned_call_clock();
+        drop(InstanceWait(Arc::clone(&clock)));
+        let paused = clock.lock().unwrap_or_else(PoisonError::into_inner);
+        assert_eq!(paused.depth, 0);
+        assert!(paused.since.is_none());
+    }
+
+    #[test]
+    fn instance_wait_drop_preserves_the_original_panic_with_a_poisoned_clock() {
+        let clock = poisoned_call_clock();
+        let result = catch_unwind(|| {
+            let _wait = InstanceWait(Arc::clone(&clock));
+            panic!("original panic");
+        });
+        let payload = result.expect_err("original panic must propagate");
+        assert_eq!(payload.downcast_ref::<&str>(), Some(&"original panic"));
+        let paused = clock.lock().unwrap_or_else(PoisonError::into_inner);
+        assert_eq!(paused.depth, 0);
+        assert!(paused.since.is_none());
+    }
+
+    #[test]
+    fn instance_wait_drop_tolerates_a_missing_start_time() {
+        for depth in [0, 1] {
+            let clock = Arc::new(std::sync::Mutex::new(PausedTime {
+                total: Duration::from_secs(3),
+                depth,
+                ..Default::default()
+            }));
+            drop(InstanceWait(Arc::clone(&clock)));
+            let paused = clock.lock().unwrap();
+            assert_eq!(paused.depth, 0);
+            assert_eq!(paused.total, Duration::from_secs(3));
+            assert!(paused.since.is_none());
+        }
+    }
 
     #[tokio::test(start_paused = true)]
     async fn instance_wait_is_excluded() {
