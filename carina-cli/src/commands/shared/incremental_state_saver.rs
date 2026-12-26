@@ -1,5 +1,5 @@
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, PoisonError};
 
 use carina_core::shutdown::{CleanupInterrupted, LoopStep, ShutdownToken};
 use carina_state::{BackendError, LockedStateWriter, PreparedStateWrite, StateBackend, StateFile};
@@ -102,7 +102,7 @@ impl<S> Drop for ClearCheckpointOnDrop<S> {
         let mut accepting = self
             .accepting
             .lock()
-            .expect("checkpoint publication gate poisoned");
+            .unwrap_or_else(PoisonError::into_inner);
         *accepting = false;
         self.publisher.send_replace(None);
     }
@@ -348,7 +348,7 @@ impl<S> Drop for IncrementalStateSaver<S> {
         *self
             .accepting
             .lock()
-            .expect("checkpoint publication gate poisoned") = false;
+            .unwrap_or_else(PoisonError::into_inner) = false;
         self.publisher.send_replace(None);
         if let Some(task) = self.task.take() {
             task.abort();
@@ -379,15 +379,16 @@ impl<S: Clone + Send + Sync + 'static>
 
 #[cfg(test)]
 mod tests {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use async_trait::async_trait;
     use carina_core::shutdown::ShutdownToken;
     use carina_state::{BackendError, BackendResult, LockInfo, StateBackend, StateFile};
-    use tokio::sync::{Notify, Semaphore};
+    use tokio::sync::{Notify, Semaphore, watch};
 
-    use super::{IncrementalStateSaver, MidRunStateWriter};
+    use super::{ClearCheckpointOnDrop, IncrementalStateSaver, MidRunStateWriter};
     use crate::commands::apply::save_state_unlocked;
     use crate::commands::shared::lock_heartbeat::StateLock;
 
@@ -548,6 +549,73 @@ mod tests {
                 Ok(state)
             },
         )
+    }
+
+    fn poison_gate(accepting: &std::sync::Mutex<bool>) {
+        assert!(
+            catch_unwind(AssertUnwindSafe(|| {
+                let _accepting = accepting.lock().unwrap();
+                panic!("poison checkpoint publication gate for the Drop regression test");
+            }))
+            .is_err()
+        );
+        assert!(accepting.is_poisoned());
+    }
+
+    #[test]
+    fn clear_checkpoint_on_drop_recovers_poisoned_gate() {
+        let accepting = Arc::new(std::sync::Mutex::new(true));
+        let (publisher, _receiver) = watch::channel(Some(Arc::new(1_u64)));
+        let guard = ClearCheckpointOnDrop {
+            publisher: publisher.clone(),
+            accepting: Arc::clone(&accepting),
+        };
+        poison_gate(&accepting);
+
+        let dropped = catch_unwind(AssertUnwindSafe(|| drop(guard)));
+        let still_accepting = *accepting
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let cleared = publisher.borrow().is_none();
+        accepting.clear_poison();
+
+        assert!(
+            dropped.is_ok(),
+            "dropping the checkpoint cleanup guard must not panic"
+        );
+        assert!(!still_accepting, "checkpoint publication must stop");
+        assert!(cleared, "the queued checkpoint must be cleared");
+    }
+
+    #[tokio::test]
+    async fn incremental_state_saver_drop_recovers_poisoned_gate() {
+        let backend = Arc::new(RecordingBackend::slow_first());
+        let saver = start_saver(backend.clone());
+        let accepting = Arc::clone(&saver.accepting);
+        let publisher = saver.publisher();
+        let task = saver.task.as_ref().expect("saver task").abort_handle();
+
+        // A blocked write keeps a missed abort from looking like normal shutdown.
+        publisher.send_replace(Some(Arc::new(1)));
+        backend.first_started.notified().await;
+        publisher.send_replace(Some(Arc::new(2)));
+        poison_gate(&accepting);
+
+        let dropped = catch_unwind(AssertUnwindSafe(|| drop(saver)));
+        let still_accepting = *accepting
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let cleared = publisher.borrow().is_none();
+        tokio::task::yield_now().await;
+        let task_finished = task.is_finished();
+        // Assertion unwinding must also safely drop the task's cleanup guard.
+        accepting.clear_poison();
+        task.abort();
+
+        assert!(dropped.is_ok(), "dropping the state saver must not panic");
+        assert!(!still_accepting, "checkpoint publication must stop");
+        assert!(cleared, "the queued checkpoint must be cleared");
+        assert!(task_finished, "the background saver task must have ended");
     }
 
     #[tokio::test]
