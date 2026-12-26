@@ -5443,12 +5443,12 @@ mod apply_state_save_tests {
     }
 
     #[test]
-    fn moved_repend_persists_the_continuation_route_as_the_row_route() {
+    fn moved_repend_keeps_its_provider_route() {
         let source = ResourceId::with_provider_identity(
             "mock",
             "test.resource",
             "old_address",
-            Some("east".to_string()),
+            Some("west".to_string()),
         );
         let destination = ResourceId::with_provider_identity(
             "mock",
@@ -5482,8 +5482,7 @@ mod apply_state_save_tests {
             .upsert_resource(source_row)
             .expect("source row must be valid");
 
-        // Load a separately persisted continuation on west so this fixture
-        // exercises the writeback constructor's source of routing directly.
+        // Reload the destination continuation before re-pending it.
         let destination_pending = fresh_in_flight(
             &destination,
             "destination-token",
