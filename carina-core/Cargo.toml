@@ -6,7 +6,6 @@ edition = "2024"
 license = "MIT"
 description = "Core library for Carina, a functional infrastructure management tool"
 repository.workspace = true
-homepage.workspace = true
 
 [lints]
 workspace = true
