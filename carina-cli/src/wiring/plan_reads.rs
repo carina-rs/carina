@@ -1345,8 +1345,7 @@ mod tests {
             }]),
             plan([Effect::ResumeCreate {
                 resource: resolved(&r),
-                started_at: carina_core::provider::Timestamp::try_from("2026-10-30T00:00:00Z")
-                    .unwrap(),
+                started_at: "2026-10-30T00:00:00Z".parse().unwrap(),
             }]),
         ] {
             let replaced = ReplacedByPlan::from_plan(&plan);

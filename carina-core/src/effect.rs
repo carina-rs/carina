@@ -2637,8 +2637,7 @@ impl EffectWithSource<ModuleSource> {
                     resource: ResolvedResource::new(
                         Resource::new("test", "x").with_dependency_phase(()),
                     ),
-                    started_at: crate::provider::Timestamp::try_from("2026-10-23T08:00:00Z")
-                        .expect("valid timestamp"),
+                    started_at: "2026-10-23T08:00:00Z".parse().expect("valid timestamp"),
                 },
                 Effect::ResumeCreate { .. }
             ),
@@ -3870,8 +3869,7 @@ mod tests {
                     resource: ResolvedResource::new(
                         Resource::new("test", "x").with_dependency_phase(()),
                     ),
-                    started_at: crate::provider::Timestamp::try_from("2026-10-30T00:00:00Z")
-                        .expect("valid timestamp"),
+                    started_at: "2026-10-30T00:00:00Z".parse().expect("valid timestamp"),
                 },
             ),
             (

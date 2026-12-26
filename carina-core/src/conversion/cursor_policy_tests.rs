@@ -15,7 +15,7 @@ fn conversion_chains_have_one_outer_diagnostic() {
             panic!("typed conversion required: {error:?}");
         };
         let findings = conversion_errors(&report);
-        assert_eq!(findings.as_slice().len(), 1, "{depth}: {findings:?}");
+        assert_eq!(findings.len(), 1, "{depth}: {findings:?}");
         let error = &findings.as_slice()[0];
         assert!(
             error
@@ -359,7 +359,7 @@ fn conversion_boundary_alias_use_takes_precedence_over_unused_definition() {
             panic!("typed conversion finding required");
         };
         let findings = conversion_errors(&report);
-        assert_eq!(findings.as_slice().len(), 1, "{source}: {findings:?}");
+        assert_eq!(findings.len(), 1, "{source}: {findings:?}");
         assert_eq!(
             findings.as_slice()[0].kind(),
             ConversionErrorKind::UnsupportedPosition,
@@ -428,7 +428,7 @@ fn conversion_discarded_union_rejects_ambiguous_identity() {
     };
     let findings = conversion_errors(&report);
     assert_eq!(
-        findings.as_slice().len(),
+        findings.len(),
         2,
         "current and discarded conversions each need the union declaration"
     );
@@ -1296,7 +1296,7 @@ fn conversion_covered_mixed_branches_report_the_convert_once() {
         panic!("typed conversion finding required");
     };
     let findings = conversion_errors(&report);
-    assert_eq!(findings.as_slice().len(), 1, "{findings:?}");
+    assert_eq!(findings.len(), 1, "{findings:?}");
     assert_eq!(
         findings.as_slice()[0].location().span().start_column(),
         source.find("'ok' as").unwrap() + 1

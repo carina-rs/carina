@@ -3181,10 +3181,10 @@ impl TryFrom<String> for Timestamp {
     }
 }
 
-impl TryFrom<&str> for Timestamp {
-    type Error = InvalidTimestamp;
+impl std::str::FromStr for Timestamp {
+    type Err = InvalidTimestamp;
 
-    fn try_from(value: &str) -> Result<Self, Self::Error> {
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
         Self::try_from(value.to_string())
     }
 }
@@ -13016,8 +13016,9 @@ mod tests {
     #[test]
     fn fresh_pending_keeps_the_first_accepted_timestamp_through_poll_and_persistence() {
         let id = ResourceId::with_provider_identity("test", "widget", "example", None);
-        let started_at =
-            Timestamp::try_from("2026-10-23T08:00:00Z").expect("fixture timestamp is valid");
+        let started_at = "2026-10-23T08:00:00Z"
+            .parse::<Timestamp>()
+            .expect("fixture timestamp is valid");
         let first = PendingCreate::new(
             id,
             PendingToken::new("first-token"),
@@ -13041,8 +13042,9 @@ mod tests {
     #[test]
     fn issued_resume_repend_cannot_replace_the_recorded_identifier() {
         let id = ResourceId::with_provider_identity("test", "widget", "example", None);
-        let started_at =
-            Timestamp::try_from("2026-10-23T08:00:00Z").expect("fixture timestamp is valid");
+        let started_at = "2026-10-23T08:00:00Z"
+            .parse::<Timestamp>()
+            .expect("fixture timestamp is valid");
         let original = AppliedIdentifier::new("original-id").expect("valid identifier");
         let pending = PendingCreate::new(
             id,
@@ -13120,8 +13122,9 @@ mod tests {
     fn resumed_partial_success_preserves_persisted_sent_authority() {
         use super::HostResumeOutcomeKind as ResumeOutcomeKind;
         let id = ResourceId::with_provider_identity("test", "widget", "example", None);
-        let started_at =
-            Timestamp::try_from("2026-10-23T08:00:00Z").expect("fixture timestamp is valid");
+        let started_at = "2026-10-23T08:00:00Z"
+            .parse::<Timestamp>()
+            .expect("fixture timestamp is valid");
         let identifier = AppliedIdentifier::new("persisted-id").expect("valid identifier");
         let pending = PendingCreate::new(
             id.clone(),

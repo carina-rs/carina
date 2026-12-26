@@ -144,13 +144,7 @@ impl TypeIdentity {
         {
             return false;
         }
-        if !self.segments.is_empty()
-            && !other.segments.is_empty()
-            && self.segments != other.segments
-        {
-            return false;
-        }
-        true
+        self.segments.is_empty() || other.segments.is_empty() || self.segments == other.segments
     }
 
     /// Whether a value of `self`'s type can be assigned into a sink of
@@ -199,10 +193,7 @@ impl TypeIdentity {
         {
             return false;
         }
-        if !sink.segments.is_empty() && self.segments != sink.segments {
-            return false;
-        }
-        true
+        sink.segments.is_empty() || self.segments == sink.segments
     }
 
     /// The dotted form of `provider + segments`, without the trailing
