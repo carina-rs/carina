@@ -128,7 +128,7 @@ fn handle_event<S>(
                 _ => {}
             }
             let key = EffectProgressKey::new(effect);
-            let timing = format!("took {}", format_duration(*duration)).dimmed(color_mode);
+            let timing = format!("took {}", format_duration(duration.get())).dimmed(color_mode);
             let counter = format_progress(progress).dimmed(color_mode);
             let outcome = NonFailureOutcome::success(format!(
                 "{} {} {}",
@@ -146,7 +146,7 @@ fn handle_event<S>(
             ..
         } => {
             let key = EffectProgressKey::new(effect);
-            let timing = format!("took {}", format_duration(*duration)).dimmed(color_mode);
+            let timing = format!("took {}", format_duration(duration.get())).dimmed(color_mode);
             let counter = format_progress(progress).dimmed(color_mode);
             let [reason, missing, state_recorded] = partial_read_detail_lines(diagnostic);
             let outcome = NonFailureOutcome::partial(
@@ -163,7 +163,7 @@ fn handle_event<S>(
             progress,
         } => {
             let key = EffectProgressKey::new(effect);
-            let timing = format!("took {}", format_duration(*duration)).dimmed(color_mode);
+            let timing = format!("took {}", format_duration(duration.get())).dimmed(color_mode);
             let counter = format_progress(progress).dimmed(color_mode);
             let mut details = vec![failure.to_string()];
             if let Some(recovery) = recovery {
@@ -629,11 +629,10 @@ mod tests {
             &ExecutionEvent::EffectSucceeded {
                 effect: &effect,
                 state: None,
-                duration: Duration::from_millis(123),
-                progress: ProgressInfo {
-                    completed: 1,
-                    total: 1,
-                },
+                duration: carina_core::provider_call_time::ProviderCallTime::for_test(
+                    Duration::from_millis(123),
+                ),
+                progress: &ProgressInfo::for_test(1, 1),
             },
             Path::new("test-project"),
         );
@@ -666,10 +665,7 @@ mod tests {
             &backend,
             &ExecutionEvent::EffectInterrupted {
                 effect: &effect,
-                progress: ProgressInfo {
-                    completed: 1,
-                    total: 3,
-                },
+                progress: &ProgressInfo::for_test(1, 3),
             },
             Path::new("test-project"),
         );
@@ -784,11 +780,10 @@ mod tests {
             &ExecutionEvent::EffectSucceeded {
                 effect: &effect,
                 state: None,
-                duration: Duration::from_millis(123),
-                progress: ProgressInfo {
-                    completed: 1,
-                    total: 3,
-                },
+                duration: carina_core::provider_call_time::ProviderCallTime::for_test(
+                    Duration::from_millis(123),
+                ),
+                progress: &ProgressInfo::for_test(1, 3),
             },
         );
         let lines: Vec<_> = output.lines().collect();
@@ -825,11 +820,10 @@ mod tests {
                 effect: &effect,
                 state: &state,
                 diagnostic: &diagnostic,
-                duration: Duration::from_millis(123),
-                progress: ProgressInfo {
-                    completed: 1,
-                    total: 3,
-                },
+                duration: carina_core::provider_call_time::ProviderCallTime::for_test(
+                    Duration::from_millis(123),
+                ),
+                progress: &ProgressInfo::for_test(1, 3),
             },
         );
         let lines: Vec<_> = output.lines().collect();
@@ -918,11 +912,10 @@ mod tests {
                     kind,
                     context: FailureEventContext {
                         recovery: None,
-                        duration: Duration::ZERO,
-                        progress: ProgressInfo {
-                            completed: position + 1,
-                            total: effects.len(),
-                        },
+                        duration: carina_core::provider_call_time::ProviderCallTime::for_test(
+                            Duration::ZERO,
+                        ),
+                        progress: &ProgressInfo::for_test(position + 1, effects.len()),
                     },
                 },
             );
@@ -964,11 +957,10 @@ mod tests {
             carina_core::executor::EffectFailureKind::message("boom"),
             carina_core::executor::FailureEventContext {
                 recovery: None,
-                duration: Duration::from_millis(50),
-                progress: ProgressInfo {
-                    completed: 2,
-                    total: 3,
-                },
+                duration: carina_core::provider_call_time::ProviderCallTime::for_test(
+                    Duration::from_millis(50),
+                ),
+                progress: &ProgressInfo::for_test(2, 3),
             },
             Path::new("test-project"),
         );
@@ -996,11 +988,10 @@ mod tests {
             carina_core::executor::EffectFailureKind::message("guest call timed out"),
             carina_core::executor::FailureEventContext {
                 recovery: Some(&recovery),
-                duration: Duration::from_millis(50),
-                progress: ProgressInfo {
-                    completed: 1,
-                    total: 1,
-                },
+                duration: carina_core::provider_call_time::ProviderCallTime::for_test(
+                    Duration::from_millis(50),
+                ),
+                progress: &ProgressInfo::for_test(1, 1),
             },
             Path::new("infra/production project"),
         );
@@ -1062,11 +1053,10 @@ mod tests {
             &ExecutionEvent::EffectSucceeded {
                 effect: &first,
                 state: None,
-                duration: Duration::from_millis(1),
-                progress: ProgressInfo {
-                    completed: 1,
-                    total: 2,
-                },
+                duration: carina_core::provider_call_time::ProviderCallTime::for_test(
+                    Duration::from_millis(1),
+                ),
+                progress: &ProgressInfo::for_test(1, 2),
             },
             Path::new("test-project"),
         );
@@ -1082,11 +1072,10 @@ mod tests {
             &ExecutionEvent::EffectSucceeded {
                 effect: &second,
                 state: None,
-                duration: Duration::from_millis(1),
-                progress: ProgressInfo {
-                    completed: 2,
-                    total: 2,
-                },
+                duration: carina_core::provider_call_time::ProviderCallTime::for_test(
+                    Duration::from_millis(1),
+                ),
+                progress: &ProgressInfo::for_test(2, 2),
             },
             Path::new("test-project"),
         );
@@ -1102,10 +1091,7 @@ mod tests {
             &ExecutionEvent::EffectSkipped {
                 effect: &effect,
                 reason: "dependency 'x' failed",
-                progress: ProgressInfo {
-                    completed: 3,
-                    total: 3,
-                },
+                progress: &ProgressInfo::for_test(3, 3),
             },
         );
         let lines: Vec<_> = output.lines().collect();

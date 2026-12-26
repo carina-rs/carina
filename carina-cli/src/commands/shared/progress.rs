@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 use crate::output_style::Colorize;
 use carina_core::effect::{Effect, EffectInstanceKey};
 use carina_core::executor::ProgressInfo;
+use carina_core::provider_call_time::ProviderCallTime;
 use carina_core::resource::{ModuleSource, ResourceId};
 use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
 
@@ -901,7 +902,6 @@ impl<'backend> RefreshPhase<'backend> {
                 key: Some(key),
             },
             label,
-            start: std::time::Instant::now(),
         }
     }
 
@@ -959,15 +959,13 @@ pub(crate) struct RefreshProgress<'phase, 'backend> {
     _phase: &'phase RefreshPhase<'backend>,
     progress: ProgressGuard<'backend, ResourceId>,
     label: String,
-    start: std::time::Instant,
 }
 
 impl RefreshProgress<'_, '_> {
     /// Finish the spinner with a success checkmark and elapsed time.
-    pub fn finish(self) {
-        let elapsed = self.start.elapsed();
+    pub fn finish(self, duration: ProviderCallTime) {
         let color_mode = self.progress.backend.color_mode;
-        let timing = format!("took {}", format_duration(elapsed)).dimmed(color_mode);
+        let timing = format!("took {}", format_duration(duration.get())).dimmed(color_mode);
         let outcome = NonFailureOutcome::success(format!("{} {}", self.label, timing));
         self.progress.finish(outcome);
     }
@@ -975,7 +973,7 @@ impl RefreshProgress<'_, '_> {
 
 /// Format a progress counter as a dimmed string like "1/10".
 pub(crate) fn format_progress(progress: &ProgressInfo) -> String {
-    format!("{}/{}", progress.completed, progress.total)
+    format!("{}/{}", progress.completed(), progress.total())
 }
 
 /// The confirmation prompt's "Enter a value: " has no trailing newline, and on
@@ -1199,6 +1197,56 @@ mod tests {
             output.0.lock().unwrap().as_slice(),
             b"Refreshing state...\n\n"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn concurrent_refresh_lines_exclude_the_shared_instance_queue() {
+        use crate::commands::shared::managed_refresh::read_managed_observation;
+        use crate::test_support::serial_provider::SerialProvider;
+        use futures::{StreamExt, stream::FuturesUnordered};
+
+        let output = SharedWriter::default();
+        let backend = ProgressBackend::<ResourceId>::plain(
+            crate::output_style::ColorMode::Plain,
+            output.clone(),
+        );
+        let phase = RefreshPhase::start(&backend);
+        let provider = crate::provider_text_fixtures::boundary(Box::new(SerialProvider::default()));
+        let mut state = carina_state::StateFile::new();
+        for name in ["first", "second"] {
+            state
+                .upsert_resource(
+                    carina_state::ResourceState::try_applied("test.resource", name, "mock", name)
+                        .unwrap(),
+                )
+                .unwrap();
+        }
+        let rows = carina_state::PreparedRows::from_state(
+            Some(&state),
+            &carina_state::ResolvedRemovedClaims::resolve(&[], Some(&state)),
+        )
+        .refreshable;
+        let reads = FuturesUnordered::new();
+        for name in ["first", "second"] {
+            let id = ResourceId::with_provider_identity("mock", "test.resource", name, None);
+            let target = rows.current(&id).unwrap().read_target().unwrap();
+            let progress = phase.begin(&id);
+            let provider = &provider;
+            reads.push(async move {
+                let read = read_managed_observation(provider, &target, None)
+                    .await
+                    .unwrap();
+                progress.finish(read.duration);
+            });
+        }
+        reads.collect::<Vec<_>>().await;
+        drop(phase);
+        let rendered = String::from_utf8(output.0.lock().unwrap().clone()).unwrap();
+        let timings: Vec<_> = rendered
+            .lines()
+            .filter_map(|line| line.split_once("took ").map(|(_, d)| d))
+            .collect();
+        assert_eq!(timings, ["3.0s", "3.0s"], "{rendered}");
     }
 
     #[test]

@@ -78,6 +78,7 @@ pub mod plan_tree;
 pub mod planning_state;
 pub mod protocol_convert;
 pub mod provider;
+pub mod provider_call_time;
 pub mod provider_source;
 pub mod provider_text;
 pub mod provider_wire;

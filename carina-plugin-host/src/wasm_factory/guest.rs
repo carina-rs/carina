@@ -4883,6 +4883,68 @@ pub(super) mod tests {
         ));
     }
 
+    #[test]
+    fn fail_fast_instance_queue_is_excluded_from_provider_call_time() {
+        use carina_core::provider_call_time::measure;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+
+        let queued = Arc::new(AtomicBool::new(false));
+        let observed = Arc::clone(&queued);
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let factory = runtime
+            .block_on(rebuildable_state_test_factory())
+            .expect("mock WASM fixture")
+            .with_poll_observer_for_test(move |event| {
+                if matches!(event, PollEventForTest::StoreQueued { operation: "read" }) {
+                    observed.store(true, Ordering::SeqCst);
+                }
+            });
+        let instance = runtime
+            .block_on(async {
+                factory
+                    .get_or_create_shared_instance(None, &empty_ready_config(&factory))
+                    .await
+            })
+            .unwrap();
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .start_paused(true)
+            .build()
+            .unwrap()
+            .block_on(async {
+                let held = instance.slot.lock().await;
+                let call = measure(async {
+                    let guard = instance.acquire("read").await.unwrap();
+                    tokio::time::advance(Duration::from_secs(3)).await;
+                    guard.release();
+                });
+                tokio::pin!(call);
+                tokio::select! {
+                    biased;
+                    _ = &mut call => panic!("call must wait for the held instance"),
+                    () = std::future::ready(()) => {}
+                }
+                assert!(queued.load(Ordering::SeqCst));
+                tokio::time::advance(Duration::from_secs(100)).await;
+                drop(held);
+                let ((), duration) = call.await;
+                assert_eq!(duration.get(), Duration::from_secs(3));
+            });
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn fail_fast_instance_acquires_without_a_call_clock() {
+        let factory = rebuildable_state_test_factory()
+            .await
+            .expect("mock WASM fixture");
+        let instance = factory
+            .get_or_create_shared_instance(None, &empty_ready_config(&factory))
+            .await
+            .unwrap();
+        instance.acquire("read").await.unwrap().release();
+    }
+
     async fn rebuildable_state_test_factory() -> Option<WasmProviderFactory> {
         let workspace_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..");
         let wasm_path = ["carina_provider_mock.wasm", "carina-provider-mock.wasm"]

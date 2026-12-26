@@ -602,6 +602,7 @@ struct MockProvider {
     delete_results: Mutex<Vec<ProviderResult<()>>>,
     update_results: Mutex<Vec<ProviderResult<crate::provider::UpdateOutcome>>>,
     read_results: Mutex<Vec<ProviderResult<State>>>,
+    read_timings: Mutex<Vec<ReadTiming>>,
     /// Records calls in order: ("create"|"resend"|"delete"|"update"|"read", resource_id_string)
     call_log: Arc<Mutex<Vec<(String, String)>>>,
     /// Resources passed in to `create()` in call order — lets a test
@@ -613,6 +614,26 @@ struct MockProvider {
     update_requests: Arc<Mutex<Vec<UpdateRequest>>>,
     /// Data sources passed to `read_data_source()` in call order.
     data_source_reads: Arc<Mutex<Vec<crate::resource::ProviderDataSource>>>,
+}
+
+#[derive(Default)]
+struct ReadTiming {
+    provider_time: Duration,
+    instance_wait: Duration,
+}
+
+impl ReadTiming {
+    async fn elapse(self) {
+        if !self.instance_wait.is_zero() {
+            crate::provider_call_time::while_waiting_for_instance(tokio::time::sleep(
+                self.instance_wait,
+            ))
+            .await;
+        }
+        if !self.provider_time.is_zero() {
+            tokio::time::sleep(self.provider_time).await;
+        }
+    }
 }
 
 fn delete_schedule_chain() -> crate::plan::AdmittedPlan {
@@ -857,6 +878,7 @@ impl MockProvider {
             delete_results: Mutex::new(Vec::new()),
             update_results: Mutex::new(Vec::new()),
             read_results: Mutex::new(Vec::new()),
+            read_timings: Mutex::new(Vec::new()),
             call_log: Arc::new(Mutex::new(Vec::new())),
             create_resources: Arc::new(Mutex::new(Vec::new())),
             update_requests: Arc::new(Mutex::new(Vec::new())),
@@ -899,6 +921,22 @@ impl MockProvider {
 
     fn push_read(&self, result: ProviderResult<State>) {
         self.read_results.lock().unwrap().push(result);
+    }
+
+    fn push_read_timing(&self, provider_time: Duration, instance_wait: Duration) {
+        self.read_timings.lock().unwrap().push(ReadTiming {
+            provider_time,
+            instance_wait,
+        });
+    }
+
+    fn next_read_timing(&self) -> ReadTiming {
+        let mut timings = self.read_timings.lock().unwrap();
+        if timings.is_empty() {
+            ReadTiming::default()
+        } else {
+            timings.remove(0)
+        }
     }
 
     fn calls(&self) -> Vec<(String, String)> {
@@ -951,7 +989,9 @@ impl Provider for MockProvider {
             .push(("read".to_string(), id_str));
         let result = self.read_results.lock().unwrap().remove(0);
         let identifier = identifier.clone();
+        let timing = self.next_read_timing();
         Box::pin(async move {
+            timing.elapse().await;
             result.map(|state| fixture_read_outcome_for_identifier(state, &identifier))
         })
     }
@@ -969,7 +1009,11 @@ impl Provider for MockProvider {
             .unwrap()
             .push(("read".to_string(), resource.id.to_string()));
         let result = self.read_results.lock().unwrap().remove(0);
-        Box::pin(async move { result.map(crate::test_support::available_state) })
+        let timing = self.next_read_timing();
+        Box::pin(async move {
+            timing.elapse().await;
+            result.map(crate::test_support::available_state)
+        })
     }
 
     fn create(
@@ -1301,8 +1345,8 @@ fn format_execution_event(event: &ExecutionEvent<'_>) -> String {
             format!(
                 "interrupted:{}:{}/{}",
                 effect.resource_id(),
-                progress.completed,
-                progress.total
+                progress.completed(),
+                progress.total()
             )
         }
         ExecutionEvent::EffectSucceeded { effect, .. } => {
@@ -1866,6 +1910,7 @@ fn create_independent_create_plan<const N: usize>(names: [&str; N]) -> Plan {
 struct DelayedCountingProvider {
     default_delay: std::time::Duration,
     delays: HashMap<String, std::time::Duration>,
+    failures: HashSet<String>,
     guest_egress: HashSet<String>,
     started: Arc<Mutex<Vec<String>>>,
 }
@@ -1875,6 +1920,7 @@ impl DelayedCountingProvider {
         Self {
             default_delay,
             delays: HashMap::new(),
+            failures: HashSet::new(),
             guest_egress: HashSet::new(),
             started: Arc::new(Mutex::new(Vec::new())),
         }
@@ -1887,6 +1933,11 @@ impl DelayedCountingProvider {
 
     fn with_guest_egress(mut self, name: &str) -> Self {
         self.guest_egress.insert(name.to_string());
+        self
+    }
+
+    fn with_failure(mut self, name: &str) -> Self {
+        self.failures.insert(name.to_string());
         self
     }
 
@@ -1931,6 +1982,9 @@ impl Provider for DelayedCountingProvider {
     ) -> BoxFuture<'_, Result<crate::provider::CreateOutcome, crate::provider::CreateFailure>> {
         let id = id.clone();
         let delay = self.delay_for(&id);
+        let fails = self
+            .failures
+            .contains(id.identity_str().expect("resolved identity"));
         let guest_egress = self
             .guest_egress
             .contains(id.identity_str().expect("resolved identity"));
@@ -1940,6 +1994,10 @@ impl Provider for DelayedCountingProvider {
                 .lock()
                 .unwrap()
                 .push(id.identity_str().expect("resolved identity").to_string());
+            if fails {
+                tokio::time::sleep(delay).await;
+                return Err(attempt.not_created(ProviderError::api_error("create rejected")));
+            }
             let guest_call = guest_egress.then(|| {
                 let call = attempt.start_guest_call();
                 call.egress_recorder().begin_request().dispatched();
@@ -3077,11 +3135,8 @@ fn recording_failure_reports_the_retained_typed_reason() {
             ),
             context: FailureEventContext {
                 recovery: None,
-                duration: Duration::ZERO,
-                progress: ProgressInfo {
-                    completed: 1,
-                    total: 1,
-                },
+                duration: crate::provider_call_time::ProviderCallTime::for_test(Duration::ZERO),
+                progress: &ProgressInfo::for_test(1, 1),
             },
         },
     );

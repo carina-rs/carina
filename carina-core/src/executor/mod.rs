@@ -21,6 +21,8 @@ pub mod normalized;
 #[cfg(test)]
 mod normalized_tests;
 mod parallel;
+mod progress;
+pub use progress::{ProgressCounter, ProgressInfo};
 pub mod provider_ready;
 #[cfg(test)]
 mod provider_wire_tests;
@@ -137,6 +139,7 @@ pub fn build_plan_scheduler_dependency_edges(
         .collect()
 }
 
+use crate::provider_call_time::ProviderCallTime;
 use crate::resource::ResolvedResourceId;
 use crate::schema::LeafPath;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -1384,10 +1387,10 @@ impl std::fmt::Display for RecordedFailure<'_> {
 /// ```compile_fail
 /// use carina_core::effect::Effect;
 /// use carina_core::executor::{EffectFailure, ExecutionEvent, ProgressInfo};
-/// fn unretained<'a>(effect: &'a Effect, failure: &'a EffectFailure) -> ExecutionEvent<'a> {
+/// fn unretained<'a>(effect: &'a Effect, failure: &'a EffectFailure, progress: &'a ProgressInfo) -> ExecutionEvent<'a> {
 ///     ExecutionEvent::EffectFailed {
-///         effect, failure, recovery: None, duration: std::time::Duration::ZERO,
-///         progress: ProgressInfo { completed: 1, total: 1 },
+///         effect, failure, recovery: None, duration: carina_core::provider_call_time::ProviderCallTime::not_called(),
+///         progress,
 ///     }
 /// }
 /// ```
@@ -1831,15 +1834,6 @@ pub enum ExecutionOutcome<S = ModuleSource> {
 #[doc(hidden)]
 pub struct ExecutionOutcomeCannotBeQuestionMarked;
 
-/// Progress information for effect execution.
-#[derive(Debug, Clone, Copy)]
-pub struct ProgressInfo {
-    /// Number of effects completed so far (including this one).
-    pub completed: usize,
-    /// Total number of actionable effects (excluding Read).
-    pub total: usize,
-}
-
 /// Events emitted during plan execution.
 pub enum ExecutionEvent<'a, S = ModuleSource> {
     /// An effect is waiting for dependencies to complete before it can start.
@@ -1863,32 +1857,32 @@ pub enum ExecutionEvent<'a, S = ModuleSource> {
     /// dropped before a terminal result could be observed.
     EffectInterrupted {
         effect: &'a Effect<S>,
-        progress: ProgressInfo,
+        progress: &'a ProgressInfo,
     },
     EffectSucceeded {
         effect: &'a Effect<S>,
         state: Option<&'a State>,
-        duration: Duration,
-        progress: ProgressInfo,
+        duration: ProviderCallTime,
+        progress: &'a ProgressInfo,
     },
     EffectPartiallySucceeded {
         effect: &'a Effect<S>,
         state: &'a State,
         diagnostic: &'a HostPartialReadDiagnostic,
-        duration: Duration,
-        progress: ProgressInfo,
+        duration: ProviderCallTime,
+        progress: &'a ProgressInfo,
     },
     EffectFailed {
         effect: &'a Effect<S>,
         failure: &'a RecordedFailure<'a>,
         recovery: Option<&'a crate::plan::PlanError>,
-        duration: Duration,
-        progress: ProgressInfo,
+        duration: ProviderCallTime,
+        progress: &'a ProgressInfo,
     },
     EffectSkipped {
         effect: &'a Effect<S>,
         reason: &'a str,
-        progress: ProgressInfo,
+        progress: &'a ProgressInfo,
     },
     /// Heartbeat emitted while a wait poll loop is still alive.
     ///
@@ -1922,8 +1916,8 @@ pub enum ExecutionEvent<'a, S = ModuleSource> {
 
 pub struct FailureEventContext<'a> {
     pub recovery: Option<&'a crate::plan::PlanError>,
-    pub duration: Duration,
-    pub progress: ProgressInfo,
+    pub duration: ProviderCallTime,
+    pub progress: &'a ProgressInfo,
 }
 
 /// The only executor path that both publishes and retains an effect failure.

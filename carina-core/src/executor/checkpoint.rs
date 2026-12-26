@@ -7,7 +7,7 @@ use tokio::sync::Notify;
 
 use super::{
     AcceptedRequest, CreateWriteback, EffectFailure, EffectFailureKind, ExecutionObserver,
-    ExecutionResult, FailureEventContext, FailureReport, ImportOutcome, ProgressInfo,
+    ExecutionResult, FailureEventContext, FailureReport, ImportOutcome, ProgressCounter,
     complete_create_for_writeback,
 };
 use crate::effect::Effect;
@@ -891,10 +891,10 @@ impl<S> std::fmt::Debug for ExecutionCheckpointSink<S> {
 /// ```
 ///
 /// ```compile_fail,E0382
-/// use carina_core::{effect::Effect, executor::{ExecutionWriteback, ImportOutcome, ExecutionObserver, ProgressInfo}};
-/// fn import_cannot_publish_after_finish(mut owner: ExecutionWriteback, effect: &Effect, outcome: ImportOutcome, observer: &dyn ExecutionObserver, progress: ProgressInfo) {
+/// use carina_core::{effect::Effect, executor::{ExecutionWriteback, ImportOutcome, ExecutionObserver, ProgressCounter}};
+/// fn import_cannot_publish_after_finish(mut owner: ExecutionWriteback, effect: &Effect, outcome: ImportOutcome, observer: &dyn ExecutionObserver, counter: &ProgressCounter) {
 ///     let _ = owner.finish();
-///     owner.record_import_outcome(effect, outcome, observer, progress);
+///     owner.record_import_outcome(effect, outcome, observer, counter);
 /// }
 /// ```
 pub struct ExecutionWriteback<S = ModuleSource> {
@@ -950,7 +950,7 @@ impl<S: Clone> ExecutionWriteback<S> {
         effect: &Effect<S>,
         outcome: ImportOutcome,
         observer: &dyn ExecutionObserver<S>,
-        progress: ProgressInfo,
+        counter: &ProgressCounter,
     ) {
         assert!(
             matches!(effect, Effect::Import { .. }),
@@ -967,19 +967,22 @@ impl<S: Clone> ExecutionWriteback<S> {
                     .applied_states
                     .insert(state.id.clone(), super::Applied::Imported(state));
                 self.result.success_count += 1;
+                counter.emit_terminal(|_| {});
             }
-            ImportOutcome::Failed(kind) => self.result.failure_sink().record(
-                observer,
-                FailureReport::Effect {
-                    effect,
-                    kind,
-                    context: FailureEventContext {
-                        recovery: None,
-                        duration: std::time::Duration::ZERO,
-                        progress,
+            ImportOutcome::Failed(kind) => counter.emit_terminal(|progress| {
+                self.result.failure_sink().record(
+                    observer,
+                    FailureReport::Effect {
+                        effect,
+                        kind,
+                        context: FailureEventContext {
+                            recovery: None,
+                            duration: crate::provider_call_time::ProviderCallTime::not_called(),
+                            progress,
+                        },
                     },
-                },
-            ),
+                );
+            }),
             ImportOutcome::Interrupted => return,
         }
         self.publisher

@@ -179,8 +179,12 @@ pub(super) async fn execute_deferred_takeover<S: Clone>(
     shutdown: &crate::shutdown::ShutdownToken,
     type_checks: &dyn crate::validation::deferred_types::ProviderTypeCheckContext,
     on_read: impl FnOnce(&str),
-) -> Result<Option<crate::resource::SnapshotState>, super::EffectFailureKind> {
-    use super::{EffectFailureKind, ImportOutcome, execute_import};
+) -> (
+    Result<Option<crate::resource::SnapshotState>, super::EffectFailureKind>,
+    crate::provider_call_time::ProviderCallTime,
+) {
+    use super::{EffectFailureKind, ImportOutcome};
+    use crate::provider_call_time::ProviderCallTime;
 
     match action {
         DeferredChildAction::Create(_) => unreachable!("only takeovers execute at the gate"),
@@ -192,20 +196,23 @@ pub(super) async fn execute_deferred_takeover<S: Clone>(
                 .get(&resource.id)
                 .or_else(|| current.get(from.as_inner()))
             else {
-                return Err(EffectFailureKind::message(format!(
-                    "move from {from} to {} was not applied: source state is unavailable",
-                    resource.id
-                )));
+                return (
+                    Err(EffectFailureKind::message(format!(
+                        "move from {from} to {} was not applied: source state is unavailable",
+                        resource.id
+                    ))),
+                    ProviderCallTime::not_called(),
+                );
             };
             let mut state = present.state().clone();
             state.id = resource.id.clone();
-            Ok(Some(state))
+            (Ok(Some(state)), ProviderCallTime::not_called())
         }
         DeferredChildAction::Import {
             resource,
             identifier,
         } => {
-            let identifier = match crate::resolver::resolve_required_ref_value_status(
+            let resolution = crate::resolver::resolve_required_ref_value_status(
                 identifier,
                 bindings,
                 type_checks,
@@ -215,26 +222,31 @@ pub(super) async fn execute_deferred_takeover<S: Clone>(
                     "Import identifier resolution failed",
                     error,
                 )
-            })? {
-                crate::resolver::ValueResolution::Present(value)
-                | crate::resolver::ValueResolution::Unknown(value) => value,
-                // Let the shared import boundary diagnose an unresolved
-                // identifier, including an absent reference.
-                crate::resolver::ValueResolution::Absent(_) => identifier.clone(),
+            });
+            let identifier = match resolution {
+                Err(failure) => return (Err(failure), ProviderCallTime::not_called()),
+                Ok(resolution) => match resolution {
+                    crate::resolver::ValueResolution::Present(value)
+                    | crate::resolver::ValueResolution::Unknown(value) => value,
+                    // Let the shared import boundary diagnose an unresolved
+                    // identifier, including an absent reference.
+                    crate::resolver::ValueResolution::Absent(_) => identifier.clone(),
+                },
             };
-            match execute_import(
+            let (outcome, duration) = super::import::execute_import_timed(
                 &resource.resolved_id(),
                 &identifier,
                 provider,
                 shutdown,
                 on_read,
             )
-            .await
-            {
+            .await;
+            let outcome = match outcome {
                 ImportOutcome::Imported(state) => Ok(Some(state)),
                 ImportOutcome::Failed(failure) => Err(failure),
                 ImportOutcome::Interrupted => Ok(None),
-            }
+            };
+            (outcome, duration)
         }
     }
 }
