@@ -277,10 +277,7 @@ impl ProviderBoundPlanFile {
             .iter()
             .filter_map(|effect| match effect {
                 carina_core::effect::UnresolvedSavedEffect::Move(move_edge) => {
-                    let from = move_edge.from();
-                    let to = move_edge.to();
-
-                    Some((from.clone(), to.clone()))
+                    Some(move_edge.clone())
                 }
                 _ => None,
             })
@@ -2160,7 +2157,7 @@ mod tests {
             "mock",
             "test.resource",
             "old",
-            Some("source-route".to_string()),
+            Some("target-route".to_string()),
         );
         let to = ResourceId::with_provider_identity(
             "mock",
@@ -2196,7 +2193,7 @@ mod tests {
             "mock",
             "test.resource",
             "old",
-            Some("source-route".to_string()),
+            Some("target-route".to_string()),
         );
         let to = ResourceId::with_provider_identity(
             "mock",

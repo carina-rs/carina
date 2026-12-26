@@ -91,15 +91,9 @@ impl LoadedCreateRow {
                 authority.from(),
             ));
         }
-        let to = authority.destination_address();
         Ok(Self {
             row: StateRowId {
-                id: ResolvedResourceId::with_provider_identity(
-                    to.provider,
-                    to.resource_type,
-                    to.name,
-                    self.row.id().as_inner().provider_instance.clone(),
-                ),
+                id: ResolvedResourceId::new(authority.to().clone()),
             },
         })
     }
@@ -374,7 +368,7 @@ pub enum CurrentInstance {
 impl CurrentInstance {
     /// Move a fixture current payload and return the address it actually owns.
     /// A create record must match the complete source ID and stays unchanged
-    /// on mismatch. In-flight creates retain their issuing provider instance.
+    /// on mismatch. Every payload takes the authority's complete destination ID.
     ///
     /// ```compile_fail,E0308
     /// use carina_core::{resource::ResolvedResourceId, state_document::CurrentInstance};

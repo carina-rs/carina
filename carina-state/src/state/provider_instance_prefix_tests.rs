@@ -314,7 +314,7 @@ fn issued_names_directive_updates_preserve_row_and_record_provider_instance() {
 }
 
 #[test]
-fn complete_resource_move_deposed_shell_uses_destination_provider_instance() {
+fn complete_resource_move_deposed_shell_preserves_provider_route() {
     let source: ResourceState = serde_json::from_value(json!({
         "provider": "mock", "resource_type": "test.resource", "identity": "source",
         "protected": true,
@@ -349,13 +349,13 @@ fn complete_resource_move_deposed_shell_uses_destination_provider_instance() {
         "mock",
         "test.resource",
         "destination",
-        Some("destination-route".into()),
+        Some("source-route".into()),
     );
-    let source_alias = ResolvedResourceId::with_provider_identity(
+    let other_instance = ResolvedResourceId::with_provider_identity(
         "mock",
         "test.resource",
         "destination",
-        Some("source-route".into()),
+        Some("destination-route".into()),
     );
     let effect: carina_core::effect::Effect = carina_core::effect::Effect::Move(
         carina_core::effect::MoveEdge::for_test(from.clone(), to.clone(), None),
@@ -380,13 +380,13 @@ fn complete_resource_move_deposed_shell_uses_destination_provider_instance() {
     assert_eq!(shell.prefixes(), source.prefixes());
     let mut expected = serde_json::to_value(&source).unwrap();
     expected["identity"] = json!("destination");
-    expected["directives"]["provider_instance"] = json!("destination-route");
+    expected["directives"]["provider_instance"] = json!("source-route");
     expected["current"] = json!({"kind": "none"});
     assert_eq!(serde_json::to_value(shell).unwrap(), expected);
     assert!(state.find_resource_for_id(from.as_inner()).is_none());
     assert!(
         state
-            .find_resource_for_id(source_alias.as_inner())
+            .find_resource_for_id(other_instance.as_inner())
             .is_none()
     );
     assert_eq!(state.resources().len(), 1);

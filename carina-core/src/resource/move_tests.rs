@@ -54,7 +54,7 @@ fn provider_instance_mismatch(id: &ResolvedResourceId) -> Effect {
     };
     Effect::Move(crate::effect::MoveEdge::for_test(
         routed("other-source-route"),
-        routed("other-destination-route"),
+        routed("other-source-route"),
         None,
     ))
 }

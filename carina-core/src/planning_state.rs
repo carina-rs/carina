@@ -1,6 +1,6 @@
 //! State projections used by core planning. These are state rows, never executable effects.
 use crate::effect::deps::{DestroyWaitAlias, KeptDestroyTargets};
-use crate::effect::{Effect, EffectGeneration};
+use crate::effect::{Effect, EffectGeneration, MoveEdge};
 use crate::plan::{AdmittedPlan, Plan, PlanError};
 use crate::provider::AppliedIdentifier;
 use crate::resource::{
@@ -418,7 +418,7 @@ pub fn build_destroy_delete_effects(
 
 pub fn deposed_delete_effects_for_row(
     row: &PlanningStateRow,
-    moved_pairs: &[(ResolvedResourceId, ResolvedResourceId)],
+    moved_pairs: &[MoveEdge],
 ) -> (Vec<crate::effect::DeferredReplaceDelete>, Vec<PlanError>) {
     let mut effects = Vec::with_capacity(row.deposed.len());
     let mut errors = Vec::new();
@@ -427,7 +427,7 @@ pub fn deposed_delete_effects_for_row(
         std::iter::once(
             moved_pairs
                 .iter()
-                .find_map(|(from, to)| (from == &row_id).then(|| to.clone()))
+                .find_map(|edge| (edge.from() == &row_id).then(|| edge.to().clone()))
                 .unwrap_or_else(|| row_id.clone()),
         )
         .collect()
@@ -493,11 +493,7 @@ pub trait StatePlanEdits: sealed::StatePlanEdits {
     fn retain_errors(&mut self, keep: impl FnMut(&PlanError) -> bool);
     fn suppress_current_deletes(&mut self, ids: &HashSet<ResourceId>);
     fn abandon_deposed_generation(&mut self, id: ResolvedResourceId, key: DeposedKey);
-    fn add_deposed_rows(
-        &mut self,
-        rows: &PlanningStateRows,
-        moved: &[(ResolvedResourceId, ResolvedResourceId)],
-    );
+    fn add_deposed_rows(&mut self, rows: &PlanningStateRows, moved: &[MoveEdge]);
 }
 
 /// A finalization callback borrows this view; it cannot replace or mutate write targets.
@@ -539,11 +535,7 @@ impl StatePlanEdits for PlanFinalization<'_> {
     fn abandon_deposed_generation(&mut self, id: ResolvedResourceId, key: DeposedKey) {
         self.plan.abandon_deposed_generation(id, key);
     }
-    fn add_deposed_rows(
-        &mut self,
-        rows: &PlanningStateRows,
-        moved: &[(ResolvedResourceId, ResolvedResourceId)],
-    ) {
+    fn add_deposed_rows(&mut self, rows: &PlanningStateRows, moved: &[MoveEdge]) {
         for row in rows.iter() {
             let (effects, errors) = deposed_delete_effects_for_row(row, moved);
             for effect in effects {
@@ -576,11 +568,7 @@ impl StatePlanEdits for Plan {
     fn abandon_deposed_generation(&mut self, id: ResolvedResourceId, key: DeposedKey) {
         self.abandon_deposed_generation(id, key);
     }
-    fn add_deposed_rows(
-        &mut self,
-        rows: &PlanningStateRows,
-        moved: &[(ResolvedResourceId, ResolvedResourceId)],
-    ) {
+    fn add_deposed_rows(&mut self, rows: &PlanningStateRows, moved: &[MoveEdge]) {
         for row in rows.iter() {
             let (effects, errors) = deposed_delete_effects_for_row(row, moved);
             for effect in effects {

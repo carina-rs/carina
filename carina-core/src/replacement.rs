@@ -2175,7 +2175,7 @@ mod tests {
         old.generation = EffectGeneration::Deposed(crate::resource::DeposedKey::new_unique());
         let mut plan = crate::plan::Plan::new();
         plan.add(Effect::Move(crate::effect::MoveEdge::for_test(
-            old.id.clone(),
+            ResolvedResourceId::with_identity("test.Record", "source"),
             request.target().resolved_id(),
             None,
         )));
@@ -2218,7 +2218,7 @@ mod tests {
             deposed.previous_attributes = BTreeMap::from([("name".into(), string("stable"))]);
             let mut plan = crate::plan::Plan::new();
             plan.add(Effect::Move(crate::effect::MoveEdge::for_test(
-                deposed.id.clone(),
+                ResolvedResourceId::with_identity("test.Record", "source"),
                 request.target().resolved_id(),
                 None,
             )));
