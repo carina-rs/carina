@@ -1984,7 +1984,12 @@ fn add_wasi_sans_sockets_to_linker<T: WasiView>(linker: &mut Linker<T>) -> wasmt
     random::insecure_seed::add_to_linker::<T, WasiRandom>(linker, |t| t.ctx().ctx.random())?;
 
     // Add remaining cli interfaces.
-    let exit_opts = cli::exit::LinkOptions::default();
+    //
+    // `exit-with-code` is gated off by default in wasmtime-wasi, but the
+    // `wasm32-wasip2` standard library imports it since Rust 1.100, so a
+    // provider built with that toolchain cannot be instantiated without it.
+    let mut exit_opts = cli::exit::LinkOptions::default();
+    exit_opts.cli_exit_with_code(true);
     cli::exit::add_to_linker::<T, WasiCli>(linker, &exit_opts, T::cli)?;
     cli::environment::add_to_linker::<T, WasiCli>(linker, T::cli)?;
     cli::terminal_input::add_to_linker::<T, WasiCli>(linker, T::cli)?;
