@@ -2799,10 +2799,10 @@ impl ObservedManagedBindings {
 }
 
 /// Post-apply/refresh inputs cannot supply desired managed attributes.
-pub struct LivePostObservationInputs<'a> {
+pub struct LivePostObservationInputs<'a, D = crate::resource::UnexpandedDependencyFields> {
     pub managed: ObservedManagedBindings,
     pub compositions: &'a [LiveComposition],
-    pub data_source_values: &'a DataSourceValues,
+    pub data_source_values: &'a DataSourceValues<ModuleSource, D>,
     pub remote_bindings: &'a crate::upstream_exports::AdmittedRemoteBindings,
     pub wait_aliases: &'a [WaitAliasSpec],
 }
@@ -3264,7 +3264,7 @@ impl ResolvedBindings {
 
     /// Build observed managed values after apply or refresh. Missing
     /// observations contribute no binding, including for compositions and waits.
-    pub fn post_observation_live(inputs: LivePostObservationInputs<'_>) -> Self {
+    pub fn post_observation_live<D: Clone>(inputs: LivePostObservationInputs<'_, D>) -> Self {
         let mut bindings = Self {
             by_name: inputs.managed.by_name,
         };
@@ -3586,8 +3586,8 @@ impl ResolvedBindings {
     /// 1. `DataSource.attributes` — the parsed DSL attributes (input
     ///    filters like `path_prefix` / `name_regex`). Resource type identity
     ///    lives on `DataSource.id`, outside the provider-facing map.
-    /// 2. `data_source_states[ds.id].attributes` — the **read result** the
-    ///    provider returned: `arns`, `user_id`, `account_id`, etc.
+    /// 2. `state.attributes` in the data source's `DataSourceValue::Read`
+    ///    outcome — the provider result: `arns`, `user_id`, `account_id`, etc.
     ///    Populated by `read_data_source_with_retry` (apply path) or
     ///    `resolve_data_source_refs_for_refresh` (plan path). Without
     ///    this layer the read attributes are missing from the binding
@@ -6886,7 +6886,7 @@ let item = mock.Widget { name = "local" comment = secret(value) }
                     &crate::provider::RawSavedAttrs::default().lift(&SchemaRegistry::new()),
                 ),
                 compositions: &[],
-                data_source_values: &DataSourceValues::empty(),
+                data_source_values: &DataSourceValues::<ModuleSource>::empty(),
                 remote_bindings: &Default::default(),
                 wait_aliases: &[WaitAliasSpec {
                     binding: absolute_binding("ready"),
@@ -6921,7 +6921,7 @@ let item = mock.Widget { name = "local" comment = secret(value) }
                 &crate::provider::RawSavedAttrs::default().lift(&SchemaRegistry::new()),
             ),
             compositions: &[],
-            data_source_values: &DataSourceValues::empty(),
+            data_source_values: &DataSourceValues::<ModuleSource>::empty(),
             remote_bindings: &Default::default(),
             wait_aliases: &[WaitAliasSpec {
                 binding: absolute_binding("ready"),
@@ -6996,7 +6996,7 @@ let item = mock.Widget { name = "local" comment = secret(value) }
                         &accepted,
                     ),
                     compositions: &[],
-                    data_source_values: &DataSourceValues::empty(),
+                    data_source_values: &DataSourceValues::<ModuleSource>::empty(),
                     remote_bindings: &Default::default(),
                     wait_aliases: &[WaitAliasSpec {
                         binding: absolute_binding("ready"),
@@ -7222,7 +7222,7 @@ let item = mock.Widget { name = "local" comment = secret(value) }
                         &[],
                     );
                     let managed = [desired.clone()];
-                    let data_sources = DataSourceValues::empty();
+                    let data_sources = DataSourceValues::<ModuleSource>::empty();
                     let remote = Default::default();
                     let aliases = [WaitAliasSpec {
                         binding: absolute_binding("ready"),
@@ -7900,7 +7900,7 @@ let item = mock.Widget { name = "local" comment = secret(value) }
 
     /// carina#3252: a `read aws.X` data-source binding must expose the
     /// attributes that `read_data_source_with_retry` wrote into
-    /// `data_source_states[ds.id]`, not just the DSL-side input filters.
+    /// the data source's `Read` outcome, not just the DSL-side input filters.
     ///
     /// Pre-fix: `layer_data_sources_post_apply` recorded only
     /// `DataSource.attributes` (the `path_prefix` / `name_regex` filters),
@@ -8130,7 +8130,7 @@ let item = mock.Widget { name = "local" comment = secret(value) }
     /// carina#3252: cover the no-DSL-input shape (e.g.
     /// `read aws.sts.CallerIdentity {}` — failure path (b)/(c) in the
     /// issue comment). The DSL attribute map is empty; the binding's
-    /// entire visible content comes from `data_source_states[ds.id]`. A
+    /// entire visible content comes from the data source's `Read` outcome. A
     /// regression that re-broke state merging would still
     /// pass [`data_source_binding_merges_state_attributes`] because that
     /// test also asserts the DSL filter survives — this test does not,

@@ -32,6 +32,7 @@ pub(super) enum SingleEffectResult<'a, S> {
     /// downstream effects are scheduled.
     Read {
         started: StartedEffect<'a, S>,
+        slot: crate::data_source_value::DeferredReadSlot,
         resource: Box<
             DataSource<
                 S,
