@@ -44,9 +44,9 @@ Re-resolve all provider versions from the constraints in `providers.crn`, ignori
 
 `--upgrade` adds or updates entries for the providers you declare; it does not remove the others. If you change a provider's `source`, or remove a provider, its old entry and the old registry's host record stay in `carina-providers.lock`. This is intended, and the extra entries do not affect the providers you still declare.
 
-For a registry provider, the old entry holds verification records: the listing `sequence`, the versions reported as yanked, whether `valid_until` and a signature were present, and the signer identity. The host record holds the registry's pinned discovery values. If you declare that source again, `init` checks the registry against these records and refuses one that rolled its `sequence` back, dropped a yank flag, `valid_until` or a signature, or changed a pinned discovery value. Without the records, the source would be a first contact and none of this would be noticed.
+For a registry provider, the old entry holds verification records: the listing `sequence`, the versions reported as yanked, whether `valid_until` and a signature were present, and the signer identity. The host record holds the registry's pinned discovery values. If you declare that source again, `init` checks the registry against these records and refuses one that rolled its `sequence` back, dropped a yank flag, `valid_until` or a signature, changed its signer, or changed a pinned discovery value. Without the records, the source would be a first contact and none of this would be noticed.
 
-Do not delete the old entries, or the lock file, to tidy up. When a registry legitimately changed, use the [`carina providers`](/reference/cli/providers/) subcommands, which reset only the record concerned; see [Operator recovery operations](/reference/registry/protocol/#operator-recovery-operations) in the registry protocol.
+Do not delete the old entries, or the lock file, to tidy up. The [`carina providers`](/reference/cli/providers/) subcommands reset the `sequence`, the signer identity or the discovery pin after a legitimate change, each without touching the other records. The other records have no reset; see [Operator recovery operations](/reference/registry/protocol/#operator-recovery-operations) in the registry protocol.
 
 ### `--locked`
 
