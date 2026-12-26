@@ -89,7 +89,7 @@ fn is_deferred_read<S: Clone>(
     effect: &Effect<S>,
     data_source_values: &crate::data_source_value::ExecutableDataSourceValues<S>,
 ) -> bool {
-    matches!(effect, Effect::Read { resource } if data_source_values.apply_graph_inputs().read_runs_at_apply(&resource.id))
+    matches!(effect, Effect::Read { resource } if data_source_values.deferred_read_slot(&resource.id).is_some())
 }
 
 fn format_unresolved_read_inputs(unresolved: &[super::UnresolvedDataSourceInput]) -> String {
@@ -376,7 +376,7 @@ pub(super) async fn execute_effects_sequential<
         successfully_deleted: HashSet::new(),
         recovery_reads: HashMap::new(),
         managed_current: std::mem::take(&mut input.managed_current),
-        data_source_states: input.data_source_values.read_states_map(),
+        data_source_values: input.data_source_values.clone(),
         bindings: std::mem::take(&mut input.bindings),
         failed_refreshes: HashSet::new(),
     };
@@ -1027,6 +1027,12 @@ pub(super) async fn execute_effects_sequential<
             };
             let completed_ref = &completed;
             let effect_for_future = effect.clone();
+            let deferred_read_slot = match &effect_for_future {
+                Effect::Read { resource } => {
+                    input.data_source_values.deferred_read_slot(&resource.id)
+                }
+                _ => None,
+            };
             let make_future = move |wait_cancel_rx: Option<
                 tokio::sync::watch::Receiver<WaitSignal>,
             >,
@@ -1111,6 +1117,9 @@ pub(super) async fn execute_effects_sequential<
                             unreachable!("basic operations were narrowed by ready release")
                         }
                         Effect::Read { resource } => {
+                            let Some(slot) = deferred_read_slot else {
+                                return (idx, SingleEffectResult::ReadNoOp);
+                            };
                             let c = completed_ref.fetch_add(1, Ordering::Relaxed) + 1;
                             let started = Instant::now();
                             let progress = ProgressInfo {
@@ -1194,6 +1203,7 @@ pub(super) async fn execute_effects_sequential<
                             };
                             SingleEffectResult::Read {
                                 started: started_effect,
+                                slot,
                                 resource: Box::new(resolved),
                                 outcome,
                                 duration: started.elapsed(),
@@ -1555,6 +1565,7 @@ pub(super) async fn execute_effects_sequential<
             SingleEffectResult::ReadNoOp => {}
             SingleEffectResult::Read {
                 started,
+                slot,
                 resource,
                 outcome,
                 duration,
@@ -1566,9 +1577,7 @@ pub(super) async fn execute_effects_sequential<
                         result
                             .bindings
                             .record_data_source_read(&resource, &resolved_attrs, &state);
-                        result
-                            .data_source_states
-                            .insert(resource.id.clone(), state.clone());
+                        result.data_source_values.record_read(slot, state.clone());
                     });
                     accumulated.insert_published(
                         resource.id.clone(),

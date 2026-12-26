@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use crate::output_style::Colorize;
-use carina_core::data_source_value::DataSourceValues;
+use carina_core::data_source_value::{DataSourceValues, ExecutableDataSourceValues};
 use carina_core::effect::{
     DeferredReplaceDelete, DeletedInstanceKey, Effect, EffectGeneration,
     PriorInstanceDestroyDependencies,
@@ -312,7 +312,7 @@ pub(crate) struct PostApplyStates {
     >,
     managed_observations: managed_observations::ManagedObservations,
     accepted: carina_core::provider::RawSavedAttrs,
-    data_source_values: DataSourceValues,
+    data_source_values: DataSourceValues<ModuleSource, ()>,
 }
 
 impl PostApplyStates {
@@ -324,7 +324,7 @@ impl PostApplyStates {
             AbsoluteBindingAddress,
             (),
         >],
-        data_source_values: &DataSourceValues,
+        data_source_values: &ExecutableDataSourceValues,
         post_writeback: &PostWritebackState,
     ) -> Self {
         let state = post_writeback.state();
@@ -335,7 +335,12 @@ impl PostApplyStates {
                 .map(|resource| &resource.id)
                 .chain(post_writeback.execution_identities()),
         );
-        Self::from_observations(resources, managed_observations, data_source_values, state)
+        Self::from_observations(
+            resources,
+            managed_observations,
+            data_source_values.to_values(),
+            state,
+        )
     }
 
     /// Combine refreshed observations when no mutation ran in this process.
@@ -361,7 +366,12 @@ impl PostApplyStates {
             state,
             schemas,
         );
-        Self::from_observations(resources, managed_observations, data_source_values, state)
+        Self::from_observations(
+            resources,
+            managed_observations,
+            data_source_values.clone().into_value_snapshot(),
+            state,
+        )
     }
 
     fn from_observations(
@@ -372,14 +382,14 @@ impl PostApplyStates {
             (),
         >],
         managed_observations: managed_observations::ManagedObservations,
-        data_source_values: &DataSourceValues,
+        data_source_values: DataSourceValues<ModuleSource, ()>,
         state: &StateFile,
     ) -> Self {
         Self {
             managed_resources: resources.to_vec(),
             managed_observations,
             accepted: state.build_saved_attrs(),
-            data_source_values: data_source_values.clone(),
+            data_source_values,
         }
     }
 
@@ -387,7 +397,7 @@ impl PostApplyStates {
         self.managed_observations.current()
     }
 
-    pub(crate) fn data_source_values(&self) -> &DataSourceValues {
+    pub(crate) fn data_source_values(&self) -> &DataSourceValues<ModuleSource, ()> {
         &self.data_source_values
     }
 }
@@ -555,7 +565,7 @@ pub(crate) struct ExportResolutionInputs<'a> {
     >,
     /// Total post-read outcomes. Apply-time reads replace their deferred
     /// entries before this reaches export resolution.
-    pub data_source_values: &'a DataSourceValues,
+    pub data_source_values: &'a ExecutableDataSourceValues,
     pub remote_bindings: &'a LoadedUpstreamBindings,
     pub resources: &'a [Resource<
         ModuleSource,
@@ -2269,8 +2279,11 @@ mod post_apply_states_tests {
         .unwrap();
         drop(result);
 
-        let post =
-            PostApplyStates::from_execution(&[], &DataSourceValues::empty(), &post_writeback);
+        let post = PostApplyStates::from_execution(
+            &[],
+            &ExecutableDataSourceValues::empty(),
+            &post_writeback,
+        );
 
         for id in [&ended_id, &deleted_id] {
             assert!(
@@ -2309,7 +2322,7 @@ mod post_apply_states_tests {
 
         let post = PostApplyStates::from_execution(
             &[resource.clone().into_value_snapshot()],
-            &DataSourceValues::empty(),
+            &ExecutableDataSourceValues::empty(),
             &post_writeback_fixture((state).clone(), &result),
         );
 
@@ -2348,7 +2361,7 @@ mod post_apply_states_tests {
 
         let post = PostApplyStates::from_execution(
             &[resource.clone().into_value_snapshot()],
-            &DataSourceValues::empty(),
+            &ExecutableDataSourceValues::empty(),
             &post_writeback_fixture((StateFile::new()).clone(), &result),
         );
 
@@ -2398,7 +2411,7 @@ mod post_apply_states_tests {
 
         let post = PostApplyStates::from_execution(
             &[resource.clone().into_value_snapshot()],
-            &DataSourceValues::empty(),
+            &ExecutableDataSourceValues::empty(),
             &post_writeback_fixture((state).clone(), &result),
         );
 
@@ -2413,15 +2426,15 @@ mod post_apply_states_tests {
         );
     }
 
-    /// Type-level contract pin for the carina#3266 + carina#3271 merge rule.
+    /// Type-level contract pin for the carina#3266 + carina#3271 read outcomes.
     ///
     /// `without_mutations` must:
-    /// 1. Preserve every entry in `data_source_states`; these transient reads
+    /// 1. Preserve every `DataSourceValue::Read` outcome; these transient reads
     ///    are never persisted to `state.resources`.
     /// 2. Preserve refreshed managed observations independently of the older
     ///    saved rows used for accepted write-only records.
     #[test]
-    fn data_source_states_survive_without_state_resource_rows() {
+    fn data_source_reads_survive_without_state_resource_rows() {
         let ds_id =
             ResourceId::with_provider_identity("aws", "iam.Roles", "admin_access_roles", None);
         let mut ds_attrs = HashMap::new();
@@ -2464,7 +2477,7 @@ mod post_apply_states_tests {
             .data_source_values()
             .read_states()
             .find_map(|(id, state)| (id == &ds_id).then_some(state))
-            .expect("data-source entry must survive merge");
+            .expect("data-source read outcome must survive");
         carina_core::assert_differ_eq!(
             entry.attributes.get("arns").cloned(),
             ds_attrs.get("arns").map(|value| value.to_snapshot()),
@@ -2600,7 +2613,7 @@ mod post_apply_states_tests {
 
         let post = PostApplyStates::from_execution(
             &[],
-            &DataSourceValues::empty(),
+            &ExecutableDataSourceValues::empty(),
             &crate::commands::shared::state_writeback::post_writeback_fixture(
                 (state).clone(),
                 &ExecutionResult::<carina_core::resource::ModuleSource>::empty(),
@@ -2643,7 +2656,7 @@ mod post_apply_states_tests {
 
         let post = PostApplyStates::from_execution(
             &[],
-            &DataSourceValues::empty(),
+            &ExecutableDataSourceValues::empty(),
             &crate::commands::shared::state_writeback::post_writeback_fixture(
                 (state).clone(),
                 &ExecutionResult::<carina_core::resource::ModuleSource>::empty(),
@@ -8945,7 +8958,7 @@ mod export_writeback_tests {
             result.applied_states.insert(before.id.clone(), outcome);
             let post = PostApplyStates::from_execution(
                 &[before.clone().into_value_snapshot()],
-                &DataSourceValues::empty(),
+                &ExecutableDataSourceValues::empty(),
                 &post_writeback_fixture((state).clone(), &result),
             );
             assert_dependent_export(&post, "BETA-ID");
@@ -9001,7 +9014,7 @@ mod export_writeback_tests {
             }
             let post = PostApplyStates::from_execution(
                 &resources,
-                &DataSourceValues::empty(),
+                &ExecutableDataSourceValues::empty(),
                 &post_writeback_fixture((state).clone(), &result),
             );
             assert_dependent_export(&post, "beta-id");
@@ -9050,7 +9063,7 @@ mod export_writeback_tests {
         );
         let post = PostApplyStates::from_execution(
             &[before.into_value_snapshot()],
-            &DataSourceValues::empty(),
+            &ExecutableDataSourceValues::empty(),
             &post_writeback_fixture((StateFile::new()).clone(), &result),
         );
         let params = [export_param(
@@ -9123,7 +9136,7 @@ mod export_writeback_tests {
         .expect("test export must pass the secret boundary");
         let post_apply_states = PostApplyStates::from_execution(
             &[resource.into_value_snapshot()],
-            &DataSourceValues::empty(),
+            &ExecutableDataSourceValues::empty(),
             &crate::commands::shared::state_writeback::post_writeback_fixture(
                 (state).clone(),
                 &ExecutionResult::<carina_core::resource::ModuleSource>::empty(),

@@ -1950,7 +1950,6 @@ struct SourceApplyExecuted {
     apply_phase_started: Instant,
     state_base: FinalStateBase,
     state_save_inputs: Arc<ApplyStateSaveInputs>,
-    data_source_values: DataSourceValues,
     remote_bindings: LoadedUpstreamBindings,
     checked_exports: CheckedApplyExports,
     wait_aliases: Vec<WaitAliasSpec>,
@@ -2224,7 +2223,7 @@ async fn run_apply_locked_owned(
                 compositions: pre_resolve_compositions,
                 data_sources: _,
                 mut managed_current,
-                mut data_source_values,
+                data_source_values,
                 moved_origins,
                 prev_explicit,
                 wait_aliases,
@@ -2531,9 +2530,6 @@ async fn run_apply_locked_owned(
             )
             .await;
             let (mut result, cancelled) = split_execution_outcome(outcome);
-            data_source_values
-                .merge_read_states(&result.result().data_source_states)
-                .map_err(|error| AppError::Config(error.to_string()))?;
 
             // Execute import effects: read imported resources from the provider
             execute_import_effects(
@@ -2557,7 +2553,6 @@ async fn run_apply_locked_owned(
                     apply_phase_started,
                     state_base,
                     state_save_inputs,
-                    data_source_values,
                     remote_bindings: remote_bindings.clone(),
                     checked_exports: checked_exports_pre_apply,
                     wait_aliases,
@@ -2643,7 +2638,6 @@ async fn run_apply_locked_owned(
                     apply_phase_started,
                     state_base,
                     state_save_inputs,
-                    data_source_values,
                     remote_bindings,
                     checked_exports,
                     wait_aliases,
@@ -2678,7 +2672,7 @@ async fn run_apply_locked_owned(
                                 state_save_inputs,
                                 export_resolution_inputs: Some(ExportResolutionInputs {
                                     export_params: &checked_exports,
-                                    data_source_values: &data_source_values,
+                                    data_source_values: &result.result().data_source_values,
                                     remote_bindings: &remote_bindings,
                                     resources: &export_resources,
                                     provider_context: &provider_context,
@@ -3795,7 +3789,7 @@ async fn run_apply_from_plan_locked_owned(
                     entry;
                 managed_current.insert(id.clone(), current.as_ref().clone());
             }
-            let mut data_source_values = data_source_values_from_saved_plan(
+            let data_source_values = data_source_values_from_saved_plan(
                 plan_data_sources,
                 rehydrated_plan_file.data_source_values(),
             )?;
@@ -4076,9 +4070,6 @@ async fn run_apply_from_plan_locked_owned(
             )
             .await;
             let (mut result, cancelled) = split_execution_outcome(outcome);
-            data_source_values
-                .merge_read_states(&result.result().data_source_states)
-                .map_err(|error| AppError::Config(error.to_string()))?;
 
             // Execute import effects: read imported resources from the provider
             execute_import_effects(
