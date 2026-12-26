@@ -16691,6 +16691,115 @@ hosts = ["api.example.com"]
     }
 
     #[test]
+    fn redeclared_registry_provider_is_checked_against_records_kept_by_upgrade() {
+        let signed = |sequence: u64, valid_until: bool, yanked: bool| {
+            let listing = format!(
+                r#"{{"sequence":{sequence}{},"versions":[{{"version":"0.0.0-main.1","protocols":["1"]}},{{"version":"0.4.0","protocols":["1"]{}}}]}}"#,
+                if valid_until {
+                    r#","valid_until":"2999-01-01T00:00:00Z""#
+                } else {
+                    ""
+                },
+                if yanked { r#","yanked":true"# } else { "" },
+            );
+            signed_registry_http(SIGNED_FIXTURE_BUNDLE, 200).json(REGISTRY_VERSIONS_URL, &listing)
+        };
+        let shasum = sha256_bytes(SIGNED_FIXTURE_ARTIFACT);
+        for (case, http, expected_messages) in [
+            ("unchanged", signed(7, true, true), &[][..]),
+            (
+                "lower sequence",
+                signed(3, true, true),
+                &["registry sequence rollback", "previous 7, got 3"][..],
+            ),
+            (
+                "yanked flag missing",
+                signed(8, true, false),
+                &["registry yanked flag disappeared"][..],
+            ),
+            (
+                "valid_until missing",
+                signed(8, false, true),
+                &["registry valid_until field disappeared"][..],
+            ),
+            (
+                "signature missing",
+                signed(8, true, true).json(
+                    SIGNED_FIXTURE_DOWNLOAD_URL,
+                    &format!(
+                        r#"{{"protocols":["1"],"filename":"aws.wasm","download_url":"https://downloads.example.test/aws.wasm","shasum":"{shasum}","shasum_authored_by":"registry"}}"#,
+                    ),
+                ),
+                &["records signatures as required"][..],
+            ),
+            (
+                "discovery changed",
+                signed(8, true, true).json(
+                    "https://registry.carina-rs.dev/.well-known/carina.json",
+                    r#"{"providers.v1":"/moved/providers/"}"#,
+                ),
+                &["registry pinned discovery values mismatch"][..],
+            ),
+        ] {
+            let user_dirs = carina_core::TestUserDirs::new();
+            let project = tempfile::tempdir().unwrap();
+            let file = project.path().join("keep.wasm");
+            fs::write(&file, b"keep").unwrap();
+            let mut keep = provider_config(&format!("file://{}", file.display()), None);
+            keep.name = "keep".into();
+            let providers = loading_configs(&[
+                provider_config("carina-rs/aws", None),
+                keep.clone(),
+            ]);
+            let lock_path = provider_lock_path(project.path());
+            let registry_records = || {
+                let lock = load_lock_file_for_test(&lock_path).unwrap().unwrap();
+                (
+                    toml::to_string(lock.find_by_source("carina-rs/aws").unwrap()).unwrap(),
+                    lock.known_registry_ratchets("carina-rs/aws").unwrap(),
+                    lock.registry_sequence_anchor("carina-rs/aws"),
+                    lock.registry_host,
+                )
+            };
+            resolve_all_with_http(
+                &user_dirs,
+                project.path(),
+                &providers,
+                LockMode::Normal,
+                &signed(7, true, true),
+            )
+            .unwrap();
+            let before = registry_records();
+
+            // Unconfigured entries keep registry verification records for later declarations.
+            resolve_all_with_http(
+                &user_dirs,
+                project.path(),
+                &loading_configs(&[keep]),
+                LockMode::Upgrade,
+                &FakeRegistryHttp::default(),
+            )
+            .unwrap();
+            assert_eq!(registry_records(), before, "{case}");
+            let retained_lock = fs::read(&lock_path).unwrap();
+
+            for mode in [LockMode::Normal, LockMode::Upgrade] {
+                fs::write(&lock_path, &retained_lock).unwrap();
+                let result =
+                    resolve_all_with_http(&user_dirs, project.path(), &providers, mode, &http);
+                if expected_messages.is_empty() {
+                    result.unwrap_or_else(|error| panic!("{case} ({mode:?}): {error}"));
+                } else {
+                    let error = result.expect_err(case);
+                    for &message in expected_messages {
+                        assert!(error.contains(message), "{case} ({mode:?}): {error}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn resolve_all_locked_saves_file_provider_lock_state() {
         let user_dirs = carina_core::TestUserDirs::new();
         let tmp = tempfile::tempdir().unwrap();
