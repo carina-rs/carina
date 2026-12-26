@@ -65,7 +65,7 @@ where
             provider,
             resource_type,
             ResourceIdentity::new(name),
-            None,
+            provider_instance.map(str::to_string),
         )
     });
     let mut moves = crate::effect::ResolvedMovePairs::from_addressed_moves(

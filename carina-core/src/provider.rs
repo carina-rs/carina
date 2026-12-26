@@ -4554,8 +4554,7 @@ impl<W> InFlightCreate<W> {
     }
 
     /// Re-key a continuation and its decode evidence along its authorized move.
-    /// The issuing provider instance is preserved. All source checks finish
-    /// before either the payload or its evidence changes.
+    /// All source checks finish before either the payload or its evidence changes.
     ///
     /// ```compile_fail,E0624
     /// use carina_core::{effect::MoveAuthority, provider::InFlightCreate};
@@ -4586,13 +4585,7 @@ impl<W> InFlightCreate<W> {
             .as_ref()
             .map(|loaded| loaded.rebind_for_move(authority).map(Arc::new))
             .transpose()?;
-        let to = authority.destination_address();
-        let to = ResourceId::with_provider_identity(
-            to.provider,
-            to.resource_type,
-            to.name,
-            self.id.provider_instance.clone(),
-        );
+        let to = authority.to().clone();
         self.id = to.clone();
         if let PendingRecord::Fresh(pending) = &mut self.pending {
             pending.id = to;
@@ -12802,13 +12795,14 @@ mod tests {
         ] {
             let mut pending = loaded_create_for_resume_test(None);
             let before = pending.clone();
+            let instance = from.provider_instance().map(str::to_owned);
             let edge = MoveEdge::for_test(
                 from,
                 ResolvedResourceId::with_provider_identity(
                     "mock",
                     "test.resource",
                     "destination",
-                    Some("east".into()),
+                    instance,
                 ),
                 None,
             );

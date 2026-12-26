@@ -464,8 +464,12 @@ impl<V: PlanValueKind> DeferredChildOp<V> {
     }
 
     pub fn move_authority(&self) -> Option<MoveAuthority<'_>> {
+        self.move_edge().map(MoveEdge::authority)
+    }
+
+    fn move_edge(&self) -> Option<&MoveEdge> {
         match self {
-            Self::Move(edge) => Some(edge.authority()),
+            Self::Move(edge) => Some(edge),
             Self::Import { .. } => None,
         }
     }
@@ -1165,9 +1169,9 @@ impl From<ChangedCreateOnly> for Vec<String> {
 /// mints authority for transferring current state from that projected source.
 ///
 /// Production callers obtain moves through core address resolution or rename
-/// detection; its production constructors accepting loose IDs are crate-private:
+/// detection. Loose IDs cannot construct one:
 ///
-/// ```compile_fail
+/// ```compile_fail,E0599
 /// use carina_core::effect::ResolvedMove;
 /// use carina_core::resource::{ResolvedResourceId, ResourceId};
 ///
@@ -1182,9 +1186,8 @@ impl From<ChangedCreateOnly> for Vec<String> {
 pub struct ResolvedMove {
     /// Persisted row that originally owned the state being moved.
     origin: ResolvedResourceId,
-    /// Effective source address after any move already applied in this plan.
-    projected_from: ResolvedResourceId,
-    to: ResolvedResourceId,
+    /// Projected source and destination on the origin's provider instance.
+    edge: MoveEdge,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -1232,38 +1235,39 @@ impl ResolvedMove {
         let declared_from = addresses.from();
         let declared_to = addresses.to();
         let from = source.id().clone();
-        let to = ResolvedResourceId::with_provider_identity(
+        let edge = MoveEdge::new(
+            from,
             declared_to.provider.clone(),
             declared_to.resource_type.clone(),
             declared_to.name.clone(),
-            from.provider_instance().map(str::to_owned),
+            None,
         );
-        if !Self::matches_address(&from, &declared_from) {
+        if !Self::matches_address(edge.from(), &declared_from) {
             return Err(ResolvedMoveMismatch::Address {
-                resolved_from: Box::new(from),
-                resolved_to: Box::new(to),
+                resolved_from: Box::new(edge.from().clone()),
+                resolved_to: Box::new(edge.to().clone()),
                 declared_from: Box::new(declared_from),
                 declared_to: Box::new(declared_to),
             });
         }
         Ok(Self {
-            origin: from.clone(),
-            projected_from: from,
-            to,
+            origin: edge.from().clone(),
+            edge,
         })
     }
 
     /// Build an automatically detected move while retaining its persisted
     /// origin and current in-memory projection as separate addresses.
-    pub(crate) fn from_detected_rename(
-        origin: ResolvedResourceId,
-        projected_from: ResolvedResourceId,
-        to: ResolvedResourceId,
-    ) -> Self {
+    pub(crate) fn from_detected_rename(projection: MoveEdge, identity: ResourceIdentity) -> Self {
         Self {
-            origin,
-            projected_from,
-            to,
+            origin: projection.from().clone(),
+            edge: MoveEdge::new(
+                projection.to().clone(),
+                projection.to().provider(),
+                projection.to().resource_type(),
+                identity,
+                None,
+            ),
         }
     }
 
@@ -1274,7 +1278,12 @@ impl ResolvedMove {
         projected_from: ResolvedResourceId,
         to: ResolvedResourceId,
     ) -> Self {
-        Self::from_detected_rename(origin, projected_from, to)
+        let projection = MoveEdge::for_test(origin, projected_from.clone(), None);
+        let edge = MoveEdge::for_test(projected_from, to, None);
+        Self {
+            origin: projection.from().clone(),
+            edge,
+        }
     }
 
     fn matches_address(resolved: &ResolvedResourceId, declared: &StateBlockAddress) -> bool {
@@ -1294,24 +1303,30 @@ impl ResolvedMove {
     /// This differs from [`Self::from`] when a persisted row has already been
     /// projected through an earlier move in the same plan.
     pub fn projected_from(&self) -> &ResolvedResourceId {
-        &self.projected_from
+        self.edge.from()
     }
 
     pub fn to(&self) -> &ResolvedResourceId {
-        &self.to
+        self.edge.to()
     }
 
     pub fn authority(&self) -> MoveAuthority<'_> {
-        MoveAuthority::new(&self.projected_from, &self.to)
+        self.edge.authority()
     }
 
-    /// Consume the move as the persisted origin-to-final-destination pair.
-    pub fn into_parts(self) -> (ResolvedResourceId, ResolvedResourceId) {
-        (self.origin, self.to)
+    /// Consume the move as the persisted origin-to-final-destination edge.
+    pub fn into_edge(self) -> MoveEdge {
+        MoveEdge::new(
+            self.origin,
+            self.edge.to().provider(),
+            self.edge.to().resource_type(),
+            self.edge.to().identity().clone(),
+            None,
+        )
     }
 
     pub fn into_effect(self) -> Effect {
-        Effect::Move(MoveEdge::new(self.origin, self.to, None))
+        Effect::Move(self.into_edge())
     }
 }
 
@@ -1321,7 +1336,7 @@ impl ResolvedMove {
 /// loose tuple slice. Even the no-move case must come from either the
 /// addressed move resolver or a complete saved plan.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ResolvedMovePairs(Vec<(ResolvedResourceId, ResolvedResourceId)>);
+pub struct ResolvedMovePairs(Vec<MoveEdge>);
 
 /// Address resolver output; a caller cannot substitute a literal collection.
 pub struct AddressedMoves(Vec<ResolvedExplicitMove>);
@@ -1479,7 +1494,7 @@ impl ResolvedMovePairs {
             moves
                 .0
                 .into_iter()
-                .map(|resolved| resolved.resolved_move.into_parts())
+                .map(|resolved| resolved.resolved_move.into_edge())
                 .collect(),
         )
     }
@@ -1507,18 +1522,13 @@ impl ResolvedMovePairs {
             moves
                 .effects
                 .iter()
-                .flat_map(EffectWithSource::move_authorities)
-                .map(|movement| {
-                    (
-                        ResolvedResourceId::new(movement.from().clone()),
-                        ResolvedResourceId::new(movement.to().clone()),
-                    )
-                })
+                .flat_map(EffectWithSource::move_edges)
+                .cloned()
                 .collect(),
         )
     }
 
-    pub fn as_slice(&self) -> &[(ResolvedResourceId, ResolvedResourceId)] {
+    pub fn as_slice(&self) -> &[MoveEdge] {
         &self.0
     }
 
@@ -1530,11 +1540,29 @@ impl ResolvedMovePairs {
         self.0
             .iter()
             .rev()
-            .find(|(from, _)| from == origin.id())
-            .map_or(origin.id(), |(_, to)| to)
+            .find(|edge| edge.from() == origin.id())
+            .map_or(origin.id(), |edge| edge.to())
     }
 
-    pub fn iter(&self) -> impl Iterator<Item = &(ResolvedResourceId, ResolvedResourceId)> {
+    /// Retain the origin and its same-instance projection as one edge.
+    pub(crate) fn projection(&self, origin: &crate::state_document::StateRowId) -> MoveEdge {
+        self.0
+            .iter()
+            .rev()
+            .find(|edge| edge.from() == origin.id())
+            .cloned()
+            .unwrap_or_else(|| {
+                MoveEdge::new(
+                    origin.id().clone(),
+                    origin.id().provider(),
+                    origin.id().resource_type(),
+                    origin.id().identity().clone(),
+                    None,
+                )
+            })
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &MoveEdge> {
         self.0.iter()
     }
 
@@ -1543,9 +1571,9 @@ impl ResolvedMovePairs {
         &self,
         mut origin: impl FnMut(&ResolvedResourceId) -> Option<LoopElementOrigin>,
     ) -> impl Iterator<Item = Effect> {
-        self.0.iter().map(move |(from, to)| {
-            Effect::Move(MoveEdge::new(from.clone(), to.clone(), origin(to)))
-        })
+        self.0
+            .iter()
+            .map(move |edge| Effect::Move(edge.clone().with_origin(origin(edge.to()))))
     }
 
     pub fn is_empty(&self) -> bool {
@@ -1556,8 +1584,10 @@ impl ResolvedMovePairs {
         &self,
         resolved_move: &ResolvedMove,
         compose_forward: bool,
-    ) -> Option<&(ResolvedResourceId, ResolvedResourceId)> {
-        self.0.iter().find(|(existing_from, existing_to)| {
+    ) -> Option<&MoveEdge> {
+        self.0.iter().find(|edge| {
+            let existing_from = edge.from();
+            let existing_to = edge.to();
             let continues_forward = existing_to == resolved_move.projected_from()
                 && existing_from == resolved_move.from()
                 && existing_from != resolved_move.to()
@@ -1578,11 +1608,11 @@ impl ResolvedMovePairs {
         compose_forward: bool,
     ) -> Option<ResolvedMovePairConflict> {
         self.conflicting_move(resolved_move, compose_forward)
-            .map(|(existing_from, existing_to)| ResolvedMovePairConflict {
+            .map(|edge| ResolvedMovePairConflict {
                 from: Box::new(resolved_move.from().clone()),
                 to: Box::new(resolved_move.to().clone()),
-                existing_from: Box::new(existing_from.clone()),
-                existing_to: Box::new(existing_to.clone()),
+                existing_from: Box::new(edge.from().clone()),
+                existing_to: Box::new(edge.to().clone()),
             })
     }
 
@@ -1595,12 +1625,12 @@ impl ResolvedMovePairs {
         if let Some(conflict) = self.conflict(&resolved_move, true) {
             return Err(conflict);
         }
-        if let Some((_origin, prior_target)) = self.0.iter_mut().find(|(origin, prior_target)| {
-            prior_target == resolved_move.projected_from() && origin == resolved_move.from()
+        if let Some(prior) = self.0.iter_mut().find(|edge| {
+            edge.to() == resolved_move.projected_from() && edge.from() == resolved_move.from()
         }) {
-            *prior_target = resolved_move.to().clone();
+            *prior = resolved_move.into_edge();
         } else {
-            self.0.push(resolved_move.into_parts());
+            self.0.push(resolved_move.into_edge());
         }
         Ok(())
     }
@@ -1613,13 +1643,13 @@ impl ResolvedMovePairs {
         if let Some(conflict) = self.conflict(&resolved_move, false) {
             return Err(conflict);
         }
-        self.0.push(resolved_move.into_parts());
+        self.0.push(resolved_move.into_edge());
         Ok(())
     }
 }
 
 impl Deref for ResolvedMovePairs {
-    type Target = [(ResolvedResourceId, ResolvedResourceId)];
+    type Target = [MoveEdge];
 
     fn deref(&self) -> &Self::Target {
         self.as_slice()
@@ -2506,8 +2536,12 @@ impl<S, V: PlanValueKind> EffectWithSource<S, V> {
 
     /// Mint route-rebinding authority only from a resolved move effect.
     pub fn move_authority(&self) -> Option<MoveAuthority<'_>> {
+        self.move_edge().map(MoveEdge::authority)
+    }
+
+    fn move_edge(&self) -> Option<&MoveEdge> {
         match self {
-            Self::Move(edge) => Some(edge.authority()),
+            Self::Move(edge) => Some(edge),
             Self::Read { .. }
             | Self::Create(_)
             | Self::ResumeCreate { .. }
@@ -2763,12 +2797,16 @@ impl<S, V: PlanValueKind> EffectWithSource<S, V> {
         }
     }
 
-    pub fn move_authorities(&self) -> impl Iterator<Item = MoveAuthority<'_>> {
-        self.move_authority().into_iter().chain(
+    fn move_edges(&self) -> impl Iterator<Item = &MoveEdge> {
+        self.move_edge().into_iter().chain(
             self.deferred_child_ops()
                 .iter()
-                .filter_map(DeferredChildOp::move_authority),
+                .filter_map(DeferredChildOp::move_edge),
         )
+    }
+
+    pub fn move_authorities(&self) -> impl Iterator<Item = MoveAuthority<'_>> {
+        self.move_edges().map(MoveEdge::authority)
     }
 
     /// Plain display glyph for this effect.
@@ -3478,6 +3516,70 @@ mod tests {
     }
 
     #[test]
+    fn move_json_rejects_cross_instance_edges_at_every_decode_boundary() {
+        fn rejects<T: serde::de::DeserializeOwned>(json: &str, message: &str) {
+            let error = match serde_json::from_str::<T>(json) {
+                Ok(_) => panic!("cross-instance move decoded: {json}"),
+                Err(error) => error,
+            };
+            assert!(error.to_string().contains(message), "{error}");
+        }
+
+        for (from_instance, to_instance) in [
+            (Some("east"), Some("west")),
+            (None, Some("west")),
+            (Some("east"), None),
+        ] {
+            let id = |identity, instance: Option<&str>| {
+                ResolvedResourceId::with_provider_identity(
+                    "mock",
+                    "test.resource",
+                    identity,
+                    instance.map(str::to_owned),
+                )
+            };
+            let from = id("old", from_instance);
+            let to = id("new", to_instance);
+            let message = format!(
+                "move {from} (provider instance {}) -> {to} (provider instance {}) crosses provider instances",
+                from_instance.unwrap_or("<default>"),
+                to_instance.unwrap_or("<default>"),
+            );
+            let edge = serde_json::json!({"from": from, "to": to});
+            rejects::<MoveEdge>(&edge.to_string(), &message);
+            let effect = serde_json::json!({"Move": edge}).to_string();
+            rejects::<SavedEffect>(&effect, &message);
+            rejects::<UnresolvedSavedEffect>(&effect, &message);
+            rejects::<DeferredChildOp>(&effect, &message);
+        }
+    }
+
+    #[test]
+    fn same_instance_move_json_round_trips_at_every_decode_boundary() {
+        fn round_trip<T: Serialize + serde::de::DeserializeOwned>(json: &str) {
+            let decoded: T = serde_json::from_str(json).unwrap();
+            assert_eq!(serde_json::to_string(&decoded).unwrap(), json);
+        }
+
+        for effect in MOVE_JSON {
+            for effect in [
+                effect.to_string(),
+                effect.replace(",\"provider_instance\":\"route\"", ""),
+            ] {
+                let edge = effect
+                    .strip_prefix("{\"Move\":")
+                    .unwrap()
+                    .strip_suffix('}')
+                    .unwrap();
+                round_trip::<MoveEdge>(edge);
+                round_trip::<SavedEffect>(&effect);
+                round_trip::<UnresolvedSavedEffect>(&effect);
+                round_trip::<DeferredChildOp>(&effect);
+            }
+        }
+    }
+
+    #[test]
     fn effect_move_literal_json() {
         for (index, literal) in MOVE_JSON.iter().enumerate() {
             let (from, to, origin) = move_json_parts(index == 1);
@@ -3599,6 +3701,24 @@ mod tests {
     }
 
     #[test]
+    fn unmoved_projection_preserves_identity_verbatim() {
+        for instance in [None, Some("second")] {
+            let id = ResolvedResourceId::with_provider_identity(
+                "mock",
+                "test.resource",
+                ResourceIdentity::new("rs['a[b]']"),
+                instance.map(str::to_owned),
+            );
+            let origin = crate::state_document::StateRowId::for_test(id.clone());
+            let moves =
+                ResolvedMovePairs::from_addressed_moves(AddressedMoves::preserve_addresses(&[]));
+            let projection = moves.projection(&origin);
+            assert_eq!(projection.from(), &id);
+            assert_eq!(projection.to(), &id);
+        }
+    }
+
+    #[test]
     fn resolved_move_requires_routes_matching_the_moved_block() {
         let addresses = MovedAddresses::new("awscc", "s3.Bucket", "old", "new");
         let blocks = [StateBlock::Moved { addresses }];
@@ -3646,6 +3766,12 @@ mod tests {
         );
         assert!(matches!(
             AddressedMoves::resolve(&blocks, &[], |_| {
+                Ok::<_, ResolvedMoveMismatch>(Some(&wrong_from))
+            }),
+            Err(ResolvedMoveMismatch::Address { .. })
+        ));
+        assert!(matches!(
+            AddressedMoves::resolve(&blocks, std::slice::from_ref(movement.to()), |_| {
                 Ok::<_, ResolvedMoveMismatch>(Some(&wrong_from))
             }),
             Err(ResolvedMoveMismatch::Address { .. })

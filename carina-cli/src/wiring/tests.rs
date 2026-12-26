@@ -5679,7 +5679,7 @@ fn moved_block_resolves_routed_instance_on_from_and_to() {
     // The pair must inherit `from`'s routing so the downstream
     // `suppress_delete` lookup matches the orphan Delete's id.
     assert_eq!(moved_pairs.len(), 1);
-    let (from, _to) = &moved_pairs[0];
+    let from = moved_pairs[0].from();
     assert_eq!(
         from.provider_instance.as_deref(),
         Some("management"),
@@ -5744,7 +5744,7 @@ fn same_type_moved_block_parses_and_materializes_state() {
     .expect("fixture move routes must agree with current state");
 
     assert_eq!(
-        moved_pairs.as_slice(),
+        move_endpoints(&moved_pairs).as_slice(),
         &[(
             ResolvedResourceId::new(from.clone()),
             ResolvedResourceId::new(to.clone())
@@ -5836,7 +5836,7 @@ fn moved_in_flight_rebinds_resume_to_destination() {
     .expect("fixture move routes must agree with current state");
 
     assert_eq!(
-        moved_pairs.as_slice(),
+        move_endpoints(&moved_pairs).as_slice(),
         &[(
             ResolvedResourceId::new(from),
             ResolvedResourceId::new(to.clone())
@@ -5915,7 +5915,7 @@ fn moved_orphan_to_undeclared_address_keeps_binding_on_delete() {
     )
     .expect("fixture move routes must agree with current state");
     assert_eq!(
-        moved_pairs.as_slice(),
+        move_endpoints(&moved_pairs).as_slice(),
         &[(
             ResolvedResourceId::new(from),
             ResolvedResourceId::new(to.clone())
@@ -7129,7 +7129,10 @@ fn explicit_move_accepts_deposed_only_source_that_is_present_in_state() {
     )
     .expect("a persisted deposed-only source is a valid move source");
 
-    assert_eq!(moved_pairs.as_slice(), &[(from, to.clone())]);
+    assert_eq!(
+        move_endpoints(&moved_pairs).as_slice(),
+        &[(from, to.clone())]
+    );
     assert!(matches!(
         managed_current.get(to.as_inner()),
         Some(Current::Absent(state)) if state.state().id == *to.as_inner()
@@ -7178,7 +7181,10 @@ fn detected_move_accepts_deposed_only_source_that_is_present_in_state() {
     )
     .expect("a persisted deposed-only source is a valid detected move source");
 
-    assert_eq!(addressed.moved_pairs(), &[(from, to)]);
+    assert_eq!(
+        move_endpoints(addressed.moved_pairs()).as_slice(),
+        &[(from, to)]
+    );
 }
 
 #[test]
@@ -7210,7 +7216,7 @@ fn resource_move_invariants_chained_moves_are_composed() {
     .expect("both links have a loaded source");
 
     assert_eq!(
-        addressed.moved_pairs.as_slice(),
+        move_endpoints(&addressed.moved_pairs).as_slice(),
         &[(source, target.clone())]
     );
     assert!(
@@ -7267,7 +7273,7 @@ fn resource_move_invariants_detected_target_cannot_be_an_explicit_source() {
         "the pre-refresh projection cannot be applied across an explicit move"
     );
     assert_eq!(
-        addressed.moved_pairs.as_slice(),
+        move_endpoints(&addressed.moved_pairs).as_slice(),
         &[(explicit_source.clone(), explicit_target)]
     );
     assert!(
@@ -7326,7 +7332,7 @@ fn resource_move_invariants_detected_source_cannot_be_an_explicit_target() {
         "an automatic projection cannot compose through an explicit move"
     );
     assert_eq!(
-        addressed.moved_pairs.as_slice(),
+        move_endpoints(&addressed.moved_pairs).as_slice(),
         &[(explicit_source, explicit_target.clone())]
     );
     assert!(
@@ -7372,7 +7378,7 @@ fn resource_move_invariants_late_move_can_extend_an_early_chain() {
     .expect("late detection may extend the already-applied early move");
 
     assert_eq!(
-        addressed.moved_pairs.as_slice(),
+        move_endpoints(&addressed.moved_pairs).as_slice(),
         &[(source, target.clone())]
     );
     assert!(addressed.managed_current.contains_key(target.as_inner()));
@@ -7387,10 +7393,10 @@ fn resource_move_invariants_late_move_can_extend_an_early_chain() {
 fn test_plan_fails_on_two_moves_to_same_target() {
     let desired = Vec::new();
     let state_file = Some(bucket_state_file(&["old_a", "old_b"]));
-    let moved_pairs = vec![
+    let moved_pairs = resolved_move_pairs_for_test([
         (bucket_id("old_a"), bucket_id("target")),
         (bucket_id("old_b"), bucket_id("target")),
-    ];
+    ]);
 
     assert_collision_contains(
         validate_plan_time_state_block_collisions(
@@ -7410,10 +7416,10 @@ fn test_plan_fails_on_two_moves_to_same_target() {
 fn test_plan_fails_on_two_moves_from_same_source() {
     let desired = Vec::new();
     let state_file = Some(bucket_state_file(&["old"]));
-    let moved_pairs = vec![
+    let moved_pairs = resolved_move_pairs_for_test([
         (bucket_id("old"), bucket_id("target_a")),
         (bucket_id("old"), bucket_id("target_b")),
-    ];
+    ]);
 
     assert_collision_contains(
         validate_plan_time_state_block_collisions(
@@ -7582,7 +7588,7 @@ fn test_plan_removed_deferred_child_collision_matches_binding_and_route() {
 fn test_plan_fails_on_move_onto_occupied_state_entry() {
     let desired = Vec::new();
     let state_file = Some(bucket_state_file(&["old", "occupied"]));
-    let moved_pairs = vec![(bucket_id("old"), bucket_id("occupied"))];
+    let moved_pairs = resolved_move_pairs_for_test([(bucket_id("old"), bucket_id("occupied"))]);
 
     assert_collision_contains(
         validate_plan_time_state_block_collisions(
@@ -7644,7 +7650,7 @@ fn test_plan_fails_on_synthesized_rename_colliding_with_moved_to() {
     let state_file = Some(bucket_state_file(&["operator_source", "anonymous_source"]));
     let operator_moved_pair = (bucket_id("operator_source"), bucket_id("named"));
     let synthesized_rename_pair = (bucket_id("anonymous_source"), bucket_id("named"));
-    let moved_pairs = vec![operator_moved_pair, synthesized_rename_pair];
+    let moved_pairs = resolved_move_pairs_for_test([operator_moved_pair, synthesized_rename_pair]);
 
     assert_collision_contains(
         validate_plan_time_state_block_collisions(
@@ -7664,7 +7670,7 @@ fn test_plan_fails_on_synthesized_rename_colliding_with_moved_to() {
 fn test_plan_fails_on_orphan_self_move() {
     let desired = Vec::new();
     let state_file = Some(bucket_state_file(&["orphan"]));
-    let moved_pairs = vec![(bucket_id("orphan"), bucket_id("orphan"))];
+    let moved_pairs = resolved_move_pairs_for_test([(bucket_id("orphan"), bucket_id("orphan"))]);
 
     assert_collision_contains(
         validate_plan_time_state_block_collisions(
@@ -7684,10 +7690,10 @@ fn test_plan_fails_on_orphan_self_move() {
 fn test_plan_fails_on_rotation_shape() {
     let desired = vec![bucket_resource("b"), bucket_resource("c")];
     let state_file = Some(bucket_state_file(&["a", "b"]));
-    let moved_pairs = vec![
+    let moved_pairs = resolved_move_pairs_for_test([
         (bucket_id("a"), bucket_id("b")),
         (bucket_id("b"), bucket_id("c")),
-    ];
+    ]);
 
     assert_collision_contains(
         validate_plan_time_state_block_collisions(
@@ -9695,7 +9701,8 @@ fn moved_blocks_are_honored_before_heuristic_reconciliation_for_five_renames() {
     )
     .expect("fixture move routes must agree with current state");
     assert_eq!(moved_pairs.len(), 5);
-    for (idx, (from, to)) in moved_pairs.iter().enumerate() {
+    for (idx, edge) in moved_pairs.iter().enumerate() {
+        let (from, to) = (edge.from(), edge.to());
         assert_eq!(from.identity_str(), old_names[idx]);
         assert_eq!(to.identity_str(), desired_names[idx]);
     }
@@ -12472,7 +12479,7 @@ fn late_anonymous_reconciliation_sees_early_move_target_and_leaves_other_orphan(
     .expect("early move must re-key its orphan state");
     let early_pair = (early_source_id, desired_id.clone());
     assert_eq!(
-        addressed.moved_pairs.as_slice(),
+        move_endpoints(&addressed.moved_pairs).as_slice(),
         std::slice::from_ref(&early_pair)
     );
     assert!(addressed.orphans.contains_key(other_orphan_id.as_inner()));
@@ -12498,7 +12505,7 @@ fn late_anonymous_reconciliation_sees_early_move_target_and_leaves_other_orphan(
     .expect("late anonymous identity must resolve");
 
     assert_eq!(
-        addressed.moved_pairs.as_slice(),
+        move_endpoints(&addressed.moved_pairs).as_slice(),
         &[early_pair],
         "the projected early destination must make late reconciliation a no-op"
     );
@@ -12594,7 +12601,7 @@ fn late_anonymous_reconciliation_composes_from_projected_source_to_new_hash() {
     )
     .expect("early move must re-key its orphan state");
     assert_eq!(
-        addressed.moved_pairs.as_slice(),
+        move_endpoints(&addressed.moved_pairs).as_slice(),
         &[(origin_id.clone(), early_id.clone())]
     );
 
@@ -12627,7 +12634,7 @@ fn late_anonymous_reconciliation_composes_from_projected_source_to_new_hash() {
     .expect("late reconciliation must extend the early move chain");
 
     assert_eq!(
-        addressed.moved_pairs.as_slice(),
+        move_endpoints(&addressed.moved_pairs).as_slice(),
         &[(origin_id, late_id.clone())]
     );
     assert!(addressed.managed_current.contains_key(late_id.as_inner()));
@@ -12753,9 +12760,9 @@ fn late_anonymous_identity_reconciliation_moves_deferred_legacy_row() {
         addressed
             .moved_pairs
             .iter()
-            .map(|(from, to)| (
-                from.identity_str().to_string(),
-                to.identity_str().to_string(),
+            .map(|edge| (
+                edge.from().identity_str().to_string(),
+                edge.to().identity_str().to_string(),
             ))
             .collect::<Vec<_>>(),
         vec![("_subnets.alpha".to_string(), destination)],
@@ -12872,7 +12879,7 @@ fn detected_anonymous_to_named_moves_canonicalize_provider_config_identity_enums
     .unwrap();
 
     assert_eq!(
-        addressed.moved_pairs.as_slice(),
+        move_endpoints(&addressed.moved_pairs).as_slice(),
         &[(
             ResolvedResourceId::with_provider_identity(
                 "awscc",
@@ -16529,6 +16536,13 @@ fn partial_catalog_runs_loaded_resource_validation_and_honours_skip() {
         .into_errors();
     assert_eq!(skipped.len(), 1, "{skipped:#?}");
     assert_eq!(skipped[0].to_string(), "broken provider failed");
+}
+
+fn move_endpoints(edges: &[MoveEdge]) -> Vec<(ResolvedResourceId, ResolvedResourceId)> {
+    edges
+        .iter()
+        .map(|edge| (edge.from().clone(), edge.to().clone()))
+        .collect()
 }
 
 fn resolved_move_pairs_for_test(

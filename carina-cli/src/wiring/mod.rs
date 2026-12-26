@@ -80,7 +80,7 @@ pub use desired_addresses::ResolvedDesiredAddresses;
 use plan_reads::PostExpansionPlanInput;
 pub(crate) use release_witness::{ReleaseWitness, write_resource_state};
 
-use carina_core::effect::{AddressedMoves, ResolvedExplicitMove, ResolvedMovePairs};
+use carina_core::effect::{AddressedMoves, MoveEdge, ResolvedExplicitMove, ResolvedMovePairs};
 use carina_core::paths::ResolvedPath;
 use carina_core::provider::{MetadataComparisonResolver, ResourceComparisonResolver};
 use carina_core::resource::PersistedDirectives;
@@ -3087,11 +3087,11 @@ pub(crate) fn resources_at_destroy_addresses(
     resources
         .into_iter()
         .map(|mut resource| {
-            if let Some((source, _)) = moved_pairs
+            if let Some(edge) = moved_pairs
                 .iter()
-                .find(|(_, target)| target.as_inner() == &resource.id)
+                .find(|edge| edge.to().as_inner() == &resource.id)
             {
-                resource.id = source.as_inner().clone();
+                resource.id = edge.from().as_inner().clone();
             }
             resource
         })
@@ -6055,7 +6055,7 @@ pub(crate) struct AddressedStateParts {
 
 impl AddressedState {
     #[cfg(test)]
-    pub(crate) fn moved_pairs(&self) -> &[(ResolvedResourceId, ResolvedResourceId)] {
+    pub(crate) fn moved_pairs(&self) -> &[MoveEdge] {
         self.moved_pairs.as_slice()
     }
 
@@ -6100,9 +6100,12 @@ impl<'state> ProjectedStateRead<'state> {
 
     pub(crate) fn from_pairs(
         state_file: Option<&'state StateFile>,
-        moved_pairs: &[(ResolvedResourceId, ResolvedResourceId)],
+        moved_pairs: &[MoveEdge],
     ) -> Self {
-        Self::from_edges(state_file, moved_pairs.iter().map(|(from, to)| (from, to)))
+        Self::from_edges(
+            state_file,
+            moved_pairs.iter().map(|edge| (edge.from(), edge.to())),
+        )
     }
 
     fn from_edges<'edge>(
@@ -8259,7 +8262,7 @@ async fn expand_same_config_deferred_for_target<E: Clone, T: DeferredExpansionTa
     prev_explicit: &HashMap<ResourceId, carina_core::explicit::ExplicitFieldsView>,
     remote_bindings: &LoadedUpstreamBindings,
     wait_aliases: &[WaitAliasSpec],
-    moved_pairs: &[(ResolvedResourceId, ResolvedResourceId)],
+    moved_pairs: &[MoveEdge],
     already_refreshed: &HashSet<ResourceId>,
     warning_policy: DeferredForWarningPolicy,
     provider: &ProviderRouter,
@@ -8394,7 +8397,7 @@ async fn expand_same_config_deferred_for_target<E: Clone, T: DeferredExpansionTa
                 //   the same address.
                 let moved_targets: HashSet<ResourceId> = moved_pairs
                     .iter()
-                    .map(|(_, to)| to.as_inner().clone())
+                    .map(|edge| edge.to().as_inner().clone())
                     .collect();
                 let refreshable_child_ids = RefreshableChildIds(
                     new_child_ids
@@ -9544,11 +9547,12 @@ pub fn resolve_state_blocks(
 
 pub fn validate_plan_time_state_block_collisions(
     desired: &ResolvedDesiredAddresses<'_>,
-    moved_pairs: &[(ResolvedResourceId, ResolvedResourceId)],
+    moved_pairs: &[MoveEdge],
     resolved_targets: &ResolvedStateBlockTargets,
     state_file: &Option<StateFile>,
 ) -> Result<(), AppError> {
-    for (from, _to) in moved_pairs {
+    for edge in moved_pairs {
+        let from = edge.from();
         if desired.can_produce(from) {
             return Err(AppError::Validation(format!(
                 "moved/rename pair from {} collides with a desired resource: applying this plan would both upsert and clean up the same resource id",
@@ -9569,7 +9573,8 @@ pub fn validate_plan_time_state_block_collisions(
 
     let mut seen_to: HashMap<&ResolvedResourceId, &ResolvedResourceId> = HashMap::new();
     let mut seen_from: HashMap<&ResolvedResourceId, &ResolvedResourceId> = HashMap::new();
-    for (from, to) in moved_pairs {
+    for edge in moved_pairs {
+        let (from, to) = (edge.from(), edge.to());
         match seen_to.entry(to) {
             Entry::Occupied(first) => {
                 return Err(AppError::Validation(format!(
@@ -9607,7 +9612,8 @@ pub fn validate_plan_time_state_block_collisions(
         return Ok(());
     };
 
-    for (from, to) in moved_pairs {
+    for edge in moved_pairs {
+        let (from, to) = (edge.from(), edge.to());
         let from_exists = sf
             .find_resource(&from.provider, &from.resource_type, from.identity_str())
             .is_some();
@@ -9911,7 +9917,7 @@ pub fn add_state_block_effects<D>(
 pub fn add_deposed_delete_effects(
     plan: &mut impl carina_core::planning_state::StatePlanEdits,
     state_file: &Option<StateFile>,
-    moved_pairs: &[(ResolvedResourceId, ResolvedResourceId)],
+    moved_pairs: &[MoveEdge],
 ) {
     if let Some(state) = state_file {
         plan.add_deposed_rows(&state.planning_rows(), moved_pairs);
@@ -9921,7 +9927,7 @@ pub fn add_deposed_delete_effects(
 #[cfg(test)]
 pub(crate) fn deposed_delete_effects_for_row(
     row: &carina_state::ResourceState,
-    moved_pairs: &[(ResolvedResourceId, ResolvedResourceId)],
+    moved_pairs: &[MoveEdge],
 ) -> (
     Vec<carina_core::effect::DeferredReplaceDelete>,
     Vec<PlanError>,

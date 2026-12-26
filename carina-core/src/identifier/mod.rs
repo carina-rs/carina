@@ -28,7 +28,7 @@ use sha2::{Digest, Sha256};
 
 use crate::binding_index::{BindingCompleteness, BindingValueSource, ResolvedBindings};
 use crate::differ::ObservationComparison;
-use crate::effect::ResolvedMove;
+use crate::effect::{MoveEdge, ResolvedMove};
 use crate::name_override::NameOverride;
 use crate::parser::{SourceSpan, StateBlock, StateBlockAddress};
 use crate::provider::{
@@ -3397,8 +3397,7 @@ pub fn compute_anonymous_identifiers_with_provider_configs_for_test(
 /// State information needed for anonymous identifier reconciliation.
 #[derive(Clone)]
 pub struct AnonymousIdStateInfo {
-    projected_id: ResolvedResourceId,
-    origin_id: ResolvedResourceId,
+    projection: MoveEdge,
     create_only_values: StateCreateOnlyValues,
     identity_values: StateRowIdentityValues,
 }
@@ -3492,40 +3491,38 @@ impl AnonymousIdStateInfo {
         create_only_values: StateCreateOnlyValues,
         identity_values: StateRowIdentityValues,
     ) -> Option<Self> {
-        let origin_id = origin.id().clone();
-        let projected_id = moves.projected_id(origin).clone();
-        if origin_id.provider() != projected_id.provider()
-            || origin_id.resource_type() != projected_id.resource_type()
+        let projection = moves.projection(origin);
+        if projection.from().provider() != projection.to().provider()
+            || projection.from().resource_type() != projection.to().resource_type()
         {
             return None;
         }
         Some(Self {
-            projected_id,
-            origin_id,
+            projection,
             create_only_values,
             identity_values,
         })
     }
 
     pub fn name(&self) -> &str {
-        self.projected_id.identity_str()
+        self.projected_id().identity_str()
     }
 
     pub fn origin_id(&self) -> &ResolvedResourceId {
-        &self.origin_id
+        self.projection.from()
     }
 
     pub fn projected_id(&self) -> &ResolvedResourceId {
-        &self.projected_id
+        self.projection.to()
     }
 
     pub fn provider_instance(&self) -> Option<&str> {
-        self.projected_id.provider_instance()
+        self.projected_id().provider_instance()
     }
 
     fn matches_provider_type_and_instance(&self, desired: &ResolvedResourceId) -> bool {
-        self.projected_id.provider() == desired.provider()
-            && self.projected_id.resource_type() == desired.resource_type()
+        self.projected_id().provider() == desired.provider()
+            && self.projected_id().resource_type() == desired.resource_type()
             && self.provider_instance() == desired.provider_instance()
     }
 
@@ -3545,13 +3542,7 @@ impl AnonymousIdStateInfo {
     /// }
     /// ```
     pub(crate) fn move_to(&self, to: ResourceIdentity) -> ResolvedMove {
-        let to = ResolvedResourceId::with_provider_identity(
-            self.projected_id.provider(),
-            self.projected_id.resource_type(),
-            to,
-            self.provider_instance().map(str::to_owned),
-        );
-        ResolvedMove::from_detected_rename(self.origin_id.clone(), self.projected_id.clone(), to)
+        ResolvedMove::from_detected_rename(self.projection.clone(), to)
     }
 }
 
@@ -5480,7 +5471,13 @@ pub fn detect_anonymous_to_named_renames_for_test(
     .expect("anonymous-to-named comparison fixture must resolve")
     .into_parts();
     debug_assert!(contests.is_empty());
-    moves.into_iter().map(ResolvedMove::into_parts).collect()
+    moves
+        .into_iter()
+        .map(|movement| {
+            let edge = movement.into_edge();
+            (edge.from().clone(), edge.to().clone())
+        })
+        .collect()
 }
 
 #[cfg(test)]

@@ -899,6 +899,144 @@ let new = mock.test.resource {
 }
 
 #[test]
+fn saved_applied_move_rejects_cross_instance_plan_without_writing_state() {
+    fn change_destination(value: &mut Value) -> usize {
+        match value {
+            Value::Object(fields) => {
+                let mut changed = 0;
+                if fields.get("identity").and_then(Value::as_str) == Some("new")
+                    && fields.get("provider").and_then(Value::as_str) == Some("mock")
+                    && fields.get("resource_type").and_then(Value::as_str) == Some("test.resource")
+                {
+                    assert_eq!(fields["provider_instance"], "east");
+                    fields.insert("provider_instance".into(), Value::from("west"));
+                    changed += 1;
+                }
+                if fields.get("id").is_some_and(|id| id["identity"] == "new")
+                    && let Some(Value::Object(directives)) = fields.get_mut("directives")
+                {
+                    directives.insert("provider_instance".into(), Value::from("west"));
+                }
+                changed + fields.values_mut().map(change_destination).sum::<usize>()
+            }
+            Value::Array(values) => values.iter_mut().map(change_destination).sum(),
+            _ => 0,
+        }
+    }
+
+    let scenario = saved_applied_move_fixture();
+    let state_before = fs::read(scenario.project.join("carina.state.json")).unwrap();
+    let mock_before = fs::read(&scenario.mock_state).unwrap();
+    let mut plan: Value =
+        serde_json::from_slice(&fs::read(scenario.project.join("applied-move.plan")).unwrap())
+            .unwrap();
+    assert!(
+        change_destination(&mut plan) >= 3,
+        "fixture must change all destination IDs"
+    );
+    for field in ["sorted_resources", "current_states"] {
+        assert!(
+            plan[field].as_array().unwrap().iter().any(|record| {
+                record["id"]["identity"] == "new" && record["id"]["provider_instance"] == "west"
+            }),
+            "{field} must contain the tampered destination"
+        );
+    }
+    assert!(
+        plan["plan"]["effects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|effect| {
+                effect["Move"]["to"]["provider_instance"] == "west"
+                    && effect["Move"]["from"]["provider_instance"] == "east"
+            })
+    );
+    fs::write(
+        scenario.project.join("cross-instance.plan"),
+        serde_json::to_vec_pretty(&plan).unwrap(),
+    )
+    .unwrap();
+
+    let output = scenario
+        .carina(&["apply", "cross-instance.plan", "--auto-approve"])
+        .output()
+        .expect("apply tampered move plan");
+    assert_failed("cross-instance saved move", &output);
+    let rendered = combined_output(&output);
+    assert!(rendered.contains(
+        "move mock.test.resource.old (provider instance east) -> mock.test.resource.new (provider instance west) crosses provider instances"
+    ), "{rendered}");
+    assert_eq!(
+        fs::read(scenario.project.join("carina.state.json")).unwrap(),
+        state_before
+    );
+    assert_eq!(fs::read(&scenario.mock_state).unwrap(), mock_before);
+}
+
+#[test]
+fn saved_applied_move_applies_with_the_same_provider_instance() {
+    let scenario = saved_applied_move_fixture();
+    let mock_before = fs::read(&scenario.mock_state).unwrap();
+    let output = scenario
+        .carina(&["apply", "applied-move.plan", "--auto-approve"])
+        .output()
+        .expect("apply unedited move plan");
+    assert_success("same-instance saved move", &output);
+    let state = scenario.state_json();
+    let row = only_resource(&state);
+    assert_eq!(row["identity"], "new");
+    assert_eq!(row["directives"]["provider_instance"], "east");
+    assert_eq!(row["current"]["kind"], "applied");
+    assert_eq!(fs::read(&scenario.mock_state).unwrap(), mock_before);
+}
+
+fn saved_applied_move_fixture() -> Scenario {
+    let scenario = Scenario::new_with_provider("", String::new());
+    fs::write(
+        scenario.project.join("providers.crn"),
+        r#"provider mock {}
+let east = provider mock {}
+let west = provider mock {}
+"#,
+    )
+    .unwrap();
+    let resource = |identity| {
+        format!(
+            r#"let {identity} = mock.test.resource {{
+  name = "moved-applied"
+  directives {{ provider = east }}
+}}
+"#
+        )
+    };
+    fs::write(scenario.project.join("resources.crn"), resource("old")).unwrap();
+    scenario.init();
+    assert_success(
+        "initial applied row",
+        &scenario.apply_with_modes("success", "resumed"),
+    );
+    assert_eq!(only_current(&scenario.state_json())["kind"], "applied");
+    fs::write(scenario.project.join("resources.crn"), resource("new")).unwrap();
+    fs::write(
+        scenario.project.join("moves.crn"),
+        r#"moved {
+  from = mock.test.resource 'old'
+  to = mock.test.resource 'new'
+}
+"#,
+    )
+    .unwrap();
+    let (output, plan, _) = scenario.save_plan(false, "applied-move.plan");
+    assert_success("plan applied move", &output);
+    assert!(matches!(plan.plan.effects(),
+        [Effect::Move(edge)] if edge.from().provider_instance() == Some("east")
+            && edge.to().provider_instance() == Some("east")
+    ));
+    scenario
+}
+
+#[test]
 fn moved_create_in_flight_rejects_a_changed_provider_instance() {
     let scenario = Scenario::new_with_provider(
         r#"let old = mock.test.resource {

@@ -1,14 +1,13 @@
 use serde::{Deserialize, Serialize};
 
-use crate::parser::StateBlockAddress;
-use crate::resource::{Current, LoopElementOrigin, ResolvedResourceId, ResourceId};
+use crate::resource::{
+    Current, LoopElementOrigin, ResolvedResourceId, ResourceId, ResourceIdentity,
+};
 
 /// A move emitted by address reconciliation or decoded from a saved plan.
 ///
-/// JSON deserialization deliberately remains a way to obtain an edge for saved plans.
-/// Otherwise it comes from [`super::ResolvedMove`]. For explicit moves,
-/// [`super::AddressedMoves::resolve`] checks a decoded source row against the
-/// block and derives its destination with that row's provider instance.
+/// Both ends share one provider instance. Saved-plan decoding checks this;
+/// core construction derives the destination instance from the source.
 ///
 /// Loose IDs cannot construct an edge directly:
 ///
@@ -28,6 +27,7 @@ use crate::resource::{Current, LoopElementOrigin, ResolvedResourceId, ResourceId
 /// }
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "MoveEdgeWire")]
 pub struct MoveEdge {
     from: ResolvedResourceId,
     to: ResolvedResourceId,
@@ -35,12 +35,65 @@ pub struct MoveEdge {
     origin: Option<Box<LoopElementOrigin>>,
 }
 
+#[derive(Deserialize)]
+struct MoveEdgeWire {
+    from: ResolvedResourceId,
+    to: ResolvedResourceId,
+    #[serde(default)]
+    origin: Option<Box<LoopElementOrigin>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "move {from} (provider instance {from_instance}) -> {to} (provider instance {to_instance}) crosses provider instances",
+    from_instance = .from.provider_instance().unwrap_or("<default>"),
+    to_instance = .to.provider_instance().unwrap_or("<default>")
+)]
+struct MoveEdgeInstanceMismatch {
+    from: Box<ResolvedResourceId>,
+    to: Box<ResolvedResourceId>,
+}
+
+impl TryFrom<MoveEdgeWire> for MoveEdge {
+    type Error = MoveEdgeInstanceMismatch;
+
+    fn try_from(wire: MoveEdgeWire) -> Result<Self, Self::Error> {
+        if wire.from.provider_instance() != wire.to.provider_instance() {
+            return Err(MoveEdgeInstanceMismatch {
+                from: Box::new(wire.from),
+                to: Box::new(wire.to),
+            });
+        }
+        Ok(Self {
+            from: wire.from,
+            to: wire.to,
+            origin: wire.origin,
+        })
+    }
+}
+
 impl MoveEdge {
+    /// Derive the destination instance and preserve its identity verbatim.
+    ///
+    /// ```compile_fail,E0624
+    /// use carina_core::{effect::MoveEdge, resource::{ResolvedResourceId, ResourceIdentity}};
+    /// fn forge(from: ResolvedResourceId, identity: ResourceIdentity) -> MoveEdge {
+    ///     MoveEdge::new(from, "mock", "test.resource", identity, None)
+    /// }
+    /// ```
     pub(super) fn new(
         from: ResolvedResourceId,
-        to: ResolvedResourceId,
+        provider: impl Into<String>,
+        resource_type: impl Into<String>,
+        identity: ResourceIdentity,
         origin: Option<LoopElementOrigin>,
     ) -> Self {
+        let to = ResolvedResourceId::with_provider_identity(
+            provider,
+            resource_type,
+            identity,
+            from.provider_instance().map(str::to_owned),
+        );
         Self {
             from,
             to,
@@ -61,7 +114,15 @@ impl MoveEdge {
     }
 
     pub fn authority(&self) -> MoveAuthority<'_> {
-        MoveAuthority::new(&self.from, &self.to)
+        MoveAuthority {
+            from: &self.from,
+            to: &self.to,
+        }
+    }
+
+    pub(super) fn with_origin(mut self, origin: Option<LoopElementOrigin>) -> Self {
+        self.origin = origin.map(Box::new);
+        self
     }
 
     #[cfg(any(test, feature = "test-utils"))]
@@ -71,7 +132,12 @@ impl MoveEdge {
         to: ResolvedResourceId,
         origin: Option<LoopElementOrigin>,
     ) -> Self {
-        Self::new(from, to, origin)
+        Self::try_from(MoveEdgeWire {
+            from,
+            to,
+            origin: origin.map(Box::new),
+        })
+        .unwrap_or_else(|error| panic!("{error}"))
     }
 }
 
@@ -103,25 +169,12 @@ pub struct MoveAuthority<'a> {
 }
 
 impl<'a> MoveAuthority<'a> {
-    pub(super) fn new(from: &'a ResolvedResourceId, to: &'a ResolvedResourceId) -> Self {
-        Self { from, to }
-    }
-
     pub fn from(&self) -> &'a ResourceId {
         self.from.as_inner()
     }
 
     pub fn to(&self) -> &'a ResourceId {
         self.to.as_inner()
-    }
-
-    /// In-flight creates retain the provider instance that issued them.
-    pub(crate) fn destination_address(&self) -> StateBlockAddress {
-        StateBlockAddress::new(
-            self.to.provider().to_string(),
-            self.to.resource_type().to_string(),
-            self.to.identity().clone(),
-        )
     }
 }
 
@@ -137,5 +190,66 @@ impl Current {
             to: authority.from,
         };
         self.rebind_for_move(&restoring)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cross_instance_admission_returns_typed_ids_and_message() {
+        for (from_instance, to_instance) in [
+            (Some("east"), Some("west")),
+            (None, Some("west")),
+            (Some("east"), None),
+        ] {
+            let id = |identity, instance: Option<&str>| {
+                ResolvedResourceId::with_provider_identity(
+                    "mock",
+                    "test.resource",
+                    identity,
+                    instance.map(str::to_owned),
+                )
+            };
+            let from = id("old", from_instance);
+            let to = id("new", to_instance);
+            let error: MoveEdgeInstanceMismatch = MoveEdge::try_from(MoveEdgeWire {
+                from: from.clone(),
+                to: to.clone(),
+                origin: None,
+            })
+            .unwrap_err();
+            assert_eq!(error.from.as_ref(), &from);
+            assert_eq!(error.to.as_ref(), &to);
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "move {from} (provider instance {}) -> {to} (provider instance {}) crosses provider instances",
+                    from_instance.unwrap_or("<default>"),
+                    to_instance.unwrap_or("<default>"),
+                )
+            );
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "crosses provider instances")]
+    fn test_constructor_rejects_cross_instance_edges() {
+        MoveEdge::for_test(
+            ResolvedResourceId::with_provider_identity(
+                "mock",
+                "test.resource",
+                "old",
+                Some("east".into()),
+            ),
+            ResolvedResourceId::with_provider_identity(
+                "mock",
+                "test.resource",
+                "new",
+                Some("west".into()),
+            ),
+            None,
+        );
     }
 }

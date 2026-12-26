@@ -166,6 +166,51 @@ fn legacy_loop_candidates_require_same_provider_and_type() {
 }
 
 #[test]
+fn anonymous_move_to_preserves_destination_identity_verbatim() {
+    use crate::effect::{AddressedMoves, ResolvedMovePairs};
+    use crate::state_document::StateRowId;
+
+    for instance in [None, Some("second")] {
+        for has_prior_move in [false, true] {
+            let origin = StateRowId::for_test(ResolvedResourceId::with_provider_identity(
+                "mock",
+                "test.resource",
+                "old",
+                instance.map(str::to_owned),
+            ));
+            let mut pairs =
+                ResolvedMovePairs::from_addressed_moves(AddressedMoves::preserve_addresses(&[]));
+            if has_prior_move {
+                let row = AnonymousIdStateInfo::try_without_comparable_attributes(&origin, &pairs)
+                    .unwrap();
+                pairs
+                    .compose_forward(row.move_to("intermediate".into()))
+                    .unwrap();
+            }
+            let row =
+                AnonymousIdStateInfo::try_without_comparable_attributes(&origin, &pairs).unwrap();
+            let destination = ResolvedResourceId::with_provider_identity(
+                "mock",
+                "test.resource",
+                ResourceIdentity::new("rs['a[b]']"),
+                instance.map(str::to_owned),
+            );
+            let movement = row.move_to(destination.identity().clone());
+            assert_eq!(movement.to(), &destination);
+            let edge = movement.clone().into_edge();
+            assert_eq!(edge.from(), origin.id());
+            assert_eq!(edge.to(), &destination);
+
+            pairs.compose_forward(movement).unwrap();
+            assert_eq!(pairs.len(), 1);
+            assert_eq!(pairs[0].from(), origin.id());
+            assert_eq!(pairs[0].to(), &destination);
+            assert_eq!(pairs.projection(&origin).to(), &destination);
+        }
+    }
+}
+
+#[test]
 fn anonymous_move_to_uses_projected_row_provider_type_and_instance() {
     for row_instance in [Some("second"), None] {
         for projected_name in [None, Some("projected")] {
@@ -186,6 +231,12 @@ fn anonymous_move_to_uses_projected_row_provider_type_and_instance() {
             assert_eq!(movement.to().resource_type(), "test.other");
             assert_eq!(movement.to().provider_instance(), row.provider_instance());
             assert_eq!(movement.to().identity(), &identity);
+            assert_eq!(movement.from().provider_instance(), row_instance);
+            assert_eq!(movement.projected_from().provider_instance(), row_instance);
+            let edge = movement.into_edge();
+            assert_eq!(edge.from(), row.origin_id());
+            assert_eq!(edge.to().provider_instance(), row_instance);
+            assert_eq!(edge.to().identity(), &identity);
         }
     }
 }
@@ -398,13 +449,13 @@ fn reconcile_foreign_instance_rows_do_not_raise_identity_errors() {
             [("name", concrete_string("thing"))],
         );
         let mut other_foreign = foreign.clone();
-        other_foreign.origin_id = ResolvedResourceId::with_provider_identity(
+        let other_id = ResolvedResourceId::with_provider_identity(
             "mock",
             "test.resource",
             "mock_test_resource_22222222",
             Some("second".into()),
         );
-        other_foreign.projected_id = other_foreign.origin_id.clone();
+        other_foreign.projection = MoveEdge::for_test(other_id.clone(), other_id, None);
         let result = try_reconcile_anonymous_identifiers(
             std::slice::from_ref(&desired),
             &registry,

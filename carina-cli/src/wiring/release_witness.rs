@@ -193,7 +193,9 @@ async fn with_final_inputs<'a, M: PostExpansionPreparationMode, E, O>(
                         let moved_origins = addressed
                             .moved_pairs
                             .iter()
-                            .map(|(from, to)| (to.as_inner().clone(), from.as_inner().clone()))
+                            .map(|edge| {
+                                (edge.to().as_inner().clone(), edge.from().as_inner().clone())
+                            })
                             .collect();
                         let artifacts = PostExpansionArtifacts {
                             expanded_resources: PostExpansionConfiguration::for_diagnostics(
@@ -551,7 +553,7 @@ pub(super) async fn prepare_post_expansion_plan<M: PostExpansionMode, E>(
         let moved_origins = addressed
             .moved_pairs
             .iter()
-            .map(|(from, to)| (to.as_inner().clone(), from.as_inner().clone()))
+            .map(|edge| (edge.to().as_inner().clone(), edge.from().as_inner().clone()))
             .collect();
         let prev_explicit = addressed.prev_explicit;
         let managed_current = into_all_prior_states(addressed.orphans, addressed.managed_current);
