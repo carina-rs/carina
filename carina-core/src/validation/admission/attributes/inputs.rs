@@ -947,6 +947,127 @@ where
     }
 }
 
+type ValidationDispatch<B> = for<'v> fn(
+    &Classification<'v, ParserPlaceholder, B>,
+    &dyn ProviderTypeCheckContext,
+) -> Option<Value<ParserPlaceholder, B>>;
+
+/// Fixed evaluation policies for validation. Each mode uses admission's session.
+#[expect(
+    private_interfaces,
+    reason = "Only typed constructors may supply an evaluation payload"
+)]
+pub enum ValidationEvaluation<B: BindingAddress> {
+    None,
+    Expanded(EvaluationDispatch<B>),
+    RelativeStatic(EvaluationDispatch<B>),
+}
+
+// The binding type selects the evaluator. Keeping the shared payload private
+// prevents callers from constructing or relabeling evaluation modes.
+struct EvaluationDispatch<B: BindingAddress> {
+    dispatch: ValidationDispatch<B>,
+}
+
+impl<B: BindingAddress> Copy for EvaluationDispatch<B> {}
+impl<B: BindingAddress> Clone for EvaluationDispatch<B> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+impl<B: BindingAddress> Copy for ValidationEvaluation<B> {}
+impl<B: BindingAddress> Clone for ValidationEvaluation<B> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl ValidationEvaluation<crate::resource::AbsoluteBindingAddress> {
+    pub fn expanded() -> Self {
+        Self::Expanded(EvaluationDispatch {
+            dispatch: crate::parser::evaluate_expanded_value_for_validation,
+        })
+    }
+}
+
+impl ValidationEvaluation<crate::resource::RelativeBindingName> {
+    pub fn relative_static() -> Self {
+        Self::RelativeStatic(EvaluationDispatch {
+            dispatch: |proof, session| {
+                if matches!(proof, Classification::Known(_)) {
+                    return None;
+                }
+                crate::parser::evaluate_static_value_for_validation(proof, session.catalog())
+            },
+        })
+    }
+}
+
+/// Classification failures in initial-pass, then changed-pass order.
+#[derive(Debug)]
+pub struct ClassificationDiagnostics<B: BindingAddress>(pub Vec<(String, KnowledgeError<B>)>);
+
+/// Owned findings and classification failures from the consumed product.
+#[derive(Debug)]
+pub struct ResourceAdmissionOutcome<B: BindingAddress> {
+    pub values: crate::identifier::PrefixAdmitted<crate::schema::ResourceValueValidation>,
+    pub classification_diagnostics: ClassificationDiagnostics<B>,
+}
+
+/// Run classification and evaluation without admitting values or recording coverage.
+pub fn classification_preflight<B: BindingAddress>(
+    inputs: &ResourceAttributeInputs<B>,
+    evaluation: ValidationEvaluation<B>,
+    session: &dyn ProviderTypeCheckContext,
+) -> ClassificationDiagnostics<B> {
+    with_classified_inputs(inputs, evaluation, session, |_, _| ()).1
+}
+
+pub(super) fn with_classified_inputs<B: BindingAddress, R>(
+    inputs: &ResourceAttributeInputs<B>,
+    evaluation: ValidationEvaluation<B>,
+    session: &dyn ProviderTypeCheckContext,
+    judge: impl for<'x> FnOnce(
+        &'x ResourceAttributeInputs<B>,
+        &'x IndexMap<String, Classification<'x, ParserPlaceholder, B>>,
+    ) -> R,
+) -> (R, ClassificationDiagnostics<B>) {
+    let mut diagnostics = ClassificationDiagnostics(Vec::new());
+    let mut failed = |name: &str, error| diagnostics.0.push((name.to_owned(), error));
+    let context = KnowledgeContext::validation();
+    let mut classified = inputs.classify(&context, &mut failed);
+    #[cfg(test)]
+    classification_tests::collect_injected_errors(&classified, &mut failed);
+    // The binding type selects the evaluator through its typed constructor.
+    let dispatch = match evaluation {
+        ValidationEvaluation::None => return (judge(inputs, &classified), diagnostics),
+        ValidationEvaluation::Expanded(mode) | ValidationEvaluation::RelativeStatic(mode) => {
+            mode.dispatch
+        }
+    };
+    let evaluated = classified
+        .iter()
+        .filter_map(|(name, proof)| {
+            dispatch(proof, session)
+                .filter(|value| {
+                    inputs
+                        .value(name)
+                        .is_some_and(|source| !source.same_content(value))
+                })
+                .map(|value| (name.clone(), value))
+        })
+        .collect();
+    // Initial proofs borrow the original owner. Only changed projections get
+    // new allocations; unchanged proofs also belong to this shared fork.
+    let mut evaluated_inputs = inputs.fork();
+    let (evaluated_inputs, updated) =
+        evaluated_inputs.materialize_and_classify(&evaluated, &context, &mut failed);
+    #[cfg(test)]
+    classification_tests::collect_injected_errors(&updated, &mut failed);
+    classified.extend(updated);
+    (judge(evaluated_inputs, &classified), diagnostics)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1084,125 +1205,4 @@ mod tests {
         ));
         assert!(inputs.authored_evidence().is_err());
     }
-}
-
-type ValidationDispatch<B> = for<'v> fn(
-    &Classification<'v, ParserPlaceholder, B>,
-    &dyn ProviderTypeCheckContext,
-) -> Option<Value<ParserPlaceholder, B>>;
-
-/// Fixed evaluation policies for validation. Each mode uses admission's session.
-#[expect(
-    private_interfaces,
-    reason = "Only typed constructors may supply an evaluation payload"
-)]
-pub enum ValidationEvaluation<B: BindingAddress> {
-    None,
-    Expanded(EvaluationDispatch<B>),
-    RelativeStatic(EvaluationDispatch<B>),
-}
-
-// The binding type selects the evaluator. Keeping the shared payload private
-// prevents callers from constructing or relabeling evaluation modes.
-struct EvaluationDispatch<B: BindingAddress> {
-    dispatch: ValidationDispatch<B>,
-}
-
-impl<B: BindingAddress> Copy for EvaluationDispatch<B> {}
-impl<B: BindingAddress> Clone for EvaluationDispatch<B> {
-    fn clone(&self) -> Self {
-        *self
-    }
-}
-impl<B: BindingAddress> Copy for ValidationEvaluation<B> {}
-impl<B: BindingAddress> Clone for ValidationEvaluation<B> {
-    fn clone(&self) -> Self {
-        *self
-    }
-}
-
-impl ValidationEvaluation<crate::resource::AbsoluteBindingAddress> {
-    pub fn expanded() -> Self {
-        Self::Expanded(EvaluationDispatch {
-            dispatch: crate::parser::evaluate_expanded_value_for_validation,
-        })
-    }
-}
-
-impl ValidationEvaluation<crate::resource::RelativeBindingName> {
-    pub fn relative_static() -> Self {
-        Self::RelativeStatic(EvaluationDispatch {
-            dispatch: |proof, session| {
-                if matches!(proof, Classification::Known(_)) {
-                    return None;
-                }
-                crate::parser::evaluate_static_value_for_validation(proof, session.catalog())
-            },
-        })
-    }
-}
-
-/// Classification failures in initial-pass, then changed-pass order.
-#[derive(Debug)]
-pub struct ClassificationDiagnostics<B: BindingAddress>(pub Vec<(String, KnowledgeError<B>)>);
-
-/// Owned findings and classification failures from the consumed product.
-#[derive(Debug)]
-pub struct ResourceAdmissionOutcome<B: BindingAddress> {
-    pub values: crate::identifier::PrefixAdmitted<crate::schema::ResourceValueValidation>,
-    pub classification_diagnostics: ClassificationDiagnostics<B>,
-}
-
-/// Run classification and evaluation without admitting values or recording coverage.
-pub fn classification_preflight<B: BindingAddress>(
-    inputs: &ResourceAttributeInputs<B>,
-    evaluation: ValidationEvaluation<B>,
-    session: &dyn ProviderTypeCheckContext,
-) -> ClassificationDiagnostics<B> {
-    with_classified_inputs(inputs, evaluation, session, |_, _| ()).1
-}
-
-pub(super) fn with_classified_inputs<B: BindingAddress, R>(
-    inputs: &ResourceAttributeInputs<B>,
-    evaluation: ValidationEvaluation<B>,
-    session: &dyn ProviderTypeCheckContext,
-    judge: impl for<'x> FnOnce(
-        &'x ResourceAttributeInputs<B>,
-        &'x IndexMap<String, Classification<'x, ParserPlaceholder, B>>,
-    ) -> R,
-) -> (R, ClassificationDiagnostics<B>) {
-    let mut diagnostics = ClassificationDiagnostics(Vec::new());
-    let mut failed = |name: &str, error| diagnostics.0.push((name.to_owned(), error));
-    let context = KnowledgeContext::validation();
-    let mut classified = inputs.classify(&context, &mut failed);
-    #[cfg(test)]
-    classification_tests::collect_injected_errors(&classified, &mut failed);
-    // The binding type selects the evaluator through its typed constructor.
-    let dispatch = match evaluation {
-        ValidationEvaluation::None => return (judge(inputs, &classified), diagnostics),
-        ValidationEvaluation::Expanded(mode) | ValidationEvaluation::RelativeStatic(mode) => {
-            mode.dispatch
-        }
-    };
-    let evaluated = classified
-        .iter()
-        .filter_map(|(name, proof)| {
-            dispatch(proof, session)
-                .filter(|value| {
-                    inputs
-                        .value(name)
-                        .is_some_and(|source| !source.same_content(value))
-                })
-                .map(|value| (name.clone(), value))
-        })
-        .collect();
-    // Initial proofs borrow the original owner. Only changed projections get
-    // new allocations; unchanged proofs also belong to this shared fork.
-    let mut evaluated_inputs = inputs.fork();
-    let (evaluated_inputs, updated) =
-        evaluated_inputs.materialize_and_classify(&evaluated, &context, &mut failed);
-    #[cfg(test)]
-    classification_tests::collect_injected_errors(&updated, &mut failed);
-    classified.extend(updated);
-    (judge(evaluated_inputs, &classified), diagnostics)
 }

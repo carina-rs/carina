@@ -676,7 +676,7 @@ impl<'a> DslMap<'a> {
             .find_map(|(a, d)| (a == api).then(|| Cow::Owned(d.clone())))
             .unwrap_or_else(|| {
                 self.to_dsl
-                    .map_or_else(|| Cow::Borrowed(api), |transform| transform.apply(api))
+                    .map_or(Cow::Borrowed(api), |transform| transform.apply(api))
             })
     }
 

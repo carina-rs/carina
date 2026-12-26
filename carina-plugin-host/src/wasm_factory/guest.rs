@@ -9215,6 +9215,38 @@ pub(super) mod tests {
         assert!(!msg.contains("basic fallback also failed"));
     }
 
+    /// The `wasm32-wasip2` standard library imports `exit-with-code` since Rust
+    /// 1.100, in addition to the `exit` function earlier toolchains import.
+    #[test]
+    fn both_worlds_link_the_wasi_exit_functions_std_imports() {
+        let engine = Engine::new(&build_engine_config()).unwrap();
+        let component = Component::new(
+            &engine,
+            r#"
+                (component
+                  (import "wasi:cli/exit@0.2.12" (instance
+                    (export "exit" (func (param "status" (result))))
+                    (export "exit-with-code" (func (param "status-code" u8)))
+                  ))
+                )
+            "#,
+        )
+        .unwrap();
+
+        for world in [InstantiationWorld::HttpEnabled, InstantiationWorld::Basic] {
+            let linker = match create_linker(&engine, world) {
+                Ok(linker) => linker,
+                Err(_) => panic!("the {} linker must build", world.test_name()),
+            };
+            if let Err(error) = linker.instantiate_pre(&component) {
+                panic!(
+                    "the {} world must link wasi:cli/exit: {error:#}",
+                    world.test_name()
+                );
+            }
+        }
+    }
+
     #[tokio::test]
     async fn selected_http_runtime_attempt_returns_structured_instantiation_error() {
         let config = build_engine_config();
