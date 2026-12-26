@@ -53,7 +53,7 @@ fn managed_views_split_required_absence_from_fallback_absence() {
         &crate::schema::SchemaRegistry::new(),
         &[],
     );
-    let data = DataSourceValues::empty();
+    let data = DataSourceValues::<crate::resource::ModuleSource>::empty();
     let remote = Default::default();
     let aliases = [WaitAliasSpec {
         binding: absolute_binding("ready"),
@@ -383,7 +383,9 @@ fn managed_attribute_modes_follow_observations_and_wait_aliases() {
             &crate::provider::RawSavedAttrs::default().lift(&crate::schema::SchemaRegistry::new()),
         ),
         compositions: &[],
-        data_source_values: &crate::data_source_value::DataSourceValues::empty(),
+        data_source_values: &crate::data_source_value::DataSourceValues::<
+            crate::resource::ModuleSource,
+        >::empty(),
         remote_bindings: &Default::default(),
         wait_aliases: &[WaitAliasSpec {
             binding: absolute_binding("ready"),

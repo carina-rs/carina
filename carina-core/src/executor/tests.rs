@@ -13093,7 +13093,7 @@ fn cert_state_for_deferred_replace_deadlock(id: &ResourceId) -> State {
 // -----------------------------------------------------------------------
 // carina#3252: a managed-resource attribute that references a
 // `read aws.*` data source must resolve from the data source's
-// pre-refreshed `data_source_states` row at apply time. Pre-fix, the
+// pre-refreshed `DataSourceValue::Read` outcome at apply time. Pre-fix, the
 // pre-apply binding view never merged the data source's `State.attributes`
 // into its binding, so the executor's `assert_known_attribute` rejected
 // the unresolved `ResourceRef` with the misleading "add a `wait` block"
@@ -13103,7 +13103,7 @@ fn cert_state_for_deferred_replace_deadlock(id: &ResourceId) -> State {
 /// End-to-end binding-view → executor wiring: a downstream managed
 /// resource references `admin_access_roles.arns` (a `read aws.iam.Roles`
 /// data source). The data source's read result lives in
-/// `data_source_states[data_source.id]`. `ResolvedBindings::pre_apply` (the
+/// its `DataSourceValue::Read` outcome. `ResolvedBindings::pre_apply_live` (the
 /// only constructor real apply uses) must surface that read state on the
 /// data source's binding so the executor's resolve step finds a concrete
 /// value to hand to the provider.
@@ -13123,7 +13123,7 @@ async fn test_data_source_read_state_resolves_for_downstream_resource() {
 
     // Data source: `let admin_access_roles = read aws.iam.Roles { ... }`.
     // The DSL attributes hold input filters only; the produced `arns`
-    // list lives in `data_source_states[ds.id]`. `with_provider` matches
+    // list lives in its `Read` outcome. `with_provider` matches
     // the id shape real apply uses.
     let ds_id = ResourceId::with_provider_identity("aws", "iam.Roles", "admin_access_roles", None);
     let mut ds = DataSource::with_provider("aws", "iam.Roles", "admin_access_roles", None);
@@ -13137,22 +13137,21 @@ async fn test_data_source_read_state_resolves_for_downstream_resource() {
     );
 
     let arn_value = "arn:aws:iam::111111111111:role/aws-reserved/sso.amazonaws.com/AWSReservedSSO_AdministratorAccess_abcdef0123456789";
-    let mut data_source_states: HashMap<ResourceId, State> = HashMap::new();
-    data_source_states.insert(
-        ds_id.clone(),
-        State::existing(
-            ds_id.clone(),
-            vec![(
-                "arns".to_string(),
-                Value::Concrete(ConcreteValue::List(vec![Value::Concrete(
-                    ConcreteValue::String(arn_value.to_string().into()),
-                )])),
-            )]
-            .into_iter()
-            .map(|(key, value)| (key, value.to_snapshot()))
-            .collect::<std::collections::BTreeMap<_, _>>(),
-        ),
-    );
+    let data_source_values =
+        DataSourceValues::from_data_sources(std::slice::from_ref(&ds), |source| {
+            DataSourceValue::read(State::existing(
+                source.id.clone(),
+                vec![(
+                    "arns".to_string(),
+                    Value::Concrete(ConcreteValue::List(vec![Value::Concrete(
+                        ConcreteValue::String(arn_value.to_string().into()),
+                    )])),
+                )]
+                .into_iter()
+                .map(|(key, value)| (key, value.to_snapshot()))
+                .collect::<std::collections::BTreeMap<_, _>>(),
+            ))
+        });
 
     // Downstream managed: `awscc.iam.Role rd.role`. Its
     // `assume_role_policy_document_arns` attr is a `ResourceRef` to
@@ -13168,7 +13167,7 @@ async fn test_data_source_read_state_resolves_for_downstream_resource() {
         // path only registers managed-resource bindings into
         // `binding_to_idx` (data sources never become effects), so the
         // field isn't load-bearing here. The dependency is implicit:
-        // the data source's read result lives in `data_source_states`
+        // the data source's `Read` outcome is populated
         // before the executor runs.
         r.set_attr(
             "assume_role_policy_document_arns",
@@ -13188,15 +13187,12 @@ async fn test_data_source_read_state_resolves_for_downstream_resource() {
 
     // Build bindings the way the real apply path does (carina#3248):
     // one typed constructor that lays managed resources, data sources, and
-    // their split state maps in one go.
+    // their observed values in one go.
     let bindings = ResolvedBindings::pre_apply_live(LivePreApplyInputs {
         managed: &[role],
         compositions: &[],
         managed_current: &HashMap::new(),
-        data_source_values: &test_data_source_values(
-            std::slice::from_ref(&ds),
-            &data_source_states,
-        ),
+        data_source_values: &data_source_values,
         remote_bindings: &Default::default(),
         wait_aliases: &[],
     });
@@ -13224,10 +13220,7 @@ async fn test_data_source_read_state_resolves_for_downstream_resource() {
         compositions: &[],
         bindings,
         managed_current: HashMap::new(),
-        data_source_values: executable_data_source_values(
-            std::slice::from_ref(&ds),
-            &data_source_states,
-        ),
+        data_source_values: data_source_values.clone().into_executable().unwrap(),
         normalizer: &NoopNormalizer,
         provider_configs: &crate::test_utils::resolved_provider_configs(&[]),
         factories: &[],
@@ -13249,6 +13242,10 @@ async fn test_data_source_read_state_resolves_for_downstream_resource() {
         observer.events(),
     );
     assert_eq!(result.success_count, 1);
+    crate::assert_differ_eq!(
+        result.data_source_values.to_values(),
+        data_source_values.into_value_snapshot(),
+    );
 
     // The executor must have handed the provider a concrete
     // List<String> resolved from the data source's read state — not the
@@ -13398,6 +13395,15 @@ async fn test_apply_time_data_source_read_publishes_for_downstream_resource() {
         observer.events(),
     );
     assert_eq!(result.success_count, 3);
+    let returned_values = result.data_source_values.to_values();
+    assert_eq!(returned_values.iter().count(), 1);
+    crate::assert_differ_eq!(
+        returned_values
+            .read_states()
+            .find_map(|(id, state)| (id == &ds_id).then_some(state)),
+        Some(&read_state.to_snapshot()),
+    );
+    assert!(returned_values.deferred_reads().next().is_none());
 
     let calls = provider.calls();
     let upstream_pos = call_position(&calls, "create", &upstream_id.to_string());
@@ -13513,6 +13519,7 @@ async fn test_apply_time_data_source_read_failure_skips_downstream_resource() {
         wait_aliases: &[],
     });
 
+    let initial_values = executable_data_source_values.to_values();
     let input = ExecutionInput {
         provider_context: crate::parser::ProviderContext::clone(
             &crate::parser::LoadedProviderContext::empty_for_test(),
@@ -13539,6 +13546,7 @@ async fn test_apply_time_data_source_read_failure_skips_downstream_resource() {
     assert_eq!(result.success_count, 1);
     assert_eq!(result.failure_count(), 1);
     assert_eq!(result.skip_count, 1);
+    crate::assert_differ_eq!(result.data_source_values.to_values(), initial_values);
     let events = observer.events();
     assert!(
         events.iter().any(|event| {

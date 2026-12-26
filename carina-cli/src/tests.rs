@@ -2525,7 +2525,7 @@ async fn lock_released_on_write_state_failure() {
                     Default::default(),
                 ),
                 export_params: &checked_exports(&[]),
-                data_source_values: &DataSourceValues::empty(),
+                data_source_values: &result.data_source_values,
                 resources: &[],
                 provider_context: &loaded_provider_context(),
             }),
@@ -2676,7 +2676,7 @@ async fn finalize_apply_uses_write_state_locked() {
                     Default::default(),
                 ),
                 export_params: &checked_exports(&[]),
-                data_source_values: &DataSourceValues::empty(),
+                data_source_values: &result.data_source_values,
                 resources: &[],
                 provider_context: &loaded_provider_context(),
             }),
@@ -3050,7 +3050,7 @@ async fn finalize_apply_without_lock_uses_write_state() {
                     Default::default(),
                 ),
                 export_params: &checked_exports(&[]),
-                data_source_values: &DataSourceValues::empty(),
+                data_source_values: &result.data_source_values,
                 resources: &[],
                 provider_context: &loaded_provider_context(),
             }),
@@ -3104,8 +3104,11 @@ async fn finalize_apply_resolves_exports_from_execution_result_data_sources() {
     let result = {
         let mut result = ApplyResult::empty();
         result.success_count = 1;
-        result.data_source_states =
-            HashMap::from([(data_source_id, data_source_state.to_snapshot())]);
+        result.data_source_values = DataSourceValues::from_data_sources(&data_sources, |_| {
+            DataSourceValue::read(data_source_state.to_snapshot())
+        })
+        .into_executable()
+        .expect("completed data-source reads are executable");
         result
     };
     let export_params = vec![InferredExportParam::for_test(
@@ -3115,9 +3118,6 @@ async fn finalize_apply_resolves_exports_from_execution_result_data_sources() {
             path: AccessPath::new("lookup", "answer").resolve_root_for_test(),
         })),
     )];
-    let data_source_values = DataSourceValues::from_data_sources(&data_sources, |data_source| {
-        DataSourceValue::read((result.data_source_states[&data_source.id].clone()).to_snapshot())
-    });
 
     let _ = finalize_apply(
         color_mode,
@@ -3132,7 +3132,7 @@ async fn finalize_apply_resolves_exports_from_execution_result_data_sources() {
                     Default::default(),
                 ),
                 export_params: &checked_exports(&export_params),
-                data_source_values: &data_source_values,
+                data_source_values: &result.data_source_values,
                 resources: &[],
                 provider_context: &loaded_provider_context(),
             }),
@@ -3795,7 +3795,7 @@ fn write_only_canonical_enum_state_roundtrip_converges_without_diff() {
     .unwrap();
     let reloaded = PostApplyStates::from_execution(
         &[],
-        &DataSourceValues::empty(),
+        &ExecutableDataSourceValues::empty(),
         &crate::commands::shared::state_writeback::post_writeback_fixture(
             (saved).clone(),
             &carina_core::executor::ExecutionResult::<carina_core::resource::ModuleSource>::empty(),
@@ -5448,7 +5448,7 @@ async fn finalize_apply_clears_state_exports_when_params_empty() {
                     Default::default(),
                 ),
                 export_params: &checked_exports(&[]),
-                data_source_values: &DataSourceValues::empty(),
+                data_source_values: &result.data_source_values,
                 resources: &[],
                 provider_context: &loaded_provider_context(),
             }),
@@ -5612,7 +5612,7 @@ async fn finalize_apply_persists_successful_state_when_one_export_is_unresolved(
                     Default::default(),
                 ),
                 export_params: &checked_exports(&export_params),
-                data_source_values: &DataSourceValues::empty(),
+                data_source_values: &result.data_source_values,
                 resources: &export_resources
                     .iter()
                     .cloned()
@@ -5732,7 +5732,7 @@ async fn finalize_apply_persists_resource_state_before_reporting_export_error() 
                     Default::default(),
                 ),
                 export_params: &checked_exports(&export_params),
-                data_source_values: &DataSourceValues::empty(),
+                data_source_values: &result.data_source_values,
                 resources: &export_resources
                     .iter()
                     .cloned()
