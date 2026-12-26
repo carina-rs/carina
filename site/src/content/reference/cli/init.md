@@ -42,6 +42,12 @@ Plan, apply, and destroy refuse to create runtime provider instances when the lo
 
 Re-resolve all provider versions from the constraints in `providers.crn`, ignoring any pinned versions in the existing lock file. Use when you want to pull in newer provider releases that satisfy your constraints.
 
+`--upgrade` adds or updates entries for the providers you declare; it does not remove the others. If you change a provider's `source`, or remove a provider, its old entry and the old registry's host record stay in `carina-providers.lock`. This is intended, and the extra entries do not affect the providers you still declare.
+
+For a registry provider, the old entry holds verification records: the listing `sequence`, the versions reported as yanked, whether `valid_until` and a signature were present, and the signer identity. The host record holds the registry's pinned discovery values. If you declare that source again, `init` checks the registry against these records and refuses one that rolled its `sequence` back, dropped a yank flag, `valid_until` or a signature, or changed a pinned discovery value. Without the records, the source would be a first contact and none of this would be noticed.
+
+Do not delete the old entries, or the lock file, to tidy up. When a registry legitimately changed, use the [`carina providers`](/reference/cli/providers/) subcommands, which reset only the record concerned; see [Operator recovery operations](/reference/registry/protocol/#operator-recovery-operations) in the registry protocol.
+
 ### `--locked`
 
 Require the lock file to match `providers.crn` exactly. Errors if any declared provider or current egress declaration is missing from the lock file. The command never writes the lock or prompts. Intended for CI, similar to `cargo --locked`.
