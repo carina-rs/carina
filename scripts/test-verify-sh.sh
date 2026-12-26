@@ -44,7 +44,7 @@ function allowed_cargo(line) {
     if (source == ".github/workflows/ci.yml" && job == "binary-build" &&
         line ~ /^[[:space:]]*cargo build --release --bin carina[[:space:]]*$/) return 1
     # The release workflow installs its cross builder and builds artifacts.
-    if (source == ".github/workflows/release.yml" && job == "build" &&
+    if (source == ".github/workflows/release-build.yml" && job == "build" &&
         line ~ /^[[:space:]]*cargo (install cross --git https:\/\/github.com\/cross-rs\/cross|build --release --target .+ --bin carina --bin carina-lsp)[[:space:]]*$/) return 1
     return 0
 }
@@ -303,6 +303,18 @@ class VerifyGuardTests(unittest.TestCase):
         self.guard("bypasses verify.sh")
         release.write_text(original_release.replace("  release:\n", "  other:\n", 1))
         self.guard("bypasses verify.sh")
+
+    def test_release_cargo_is_only_allowed_in_the_build_job(self):
+        release_build = self.root / ".github/workflows/release-build.yml"
+        original_release_build = release_build.read_text()
+        release_build.write_text(original_release_build.replace("  build:\n", "  other:\n", 1))
+        self.guard("(other) bypasses verify.sh")
+        prefix, attest = original_release_build.split("  attest:\n", 1)
+        release_build.write_text(prefix + "  attest:\n" + attest.replace(
+            "    steps:\n",
+            "    steps:\n"
+            "      - run: cargo build --release --target x --bin carina --bin carina-lsp\n", 1))
+        self.guard("(attest) bypasses verify.sh")
 
     def test_continue_on_error_is_rejected_at_job_and_step_scope(self):
         for value in ("true", "false", "${{ always() }}"):

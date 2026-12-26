@@ -35,7 +35,7 @@ The binary will be available at `target/release/carina`.
 
 ### Verifying a release archive
 
-Release archives on the [GitHub Releases page](https://github.com/carina-rs/carina/releases), starting with v0.22.0, carry a build provenance attestation and can be checked with the GitHub CLI. Look up the commit of the release tag, then require the archive to have been built from that tag and commit by the release workflow:
+Release archives on the [GitHub Releases page](https://github.com/carina-rs/carina/releases), starting with v0.22.0, carry a build provenance attestation and can be checked with the GitHub CLI. Look up the commit of the release tag, then require the archive to have been built from that tag and commit by the workflow that builds the release archives:
 
 ```bash
 commit=$(gh api repos/carina-rs/carina/commits/v<version> --jq .sha) &&
@@ -44,10 +44,12 @@ gh attestation verify carina-<version>-<platform>.tar.gz \
   --source-ref refs/tags/v<version> \
   --source-digest "$commit" \
   --signer-digest "$commit" \
-  --signer-workflow carina-rs/carina/.github/workflows/release.yml
+  --signer-workflow carina-rs/carina/.github/workflows/release-build.yml
 ```
 
 The command exits non-zero if the archive has no attestation that matches all of these. Keep the `&&`: if the lookup fails, `$commit` can be empty, and gh skips the check for an empty digest.
+
+Archives of v0.23.1 and earlier were signed by `release.yml`: for those, pass `--signer-workflow carina-rs/carina/.github/workflows/release.yml` instead.
 
 ## Quick Start
 
