@@ -14,6 +14,360 @@ enum SlotProviderOutcome {
     Failure,
 }
 
+#[derive(Default)]
+struct TerminalObserver(Mutex<Vec<TerminalEvent>>);
+
+struct TerminalEvent {
+    resource_id: String,
+    is_wait: bool,
+    completed: usize,
+    total: usize,
+    duration: Option<std::time::Duration>,
+}
+
+impl ExecutionObserver for TerminalObserver {
+    fn on_event(&self, event: &ExecutionEvent<'_>) {
+        let (effect, progress, duration) = match event {
+            ExecutionEvent::EffectSucceeded {
+                effect,
+                progress,
+                duration,
+                ..
+            }
+            | ExecutionEvent::EffectPartiallySucceeded {
+                effect,
+                progress,
+                duration,
+                ..
+            }
+            | ExecutionEvent::EffectFailed {
+                effect,
+                progress,
+                duration,
+                ..
+            } => (effect, progress, Some(duration.get())),
+            ExecutionEvent::EffectSkipped {
+                effect, progress, ..
+            }
+            | ExecutionEvent::EffectInterrupted { effect, progress } => (effect, progress, None),
+            _ => return,
+        };
+        self.0.lock().unwrap().push(TerminalEvent {
+            resource_id: effect.resource_id().to_string(),
+            is_wait: effect.is_wait(),
+            completed: progress.completed(),
+            total: progress.total(),
+            duration,
+        });
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn create_duration_excludes_record_write_acknowledgement() {
+    let provider = DelayedCountingProvider::new(std::time::Duration::from_secs(3));
+    let plan = create_independent_create_plan(["timed"]);
+    let checked = checked_fixture_plan(&plan);
+    let configs = crate::test_utils::resolved_provider_configs(&[]);
+    let (sink, mut receiver) = checkpoint_channel();
+    let observer = TerminalObserver::default();
+    let execution = execute_plan(
+        &provider,
+        input(&checked, &TEST_SCHEMAS, &configs, sink),
+        &observer,
+        uncancelled_shutdown(),
+    );
+    tokio::pin!(execution);
+    let checkpoint = next_checkpoint(execution.as_mut(), &mut receiver).await;
+    assert!(futures::poll!(execution.as_mut()).is_pending());
+    tokio::time::advance(std::time::Duration::from_secs(100)).await;
+    assert!(provider.started_names().is_empty());
+    crate::test_utils::acknowledge_checkpoint(&checkpoint).unwrap();
+    assert!(matches!(execution.await, ExecutionOutcome::Completed(_)));
+    let events = observer.0.lock().unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].duration, Some(std::time::Duration::from_secs(3)));
+}
+
+#[tokio::test(start_paused = true)]
+async fn apply_data_source_duration_includes_retry_and_excludes_second_instance_wait() {
+    use std::time::Duration;
+
+    for instance_wait in [Duration::ZERO, Duration::from_secs(100)] {
+        let provider = MockProvider::new();
+        let mut data_source = DataSource::with_provider("test", "Lookup", "roles", None);
+        data_source.binding = Some(absolute_binding("roles"));
+        provider.push_read(Err(ProviderError::api_error("try again")
+            .with_retryability(crate::provider_text::Retryability::Transient)));
+        provider.push_read(Ok(State::existing(data_source.id.clone(), HashMap::new())));
+        provider.push_read_timing(Duration::from_secs(2), Duration::ZERO);
+        provider.push_read_timing(Duration::from_secs(3), instance_wait);
+
+        let mut plan = Plan::new();
+        plan.add(Effect::Read {
+            resource: resolved_data_source(data_source.clone()),
+        });
+        let checked = checked_fixture_plan(&plan);
+        let configs = crate::test_utils::resolved_provider_configs(&[]);
+        let mut execution_input = input(
+            &checked,
+            &TEST_SCHEMAS,
+            &configs,
+            ExecutionCheckpointSink::noop(),
+        );
+        execution_input.data_source_values = executable_deferred_data_source_values(&[data_source]);
+        let observer = TerminalObserver::default();
+        let began = tokio::time::Instant::now();
+        let result = completed_result(
+            execute_plan(
+                &provider,
+                execution_input,
+                &observer,
+                uncancelled_shutdown(),
+            )
+            .await,
+        );
+
+        assert_eq!(result.failure_count(), 0);
+        assert_eq!(result.success_count, 1);
+        assert_eq!(provider.captured_data_source_reads().len(), 2);
+        // Both calls (2s + 3s) and the first retry backoff (1s) are measured.
+        assert_eq!(began.elapsed(), Duration::from_secs(6) + instance_wait);
+        let events = observer.0.lock().unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].duration, Some(Duration::from_secs(6)));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn wait_duration_includes_poll_intervals_and_instance_wait_until_condition_met() {
+    use crate::wait::predicate::{AttrPath, WaitPredicate};
+    use std::time::Duration;
+
+    let provider = MockProvider::new();
+    let target = make_resource("target", &[]);
+    let consumer = make_resource("consumer", &["ready"]);
+    let mut resources = resolved_fixture_resources_with_wait(
+        vec![target.clone(), consumer.clone()],
+        "ready",
+        "target",
+    );
+    let mut plan = Plan::new();
+    plan.add(Effect::Create(resources.remove(0)));
+    plan.add(Effect::Wait {
+        id: ResolvedResourceId::with_identity("__wait", "ready"),
+        target_id: managed_wait_target(target.id.clone()),
+        until: WaitPredicate::equals(
+            AttrPath::single("ready"),
+            serde_json::from_value::<crate::wait::WaitRhs>(serde_json::json!({"Bool": true}))
+                .unwrap(),
+        )
+        .unwrap(),
+        until_surface: "target.ready == true".into(),
+        timeout: Duration::from_secs(300),
+        interval: Duration::from_secs(5),
+        explicit_dependencies: Default::default(),
+    });
+    plan.add(Effect::Create(resources.remove(0)));
+    provider.push_create(Ok(ok_state(&target.id)));
+    provider.push_create(Ok(ok_state(&consumer.id)));
+    for ready in [false, true] {
+        let mut state = ok_state(&target.id);
+        state.attributes.insert(
+            "ready".into(),
+            Value::Concrete(ConcreteValue::Bool(ready)).to_snapshot(),
+        );
+        provider.push_read(Ok(state));
+    }
+    provider.push_read_timing(Duration::from_secs(2), Duration::ZERO);
+    provider.push_read_timing(Duration::from_secs(3), Duration::from_secs(100));
+    let checked = checked_fixture_plan(&plan);
+    let configs = crate::test_utils::resolved_provider_configs(&[]);
+    let observer = TerminalObserver::default();
+    let result = completed_result(
+        execute_plan(
+            &provider,
+            input(
+                &checked,
+                &TEST_SCHEMAS,
+                &configs,
+                ExecutionCheckpointSink::noop(),
+            ),
+            &observer,
+            uncancelled_shutdown(),
+        )
+        .await,
+    );
+
+    assert_eq!(result.failure_count(), 0);
+    assert_eq!(result.success_count, 3);
+    let reads = provider
+        .calls()
+        .iter()
+        .filter(|(operation, _)| operation == "read")
+        .count();
+    assert_eq!(reads, 2);
+    let events = observer.0.lock().unwrap();
+    let wait = events.iter().find(|event| event.is_wait).unwrap();
+    // Waiting spans both reads, the 5s poll interval, and the 100s instance queue.
+    assert_eq!(wait.duration, Some(Duration::from_secs(110)));
+}
+
+#[tokio::test(start_paused = true)]
+async fn terminal_counters_follow_completion_order_including_failure_and_skip() {
+    use std::time::Duration;
+    let provider = DelayedCountingProvider::new(Duration::from_secs(100))
+        .with_delay("fast", Duration::from_secs(1))
+        .with_delay("failed", Duration::from_secs(2))
+        .with_failure("failed");
+    let plan = create_plan_from_fixture_resources(vec![
+        make_resource("slow", &[]),
+        make_resource("fast", &[]),
+        make_resource("failed", &[]),
+        make_resource("skipped", &["failed"]),
+    ]);
+    let checked = checked_fixture_plan(&plan);
+    let configs = crate::test_utils::resolved_provider_configs(&[]);
+    let observer = TerminalObserver::default();
+    let result = completed_result(
+        execute_plan(
+            &provider,
+            input(
+                &checked,
+                &TEST_SCHEMAS,
+                &configs,
+                ExecutionCheckpointSink::noop(),
+            ),
+            &observer,
+            uncancelled_shutdown(),
+        )
+        .await,
+    );
+    assert_eq!(
+        (
+            result.success_count,
+            result.failure_count(),
+            result.skip_count
+        ),
+        (2, 1, 1)
+    );
+    let events = observer.0.lock().unwrap();
+    assert_eq!(
+        events
+            .iter()
+            .map(|e| e.resource_id.as_str())
+            .collect::<Vec<_>>(),
+        ["test.fast", "test.failed", "test.skipped", "test.slow"]
+    );
+    assert_eq!(
+        events
+            .iter()
+            .map(|e| (e.completed, e.total))
+            .collect::<Vec<_>>(),
+        [(1, 4), (2, 4), (3, 4), (4, 4)]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn interrupted_counters_follow_emission_order_after_out_of_order_completion() {
+    use std::time::Duration;
+    let provider = DelayedCountingProvider::new(Duration::from_secs(100))
+        .with_delay("fast", Duration::from_secs(1));
+    let plan = create_independent_create_plan(["slow", "fast", "other"]);
+    let checked = checked_fixture_plan(&plan);
+    let configs = crate::test_utils::resolved_provider_configs(&[]);
+    let observer = TerminalObserver::default();
+    let (trigger, shutdown) = shutdown_channel();
+    let (outcome, ()) = tokio::join!(
+        execute_plan(
+            &provider,
+            input(
+                &checked,
+                &TEST_SCHEMAS,
+                &configs,
+                ExecutionCheckpointSink::noop()
+            ),
+            &observer,
+            shutdown
+        ),
+        async {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            trigger.prioritize_cleanup();
+        },
+    );
+    let ExecutionOutcome::Cancelled(writeback) = outcome else {
+        panic!("expected cancellation")
+    };
+    assert_eq!(writeback.result().interrupted_count, 2);
+    let events = observer.0.lock().unwrap();
+    assert_eq!(
+        events
+            .iter()
+            .map(|e| e.resource_id.as_str())
+            .collect::<Vec<_>>(),
+        ["test.fast", "test.slow", "test.other"]
+    );
+    assert_eq!(
+        events
+            .iter()
+            .map(|e| (e.completed, e.total))
+            .collect::<Vec<_>>(),
+        [(1, 3), (2, 3), (3, 3)]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancelled_skip_is_numbered_after_out_of_order_completions() {
+    use std::time::Duration;
+    let provider = DelayedCountingProvider::new(Duration::from_secs(100))
+        .with_delay("fast", Duration::from_secs(1));
+    let plan = create_plan_from_fixture_resources(vec![
+        make_resource("slow", &[]),
+        make_resource("fast", &[]),
+        make_resource("skipped", &["slow"]),
+    ]);
+    let checked = checked_fixture_plan(&plan);
+    let configs = crate::test_utils::resolved_provider_configs(&[]);
+    let observer = TerminalObserver::default();
+    let (trigger, shutdown) = shutdown_channel();
+    let (outcome, ()) = tokio::join!(
+        execute_plan(
+            &provider,
+            input(
+                &checked,
+                &TEST_SCHEMAS,
+                &configs,
+                ExecutionCheckpointSink::noop()
+            ),
+            &observer,
+            shutdown
+        ),
+        async {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            trigger.request_graceful_shutdown();
+        },
+    );
+    let ExecutionOutcome::Cancelled(writeback) = outcome else {
+        panic!("expected cancellation")
+    };
+    assert_eq!(writeback.result().success_count, 2);
+    assert_eq!(writeback.result().skip_count, 1);
+    let events = observer.0.lock().unwrap();
+    assert_eq!(
+        events
+            .iter()
+            .map(|e| e.resource_id.as_str())
+            .collect::<Vec<_>>(),
+        ["test.fast", "test.slow", "test.skipped"]
+    );
+    assert_eq!(
+        events
+            .iter()
+            .map(|e| (e.completed, e.total))
+            .collect::<Vec<_>>(),
+        [(1, 3), (2, 3), (3, 3)]
+    );
+}
+
 #[test]
 fn resume_authority_requires_a_complete_decoded_in_flight_row() {
     use crate::provider::{ResumableCreate, StateRowInFlightCreate};
@@ -1063,14 +1417,12 @@ async fn runtime_delete_first_record_keeps_child_definition_replacement_and_all_
         id: imported.resolved_id(),
         identifier: Value::Concrete(ConcreteValue::String("external-id".into())),
     };
+    let import_counter = ProgressCounter::with_completed(3, 5);
     writeback.record_import_outcome(
         &import,
         ImportOutcome::Imported(ok_state(&imported.id)),
         &observer,
-        ProgressInfo {
-            completed: 4,
-            total: 5,
-        },
+        &import_counter,
     );
     let failed_import = Effect::Import {
         id: resolved(make_resource("failed-import", &[])).resolved_id(),
@@ -1080,10 +1432,7 @@ async fn runtime_delete_first_record_keeps_child_definition_replacement_and_all_
         &failed_import,
         ImportOutcome::Failed(EffectFailureKind::message("import failed")),
         &observer,
-        ProgressInfo {
-            completed: 5,
-            total: 5,
-        },
+        &import_counter,
     );
     let final_checkpoint: ExecutionCheckpoint = writeback.finish();
     let result = final_checkpoint.result();

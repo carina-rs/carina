@@ -9791,11 +9791,10 @@ fn failed_apply_final_error_names_endpoint_and_typed_cause() {
             ),
             context: carina_core::executor::FailureEventContext {
                 recovery: None,
-                duration: Duration::ZERO,
-                progress: carina_core::executor::ProgressInfo {
-                    completed: 1,
-                    total: 1,
-                },
+                duration: carina_core::provider_call_time::ProviderCallTime::for_test(
+                    Duration::ZERO,
+                ),
+                progress: &carina_core::executor::ProgressInfo::for_test(1, 1),
             },
         },
     );

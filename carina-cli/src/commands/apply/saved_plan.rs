@@ -1902,6 +1902,7 @@ mod tests {
     fn saved_plan_present_read_reports_resource_exists_again() {
         let id = ResourceId::with_provider_identity("mock", "test.resource", "r", None);
         let observed = crate::commands::shared::managed_refresh::ManagedRefreshRead {
+            duration: carina_core::provider_call_time::ProviderCallTime::not_called(),
             value: State::<NoPlaceholder>::existing(id.clone(), HashMap::new())
                 .with_identifier("r-id")
                 .to_snapshot(),

@@ -3,7 +3,7 @@
 use crate::output_style::Colorize;
 use carina_core::effect::Effect;
 use carina_core::executor::{
-    ExecutionObserver, ExecutionWriteback, ImportOutcome, ProgressInfo, execute_import,
+    ExecutionObserver, ExecutionWriteback, ImportOutcome, ProgressCounter, execute_import,
 };
 use carina_core::provider::HostProvider;
 use carina_core::shutdown::ShutdownToken;
@@ -32,11 +32,8 @@ pub(crate) async fn execute_import_effects<S: Clone>(
             .filter(|effect| matches!(effect, Effect::Import { .. }))
     };
     let total = completed_before_imports + imports().count();
-    for (position, effect) in imports().enumerate() {
-        let progress = ProgressInfo {
-            completed: completed_before_imports + position + 1,
-            total,
-        };
+    let counter = ProgressCounter::with_completed(completed_before_imports, total);
+    for effect in imports() {
         if let Effect::Import { id, identifier } = effect {
             let outcome =
                 execute_import(id, identifier, provider, shutdown, |identifier_display| {
@@ -55,7 +52,7 @@ pub(crate) async fn execute_import_effects<S: Clone>(
                 ImportOutcome::Interrupted => return,
                 ImportOutcome::Failed(_) => {}
             }
-            result.record_import_outcome(effect, outcome, observer, progress);
+            result.record_import_outcome(effect, outcome, observer, &counter);
         }
     }
 }
@@ -181,6 +178,7 @@ mod tests {
             id: carina_core::resource::ResolvedResourceId::new(id.clone()),
             identifier: Value::Concrete(ConcreteValue::String("import-id".into())),
         };
+        let counter = ProgressCounter::new(2);
         result.record_import_outcome(
             &effect,
             ImportOutcome::Imported(
@@ -188,10 +186,7 @@ mod tests {
                     .with_identifier("import-id"),
             ),
             &carina_core::executor::NoopExecutionObserver,
-            ProgressInfo {
-                completed: 1,
-                total: 2,
-            },
+            &counter,
         );
         {
             let saved = snapshots.lock().unwrap();
@@ -203,10 +198,7 @@ mod tests {
             &effect,
             ImportOutcome::Failed(EffectFailureKind::message("fixture failure")),
             &carina_core::executor::NoopExecutionObserver,
-            ProgressInfo {
-                completed: 2,
-                total: 2,
-            },
+            &counter,
         );
         let saved = snapshots.lock().unwrap();
         assert_eq!(saved.len(), 2);
@@ -366,18 +358,23 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn import_failures_report_real_plan_position_and_total() {
         let color_mode = crate::output_style::ColorMode::Plain;
         struct ProgressRecorder(Mutex<Vec<(usize, usize)>>);
         impl ExecutionObserver for ProgressRecorder {
             fn on_event(&self, event: &carina_core::executor::ExecutionEvent<'_>) {
-                if let carina_core::executor::ExecutionEvent::EffectFailed { progress, .. } = event
+                if let carina_core::executor::ExecutionEvent::EffectFailed {
+                    progress,
+                    duration,
+                    ..
+                } = event
                 {
+                    assert_eq!(duration.get(), std::time::Duration::ZERO);
                     self.0
                         .lock()
                         .unwrap()
-                        .push((progress.completed, progress.total));
+                        .push((progress.completed(), progress.total()));
                 }
             }
         }
@@ -403,7 +400,9 @@ mod tests {
                 .clone()
                 .admit(&carina_core::schema::SchemaRegistry::new())
                 .unwrap(),
-            &crate::provider_text_fixtures::boundary(Box::new(ReadRecorder::new())),
+            &crate::provider_text_fixtures::boundary(Box::new(
+                crate::test_support::serial_provider::SerialProvider::default(),
+            )),
             &mut result,
             &ShutdownToken::running(),
             &observer,

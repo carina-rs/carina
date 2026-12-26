@@ -418,6 +418,7 @@ async fn deferred_child_import_reports_resolved_redacted_identifier_before_read(
                     },
                 )
                 .await
+                .0
                 .unwrap()
                 .unwrap();
                 assert_eq!(result.identifier.as_deref(), Some("private-id"));
@@ -627,7 +628,7 @@ async fn deferred_child_import_failures_match_ordinary_import_diagnostics() {
                     type_checks,
                     |_| {},
                 )
-                .await
+                .await.0
                 .unwrap_err();
                 let rendered = render_error_chain(&ordinary);
                 assert_eq!(rendered, render_error_chain(&deferred));
@@ -679,6 +680,7 @@ async fn deferred_child_import_provider_failure_matches_ordinary_and_keeps_cause
                 |_| {},
             )
             .await
+            .0
             .unwrap_err()
         },
     )

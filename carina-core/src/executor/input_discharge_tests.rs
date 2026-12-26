@@ -1557,7 +1557,7 @@ async fn input_discharge_failed_cohort_preparation_advances_progress() {
     impl ExecutionObserver for ProgressObserver {
         fn on_event(&self, event: &ExecutionEvent) {
             if let ExecutionEvent::EffectFailed { progress, .. } = event {
-                self.0.lock().unwrap().push(progress.completed);
+                self.0.lock().unwrap().push(progress.completed());
             }
         }
     }

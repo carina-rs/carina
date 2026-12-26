@@ -2,11 +2,11 @@
 
 #[cfg(test)]
 use crate::provider::Provider;
+use crate::provider_call_time::{ProviderCallTime, measure};
 #[cfg(test)]
 use crate::resource::ResolvedResourceId;
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Instant;
+use tokio::time::Instant;
 
 use crate::effect::Effect;
 #[cfg(test)]
@@ -39,7 +39,7 @@ use super::wait::{
 };
 use super::{
     Applied, DependencyCycle, EffectEndpoint, EffectFailureKind, ExecutionAccumulator,
-    ExecutionEvent, ExecutionObserver, ExecutionResult, FailureEventContext, ProgressInfo,
+    ExecutionEvent, ExecutionObserver, ExecutionResult, FailureEventContext, ProgressCounter,
     RuntimeExecutionInput, record_effect_failure, unresolved_data_source_inputs,
 };
 #[cfg(test)]
@@ -394,7 +394,7 @@ pub(super) async fn execute_effects_sequential<
     let (mut admitted, _, source_effect_indices) = admitted.expand_deferred_replacements();
     let mut effects = admitted.effects().to_vec();
     let mut materialization_requirements = crate::replacement::create_first_requirements(&effects);
-    let mut total = count_runtime_effects(&effects, &input.data_source_values);
+    let progress = ProgressCounter::new(count_runtime_effects(&effects, &input.data_source_values));
     let mut input_checks = match ExecutionInputChecks::for_plan(
         std::mem::take(&mut input.input_checks),
         &admitted,
@@ -417,7 +417,6 @@ pub(super) async fn execute_effects_sequential<
     let mut pending_missing_targets = HashMap::new();
     let mut attempted_takeovers = HashSet::new();
     let mut failed_takeover_gates = HashSet::new();
-    let completed = AtomicUsize::new(0);
 
     let empty_resource_origins = HashMap::new();
     let resource_origins = input
@@ -498,23 +497,21 @@ pub(super) async fn execute_effects_sequential<
 
     for dependency in scheduler_dependency_errors {
         let idx = dependency.effect_index();
-        let progress = ProgressInfo {
-            completed: completed.fetch_add(1, Ordering::Relaxed) + 1,
-            total,
-        };
-        record_effect_failure(
-            &mut accumulated,
-            observer,
-            &effects[idx],
-            EffectFailureKind::MissingDependency {
-                identity: dependency.id().identity().clone(),
-            },
-            FailureEventContext {
-                recovery: None,
-                duration: std::time::Duration::ZERO,
-                progress,
-            },
-        );
+        progress.emit_terminal(|progress| {
+            record_effect_failure(
+                &mut accumulated,
+                observer,
+                &effects[idx],
+                EffectFailureKind::MissingDependency {
+                    identity: dependency.id().identity().clone(),
+                },
+                FailureEventContext {
+                    recovery: None,
+                    duration: ProviderCallTime::not_called(),
+                    progress,
+                },
+            );
+        });
         completed_indices.insert(idx);
         failed_indices.insert(idx);
         dispatched.insert(idx);
@@ -624,24 +621,23 @@ pub(super) async fn execute_effects_sequential<
             }
 
             if let Some(failed_dep) = failure_view.find_failed_dependency(idx) {
-                let c = if effect.is_scheduler_meta() {
-                    completed.load(Ordering::Relaxed)
-                } else {
-                    completed.fetch_add(1, Ordering::Relaxed) + 1
-                };
                 let reason = if effect.is_wait() {
                     wait_dependency_failed_reason(&failed_dep)
                 } else {
                     dependency_failed_reason(&failed_dep)
                 };
-                observer.on_event(&ExecutionEvent::EffectSkipped {
-                    effect: &effect,
-                    reason: &reason,
-                    progress: ProgressInfo {
-                        completed: c,
-                        total,
-                    },
-                });
+                let emit = |progress: &super::ProgressInfo| {
+                    observer.on_event(&ExecutionEvent::EffectSkipped {
+                        effect: &effect,
+                        reason: &reason,
+                        progress,
+                    });
+                };
+                if effect.is_scheduler_meta() {
+                    progress.emit_without_number(emit);
+                } else {
+                    progress.emit_terminal(emit);
+                }
                 accumulated.mutate(|result| result.skip_count += 1);
                 failed_indices.insert(idx);
                 failure_view.record_failure(idx);
@@ -731,20 +727,19 @@ pub(super) async fn execute_effects_sequential<
             match meta {
                 PureMetaOutcome::NotPureMeta => {}
                 PureMetaOutcome::Failed(failure) => {
-                    record_effect_failure(
-                        &mut accumulated,
-                        observer,
-                        &effect,
-                        EffectFailureKind::deferred(failure),
-                        FailureEventContext {
-                            recovery: None,
-                            duration: std::time::Duration::ZERO,
-                            progress: ProgressInfo {
-                                completed: completed.load(Ordering::Relaxed),
-                                total,
+                    progress.emit_without_number(|progress| {
+                        record_effect_failure(
+                            &mut accumulated,
+                            observer,
+                            &effect,
+                            EffectFailureKind::deferred(failure),
+                            FailureEventContext {
+                                recovery: None,
+                                duration: ProviderCallTime::not_called(),
+                                progress,
                             },
-                        },
-                    );
+                        );
+                    });
                     failed_indices.insert(idx);
                     completed_indices.insert(idx);
                     completed_synchronous_dispatch = true;
@@ -766,20 +761,19 @@ pub(super) async fn execute_effects_sequential<
                         && let Err(error) =
                             anonymous_identity_guard.admit(template, &combined, child_offset)
                     {
-                        record_effect_failure(
-                            &mut accumulated,
-                            observer,
-                            &effect,
-                            EffectFailureKind::deferred(error),
-                            FailureEventContext {
-                                recovery: None,
-                                duration: std::time::Duration::ZERO,
-                                progress: ProgressInfo {
-                                    completed: completed.load(Ordering::Relaxed),
-                                    total,
+                        progress.emit_without_number(|progress| {
+                            record_effect_failure(
+                                &mut accumulated,
+                                observer,
+                                &effect,
+                                EffectFailureKind::deferred(error),
+                                FailureEventContext {
+                                    recovery: None,
+                                    duration: ProviderCallTime::not_called(),
+                                    progress,
                                 },
-                            },
-                        );
+                            );
+                        });
                         failed_indices.insert(idx);
                         completed_indices.insert(idx);
                         completed_synchronous_dispatch = true;
@@ -794,17 +788,12 @@ pub(super) async fn execute_effects_sequential<
                         // rather than retaining a stale copy while other gates expand.
                         let bindings = accumulated.result().bindings.clone();
                         let current = accumulated.result().managed_current.clone();
-                        let completed = &completed;
-                        total += 1;
+                        let progress = &progress;
+                        progress.add_total(1);
                         in_flight.push_non_wait(idx, move |start| async move {
-                            let progress = ProgressInfo {
-                                completed: completed.fetch_add(1, Ordering::Relaxed) + 1,
-                                total,
-                            };
                             let mut started =
                                 start.emit_started(observer, &takeover.effect(), progress);
-                            let now = Instant::now();
-                            let outcome = execute_deferred_takeover(
+                            let (outcome, duration) = execute_deferred_takeover(
                                 &takeover,
                                 &bindings,
                                 &current,
@@ -820,7 +809,7 @@ pub(super) async fn execute_effects_sequential<
                                     started,
                                     action: Box::new(takeover),
                                     outcome,
-                                    duration: now.elapsed(),
+                                    duration,
                                 },
                             )
                         });
@@ -868,20 +857,19 @@ pub(super) async fn execute_effects_sequential<
                     }
                     drop(failure_view);
                     for failure in missing {
-                        record_effect_failure(
-                            &mut accumulated,
-                            observer,
-                            &effect,
-                            EffectFailureKind::deferred(failure),
-                            FailureEventContext {
-                                recovery: None,
-                                duration: std::time::Duration::ZERO,
-                                progress: ProgressInfo {
-                                    completed: completed.load(Ordering::Relaxed),
-                                    total,
+                        progress.emit_without_number(|progress| {
+                            record_effect_failure(
+                                &mut accumulated,
+                                observer,
+                                &effect,
+                                EffectFailureKind::deferred(failure),
+                                FailureEventContext {
+                                    recovery: None,
+                                    duration: ProviderCallTime::not_called(),
+                                    progress,
                                 },
-                            },
-                        );
+                            );
+                        });
                         failed_indices.insert(idx);
                     }
                     if failed_takeover_gates.remove(&idx) {
@@ -889,7 +877,9 @@ pub(super) async fn execute_effects_sequential<
                     }
                     accumulated.record_replacement_metadata(&combined);
                     if combined.effects().len() > child_offset {
-                        total += count_actionable_effects(&combined.effects()[child_offset..]);
+                        progress.add_total(count_actionable_effects(
+                            &combined.effects()[child_offset..],
+                        ));
                         preparation_nodes.synchronize(&mut effects, &combined);
                         for index in child_offset..combined.effects().len() {
                             let child_idx = preparation_nodes.runtime_index(index);
@@ -925,23 +915,21 @@ pub(super) async fn execute_effects_sequential<
                             if !dispatched.insert(failed_idx) {
                                 continue;
                             }
-                            let progress = ProgressInfo {
-                                completed: completed.fetch_add(1, Ordering::Relaxed) + 1,
-                                total,
-                            };
-                            record_effect_failure(
-                                &mut accumulated,
-                                observer,
-                                &effects[failed_idx],
-                                EffectFailureKind::MissingDependency {
-                                    identity: dependency.id().identity().clone(),
-                                },
-                                FailureEventContext {
-                                    recovery: None,
-                                    duration: std::time::Duration::ZERO,
-                                    progress,
-                                },
-                            );
+                            progress.emit_terminal(|progress| {
+                                record_effect_failure(
+                                    &mut accumulated,
+                                    observer,
+                                    &effects[failed_idx],
+                                    EffectFailureKind::MissingDependency {
+                                        identity: dependency.id().identity().clone(),
+                                    },
+                                    FailureEventContext {
+                                        recovery: None,
+                                        duration: ProviderCallTime::not_called(),
+                                        progress,
+                                    },
+                                );
+                            });
                             completed_indices.insert(failed_idx);
                             failed_indices.insert(failed_idx);
                         }
@@ -982,20 +970,19 @@ pub(super) async fn execute_effects_sequential<
                     let waiting = match accumulated.record_create(create.authorize(write)) {
                         Ok(waiting) => waiting,
                         Err(error) => {
-                            record_effect_failure(
-                                &mut accumulated,
-                                observer,
-                                &effect,
-                                EffectFailureKind::execution(error),
-                                FailureEventContext {
-                                    recovery: None,
-                                    duration: std::time::Duration::ZERO,
-                                    progress: ProgressInfo {
-                                        completed: completed.fetch_add(1, Ordering::Relaxed) + 1,
-                                        total,
+                            progress.emit_terminal(|progress| {
+                                record_effect_failure(
+                                    &mut accumulated,
+                                    observer,
+                                    &effect,
+                                    EffectFailureKind::execution(error),
+                                    FailureEventContext {
+                                        recovery: None,
+                                        duration: ProviderCallTime::not_called(),
+                                        progress,
                                     },
-                                },
-                            );
+                                );
+                            });
                             failed_indices.insert(idx);
                             failure_view.record_failure(idx);
                             completed_indices.insert(idx);
@@ -1025,7 +1012,7 @@ pub(super) async fn execute_effects_sequential<
                 ),
                 pair => pair,
             };
-            let completed_ref = &completed;
+            let progress_ref = &progress;
             let effect_for_future = effect.clone();
             let deferred_read_slot = match &effect_for_future {
                 Effect::Read { resource } => {
@@ -1052,8 +1039,7 @@ pub(super) async fn execute_effects_sequential<
                     provider_check_inputs,
                     runtime_authored,
                     preparation: &preparation,
-                    completed: completed_ref,
-                    total,
+                    progress: progress_ref,
                 };
                 // Preparation and dispatch each retain a large provider state
                 // machine. Store them separately on the heap so their frames
@@ -1120,16 +1106,11 @@ pub(super) async fn execute_effects_sequential<
                             let Some(slot) = deferred_read_slot else {
                                 return (idx, SingleEffectResult::ReadNoOp);
                             };
-                            let c = completed_ref.fetch_add(1, Ordering::Relaxed) + 1;
-                            let started = Instant::now();
-                            let progress = ProgressInfo {
-                                completed: c,
-                                total,
-                            };
+                            let mut duration = ProviderCallTime::not_called();
                             let started_effect = in_flight_start.emit_started(
                                 observer,
                                 &effect_for_future,
-                                progress,
+                                progress_ref,
                             );
                             let mut resolved = resource.as_inner().clone();
                             let outcome = {
@@ -1158,11 +1139,11 @@ pub(super) async fn execute_effects_sequential<
                                                         &resolved_secret_shapes,
                                                         &provider_values,
                                                     );
-                                                    super::read_data_source_with_retry(
+                                                    let (read, elapsed) = measure(super::read_data_source_with_retry(
                                                         provider, &ready,
-                                                    )
-                                                    .await
-                                                    .map(|state| (resolved_attrs, state))
+                                                    )).await;
+                                                    duration = elapsed;
+                                                    read.map(|state| (resolved_attrs, state))
                                                     .map_err(|error| {
                                                         EffectFailureKind::provider_with_context(
                                                             format!(
@@ -1206,7 +1187,7 @@ pub(super) async fn execute_effects_sequential<
                                 slot,
                                 resource: Box::new(resolved),
                                 outcome,
-                                duration: started.elapsed(),
+                                duration,
                             }
                         }
                         // State operations are handled separately during apply
@@ -1221,16 +1202,11 @@ pub(super) async fn execute_effects_sequential<
                             "DeferredReplace is handled synchronously before provider dispatch"
                         ),
                         Effect::Wait { .. } => {
-                            let c = completed_ref.fetch_add(1, Ordering::Relaxed) + 1;
                             let started = Instant::now();
-                            let progress = ProgressInfo {
-                                completed: c,
-                                total,
-                            };
                             let started_effect = in_flight_start.emit_started(
                                 observer,
                                 &effect_for_future,
-                                progress,
+                                progress_ref,
                             );
                             let wait = WaitEffectRef::from_effect(&effect_for_future)
                                 .expect("Effect::Wait must produce a wait view");
@@ -1267,7 +1243,7 @@ pub(super) async fn execute_effects_sequential<
                                 binding,
                                 target_binding,
                                 outcome,
-                                duration: started.elapsed(),
+                                duration: ProviderCallTime::wait_elapsed(started.elapsed()),
                             }
                         }
                     },
@@ -1308,10 +1284,6 @@ pub(super) async fn execute_effects_sequential<
                 .filter(|idx| !dispatched.contains(idx))
                 .count();
             if cancelled {
-                let progress_for = |_| ProgressInfo {
-                    completed: completed.fetch_add(1, Ordering::Relaxed) + 1,
-                    total,
-                };
                 for &idx in &actionable_indices {
                     if dispatched.contains(&idx) {
                         continue;
@@ -1321,10 +1293,12 @@ pub(super) async fn execute_effects_sequential<
                     if preparation_nodes.write(idx).is_some() {
                         continue;
                     }
-                    observer.on_event(&ExecutionEvent::EffectSkipped {
-                        effect: &effects[idx],
-                        reason: SKIP_REASON_CANCELLED,
-                        progress: progress_for(idx),
+                    progress.emit_terminal(|progress| {
+                        observer.on_event(&ExecutionEvent::EffectSkipped {
+                            effect: &effects[idx],
+                            reason: SKIP_REASON_CANCELLED,
+                            progress,
+                        });
                     });
                     accumulated.mutate(|result| result.skip_count += 1);
                 }
@@ -1349,20 +1323,19 @@ pub(super) async fn execute_effects_sequential<
                         }
                         completed_indices.insert(write);
                     }
-                    record_effect_failure(
-                        &mut accumulated,
-                        observer,
-                        &effects[idx],
-                        kind,
-                        FailureEventContext {
-                            recovery: None,
-                            duration: std::time::Duration::ZERO,
-                            progress: ProgressInfo {
-                                completed: completed.fetch_add(1, Ordering::Relaxed) + 1,
-                                total,
+                    progress.emit_terminal(|progress| {
+                        record_effect_failure(
+                            &mut accumulated,
+                            observer,
+                            &effects[idx],
+                            kind,
+                            FailureEventContext {
+                                recovery: None,
+                                duration: ProviderCallTime::not_called(),
+                                progress,
                             },
-                        },
-                    );
+                        );
+                    });
                 }
             }
             break;
@@ -1406,20 +1379,19 @@ pub(super) async fn execute_effects_sequential<
             failed_indices.extend([preparation, write]);
             completed_indices.extend([preparation, write]);
             dispatched.extend([preparation, write]);
-            record_effect_failure(
-                &mut accumulated,
-                observer,
-                &effects[write],
-                failure,
-                FailureEventContext {
-                    recovery: None,
-                    duration: std::time::Duration::ZERO,
-                    progress: ProgressInfo {
-                        completed: completed.fetch_add(1, Ordering::Relaxed) + 1,
-                        total,
+            progress.emit_terminal(|progress| {
+                record_effect_failure(
+                    &mut accumulated,
+                    observer,
+                    &effects[write],
+                    failure,
+                    FailureEventContext {
+                        recovery: None,
+                        duration: ProviderCallTime::not_called(),
+                        progress,
                     },
-                },
-            );
+                );
+            });
         };
 
         // Process the result and update shared state immediately
@@ -1435,20 +1407,19 @@ pub(super) async fn execute_effects_sequential<
                 }
                 Err(error) => {
                     failed_indices.insert(finished_idx);
-                    record_effect_failure(
-                        &mut accumulated,
-                        observer,
-                        &effects[finished_idx],
-                        EffectFailureKind::execution(error),
-                        FailureEventContext {
-                            recovery: None,
-                            duration: std::time::Duration::ZERO,
-                            progress: ProgressInfo {
-                                completed: completed.fetch_add(1, Ordering::Relaxed) + 1,
-                                total,
+                    progress.emit_terminal(|progress| {
+                        record_effect_failure(
+                            &mut accumulated,
+                            observer,
+                            &effects[finished_idx],
+                            EffectFailureKind::execution(error),
+                            FailureEventContext {
+                                recovery: None,
+                                duration: ProviderCallTime::not_called(),
+                                progress,
                             },
-                        },
-                    );
+                        );
+                    });
                 }
             },
             SingleEffectResult::Preparation { write, outcome } => {

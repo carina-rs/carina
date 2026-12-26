@@ -1,6 +1,6 @@
 //! Shared replacement/update patch helpers.
 
-use std::time::Duration;
+use crate::provider_call_time::ProviderCallTime;
 
 use crate::resource::{DataSource, SnapshotState};
 
@@ -22,7 +22,7 @@ pub(super) enum SingleEffectResult<'a, S> {
         started: StartedEffect<'a, S>,
         action: Box<super::deferred_dispatch::DeferredChildAction<S>>,
         outcome: Result<Option<SnapshotState>, super::EffectFailureKind>,
-        duration: Duration,
+        duration: ProviderCallTime,
     },
     /// Create/Update/Delete completed (wraps BasicEffectResult)
     Basic(Box<StartedBasicEffectResult<'a, S>>),
@@ -42,7 +42,7 @@ pub(super) enum SingleEffectResult<'a, S> {
             >,
         >,
         outcome: Result<(SecretPreservingAttributes, SnapshotState), super::EffectFailureKind>,
-        duration: Duration,
+        duration: ProviderCallTime,
     },
     /// `Effect::Wait` execution outcome. On success carries the
     /// captured target state so the parallel scheduler can register it
@@ -53,6 +53,6 @@ pub(super) enum SingleEffectResult<'a, S> {
         binding: String,
         target_binding: crate::resource::AbsoluteBindingAddress,
         outcome: WaitOutcome,
-        duration: Duration,
+        duration: ProviderCallTime,
     },
 }
