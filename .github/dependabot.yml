@@ -1,0 +1,7 @@
+version: 2
+updates:
+  # Proposes new stable releases for the channel pinned in rust-toolchain.toml.
+  - package-ecosystem: "rust-toolchain"
+    directory: "/"
+    schedule:
+      interval: "weekly"
