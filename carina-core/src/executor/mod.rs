@@ -1482,7 +1482,7 @@ pub struct ExecutionResult<S = ModuleSource> {
     /// Classified recovery reads, retained through checkpoint and final writeback.
     pub recovery_reads: HashMap<ResourceId, crate::managed_read::ManagedObservation>,
     pub managed_current: HashMap<ResourceId, Current>,
-    pub data_source_states: HashMap<ResourceId, State>,
+    pub data_source_values: crate::data_source_value::ExecutableDataSourceValues<S>,
     pub bindings: ResolvedBindings,
     pub failed_refreshes: HashSet<ResourceId>,
 }
@@ -1502,7 +1502,7 @@ impl<S> ExecutionResult<S> {
             successfully_deleted: HashSet::new(),
             recovery_reads: HashMap::new(),
             managed_current: HashMap::new(),
-            data_source_states: HashMap::new(),
+            data_source_values: crate::data_source_value::ExecutableDataSourceValues::empty(),
             bindings: ResolvedBindings::default(),
             failed_refreshes: HashSet::new(),
         }
@@ -1539,7 +1539,7 @@ pub(super) struct ExecutionResultFields<S = ModuleSource> {
     pub(super) successfully_deleted: HashSet<DeletedInstanceKey>,
     pub(super) recovery_reads: HashMap<ResourceId, crate::managed_read::ManagedObservation>,
     pub(super) managed_current: HashMap<ResourceId, Current>,
-    pub(super) data_source_states: HashMap<ResourceId, State>,
+    pub(super) data_source_values: crate::data_source_value::ExecutableDataSourceValues<S>,
     pub(super) bindings: ResolvedBindings,
     pub(super) failed_refreshes: HashSet<ResourceId>,
 }
@@ -1565,7 +1565,7 @@ impl<S> ExecutionResultFields<S> {
             successfully_deleted,
             recovery_reads,
             managed_current,
-            data_source_states,
+            data_source_values,
             bindings,
             failed_refreshes,
         } = self;
@@ -1582,7 +1582,7 @@ impl<S> ExecutionResultFields<S> {
             successfully_deleted,
             recovery_reads,
             managed_current,
-            data_source_states,
+            data_source_values,
             bindings,
             failed_refreshes,
         }
@@ -1619,7 +1619,7 @@ impl<S: Clone> ExecutionAccumulator<S> {
             successfully_deleted,
             recovery_reads,
             managed_current,
-            data_source_states,
+            data_source_values,
             bindings,
             failed_refreshes,
         } = result;
@@ -1641,7 +1641,7 @@ impl<S: Clone> ExecutionAccumulator<S> {
                 successfully_deleted,
                 recovery_reads,
                 managed_current,
-                data_source_states,
+                data_source_values,
                 bindings,
                 failed_refreshes,
             },

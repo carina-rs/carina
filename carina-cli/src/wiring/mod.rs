@@ -193,12 +193,12 @@ pub use resource_views::{
 };
 
 /// Keep loaded upstream evidence intact until constructing the core binding view.
-pub(crate) fn post_observation_live_bindings<D>(
+pub(crate) fn post_observation_live_bindings<D, DS: Clone>(
     managed: &[Resource<ModuleSource, NoPlaceholder, AbsoluteBindingAddress, D>],
     compositions: &[LiveComposition],
     managed_current: &HashMap<ResourceId, carina_core::resource::PlanInputCurrent>,
     accepted: &carina_core::provider::LiftedSavedAttrs,
-    data_source_values: &DataSourceValues,
+    data_source_values: &DataSourceValues<ModuleSource, DS>,
     remote_bindings: &LoadedUpstreamBindings,
     wait_aliases: &[WaitAliasSpec],
 ) -> ResolvedBindings {

@@ -446,11 +446,10 @@ impl<S: Clone, D: Clone> DataSourceValues<S, D> {
         ))
     }
 
-    /// Merge successful executor reads into their existing typed outcomes.
+    /// Merge pre-apply reads into their existing typed outcomes.
     ///
-    /// This is intentionally a partial update: a cancelled or failed apply can
-    /// leave some outcomes deferred. Unknown ids are rejected rather than
-    /// manufacturing a new collection entry.
+    /// This is a partial update: reads not yet resolved stay deferred. Unknown
+    /// ids are rejected rather than manufacturing a new collection entry.
     pub fn merge_read_states(
         &mut self,
         states: &HashMap<ResourceId, State>,
@@ -508,6 +507,17 @@ impl<S: Clone, D: Clone> DataSourceValues<S, D> {
             apply_inputs,
         })
     }
+
+    pub fn into_value_snapshot(self) -> DataSourceValues<S, ()> {
+        DataSourceValues {
+            data_sources: self
+                .data_sources
+                .into_iter()
+                .map(DataSource::into_value_snapshot)
+                .collect(),
+            values: self.values,
+        }
+    }
 }
 
 /// Executor-safe outcome for one configured data source.
@@ -517,16 +527,56 @@ pub(crate) enum ExecutableDataSourceValue {
     DeferredToApply(Vec<UnresolvedDataSourceInput>),
 }
 
+pub(crate) struct DeferredReadSlot(usize);
+
 /// Total data-source outcomes after structured plan errors have been handled.
 ///
 /// Unlike [`DataSourceValues`], this type cannot represent
 /// [`DataSourceValue::BlockedByPlanError`]. It is the only data-source input
 /// accepted by the executor.
+///
+/// Returned outcomes can be inspected as a total collection:
+///
+/// ```
+/// use carina_core::{data_source_value::DataSourceValues, executor::ExecutionResult};
+/// use carina_core::resource::ModuleSource;
+/// fn outcomes(result: &ExecutionResult) -> DataSourceValues<ModuleSource, ()> {
+///     result.data_source_values.to_values()
+/// }
+/// ```
+///
+/// Recording reads is internal to the executor:
+///
+/// ```compile_fail,E0624
+/// use carina_core::{executor::ExecutionResult, resource::ResourceId};
+/// fn lookup(result: &ExecutionResult, id: &ResourceId) {
+///     result.data_source_values.deferred_read_slot(id);
+/// }
+/// ```
+///
+/// ```compile_fail,E0624
+/// use carina_core::{executor::ExecutionResult, resource::SnapshotState};
+/// fn inject(result: &mut ExecutionResult, state: SnapshotState) {
+///     result.data_source_values.record_read(unreachable!(), state);
+/// }
+/// ```
 #[derive(Clone, Debug)]
 pub struct ExecutableDataSourceValues<S = ModuleSource> {
     data_sources: Vec<DataSource<S, crate::resource::NoPlaceholder, AbsoluteBindingAddress, ()>>,
     values: Vec<ExecutableDataSourceValue>,
     apply_inputs: crate::effect::deps::ApplyGraphInputs,
+}
+
+impl<S> ExecutableDataSourceValues<S> {
+    pub fn empty() -> Self {
+        Self {
+            data_sources: Vec::new(),
+            values: Vec::new(),
+            apply_inputs: crate::effect::deps::ApplyGraphInputs::from_read_timing(
+                DataSourceReadTiming::Outcomes(HashSet::new()),
+            ),
+        }
+    }
 }
 
 impl<S: Clone> ExecutableDataSourceValues<S> {
@@ -544,23 +594,36 @@ impl<S: Clone> ExecutableDataSourceValues<S> {
     > {
         self.data_sources.iter().zip(&self.values)
     }
-    pub fn empty() -> Self {
-        DataSourceValues::<S>::empty()
-            .into_executable()
-            .expect("an empty collection cannot contain a blocked outcome")
+    pub(crate) fn deferred_read_slot(&self, id: &ResourceId) -> Option<DeferredReadSlot> {
+        let index = self
+            .data_sources
+            .iter()
+            .position(|data_source| &data_source.id == id)?;
+        matches!(
+            self.values[index],
+            ExecutableDataSourceValue::DeferredToApply(_)
+        )
+        .then_some(DeferredReadSlot(index))
     }
 
-    pub fn read_states_map(&self) -> HashMap<ResourceId, State> {
-        self.data_sources
-            .iter()
-            .zip(&self.values)
-            .filter_map(|(data_source, value)| match value {
-                ExecutableDataSourceValue::Read(state) => {
-                    Some((data_source.id.clone(), state.as_ref().clone()))
-                }
-                ExecutableDataSourceValue::DeferredToApply(_) => None,
-            })
-            .collect()
+    pub(crate) fn record_read(&mut self, slot: DeferredReadSlot, state: State) {
+        self.values[slot.0] = ExecutableDataSourceValue::Read(Box::new(state));
+    }
+
+    pub fn to_values(&self) -> DataSourceValues<S, ()> {
+        DataSourceValues {
+            data_sources: self.data_sources.clone(),
+            values: self
+                .values
+                .iter()
+                .map(|value| match value {
+                    ExecutableDataSourceValue::Read(state) => DataSourceValue::Read(state.clone()),
+                    ExecutableDataSourceValue::DeferredToApply(unresolved) => {
+                        DataSourceValue::DeferredToApply(unresolved.clone())
+                    }
+                })
+                .collect(),
+        }
     }
 
     pub fn deferred_inputs(&self, id: &ResourceId) -> Option<&[UnresolvedDataSourceInput]> {
@@ -576,9 +639,9 @@ impl<S: Clone> ExecutableDataSourceValues<S> {
     }
 
     pub fn has_deferred_reads(&self) -> bool {
-        self.data_sources
+        self.values
             .iter()
-            .any(|source| self.apply_inputs.read_runs_at_apply(&source.id))
+            .any(|value| matches!(value, ExecutableDataSourceValue::DeferredToApply(_)))
     }
 }
 
@@ -590,7 +653,7 @@ pub struct BlockedDataSourceValuesError {
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum DataSourceReadStateMergeError {
-    #[error("executor returned an unknown data-source state `{0}`")]
+    #[error("cannot merge read state for unconfigured data source `{0}`")]
     Unexpected(ResourceId),
 }
 
@@ -788,7 +851,7 @@ mod tests {
     }
 
     #[test]
-    fn apply_time_read_updates_deferred_outcome_in_place() {
+    fn pre_apply_read_merge_updates_deferred_outcome_in_place() {
         let data_sources = [data_source("read_now"), data_source("read_later")];
         let deferred = UnresolvedDataSourceInput {
             attribute: "name_regex".to_string(),
@@ -809,7 +872,7 @@ mod tests {
                 DataSourceValue::deferred_to_apply(vec![deferred.clone()])
             }
         });
-        let applied_state = State::existing(
+        let read_state = State::existing(
             data_sources[1].id.clone(),
             HashMap::from([(
                 "names".to_string(),
@@ -822,15 +885,15 @@ mod tests {
         values
             .merge_read_states(&HashMap::from([(
                 data_sources[1].id.clone(),
-                applied_state.clone(),
+                read_state.clone(),
             )]))
-            .expect("an apply-time read must update its configured outcome");
+            .expect("a pre-apply read must update its configured outcome");
 
         crate::assert_differ_eq!(
             values
                 .read_states()
                 .find_map(|(id, state)| (id == &data_sources[1].id).then_some(state)),
-            Some(&applied_state)
+            Some(&read_state)
         );
         assert_eq!(values.read_states().count(), 2);
     }
@@ -881,11 +944,13 @@ mod tests {
         });
 
         let executable = values
+            .clone()
             .into_executable()
             .expect("read and deferred outcomes are executable");
 
         assert!(
             executable
+                .to_values()
                 .read_states_map()
                 .contains_key(&data_sources[0].id)
         );
@@ -893,6 +958,83 @@ mod tests {
             executable.deferred_inputs(&data_sources[1].id),
             Some(std::slice::from_ref(&deferred)),
         );
+        crate::assert_differ_eq!(executable.to_values(), values.into_value_snapshot());
+    }
+
+    #[test]
+    fn deferred_read_slot_requires_a_configured_deferred_outcome() {
+        let data_sources = [data_source("read_now"), data_source("read_later")];
+        let values = DataSourceValues::from_data_sources(&data_sources, |source| {
+            if source.id == data_sources[0].id {
+                DataSourceValue::read(State::not_found(source.id.clone()))
+            } else {
+                DataSourceValue::deferred_to_apply(Vec::new())
+            }
+        })
+        .into_executable()
+        .expect("read and deferred outcomes are executable");
+
+        assert!(
+            values
+                .deferred_read_slot(&data_source("unconfigured").id)
+                .is_none()
+        );
+        assert!(values.deferred_read_slot(&data_sources[0].id).is_none());
+        assert!(values.deferred_read_slot(&data_sources[1].id).is_some());
+    }
+
+    #[test]
+    fn record_read_updates_only_its_slot() {
+        let data_sources = [
+            data_source("read_now"),
+            data_source("read_later"),
+            data_source("still_deferred"),
+        ];
+        let mut values = DataSourceValues::from_data_sources(&data_sources, |source| {
+            if source.id == data_sources[0].id {
+                DataSourceValue::read(State::not_found(source.id.clone()))
+            } else {
+                DataSourceValue::deferred_to_apply(Vec::new())
+            }
+        })
+        .into_executable()
+        .expect("read and deferred outcomes are executable");
+        let before = values.to_values();
+        let slot = values
+            .deferred_read_slot(&data_sources[1].id)
+            .expect("the configured deferred read has a slot");
+        let read_state = State::existing(
+            data_sources[1].id.clone(),
+            HashMap::from([(
+                "names".to_string(),
+                Value::Concrete(ConcreteValue::List(vec![Value::Concrete(
+                    ConcreteValue::String("resolved".into()),
+                )])),
+            )]),
+        );
+
+        values.record_read(slot, read_state.clone());
+
+        let after = values.to_values();
+        assert_eq!(after.iter().count(), data_sources.len());
+        for ((source, value), (previous_source, previous_value)) in after.iter().zip(before.iter())
+        {
+            crate::assert_differ_eq!(source, previous_source);
+            if source.id == data_sources[1].id {
+                crate::assert_differ_eq!(value, &DataSourceValue::read(read_state.clone()));
+            } else {
+                crate::assert_differ_eq!(value, previous_value);
+            }
+        }
+        assert!(values.deferred_read_slot(&data_sources[1].id).is_none());
+        assert!(values.has_deferred_reads());
+
+        let slot = values
+            .deferred_read_slot(&data_sources[2].id)
+            .expect("the remaining deferred read has a slot");
+        values.record_read(slot, State::not_found(data_sources[2].id.clone()));
+
+        assert!(!values.has_deferred_reads());
     }
 
     #[test]

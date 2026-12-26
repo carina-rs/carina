@@ -2,7 +2,9 @@ use crate::test_support::StoredAuthoringAssertions;
 
 use super::*;
 use carina_core::config_loader::get_base_dir;
-use carina_core::data_source_value::{DataSourceValue, DataSourceValues};
+use carina_core::data_source_value::{
+    DataSourceValue, DataSourceValues, ExecutableDataSourceValues,
+};
 use carina_core::effect::{Effect, UnresolvedSavedEffect};
 use carina_core::provider::{
     AppliedIdentifier, AppliedState, BoxFuture, CreateRequest, NoopNormalizer, PatchOp, Provider,
@@ -7896,7 +7898,7 @@ fn resolve_exports_resolves_cross_file_resource_refs() {
                 .cloned()
                 .map(Resource::into_value_snapshot)
                 .collect::<Vec<_>>(),
-            &DataSourceValues::empty(),
+            &ExecutableDataSourceValues::empty(),
             &crate::commands::shared::state_writeback::post_writeback_fixture(
                 (state).clone(),
                 &ExecutionResult::<carina_core::resource::ModuleSource>::empty(),
@@ -8018,7 +8020,7 @@ fn resolve_exports_resolves_module_call_attribute_via_composition() {
                 .cloned()
                 .map(Resource::into_value_snapshot)
                 .collect::<Vec<_>>(),
-            &DataSourceValues::empty(),
+            &ExecutableDataSourceValues::empty(),
             &crate::commands::shared::state_writeback::post_writeback_fixture(
                 (state).clone(),
                 &ExecutionResult::<carina_core::resource::ModuleSource>::empty(),
@@ -8157,7 +8159,7 @@ fn resolve_exports_resolves_chained_module_call_attribute_via_two_compositions()
                 .cloned()
                 .map(Resource::into_value_snapshot)
                 .collect::<Vec<_>>(),
-            &DataSourceValues::empty(),
+            &ExecutableDataSourceValues::empty(),
             &crate::commands::shared::state_writeback::post_writeback_fixture(
                 (state).clone(),
                 &ExecutionResult::<carina_core::resource::ModuleSource>::empty(),
@@ -8372,7 +8374,7 @@ fn resolve_exports_picks_post_apply_role_arn_after_replace_3169() {
                 .cloned()
                 .map(Resource::into_value_snapshot)
                 .collect::<Vec<_>>(),
-            &DataSourceValues::empty(),
+            &ExecutableDataSourceValues::empty(),
             &crate::commands::shared::state_writeback::post_writeback_fixture(
                 (post_apply_state_file).clone(),
                 &ExecutionResult::<carina_core::resource::ModuleSource>::empty(),
@@ -8404,33 +8406,10 @@ fn resolve_exports_picks_post_apply_role_arn_after_replace_3169() {
 
 #[test]
 fn resolve_exports_resolves_data_source_attribute_after_apply_3266() {
-    // carina#3266 root-cause regression test.
-    //
-    // The bug: `resolve_export_values_post_apply` builds `post_apply_states` from
-    // `state.resources` only. Managed resources are persisted there,
-    // but data sources are not — they are queried each run and their
-    // results live in `data_source_states` during execution before being
-    // discarded at writeback. So when an export references a
-    // data-source attribute (e.g. `exports { x = ds.arns }`), the
-    // post-apply binding view layered onto `pre_apply` finds no
-    // attributes for the data source (#3265's `layer_data_source_bindings`
-    // merge fires only when `data_source_states[ds.id]` carries the read
-    // result), the ResourceRef resolves to nothing, and the resolver
-    // silently keeps the prior literal in `state.exports`.
-    //
-    // The fix: carry the split `managed_current` and `data_source_states` maps
-    // through `finalize_apply` into `resolve_export_values_post_apply` so the
-    // transient read results stay visible across the exports-resolution
-    // boundary. `layer_data_source_bindings` then merges the read attrs and
-    // `ds.arns` resolves to the read value.
-    //
-    // Without the fix, `resolve_export_values_post_apply` returns an empty map (no
-    // entry for the export) instead of the NEW arn — exports stays
-    // at the pre-apply literal in production.
+    // Data sources have no state.resources rows. Export resolution must retain
+    // the executor's total outcomes so transient read attributes stay visible.
     use carina_core::parser::ExpandedInferredExportParam as ExportParameter;
-    use carina_core::resource::{
-        ConcreteValue, DataSource, ResourceId, State as ResourceState, Value,
-    };
+    use carina_core::resource::{ConcreteValue, DataSource, State as ResourceState, Value};
     use std::collections::HashMap;
 
     let new_arn = "arn:aws:iam::412038850359:role/aws-reserved/sso.amazonaws.com/ap-northeast-1/AWSReservedSSO_AdministratorAccess_ed2ecac126d82b94";
@@ -8451,7 +8430,6 @@ fn resolve_exports_resolves_data_source_attribute_after_apply_3266() {
     };
 
     // The authored data source: `let admin_access_roles = read aws.iam.Roles { ... }`.
-    let ds_id = ResourceId::with_provider_identity("aws", "iam.Roles", "admin_access_roles", None);
     let mut ds: DataSource =
         DataSource::with_provider("aws", "iam.Roles", "admin_access_roles", None);
     ds.binding = Some(absolute_binding("admin_access_roles"));
@@ -8463,9 +8441,7 @@ fn resolve_exports_resolves_data_source_attribute_after_apply_3266() {
     );
     let data_sources = vec![ds];
 
-    // The provider-read result that `read_data_source_with_retry`
-    // writes into `data_source_states[ds.id]` during apply execution.
-    let data_source_states: HashMap<ResourceId, ResourceState> = {
+    let data_source_values = DataSourceValues::from_data_sources(&data_sources, |data_source| {
         let mut attrs: HashMap<String, Value> = HashMap::new();
         attrs.insert(
             "arns".to_string(),
@@ -8473,13 +8449,16 @@ fn resolve_exports_resolves_data_source_attribute_after_apply_3266() {
                 ConcreteValue::String(new_arn.to_string().into()),
             )])),
         );
-        let mut m = HashMap::new();
-        m.insert(
-            ds_id.clone(),
-            ResourceState::<carina_core::resource::NoPlaceholder>::existing(ds_id, attrs),
-        );
-        m
-    };
+        DataSourceValue::read(
+            ResourceState::<carina_core::resource::NoPlaceholder>::existing(
+                data_source.id.clone(),
+                attrs,
+            )
+            .to_snapshot(),
+        )
+    })
+    .into_executable()
+    .expect("completed data-source reads are executable");
 
     // The export: `exports { admin_access_role_arns = admin_access_roles.arns }`.
     let export_params = vec![ExportParameter::for_test(
@@ -8488,17 +8467,16 @@ fn resolve_exports_resolves_data_source_attribute_after_apply_3266() {
         Some(root_resource_ref("admin_access_roles", "arns")),
     )];
 
-    let data_source_values = DataSourceValues::from_data_sources(&data_sources, |data_source| {
-        DataSourceValue::read((data_source_states[&data_source.id].clone()).to_snapshot())
-    });
+    let mut result = ExecutionResult::<ModuleSource>::empty();
+    result.data_source_values = data_source_values;
     let post_apply_states =
-        crate::commands::shared::state_writeback::PostApplyStates::without_mutations(
-            NoProviderWrites::for_test(),
+        crate::commands::shared::state_writeback::PostApplyStates::from_execution(
             &[],
-            &HashMap::new(),
-            &data_source_values,
-            &post_apply_state_file,
-            &carina_core::schema::SchemaRegistry::new(),
+            &result.data_source_values,
+            &crate::commands::shared::state_writeback::post_writeback_fixture(
+                post_apply_state_file,
+                &result,
+            ),
         );
     let exports = resolve_and_materialize_exports_for_test(ResolveExportValuesPostApplyInput {
         export_params: &checked_exports(&export_params),
@@ -8519,7 +8497,7 @@ fn resolve_exports_resolves_data_source_attribute_after_apply_3266() {
             .get("admin_access_role_arns")
             .map(carina_core::value::PersistedExportValue::as_json),
         Some(&expected_json),
-        "data-source-derived export must resolve via data_source_states read result, got: {exports:?}",
+        "data-source-derived export must resolve via the executor's read outcome, got: {exports:?}",
     );
 }
 
