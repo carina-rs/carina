@@ -2833,7 +2833,9 @@ impl FailFastInstance {
         if let Some(observer) = &self.observer {
             observer(PollEventForTest::StoreQueued { operation });
         }
-        let guard = LiveInstanceGuard::from_slot(self.slot.lock().await, operation)?;
+        let slot =
+            carina_core::provider_call_time::while_waiting_for_instance(self.slot.lock()).await;
+        let guard = LiveInstanceGuard::from_slot(slot, operation)?;
         #[cfg(any(test, feature = "test-utils"))]
         if let Some(observer) = &self.observer {
             observer(PollEventForTest::StoreAcquired { operation });

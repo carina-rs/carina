@@ -20,10 +20,11 @@ use tokio::time::Instant;
 
 use crate::effect::Effect;
 use crate::executor::scheduler::FailureView;
-use crate::executor::{ExecutionEvent, ExecutionObserver, ProgressInfo};
+use crate::executor::{ExecutionEvent, ExecutionObserver, ProgressCounter, ProgressInfo};
 use crate::provider::{AppliedIdentifier, HostError, HostPartialReadDiagnostic, HostProvider};
 #[cfg(test)]
 use crate::provider::{ReadOutcome, fixture_read_outcome_for_identifier};
+use crate::provider_call_time::ProviderCallTime;
 use crate::resource::{Current, ResolvedResourceId, ResourceId, SnapshotState as State};
 use crate::shutdown::{CleanupAwareLoop, CleanupInterrupted, LoopStep};
 use crate::value::format_attribute_user_facing;
@@ -314,7 +315,7 @@ pub(super) struct WaitAwareInFlight<'fut, R, S> {
 struct InterruptedEffect<S> {
     idx: usize,
     effect: Effect<S>,
-    progress: ProgressInfo,
+    counter: ProgressCounter,
 }
 
 struct InterruptedRegistry<S> {
@@ -345,7 +346,7 @@ impl<S: Clone> InFlightStart<S> {
         self,
         observer: &'a dyn ExecutionObserver<S>,
         effect: &Effect<S>,
-        progress: ProgressInfo,
+        counter: &ProgressCounter,
     ) -> StartedEffect<'a, S> {
         observer.on_event(&ExecutionEvent::EffectStarted {
             effect,
@@ -353,7 +354,7 @@ impl<S: Clone> InFlightStart<S> {
         });
         StartedEffect {
             idx: self.idx,
-            progress,
+            counter: counter.clone(),
             interrupted: self.interrupted,
             observer,
             effect: Some(effect.clone()),
@@ -366,7 +367,7 @@ impl<S: Clone> InFlightStart<S> {
 /// one terminal event.
 pub(super) struct StartedEffect<'a, S> {
     idx: usize,
-    progress: ProgressInfo,
+    counter: ProgressCounter,
     interrupted: Arc<Mutex<InterruptedRegistry<S>>>,
     observer: &'a dyn ExecutionObserver<S>,
     effect: Option<Effect<S>>,
@@ -382,20 +383,13 @@ pub(super) fn started_effect_for_test<'a, S: Clone>(
         idx: 0,
         interrupted: Arc::new(Mutex::new(InterruptedRegistry::default())),
     }
-    .emit_started(
-        observer,
-        effect,
-        ProgressInfo {
-            completed: 1,
-            total: 1,
-        },
-    )
+    .emit_started(observer, effect, &ProgressCounter::new(1))
 }
 
 impl<S> StartedEffect<'_, S> {
-    fn finish(&mut self) -> ProgressInfo {
+    fn finish(&mut self, emit: impl FnOnce(&Self, &ProgressInfo)) {
         self.terminal_emitted = true;
-        self.progress
+        self.counter.emit_terminal(|progress| emit(self, progress));
     }
 
     pub(super) fn effect(&self) -> &Effect<S> {
@@ -418,13 +412,14 @@ impl<S> StartedEffect<'_, S> {
         });
     }
 
-    pub(super) fn succeeded(mut self, state: Option<&State>, duration: Duration) {
-        let progress = self.finish();
-        self.observer.on_event(&ExecutionEvent::EffectSucceeded {
-            effect: self.effect(),
-            state,
-            duration,
-            progress,
+    pub(super) fn succeeded(mut self, state: Option<&State>, duration: ProviderCallTime) {
+        self.finish(|started, progress| {
+            started.observer.on_event(&ExecutionEvent::EffectSucceeded {
+                effect: started.effect(),
+                state,
+                duration,
+                progress,
+            });
         });
     }
 
@@ -432,24 +427,26 @@ impl<S> StartedEffect<'_, S> {
         mut self,
         state: &State,
         diagnostic: &HostPartialReadDiagnostic,
-        duration: Duration,
+        duration: ProviderCallTime,
     ) {
-        let progress = self.finish();
-        self.observer
-            .on_event(&ExecutionEvent::EffectPartiallySucceeded {
-                effect: self.effect(),
-                state,
-                diagnostic,
-                duration,
-                progress,
-            });
+        self.finish(|started, progress| {
+            started
+                .observer
+                .on_event(&ExecutionEvent::EffectPartiallySucceeded {
+                    effect: started.effect(),
+                    state,
+                    diagnostic,
+                    duration,
+                    progress,
+                });
+        });
     }
 
     pub(super) fn failed(
         self,
         accumulator: &mut super::ExecutionAccumulator<S>,
         kind: super::EffectFailureKind,
-        duration: Duration,
+        duration: ProviderCallTime,
     ) where
         S: Clone,
     {
@@ -461,30 +458,32 @@ impl<S> StartedEffect<'_, S> {
         accumulator: &mut super::ExecutionAccumulator<S>,
         kind: super::EffectFailureKind,
         recovery: Option<&crate::plan::PlanError>,
-        duration: Duration,
+        duration: ProviderCallTime,
     ) where
         S: Clone,
     {
-        let progress = self.finish();
-        super::record_effect_failure(
-            accumulator,
-            self.observer,
-            self.effect(),
-            kind,
-            super::FailureEventContext {
-                recovery,
-                duration,
-                progress,
-            },
-        );
+        self.finish(|started, progress| {
+            super::record_effect_failure(
+                accumulator,
+                started.observer,
+                started.effect(),
+                kind,
+                super::FailureEventContext {
+                    recovery,
+                    duration,
+                    progress,
+                },
+            );
+        });
     }
 
     pub(super) fn skipped(mut self, reason: &str) {
-        let progress = self.finish();
-        self.observer.on_event(&ExecutionEvent::EffectSkipped {
-            effect: self.effect(),
-            reason,
-            progress,
+        self.finish(|started, progress| {
+            started.observer.on_event(&ExecutionEvent::EffectSkipped {
+                effect: started.effect(),
+                reason,
+                progress,
+            });
         });
     }
 }
@@ -507,7 +506,7 @@ impl<S> Drop for StartedEffect<'_, S> {
                     .effect
                     .take()
                     .expect("started effect must own its effect"),
-                progress: self.progress,
+                counter: self.counter.clone(),
             });
             return;
         }
@@ -518,10 +517,13 @@ impl<S> Drop for StartedEffect<'_, S> {
             false,
             "started effect token dropped outside WaitAwareInFlight::abandon"
         );
-        self.terminal_emitted = true;
-        self.observer.on_event(&ExecutionEvent::EffectInterrupted {
-            effect: self.effect(),
-            progress: self.progress,
+        self.finish(|started, progress| {
+            started
+                .observer
+                .on_event(&ExecutionEvent::EffectInterrupted {
+                    effect: started.effect(),
+                    progress,
+                });
         });
     }
 }
@@ -605,12 +607,14 @@ impl<'fut, R, S> WaitAwareInFlight<'fut, R, S> {
         interrupted.sort_by_key(|entry| entry.idx);
         let count = fail_safe_count + interrupted.len();
         for InterruptedEffect {
-            effect, progress, ..
+            effect, counter, ..
         } in interrupted
         {
-            observer.on_event(&ExecutionEvent::EffectInterrupted {
-                effect: &effect,
-                progress,
+            counter.emit_terminal(|progress| {
+                observer.on_event(&ExecutionEvent::EffectInterrupted {
+                    effect: &effect,
+                    progress,
+                });
             });
         }
         Abandonment {
@@ -1137,14 +1141,7 @@ mod tests {
             interrupted: Arc::clone(&in_flight.interrupted),
         };
         let effect = wait_effect(Duration::from_secs(60), Duration::from_secs(5));
-        let started = start.emit_started(
-            &observer,
-            &effect,
-            ProgressInfo {
-                completed: 1,
-                total: 1,
-            },
-        );
+        let started = start.emit_started(&observer, &effect, &ProgressCounter::new(1));
 
         let dropped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(started)));
 
@@ -1160,6 +1157,33 @@ mod tests {
             );
         let result = accumulator.finish(&super::super::ExecutionCheckpointSink::noop());
         assert!(result.applied_states.is_empty());
+    }
+
+    #[test]
+    fn started_effect_uses_the_total_at_terminal_emission() {
+        #[derive(Default)]
+        struct Observer(Mutex<Vec<(usize, usize)>>);
+        impl ExecutionObserver for Observer {
+            fn on_event(&self, event: &ExecutionEvent<'_>) {
+                if let ExecutionEvent::EffectSucceeded { progress, .. } = event {
+                    self.0
+                        .lock()
+                        .unwrap()
+                        .push((progress.completed(), progress.total()));
+                }
+            }
+        }
+        let observer = Observer::default();
+        let counter = ProgressCounter::new(1);
+        let effect = wait_effect(Duration::from_secs(60), Duration::from_secs(5));
+        let start = InFlightStart {
+            idx: 0,
+            interrupted: Arc::new(Mutex::new(InterruptedRegistry::default())),
+        };
+        let started = start.emit_started(&observer, &effect, &counter);
+        counter.add_total(2);
+        started.succeeded(None, ProviderCallTime::not_called());
+        assert_eq!(*observer.0.lock().unwrap(), [(1, 3)]);
     }
 
     #[tokio::test]
@@ -1197,14 +1221,7 @@ mod tests {
             interrupted: Arc::clone(&in_flight.interrupted),
         };
         let effect = wait_effect(Duration::from_secs(60), Duration::from_secs(5));
-        let started = start.emit_started(
-            &observer,
-            &effect,
-            ProgressInfo {
-                completed: 1,
-                total: 1,
-            },
-        );
+        let started = start.emit_started(&observer, &effect, &ProgressCounter::new(1));
 
         let dropped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(started)));
         assert!(

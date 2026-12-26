@@ -75,6 +75,7 @@ pub use crate::commands::shared::managed_refresh::ConfirmedNotFound;
 use crate::commands::shared::managed_refresh::{
     ManagedRefreshRead, MissingStateRetirements, read_managed_observation,
 };
+use carina_core::provider_call_time::{ProviderCallTime, measure};
 pub use desired_addresses::ResolvedDesiredAddresses;
 use plan_reads::PostExpansionPlanInput;
 pub(crate) use release_witness::{ReleaseWitness, write_resource_state};
@@ -10028,6 +10029,7 @@ pub(crate) async fn observe_loaded_resource_with_retry(
         None => Ok(ManagedRefreshRead {
             value: loaded.into_current(),
             not_found: None,
+            duration: ProviderCallTime::not_called(),
         }),
     }
 }
@@ -10049,6 +10051,7 @@ pub(crate) async fn observe_loaded_orphan_with_retry(
         None => Ok(ManagedRefreshRead {
             value: loaded.into_orphan(),
             not_found: None,
+            duration: ProviderCallTime::not_called(),
         }),
     }
 }
@@ -10086,7 +10089,7 @@ async fn refresh_loaded_orphans(
                         observe_loaded_orphan_with_retry(provider, loaded, state_file, schemas)
                             .await
                             .map_err(AppError::Provider)?;
-                    progress.finish();
+                    progress.finish(refreshed.duration);
                     Ok((key, refreshed))
                 }
             })
@@ -10156,12 +10159,12 @@ async fn refresh_resource_set_with_state_reads<'a>(
                         Some(loaded) => observe_loaded_resource_with_retry(
                             inputs.provider, loaded, inputs.state_file, inputs.schemas,
                         ).await.map_err(AppError::Provider)?,
-                        None => ManagedRefreshRead { value: Current::absent(loaded_id.clone()), not_found: None },
+                        None => ManagedRefreshRead { value: Current::absent(loaded_id.clone()), not_found: None, duration: ProviderCallTime::not_called() },
                     };
                     if let Some(deps) = dep_bindings {
                         read.value.set_dependency_bindings(deps);
                     }
-                    progress.finish();
+                    progress.finish(read.duration);
                     Ok((loaded_id, read))
                 }
             })
@@ -10206,6 +10209,7 @@ pub async fn read_data_source_with_retry(
         },
     )
     .await
+    .map(|(state, _)| state)
 }
 
 async fn read_data_source_with_retry_observing(
@@ -10216,7 +10220,7 @@ async fn read_data_source_with_retry_observing(
     schemas: &carina_core::schema::SchemaRegistry,
     session: &ValidationProviderCatalog<'_>,
     on_retry: impl FnMut(Duration),
-) -> Result<State, AppError> {
+) -> Result<(State, ProviderCallTime), AppError> {
     let preparation = carina_core::executor::DataSourcePreparationContext::new(
         bindings,
         module_gate,
@@ -10225,8 +10229,12 @@ async fn read_data_source_with_retry_observing(
     );
     let ready = carina_core::executor::prepare_data_source_query(resource.clone(), &preparation)
         .map_err(|source| AppError::from_resource_preparation(resource.id.clone(), source))?;
-    carina_core::executor::read_data_source_with_retry_observed(provider, &ready, on_retry)
-        .await
+    let (state, duration) = measure(carina_core::executor::read_data_source_with_retry_observed(
+        provider, &ready, on_retry,
+    ))
+    .await;
+    state
+        .map(|state| (state, duration))
         .map_err(AppError::Provider)
 }
 
@@ -10764,7 +10772,7 @@ async fn read_data_sources_phase2_pass(
                             |delay| error_policy.note_retry(&resource.id, delay),
                         )
                         .await;
-                        let mut state = match state {
+                        let (mut state, duration) = match state {
                             Ok(state) => state,
                             Err(error) if error_policy.holds(&resource.id) => {
                                 let source = data_sources
@@ -10787,7 +10795,7 @@ async fn read_data_sources_phase2_pass(
                             state.dependency_bindings = dependencies.into();
                         }
                         if let Some(progress) = progress {
-                            progress.finish();
+                            progress.finish(duration);
                         }
                         Ok(Some(Phase2DataSourceRead {
                             id: resource.id,

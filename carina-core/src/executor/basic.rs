@@ -3,9 +3,8 @@
 
 #[cfg(test)]
 use crate::provider::HostPartialReadDiagnostic as PartialReadDiagnostic;
+use crate::provider_call_time::{ProviderCallTime, measure};
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{Duration, Instant};
 
 use super::scheduler::PreparedResume;
 use crate::binding_index::{
@@ -38,7 +37,7 @@ use crate::value::{SerializationContext, SerializationError};
 use super::wait::{InFlightStart, StartedEffect};
 use super::{
     AcceptedRequest, Applied, EffectFailureKind, ExecutionAccumulator, ExecutionCheckpointSink,
-    ExecutionEvent, ExecutionObserver, ProgressInfo, ReportedError,
+    ExecutionEvent, ExecutionObserver, ProgressCounter, ReportedError,
 };
 
 pub(super) struct CompletedEffect {
@@ -106,14 +105,13 @@ pub(super) enum BasicEffectCompletion {
 pub(super) enum StartedBasicEffectResult<'a, S> {
     Started {
         started: StartedEffect<'a, S>,
-        duration: Duration,
+        duration: ProviderCallTime,
         outcome: Box<BasicEffectResult>,
     },
     NotSent {
         effect: Effect<S>,
         observer: &'a dyn ExecutionObserver<S>,
-        duration: Duration,
-        progress: ProgressInfo,
+        counter: ProgressCounter,
         reason: CreateNotSentReason,
     },
 }
@@ -124,10 +122,14 @@ pub(super) enum CreateNotSentReason {
 }
 
 impl<'a, S> StartedBasicEffectResult<'a, S> {
-    fn new(started: StartedEffect<'a, S>, began: Instant, outcome: BasicEffectResult) -> Self {
+    fn new(
+        started: StartedEffect<'a, S>,
+        duration: ProviderCallTime,
+        outcome: BasicEffectResult,
+    ) -> Self {
         Self::Started {
             started,
-            duration: began.elapsed(),
+            duration,
             outcome: Box::new(outcome),
         }
     }
@@ -135,15 +137,13 @@ impl<'a, S> StartedBasicEffectResult<'a, S> {
     fn not_sent(
         effect: Effect<S>,
         observer: &'a dyn ExecutionObserver<S>,
-        began: Instant,
-        progress: ProgressInfo,
+        counter: ProgressCounter,
         reason: CreateNotSentReason,
     ) -> Self {
         Self::NotSent {
             effect,
             observer,
-            duration: began.elapsed(),
-            progress,
+            counter,
             reason,
         }
     }
@@ -830,11 +830,10 @@ pub(super) fn process_basic_result<S: Clone>(
         StartedBasicEffectResult::NotSent {
             effect,
             observer,
-            duration,
-            progress,
+            counter,
             reason,
         } => {
-            let completion = match reason {
+            let completion = counter.emit_terminal(|progress| match reason {
                 CreateNotSentReason::Interrupted => {
                     observer.on_event(&ExecutionEvent::EffectSkipped {
                         effect: &effect,
@@ -852,13 +851,13 @@ pub(super) fn process_basic_result<S: Clone>(
                         failure,
                         super::FailureEventContext {
                             recovery: None,
-                            duration,
+                            duration: ProviderCallTime::not_called(),
                             progress,
                         },
                     );
                     BasicEffectCompletion::Failed
                 }
-            };
+            });
             exec.failed_indices.insert(exec.idx);
             return completion;
         }
@@ -1047,8 +1046,7 @@ pub(super) struct BasicEffectCtx<'a, S> {
     pub(super) provider_check_inputs: &'a super::ProviderCheckInputs<'a, S>,
     pub(super) runtime_authored: bool,
     pub(super) preparation: &'a ProviderPreparationContext<'a>,
-    pub(super) completed: &'a AtomicUsize,
-    pub(super) total: usize,
+    pub(super) progress: &'a ProgressCounter,
 }
 
 /// Requests admitted for scheduled dispatch. A raw ProviderReadyResource cannot
@@ -1228,6 +1226,15 @@ async fn prepare_update_request_for_dispatch<S: Clone>(
     )
 }
 
+async fn dispatch_timed<F: std::future::Future>(
+    duration: &mut ProviderCallTime,
+    future: F,
+) -> F::Output {
+    let (result, elapsed) = measure(future).await;
+    *duration = elapsed;
+    result
+}
+
 /// Execute a single Create, Update, or Delete effect.
 ///
 /// Takes a [`BasicEffect`] — a type-level narrowing of `Effect` to the
@@ -1250,14 +1257,7 @@ pub(super) async fn execute_basic_effect<'observer, S: Clone>(
 ) -> StartedBasicEffectResult<'observer, S> {
     let provider = ctx.provider;
     let preparation = ctx.preparation;
-    let completed = ctx.completed;
-    let total = ctx.total;
-    let c = completed.fetch_add(1, Ordering::Relaxed) + 1;
-    let started = Instant::now();
-    let progress = ProgressInfo {
-        completed: c,
-        total,
-    };
+    let mut duration = ProviderCallTime::not_called();
     let effect = basic.as_effect();
     // Waiting for the record is preparation, not a started provider call.
     // Keep EffectStarted at the dispatch boundary, after durability is known.
@@ -1274,8 +1274,7 @@ pub(super) async fn execute_basic_effect<'observer, S: Clone>(
                     return StartedBasicEffectResult::not_sent(
                         effect.clone(),
                         observer,
-                        started,
-                        progress,
+                        ctx.progress.clone(),
                         CreateNotSentReason::WriteFailed(EffectFailureKind::execution(error)),
                     );
                 }
@@ -1283,8 +1282,7 @@ pub(super) async fn execute_basic_effect<'observer, S: Clone>(
                     return StartedBasicEffectResult::not_sent(
                         effect.clone(),
                         observer,
-                        started,
-                        progress,
+                        ctx.progress.clone(),
                         CreateNotSentReason::Interrupted,
                     );
                 }
@@ -1292,14 +1290,14 @@ pub(super) async fn execute_basic_effect<'observer, S: Clone>(
         }
         prepared => prepared,
     };
-    let started_effect = in_flight_start.emit_started(observer, effect, progress);
+    let started_effect = in_flight_start.emit_started(observer, effect, ctx.progress);
 
     let prepared = match prepared {
         Ok(prepared) => prepared,
         Err(failure) => {
             return StartedBasicEffectResult::new(
                 started_effect,
-                started,
+                duration,
                 BasicEffectResult::Failure {
                     failure,
                     refresh: None,
@@ -1316,7 +1314,7 @@ pub(super) async fn execute_basic_effect<'observer, S: Clone>(
             let PreparedBasicRequest::RecordedCreate(recorded) = prepared else {
                 unreachable!("acknowledged create variant")
             };
-            match recorded.dispatch(provider).await {
+            match dispatch_timed(&mut duration, recorded.dispatch(provider)).await {
                 Ok(super::CreateWriteback {
                     state,
                     request,
@@ -1395,7 +1393,7 @@ pub(super) async fn execute_basic_effect<'observer, S: Clone>(
                 Err(failure) => {
                     return StartedBasicEffectResult::new(
                         started_effect,
-                        started,
+                        duration,
                         BasicEffectResult::Failure {
                             failure,
                             refresh: None,
@@ -1405,10 +1403,18 @@ pub(super) async fn execute_basic_effect<'observer, S: Clone>(
             };
             let outcome = match request {
                 PreparedResume::Resend(request) => {
-                    super::dispatch_resume_create(provider, request).await
+                    dispatch_timed(
+                        &mut duration,
+                        super::dispatch_resume_create(provider, request),
+                    )
+                    .await
                 }
                 PreparedResume::Poll(request) => {
-                    super::dispatch_poll_create(provider, request).await
+                    dispatch_timed(
+                        &mut duration,
+                        super::dispatch_poll_create(provider, request),
+                    )
+                    .await
                 }
             };
             match outcome.map(crate::provider::HostResumeOutcome::into_kind) {
@@ -1493,7 +1499,12 @@ pub(super) async fn execute_basic_effect<'observer, S: Clone>(
                 unreachable!("prepared update variant")
             };
             let accepted_request = AcceptedRequest::from_update_request(&write);
-            match super::dispatch_update(provider, update.authorize(write)).await {
+            match dispatch_timed(
+                &mut duration,
+                super::dispatch_update(provider, update.authorize(write)),
+            )
+            .await
+            {
                 Ok(outcome) => {
                     let diagnostic = outcome.diagnostic().cloned();
                     let read_back_end = outcome.read_back_end();
@@ -1530,12 +1541,14 @@ pub(super) async fn execute_basic_effect<'observer, S: Clone>(
             let PreparedBasicRequest::Delete(authorization) = prepared else {
                 unreachable!("authorized delete variant")
             };
-            authorization
-                .dispatch(provider, preparation.schemas())
-                .await
+            dispatch_timed(
+                &mut duration,
+                authorization.dispatch(provider, preparation.schemas()),
+            )
+            .await
         }
     };
-    StartedBasicEffectResult::new(started_effect, started, outcome)
+    StartedBasicEffectResult::new(started_effect, duration, outcome)
 }
 
 #[cfg(test)]
@@ -1560,7 +1573,7 @@ mod process_basic_result_tests {
                     &super::super::NoopExecutionObserver,
                     &effect,
                 ),
-                Instant::now(),
+                ProviderCallTime::not_called(),
                 outcome,
             ),
             exec,
@@ -1652,7 +1665,7 @@ mod process_basic_result_tests {
                     &super::super::NoopExecutionObserver,
                     &effect,
                 ),
-                Instant::now(),
+                ProviderCallTime::not_called(),
                 BasicEffectResult::PartialSuccess {
                     completed: CompletedEffect {
                         request,

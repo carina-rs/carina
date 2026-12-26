@@ -9,6 +9,7 @@ use carina_core::effect::Effect;
 use carina_core::managed_read::{ManagedObservation, read_managed_resource};
 use carina_core::planning_state::{StateOnlyEffect, StatePlanEdits};
 use carina_core::provider::{AppliedIdentifier, HostError, HostProvider};
+use carina_core::provider_call_time::{ProviderCallTime, measure};
 use carina_core::resource::{
     Current, DeposedKey, Directives, ResolvedResource, ResolvedResourceId, ResourceId,
     SnapshotState,
@@ -134,6 +135,7 @@ fn confirm_not_found(
 pub(crate) struct ManagedRefreshRead<T = SnapshotState> {
     pub value: T,
     pub not_found: Option<ConfirmedNotFound>,
+    pub duration: ProviderCallTime,
 }
 
 impl<T> ManagedRefreshRead<T> {
@@ -141,6 +143,7 @@ impl<T> ManagedRefreshRead<T> {
         ManagedRefreshRead {
             value: map(self.value),
             not_found: self.not_found,
+            duration: self.duration,
         }
     }
 }
@@ -152,11 +155,18 @@ pub(crate) async fn read_managed_observation(
     target: &RefreshTarget,
     state_file: Option<&StateFile>,
 ) -> Result<ManagedRefreshRead, HostError> {
-    let observation = read_managed_resource(provider, target.id(), target.identifier()).await?;
+    let (observation, duration) = measure(read_managed_resource(
+        provider,
+        target.id(),
+        target.identifier(),
+    ))
+    .await;
+    let observation = observation?;
     let not_found = confirm_not_found(&observation, state_file, ObservedInstance::Current);
     Ok(ManagedRefreshRead {
         value: observation.into_state(),
         not_found,
+        duration,
     })
 }
 
@@ -168,7 +178,13 @@ pub(crate) async fn read_deposed_observation<P: HostProvider + ?Sized>(
     let read = target
         .read_target()
         .expect("deposed read eligibility was checked");
-    let observation = read_managed_resource(provider, read.id(), read.identifier()).await?;
+    let (observation, duration) = measure(read_managed_resource(
+        provider,
+        read.id(),
+        read.identifier(),
+    ))
+    .await;
+    let observation = observation?;
     let not_found = confirm_not_found(&observation, Some(state), ObservedInstance::Deposed(target));
     if observation.is_absent() && not_found.is_none() {
         return Err(HostError::internal(
@@ -178,6 +194,7 @@ pub(crate) async fn read_deposed_observation<P: HostProvider + ?Sized>(
     Ok(ManagedRefreshRead {
         value: observation.into_state(),
         not_found,
+        duration,
     })
 }
 

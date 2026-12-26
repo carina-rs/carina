@@ -5571,11 +5571,10 @@ async fn finalize_apply_persists_successful_state_when_one_export_is_unresolved(
                 kind: carina_core::executor::EffectFailureKind::message("fixture failure"),
                 context: carina_core::executor::FailureEventContext {
                     recovery: None,
-                    duration: std::time::Duration::ZERO,
-                    progress: carina_core::executor::ProgressInfo {
-                        completed: 1,
-                        total: 1,
-                    },
+                    duration: carina_core::provider_call_time::ProviderCallTime::for_test(
+                        std::time::Duration::ZERO,
+                    ),
+                    progress: &carina_core::executor::ProgressInfo::for_test(1, 1),
                 },
             },
         );

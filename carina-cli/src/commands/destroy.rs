@@ -8,11 +8,9 @@ use std::num::NonZeroUsize;
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 #[cfg(test)]
 use std::time::Duration;
-use std::time::Instant;
 
 use crate::output_style::Colorize;
 use futures::stream::{FuturesUnordered, StreamExt};
@@ -26,12 +24,13 @@ use carina_core::effect::EffectGeneration;
 use carina_core::executor::{
     DeleteRelease, DeleteScheduleError, DeleteScheduler, EffectFailure, EffectFailureKind,
     ExecutionEvent, ExecutionObserver, FailureEventContext, FailureReport, FailureSink,
-    ProgressInfo, classify_stalled_effects as classify_destroy_stall,
+    ProgressCounter, classify_stalled_effects as classify_destroy_stall,
 };
 use carina_core::plan::Plan;
 #[cfg(test)]
 use carina_core::plan::PlanError;
-use carina_core::provider::HostError;
+use carina_core::provider::{HostError, HostProvider};
+use carina_core::provider_call_time::{ProviderCallTime, measure};
 #[cfg(test)]
 use carina_core::resource::{ConcreteValue, State, Value};
 use carina_core::resource::{
@@ -67,7 +66,7 @@ use crate::commands::shared::managed_refresh::{
 use crate::commands::shared::plan_errors::render_plan_errors;
 use crate::commands::shared::progress::{
     FailedOutcome, NonFailureOutcome, ProgressBackend, ProgressGuard, ProgressSink, RefreshPhase,
-    format_duration,
+    format_duration, format_progress,
 };
 use crate::commands::shared::retry::is_retryable_delete_error;
 use crate::commands::shared::state_writeback::{
@@ -372,21 +371,20 @@ fn record_destroy_failure<S>(
             }
         }
     }
-    failures.record(
-        &Renderer(std::sync::Mutex::new(Some(render))),
-        FailureReport::Effect {
-            effect,
-            kind,
-            context: FailureEventContext {
-                recovery: None,
-                duration: std::time::Duration::ZERO,
-                progress: ProgressInfo {
-                    completed: 0,
-                    total: 0,
+    ProgressCounter::new(0).emit_without_number(|progress| {
+        failures.record(
+            &Renderer(std::sync::Mutex::new(Some(render))),
+            FailureReport::Effect {
+                effect,
+                kind,
+                context: FailureEventContext {
+                    recovery: None,
+                    duration: ProviderCallTime::not_called(),
+                    progress,
                 },
             },
-        },
-    );
+        );
+    });
 }
 
 fn destroy_execution_error(
@@ -586,7 +584,7 @@ validated_config.provider_plan())
                     )
                     .await
                     .map_err(AppError::Provider)?;
-                    progress.finish();
+                    progress.finish(current.duration);
                     Ok((resource.id.clone(), current))
                 });
             }
@@ -685,7 +683,7 @@ validated_config.provider_plan())
                         )
                         .await
                         .map_err(AppError::Provider)?;
-                        progress.finish();
+                        progress.finish(refreshed.duration);
                         Ok((id, refreshed))
                     });
                 }
@@ -1091,8 +1089,7 @@ validated_config.provider_plan())
     let mut destroyed_instances = DestroyedInstances::new(saver.publisher());
     let mut cancelled = false;
 
-    let destroy_total = delete_effects.len();
-    let completed_counter = AtomicUsize::new(0);
+    let completed_counter = ProgressCounter::new(delete_effects.len());
 
     // Pre-compute binding and effect for each resource by index
     let resource_info: Vec<(String, Effect)> = delete_effects
@@ -1183,14 +1180,13 @@ validated_config.provider_plan())
                     DeleteRelease::Ready(delete) => delete,
                     DeleteRelease::Blocked { dependency: failed_dep_idx } => {
                         let failed_dep = &resource_info[failed_dep_idx].0;
-                        let outcome = NonFailureOutcome::skipped(format_destroy_outcome_summary(
+                        emit_destroy_outcome_summary(
                             color_mode,
                             &completed_counter,
-                            destroy_total,
                             effect,
                             format!("- skipped (dependent {failed_dep} failed)"),
-                        ));
-                        progress.outcome_line(outcome);
+                            |summary| progress.outcome_line(NonFailureOutcome::skipped(summary)),
+                        );
                         skip_count += 1;
                         completed_indices.insert(idx);
                         continue;
@@ -1216,11 +1212,10 @@ validated_config.provider_plan())
                 let result_runtime = &runtime;
                 let result_shutdown = &cancel;
                 let delete = async move {
-                    let started = Instant::now();
-                    let (delete_result, completion) =
-                        scheduled_delete.dispatch(provider_ref, schemas).await;
+                    let ((delete_result, completion), duration) =
+                        dispatch_timed_delete(scheduled_delete, provider_ref, schemas).await;
                     observe_destroy_result_ready_for_tests(result_runtime, result_shutdown).await;
-                    (resource_id, generation, started, delete_result, completion)
+                    (resource_id, generation, duration, delete_result, completion)
                 };
                 in_flight.push(DestroyInFlight::new(idx, active_progress, delete));
             }
@@ -1254,13 +1249,12 @@ validated_config.provider_plan())
                         effect,
                         retry.stopped(DeleteRetryStop::NoProgress),
                         |failure| {
-                            let outcome = FailedOutcome::summary(format_destroy_outcome_summary(color_mode,
+                            emit_destroy_outcome_summary(color_mode,
                                 &completed_counter,
-                                destroy_total,
                                 effect,
                                 format!("- {failure}"),
-                            ));
-                            progress.failed_line(outcome);
+                                |summary| progress.failed_line(FailedOutcome::summary(summary)),
+                            );
                         },
                     );
                     dispatched.insert(idx);
@@ -1278,13 +1272,12 @@ validated_config.provider_plan())
             for (idx, kind) in classify_destroy_stall(&effects, delete_scheduler.dependencies(), &remaining.into_iter().collect(), &completed_indices) {
                 let (_, effect) = &resource_info[idx];
                 record_destroy_failure(&mut failures, effect, kind, |failure| {
-                    let outcome = FailedOutcome::summary(format_destroy_outcome_summary(color_mode,
+                    emit_destroy_outcome_summary(color_mode,
                         &completed_counter,
-                        destroy_total,
                         effect,
                         format!("- {failure}"),
-                    ));
-                    progress.failed_line(outcome);
+                        |summary| progress.failed_line(FailedOutcome::summary(summary)),
+                    );
                 });
                 dispatched.insert(idx);
                 completed_indices.insert(idx);
@@ -1314,7 +1307,7 @@ validated_config.provider_plan())
         let (
             finished_idx,
             active_progress,
-            (resource_id, generation, started, delete_result, completion),
+            (resource_id, generation, duration, delete_result, completion),
         ) = match next {
             CleanupInterrupted::Completed(Some(finished)) => finished,
             CleanupInterrupted::Completed(None) => break 'destroy,
@@ -1335,14 +1328,13 @@ validated_config.provider_plan())
             Ok(()) => {
                 delete_scheduler.complete(completion)?;
                 active_retries.remove(&finished_idx);
-                let timing = format!("took {}", format_duration(started.elapsed())).dimmed(color_mode);
-                let outcome = NonFailureOutcome::success(format_destroy_outcome_summary(color_mode,
+                let timing = format!("took {}", format_duration(duration.get())).dimmed(color_mode);
+                emit_destroy_outcome_summary(color_mode,
                     &completed_counter,
-                    destroy_total,
                     effect,
                     timing,
-                ));
-                active_progress.finish(outcome);
+                    |summary| active_progress.finish(NonFailureOutcome::success(summary)),
+                );
                 success_count += 1;
                 observe_destroy_success_for_tests(&runtime, success_count, &resource_id, &cancel);
                 let destroyed = DestroyedInstance {
@@ -1388,22 +1380,21 @@ validated_config.provider_plan())
                     } else {
                         EffectFailureKind::provider(e)
                     };
-                    let timing = format!("took {}", format_duration(started.elapsed())).dimmed(color_mode);
+                    let timing = format!("took {}", format_duration(duration.get())).dimmed(color_mode);
                     record_destroy_failure(
                         &mut failures,
                         effect,
                         kind,
                         |failure| {
-                            let outcome = FailedOutcome::new(
-                                format_destroy_outcome_summary(color_mode,
-                                    &completed_counter,
-                                    destroy_total,
-                                    effect,
-                                    timing,
-                                ),
-                                [failure.to_string()],
+                            emit_destroy_outcome_summary(color_mode,
+                                &completed_counter,
+                                effect,
+                                timing,
+                                |summary| active_progress.finish_failed(FailedOutcome::new(
+                                    summary,
+                                    [failure.to_string()],
+                                )),
                             );
-                            active_progress.finish_failed(outcome);
                         },
                     );
                 }
@@ -1427,15 +1418,15 @@ validated_config.provider_plan())
                     effect,
                     retry.stopped(DeleteRetryStop::Cancelled),
                     |failure| {
-                        progress.failed_line(FailedOutcome::new(
-                            format_destroy_outcome_summary(color_mode,
-                                &completed_counter,
-                                destroy_total,
-                                effect,
-                                "- failed (destroy cancelled before retry)",
-                            ),
-                            [failure.to_string()],
-                        ));
+                        emit_destroy_outcome_summary(color_mode,
+                            &completed_counter,
+                            effect,
+                            "- failed (destroy cancelled before retry)",
+                            |summary| progress.failed_line(FailedOutcome::new(
+                                summary,
+                                [failure.to_string()],
+                            )),
+                        );
                     },
                 );
                 dispatched.insert(idx);
@@ -1462,26 +1453,21 @@ validated_config.provider_plan())
             &all_indices,
             &completed_indices,
             &dispatched,
-            |idx, outcome| {
+            |idx, outcome, emit| {
                 let effect = &resource_info[idx].1;
-                match outcome {
-                    InterruptedDestroyOutcome::Skipped => NonFailureOutcome::skipped(
-                        format_destroy_outcome_summary(color_mode,
-                            &completed_counter,
-                            destroy_total,
-                            effect,
-                            "- skipped (destroy cancelled)",
-                        ),
-                    ),
-                    InterruptedDestroyOutcome::Unknown => NonFailureOutcome::unknown(
-                        format_destroy_outcome_summary(color_mode,
-                            &completed_counter,
-                            destroy_total,
-                            effect,
-                            "- interrupted (outcome unknown)",
-                        ),
-                    ),
-                }
+                let detail = match outcome {
+                    InterruptedDestroyOutcome::Skipped => "- skipped (destroy cancelled)",
+                    InterruptedDestroyOutcome::Unknown => "- interrupted (outcome unknown)",
+                };
+                emit_destroy_outcome_summary(color_mode,
+                    &completed_counter,
+                    effect,
+                    detail,
+                    |summary| emit(match outcome {
+                        InterruptedDestroyOutcome::Skipped => NonFailureOutcome::skipped(summary),
+                        InterruptedDestroyOutcome::Unknown => NonFailureOutcome::unknown(summary),
+                    }),
+                );
             },
         );
         skip_count += interrupted.skipped;
@@ -1947,16 +1933,32 @@ fn format_destroy_failure_summary(
     )
 }
 
-fn format_destroy_outcome_summary(
+async fn dispatch_timed_delete(
+    delete: carina_core::executor::ScheduledDelete,
+    provider: &dyn HostProvider,
+    schemas: &carina_core::schema::SchemaRegistry,
+) -> (
+    (
+        Result<(), HostError>,
+        carina_core::executor::DeleteCompletion,
+    ),
+    ProviderCallTime,
+) {
+    // Each retry measures only its own delete attempt, matching apply.
+    measure(delete.dispatch(provider, schemas)).await
+}
+
+fn emit_destroy_outcome_summary(
     color_mode: crate::output_style::ColorMode,
-    completed_counter: &AtomicUsize,
-    total: usize,
+    completed_counter: &ProgressCounter,
     effect: &Effect,
     detail: impl std::fmt::Display,
-) -> String {
-    let completed = completed_counter.fetch_add(1, Ordering::Relaxed) + 1;
-    let counter = format!("{completed}/{total}").dimmed(color_mode);
-    format!("{} {} {}", format_effect(effect), detail, counter)
+    emit: impl FnOnce(String),
+) {
+    completed_counter.emit_terminal(|progress| {
+        let counter = format_progress(progress).dimmed(color_mode);
+        emit(format!("{} {} {}", format_effect(effect), detail, counter));
+    });
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1977,7 +1979,7 @@ fn finish_interrupted_destroy_outcomes(
     all_indices: &[usize],
     completed_indices: &HashSet<usize>,
     dispatched: &HashSet<usize>,
-    mut outcome_for: impl FnMut(usize, InterruptedDestroyOutcome) -> NonFailureOutcome,
+    mut emit_outcome: impl FnMut(usize, InterruptedDestroyOutcome, &mut dyn FnMut(NonFailureOutcome)),
 ) -> InterruptedDestroyCounts {
     let mut counts = InterruptedDestroyCounts::default();
     for &idx in all_indices {
@@ -1991,15 +1993,16 @@ fn finish_interrupted_destroy_outcomes(
             counts.skipped += 1;
             InterruptedDestroyOutcome::Skipped
         };
-        let outcome = outcome_for(idx, kind);
-        if kind == InterruptedDestroyOutcome::Unknown {
-            active_progress
-                .remove(&idx)
-                .expect("dispatched destroy effect must own progress")
-                .finish(outcome);
-        } else {
-            progress.outcome_line(outcome);
-        }
+        emit_outcome(idx, kind, &mut |outcome| {
+            if kind == InterruptedDestroyOutcome::Unknown {
+                active_progress
+                    .remove(&idx)
+                    .expect("dispatched destroy effect must own progress")
+                    .finish(outcome);
+            } else {
+                progress.outcome_line(outcome);
+            }
+        });
     }
     assert!(
         active_progress.is_empty(),
@@ -2207,6 +2210,54 @@ mod tests {
     mod cancellation_fixture;
 
     use cancellation_fixture::DestroyCancellationFixture;
+
+    #[tokio::test(start_paused = true)]
+    async fn parallel_delete_timings_exclude_queue_and_render_delay() {
+        use crate::test_support::serial_provider::SerialProvider;
+        use carina_core::executor::{DeleteRelease, DeleteScheduler};
+        use carina_core::provider::AppliedIdentifier;
+        use carina_core::schema::SchemaRegistry;
+        use std::time::Duration;
+
+        let provider = crate::provider_text_fixtures::boundary(Box::new(SerialProvider::default()));
+        let schemas = SchemaRegistry::new();
+        let mut plan = Plan::new();
+        for name in ["first", "second"] {
+            plan.add(Effect::Delete {
+                id: ResolvedResourceId::new(ResourceId::with_provider_identity(
+                    "mock",
+                    "test.resource",
+                    name,
+                    None,
+                )),
+                identifier: AppliedIdentifier::new(name).unwrap(),
+                generation: EffectGeneration::Current,
+                directives: Default::default(),
+                binding: None,
+                dependencies: Default::default(),
+                explicit_dependencies: Default::default(),
+                blocked_by_updates: Default::default(),
+            });
+        }
+        let plan = plan.admit(&schemas).unwrap();
+        let mut scheduler = DeleteScheduler::for_test(&plan, &[], &Default::default()).unwrap();
+        let calls = FuturesUnordered::new();
+        for index in 0..2 {
+            let Some(DeleteRelease::Ready(delete)) = scheduler.release(index).unwrap() else {
+                panic!("delete ready")
+            };
+            calls.push(dispatch_timed_delete(delete, &provider, &schemas));
+        }
+        let results: Vec<_> = calls.collect().await;
+        tokio::time::sleep(Duration::from_secs(100)).await;
+        assert_eq!(results.len(), 2);
+        for ((result, completion), duration) in results {
+            result.unwrap();
+            scheduler.complete(completion).unwrap();
+            assert_eq!(duration.get(), Duration::from_secs(3));
+            assert_eq!(format_duration(duration.get()), "3.0s");
+        }
+    }
 
     #[tokio::test]
     async fn destroy_dispatches_only_scheduler_released_deletes() {
@@ -2484,13 +2535,15 @@ mod tests {
             &[0, 1, 2],
             &completed,
             &dispatched,
-            |idx, outcome| match outcome {
-                InterruptedDestroyOutcome::Unknown => NonFailureOutcome::unknown(format!(
-                    "Delete resource-{idx} - interrupted (outcome unknown)"
-                )),
-                InterruptedDestroyOutcome::Skipped => NonFailureOutcome::skipped(format!(
-                    "Delete resource-{idx} - skipped (destroy cancelled)"
-                )),
+            |idx, outcome, emit| {
+                emit(match outcome {
+                    InterruptedDestroyOutcome::Unknown => NonFailureOutcome::unknown(format!(
+                        "Delete resource-{idx} - interrupted (outcome unknown)"
+                    )),
+                    InterruptedDestroyOutcome::Skipped => NonFailureOutcome::skipped(format!(
+                        "Delete resource-{idx} - skipped (destroy cancelled)"
+                    )),
+                })
             },
         );
 
@@ -2523,11 +2576,13 @@ mod tests {
             &[0],
             &HashSet::new(),
             &HashSet::from([0]),
-            |idx, outcome| match outcome {
-                InterruptedDestroyOutcome::Unknown => NonFailureOutcome::unknown(format!(
-                    "Delete resource-{idx} - interrupted (outcome unknown)"
-                )),
-                InterruptedDestroyOutcome::Skipped => unreachable!(),
+            |idx, outcome, emit| {
+                emit(match outcome {
+                    InterruptedDestroyOutcome::Unknown => NonFailureOutcome::unknown(format!(
+                        "Delete resource-{idx} - interrupted (outcome unknown)"
+                    )),
+                    InterruptedDestroyOutcome::Skipped => unreachable!(),
+                })
             },
         );
     }

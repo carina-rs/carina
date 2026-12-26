@@ -1,4 +1,6 @@
 //! Each fixture owns its user directories, builtin store and command runtime.
+#[cfg(test)]
+pub(crate) mod serial_provider;
 use crate::cursor::CursorState;
 use crate::output_style::ColorMode;
 use crate::runtime::{BuiltinMockInputs, CommandInputs, CommandRuntime, InvocationHooks};
