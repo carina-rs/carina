@@ -138,6 +138,10 @@ impl LoopbackListener {
                 "test listener must bind a loopback address",
             ));
         }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "LoopbackListener owns non-blocking accepts and restores blocking mode on every accepted stream"
+        )]
         listener.set_nonblocking(true)?;
         Ok(Self { listener })
     }
