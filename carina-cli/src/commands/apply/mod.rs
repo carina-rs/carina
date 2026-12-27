@@ -1010,10 +1010,9 @@ pub(crate) async fn finalize_apply<S: Clone>(
     println!();
     println!("{}", "Saving state...".cyan(color_mode));
 
-    let (base_state, saver_error) = input.state_base.into_parts();
     let post_writeback = input
         .state_save_inputs
-        .build_state(base_state, input.result);
+        .build_final_state(input.state_base, input.result);
     // Retain warnings until after persistence, when the witness has been consumed.
     let skipped_retirements = post_writeback.skipped_retirements().to_vec();
 
@@ -1043,54 +1042,23 @@ pub(crate) async fn finalize_apply<S: Clone>(
     } else {
         None
     };
-    let (mut state, row_failures) = post_writeback.into_parts();
+    let mut write = post_writeback.into_final_write();
     let export_resolution = match export_resolution {
-        Some(resolution) => {
-            resolution.map(|resolution| resolution.write_into(color_mode, &mut state))
-        }
+        Some(resolution) => resolution
+            .map(|resolution| write.edit_state(|state| resolution.write_into(color_mode, state))),
         None => Ok(SkippedExports::default()),
     };
 
-    // A provider mutation has already happened. Export materialization is a
-    // secondary concern, so an export error must not prevent durable resource
-    // writeback. Save the resource state first, then return the original
-    // export error to the caller.
-    let save_result = match input.lock.mode() {
-        StateLockMode::Held(lock) => {
-            save_state_locked_after_execute(input.backend, lock, &mut state, persistence).await
-        }
-        StateLockMode::Disabled(disabled) => {
-            save_state_unlocked_after_execute(input.backend, disabled, &mut state, persistence)
-                .await
-        }
-    };
-    for skipped in &skipped_retirements {
-        log::warn!("{skipped}");
-    }
-    if save_result.is_ok() {
-        println!(
-            "  {} State saved (serial: {})",
-            "✓".green(color_mode),
-            state.serial
-        );
-    }
-
-    let mut errors = Vec::new();
-    errors.extend(saver_error);
-    if let Err(error) = save_result {
-        errors.push(error);
-    }
-    let skipped_exports = match export_resolution {
-        Ok(skipped) => skipped,
-        Err(error) => {
-            errors.push(error);
-            SkippedExports::default()
-        }
-    };
-    if !skipped_exports.is_empty() && (!row_failures.is_empty() || !errors.is_empty()) {
-        errors.push(AppError::Validation(skipped_exports.failure_message()));
-    }
-    crate::error::StateRecordingFailures::finish(row_failures, errors, project_dir)?;
+    let skipped_exports = write
+        .write(
+            color_mode,
+            input.backend,
+            input.lock,
+            persistence,
+            project_dir,
+            export_resolution,
+        )
+        .await?;
     Ok((skipped_exports, skipped_retirements))
 }
 

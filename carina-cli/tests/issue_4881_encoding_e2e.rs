@@ -773,6 +773,8 @@ fn failed_moved_replacement_can_import_or_forget_at_its_destination() {
             );
             if import {
                 let identifier = created_identifier(&message);
+                // The state already records the move, and each destination allows only one block.
+                project.source(&source("after", "two", "b"));
                 project.import_to("b", identifier);
                 project.success(&project.apply(false, None));
                 let state = project.state();

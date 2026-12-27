@@ -9,6 +9,9 @@ use tokio::task::JoinHandle;
 use crate::commands::shared::lock_heartbeat::UnlockedStateLock;
 use crate::error::AppError;
 
+mod final_state_write;
+pub(crate) use final_state_write::FinalStateWrite;
+
 /// State-write capability used only while effect execution is still running.
 ///
 /// The locked arm can only be obtained from the heartbeat guard, which makes
@@ -80,6 +83,20 @@ pub(crate) struct FinalStateBase {
 }
 
 impl FinalStateBase {
+    pub(crate) fn end_without_writing(
+        self,
+        reason: AppError,
+        project_dir: &std::path::Path,
+    ) -> AppError {
+        crate::error::StateRecordingFailures::finish(
+            Vec::new(),
+            std::iter::once(reason).chain(self.error).collect(),
+            project_dir,
+        )
+        .expect_err("ending without writing always includes a reason")
+    }
+
+    #[cfg(test)]
     pub(crate) fn into_parts(self) -> (StateFile, Option<AppError>) {
         (self.state, self.error)
     }
@@ -151,7 +168,7 @@ pub(crate) struct StateWriteSerial {
 }
 
 impl StateWriteSerial {
-    fn assign_to(self, state: &mut StateFile) -> PreparedStateWrite<'_> {
+    pub(super) fn assign_to(self, state: &mut StateFile) -> PreparedStateWrite<'_> {
         let previous_serial = self.latest_attempted_serial.fetch_add(1, Ordering::SeqCst);
         state.prepare_write_after(previous_serial)
     }
@@ -183,16 +200,11 @@ pub(crate) async fn write_apply_checkpoint<S: Clone>(
     fixed: &ApplyCheckpointWriter<S>,
     serial: StateWriteSerial,
 ) -> Result<(), AppError> {
-    let (mut state, _row_failures) = fixed
+    fixed
         .inputs
-        .build_state(fixed.base_state.clone(), checkpoint.result())
-        .into_parts();
-    let prepared = serial.assign_to(&mut state);
-    checkpoint
-        .commit(&prepared, |state| fixed.writer.write_state(state))
+        .build_checkpoint_state(&fixed.base_state, checkpoint.result())
+        .write(checkpoint, &fixed.writer, serial)
         .await
-        .map(|_| ())
-        .map_err(AppError::Checkpoint)
 }
 
 type CheckpointWriteFuture =
@@ -462,6 +474,105 @@ mod tests {
             .await;
         let ((), base) = scoped.into_parts();
         base
+    }
+
+    #[tokio::test]
+    async fn final_write_reports_row_failure_saver_panic_and_save_error_together() {
+        use crate::commands::shared::state_writeback::{ApplyStateSaveInputs, FinalizeApplyInput};
+        use crate::error::AppError;
+        use carina_core::resource::{ModuleSource, ResolvedResource, Resource, SnapshotState};
+
+        let backend = RecordingBackend::immediate();
+        backend.reject_stale.store(true, Ordering::SeqCst);
+        let lock = StateLock::disabled_for_test();
+        let resource =
+            ResolvedResource::collect_resolved([Resource::<ModuleSource>::with_provider(
+                "mock",
+                "test.resource",
+                "target",
+                None,
+            )])
+            .unwrap()
+            .remove(0);
+        let inputs = ApplyStateSaveInputs::new_for_test(
+            vec![resource.clone()],
+            carina_core::plan::Plan::new(),
+            carina_core::schema::SchemaRegistry::new(),
+            None,
+            crate::commands::shared::managed_refresh::ApplyStateRemovals::new(
+                carina_state::ResolvedRemovedClaims::resolve(&[], None),
+                Default::default(),
+            ),
+        )
+        .with_invocation_hooks(&{
+            let mut hooks = crate::runtime::InvocationHooks::default();
+            hooks.fail_state_row = Some(resource.id.to_string());
+            hooks
+        });
+        let mut result = carina_core::executor::ExecutionResult::empty();
+        result.applied_states.insert(
+            resource.id.clone(),
+            carina_core::executor::Applied::Imported(
+                SnapshotState::existing(resource.id.clone(), []).with_identifier("imported-id"),
+            ),
+        );
+        let result = carina_core::test_utils::execution_checkpoint(result);
+        let error = crate::commands::apply::finalize_apply(
+            crate::output_style::ColorMode::Plain,
+            FinalizeApplyInput {
+                result: &result,
+                state_base: panicked_base(StateFile::new()).await,
+                state_save_inputs: Arc::new(inputs),
+                export_resolution_inputs: None,
+                backend: &backend,
+                lock: lock.as_ref(),
+                wait_aliases: &[],
+                pre_resolve_compositions: &[],
+            },
+            crate::commands::shared::finalize::StatePersistence::Normal,
+            std::path::Path::new("."),
+        )
+        .await
+        .unwrap_err();
+
+        assert_eq!(backend.attempts.load(Ordering::SeqCst), 1);
+        let AppError::StateRecording(failures) = error else {
+            panic!("expected all three recording failures, got {error:?}");
+        };
+        assert_eq!(failures.rows().len(), 1);
+        assert_eq!(failures.rows()[0].id(), &resource.id);
+        assert!(matches!(
+            failures.rows()[0].cause(),
+            AppError::ResourceStateEncoding(_)
+        ));
+        assert_eq!(failures.other_errors().len(), 2);
+        assert!(matches!(
+            &failures.other_errors()[0],
+            AppError::StateSaverTask(error) if error.is_panic()
+        ));
+        assert!(matches!(
+            &failures.other_errors()[1],
+            AppError::Backend(BackendError::StaleStateWrite { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn ending_without_writing_keeps_interrupted_and_the_saver_error() {
+        use crate::error::AppError;
+
+        let error = panicked_base(StateFile::new())
+            .await
+            .end_without_writing(AppError::Interrupted, std::path::Path::new("."));
+        let AppError::StateRecording(failures) = error else {
+            panic!("expected interruption and saver failure, got {error:?}");
+        };
+        assert!(failures.rows().is_empty());
+        assert_eq!(failures.other_errors().len(), 2);
+        assert!(matches!(failures.other_errors()[0], AppError::Interrupted));
+        assert!(matches!(
+            &failures.other_errors()[1],
+            AppError::StateSaverTask(error) if error.is_panic()
+        ));
     }
 
     #[tokio::test]

@@ -57,10 +57,12 @@ use crate::commands::shared::finalize::{
     finish_lock_command,
 };
 use crate::commands::shared::incremental_state_saver::{
-    FinalStateBase, IncrementalStateSaver, StateSaverWrites,
+    FinalStateBase, FinalStateWrite, IncrementalStateSaver, StateSaverWrites,
 };
+#[cfg(test)]
+use crate::commands::shared::lock_heartbeat::StateLockMode;
 use crate::commands::shared::lock_heartbeat::{
-    HeartbeatOutcome, StateLock, StateLockMode, StateLockRef, with_lock_heartbeat,
+    HeartbeatOutcome, StateLock, StateLockRef, with_lock_heartbeat,
 };
 use crate::commands::shared::managed_refresh::{
     ApplyStateRemovals, ManagedRefreshRead, MissingStateRetirements, format_missing_removal_reasons,
@@ -1591,14 +1593,7 @@ validated_config.provider_plan())
                         .yellow(color_mode)
                         .bold(color_mode)
                     );
-                    let (_, saver_error) = state_base.into_parts();
-                    return crate::error::StateRecordingFailures::finish(
-                        Vec::new(),
-                        std::iter::once(AppError::Interrupted)
-                            .chain(saver_error)
-                            .collect(),
-                        &project_dir,
-                    );
+                    return Err(state_base.end_without_writing(AppError::Interrupted, &project_dir));
                 }
 
                 println!();
@@ -2250,48 +2245,28 @@ pub(crate) async fn finalize_destroy(
     persistence: StatePersistence<'_>,
     project_dir: &Path,
 ) -> Result<(), AppError> {
-    let (mut state, saver_error) = input.state_base.into_parts();
+    let mut write = FinalStateWrite::from_base(input.state_base);
 
     let completion =
         DestroyCompletion::judge(input.planned, input.destroyed_instances, input.shutdown);
-    apply_destroy_to_state(
-        &mut state,
-        input.destroyed_instances,
-        DestroyStateWrite::Final(completion),
-    );
-
-    let written = match input.lock.mode() {
-        StateLockMode::Held(lock) => {
-            crate::commands::apply::save_state_locked_after_execute(
-                input.backend,
-                lock,
-                &mut state,
-                persistence,
-            )
-            .await
-        }
-        StateLockMode::Disabled(disabled) => {
-            crate::commands::apply::save_state_unlocked_after_execute(
-                input.backend,
-                disabled,
-                &mut state,
-                persistence,
-            )
-            .await
-        }
-    };
-    if written.is_ok() {
-        println!(
-            "  {} State saved (serial: {})",
-            "✓".green(color_mode),
-            state.serial
+    write.edit_state(|state| {
+        apply_destroy_to_state(
+            state,
+            input.destroyed_instances,
+            DestroyStateWrite::Final(completion),
         );
-    }
-    crate::error::StateRecordingFailures::finish(
-        Vec::new(),
-        written.err().into_iter().chain(saver_error).collect(),
-        project_dir,
-    )
+    });
+    write
+        .write(
+            color_mode,
+            input.backend,
+            input.lock,
+            persistence,
+            project_dir,
+            Ok(Default::default()),
+        )
+        .await
+        .map(|_| ())
 }
 
 #[cfg(test)]

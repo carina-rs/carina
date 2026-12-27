@@ -1,21 +1,19 @@
 use super::{
-    ApplyStateSave, ApplyStateSaveInputs, CheckpointResult, DeletedInstanceKey, HashSet,
-    ResourceId, StateAssemblyContext, StateFile, build_state_after_apply_with_comparisons,
+    ApplyStateSave, ApplyStateSaveInputs, AssembledState, CheckpointResult, DeletedInstanceKey,
+    HashSet, ResourceId, StateAssemblyContext, StateFile, build_state_after_apply_with_comparisons,
+};
+use crate::commands::shared::incremental_state_saver::{
+    FinalStateBase, FinalStateWrite, MidRunStateWriter, StateWriteSerial,
 };
 use crate::commands::shared::managed_refresh::{MissingStateRetirements, SkippedRetirement};
+use crate::error::AppError;
+#[cfg(test)]
 use crate::error::StateRowFailure;
 
-/// Assembled state, row failures, and the execution's outcomes.
-///
-/// Only `build_state` constructs this witness, capturing outcome identities
-/// from the same execution used by that writeback step. Private fields keep
-/// that pairing immutable until `into_parts` releases the state for export
-/// materialization and persistence.
+/// Final writeback and the same execution's outcome identities for exports.
 pub(crate) struct PostWritebackState {
-    state: StateFile,
+    write: FinalStateWrite,
     execution_identities: HashSet<ResourceId>,
-    skipped_retirements: Vec<SkippedRetirement>,
-    failures: Vec<StateRowFailure>,
 }
 
 impl PostWritebackState {
@@ -30,7 +28,7 @@ impl PostWritebackState {
         data_source_values: &super::ExecutableDataSourceValues,
     ) -> super::PostApplyStates {
         let observations = super::managed_observations::ManagedObservations::from_saved_state(
-            &self.state,
+            self.write.state(),
             resources
                 .iter()
                 .map(|resource| &resource.id)
@@ -40,28 +38,97 @@ impl PostWritebackState {
             resources,
             observations,
             data_source_values.to_values(),
-            &self.state,
+            self.write.state(),
         )
     }
 
     pub(crate) fn skipped_retirements(&self) -> &[SkippedRetirement] {
-        &self.skipped_retirements
+        self.write.skipped_retirements()
     }
 
+    pub(crate) fn into_final_write(self) -> FinalStateWrite {
+        self.write
+    }
+
+    #[cfg(test)]
     pub(crate) fn into_parts(self) -> (StateFile, Vec<StateRowFailure>) {
-        (self.state, self.failures)
+        self.write.into_parts()
+    }
+}
+
+/// A checkpoint write only. Row failures are rebuilt and reported by the final write.
+pub(crate) struct CheckpointState {
+    state: StateFile,
+}
+
+impl CheckpointState {
+    pub(crate) async fn write<S>(
+        mut self,
+        checkpoint: &carina_core::executor::ExecutionCheckpoint<S>,
+        writer: &MidRunStateWriter,
+        serial: StateWriteSerial,
+    ) -> Result<(), AppError> {
+        let prepared = serial.assign_to(&mut self.state);
+        checkpoint
+            .commit(&prepared, |state| writer.write_state(state))
+            .await
+            .map(|_| ())
+            .map_err(AppError::Checkpoint)
     }
 }
 
 impl<S: Clone> ApplyStateSaveInputs<S> {
+    pub(crate) fn build_final_state(
+        &self,
+        base: FinalStateBase,
+        result: &CheckpointResult<S>,
+    ) -> PostWritebackState {
+        let write = FinalStateWrite::after_apply(base, self, result);
+        let execution_identities = result
+            .applied_states
+            .keys()
+            .chain(
+                result
+                    .successfully_deleted
+                    .iter()
+                    .map(DeletedInstanceKey::id),
+            )
+            .cloned()
+            .collect();
+        PostWritebackState {
+            write,
+            execution_identities,
+        }
+    }
+
+    pub(crate) fn build_checkpoint_state(
+        &self,
+        base: &StateFile,
+        result: &CheckpointResult<S>,
+    ) -> CheckpointState {
+        let (assembled, _) = self.assemble_state(base.clone(), result);
+        CheckpointState {
+            state: assembled.state,
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn build_state(
+        &self,
+        state: StateFile,
+        result: &CheckpointResult<S>,
+    ) -> PostWritebackState {
+        self.build_final_state(FinalStateBase::for_test(Some(state)), result)
+    }
+
+    pub(in crate::commands::shared) fn assemble_state(
         &self,
         mut state: StateFile,
         result: &CheckpointResult<S>,
-    ) -> PostWritebackState {
+    ) -> (AssembledState, Vec<SkippedRetirement>) {
         let recording_base = state.clone();
         state.apply_name_override_cleanup(&self.name_override_cleanup);
-        let assembled = build_state_after_apply_with_comparisons(
+        let mut assembled = build_state_after_apply_with_comparisons(
             ApplyStateSave {
                 state_file: state,
                 sorted_resources: &self.sorted_resources,
@@ -81,8 +148,8 @@ impl<S: Clone> ApplyStateSaveInputs<S> {
                 recording_base: &recording_base,
             },
         );
-        let (mut state, failures) = assembled.into_parts();
-        let mut failed_addresses = failures
+        let mut failed_addresses = assembled
+            .failures
             .iter()
             .map(|failure| failure.id().clone())
             .collect::<indexmap::IndexSet<_>>();
@@ -104,28 +171,14 @@ impl<S: Clone> ApplyStateSaveInputs<S> {
             }),
             self.recovery_state.as_ref(),
         );
-        let skipped_retirements = recovery_missing.retire_in(&mut state);
-        let before_cleanup = state.clone();
-        state.apply_name_override_cleanup(&self.name_override_cleanup);
+        let skipped_retirements = recovery_missing.retire_in(&mut assembled.state);
+        let before_cleanup = assembled.state.clone();
+        assembled
+            .state
+            .apply_name_override_cleanup(&self.name_override_cleanup);
         for id in &failed_addresses {
-            state.restore_resource_row(&before_cleanup, id);
+            assembled.state.restore_resource_row(&before_cleanup, id);
         }
-        let execution_identities = result
-            .applied_states
-            .keys()
-            .chain(
-                result
-                    .successfully_deleted
-                    .iter()
-                    .map(DeletedInstanceKey::id),
-            )
-            .cloned()
-            .collect();
-        PostWritebackState {
-            state,
-            execution_identities,
-            skipped_retirements,
-            failures,
-        }
+        (assembled, skipped_retirements)
     }
 }

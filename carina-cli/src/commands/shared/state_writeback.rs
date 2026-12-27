@@ -52,6 +52,9 @@ mod post_writeback;
 pub(crate) use post_writeback::PostWritebackState;
 
 #[cfg(test)]
+mod normal_displaced_tests;
+
+#[cfg(test)]
 fn absolute_binding(name: impl Into<String>) -> AbsoluteBindingAddress {
     carina_core::resource::absolute_binding_address_for_test(name)
 }
@@ -548,13 +551,41 @@ impl ResolvedStateRemovals {
     }
 }
 
-struct AssembledState {
+pub(super) struct AssembledState {
     state: StateFile,
     failures: Vec<StateRowFailure>,
 }
 
 impl AssembledState {
-    fn into_parts(self) -> (StateFile, Vec<StateRowFailure>) {
+    pub(super) fn without_failures(state: StateFile) -> Self {
+        Self {
+            state,
+            failures: Vec::new(),
+        }
+    }
+
+    pub(super) fn state(&self) -> &StateFile {
+        &self.state
+    }
+
+    pub(super) fn state_mut(&mut self) -> &mut StateFile {
+        &mut self.state
+    }
+
+    pub(super) fn has_failures(&self) -> bool {
+        !self.failures.is_empty()
+    }
+
+    pub(super) fn finish(
+        self,
+        errors: Vec<AppError>,
+        project_dir: &std::path::Path,
+    ) -> Result<(), AppError> {
+        crate::error::StateRecordingFailures::finish(self.failures, errors, project_dir)
+    }
+
+    #[cfg(test)]
+    pub(super) fn into_parts(self) -> (StateFile, Vec<StateRowFailure>) {
         (self.state, self.failures)
     }
 }
@@ -1848,29 +1879,73 @@ fn plan_displaced_identifier_deposes<S>(
     removals: &ApplyStateRemovals,
 ) {
     let create_side_ids = create_side_upsert_ids(input.plan);
-    let inputs = RowRecoveryInputs {
-        prior: input.state_file,
-        managed_current: input.managed_current,
-        moved_origins,
-        schemas: input.schemas,
-        successfully_deleted: input.successfully_deleted,
-        failed_refreshes: input.failed_refreshes,
-        removals,
-        replacement_recovery: &wb.replacement_recovery,
-    };
     for (id, upsert) in &wb.upserts {
-        if !upsert.source.is_create_result() || !create_side_ids.contains(id) {
+        if !upsert.source.is_create_result() {
             continue;
         }
-        let failure_count = wb.failures.len();
-        if let Some(depose) =
-            displaced_instance_depose(upsert, &inputs, &wb.deposes, &mut wb.failures)
-        {
-            wb.deposes.push(depose);
+        if !create_side_ids.contains(id) {
+            continue;
         }
-        if wb.failures.len() > failure_count {
-            wb.failed_rows.insert(id.clone());
+        let id = upsert.resource.resolved_id();
+        let Some(existing) =
+            moved_origins.find_persisted_row_at_address(input.state_file, id.as_inner())
+        else {
+            continue;
+        };
+        let Some(displaced_identifier) = existing.identifier().map(AppliedIdentifier::as_str)
+        else {
+            continue;
+        };
+        if !input.failed_refreshes.contains(id.as_inner()) {
+            match removals.confirms_displaced_missing(input.state_file, id.as_inner()) {
+                Ok(true) => continue,
+                Ok(false) => {}
+                Err(error) => {
+                    wb.failed_rows.insert(id.as_inner().clone());
+                    wb.failures
+                        .push(PendingRowFailure::new(id.into_inner(), error));
+                    continue;
+                }
+            }
         }
+        let new_identifier = upsert.source.created_identifier();
+        if new_identifier == Some(displaced_identifier) {
+            continue;
+        }
+        if identifier_was_successfully_deleted(
+            input.successfully_deleted,
+            &id,
+            &existing.directives().provider_instance,
+            displaced_identifier,
+        ) {
+            continue;
+        }
+        if wb.deposes.iter().any(|depose| {
+            depose.id == id
+                && depose.instance.identifier == displaced_identifier
+                && depose.instance.provider_instance == existing.directives().provider_instance
+        }) {
+            continue;
+        }
+
+        wb.deposes.push(planned_depose(
+            ReplacementDeleteInput {
+                id: &id,
+                identifier: displaced_identifier,
+                provider_instance: existing.directives().provider_instance.clone(),
+                generation: &EffectGeneration::Current,
+                previous_attributes: None,
+                prior_dependencies: PriorInstanceDestroyDependencies::default(),
+            },
+            upsert.resource,
+            input
+                .schemas
+                .get_for(upsert.resource)
+                .map(|schema| schema.schema().as_schema()),
+            input.state_file,
+            input.managed_current,
+            moved_origins,
+        ));
     }
 }
 
@@ -2228,12 +2303,18 @@ struct RowRecoveryInputs<'a> {
     replacement_recovery: &'a [ReplacementRecovery<'a>],
 }
 
-fn displaced_instance_depose<S>(
+struct RecoveredGeneration {
+    id: ResolvedResourceId,
+    instance: DeposedInstance,
+    encoding_failure: Option<AppError>,
+}
+
+fn recover_displaced_generation<S>(
     planned: &PlannedUpsert<'_, S>,
     inputs: &RowRecoveryInputs<'_>,
-    deposes: &[PlannedDepose],
+    deposes: &[RecoveredGeneration],
     failures: &mut Vec<PendingRowFailure>,
-) -> Option<PlannedDepose> {
+) -> Option<RecoveredGeneration> {
     let id = planned.resource.resolved_id();
     let existing = inputs
         .moved_origins
@@ -2269,7 +2350,7 @@ fn displaced_instance_depose<S>(
             Err(error) => failures.push(PendingRowFailure::new(id.as_inner().clone(), error)),
         }
     }
-    Some(planned_depose(
+    let depose = planned_depose(
         ReplacementDeleteInput {
             id: &id,
             identifier,
@@ -2286,7 +2367,12 @@ fn displaced_instance_depose<S>(
         inputs.prior,
         inputs.managed_current,
         inputs.moved_origins,
-    ))
+    );
+    Some(RecoveredGeneration {
+        id: depose.id,
+        instance: depose.instance,
+        encoding_failure: depose.encoding_failure,
+    })
 }
 
 fn recover_failed_upsert<S>(
@@ -2344,9 +2430,14 @@ fn recover_failed_upsert<S>(
             inputs.managed_current,
             inputs.moved_origins,
         );
-        old_generations.push(depose);
+        old_generations.push(RecoveredGeneration {
+            id: depose.id,
+            instance: depose.instance,
+            encoding_failure: depose.encoding_failure,
+        });
     }
-    if let Some(depose) = displaced_instance_depose(planned, inputs, &old_generations, failures) {
+    if let Some(depose) = recover_displaced_generation(planned, inputs, &old_generations, failures)
+    {
         old_generations.push(depose);
     }
     state.record_failed_create(
