@@ -638,8 +638,14 @@ where
     let mut managed_current: HashMap<ResourceId, Current> = HashMap::new();
     let mut data_source_states: HashMap<ResourceId, State> = HashMap::new();
     let mut orphans = Orphans::new();
+    // Anonymous fixture identities are assigned after reference resolution.
+    // Their saved rows remain orphans until PlanPriorStates materializes them
+    // under the final declared id; pending-address absence rows have no owner.
+    let addressed_resources = sorted_resources
+        .iter()
+        .filter(|resource| resource.id.identity().is_some());
     if state_file.is_some() {
-        for resource in sorted_resources {
+        for resource in addressed_resources {
             let (loaded_id, current) = expansion_prelude.build_current(&resource.id);
             managed_current.insert(loaded_id, current);
         }
@@ -658,7 +664,7 @@ where
             )
             .into_plan_orphans();
     } else {
-        for resource in sorted_resources {
+        for resource in addressed_resources {
             managed_current.insert(resource.id.clone(), Current::absent(resource.id.clone()));
         }
         for ds in &data_sources {
@@ -1679,6 +1685,28 @@ mod tests {
     use std::fs;
 
     use super::*;
+
+    #[test]
+    fn anonymous_fixture_current_rows_use_assigned_identities() {
+        for name in [
+            "delete_orphan",
+            "moved_let_to_for_unbound",
+            "moved_prev_keys",
+            "moved_with_changes",
+        ] {
+            let runtime = crate::test_support::TestCommandRuntime::new();
+            let fixture = build_plan_from_fixture_name(&runtime, name).unwrap();
+            assert!(!fixture.managed_current.is_empty(), "{name}");
+            assert!(
+                fixture
+                    .managed_current
+                    .iter()
+                    .all(|(id, current)| id.identity().is_some() && id == current.id()),
+                "{name}: fixture state rows must use their assigned identities: {:?}",
+                fixture.managed_current
+            );
+        }
+    }
 
     #[test]
     fn completed_read_fixture_examples_retain_final_outcomes() {

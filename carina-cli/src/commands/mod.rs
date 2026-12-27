@@ -1602,6 +1602,17 @@ fn validate_and_resolve_configuration<'s>(
         .into_iter()
         .map(|error| AppError::AnonymousIdentity(error.into())),
     );
+    if mode.checks_resources() {
+        errors.extend(
+            carina_core::state_block_destination::check_state_block_destinations(
+                parsed.state_blocks,
+                parsed.resources,
+                parsed.deferred_for_expressions(),
+            )
+            .into_iter()
+            .map(AppError::from),
+        );
+    }
     // Downstream plan code assumes every resource has a stable id, so any
     // identity or move-target error must stop the pipeline here.
     if errors.ordinary_failure().is_some() {

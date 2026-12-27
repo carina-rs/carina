@@ -1513,7 +1513,7 @@ fn file_into_expanded_locates_leftovers_in_every_value_bearing_field() {
     ));
     file.state_blocks.push(StateBlock::Import {
         to: StateBlockAddress::new("mock", "test.resource", "existing"),
-        to_span: None,
+        to_location: None,
         id: empty(),
     });
     file.wait_bindings.push(WaitBinding {
@@ -8160,6 +8160,31 @@ fn parse_subscript_after_nested_field_access() {
 }
 
 #[test]
+fn import_destination_retains_file_and_address_span_without_serializing_location() {
+    let path = std::path::Path::new("imports.crn");
+    let parsed = super::parse_file(
+        "import {\n  to = mock.test.resource 'new'\n  id = 'existing'\n}\n",
+        path,
+        &ProviderContext::new(crate::EnvironmentSnapshot::empty()),
+    )
+    .unwrap();
+    let StateBlock::Import {
+        to_location: Some(location),
+        ..
+    } = &parsed.state_blocks[0]
+    else {
+        panic!("parsed import must retain its destination location");
+    };
+    assert_eq!(location.file().path(), path);
+    assert_eq!(location.span().start_line(), 2);
+    assert_eq!(location.span().start_column(), 8);
+    assert_eq!(location.span().end_column(), 32);
+    let encoded = serde_json::to_value(&parsed.state_blocks[0]).unwrap();
+    assert!(encoded["Import"].get("to_location").is_none());
+    assert!(encoded["Import"].get("to_span").is_none());
+}
+
+#[test]
 fn parse_import_block() {
     let input = r#"
         import {
@@ -8175,7 +8200,11 @@ fn parse_import_block() {
     .unwrap();
     assert_eq!(result.state_blocks.len(), 1);
     match &result.state_blocks[0] {
-        StateBlock::Import { to, to_span: _, id } => {
+        StateBlock::Import {
+            to,
+            to_location: _,
+            id,
+        } => {
             assert_eq!(to.provider, "awscc");
             assert_eq!(to.resource_type, "ec2.Vpc");
             assert_eq!(to.name_str(), "main-vpc");

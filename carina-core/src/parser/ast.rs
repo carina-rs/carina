@@ -3990,10 +3990,7 @@ impl<B: BindingAddress> IntoExpandedExportParam<B> for ParsedExportParam<ParserP
 ///   `From<&StateBlockAddress>` / `From<&ResourceId>` shortcut.
 ///   [`matches_resource_id`](Self::matches_resource_id) is the single
 ///   definition of whether an address identifies a configured resource or
-///   persisted state row; plan and state lookups route through it. Only when
-///   no match exists may a caller use the explicit
-///   [`to_unrouted_resource_id`](Self::to_unrouted_resource_id)
-///   escape hatch documented on the method itself.
+///   persisted state row; plan and state lookups route through it.
 ///
 /// This shape makes the carina#3324 bug class — comparing a
 /// None-routed parsed address against a routed `ResourceId` and
@@ -4081,46 +4078,6 @@ impl StateBlockAddress {
         resource_id.provider == self.provider
             && resource_id.resource_type == self.resource_type
             && resource_id.identity() == Some(&self.name)
-    }
-
-    /// Find the configured resource identified by this address.
-    pub fn find_resource<'a, D>(
-        &self,
-        resources: impl IntoIterator<
-            Item = &'a crate::resource::Resource<
-                ModuleSource,
-                NoPlaceholder,
-                AbsoluteBindingAddress,
-                D,
-            >,
-        >,
-    ) -> Option<&'a crate::resource::Resource<ModuleSource, NoPlaceholder, AbsoluteBindingAddress, D>>
-    {
-        resources
-            .into_iter()
-            .find(|resource| self.matches_resource_id(&resource.id))
-    }
-
-    /// Last-resort lift to a [`ResourceId`] with no routing.
-    ///
-    /// Use this **only** when the address resolved against no plan or
-    /// state entry (e.g. the user wrote `import { to = X 'addr' }` for
-    /// a resource that does not exist anywhere). The resulting
-    /// `ResourceId` carries `provider_instance = None`, which is the
-    /// best the type system can do when there is no row to inherit
-    /// routing from.
-    ///
-    /// Normal resolution paths must instead inherit routing from the
-    /// matched plan Create or state row — they should never call this
-    /// method as a shortcut. Doing so re-introduces the carina#3324
-    /// bug class.
-    pub fn to_unrouted_resource_id(&self) -> crate::resource::ResolvedResourceId {
-        crate::resource::ResolvedResourceId::with_provider_identity(
-            self.provider.clone(),
-            self.resource_type.clone(),
-            self.name.clone(),
-            None,
-        )
     }
 }
 
@@ -4235,10 +4192,10 @@ pub enum StateBlock<P: ValueKind = NoPlaceholder, B: BindingAddress = AbsoluteBi
         /// Target resource address (routing-agnostic — see
         /// [`StateBlockAddress`]).
         to: StateBlockAddress,
-        /// Parser span of the authored destination address. Diagnostic-only;
+        /// Parser location of the authored destination address. Diagnostic-only;
         /// saved representations retain the typed address but not source bytes.
         #[serde(skip, default)]
-        to_span: Option<SourceSpan>,
+        to_location: Option<super::DeclarationLocation>,
         /// Cloud provider identifier (e.g., `"vpc-0abc123def456"`).
         ///
         /// Carried as a [`Value`] (not `String`) so a `"${X.attr}|..."`
@@ -4268,17 +4225,17 @@ impl<P: ValueKind + Eq, B: BindingAddress> SameContent for StateBlock<P, B> {
             (
                 Self::Import {
                     to: left_to,
-                    to_span: left_to_span,
+                    to_location: left_to_location,
                     id: left_id,
                 },
                 Self::Import {
                     to: right_to,
-                    to_span: right_to_span,
+                    to_location: right_to_location,
                     id: right_id,
                 },
             ) => {
                 left_to == right_to
-                    && left_to_span == right_to_span
+                    && left_to_location == right_to_location
                     && left_id.same_content(right_id)
             }
             (Self::Removed { from: left_from }, Self::Removed { from: right_from }) => {
@@ -4295,7 +4252,7 @@ impl<P: ValueKind + Eq, B: BindingAddress> SameContent for StateBlock<P, B> {
             (
                 Self::Import {
                     to: _left_to,
-                    to_span: _left_to_span,
+                    to_location: _left_to_location,
                     id: _left_id,
                 },
                 _right,
@@ -4316,9 +4273,13 @@ impl<B: BindingAddress> StateBlock<ParserPlaceholder, B> {
         self,
     ) -> Result<StateBlock<NoPlaceholder, B>, crate::resource::LeftoverPlaceholder> {
         Ok(match self {
-            Self::Import { to, to_span, id } => StateBlock::Import {
+            Self::Import {
                 to,
-                to_span,
+                to_location,
+                id,
+            } => StateBlock::Import {
+                to,
+                to_location,
                 id: id.into_expanded()?,
             },
             Self::Removed { from } => StateBlock::Removed { from },
@@ -8251,9 +8212,13 @@ where
             state_blocks: state_blocks
                 .into_iter()
                 .map(|block| match block {
-                    StateBlock::Import { to, to_span, id } => StateBlock::Import {
+                    StateBlock::Import {
                         to,
-                        to_span,
+                        to_location,
+                        id,
+                    } => StateBlock::Import {
+                        to,
+                        to_location,
                         id: id.resolve_bindings(resolve),
                     },
                     StateBlock::Removed { from } => StateBlock::Removed { from },
@@ -8481,7 +8446,7 @@ where
             match block {
                 StateBlock::Import {
                     to: _to,
-                    to_span: _to_span,
+                    to_location: _to_location,
                     id,
                 } => id.map_absolute_bindings(map),
                 StateBlock::Removed { from: _from } => {}
@@ -9596,7 +9561,7 @@ where
         match state_block {
             StateBlock::Import {
                 to,
-                to_span: _to_span,
+                to_location: _to_location,
                 id,
             } => id.collect_leftover_placeholders(
                 LeftoverPlaceholderContext::StateImport {

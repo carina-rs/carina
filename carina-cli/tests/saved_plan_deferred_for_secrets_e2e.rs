@@ -351,6 +351,7 @@ fn saved_plan_verification_does_not_repeat_unapplied_move_warning() {
   from = mock.test.resource 'missing_source'
   to   = mock.test.resource 'missing_target'
 }
+let missing_target = mock.test.resource { name = 'missing-target' }
 "#,
     );
 

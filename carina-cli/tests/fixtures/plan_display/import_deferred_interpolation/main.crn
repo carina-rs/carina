@@ -11,6 +11,11 @@ let management_route53 = upstream_state {
 }
 
 import {
-  to = aws.route53.RecordSet "r.delegation_ns"
+  to = aws.route53.RecordSet "delegation_ns"
   id = "${management_route53.apex_zone_id}|registry-dev.carina-rs.dev|NS"
+}
+
+let delegation_ns = aws.route53.RecordSet {
+  hosted_zone_id = 'Z123'
+  name = 'registry-dev.carina-rs.dev'
 }

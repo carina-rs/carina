@@ -445,10 +445,12 @@ let main_vpc = awscc.ec2.Vpc {
 }
 ```
 
-- `to` is the resource type plus the `let` binding name of the resource that adopts the existing one. An address that matches no declared resource does not attach to it: an anonymous resource would be planned as a separate create.
+- `to` is the resource type plus the `let` binding name of the resource that adopts the existing one. The address must be declared: `carina validate` reports an `import` whose `to` matches no declared resource. For an anonymous resource, use the address shown by `carina plan`.
 - `id` is the cloud provider's identifier for the existing resource
 
 Run `carina plan` to verify the import matches the resource definition, then `carina apply` to record it in state.
+
+A resource address can be the `to` of at most one block, counting `import` and `moved` blocks together across all files of the directory. `carina validate` reports a second one, even when two `import` blocks have the same `id`. Delete one of the two blocks.
 
 ## Moving resources in state
 
@@ -470,6 +472,16 @@ let main_vpc = awscc.ec2.Vpc {
 ```
 
 Here the resource was previously bound as `let vpc` and is now bound as `let main_vpc`. `from` and `to` must use the same provider and resource type; changing either is not a move (use `removed` plus `import` instead). After the move is applied, you can remove the `moved` block from your code.
+
+The `to` address must be declared, even after the move has been applied. `carina validate`, `plan` and `apply` stop when no resource declares it, and the editor shows the same error. A `moved` block that worked before can start to fail in these ways:
+
+- You deleted the declaration of the `to` resource. Delete the `moved` block too.
+- `to` is the address of an anonymous resource, and an edit to the resource changed that address.
+- `to` is a loop child, and its element is no longer in the list.
+- `to` is declared under an `if` whose condition is now false.
+- `to` is inside a module that another module calls without `let`, and an argument of that inner call changed.
+
+If the move has already been applied in every environment, delete the block. In an environment where it has not been applied, deleting the block leaves the old state row without a declaration, so the next plan destroys that object. To stop managing the object without destroying it, use a [`removed` block](#removing-resources-from-state) for the old address. `carina destroy` and `carina state refresh` do not make this check.
 
 When `carina plan` or `carina apply` sees a destroy and create whose configured
 create-only values match, it warns about a possible move. A unique match
@@ -508,6 +520,20 @@ To move an existing resource into an unbound loop, use the anonymous address
 shown by `carina plan` as the `to` address. To give loop elements explicit
 names instead, bind the loop with `let` and target the expanded bound address,
 as in the example above.
+
+If the list is not known until apply, a bound loop accepts a child address such
+as `'vpcs[0]'`, and apply fails if the loop does not produce that child. The
+children of an unbound loop over such a list have no address before apply, so
+`carina plan` rejects a block that would move or import one of them. Bind the
+loop with `let`, or add the block once the list is known.
+
+Resources inside a module that the root configuration calls without `let` have
+an address that starts with the module name and a hash of the call's arguments.
+Editing an argument changes
+the hash, and Carina then looks for the old hash in state. `carina validate`
+does not read state, so it accepts an address that differs from a declared one
+only in that hash. `carina plan` checks it, and if the address is not the
+current one, the error names the address to use.
 
 ### Migrating index-addressed list loops
 

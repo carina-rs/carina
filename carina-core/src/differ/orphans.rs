@@ -80,22 +80,6 @@ impl Orphans {
         Some(removed)
     }
 
-    pub fn rekey(
-        &mut self,
-        authority: &MoveAuthority<'_>,
-    ) -> Result<bool, CurrentMoveRoutingMismatch> {
-        let Some(orphan) = self.by_id.get_mut(authority.from()) else {
-            return Ok(false);
-        };
-        orphan.current.rebind_for_move(authority)?;
-        let id = ResolvedResourceId::new(orphan.current.id().clone());
-        let Some(orphan) = self.remove(authority.from()) else {
-            return Ok(false);
-        };
-        self.insert(id, orphan);
-        Ok(true)
-    }
-
     pub fn take_rebound(
         &mut self,
         authority: &MoveAuthority<'_>,

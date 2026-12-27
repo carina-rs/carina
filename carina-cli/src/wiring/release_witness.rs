@@ -367,6 +367,7 @@ async fn with_final_inputs<'a, M: PostExpansionPreparationMode, E, O>(
                     &parsed.state_blocks,
                     state_file,
                     resolved_views.resources(),
+                    parsed.deferred_for_expressions(),
                 );
                 let final_inputs =
                     carina_core::validation::admission::final_input::FinalPlanInputs::admit(
@@ -493,6 +494,13 @@ pub(super) async fn prepare_post_expansion_plan<M: PostExpansionMode, E>(
             ..
         } = environment;
         let parsed = expanded_resources.parsed();
+        let admitted_state_blocks = admit_state_block_effects(
+            &parsed.state_blocks,
+            resolved_views.resources(),
+            parsed.deferred_for_expressions(),
+            &addressed.moved_pairs,
+            state_file,
+        )?;
         let (final_inputs, name_override_cleanup) =
             carina_core::name_override::NameOverrideAdmitted::admit(
                 final_inputs,
@@ -537,9 +545,8 @@ pub(super) async fn prepare_post_expansion_plan<M: PostExpansionMode, E>(
                 // remains the explicit recovery that can suppress those diagnostics.
                 state_block_result = add_state_block_effects(
                     plan,
-                    &parsed.state_blocks,
+                    &admitted_state_blocks,
                     state_file,
-                    &addressed.moved_pairs,
                     resolved_views.resources(),
                     StateBlockEvaluationContext {
                         removed: &resolved_state_block_targets.removed_from,

@@ -6,7 +6,7 @@ provider awscc {
 
 # Import an existing VPC into management
 import {
-  to = awscc.ec2.Vpc 'imported-vpc'
+  to = awscc.ec2.Vpc 'imported_vpc'
   id = 'vpc-0abc123def456'
 }
 
@@ -18,5 +18,13 @@ removed {
 # Rename a security group binding
 moved {
   from = awscc.ec2.SecurityGroup 'old-sg'
-  to = awscc.ec2.SecurityGroup 'renamed-sg'
+  to = awscc.ec2.SecurityGroup 'renamed_sg'
+}
+
+let imported_vpc = awscc.ec2.Vpc {
+  cidr_block = '10.1.0.0/16'
+}
+
+let renamed_sg = awscc.ec2.SecurityGroup {
+  group_name = 'fixture-sg'
 }
