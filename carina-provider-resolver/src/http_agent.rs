@@ -377,6 +377,7 @@ fn render_transport_error(host: &str, error: &(dyn Error + 'static)) -> String {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use carina_core::test_utils::loopback::LoopbackListener;
     use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::sync::mpsc::{self, Sender};
@@ -411,25 +412,14 @@ pub(crate) mod tests {
         }
 
         fn spawn(response: Response, redirect: Option<String>) -> Self {
-            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let listener = LoopbackListener::bind().unwrap();
             let address = listener.local_addr().unwrap();
-            listener.set_nonblocking(true).unwrap();
             let (stop, stopped) = mpsc::channel();
             let thread = thread::spawn(move || {
-                let deadline = Instant::now() + Duration::from_secs(5);
-                let mut stream = loop {
-                    match listener.accept() {
-                        Ok((stream, _)) => break stream,
-                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                            // wall-clock-ok: bound the real loopback listener if the client never connects.
-                            if Instant::now() >= deadline
-                                || stopped.recv_timeout(Duration::from_millis(5)).is_ok()
-                            {
-                                return;
-                            }
-                        }
-                        Err(error) => panic!("loopback accept failed: {error}"),
-                    }
+                let mut stream = match listener.accept_within(Duration::from_secs(5)) {
+                    Ok(stream) => stream,
+                    Err(error) if error.kind() == io::ErrorKind::TimedOut => return,
+                    Err(error) => panic!("loopback accept failed: {error}"),
                 };
                 stream.set_read_timeout(Some(CONNECT)).unwrap();
                 stream.set_write_timeout(Some(CONNECT)).unwrap();
@@ -439,7 +429,8 @@ pub(crate) mod tests {
                     let mut byte = [0];
                     match stream.read(&mut byte) {
                         Ok(1) => request.push(byte[0]),
-                        _ => return,
+                        Ok(_) => return,
+                        Err(error) => panic!("loopback request read failed: {error}"),
                     }
                 }
                 if let Some(location) = redirect {
@@ -538,6 +529,41 @@ pub(crate) mod tests {
         let started = Instant::now();
         let error = download(&agent(), &server.url).unwrap_err();
         assert_idle_error(&error, started.elapsed());
+    }
+
+    #[test]
+    fn server_waits_for_a_request_sent_after_connect() {
+        let server = Server::start(Response::NoBody);
+        let url = url::Url::parse(&server.url).unwrap();
+        let mut stream =
+            std::net::TcpStream::connect((url.host_str().unwrap(), url.port().unwrap())).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_millis(300)))
+            .unwrap();
+        let mut byte = [0];
+        // wall-clock-ok: verify a real idle socket stays open before sending a request.
+        let result = stream.read(&mut byte);
+        assert!(
+            matches!(
+                &result,
+                Err(error) if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                )
+            ),
+            "server should wait for a request after connect, got {result:?}"
+        );
+
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        stream
+            .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .unwrap();
+        let mut response = [0; b"HTTP/1.1 200 OK\r\n".len()];
+        // wall-clock-ok: bound the response read from the real loopback server.
+        stream.read_exact(&mut response).unwrap();
+        assert!(response.starts_with(b"HTTP/1.1 200 OK"));
     }
 
     #[test]

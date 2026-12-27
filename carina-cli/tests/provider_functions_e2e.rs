@@ -3,10 +3,11 @@
 #[path = "support/provider_functions.rs"]
 mod fixtures;
 
+use carina_core::test_utils::loopback::LoopbackListener;
 use std::io::ErrorKind;
-use std::net::TcpListener;
 use std::path::Path;
 use std::process::Output;
+use std::time::Duration;
 
 #[path = "support/provider_function_command.rs"]
 mod runtime;
@@ -212,8 +213,7 @@ mod provider_functions {
     fn old_decrypt_without_credentials_makes_no_network_call() {
         // All service endpoints are loopback. A request would fail this test
         // without contacting AWS, including during the pre-implementation run.
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.set_nonblocking(true).unwrap();
+        let listener = LoopbackListener::bind().unwrap();
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
         let fixture = Fixture::resource(Availability::Installed, "comment = decrypt('AQID')")
             .reject(OLD_DECRYPT_MESSAGE);
@@ -225,8 +225,8 @@ mod provider_functions {
             .output()
             .unwrap();
         assert_eq!(
-            listener.accept().unwrap_err().kind(),
-            ErrorKind::WouldBlock,
+            listener.accept_within(Duration::ZERO).unwrap_err().kind(),
+            ErrorKind::TimedOut,
             "old spelling must be rejected before opening any service connection"
         );
         assert!(!OLD_DECRYPT_MESSAGE.contains("aws"));
