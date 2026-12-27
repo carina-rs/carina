@@ -39,13 +39,21 @@ function allowed_script(script) {
         script == "scripts/rust-cache-key.sh") return 1
     return 0
 }
-function allowed_cargo(line) {
+function allowed_cargo(line,    revision) {
     # These commands produce distributable binaries, rather than run checks.
     if (source == ".github/workflows/ci.yml" && job == "binary-build" &&
         line ~ /^[[:space:]]*cargo build --release --bin carina[[:space:]]*$/) return 1
     # The release workflow installs its cross builder and builds artifacts.
-    if (source == ".github/workflows/release-build.yml" && job == "build" &&
-        line ~ /^[[:space:]]*cargo (install cross --git https:\/\/github.com\/cross-rs\/cross|build --release --target .+ --bin carina --bin carina-lsp)[[:space:]]*$/) return 1
+    if (source == ".github/workflows/release-build.yml" && job == "build") {
+        if (line ~ /^[[:space:]]*cargo build --release --target .+ --bin carina --bin carina-lsp[[:space:]]*$/) return 1
+        if (line ~ /^[[:space:]]*cargo install cross --git https:\/\/github.com\/cross-rs\/cross --rev [0-9a-f]+ --locked[[:space:]]*$/) {
+            revision = line
+            sub(/^.* --rev /, "", revision)
+            sub(/ --locked[[:space:]]*$/, "", revision)
+            # Avoid interval expressions for BSD awk and older mawk.
+            if (length(revision) == 40) return 1
+        }
+    }
     return 0
 }
 function violation(i, line) {
@@ -198,6 +206,58 @@ END {
 ' "$workflow"
 done
 
+python3 - "$repo_root" <<'PY'
+from pathlib import Path
+import re
+import sys
+import tomllib
+
+root = Path(sys.argv[1])
+workflow = root / ".github/workflows/release-build.yml"
+if not workflow.is_file():
+    sys.exit(0)
+source = re.sub(r"(?m)^[ \t]*#.*$", "", workflow.read_text())
+
+
+def fail(message):
+    sys.exit(f"ERROR: Cross.toml: {message}")
+
+
+override = re.search(r"\b(CROSS_(?:[A-Za-z0-9_]*_)?IMAGE)[\"']?[ \t]*[:=]", source)
+if override:
+    fail(f"release-build.yml must not override the pinned image via {override[1]}")
+
+# Matrix include rows are block mappings; no YAML dependency is needed.
+targets = []
+for row in re.split(r"(?m)^[ \t]*-[ \t]+", source):
+    fields = {
+        key: value.strip().strip("\"'")
+        for key, value in re.findall(r"(?m)^[ \t]*(target|use_cross):[ \t]*([^\n#]+)", row)
+    }
+    if fields.get("use_cross") == "true":
+        target = fields.get("target", "")
+        if not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)+", target):
+            fail("cannot derive a use_cross target from release-build.yml")
+        targets.append(target)
+if not targets:
+    if re.search(r"\bcargo[ \t]+install[ \t]+cross\b", source):
+        fail("no use_cross targets found in release-build.yml while cross is installed")
+    sys.exit(0)
+
+try:
+    with (root / "Cross.toml").open("rb") as config_file:
+        config = tomllib.load(config_file)
+except (OSError, tomllib.TOMLDecodeError) as error:
+    fail(str(error))
+
+tables = config.get("target", {})
+for target in targets:
+    table = tables.get(target) if isinstance(tables, dict) else None
+    image = table.get("image") if isinstance(table, dict) else None
+    if not isinstance(image, str) or not re.fullmatch(r"@sha256:[0-9a-f]{64}", image):
+        fail(f"[target.{target}] must set image = \"@sha256:<64 lowercase hex>\"")
+PY
+
 fixture=$(mktemp -d)
 trap 'rm -rf "$fixture"' EXIT
 mkdir -p "$fixture/scripts" "$fixture/bin"
@@ -242,6 +302,7 @@ echo 'OK: workflow/action checks route through verify.sh, CI covers every kind, 
 if [[ $# -eq 0 ]]; then
     python3 - "$repo_root" <<'PY'
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -258,6 +319,7 @@ class VerifyGuardTests(unittest.TestCase):
         self.root = Path(temporary.name)
         for directory in ("scripts", ".github"):
             shutil.copytree(REPO / directory, self.root / directory)
+        shutil.copyfile(REPO / "Cross.toml", self.root / "Cross.toml")
         self.ci = self.root / ".github/workflows/ci.yml"
         self.original_ci = self.ci.read_text()
 
@@ -315,6 +377,65 @@ class VerifyGuardTests(unittest.TestCase):
             "    steps:\n"
             "      - run: cargo build --release --target x --bin carina --bin carina-lsp\n", 1))
         self.guard("(attest) bypasses verify.sh")
+
+    def test_release_cross_install_must_be_pinned_and_locked(self):
+        release_build = self.root / ".github/workflows/release-build.yml"
+        original = release_build.read_text()
+        prefix = "cargo install cross --git https://github.com/cross-rs/cross"
+        match = re.search(re.escape(prefix) + r" --rev ([0-9a-f]{40}) --locked", original)
+        self.assertIsNotNone(match)
+        install, revision = match[0], match[1]
+        self.assertIn(install, original)
+        for arguments in (
+            "",
+            " --locked",
+            f" --rev {revision}",
+            f" --rev {revision[:8]} --locked",
+            f" --rev {revision}0 --locked",
+            " --rev main --locked",
+            " --branch main --locked",
+            " --tag v0.2.5 --locked",
+            f" --rev {revision.upper()} --locked",
+        ):
+            with self.subTest(arguments=arguments):
+                release_build.write_text(original.replace(install, prefix + arguments, 1))
+                self.guard("bypasses verify.sh")
+
+    def test_release_cross_image_must_be_pinned_by_digest(self):
+        cross = self.root / "Cross.toml"
+        original = cross.read_text()
+        match = re.search(r'^image = "(@sha256:[0-9a-f]{64})"$', original, re.MULTILINE)
+        self.assertIsNotNone(match)
+        image_line, digest = match[0], match[1]
+        target = "[target.aarch64-unknown-linux-gnu]"
+        self.assertIn(image_line + "\n", original)
+        self.assertIn(target, original)
+        for name, contents in (
+            ("missing file", None),
+            ("missing image", original.replace(image_line + "\n", "", 1)),
+            ("moving tag", original.replace(image_line, 'image = ":main"', 1)),
+            ("named tag", original.replace(
+                image_line, 'image = "ghcr.io/cross-rs/aarch64-unknown-linux-gnu:main"', 1)),
+            ("short digest", original.replace(image_line, f'image = "{digest[:16]}"', 1)),
+            ("commented image", original.replace(image_line, "# " + image_line, 1)),
+            ("different target", original.replace(target, "[target.x86_64-unknown-linux-gnu]", 1)),
+        ):
+            with self.subTest(name=name):
+                if contents is None:
+                    cross.unlink()
+                else:
+                    cross.write_text(contents)
+                self.guard("Cross.toml")
+        cross.write_text(original)
+        release_build = self.root / ".github/workflows/release-build.yml"
+        original_release_build = release_build.read_text()
+        env = "  CARGO_TERM_COLOR: always\n"
+        self.assertIn(env, original_release_build)
+        for name in ("CROSS_TARGET_AARCH64_UNKNOWN_LINUX_GNU_IMAGE", "CROSS_OTHER_IMAGE"):
+            with self.subTest(env=name):
+                release_build.write_text(original_release_build.replace(
+                    env, env + f"  {name}: ghcr.io/cross-rs/aarch64-unknown-linux-gnu:main\n", 1))
+                self.guard("Cross.toml")
 
     def test_continue_on_error_is_rejected_at_job_and_step_scope(self):
         for value in ("true", "false", "${{ always() }}"):

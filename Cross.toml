@@ -1,0 +1,8 @@
+# Resolves to ghcr.io/cross-rs/<target>@sha256:...; supplies the linker and C
+# library for the linux-aarch64 release archive. This digest and the cross
+# revision in release-build.yml are a pair taken from the same release build
+# log; update them together as a pair in a PR.
+# If the release build cannot pull a digest removed upstream, replace it with
+# the current :main digest in a PR and build the aarch64 archive before tagging.
+[target.aarch64-unknown-linux-gnu]
+image = "@sha256:a26134f59fbbe1e5ca5bbb855ab97eb8365de3d4c8a08efb2d6f6b475a79fd6a"
