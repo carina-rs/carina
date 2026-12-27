@@ -42,8 +42,8 @@ use crate::user_trust::user_trust_record_exists;
 use crate::user_trust::{CacheReusePermit, UserTrustRecordError, load_user_verified_identity};
 use crate::verified_artifact::{
     DownloadedArtifact, GithubReleaseArtifactPin, LoadedArtifactIdentity, LockArtifactSelection,
-    ProviderArtifactBytes, VerifiedArtifact, VerifiedArtifactError, VerifiedLoad,
-    lock_artifact_selection, lookup_github_release_artifact_pin, publish_download,
+    ProviderArtifactBytes, PublishedVersionIntent, VerifiedArtifact, VerifiedArtifactError,
+    VerifiedLoad, lock_artifact_selection, lookup_github_release_artifact_pin, publish_download,
     record_verified_registry_origin_download,
 };
 #[cfg(test)]
@@ -2491,7 +2491,7 @@ impl fmt::Display for LockFileError {
                 if *found == 5 {
                     write!(
                         f,
-                        "Carina v0.21.0 is the last release that reads format 5. Run `{init}` with Carina v0.21.0 to rewrite it as format 6, then upgrade. If the project declares no provider to install, v0.21.0 leaves the file unchanged; delete the lock file instead, and `{init}` writes a new one once the project declares a provider to install."
+                        "Carina v0.21.0 is the last release that reads format 5. Run `{init}` with Carina v0.21.0 to rewrite it as format 6, then upgrade. If the project declares no provider to install, v0.21.0 leaves the file unchanged. In that case, if the file contains nothing but its `version` line, delete it; `{init}` writes a new one once the project declares a provider to install. Otherwise keep its records: declare one provider temporarily, run `{init}` with Carina v0.21.0, then remove the declaration. The temporary provider's entry stays in the lock file."
                     )
                 } else {
                     write!(
@@ -4708,6 +4708,7 @@ enum RegistryRefusal {
         version: String,
         locked: String,
         resolved: String,
+        intent: PublishedVersionIntent,
         target: ProviderRefusalTarget,
     },
     HostnamePinMismatch {
@@ -4860,6 +4861,7 @@ impl RegistryRefusal {
                 locked,
                 resolved,
                 target,
+                ..
             } => write!(
                 formatter,
                 "registry shasum pin mismatch for {}@{version}: lock has {locked}, registry returned {resolved}",
@@ -4898,6 +4900,14 @@ impl fmt::Display for RegistryRefusal {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.fmt_reason(formatter)?;
         formatter.write_str(". ")?;
+        if let Self::ShasumPinMismatch { intent, target, .. } = self {
+            // Selecting another published version leaves this pin intact;
+            // none of the protocol's recovery operations clears the refusal.
+            return formatter.write_str(
+                &intent
+                    .replacement_remedy(ProjectCommand::new("init --upgrade", &target.project_dir)),
+            );
+        }
         match self.recovery() {
             Some(remediation) => remediation.fmt(formatter),
             None => formatter.write_str("No sanctioned recovery operation clears this refusal."),
@@ -6450,7 +6460,18 @@ fn hash_and_check(
     let file = wasm_path
         .open_read()
         .map_err(|error| format!("Failed to hash WASM binary: {error}"))?;
-    hash_and_check_reader(file, permit.sha256(), context, project_dir)
+    hash_and_check_reader(
+        file,
+        permit.sha256(),
+        context,
+        project_dir,
+        RegistryHashCheck::Cached,
+    )
+}
+
+enum RegistryHashCheck {
+    Cached,
+    Staged(PublishedVersionIntent),
 }
 
 fn hash_and_check_reader(
@@ -6458,14 +6479,25 @@ fn hash_and_check_reader(
     expected_shasum: &str,
     context: &str,
     project_dir: &ResolvedPath,
+    check: RegistryHashCheck,
 ) -> Result<Sha256, String> {
     let artifact_digest = sha256_reader_digest(file)
         .map_err(|error| format!("Failed to hash WASM binary: {error}"))?;
     let actual_hash = sha256_digest_hex(&artifact_digest);
     if actual_hash != expected_shasum {
+        let init = ProjectCommand::for_display_path("init", project_dir.display());
+        let remedy = match check {
+            RegistryHashCheck::Cached => format!("Re-run `{init}` to re-download."),
+            RegistryHashCheck::Staged(intent) => format!(
+                "The downloaded file was not installed. Re-run `{init}` in case the transfer was damaged. If it happens again, the artifact at the origin was replaced. {}",
+                intent.replacement_remedy(ProjectCommand::for_display_path(
+                    "init --upgrade",
+                    project_dir.display(),
+                )),
+            ),
+        };
         return Err(format!(
-            "SHA256 mismatch for {context}. Expected registry shasum {expected_shasum}, got {actual_hash}. Re-run `{}` to re-download.",
-            ProjectCommand::for_display_path("init", project_dir.display())
+            "SHA256 mismatch for {context}. Expected registry shasum {expected_shasum}, got {actual_hash}. {remedy}"
         ));
     }
     Ok(artifact_digest)
@@ -6560,6 +6592,7 @@ struct RegistryArtifactRequest<'lock, 'request> {
     download_url: &'request RegistryResourceUrl,
     expected_shasum: &'request str,
     context: &'request str,
+    intent: PublishedVersionIntent,
 }
 
 fn obtain_registry_artifact<'lock, H: RegistryHttp>(
@@ -6574,6 +6607,7 @@ fn obtain_registry_artifact<'lock, H: RegistryHttp>(
         download_url,
         expected_shasum,
         context,
+        intent,
     } = request;
     let project_dir = install_lock.project_dir();
     let path = cache_path_wasm(project_dir, source, version);
@@ -6621,6 +6655,7 @@ fn obtain_registry_artifact<'lock, H: RegistryHttp>(
             expected_shasum,
             context,
             project_dir,
+            RegistryHashCheck::Staged(intent),
         )
         .map_err(RegistryArtifactError::Invalid)?;
         (
@@ -6681,15 +6716,26 @@ struct VerifiedRegistryLockPin {
     expected_signer: Option<SignerPinState>,
 }
 
+struct ResolvedPublishedArtifact<'a> {
+    source_key: &'a RemoteSourceKey,
+    version: &'a str,
+    shasum: &'a str,
+    intent: PublishedVersionIntent,
+}
+
 fn verify_registry_lock_pin(
     lock_file: &mut PersistentLockFile<'_, '_>,
-    source_key: &RemoteSourceKey,
-    version: &str,
-    expected_shasum: &str,
+    artifact: ResolvedPublishedArtifact<'_>,
     registry: &ResolvedRegistry,
     signature: Option<&RegistrySignature>,
     transparency_log_present: bool,
 ) -> Result<VerifiedRegistryLockPin, String> {
+    let ResolvedPublishedArtifact {
+        source_key,
+        version,
+        shasum: expected_shasum,
+        intent,
+    } = artifact;
     let project_dir = lock_file.install_lock().project_dir().clone();
     let current_lock = lock_file.lock_file();
     let entry = current_lock.find_by_source_key(source_key);
@@ -6727,6 +6773,7 @@ fn verify_registry_lock_pin(
             version: version.to_string(),
             locked: entry.sha256.clone(),
             resolved: expected_shasum.to_string(),
+            intent,
             target: ProviderRefusalTarget::new(source_key.as_str(), project_dir.source_label()),
         }
         .to_string());
@@ -6986,6 +7033,15 @@ enum RegistryDownloadIntent<'a> {
     },
 }
 
+impl RegistryDownloadIntent<'_> {
+    fn published_version_intent(&self) -> PublishedVersionIntent {
+        match self {
+            Self::Version => PublishedVersionIntent::Version,
+            Self::Revision { .. } => PublishedVersionIntent::Revision,
+        }
+    }
+}
+
 struct PendingRegistryDownload<'a> {
     source: &'a RegistrySource,
     source_key: &'a RemoteSourceKey,
@@ -7024,9 +7080,12 @@ fn accept_registry_download_with_http<H: RegistryHttp>(
         expected_signer,
     } = verify_registry_lock_pin(
         persistent_lock,
-        source_key,
-        version_string,
-        &download.shasum,
+        ResolvedPublishedArtifact {
+            source_key,
+            version: version_string,
+            shasum: &download.shasum,
+            intent: intent.published_version_intent(),
+        },
         &registry,
         download.signature.as_ref(),
         transparency_log_present,
@@ -7048,6 +7107,7 @@ fn accept_registry_download_with_http<H: RegistryHttp>(
             download_url: &download_url,
             expected_shasum: &download.shasum,
             context: &provider_context,
+            intent: intent.published_version_intent(),
         },
         http,
     )
@@ -13114,7 +13174,7 @@ sha256 = "abc"
             ));
             assert_eq!(
                 error.to_string(),
-                "Lock file project/carina-providers.lock uses format version 5, but this Carina reads only version 6. Carina v0.21.0 is the last release that reads format 5. Run `carina init project` with Carina v0.21.0 to rewrite it as format 6, then upgrade. If the project declares no provider to install, v0.21.0 leaves the file unchanged; delete the lock file instead, and `carina init project` writes a new one once the project declares a provider to install."
+                "Lock file project/carina-providers.lock uses format version 5, but this Carina reads only version 6. Carina v0.21.0 is the last release that reads format 5. Run `carina init project` with Carina v0.21.0 to rewrite it as format 6, then upgrade. If the project declares no provider to install, v0.21.0 leaves the file unchanged. In that case, if the file contains nothing but its `version` line, delete it; `carina init project` writes a new one once the project declares a provider to install. Otherwise keep its records: declare one provider temporarily, run `carina init project` with Carina v0.21.0, then remove the declaration. The temporary provider's entry stays in the lock file."
             );
         }
     }
@@ -13789,9 +13849,12 @@ discovery_pin_present = true
             let mut persistent = PersistentLockFile::new(&mut lock);
             verify_registry_lock_pin(
                 &mut persistent,
-                &source_key,
-                version,
-                shasum,
+                ResolvedPublishedArtifact {
+                    source_key: &source_key,
+                    version,
+                    shasum,
+                    intent: PublishedVersionIntent::Version,
+                },
                 &resolved,
                 None,
                 true,
@@ -13866,9 +13929,12 @@ discovery_pin_present = true
         let mut persistent = PersistentLockFile::new(&mut lock);
         let error = match verify_registry_lock_pin(
             &mut persistent,
-            &source_key,
-            "0.5.0",
-            "pinned-shasum",
+            ResolvedPublishedArtifact {
+                source_key: &source_key,
+                version: "0.5.0",
+                shasum: "pinned-shasum",
+                intent: PublishedVersionIntent::Version,
+            },
             &resolved,
             None,
             false,
@@ -14111,9 +14177,10 @@ transparency_log_present = false
             } = error
             {
                 let init = ProjectCommand::new("init", project_dir);
-                let allowed_deletion = "if the project declares no provider to install, v0.21.0 leaves the file unchanged; delete the lock file instead";
+                let allowed_deletion =
+                    "if the file contains nothing but its `version` line, delete it";
                 let conditional = format!(
-                    "{allowed_deletion}, and `{init}` writes a new one once the project declares a provider to install."
+                    "in that case, {allowed_deletion}; `{init}` writes a new one once the project declares a provider to install."
                 )
                 .to_ascii_lowercase();
                 assert!(rendered.contains(&conditional), "{rendered}");
@@ -15051,9 +15118,12 @@ transparency_log_present = false
 
         let error = match verify_registry_lock_pin(
             &mut persistent,
-            &source_key,
-            "0.5.0",
-            "pinned-shasum",
+            ResolvedPublishedArtifact {
+                source_key: &source_key,
+                version: "0.5.0",
+                shasum: "pinned-shasum",
+                intent: PublishedVersionIntent::Version,
+            },
             &registry,
             None,
             true,
@@ -15872,6 +15942,7 @@ transparency_log_present = false
                 version: "0.5.0".into(),
                 locked: "locked-shasum".into(),
                 resolved: "resolved-shasum".into(),
+                intent: PublishedVersionIntent::Version,
                 target: provider_target.clone(),
             },
             RegistryRefusal::HostnamePinMismatch {
@@ -15948,6 +16019,20 @@ transparency_log_present = false
                         rendered.matches(&command).count(),
                         1,
                         "expected command {command:?} exactly once in {rendered:?}"
+                    );
+                }
+                None if matches!(refusal, RegistryRefusal::ShasumPinMismatch { .. }) => {
+                    assert!(
+                        rendered.contains("A published version must not change."),
+                        "{rendered}"
+                    );
+                    assert!(
+                        rendered.contains("carina init --upgrade infra/foo"),
+                        "{rendered}"
+                    );
+                    assert!(
+                        !rendered.contains("No sanctioned recovery operation"),
+                        "{rendered}"
                     );
                 }
                 None => {
@@ -16435,9 +16520,12 @@ transparency_log_present = true
         )
         .unwrap_err();
 
-        assert!(
-            error.contains("Re-run `carina init infra/foo` to re-download"),
-            "{error}"
+        let actual_sha256 = sha256_bytes(b"tampered");
+        assert_eq!(
+            error,
+            format!(
+                "SHA256 mismatch for cached registry provider 'aws'. Expected registry shasum {expected_sha256}, got {actual_sha256}. Re-run `carina init infra/foo` to re-download."
+            )
         );
     }
 
@@ -16797,6 +16885,238 @@ hosts = ["api.example.com"]
                 }
             }
         }
+    }
+
+    #[test]
+    fn registry_version_mismatch_upgrade_preserves_yanked_versions_and_signer_pin() {
+        let user_dirs = carina_core::TestUserDirs::new();
+        let project = tempfile::tempdir().unwrap();
+        let project_dir = carina_core::paths::ResolvedPath::new(project.path()).unwrap();
+        let lock_path = provider_lock_path(project.path());
+        let source = "carina-rs/aws";
+        let expected = sha256_bytes(b"pinned 0.4.0 bytes");
+        let actual = sha256_bytes(SIGNED_FIXTURE_ARTIFACT);
+        let yanked = YankedRegistryVersions::from_serialized(BTreeSet::from(["0.3.0".into()]));
+        let signer = signed_fixture_pin();
+        let mut lock = LockFile::default();
+        lock.upsert_registry(
+            LockEntry {
+                name: "awscc".into(),
+                kind: LockEntryKind::Version {
+                    source: registry_source(source),
+                    version: "0.4.0".into(),
+                    constraint: Some("0.4.0".into()),
+                },
+                sha256: expected.clone(),
+                registry: Some(RegistryLock {
+                    resolved_hostname: "registry.carina-rs.dev".into(),
+                    sequence: RegistrySequence::Present(7),
+                    sequence_anchor: RegistrySequenceAnchor::Established(7),
+                    valid_until_present: true,
+                    yanked_versions: yanked.clone(),
+                    signature: signer.clone(),
+                    transparency_log_present: false,
+                }),
+            },
+            registry_host_lock("https://registry.carina-rs.dev/v1/providers/"),
+        )
+        .unwrap();
+        lock.save(&lock_path).unwrap();
+        let before = fs::read(&lock_path).unwrap();
+        let http = signed_registry_http(SIGNED_FIXTURE_BUNDLE, 200)
+            .json(
+                REGISTRY_VERSIONS_URL,
+                r#"{"sequence":7,"valid_until":"2999-01-01T00:00:00Z","versions":[{"version":"0.0.0-main.1","protocols":["1"]},{"version":"0.4.0","protocols":["1"]},{"version":"0.3.0","protocols":["1"],"yanked":true}]}"#,
+            )
+            .json(
+                "https://registry.carina-rs.dev/v1/providers/carina-rs/aws/0.4.0/download",
+                &format!(
+                    r#"{{"protocols":["1"],"filename":"aws.wasm","download_url":"https://downloads.example.test/aws.wasm","shasum":"{actual}","shasum_authored_by":"registry"}}"#,
+                ),
+            );
+        let destination = cache_path_wasm(&project_dir, &source_key(source), "0.4.0");
+        let mut config = provider_config(source, None);
+        config.version = Some(VersionConstraint::parse("0.4.0").unwrap());
+        let error = resolve_all_with_http(
+            &user_dirs,
+            project.path(),
+            &loading_configs(&[config.clone()]),
+            LockMode::Normal,
+            &http,
+        )
+        .expect_err("a changed registry shasum must fail before downloading");
+        assert_eq!(
+            error,
+            format!(
+                "provider 'awscc': registry shasum pin mismatch for {source}@0.4.0: lock has {expected}, registry returned {actual}. A published version must not change. Do not use it; check with the provider's publisher. To move on, set `version` to another, newer release and run `carina init --upgrade {}`.",
+                project.path().display(),
+            )
+        );
+        assert!(!destination.exists());
+        assert!(!http.was_requested("https://downloads.example.test/aws.wasm"));
+        assert_eq!(fs::read(&lock_path).unwrap(), before);
+        let preserved = load_lock_file_for_test(&lock_path).unwrap().unwrap();
+        let entry = preserved.find_by_source(source).unwrap();
+        assert_eq!(entry.sha256, expected);
+        let registry = entry.registry.as_ref().unwrap();
+        assert_eq!(registry.yanked_versions, yanked);
+        assert_eq!(registry.signature, signer);
+
+        config.version = Some(VersionConstraint::parse(SIGNED_FIXTURE_VERSION).unwrap());
+        let resolved = resolve_all_with_http(
+            &user_dirs,
+            project.path(),
+            &loading_configs(&[config]),
+            LockMode::Upgrade,
+            &http,
+        )
+        .unwrap();
+
+        assert_eq!(
+            fs::read(resolved.get("awscc").unwrap().as_path()).unwrap(),
+            SIGNED_FIXTURE_ARTIFACT
+        );
+        let lock = load_lock_file_for_test(&lock_path).unwrap().unwrap();
+        let entry = lock.find_by_source(source).unwrap();
+        assert_eq!(
+            entry.kind.resolved_version().as_deref(),
+            Some(SIGNED_FIXTURE_VERSION)
+        );
+        assert_eq!(entry.sha256, actual);
+        let registry = entry.registry.as_ref().unwrap();
+        assert_eq!(registry.yanked_versions, yanked);
+        assert_eq!(registry.signature, signer);
+    }
+
+    #[test]
+    fn registry_staged_download_mismatch_preserves_pin_and_uses_requested_kind() {
+        let source = "carina-rs/aws";
+        let version = SIGNED_FIXTURE_VERSION;
+        for (revision, kind, remedy) in [
+            (
+                None,
+                LockEntryKind::Version {
+                    source: registry_source(source),
+                    version: version.into(),
+                    constraint: Some(version.into()),
+                },
+                "set `version` to another, newer release and run",
+            ),
+            (
+                Some("main"),
+                LockEntryKind::RegistryRevision {
+                    source: registry_source(source),
+                    revision: "main".into(),
+                    version: version.into(),
+                },
+                "run",
+            ),
+        ] {
+            let user_dirs = carina_core::TestUserDirs::new();
+            let project = tempfile::tempdir().unwrap();
+            let project_dir = ResolvedPath::new(project.path()).unwrap();
+            let lock_path = provider_lock_path(project.path());
+            let expected = sha256_bytes(SIGNED_FIXTURE_ARTIFACT);
+            let body = b"replaced origin bytes";
+            let actual = sha256_bytes(body);
+            let entry = LockEntry {
+                name: "awscc".into(),
+                kind,
+                sha256: expected.clone(),
+                registry: None,
+            };
+            let mut lock = LockFile::default();
+            lock.upsert(entry.clone());
+            lock.save(&lock_path).unwrap();
+            let http = signed_registry_http(SIGNED_FIXTURE_BUNDLE, 200)
+                .downloadable_bytes("https://downloads.example.test/aws.wasm", body);
+            let mut config = provider_config(source, revision);
+            if revision.is_none() {
+                config.version = Some(VersionConstraint::parse(version).unwrap());
+            }
+
+            let error = resolve_all_with_http(
+                &user_dirs,
+                project.path(),
+                &loading_configs(&[config]),
+                LockMode::Normal,
+                &http,
+            )
+            .expect_err("changed origin bytes must not be installed");
+
+            let suffix = if revision.is_some() {
+                " once the publisher has published a new build, or set `revision` to another branch."
+            } else {
+                "."
+            };
+            assert_eq!(
+                error,
+                format!(
+                    "SHA256 mismatch for registry provider 'awscc' ({source}@{version}). Expected registry shasum {expected}, got {actual}. The downloaded file was not installed. Re-run `carina init {}` in case the transfer was damaged. If it happens again, the artifact at the origin was replaced. A published version must not change. Do not use it; check with the provider's publisher. To move on, {remedy} `carina init --upgrade {}`{suffix}",
+                    project.path().display(),
+                    project.path().display(),
+                )
+            );
+            assert!(http.was_requested("https://downloads.example.test/aws.wasm"));
+            assert!(!http.was_requested(SIGNED_FIXTURE_BUNDLE_URL));
+            let destination = cache_path_wasm(&project_dir, &source_key(source), version);
+            assert!(!destination.exists());
+            assert_empty_artifact_directory(destination.parent().unwrap());
+            let lock = load_lock_file_for_test(&lock_path).unwrap().unwrap();
+            let preserved = lock.find_by_source(source).unwrap();
+            assert_eq!(preserved.sha256, expected);
+            assert_eq!(preserved.kind, entry.kind);
+        }
+    }
+
+    #[test]
+    fn registry_revision_shasum_pin_mismatch_uses_revision_remedy() {
+        let user_dirs = carina_core::TestUserDirs::new();
+        let project = tempfile::tempdir().unwrap();
+        let project_dir = ResolvedPath::new(project.path()).unwrap();
+        let lock_path = provider_lock_path(project.path());
+        let source = "carina-rs/aws";
+        let version = SIGNED_FIXTURE_VERSION;
+        let expected = sha256_bytes(b"pinned revision bytes");
+        let actual = sha256_bytes(SIGNED_FIXTURE_ARTIFACT);
+        let entry = LockEntry {
+            name: "awscc".into(),
+            kind: LockEntryKind::RegistryRevision {
+                source: registry_source(source),
+                revision: "main".into(),
+                version: version.into(),
+            },
+            sha256: expected.clone(),
+            registry: None,
+        };
+        let mut lock = LockFile::default();
+        lock.upsert(entry.clone());
+        lock.save(&lock_path).unwrap();
+        let http = signed_registry_http(SIGNED_FIXTURE_BUNDLE, 200);
+
+        let error = resolve_all_with_http(
+            &user_dirs,
+            project.path(),
+            &loading_configs(&[provider_config(source, Some("main"))]),
+            LockMode::Normal,
+            &http,
+        )
+        .expect_err("a registry revision must keep its published version's shasum pin");
+
+        assert_eq!(
+            error,
+            format!(
+                "provider 'awscc': registry shasum pin mismatch for {source}@{version}: lock has {expected}, registry returned {actual}. A published version must not change. Do not use it; check with the provider's publisher. To move on, run `carina init --upgrade {}` once the publisher has published a new build, or set `revision` to another branch.",
+                project.path().display(),
+            )
+        );
+        assert!(!http.was_requested("https://downloads.example.test/aws.wasm"));
+        assert!(!http.was_requested("/revisions/main/download"));
+        assert!(!cache_path_wasm(&project_dir, &source_key(source), version).exists());
+        let lock = load_lock_file_for_test(&lock_path).unwrap().unwrap();
+        let preserved = lock.find_by_source(source).unwrap();
+        assert_eq!(preserved.sha256, expected);
+        assert_eq!(preserved.kind, entry.kind);
     }
 
     #[test]
@@ -17231,6 +17551,7 @@ hosts = ["api.example.com"]
                 download_url: &download_url,
                 expected_shasum: &sha256_bytes(b"complete bytes"),
                 context: "test registry artifact",
+                intent: PublishedVersionIntent::Version,
             },
             &http,
         )
@@ -17268,6 +17589,7 @@ hosts = ["api.example.com"]
                 download_url: &download_url,
                 expected_shasum: &sha256_bytes(b"expected bytes"),
                 context: "test registry artifact",
+                intent: PublishedVersionIntent::Version,
             },
             &WrongHashRegistryHttp,
         )
@@ -23734,7 +24056,7 @@ transparency_log_present = false
         assert_eq!(
             error,
             format!(
-                "Downloaded provider 'awscc' ({source}@{version}) does not match the sha256 pinned in carina-providers.lock. Expected: {expected_sha256}, got: {actual_sha256}. The origin artifact changed after it was pinned; if the change is legitimate, remove the '{source}' entry from carina-providers.lock and re-run `carina init {}`.",
+                "Downloaded provider 'awscc' ({source}@{version}) does not match the sha256 pinned in carina-providers.lock. Expected: {expected_sha256}, got: {actual_sha256}. The origin artifact changed after it was pinned. A published version must not change. Do not use it; check with the provider's publisher. To move on, set `version` to another, newer release and run `carina init --upgrade {}`.",
                 project.path().display(),
             )
         );

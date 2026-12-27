@@ -27,13 +27,10 @@ use crate::user_trust::CacheReusePermit;
 use crate::verified_artifact::{
     ArtifactPin, DownloadedArtifact, GithubRevisionDownloadLocation, RevisionArtifactPin,
     VerifiedArtifact, VerifiedArtifactError, lookup_revision_artifact_pin,
-    record_verified_revision_origin_download,
+    record_verified_revision_origin_download, revision_entry_removal_consent_notice,
 };
 #[cfg(test)]
-use crate::verified_artifact::{
-    publish_revision_download, publish_unchanged_revision_download,
-    revision_artifact_replacement_remedy,
-};
+use crate::verified_artifact::{publish_revision_download, revision_artifact_replacement_remedy};
 
 /// GitHub Actions artifact metadata (subset used by the resolver).
 struct Artifact {
@@ -484,10 +481,14 @@ mod revision_artifact_selection {
         fn expired_artifact_remedy(self, project_dir: &ResolvedPath) -> String {
             let init = ProjectCommand::for_display_path("init", project_dir.display());
             match self {
-                Self::Pinned => format!(
-                    "If the rebuilt artifact differs from the pinned sha256, remove this provider's \
-                     entry from carina-providers.lock and run `{init}`."
-                ),
+                Self::Pinned => {
+                    let consent_notice =
+                        revision_entry_removal_consent_notice(project_dir.display());
+                    format!(
+                        "If the rebuilt artifact differs from the pinned sha256, remove this provider's \
+                         entry from carina-providers.lock and run `{init}`. {consent_notice}"
+                    )
+                }
                 Self::Unpinned => format!("Then run `{init}` again."),
             }
         }
@@ -1399,25 +1400,20 @@ mod verified_revision_artifact {
         }
     }
 
-    fn publish_selected_download(
+    pub(super) fn publish_download(
         user_dirs: &UserDirs,
         selected: &SelectedRevisionArtifact,
         install_lock: &ProviderInstallLock,
         destination: &WasmArtifactPath,
         pin: ArtifactPin<'_, RevisionArtifactPin>,
         name: &str,
-        unchanged_revision: bool,
     ) -> Result<PublishedRevisionArtifact, String> {
         let target = install_lock
             .project_artifact(destination)
             .map_err(|error| error.to_string())?;
         revision_artifact_cache::publish(&target, selected.artifact_id(), || {
             let staged = stage_selected_artifact(install_lock, destination, selected)?;
-            let downloaded = if unchanged_revision {
-                crate::verified_artifact::publish_unchanged_revision_download(staged, pin)
-            } else {
-                crate::verified_artifact::publish_revision_download(staged, pin)
-            }?;
+            let downloaded = crate::verified_artifact::publish_revision_download(staged, pin)?;
             let published = from_downloaded(selected, downloaded, name);
             published.artifact().record_origin_download(user_dirs)?;
             Ok(published)
@@ -1428,44 +1424,6 @@ mod verified_revision_artifact {
             }
             revision_artifact_cache::PublishError::Artifact(error) => error,
         })
-    }
-
-    pub(super) fn publish_download(
-        user_dirs: &UserDirs,
-        selected: &SelectedRevisionArtifact,
-        install_lock: &ProviderInstallLock,
-        destination: &WasmArtifactPath,
-        pin: ArtifactPin<'_, RevisionArtifactPin>,
-        name: &str,
-    ) -> Result<PublishedRevisionArtifact, String> {
-        publish_selected_download(
-            user_dirs,
-            selected,
-            install_lock,
-            destination,
-            pin,
-            name,
-            false,
-        )
-    }
-
-    pub(super) fn publish_unchanged_revision_download(
-        user_dirs: &UserDirs,
-        selected: &SelectedRevisionArtifact,
-        install_lock: &ProviderInstallLock,
-        destination: &WasmArtifactPath,
-        pin: ArtifactPin<'_, RevisionArtifactPin>,
-        name: &str,
-    ) -> Result<PublishedRevisionArtifact, String> {
-        publish_selected_download(
-            user_dirs,
-            selected,
-            install_lock,
-            destination,
-            pin,
-            name,
-            true,
-        )
     }
 }
 
@@ -1758,26 +1716,14 @@ where
         &mut artifact_head_sha,
         &mut download_artifact,
     )?;
-    let unchanged_revision = artifact_pin.lock_pin().is_some();
-    let published = if unchanged_revision {
-        verified_revision_artifact::publish_unchanged_revision_download(
-            user_dirs,
-            &selected,
-            install_lock,
-            &wasm_path,
-            artifact_pin,
-            name,
-        )
-    } else {
-        verified_revision_artifact::publish_download(
-            user_dirs,
-            &selected,
-            install_lock,
-            &wasm_path,
-            artifact_pin,
-            name,
-        )
-    }?;
+    let published = verified_revision_artifact::publish_download(
+        user_dirs,
+        &selected,
+        install_lock,
+        &wasm_path,
+        artifact_pin,
+        name,
+    )?;
     let verified = match published {
         PublishedRevisionArtifact::Pinned { artifact, pin } => {
             if mode != LockMode::Locked {
@@ -2165,7 +2111,15 @@ mod tests {
             .expect_err("fresh revision bytes must match an existing lock pin");
 
         assert!(error.contains("Downloaded provider 'aws'"), "{error}");
-        assert!(error.contains("The origin artifact changed after it was pinned"));
+        assert!(
+            error.contains("The artifact for an unchanged commit changed after it was pinned."),
+            "{error}"
+        );
+        let project_dir = carina_core::paths::ResolvedPath::new(project.path()).unwrap();
+        assert!(
+            error.ends_with(&revision_artifact_replacement_remedy(project_dir.display())),
+            "{error}"
+        );
         assert!(!destination.as_path().exists());
     }
 
@@ -3760,9 +3714,13 @@ mod tests {
         assert_eq!(
             error,
             format!(
-                "All artifacts in successful workflow runs for {}@{} have expired: first-build, second-build. Re-run CI for this commit or push a new commit (or point `revision` at one). If the rebuilt artifact differs from the pinned sha256, remove this provider's entry from carina-providers.lock and run `{}`.",
+                "All artifacts in successful workflow runs for {}@{} have expired: first-build, second-build. Re-run CI for this commit or push a new commit (or point `revision` at one). If the rebuilt artifact differs from the pinned sha256, remove this provider's entry from carina-providers.lock and run `{}`. Removing the entry also removes the consent to the provider's egress hosts and credential variables, so `{}` asks for it again.",
                 test_source(),
                 test_sha(),
+                ProjectCommand::for_display_path(
+                    "init",
+                    ResolvedPath::new(project_dir).unwrap().display()
+                ),
                 ProjectCommand::for_display_path(
                     "init",
                     ResolvedPath::new(project_dir).unwrap().display()
@@ -3802,6 +3760,7 @@ mod tests {
 
         assert!(error.contains("expired-build"), "{error}");
         assert!(!error.contains("pinned sha256"), "{error}");
+        assert!(!error.contains("Removing the entry"), "{error}");
         assert!(
             error.contains(&format!(
                 "carina init {}",
@@ -5159,7 +5118,7 @@ mod tests {
         .unwrap();
         let staged = stage_selected_artifact(&install_lock, &destination, &selected).unwrap();
         assert!(matches!(
-            publish_unchanged_revision_download(staged, pin).unwrap(),
+            publish_revision_download(staged, pin).unwrap(),
             DownloadedArtifact::Verified { .. }
         ));
     }
@@ -5210,7 +5169,7 @@ mod tests {
         .unwrap();
         let staged = stage_selected_artifact(&install_lock, &destination, &selected).unwrap();
 
-        let error = publish_unchanged_revision_download(staged, pin)
+        let error = publish_revision_download(staged, pin)
             .expect_err("an unchanged commit must retain its locked content hash");
 
         assert!(

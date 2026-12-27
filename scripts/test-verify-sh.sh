@@ -283,10 +283,15 @@ for script in "$repo_root"/scripts/*.sh; do
 printf '%s\n' "${BASH_SOURCE[0]##*/}" >> "$VERIFY_GUARD_TRACE"
 SH
 done
-for tool in cargo cargo-nextest cargo-hack python3; do
+for tool in cargo cargo-nextest cargo-hack; do
     printf '#!/bin/sh\nexit 0\n' > "$fixture/bin/$tool"
     chmod +x "$fixture/bin/$tool"
 done
+cat > "$fixture/bin/python3" <<'SH'
+#!/bin/sh
+printf '%s\n' "${1##*/}" >> "$VERIFY_GUARD_TRACE"
+SH
+chmod +x "$fixture/bin/python3"
 printf '#!/bin/sh\nprintf "wasm32-wasip2\\n"\n' > "$fixture/bin/rustup"
 chmod +x "$fixture/bin/rustup"
 touch "$fixture/trace"
@@ -297,7 +302,8 @@ if ! PATH="$fixture/bin:$PATH" VERIFY_GUARD_TRACE="$fixture/trace" \
     exit 1
 fi
 missing=0
-for script in "$repo_root"/scripts/check-*.sh "$repo_root"/scripts/test-*.sh; do
+for script in "$repo_root"/scripts/check-*.sh "$repo_root"/scripts/test-*.sh \
+    "$repo_root"/scripts/check-no-lock-deletion-advice.py; do
     [[ -e "$script" ]] || continue
     name=${script##*/}
     if ! grep -Fxq "$name" "$fixture/trace"; then

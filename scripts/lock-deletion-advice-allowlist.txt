@@ -1,0 +1,20 @@
+# Exact normalized sentences and counts; see the registry protocol's recovery rules.
+# Format-5 migration permits deletion only when no verification records exist.
+carina-provider-resolver/src/provider_resolver.rs	1	In that case, if the file contains nothing but its `version` line, delete it; `{init}` writes a new one once the project declares a provider to install.
+docs/protocol.md	1	If the project declares no provider to install, v0.21.0 leaves the file unchanged: a file with nothing but the `version` line may be deleted; otherwise keep its records by declaring one provider temporarily, running v0.21.0 init, then removing the declaration (the temporary provider's entry stays in the lock).
+site/src/content/reference/cli/init.md	1	- If it contains nothing but the `version` line, you can delete it.
+
+# GitHub revision entries have no registry verification records (protocol §2 exception).
+carina-provider-resolver/src/revision_resolver.rs	1	If the rebuilt artifact differs from the pinned sha256, remove this provider's entry from carina-providers.lock and run `{init}`.
+carina-provider-resolver/src/verified_artifact.rs	1	Push a new commit (or point `revision` at one) and run `{}`, or remove this provider's entry from carina-providers.lock and run `{}` to accept the current build.
+site/src/content/providers/writing/getting-started.md	1	Push a new commit, or point `revision` at one, and run `carina init --upgrade`; or accept the new build by removing the provider's entry from `carina-providers.lock` and running `carina init`.
+site/src/content/providers/writing/getting-started.md	1	Removing the entry also removes your consent to the provider's egress hosts and credential variables, so `carina init` asks for it again; without a terminal it fails unless you pass `--accept-egress` and `--accept-credentials`.
+
+# Forbids deleting verification records, or describes the temptation to do so.
+site/src/content/reference/cli/init.md	1	Do not delete the old entries, or the lock file, to tidy up.
+site/src/content/reference/cli/providers.md	1	It is tempting to fix these failures by deleting the provider's entry from `carina-providers.lock` and re-running `carina init`.
+site/src/content/reference/registry/protocol.md	1	A client error MUST NOT instruct deleting the provider's lock entry — nor any wholesale form of it: every entry for a host, or the lock file itself — whatever the rejection.
+site/src/content/reference/registry/protocol.md	1	The host-level rejection scales the temptation up along with the damage: a tripped discovery pin fails every provider resolved through the host at once, and the wholesale way out — delete every entry for the host, or the lock file itself — multiplies the same losses across all of them, which is why the prohibition above names the wholesale forms alongside the single entry.
+site/src/content/reference/registry/protocol.md	1	A lock file with nothing but its format `version` holds no state at all, so a client error MAY name deleting it.
+site/src/content/reference/registry/protocol.md	1	A pin that rejects a legitimately rotated identity is recovered through §2's identity re-pin operation, never by deleting the lock entry.
+site/src/content/reference/registry/static-registry.md	1	The protocol's recovery operations reset only the `sequence` ordering, the pinned signer and the discovery pin (protocol §2 "Operator recovery operations"), and deleting the lock entry is not a sanctioned way out.

@@ -980,6 +980,7 @@ pub(crate) struct ChecksumMismatch {
     expected_sha256: String,
     actual_sha256: String,
     project_dir: DisplayPath,
+    pin: LockedProviderPin,
 }
 
 #[derive(Debug)]
@@ -1054,22 +1055,23 @@ impl ChecksumMismatch {
     }
 
     fn download_message(self) -> String {
+        let upgrade = ProjectCommand::for_display_path("init --upgrade", &self.project_dir);
+        let remedy = match self.pin {
+            LockedProviderPin::Version { .. } | LockedProviderPin::GithubRelease { .. } => format!(
+                "The origin artifact changed after it was pinned. {}",
+                PublishedVersionIntent::Version.replacement_remedy(upgrade),
+            ),
+            LockedProviderPin::RegistryRevision { .. } => format!(
+                "The origin artifact changed after it was pinned. {}",
+                PublishedVersionIntent::Revision.replacement_remedy(upgrade),
+            ),
+            LockedProviderPin::Revision { .. } => format!(
+                "The artifact for an unchanged commit changed after it was pinned. {}",
+                revision_artifact_replacement_remedy(&self.project_dir),
+            ),
+        };
         format!(
-            "Downloaded provider '{}' ({}@{}) does not match the sha256 pinned in carina-providers.lock. Expected: {}, got: {}. The origin artifact changed after it was pinned; if the change is legitimate, remove the '{}' entry from carina-providers.lock and re-run `{}`.",
-            self.provider_name,
-            self.locked_source,
-            self.locked_identity,
-            self.expected_sha256,
-            self.actual_sha256,
-            self.locked_source,
-            ProjectCommand::for_display_path("init", &self.project_dir),
-        )
-    }
-
-    fn unchanged_revision_download_message(self) -> String {
-        let remedy = revision_artifact_replacement_remedy(&self.project_dir);
-        format!(
-            "Downloaded provider '{}' ({}@{}) does not match the sha256 pinned in carina-providers.lock. Expected: {}, got: {}. The artifact for an unchanged commit changed after it was pinned. {remedy}",
+            "Downloaded provider '{}' ({}@{}) does not match the sha256 pinned in carina-providers.lock. Expected: {}, got: {}. {remedy}",
             self.provider_name,
             self.locked_source,
             self.locked_identity,
@@ -1079,9 +1081,40 @@ impl ChecksumMismatch {
     }
 }
 
-pub(crate) fn revision_artifact_replacement_remedy(project_dir: &DisplayPath) -> String {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PublishedVersionIntent {
+    Version,
+    Revision,
+}
+
+impl PublishedVersionIntent {
+    pub(crate) fn replacement_remedy(self, upgrade: ProjectCommand<'_>) -> String {
+        let next = match self {
+            Self::Version => {
+                format!("set `version` to another, newer release and run `{upgrade}`.")
+            }
+            Self::Revision => format!(
+                "run `{upgrade}` once the publisher has published a new build, or set `revision` to another branch."
+            ),
+        };
+        format!(
+            "A published version must not change. Do not use it; check with the provider's publisher. To move on, {next}"
+        )
+    }
+}
+
+pub(crate) fn revision_entry_removal_consent_notice(project_dir: &DisplayPath) -> String {
     format!(
-        "Push a new commit (or point `revision` at one), or remove this provider's entry from carina-providers.lock and run `{}` to accept the current build.",
+        "Removing the entry also removes the consent to the provider's egress hosts and credential variables, so `{}` asks for it again.",
+        ProjectCommand::for_display_path("init", project_dir)
+    )
+}
+
+pub(crate) fn revision_artifact_replacement_remedy(project_dir: &DisplayPath) -> String {
+    let consent_notice = revision_entry_removal_consent_notice(project_dir);
+    format!(
+        "Push a new commit (or point `revision` at one) and run `{}`, or remove this provider's entry from carina-providers.lock and run `{}` to accept the current build. {consent_notice}",
+        ProjectCommand::for_display_path("init --upgrade", project_dir),
         ProjectCommand::for_display_path("init", project_dir)
     )
 }
@@ -1239,6 +1272,7 @@ impl VerifiedArtifact {
                     expected_sha256: lock_entry.sha256.clone(),
                     actual_sha256,
                     project_dir: project_dir.display().clone(),
+                    pin,
                 },
             )));
         }
@@ -1519,18 +1553,6 @@ pub(crate) fn publish_revision_download<R, P>(
     pin: ArtifactPin<'_, P, R>,
 ) -> Result<DownloadedArtifact<P>, String> {
     publish_download_verified(staged, pin).map_err(VerifiedArtifactError::into_download_message)
-}
-
-pub(crate) fn publish_unchanged_revision_download<R, P>(
-    staged: StagedArtifact<'_>,
-    pin: ArtifactPin<'_, P, R>,
-) -> Result<DownloadedArtifact<P>, String> {
-    publish_download_verified(staged, pin).map_err(|error| match error {
-        VerifiedArtifactError::ChecksumMismatch(mismatch) => {
-            mismatch.unchanged_revision_download_message()
-        }
-        VerifiedArtifactError::Other(message) => message,
-    })
 }
 
 pub(crate) fn lock_artifact_selection<'lock, R>(
@@ -1906,6 +1928,107 @@ mod tests {
     }
 
     #[test]
+    fn registry_fresh_download_mismatch_recovery_depends_on_pinned_kind() {
+        let source = "carina-rs/aws";
+        for (kind, version, remedy, suffix) in [
+            (
+                LockEntryKind::Version {
+                    source: test_registry_source(source),
+                    version: "0.5.0".into(),
+                    constraint: None,
+                },
+                "0.5.0",
+                "set `version` to another, newer release and run",
+                ".",
+            ),
+            (
+                LockEntryKind::RegistryRevision {
+                    source: test_registry_source(source),
+                    revision: "main".into(),
+                    version: "0.0.0-main.1".into(),
+                },
+                "0.0.0-main.1",
+                "run",
+                " once the publisher has published a new build, or set `revision` to another branch.",
+            ),
+        ] {
+            let project = tempfile::tempdir().unwrap();
+            let project_dir = ResolvedPath::new(project.path()).unwrap();
+            let install_lock = ProviderInstallLock::acquire(&project_dir).unwrap();
+            let expected = format!("{:x}", Sha256::digest(b"pinned bytes"));
+            let downloaded = b"changed origin bytes";
+            let actual = format!("{:x}", Sha256::digest(downloaded));
+            let entry: LockEntry = LockEntry {
+                name: "aws".into(),
+                kind,
+                sha256: expected.clone(),
+                registry: None,
+            };
+            let destination = cache_path_wasm(
+                &project_dir,
+                &test_registry_source(source).source_key(),
+                version,
+            );
+            let mut staged = StagedArtifact::for_project(&install_lock, &destination).unwrap();
+            staged.write_all(downloaded).unwrap();
+
+            let error = String::from(publish_cached(staged, &entry, "aws").unwrap_err());
+            assert_eq!(
+                error,
+                format!(
+                    "Downloaded provider 'aws' ({source}@{version}) does not match the sha256 pinned in carina-providers.lock. Expected: {expected}, got: {actual}. The origin artifact changed after it was pinned. A published version must not change. Do not use it; check with the provider's publisher. To move on, {remedy} `carina init --upgrade {}`{suffix}",
+                    project.path().display(),
+                )
+            );
+            assert!(!destination.exists());
+            assert_eq!(entry.sha256, expected);
+        }
+    }
+
+    #[test]
+    fn github_revision_fresh_download_mismatch_uses_unchanged_commit_recovery() {
+        let project = tempfile::tempdir().unwrap();
+        let project_dir = ResolvedPath::new(project.path()).unwrap();
+        let install_lock = ProviderInstallLock::acquire(&project_dir).unwrap();
+        let source = "github.com/carina-rs/carina-provider-aws";
+        let ProviderSource::Remote(RemoteSource::GithubDirect(github)) = source.parse().unwrap()
+        else {
+            panic!("expected GitHub source");
+        };
+        let sha = CommitSha::new("a".repeat(40)).unwrap();
+        let destination = cache_path_revision(&project_dir, &github, &sha);
+        let entry: LockEntry = LockEntry {
+            name: "aws".into(),
+            kind: LockEntryKind::Revision {
+                source: github,
+                revision: "main".into(),
+                resolved_sha: sha.clone(),
+                artifact_id: ArtifactId::from_lock(42),
+            },
+            sha256: "expected".into(),
+            registry: None,
+        };
+        let downloaded = b"changed origin bytes";
+        let actual = format!("{:x}", Sha256::digest(downloaded));
+        let mut staged = StagedArtifact::for_project(&install_lock, &destination).unwrap();
+        staged.write_all(downloaded).unwrap();
+
+        let error = String::from(publish_cached(staged, &entry, "aws").unwrap_err());
+
+        assert_eq!(
+            error,
+            format!(
+                "Downloaded provider 'aws' ({source}@{}) does not match the sha256 pinned in carina-providers.lock. Expected: expected, got: {actual}. The artifact for an unchanged commit changed after it was pinned. Push a new commit (or point `revision` at one) and run `carina init --upgrade {}`, or remove this provider's entry from carina-providers.lock and run `carina init {}` to accept the current build. Removing the entry also removes the consent to the provider's egress hosts and credential variables, so `carina init {}` asks for it again.",
+                sha.short(),
+                project.path().display(),
+                project.path().display(),
+                project.path().display(),
+            )
+        );
+        assert!(!destination.exists());
+    }
+
+    #[test]
     fn checksum_recovery_hints_retain_the_project_invocation_spelling() {
         const FIXTURE_CHILD: &str = "CARINA_TEST_CHECKSUM_HINT_FIXTURE";
         if std::env::var_os(FIXTURE_CHILD).is_none() {
@@ -1937,9 +2060,13 @@ mod tests {
             sha256: "expected".into(),
             registry: None,
         };
-        for (spelling, command) in [
-            (".", "carina init"),
-            ("./infra/../infra", "carina init ./infra/../infra"),
+        for (spelling, command, upgrade) in [
+            (".", "carina init", "carina init --upgrade"),
+            (
+                "./infra/../infra",
+                "carina init ./infra/../infra",
+                "carina init --upgrade ./infra/../infra",
+            ),
         ] {
             let project = ResolvedPath::new(spelling).unwrap();
             let identity = lock_artifact_selection(&project, &lock, "awscc").unwrap();
@@ -1962,11 +2089,44 @@ mod tests {
                     .contains(&format!("Run `{command}` to discard")),
                 "{error}"
             );
+            let message = String::from(error);
+            assert!(
+                message.ends_with(&format!("and run `{upgrade}`.")),
+                "{message}"
+            );
+
+            let mismatch = ChecksumMismatch {
+                provider_name: "aws".into(),
+                locked_source: "github.com/carina-rs/carina-provider-aws".into(),
+                locked_identity: "abcdef012345".into(),
+                expected_sha256: "expected".into(),
+                actual_sha256: "actual".into(),
+                project_dir: project.display().clone(),
+                pin: LockedProviderPin::Revision {
+                    revision: "main".into(),
+                    resolved_sha: CommitSha::new("abcdef0123456789abcdef0123456789abcdef01".into())
+                        .unwrap(),
+                    artifact_id: ArtifactId::from_lock(42),
+                },
+            };
+            let message = mismatch.download_message();
+            assert!(
+                message.contains(&format!("and run `{upgrade}`, or remove")),
+                "{message}"
+            );
+            assert!(
+                message.contains(&format!("run `{command}` to accept the current build.")),
+                "{message}"
+            );
+            assert!(
+                message.ends_with(&format!("so `{command}` asks for it again.")),
+                "{message}"
+            );
         }
     }
 
     #[test]
-    fn unchanged_revision_download_error_has_actionable_remedy() {
+    fn github_revision_download_error_has_actionable_remedy() {
         let mismatch = ChecksumMismatch {
             provider_name: "aws".into(),
             locked_source: "github.com/carina-rs/carina-provider-aws".into(),
@@ -1974,11 +2134,17 @@ mod tests {
             expected_sha256: "expected".into(),
             actual_sha256: "actual".into(),
             project_dir: DisplayPath::new("infra/foo").unwrap(),
+            pin: LockedProviderPin::Revision {
+                revision: "main".into(),
+                resolved_sha: CommitSha::new("abcdef0123456789abcdef0123456789abcdef01".into())
+                    .unwrap(),
+                artifact_id: ArtifactId::from_lock(42),
+            },
         };
 
         assert_eq!(
-            mismatch.unchanged_revision_download_message(),
-            "Downloaded provider 'aws' (github.com/carina-rs/carina-provider-aws@abcdef012345) does not match the sha256 pinned in carina-providers.lock. Expected: expected, got: actual. The artifact for an unchanged commit changed after it was pinned. Push a new commit (or point `revision` at one), or remove this provider's entry from carina-providers.lock and run `carina init infra/foo` to accept the current build."
+            mismatch.download_message(),
+            "Downloaded provider 'aws' (github.com/carina-rs/carina-provider-aws@abcdef012345) does not match the sha256 pinned in carina-providers.lock. Expected: expected, got: actual. The artifact for an unchanged commit changed after it was pinned. Push a new commit (or point `revision` at one) and run `carina init --upgrade infra/foo`, or remove this provider's entry from carina-providers.lock and run `carina init infra/foo` to accept the current build. Removing the entry also removes the consent to the provider's egress hosts and credential variables, so `carina init infra/foo` asks for it again."
         );
     }
 
@@ -1991,6 +2157,10 @@ mod tests {
             expected_sha256: "expected".into(),
             actual_sha256: "actual".into(),
             project_dir: DisplayPath::new("infra/foo").unwrap(),
+            pin: LockedProviderPin::Version {
+                version: "1.0.0".into(),
+                constraint: None,
+            },
         };
         let cached_path = DisplayPath::new("infra/foo/.carina/providers/aws.wasm").unwrap();
 
