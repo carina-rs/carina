@@ -1,6 +1,6 @@
 //! Declaration resolution shared by validation, diagnostics, and plan admission.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::path::Path;
 
@@ -44,56 +44,74 @@ pub fn classify_destination<P: ValueKind, Q: ValueKind, T: ValueKind, D>(
     resources: &[Resource<ModuleSource, P, AbsoluteBindingAddress, D>],
     deferred_for: &[DeferredForExpression<ModuleSource, Q, T>],
 ) -> DestinationDeclaration {
+    let declaration = classify_exact_address(address, resources, deferred_for);
+    if !matches!(declaration, DestinationDeclaration::Undeclared) {
+        return declaration;
+    }
+    let Some((prefix, rest)) = split_instance_prefix(address.name_str()) else {
+        return DestinationDeclaration::Undeclared;
+    };
+    let Some((module_name, _)) = parse_synthetic_instance_prefix(prefix) else {
+        return DestinationDeclaration::Undeclared;
+    };
+    let instances = resources
+        .iter()
+        .filter_map(|resource| resource.module_source.as_ref())
+        .chain(
+            deferred_for
+                .iter()
+                .filter_map(|template| template.template_resource().module_source()),
+        )
+        .filter_map(|source| source.module_call()?.unbound_outer_instance())
+        .filter_map(|(module, instance)| (module == module_name).then_some(instance))
+        .collect::<BTreeSet<_>>();
+    let mut destinations = Vec::new();
+    let mut undetermined = None;
+    for instance in instances {
+        let current = StateBlockAddress::new(
+            address.provider.clone(),
+            address.resource_type.clone(),
+            ResourceIdentity::new(format!("{instance}.{rest}")),
+        );
+        let declaration = classify_exact_address(&current, resources, deferred_for);
+        if declaration.admissible_id().is_some() {
+            destinations.push(current);
+        } else if let DestinationDeclaration::Undetermined(reason) = declaration
+            && undetermined.is_none()
+        {
+            undetermined = Some(reason);
+        }
+    }
+    if !destinations.is_empty() {
+        destinations.sort_by(|left, right| left.name_str().cmp(right.name_str()));
+        destinations.dedup();
+        DestinationDeclaration::Undetermined(UndeterminedReason::AnonymousModuleInstance {
+            destinations,
+        })
+    } else {
+        undetermined.map_or(
+            DestinationDeclaration::Undeclared,
+            DestinationDeclaration::Undetermined,
+        )
+    }
+}
+
+fn classify_exact_address<P: ValueKind, Q: ValueKind, T: ValueKind, D>(
+    address: &StateBlockAddress,
+    resources: &[Resource<ModuleSource, P, AbsoluteBindingAddress, D>],
+    deferred_for: &[DeferredForExpression<ModuleSource, Q, T>],
+) -> DestinationDeclaration {
     if let Some(resource) = resources
         .iter()
         .find(|resource| address.matches_resource_id(&resource.id))
     {
         return DestinationDeclaration::Declared(ResolvedResourceId::new(resource.id.clone()));
     }
-
     for template in deferred_for {
         if let Some(child) = deferred_child(address, template) {
             return DestinationDeclaration::DeferredChild(child);
         }
     }
-
-    if let Some((prefix, rest)) = split_instance_prefix(address.name_str())
-        && let Some((module_name, _)) = parse_synthetic_instance_prefix(prefix)
-    {
-        let candidate = |source: Option<&ModuleSource>| {
-            let (module, instance) = source?.module_call()?.unbound_outer_instance()?;
-            (module == module_name).then(|| {
-                StateBlockAddress::new(
-                    address.provider.clone(),
-                    address.resource_type.clone(),
-                    ResourceIdentity::new(format!("{instance}.{rest}")),
-                )
-            })
-        };
-        let mut destinations = Vec::new();
-        for resource in resources {
-            if let Some(current) = candidate(resource.module_source.as_ref())
-                && current.matches_resource_id(&resource.id)
-            {
-                destinations.push(current);
-            }
-        }
-        for template in deferred_for {
-            if let Some(current) = candidate(template.template_resource().module_source())
-                && deferred_child(&current, template).is_some()
-            {
-                destinations.push(current);
-            }
-        }
-        if !destinations.is_empty() {
-            destinations.sort_by(|left, right| left.name_str().cmp(right.name_str()));
-            destinations.dedup();
-            return DestinationDeclaration::Undetermined(
-                UndeterminedReason::AnonymousModuleInstance { destinations },
-            );
-        }
-    }
-
     if let Some(hash) = crate::identifier::anonymous_identity_discriminator(&address.name) {
         let matches_anonymous = |id: &ResourceId, source: Option<&ModuleSource>| {
             id.provider == address.provider

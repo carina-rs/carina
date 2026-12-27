@@ -769,3 +769,117 @@ fn anonymous_uncertainty_matches_the_generated_stem_and_module_scope() {
         }
     }
 }
+
+fn anonymous_module_loop_template(bound: bool) -> DeferredForExpression {
+    let parsed = expanded(
+        "let producer = mock.test.deferred_source { name = 'p' }\nfor (_, x) in producer.items { mock.test.resource { name = x } }",
+        "mod/main.crn",
+    );
+    let original = &parsed.deferred_for_expressions()[0];
+    let mut resource = original.template_resource().as_resource().clone();
+    resource.module_source =
+        module_resource(CURRENT_MODULE, "template", false, false).module_source;
+    let target = if bound {
+        DeferredForTarget::bound(absolute_binding_address_for_test(format!(
+            "{CURRENT_MODULE}.rs"
+        )))
+        .unwrap()
+    } else {
+        original.target().clone()
+    };
+    DeferredForExpression::new(
+        original.file().map(str::to_owned),
+        original.line(),
+        original.header.clone(),
+        target,
+        original.iterable.clone(),
+        original.binding.clone(),
+        resource,
+    )
+}
+
+#[test]
+fn old_module_hash_reclassifies_each_exact_declaration_kind() {
+    let mut pending = module_resource(CURRENT_MODULE, "pending", false, false);
+    pending.id = ResourceId::pending_with_provider("mock", "test.resource", Some("second".into()));
+    let cases = [
+        (
+            vec![module_resource(CURRENT_MODULE, "new", false, false)],
+            vec![],
+            "new",
+            UndeterminedReason::AnonymousModuleInstance {
+                destinations: vec![address(&format!("{CURRENT_MODULE}.new"))],
+            },
+        ),
+        (
+            vec![],
+            vec![anonymous_module_loop_template(true)],
+            "rs[0]",
+            UndeterminedReason::AnonymousModuleInstance {
+                destinations: vec![address(&format!("{CURRENT_MODULE}.rs[0]"))],
+            },
+        ),
+        (
+            vec![],
+            vec![anonymous_module_loop_template(false)],
+            "mock_test_resource_deadbeef",
+            UndeterminedReason::UnboundDeferredLoop,
+        ),
+        (
+            vec![pending],
+            vec![],
+            "mock_test_resource_deadbeef",
+            UndeterminedReason::PendingIdentity,
+        ),
+    ];
+    for (resources, templates, rest, reason) in cases {
+        let declaration = classify_destination(
+            &address(&format!("{PREVIOUS_MODULE}.{rest}")),
+            &resources,
+            &templates,
+        );
+        assert!(declaration.admissible_id().is_none());
+        assert_eq!(
+            declaration,
+            DestinationDeclaration::Undetermined(reason),
+            "{rest}"
+        );
+        for missing in [
+            format!("other_1111111111111111.{rest}"),
+            format!("{PREVIOUS_MODULE}.typo"),
+            format!("{PREVIOUS_MODULE}.foo_deadbeef"),
+        ] {
+            assert_eq!(
+                classify_destination(&address(&missing), &resources, &templates),
+                DestinationDeclaration::Undeclared,
+                "{missing}"
+            );
+        }
+    }
+}
+
+#[test]
+fn reclassified_module_destinations_take_precedence_over_uncertainty() {
+    let mut pending = module_resource(CURRENT_MODULE, "pending", false, false);
+    pending.id = ResourceId::pending_with_provider("mock", "test.resource", None);
+    let resources = [
+        pending,
+        module_resource(
+            "m_3333333333333333",
+            "mock_test_resource_deadbeef",
+            false,
+            false,
+        ),
+        module_resource("m_3333333333333333", "extra", false, false),
+    ];
+    assert_eq!(
+        classify_destination(
+            &address(&format!("{PREVIOUS_MODULE}.mock_test_resource_deadbeef")),
+            &resources,
+            &[anonymous_module_loop_template(false)]
+        ),
+        DestinationDeclaration::Undetermined(UndeterminedReason::AnonymousModuleInstance {
+            destinations: vec![address("m_3333333333333333.mock_test_resource_deadbeef")],
+        }),
+    );
+}

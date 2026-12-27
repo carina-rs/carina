@@ -1986,6 +1986,62 @@ fn state_block_destination_uses_anonymous_module_provenance_including_bound_nest
 }
 
 #[test]
+fn state_block_destination_leftover_unbound_module_loop_move_has_no_diagnostic() {
+    let call = "m { l = up.names c = 'y' }\n";
+    let upstream = "let up = upstream_state { source = './upstream' }\n";
+    let directory = state_block_destination_directory(
+        "let m = use { source = './mod' }\n",
+        &[("call.crn", call), ("upstream.crn", upstream)],
+    );
+    std::fs::create_dir(directory.path().join("mod")).unwrap();
+    std::fs::write(
+        directory.path().join("mod/arguments.crn"),
+        "arguments { l: list(String)\n c: String }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        directory.path().join("mod/main.crn"),
+        "for (_, x) in l { mock.test.resource { name = x comment = c } }\n",
+    )
+    .unwrap();
+    std::fs::create_dir(directory.path().join("upstream")).unwrap();
+    std::fs::write(
+        directory.path().join("upstream/backend.crn"),
+        "backend local { path = 'carina.state.json' }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        directory.path().join("upstream/exports.crn"),
+        "exports { names: list(String) = ['a', 'b'] }\n",
+    )
+    .unwrap();
+    let engine = state_block_destination_engine();
+    for (rest, undeclared) in [("mock_test_resource_deadbeef", false), ("typo", true)] {
+        let moved = format!(
+            "moved {{ from = mock.test.resource 'absent' to = mock.test.resource 'm_1111111111111111.{rest}' }}\n"
+        );
+        std::fs::write(directory.path().join("moved.crn"), &moved).unwrap();
+        let diagnostics = analyze_with_buffer(&engine, directory.path(), "moved.crn", &moved);
+        if undeclared {
+            state_block_destination_diagnostic(&diagnostics, "undeclared");
+            assert_eq!(
+                diagnostics
+                    .iter()
+                    .filter(|diagnostic| diagnostic.severity == Some(DiagnosticSeverity::ERROR))
+                    .count(),
+                1,
+                "{diagnostics:#?}"
+            );
+        } else {
+            assert!(
+                diagnostics.is_empty(),
+                "leftover move must have no diagnostics: {diagnostics:#?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn state_block_destination_unbound_deferred_loop_defers_anonymous_addresses_only() {
     for (target, undeclared) in [
         ("mock_test_resource_01234567", false),

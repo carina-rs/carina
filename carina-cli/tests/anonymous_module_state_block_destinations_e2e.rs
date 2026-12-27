@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fs;
 
 #[path = "support/state_ops.rs"]
@@ -165,4 +166,180 @@ fn edited_anonymous_module_does_not_defer_an_unknown_child() {
     assert_eq!(output.status.code(), Some(1), "{text}");
     assert!(text.contains("Undeclared `moved.to`"), "{text}");
     assert!(text.contains(&format!("{prefix}.typo")), "{text}");
+}
+
+fn list_upstream() -> Scenario {
+    let upstream = Scenario::new();
+    upstream.write("main.crn", "let u = mock.test.resource { name = 'u' }\n");
+    upstream.write(
+        "exports.crn",
+        "exports { names: list(String) = ['a', 'b'] }\n",
+    );
+    assert_success(
+        "apply list upstream",
+        &upstream.carina(&["apply", ".", "--auto-approve"]),
+    );
+    upstream
+}
+
+fn configure_loop_module(scenario: &Scenario, iterable: &str, comment: &str) {
+    scenario.write("main.crn", "let m = use { source = './mod' }\n");
+    scenario.write(
+        "call.crn",
+        &format!("m {{ l = {iterable} c = '{comment}' }}\n"),
+    );
+    scenario.write(
+        "mod/arguments.crn",
+        "arguments { l: list(String)\n c: String }\n",
+    );
+    scenario.write(
+        "mod/main.crn",
+        "for (_, x) in l { mock.test.resource { name = x comment = c } }\n",
+    );
+}
+
+fn child_identifiers(scenario: &Scenario) -> BTreeMap<String, String> {
+    rows(&scenario.state())
+        .iter()
+        .map(|row| {
+            (
+                row["current"]["attributes"]["name"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned(),
+                identifier(row).to_owned(),
+            )
+        })
+        .collect()
+}
+
+fn upstream_loop_module(upstream: &Scenario) -> (Scenario, String) {
+    let scenario = Scenario::new();
+    scenario.write(
+        "upstream.crn",
+        &format!(
+            "let up = upstream_state {{ source = '{}' }}\n",
+            upstream.project.display()
+        ),
+    );
+    configure_loop_module(&scenario, "up.names", "x");
+    assert_success(
+        "apply anonymous module loop",
+        &scenario.carina(&["apply", ".", "--auto-approve"]),
+    );
+    let state = scenario.state();
+    let target = rows(&state)
+        .iter()
+        .find(|row| row["current"]["attributes"]["name"] == "a")
+        .unwrap()["identity"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    (scenario, target)
+}
+
+#[test]
+fn leftover_move_to_an_unbound_module_loop_survives_an_argument_edit() {
+    let upstream = list_upstream();
+    let (scenario, target) = upstream_loop_module(&upstream);
+    let before = child_identifiers(&scenario);
+    assert_eq!(before.len(), 2);
+    configure_loop_module(&scenario, "up.names", "y");
+    moved(&scenario, "absent", &target);
+    assert_success(
+        "validate leftover unbound loop move",
+        &scenario.carina(&["validate", "."]),
+    );
+    assert_success(
+        "plan leftover unbound loop move",
+        &scenario.carina(&["plan", "."]),
+    );
+    assert_success(
+        "apply leftover unbound loop move",
+        &scenario.carina(&["apply", ".", "--auto-approve"]),
+    );
+    assert_eq!(child_identifiers(&scenario), before);
+    let next = assert_success(
+        "converged unbound module loop",
+        &scenario.carina(&["plan", "."]),
+    );
+    assert!(next.contains("No changes."), "{next}");
+}
+
+#[test]
+fn active_move_to_an_old_unbound_module_loop_address_requires_admission() {
+    let upstream = list_upstream();
+    let (_previous, target) = upstream_loop_module(&upstream);
+    let (_, leaf) = target.split_once('.').unwrap();
+    for known_at_plan in [false, true] {
+        let scenario = Scenario::new();
+        scenario.write(
+            "main.crn",
+            "let source = mock.test.resource { name = 'held' comment = 'x' }\n",
+        );
+        assert_success(
+            "seed active move source",
+            &scenario.carina(&["apply", ".", "--auto-approve"]),
+        );
+        let expected = if known_at_plan {
+            scenario.write(
+                "upstream.crn",
+                &format!(
+                    "let up = upstream_state {{ source = '{}' }}\n",
+                    upstream.project.display()
+                ),
+            );
+            configure_loop_module(&scenario, "up.names", "y");
+            let output = scenario.carina(&["plan", ".", "--json"]);
+            assert_success("inspect known module loop addresses", &output);
+            let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            let current = json["plan"]["effects"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|effect| effect["Create"]["id"]["identity"].as_str())
+                .find(|name| name.ends_with(&format!(".{leaf}")))
+                .unwrap_or_else(|| {
+                    panic!("the module loop must have a known child at plan: {json:#}")
+                })
+                .to_owned();
+            assert_ne!(current, target);
+            Some(current)
+        } else {
+            scenario.producer("p");
+            configure_loop_module(&scenario, "producer.generated_strings", "y");
+            None
+        };
+        moved(&scenario, "source", &target);
+        assert_success(
+            "validate active unbound loop move",
+            &scenario.carina(&["validate", "."]),
+        );
+        let before = fs::read(scenario.project.join("carina.state.json")).unwrap();
+        let objects = scenario.objects();
+        for args in [
+            ["plan", "."].as_slice(),
+            ["apply", ".", "--auto-approve"].as_slice(),
+        ] {
+            let output = scenario.carina(args);
+            let text = output_text(&output);
+            assert_eq!(output.status.code(), Some(1), "{text}");
+            assert!(!text.contains("no resource declares"), "{text}");
+            if let Some(current) = &expected {
+                assert!(
+                    text.contains("module instance is now addressed as"),
+                    "{text}"
+                );
+                assert!(text.contains(current), "{current}: {text}");
+                assert!(!text.contains("cannot be confirmed before apply"), "{text}");
+            } else {
+                assert!(text.contains("cannot be confirmed before apply"), "{text}");
+            }
+            assert_eq!(
+                fs::read(scenario.project.join("carina.state.json")).unwrap(),
+                before
+            );
+            assert_eq!(scenario.objects(), objects);
+        }
+    }
 }

@@ -521,13 +521,14 @@ names instead, bind the loop with `let` and target the expanded bound address,
 as in the example above.
 
 If the list is not known until apply, a bound loop accepts a child address such
-as `'vpcs[0]'`, and apply fails if the loop does not produce that child. An
-unbound loop has no address to target before apply, so `carina plan` rejects a
-`moved` or `import` block for its children. Bind the loop with `let`, or add the
-block once the list is known.
+as `'vpcs[0]'`, and apply fails if the loop does not produce that child. The
+children of an unbound loop over such a list have no address before apply, so
+`carina plan` rejects a block that would move or import one of them. Bind the
+loop with `let`, or add the block once the list is known.
 
-Resources inside a module that the root configuration calls without `let` have an address that starts with
-the module name and a hash of the call's arguments. Editing an argument changes
+Resources inside a module that the root configuration calls without `let` have
+an address that starts with the module name and a hash of the call's arguments.
+Editing an argument changes
 the hash, and Carina then looks for the old hash in state. `carina validate`
 does not read state, so it accepts an address that differs from a declared one
 only in that hash. `carina plan` checks it, and if the address is not the
