@@ -2183,23 +2183,38 @@ fn apply_planned_depose(state: &mut StateFile, planned: PlannedDepose) -> Result
 
 mod destroy_completion {
     use super::DestroyedInstance;
+    use carina_core::effect::Effect;
     use carina_core::planning_state::DestroyPlan;
     use carina_core::shutdown::{ShutdownPhase, ShutdownToken};
+    use std::collections::HashSet;
 
     pub(crate) struct PlannedDeletes {
-        count: usize,
+        instances: HashSet<DestroyedInstance>,
     }
 
     impl PlannedDeletes {
         pub(crate) fn of<S>(plan: &DestroyPlan<S>) -> Self {
             Self {
-                count: plan.plan().effects().len(),
+                instances: plan
+                    .plan()
+                    .effects()
+                    .iter()
+                    .map(|effect| match effect {
+                        Effect::Delete { id, generation, .. } => DestroyedInstance {
+                            id: id.clone(),
+                            generation: generation.clone(),
+                        },
+                        _ => unreachable!("destroy plan only contains delete effects"),
+                    })
+                    .collect(),
             }
         }
 
         #[cfg(test)]
-        pub(crate) fn for_test(count: usize) -> Self {
-            Self { count }
+        pub(crate) fn for_test(instances: impl IntoIterator<Item = DestroyedInstance>) -> Self {
+            Self {
+                instances: instances.into_iter().collect(),
+            }
         }
     }
 
@@ -2214,9 +2229,13 @@ mod destroy_completion {
             destroyed: &[DestroyedInstance],
             shutdown: &ShutdownToken,
         ) -> Self {
+            let destroyed: HashSet<_> = destroyed.iter().collect();
             Self {
                 complete: shutdown.phase() == ShutdownPhase::Running
-                    && destroyed.len() == planned.count,
+                    && planned
+                        .instances
+                        .iter()
+                        .all(|instance| destroyed.contains(instance)),
             }
         }
 
@@ -2269,7 +2288,7 @@ pub(crate) fn apply_destroy_to_state(
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct DestroyedInstance {
     pub id: ResolvedResourceId,
     pub generation: EffectGeneration,

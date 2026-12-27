@@ -4072,9 +4072,12 @@ mod tests {
             id: ResolvedResourceId::with_provider_identity("awscc", "ec2.Vpc", "main", None),
             generation: EffectGeneration::Current,
         }];
+        let planned = PlannedDeletes::for_test([DestroyedInstance {
+            id: ResolvedResourceId::with_provider_identity("awscc", "ec2.Vpc", "main", None),
+            generation: EffectGeneration::Current,
+        }]);
         let (_trigger, shutdown) = shutdown_channel();
-        let completion =
-            DestroyCompletion::judge(PlannedDeletes::for_test(1), &destroyed, &shutdown);
+        let completion = DestroyCompletion::judge(planned, &destroyed, &shutdown);
         apply_destroy_to_state(&mut state, &destroyed, DestroyStateWrite::Final(completion));
 
         assert!(state.resources().is_empty(), "resource should be removed");
@@ -4095,9 +4098,53 @@ mod tests {
             id: ResolvedResourceId::with_provider_identity("awscc", "ec2.Vpc", "first", None),
             generation: EffectGeneration::Current,
         }];
+        let planned = PlannedDeletes::for_test([
+            DestroyedInstance {
+                id: ResolvedResourceId::with_provider_identity("awscc", "ec2.Vpc", "first", None),
+                generation: EffectGeneration::Current,
+            },
+            DestroyedInstance {
+                id: ResolvedResourceId::with_provider_identity("awscc", "ec2.Vpc", "second", None),
+                generation: EffectGeneration::Current,
+            },
+        ]);
         let (_trigger, shutdown) = shutdown_channel();
-        let completion =
-            DestroyCompletion::judge(PlannedDeletes::for_test(2), &destroyed, &shutdown);
+        let completion = DestroyCompletion::judge(planned, &destroyed, &shutdown);
+
+        apply_destroy_to_state(&mut state, &destroyed, DestroyStateWrite::Final(completion));
+
+        assert!(state.find_resource("awscc", "ec2.Vpc", "first").is_none());
+        assert!(state.find_resource("awscc", "ec2.Vpc", "second").is_some());
+        assert_eq!(state.exports, exports);
+    }
+
+    #[test]
+    fn destroy_final_with_one_instance_recorded_twice_keeps_exports() {
+        let mut state = StateFile::new();
+        for name in ["first", "second"] {
+            state
+                .upsert_resource(carina_state::ResourceState::new("ec2.Vpc", name, "awscc"))
+                .unwrap();
+        }
+        state.insert_export_json_for_test("vpc_id", serde_json::json!("vpc-12345"));
+        let exports = state.exports.clone();
+        let instance = DestroyedInstance {
+            id: ResolvedResourceId::with_provider_identity("awscc", "ec2.Vpc", "first", None),
+            generation: EffectGeneration::Current,
+        };
+        let destroyed = [instance.clone(), instance];
+        let planned = PlannedDeletes::for_test([
+            DestroyedInstance {
+                id: ResolvedResourceId::with_provider_identity("awscc", "ec2.Vpc", "first", None),
+                generation: EffectGeneration::Current,
+            },
+            DestroyedInstance {
+                id: ResolvedResourceId::with_provider_identity("awscc", "ec2.Vpc", "second", None),
+                generation: EffectGeneration::Current,
+            },
+        ]);
+        let (_trigger, shutdown) = shutdown_channel();
+        let completion = DestroyCompletion::judge(planned, &destroyed, &shutdown);
 
         apply_destroy_to_state(&mut state, &destroyed, DestroyStateWrite::Final(completion));
 
@@ -4118,10 +4165,13 @@ mod tests {
             id: ResolvedResourceId::with_provider_identity("awscc", "ec2.Vpc", "main", None),
             generation: EffectGeneration::Current,
         }];
+        let planned = PlannedDeletes::for_test([DestroyedInstance {
+            id: ResolvedResourceId::with_provider_identity("awscc", "ec2.Vpc", "main", None),
+            generation: EffectGeneration::Current,
+        }]);
         let (trigger, shutdown) = shutdown_channel();
         trigger.request_graceful_shutdown();
-        let completion =
-            DestroyCompletion::judge(PlannedDeletes::for_test(1), &destroyed, &shutdown);
+        let completion = DestroyCompletion::judge(planned, &destroyed, &shutdown);
 
         apply_destroy_to_state(&mut state, &destroyed, DestroyStateWrite::Final(completion));
 
@@ -4134,7 +4184,7 @@ mod tests {
         let mut state = StateFile::new();
         state.insert_export_json_for_test("vpc_id", serde_json::json!("vpc-12345"));
         let (_trigger, shutdown) = shutdown_channel();
-        let completion = DestroyCompletion::judge(PlannedDeletes::for_test(0), &[], &shutdown);
+        let completion = DestroyCompletion::judge(PlannedDeletes::for_test([]), &[], &shutdown);
 
         apply_destroy_to_state(&mut state, &[], DestroyStateWrite::Final(completion));
 
@@ -4207,9 +4257,12 @@ mod tests {
             id: ResolvedResourceId::with_provider_identity("awscc", "ec2.Vpc", "main", None),
             generation: EffectGeneration::Current,
         }];
+        let planned = PlannedDeletes::for_test([DestroyedInstance {
+            id: ResolvedResourceId::with_provider_identity("awscc", "ec2.Vpc", "main", None),
+            generation: EffectGeneration::Current,
+        }]);
         let (_trigger, shutdown) = shutdown_channel();
-        let completion =
-            DestroyCompletion::judge(PlannedDeletes::for_test(1), &destroyed, &shutdown);
+        let completion = DestroyCompletion::judge(planned, &destroyed, &shutdown);
         apply_destroy_to_state(&mut state, &destroyed, DestroyStateWrite::Final(completion));
 
         let retained = state
@@ -4257,11 +4310,14 @@ mod tests {
 
         let destroyed = vec![DestroyedInstance {
             id: ResolvedResourceId::with_provider_identity("awscc", "ec2.Vpc", "main", None),
-            generation: EffectGeneration::Deposed(removed_key),
+            generation: EffectGeneration::Deposed(removed_key.clone()),
         }];
+        let planned = PlannedDeletes::for_test([DestroyedInstance {
+            id: ResolvedResourceId::with_provider_identity("awscc", "ec2.Vpc", "main", None),
+            generation: EffectGeneration::Deposed(removed_key),
+        }]);
         let (_trigger, shutdown) = shutdown_channel();
-        let completion =
-            DestroyCompletion::judge(PlannedDeletes::for_test(1), &destroyed, &shutdown);
+        let completion = DestroyCompletion::judge(planned, &destroyed, &shutdown);
         apply_destroy_to_state(&mut state, &destroyed, DestroyStateWrite::Final(completion));
 
         let retained = state
@@ -4309,13 +4365,22 @@ mod tests {
                 generation: EffectGeneration::Current,
             },
             DestroyedInstance {
+                id: ResolvedResourceId::new(id.clone()),
+                generation: EffectGeneration::Deposed(deposed_key.clone()),
+            },
+        ];
+        let planned = PlannedDeletes::for_test([
+            DestroyedInstance {
+                id: ResolvedResourceId::new(id.clone()),
+                generation: EffectGeneration::Current,
+            },
+            DestroyedInstance {
                 id: ResolvedResourceId::new(id),
                 generation: EffectGeneration::Deposed(deposed_key),
             },
-        ];
+        ]);
         let (_trigger, shutdown) = shutdown_channel();
-        let completion =
-            DestroyCompletion::judge(PlannedDeletes::for_test(2), &destroyed, &shutdown);
+        let completion = DestroyCompletion::judge(planned, &destroyed, &shutdown);
         apply_destroy_to_state(&mut state, &destroyed, DestroyStateWrite::Final(completion));
 
         assert!(

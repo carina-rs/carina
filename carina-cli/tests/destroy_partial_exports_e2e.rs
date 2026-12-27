@@ -4,7 +4,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::{Command, Output};
 
-use carina_state::{StateFile, load_state};
+use carina_state::{DeposedInstance, DeposedKey, StateFile, load_state};
 use tempfile::TempDir;
 
 const INDEPENDENT_RESOURCES: &str = r#"let first = mock.test.resource {
@@ -70,11 +70,34 @@ impl ProjectFixture {
             .env("NO_COLOR", "1")
             .env_remove("CLICOLOR_FORCE")
             .env("CARINA_MOCK_STATE_FILE", &self.mock_state_path)
-            .env_remove("CARINA_MOCK_DELETE_FAIL_FOR");
+            .env_remove("CARINA_MOCK_DELETE_FAIL_FOR")
+            .env_remove("CARINA_MOCK_DELETE_FAIL_IDENTIFIER");
         command
     }
 
-    fn init_and_apply(&self) -> StateFile {
+    fn keep_only_first_in_config(&self) {
+        fs::write(
+            self.project.join("main.crn"),
+            "let first = mock.test.resource { name = 'first' }\n",
+        )
+        .expect("write first resource configuration");
+        fs::write(
+            self.project.join("exports.crn"),
+            "exports { first_id: String = first.identifier }\n",
+        )
+        .expect("write first export configuration");
+    }
+
+    fn remove_second_from_config(&self) {
+        self.keep_only_first_in_config();
+        fs::write(
+            self.project.join("removed.crn"),
+            "removed { from = mock.test.resource 'second' }\n",
+        )
+        .expect("write removed block");
+    }
+
+    fn init_and_apply(&self, names: &[&str]) -> StateFile {
         let init = self
             .command()
             .args(["init", "."])
@@ -90,31 +113,71 @@ impl ProjectFixture {
         assert_success("carina apply", &apply);
 
         let state = self.written_state();
-        assert_eq!(state.resources().len(), 2);
-        for name in ["first", "second"] {
+        assert_eq!(state.resources().len(), names.len());
+        assert_eq!(state.exports.len(), names.len());
+        for &name in names {
             assert!(state.find_resource("mock", "test.resource", name).is_some());
-        }
-        assert_eq!(state.exports.len(), 2);
-        for name in ["first_id", "second_id"] {
+            let export_name = format!("{name}_id");
             let value = state
                 .exports
-                .get(name)
-                .expect("apply must persist both exports")
+                .get(&export_name)
+                .expect("apply must persist the identifier export")
                 .as_json()
                 .as_str()
                 .expect("resource identifier export must be a string");
-            assert!(!value.is_empty(), "export {name} must be non-empty");
+            assert!(!value.is_empty(), "export {export_name} must be non-empty");
         }
         state
     }
 
-    fn destroy(&self, fail_for: Option<&str>) -> Output {
-        let mut command = self.command();
-        command.args(["destroy", ".", "--auto-approve", "--parallelism", "2"]);
-        if let Some(target) = fail_for {
-            command.env("CARINA_MOCK_DELETE_FAIL_FOR", target);
-        }
-        command.output().expect("run carina destroy")
+    fn destroy(&self, controls: &[(&str, &str)]) -> Output {
+        self.command()
+            .args(["destroy", ".", "--auto-approve", "--parallelism", "2"])
+            .envs(controls.iter().copied())
+            .output()
+            .expect("run carina destroy")
+    }
+
+    fn mock_state(&self) -> serde_json::Value {
+        serde_json::from_slice(&fs::read(&self.mock_state_path).expect("read mock provider state"))
+            .expect("decode mock provider state")
+    }
+
+    fn write_mock_state(&self, state: &serde_json::Value) {
+        fs::write(
+            &self.mock_state_path,
+            serde_json::to_vec_pretty(state).unwrap(),
+        )
+        .expect("write mock provider state");
+    }
+
+    fn add_deposed_generation(&self) -> (String, String) {
+        let mut state = self.written_state();
+        let mut row = state
+            .find_resource("mock", "test.resource", "first")
+            .expect("applied first resource")
+            .clone();
+        let current_identifier = row.identifier().unwrap().as_str().to_owned();
+        let deposed_identifier = format!("{current_identifier}-deposed");
+        let mut provider = self.mock_state();
+        let attributes = provider["states"][&current_identifier]
+            .as_object()
+            .expect("current mock object")
+            .clone();
+        provider["states"][&deposed_identifier] = serde_json::Value::Object(attributes.clone());
+        self.write_mock_state(&provider);
+
+        row.deposed.push(DeposedInstance::from_persisted_json(
+            DeposedKey::new_unique(),
+            deposed_identifier.clone(),
+            None,
+            attributes,
+            Default::default(),
+        ));
+        state.upsert_resource(row).expect("add deposed generation");
+        fs::write(&self.state_path, serde_json::to_vec_pretty(&state).unwrap())
+            .expect("write state with deposed generation");
+        (current_identifier, deposed_identifier)
     }
 
     fn written_state(&self) -> StateFile {
@@ -139,16 +202,16 @@ fn assert_success(label: &str, output: &Output) {
     );
 }
 
-fn assert_delete_failure(output: &Output) {
+fn assert_delete_failure(output: &Output, target: &str) {
     let text = output_text(output);
     assert!(
         !output.status.success(),
         "carina destroy unexpectedly succeeded\n{text}",
     );
     assert!(
-        text.contains(
-            "CARINA_MOCK_DELETE_FAIL_FOR requested delete failure for test.resource.second"
-        ),
+        text.contains(&format!(
+            "CARINA_MOCK_DELETE_FAIL_FOR requested delete failure for {target}"
+        )),
         "destroy must reach the injected delete failure\n{text}",
     );
 }
@@ -156,10 +219,10 @@ fn assert_delete_failure(output: &Output) {
 #[test]
 fn destroy_partial_failure_preserves_all_exports_until_successful_retry() {
     let fixture = ProjectFixture::new(INDEPENDENT_RESOURCES);
-    let before = fixture.init_and_apply();
+    let before = fixture.init_and_apply(&["first", "second"]);
 
-    let failed = fixture.destroy(Some("test.resource.second"));
-    assert_delete_failure(&failed);
+    let failed = fixture.destroy(&[("CARINA_MOCK_DELETE_FAIL_FOR", "test.resource.second")]);
+    assert_delete_failure(&failed, "test.resource.second");
 
     let partial = fixture.written_state();
     assert!(
@@ -177,7 +240,7 @@ fn destroy_partial_failure_preserves_all_exports_until_successful_retry() {
     assert_eq!(partial.resources().len(), 1);
     assert_eq!(partial.exports, before.exports);
 
-    let retry = fixture.destroy(None);
+    let retry = fixture.destroy(&[]);
     assert_success("carina destroy retry", &retry);
 
     let finished = fixture.written_state();
@@ -188,10 +251,10 @@ fn destroy_partial_failure_preserves_all_exports_until_successful_retry() {
 #[test]
 fn destroy_preserves_all_exports_when_a_dependency_delete_is_skipped() {
     let fixture = ProjectFixture::new(DEPENDENT_RESOURCES);
-    let before = fixture.init_and_apply();
+    let before = fixture.init_and_apply(&["first", "second"]);
 
-    let failed = fixture.destroy(Some("test.resource.second"));
-    assert_delete_failure(&failed);
+    let failed = fixture.destroy(&[("CARINA_MOCK_DELETE_FAIL_FOR", "test.resource.second")]);
+    assert_delete_failure(&failed, "test.resource.second");
     let text = output_text(&failed);
     assert!(
         text.contains("0 succeeded, 1 failed, 1 skipped"),
@@ -212,11 +275,151 @@ fn destroy_preserves_all_exports_when_a_dependency_delete_is_skipped() {
 #[test]
 fn destroy_clears_exports_when_all_deletes_succeed() {
     let fixture = ProjectFixture::new(INDEPENDENT_RESOURCES);
-    fixture.init_and_apply();
+    fixture.init_and_apply(&["first", "second"]);
 
-    let output = fixture.destroy(None);
+    let output = fixture.destroy(&[]);
     assert_success("carina destroy", &output);
 
+    let state = fixture.written_state();
+    assert!(state.resources().is_empty());
+    assert!(state.exports.is_empty());
+}
+
+#[test]
+fn destroy_keeps_exports_when_only_the_deposed_generation_fails() {
+    assert_single_generation_failure(true);
+}
+
+#[test]
+fn destroy_keeps_exports_when_only_the_current_generation_fails() {
+    assert_single_generation_failure(false);
+}
+
+fn assert_single_generation_failure(fail_deposed: bool) {
+    let fixture = ProjectFixture::new(INDEPENDENT_RESOURCES);
+    fixture.keep_only_first_in_config();
+    let before = fixture.init_and_apply(&["first"]);
+    let (current_identifier, deposed_identifier) = fixture.add_deposed_generation();
+    assert_ne!(current_identifier, deposed_identifier);
+    let failed_identifier = if fail_deposed {
+        &deposed_identifier
+    } else {
+        &current_identifier
+    };
+
+    let failed = fixture.destroy(&[
+        ("CARINA_MOCK_DELETE_FAIL_FOR", "test.resource.first"),
+        ("CARINA_MOCK_DELETE_FAIL_IDENTIFIER", failed_identifier),
+    ]);
+    assert_delete_failure(&failed, "test.resource.first");
+    let text = output_text(&failed);
+    assert!(
+        text.contains("1 succeeded, 1 failed"),
+        "exactly one generation must fail\n{text}",
+    );
+    assert!(
+        text.contains(&format!(
+            "requested delete failure for test.resource.first ({failed_identifier})"
+        )),
+        "the selected generation must reach the injected failure\n{text}",
+    );
+
+    let partial = fixture.written_state();
+    assert_eq!(partial.resources().len(), 1);
+    assert_eq!(partial.exports, before.exports);
+    let row = partial
+        .find_resource("mock", "test.resource", "first")
+        .expect("failed generation must remain in state");
+    if fail_deposed {
+        assert!(!row.has_current_instance());
+        assert_eq!(row.deposed.len(), 1);
+        assert_eq!(row.deposed[0].identifier, deposed_identifier);
+    } else {
+        assert_eq!(row.identifier().unwrap().as_str(), current_identifier);
+        assert!(row.deposed.is_empty());
+    }
+
+    let retry = fixture.destroy(&[]);
+    assert_success("carina destroy retry", &retry);
+    let finished = fixture.written_state();
+    assert!(finished.resources().is_empty());
+    assert!(finished.exports.is_empty());
+}
+
+#[test]
+fn destroy_with_deletes_and_removed_block_clears_exports() {
+    let fixture = ProjectFixture::new(INDEPENDENT_RESOURCES);
+    fixture.init_and_apply(&["first", "second"]);
+    fixture.remove_second_from_config();
+
+    let output = fixture.destroy(&[]);
+    assert_success("carina destroy", &output);
+    let text = output_text(&output);
+    assert!(
+        text.contains("Destroy complete! 1 resources destroyed."),
+        "only first must be deleted\n{text}",
+    );
+    let state = fixture.written_state();
+    assert!(state.resources().is_empty());
+    assert!(state.exports.is_empty());
+}
+
+#[test]
+fn destroy_with_removed_block_and_failed_delete_keeps_exports() {
+    let fixture = ProjectFixture::new(INDEPENDENT_RESOURCES);
+    let before = fixture.init_and_apply(&["first", "second"]);
+    fixture.remove_second_from_config();
+
+    let failed = fixture.destroy(&[("CARINA_MOCK_DELETE_FAIL_FOR", "test.resource.first")]);
+    assert_delete_failure(&failed, "test.resource.first");
+    let text = output_text(&failed);
+    assert!(text.contains("0 succeeded, 1 failed"), "{text}");
+
+    let state = fixture.written_state();
+    assert_eq!(state.resources().len(), 1);
+    assert!(
+        state
+            .find_resource("mock", "test.resource", "first")
+            .is_some()
+    );
+    assert!(
+        state
+            .find_resource("mock", "test.resource", "second")
+            .is_none()
+    );
+    assert_eq!(state.exports, before.exports);
+}
+
+#[test]
+fn destroy_clears_exports_when_one_resource_is_already_gone() {
+    let fixture = ProjectFixture::new(INDEPENDENT_RESOURCES);
+    let before = fixture.init_and_apply(&["first", "second"]);
+    let identifier = before
+        .find_resource("mock", "test.resource", "second")
+        .unwrap()
+        .identifier()
+        .unwrap()
+        .as_str();
+    let mut provider = fixture.mock_state();
+    assert!(
+        provider["states"]
+            .as_object_mut()
+            .unwrap()
+            .remove(identifier)
+            .is_some()
+    );
+    fixture.write_mock_state(&provider);
+
+    let output = fixture.destroy(&[]);
+    assert_success("carina destroy", &output);
+    let text = output_text(&output);
+    for expected in [
+        "Plan: 1 to destroy, 1 to remove from state.",
+        "Removed mock.test.resource second from state: resource no longer exists",
+        "Destroy complete! 1 resources destroyed, 1 removed from state.",
+    ] {
+        assert!(text.contains(expected), "missing {expected:?}\n{text}");
+    }
     let state = fixture.written_state();
     assert!(state.resources().is_empty());
     assert!(state.exports.is_empty());
