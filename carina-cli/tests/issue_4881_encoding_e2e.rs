@@ -190,6 +190,225 @@ fn recover_by_import(project: &Project, message: &str) {
     project.no_changes();
 }
 
+#[cfg(unix)]
+mod cancellation {
+    use super::*;
+    use std::process::{Child, Stdio};
+    use std::time::{Duration, Instant};
+
+    struct KillOnDrop(Child);
+
+    impl Drop for KillOnDrop {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    fn wait_for(child: &mut Child, description: &str, mut ready: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !ready() {
+            assert!(
+                child.try_wait().unwrap().is_none(),
+                "apply exited before {description}"
+            );
+            // wall-clock-ok: hang guard for a real CLI process and its provider/signal handshake.
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for {description}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn interrupted_apply(
+        project: &Project,
+        command: &mut Command,
+        ready: impl FnMut() -> bool,
+        release: Option<&Path>,
+    ) -> Output {
+        let stdout = project.0.path().join("apply.stdout");
+        let stderr = project.0.path().join("apply.stderr");
+        let mut child = KillOnDrop(
+            command
+                .stdin(Stdio::null())
+                .stdout(fs::File::create(&stdout).unwrap())
+                .stderr(fs::File::create(&stderr).unwrap())
+                .spawn()
+                .unwrap(),
+        );
+        wait_for(&mut child.0, "provider entry", ready);
+        // SAFETY: the PID belongs to the live child owned by KillOnDrop, and
+        // SIGINT is a platform signal constant, as in apply_real_signal_cleanup_e2e.
+        assert_eq!(
+            unsafe { libc::kill(child.0.id() as libc::pid_t, libc::SIGINT) },
+            0,
+            "send SIGINT to apply"
+        );
+        wait_for(&mut child.0, "SIGINT acknowledgement", || {
+            fs::read_to_string(&stderr)
+                .unwrap()
+                .contains("Received shutdown signal: Interrupt.")
+        });
+        if let Some(release) = release {
+            // Keep the provider call pending until the CLI has observed SIGINT.
+            fs::write(release, b"release\n").unwrap();
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let status = loop {
+            if let Some(status) = child.0.try_wait().unwrap() {
+                break status;
+            }
+            // wall-clock-ok: hang guard for a real CLI process completing cancellation cleanup.
+            assert!(
+                Instant::now() < deadline,
+                "apply did not finish cancellation\nstdout:\n{}\nstderr:\n{}",
+                fs::read_to_string(&stdout).unwrap(),
+                fs::read_to_string(&stderr).unwrap()
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        Output {
+            status,
+            stdout: fs::read(stdout).unwrap(),
+            stderr: fs::read(stderr).unwrap(),
+        }
+    }
+
+    fn interrupted_create(fail: bool) -> (Project, Output) {
+        let project = Project::new(
+            r#"
+let a = mock.test.resource { name = "a" }
+let c = mock.test.resource { name = "c" parent = a.identifier }
+"#,
+        );
+        let ready = project.0.path().join("create.ready");
+        let release = project.0.path().join("create.release");
+        let mut command = project.command(&["apply", ".", "--auto-approve"]);
+        command
+            .env("CARINA_MOCK_CREATE_DELAY_MS_FOR", "test.resource.a")
+            .env("CARINA_MOCK_CREATE_DELAY_MS", "1")
+            .env("CARINA_MOCK_CREATE_READY_PATH", &ready)
+            .env("CARINA_MOCK_CREATE_RELEASE_PATH", &release);
+        if fail {
+            command.env("CARINA_TEST_FAIL_STATE_ROW", "mock.test.resource.a");
+        }
+        let output = interrupted_apply(&project, &mut command, || ready.exists(), Some(&release));
+        assert_eq!(project.operations("create"), 1, "{}", text(&output));
+        (project, output)
+    }
+
+    #[test]
+    fn sigint_live_create_row_failure_reports_identifier_and_import_advice_once() {
+        let (project, output) = interrupted_create(true);
+        let message = text(&output);
+        assert_eq!(output.status.code(), Some(130), "{message}");
+        for detail in [
+            "Cancellation cleanup: state flushed, but",
+            "row mock.test.resource.a could not be recorded",
+            "use this identifier for import",
+            "injected state encoding failure for mock.test.resource.a",
+        ] {
+            assert_eq!(message.matches(detail).count(), 1, "{message}");
+        }
+        assert!(!message.contains("state flush failed"), "{message}");
+        assert_eq!(
+            row(&project.state(), "a")["current"]["kind"],
+            "create_outcome_unknown"
+        );
+        let cloud: Value =
+            serde_json::from_slice(&fs::read(project.0.path().join("mock.json")).unwrap()).unwrap();
+        let (identifier, _) = cloud["states"]
+            .as_object()
+            .unwrap()
+            .iter()
+            .find(|(_, attributes)| attributes["name"] == "a")
+            .expect("the interrupted create must finish in the mock cloud");
+        assert_eq!(created_identifier(&message), identifier);
+    }
+
+    #[test]
+    fn sigint_saved_plan_update_row_failure_reports_refresh_advice_and_keeps_prior_row() {
+        let project =
+            Project::new(r#"let a = mock.test.resource { name = "a" comment = "before" }"#);
+        project.success(&project.apply(false, None));
+        let prior = row(&project.state(), "a").clone();
+        project.source(r#"let a = mock.test.resource { name = "a" comment = "after" }"#);
+        project.success(
+            &project
+                .command(&["plan", ".", "--out", "p.plan"])
+                .output()
+                .unwrap(),
+        );
+
+        let trace = project.0.path().join("update.trace");
+        let mut command = project.command(&["apply", "p.plan", "--auto-approve"]);
+        command
+            .env("CARINA_TEST_FAIL_STATE_ROW", "mock.test.resource.a")
+            .env("CARINA_MOCK_UPDATE_DELAY_MS", "2500")
+            .env("CARINA_MOCK_UPDATE_TRACE_PATH", &trace);
+        // The trace records entry before UPDATE_DELAY_MS; the operation log
+        // records completion, which is too late to interrupt a single update.
+        let output = interrupted_apply(
+            &project,
+            &mut command,
+            || {
+                fs::read_to_string(&trace).is_ok_and(|trace| {
+                    trace
+                        .lines()
+                        .any(|line| line.starts_with("start test.resource.a "))
+                })
+            },
+            None,
+        );
+        let message = text(&output);
+        assert_eq!(output.status.code(), Some(130), "{message}");
+        assert_eq!(
+            message
+                .matches("Cancellation cleanup: state flushed, but")
+                .count(),
+            1,
+            "{message}"
+        );
+        assert_eq!(
+            message
+                .matches("row mock.test.resource.a could not be recorded")
+                .count(),
+            1,
+            "{message}"
+        );
+        assert!(
+            message.contains(&refresh_advice(&project, true)),
+            "{message}"
+        );
+        assert!(!message.contains("state flush failed"), "{message}");
+        assert_eq!(row(&project.state(), "a"), &prior);
+        let cloud: Value =
+            serde_json::from_slice(&fs::read(project.0.path().join("mock.json")).unwrap()).unwrap();
+        let identifier = prior["current"]["identifier"].as_str().unwrap();
+        assert_eq!(cloud["states"][identifier]["comment"], "after");
+    }
+
+    #[test]
+    fn sigint_live_create_without_row_failure_reports_exact_successful_flush() {
+        let (project, output) = interrupted_create(false);
+        let message = text(&output);
+        assert_eq!(output.status.code(), Some(130), "{message}");
+        let terminal: Vec<_> = message
+            .lines()
+            .filter(|line| line.starts_with("Cancellation cleanup: state flushed"))
+            .collect();
+        assert_eq!(
+            terminal,
+            ["Cancellation cleanup: state flushed."],
+            "{message}"
+        );
+        assert!(!message.contains("state flush failed"), "{message}");
+        assert_eq!(row(&project.state(), "a")["current"]["kind"], "applied");
+    }
+}
+
 #[test]
 fn failed_update_encoding_keeps_prior_row_and_saves_sibling() {
     for saved in [false, true] {

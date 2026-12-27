@@ -264,12 +264,12 @@ fn state_flush_terminal_message<T>(
         .as_ref()
         .err()
         .and_then(|error| error.state_save_failure_kind());
-    match failure {
-        Some(SaveFailureKind::Unconfirmed) => state_flush_timeout_message(budget, project_dir),
-        None if matches!(result, Err(AppError::StateRecording(_))) => {
-            "Cancellation cleanup: state flushed.".to_owned()
+    match (failure, result) {
+        (Some(SaveFailureKind::Unconfirmed), _) => state_flush_timeout_message(budget, project_dir),
+        (None, Err(err @ AppError::StateRecording(_))) => {
+            format!("Cancellation cleanup: state flushed, but {err}")
         }
-        Some(SaveFailureKind::Failed) | None => {
+        (Some(SaveFailureKind::Failed) | None, _) => {
             cleanup_stage_terminal_message(result, "state flushed.", "state flush failed")
         }
     }
@@ -346,13 +346,19 @@ mod tests {
         let budget = CleanupBudget::TWO_SECOND;
         assert_eq!(
             state_flush_terminal_message(&result, budget, Path::new(".")),
-            "Cancellation cleanup: state flushed."
+            "Cancellation cleanup: state flushed, but provider operation finished but row mock.test.resource.target could not be recorded; the state holds no row at this address: row failed"
         );
         let Err(AppError::StateRecording(failures)) = result else {
             panic!("the row failure must remain available to the caller");
         };
         assert_eq!(failures.rows().len(), 1);
         assert!(failures.to_string().contains("row failed"));
+
+        let saved: Result<(), AppError> = Ok(());
+        assert_eq!(
+            state_flush_terminal_message(&saved, budget, Path::new(".")),
+            "Cancellation cleanup: state flushed."
+        );
 
         let not_saved: Result<(), AppError> = Err(AppError::Validation("nothing written".into()));
         assert_eq!(
