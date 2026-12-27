@@ -194,18 +194,15 @@ fn rotation() {
         let preview = scenario.run(&["plan", "--out", "change.plan.json", "."]);
         success(&preview);
         let text = render(&preview);
-        let expected = format!(
-            "~ rname: String = '{}' → r.name",
-            before["name"].as_str().unwrap()
-        );
-        if !text.lines().any(|line| line.trim() == expected) {
-            failures.push(format!("{replacement_key}: missing {expected:?}\n{text}"));
+        for (export, attribute) in [("rname", "name"), ("rid", "identifier")] {
+            let expected = format!(
+                "~ {export}: String = '{}' → r.{attribute}",
+                before[attribute].as_str().unwrap()
+            );
+            if !text.lines().any(|line| line.trim() == expected) {
+                failures.push(format!("{replacement_key}: missing {expected:?}\n{text}"));
+            }
         }
-        // The absent rid row matches main; only the prefix-name leaf differs.
-        assert!(
-            !text.contains("rid: String ="),
-            "{replacement_key}: unexpected rid export row\n{text}"
-        );
         for line in text.lines() {
             if let Some((_, rhs)) = line.split_once(" → ") {
                 assert!(

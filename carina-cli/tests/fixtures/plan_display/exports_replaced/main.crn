@@ -1,0 +1,8 @@
+let r = mock.test.resource {
+  name = 'beta'
+}
+
+let d = mock.test.resource {
+  name    = 'd'
+  comment = r.identifier
+}

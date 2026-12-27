@@ -1,0 +1,23 @@
+---
+source: carina-cli/src/plan_snapshot_tests.rs
+expression: strip_ansi(&output)
+---
+Execution Plan:
+
+  +/- mock.test.resource r (must be replaced, create before destroy)
+      name: 'alpha' → 'beta' (forces replacement)
+        │
+        └─ ~ mock.test.resource d
+              comment: 'alpha-id' → r.identifier
+              # (1 unchanged attribute hidden)
+
+Exports:
+
+  ~ authored: String = 'alpha' → 'beta'
+  ~ dependent: String = 'alpha-id' → r.identifier
+  ~ direct: String = 'alpha-id' → r.identifier
+  ~ interpolation: String = 'id/alpha-id' → "id/${r.identifier}"
+  ~ list: list(String) = ['fixed', 'alpha-id'] → ['fixed', r.identifier]
+  ~ map: map(String) = {fixed: 'f', id: 'alpha-id'} → {fixed: 'f', id: r.identifier}
+
+Plan: 0 to add, 1 to change, 1 to replace, 0 to destroy, 6 export change(s).
