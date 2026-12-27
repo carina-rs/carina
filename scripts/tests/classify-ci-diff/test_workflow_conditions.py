@@ -598,6 +598,17 @@ class WorkflowConditionTests(unittest.TestCase):
         self.assertEqual(commands, ["base"])
         self.assertEqual(result.stdout.count("skipped: no touched crates"), 7)
 
+    def test_docs_spellings_runs_lock_advice_checks_without_rust(self):
+        result, commands = self.verify_commands(
+            "docs-spellings", missing=("cargo", "cargo-nextest", "cargo-hack", "rustup"))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(commands, [
+            "test-check-docs-spellings.sh",
+            "check-docs-use-new-spellings.sh",
+            "test-check-no-lock-deletion-advice.sh",
+            "python3 scripts/check-no-lock-deletion-advice.py",
+        ])
+
     def test_verify_guard_rejects_synthetic_workflow_and_script_drift(self):
         repo = WORKFLOW.parent.parent.parent
         guard = repo / "scripts/test-verify-sh.sh"
@@ -633,6 +644,8 @@ class WorkflowConditionTests(unittest.TestCase):
                 '\"${CARGO}\" check --workspace',
                 "bash scripts/check-plan-fixtures.sh",
                 "bash scripts/test-check-docs-spellings.sh",
+                "bash scripts/test-check-no-lock-deletion-advice.sh",
+                "python3 scripts/check-no-lock-deletion-advice.py",
                 "bash scripts/validate-crn-files.sh",
                 "python3 scripts/check-synthetic.py",
                 "scripts/check-synthetic",
