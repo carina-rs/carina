@@ -6,10 +6,8 @@ set -euo pipefail
 repo_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 cd "$repo_root"
 
-# release.yml is frozen by project rule; see #3963.
 matches=$(
   grep -RInE \
-    --exclude='release.yml' \
     "^[[:space:]]*(-[[:space:]]*)?uses:[[:space:]]*['\"]?Swatinem/rust-cache(@|['\"]|[[:space:]]|$)" \
     .github/workflows || true
 )
