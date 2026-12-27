@@ -160,6 +160,25 @@ let e = mock.test.resource { name = "e" comment = d.comment }
             persisted: serde_json::json!({ "x": "beta-id" }),
         },
         Case {
+            name: "created_reader_of_replaced",
+            main: "let r = mock.test.resource { name = \"alpha\" }\n",
+            exports: "exports { keep: String = \"const\" }\n",
+            edits: &[
+                (
+                    "main.crn",
+                    "let r = mock.test.resource { name = \"alpha\" }",
+                    "let r = mock.test.resource { name = \"beta\" }\nlet n = mock.test.resource { name = \"n\" comment = r.identifier }",
+                ),
+                (
+                    "exports.crn",
+                    "keep: String = \"const\"",
+                    "keep: String = \"const\"\n b: String = n.comment",
+                ),
+            ],
+            listed: &["b"],
+            persisted: serde_json::json!({ "keep": "const", "b": "beta-id" }),
+        },
+        Case {
             name: "coalesce",
             main: "let r = mock.test.resource { name = 'alpha' }\n",
             exports: "exports { x: String = r.identifier ?? \"none\" }\n",
