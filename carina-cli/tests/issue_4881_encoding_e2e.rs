@@ -172,6 +172,12 @@ fn created_identifier(message: &str) -> &str {
         .0
 }
 
+fn row_failure_message<'a>(message: &'a str, address: &str) -> &'a str {
+    let marker = format!("row {address} could not be recorded");
+    assert_eq!(message.matches(&marker).count(), 1, "{message}");
+    message.lines().find(|line| line.contains(&marker)).unwrap()
+}
+
 fn blocked(output: &Output) {
     let message = text(output);
     assert_eq!(output.status.code(), Some(1), "{message}");
@@ -876,6 +882,338 @@ fn failed_release_keeps_updated_row_and_next_apply_converges() {
             row(&state, "target")["current"]["partial_read"]["missing_attributes"],
             serde_json::json!(["target_group_attributes"])
         );
+        project.success(&project.apply(false, None));
+        project.no_changes();
+    }
+}
+
+#[test]
+fn two_failed_updates_keep_both_prior_rows_and_save_the_rest() {
+    let source = |comment: &str, extra: &str| {
+        format!(
+            r#"
+let a = mock.test.resource {{ name = "a" comment = "{comment}" }}
+let b = mock.test.resource {{ name = "b" comment = "{comment}" }}
+let c = mock.test.resource {{ name = "c" comment = "{comment}" }}
+{extra}
+"#
+        )
+    };
+    for saved in [false, true] {
+        let project = Project::new(&source(
+            "before",
+            r#"let gone = mock.test.resource { name = "gone" }"#,
+        ));
+        project.success(&project.apply(false, None));
+        let prior = project.state();
+        project.source(&source("after", ""));
+        let message = failure(
+            &project.apply(saved, Some("mock.test.resource.a,mock.test.resource.b")),
+            "mock.test.resource.a",
+        );
+        for address in ["mock.test.resource.a", "mock.test.resource.b"] {
+            assert!(
+                row_failure_message(&message, address).contains(&refresh_advice(&project, saved)),
+                "{message}"
+            );
+        }
+        let state = project.state();
+        for identity in ["a", "b"] {
+            assert_eq!(row(&state, identity), row(&prior, identity), "{message}");
+        }
+        assert_eq!(
+            row(&state, "c")["current"]["attributes"]["comment"],
+            "after"
+        );
+        let rows = state["resources"].as_array().unwrap();
+        assert!(rows.iter().all(|row| row["identity"] != "gone"));
+        assert_eq!(rows.len(), 3);
+        project.no_changes();
+        let refresh = project
+            .command(&["state", "refresh", "."])
+            .output()
+            .unwrap();
+        assert_eq!(refresh.status.code(), Some(0), "{}", text(&refresh));
+        let state = project.state();
+        for identity in ["a", "b"] {
+            assert_eq!(
+                row(&state, identity)["current"]["attributes"]["comment"],
+                "after"
+            );
+        }
+        project.no_changes();
+    }
+}
+
+#[test]
+fn failed_update_and_failed_create_each_get_their_own_fallback() {
+    const A: &str = "mock.test.resource.a";
+    const N: &str = "mock.test.resource.n";
+    for saved in [false, true] {
+        let project = Project::new(
+            r#"
+let a = mock.test.resource { name = "a" comment = "before" }
+let c = mock.test.resource { name = "c" comment = "before" }
+"#,
+        );
+        project.success(&project.apply(false, None));
+        let prior = row(&project.state(), "a").clone();
+        project.source(
+            r#"
+let a = mock.test.resource { name = "a" comment = "after" }
+let n = mock.test.resource { name = "n" }
+let c = mock.test.resource { name = "c" comment = "after" }
+"#,
+        );
+        let message = failure(
+            &project.apply(saved, Some("mock.test.resource.a,mock.test.resource.n")),
+            A,
+        );
+        assert!(
+            row_failure_message(&message, A).contains(&refresh_advice(&project, saved)),
+            "{message}"
+        );
+        let identifier = created_identifier(row_failure_message(&message, N));
+        let state = project.state();
+        assert_eq!(row(&state, "a"), &prior, "{message}");
+        assert_eq!(
+            row(&state, "n")["current"]["kind"],
+            "create_outcome_unknown"
+        );
+        assert_eq!(
+            row(&state, "c")["current"]["attributes"]["comment"],
+            "after"
+        );
+        assert_eq!(state["resources"].as_array().unwrap().len(), 3);
+        let cloud: Value =
+            serde_json::from_slice(&fs::read(project.0.path().join("mock.json")).unwrap()).unwrap();
+        let (expected_identifier, _) = cloud["states"]
+            .as_object()
+            .unwrap()
+            .iter()
+            .find(|(_, attributes)| attributes["name"] == "n")
+            .expect("the reported identifier must belong to n");
+        assert_eq!(identifier, expected_identifier);
+        let output = project.command(&["plan", "."]).output().unwrap();
+        let blocked = text(&output);
+        assert_eq!(output.status.code(), Some(1), "{blocked}");
+        assert!(blocked.contains(N), "{blocked}");
+        assert!(blocked.contains("its outcome is unknown"), "{blocked}");
+        project.import_to("n", identifier);
+        project.success(&project.apply(false, None));
+        fs::remove_file(project.0.path().join("import.crn")).unwrap();
+        let refresh = project
+            .command(&["state", "refresh", "."])
+            .output()
+            .unwrap();
+        assert_eq!(refresh.status.code(), Some(0), "{}", text(&refresh));
+        let state = project.state();
+        assert_eq!(
+            row(&state, "a")["current"]["attributes"]["comment"],
+            "after"
+        );
+        assert_eq!(row(&state, "n")["current"]["kind"], "applied");
+        assert_eq!(row(&state, "n")["current"]["identifier"], identifier);
+        project.no_changes();
+    }
+}
+
+#[test]
+fn failed_create_and_failed_replacement_keep_the_live_old_generation() {
+    const N: &str = "mock.test.resource.n";
+    let source = |comment: &str, key: &str, extra: &str| {
+        format!(
+            r#"
+let target = mock.test.resource {{
+  name_prefix = "target-"
+  comment = "{comment}"
+  replacement_key = "{key}"
+  directives {{ create_before_destroy = true }}
+}}
+let c = mock.test.resource {{ name = "c" comment = "{comment}" }}
+{extra}
+"#
+        )
+    };
+    for saved in [false, true] {
+        for old_deleted in [false, true] {
+            let project = Project::new(&source("before", "one", ""));
+            project.success(&project.apply(false, None));
+            let old = row(&project.state(), "target")["current"]["identifier"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            project.source(&source(
+                "after",
+                "two",
+                r#"let n = mock.test.resource { name = "n" }"#,
+            ));
+            let modes = if old_deleted {
+                vec![]
+            } else {
+                vec![
+                    ("CARINA_MOCK_DELETE_FAIL_FOR", TARGET),
+                    ("CARINA_MOCK_DELETE_FAIL_IDENTIFIER", old.as_str()),
+                ]
+            };
+            let message = failure(
+                &project.apply_with_modes(
+                    saved,
+                    Some("mock.test.resource.n,mock.test.resource.target"),
+                    &modes,
+                ),
+                TARGET,
+            );
+            let n_identifier = created_identifier(row_failure_message(&message, N));
+            let target_identifier = created_identifier(row_failure_message(&message, TARGET));
+            assert_ne!(n_identifier, target_identifier);
+            assert_ne!(target_identifier, old);
+            let state = project.state();
+            let n = row(&state, "n");
+            let target = row(&state, "target");
+            for row in [n, target] {
+                assert_eq!(row["current"]["kind"], "create_outcome_unknown");
+            }
+            assert!(n["deposed"].as_array().is_none_or(Vec::is_empty));
+            let deposed = target["deposed"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            assert_eq!(deposed.len(), usize::from(!old_deleted));
+            if old_deleted {
+                assert!(!state.to_string().contains(&old), "{state:#}");
+            } else {
+                assert_eq!(deposed[0]["identifier"], old);
+            }
+            let cloud: Value =
+                serde_json::from_slice(&fs::read(project.0.path().join("mock.json")).unwrap())
+                    .unwrap();
+            assert_eq!(cloud["states"][n_identifier]["name"], "n");
+            let issued = target["current"]["issued_names"]["name"].as_str().unwrap();
+            assert!(issued.starts_with("target-"));
+            assert_eq!(cloud["states"][target_identifier]["name"], issued);
+            assert_eq!(cloud["states"][target_identifier]["replacement_key"], "two");
+            assert_eq!(
+                cloud["states"].as_object().unwrap().contains_key(&old),
+                !old_deleted
+            );
+            assert_eq!(
+                row(&state, "c")["current"]["attributes"]["comment"],
+                "after"
+            );
+            assert_eq!(state["resources"].as_array().unwrap().len(), 3);
+            project.clear_log();
+            let output = project.command(&["plan", "."]).output().unwrap();
+            let blocked = text(&output);
+            assert_eq!(output.status.code(), Some(1), "{blocked}");
+            assert!(blocked.contains("its outcome is unknown"), "{blocked}");
+            fs::write(
+                project.0.path().join("import.crn"),
+                format!(
+                    r#"
+import {{ to = mock.test.resource "n" id = "{n_identifier}" }}
+import {{ to = mock.test.resource "target" id = "{target_identifier}" }}
+"#
+                ),
+            )
+            .unwrap();
+            project.success(&project.apply(false, None));
+            fs::remove_file(project.0.path().join("import.crn")).unwrap();
+            let state = project.state();
+            for (identity, identifier) in [("n", n_identifier), ("target", target_identifier)] {
+                assert_eq!(row(&state, identity)["current"]["kind"], "applied");
+                assert_eq!(row(&state, identity)["current"]["identifier"], identifier);
+            }
+            assert!(!state.to_string().contains(&old), "{state:#}");
+            assert_eq!(project.operations("delete"), usize::from(!old_deleted));
+            project.no_changes();
+        }
+    }
+}
+
+#[test]
+fn two_failed_releases_keep_both_updated_rows() {
+    let source = |value: &str, extra: &str, plain: &str| {
+        format!(
+            r#"
+let a = mock.test.keyed_partial_update_list {{
+  name = "a"
+  target_group_attribute {{ key = "a" value = "{value}" }}
+  {extra}
+}}
+let b = mock.test.keyed_partial_update_list {{
+  name = "b"
+  target_group_attribute {{ key = "a" value = "{value}" }}
+  {extra}
+}}
+{plain}
+"#
+        )
+    };
+    for saved in [false, true] {
+        let project = Project::new(&source(
+            "1",
+            r#"target_group_attribute { key = "b" value = "2" }"#,
+            "",
+        ));
+        project.success(&project.apply(false, None));
+        let prior = project.state();
+        // The wildcard makes every update partial, so create the plain sibling.
+        project.source(&source(
+            "10",
+            "",
+            r#"let c = mock.test.resource { name = "c" comment = "after" }"#,
+        ));
+        let message = failure(
+            &project.apply_with_modes(
+                saved,
+                None,
+                &[
+                    ("CARINA_MOCK_PARTIAL_UPDATE_FOR", "*"),
+                    (
+                        "CARINA_MOCK_PARTIAL_UPDATE_MISSING",
+                        "target_group_attributes",
+                    ),
+                ],
+            ),
+            "mock.test.keyed_partial_update_list.a",
+        );
+        for identity in ["a", "b"] {
+            let address = format!("mock.test.keyed_partial_update_list.{identity}");
+            let sentence = row_failure_message(&message, &address);
+            assert!(
+                sentence.contains(&format!(
+                    "cannot release keyed list entries for {address}.target_group_attributes"
+                )),
+                "{message}"
+            );
+            assert!(
+                sentence.contains(
+                    "the state holds the updated values; only the key release was not recorded"
+                ),
+                "{message}"
+            );
+        }
+        let state = project.state();
+        for identity in ["a", "b"] {
+            let current = &row(&state, identity)["current"];
+            assert_eq!(current["kind"], "applied");
+            assert_eq!(
+                current["identifier"],
+                row(&prior, identity)["current"]["identifier"]
+            );
+            assert_eq!(
+                current["partial_read"]["missing_attributes"],
+                serde_json::json!(["target_group_attributes"])
+            );
+        }
+        assert_eq!(row(&state, "c")["current"]["kind"], "applied");
+        assert_eq!(
+            row(&state, "c")["current"]["attributes"]["comment"],
+            "after"
+        );
+        assert!(row(&state, "c")["current"]["partial_read"].is_null());
+        assert_eq!(state["resources"].as_array().unwrap().len(), 3);
         project.success(&project.apply(false, None));
         project.no_changes();
     }

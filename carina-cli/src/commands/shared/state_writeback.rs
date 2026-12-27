@@ -435,7 +435,10 @@ struct StateRowEncoding {
 impl StateRowEncoding {
     fn check(&self, _id: &ResourceId) -> Result<(), AppError> {
         #[cfg(any(test, feature = "test-utils"))]
-        if self.fail_row.as_deref() == Some(_id.to_string().as_str()) {
+        if self.fail_row.as_deref().is_some_and(|fail_row| {
+            let id = _id.to_string();
+            fail_row.split(',').any(|address| address == id)
+        }) {
             return Err(AppError::from_resource_state_encoding(
                 _id.clone(),
                 carina_state::ResourceStateEncodingError::StateRowProjection(
