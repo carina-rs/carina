@@ -1956,10 +1956,7 @@ fn decompose_with_moved_origins<'a, S>(
         }
     }
 
-    for resource in sorted_resources
-        .iter()
-        .chain(runtime_synthesized_resources.iter())
-    {
+    for resource in sorted_resources {
         let row_result = (|| -> Result<(), WritebackConflict> {
             if let Some(applied) = applied_states.get(&resource.id) {
                 add_applied(&mut wb, resource, applied)?;
@@ -1986,6 +1983,13 @@ fn decompose_with_moved_origins<'a, S>(
             Ok(())
         })();
         wb.note_conflict(row_result);
+    }
+
+    for resource in runtime_synthesized_resources {
+        if let Some(applied) = applied_states.get(&resource.id) {
+            let row_result = add_applied(&mut wb, resource, applied);
+            wb.note_conflict(row_result);
+        }
     }
 
     let runtime_by_delete: HashMap<_, _> = runtime_replacements
@@ -2289,7 +2293,6 @@ fn recover_failed_upsert<S>(
     failures: &mut Vec<PendingRowFailure>,
 ) -> Option<StateRowFallback> {
     let id = &planned.resource.id;
-    state.restore_resource_row(inputs.prior, id);
     let Some(record) = planned.source.fresh_create_record() else {
         if let UpsertSource::Complete {
             state: updated,
@@ -8385,6 +8388,87 @@ mod apply_state_save_tests {
                     && row.resource_type() == child_id.resource_type
                     && row.identity().as_str() == "validation_records[0]"),
             "runtime-synthesized child must be persisted in state"
+        );
+    }
+
+    #[test]
+    fn runtime_synthesized_resource_without_applied_result_preserves_prior_row() {
+        let runtime_child = resolved(
+            Resource::with_provider("mock", "test.resource", "rs[0]", None)
+                .with_test_binding("rs[0]")
+                .with_attribute("name", Value::Concrete(ConcreteValue::String("a".into()))),
+        );
+        let id = runtime_child.id.clone();
+        let current_state = State::<carina_core::resource::NoPlaceholder>::existing(
+            id.clone(),
+            HashMap::from([
+                (
+                    "name".into(),
+                    Value::Concrete(ConcreteValue::String("a".into())),
+                ),
+                (
+                    "parent".into(),
+                    Value::Concrete(ConcreteValue::String("x-id".into())),
+                ),
+            ]),
+        )
+        .with_identifier("child-id");
+        let mut prior_row =
+            ResourceState::from_provider_state("test.resource", "rs[0]", "mock", &current_state)
+                .unwrap();
+        prior_row.binding = Some(absolute_binding("rs[0]"));
+        prior_row.dependency_bindings =
+            crate::test_support::persisted([ResolvedResourceId::with_provider_identity(
+                "mock",
+                "test.resource",
+                "x",
+                None,
+            )]);
+        let before = serde_json::to_value(&prior_row).unwrap();
+        let mut state_file = StateFile::new();
+        state_file.upsert_resource(prior_row).unwrap();
+        let mut result = ExecutionResult::empty();
+        result.runtime_synthesized_resources.push(runtime_child);
+        result
+            .managed_current
+            .insert(id.clone(), Current::from_state(current_state));
+        assert!(matches!(
+            result.managed_current.get(&id),
+            Some(Current::Present(_))
+        ));
+        assert!(!result.applied_states.contains_key(&id));
+        let cumulative = carina_core::test_utils::execution_checkpoint(result);
+        let plan = Plan::new();
+        let schemas = SchemaRegistry::new();
+
+        let writeback = decompose(DecomposeInput {
+            state_file: &state_file,
+            sorted_resources: &[],
+            runtime_synthesized_resources: &cumulative.runtime_synthesized_resources,
+            managed_current: &cumulative.managed_current,
+            applied_states: &cumulative.applied_states,
+            plan: &plan,
+            successfully_deleted: &cumulative.successfully_deleted,
+            failed_refreshes: &cumulative.failed_refreshes,
+            schemas: &schemas,
+        })
+        .unwrap();
+        assert!(writeback.upserts.is_empty());
+
+        let state = build_state_after_apply(
+            ApplyStateSave {
+                state_file,
+                sorted_resources: &[],
+                cumulative: &cumulative,
+                plan: &plan,
+                schemas: &schemas,
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::to_value(state.find_resource_for_id(&id).unwrap()).unwrap(),
+            before
         );
     }
 

@@ -1352,9 +1352,6 @@ pub enum AppError {
     PrefixReconciliation(#[from] carina_state::PrefixReconciliationError),
 
     #[error(transparent)]
-    DuplicateCreateResource(#[from] carina_state::DuplicateCreateResource),
-
-    #[error(transparent)]
     WritebackConflict(#[from] WritebackConflict),
 
     #[error(
@@ -2064,7 +2061,6 @@ fn parse_failures_for_display(error: &AppError) -> Option<Vec<&carina_core::pars
         | AppError::StateForget(_)
         | AppError::LockedStateReload(_)
         | AppError::ResourceStateEncoding(_)
-        | AppError::DuplicateCreateResource(_)
         | AppError::WritebackConflict(_)
         | AppError::MoveWritebackBlocked { .. }
         | AppError::StateRecording(_)

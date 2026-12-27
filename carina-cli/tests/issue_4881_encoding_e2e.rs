@@ -248,6 +248,79 @@ fn failed_update_encoding_keeps_prior_row_and_saves_sibling() {
 }
 
 #[test]
+fn failed_runtime_child_delete_preserves_the_whole_prior_row() {
+    for saved in [false, true] {
+        let project = Project::new(
+            r#"
+let x = mock.test.resource { name = "x" }
+let producer = mock.test.deferred_source { name = "p" }
+let rs = for (_, v) in producer.generated_strings {
+  mock.test.resource { name = v parent = x.identifier }
+}
+"#,
+        );
+        project.success(&project.apply_with_modes(
+            false,
+            None,
+            &[("CARINA_MOCK_GENERATED_STRINGS", r#"["a","b"]"#)],
+        ));
+        let before = project.state();
+        let prior = row(&before, "rs[0]").clone();
+        assert_eq!(
+            prior["current"]["attributes"]["parent"],
+            row(&before, "x")["current"]["attributes"]["identifier"]
+        );
+        assert!(
+            prior["dependency_bindings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|dependency| dependency["identity"] == "x")
+        );
+        project.source(
+            r#"
+let x = mock.test.resource { name = "x" }
+let producer = mock.test.deferred_source { name = "p2" }
+let rs = for (_, v) in producer.generated_strings {
+  mock.test.resource { name = v }
+}
+"#,
+        );
+        let output = project.apply_with_modes(
+            saved,
+            None,
+            &[
+                ("CARINA_MOCK_GENERATED_STRINGS", r#"["a","b"]"#),
+                ("CARINA_MOCK_DELETE_FAIL_FOR", "mock.test.resource.rs[0]"),
+            ],
+        );
+        let message = text(&output);
+        assert_eq!(output.status.code(), Some(1), "{message}");
+        assert!(
+            message.contains(
+                "CARINA_MOCK_DELETE_FAIL_FOR requested delete failure for test.resource.rs[0]"
+            ),
+            "{message}"
+        );
+        assert!(
+            !message.contains("provider operation finished but row"),
+            "{message}"
+        );
+        let state = project.state();
+        let retained = row(&state, "rs[0]");
+        assert_eq!(retained, &prior, "{message}");
+        assert!(
+            retained["dependency_bindings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|dependency| dependency["identity"] == "x"),
+            "dependency on x must survive the failed delete: {message}"
+        );
+    }
+}
+
+#[test]
 fn failed_update_encoding_keeps_the_returned_identifier_and_refreshes_without_another_create() {
     for saved in [false, true] {
         let project = Project::new(

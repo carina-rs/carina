@@ -245,25 +245,34 @@ where
         ShutdownPhase::Running if !already_cancelled => {}
         ShutdownPhase::Running | ShutdownPhase::Graceful | ShutdownPhase::CleanupPriority => {
             if let Some(stage_result) = result.as_ref() {
-                let failure = stage_result
-                    .as_ref()
-                    .err()
-                    .and_then(|error| error.state_save_failure_kind());
-                let message = match failure {
-                    Some(SaveFailureKind::Unconfirmed) => {
-                        state_flush_timeout_message(budget, context.project_dir)
-                    }
-                    Some(SaveFailureKind::Failed) | None => cleanup_stage_terminal_message(
-                        stage_result,
-                        "state flushed.",
-                        "state flush failed",
-                    ),
-                };
-                eprintln!("{}", message);
+                eprintln!(
+                    "{}",
+                    state_flush_terminal_message(stage_result, budget, context.project_dir)
+                );
             }
         }
     }
     result
+}
+
+fn state_flush_terminal_message<T>(
+    result: &Result<T, AppError>,
+    budget: CleanupBudget,
+    project_dir: &Path,
+) -> String {
+    let failure = result
+        .as_ref()
+        .err()
+        .and_then(|error| error.state_save_failure_kind());
+    match failure {
+        Some(SaveFailureKind::Unconfirmed) => state_flush_timeout_message(budget, project_dir),
+        None if matches!(result, Err(AppError::StateRecording(_))) => {
+            "Cancellation cleanup: state flushed.".to_owned()
+        }
+        Some(SaveFailureKind::Failed) | None => {
+            cleanup_stage_terminal_message(result, "state flushed.", "state flush failed")
+        }
+    }
 }
 
 fn cleanup_stage_terminal_message<T, E: std::fmt::Display>(
@@ -315,6 +324,40 @@ mod tests {
                 "state lock release failed",
             ),
             "Cancellation cleanup: state lock release failed: simulated S3 timeout"
+        );
+    }
+
+    #[test]
+    fn recorded_row_failure_reports_a_successful_cleanup_flush() {
+        let result = crate::error::StateRecordingFailures::finish(
+            vec![crate::error::StateRowFailure::new(
+                carina_core::resource::ResourceId::with_provider_identity(
+                    "mock",
+                    "test.resource",
+                    "target",
+                    None,
+                ),
+                crate::error::StateRowFallback::NoRow,
+                AppError::Validation("row failed".into()),
+            )],
+            vec![],
+            Path::new("."),
+        );
+        let budget = CleanupBudget::TWO_SECOND;
+        assert_eq!(
+            state_flush_terminal_message(&result, budget, Path::new(".")),
+            "Cancellation cleanup: state flushed."
+        );
+        let Err(AppError::StateRecording(failures)) = result else {
+            panic!("the row failure must remain available to the caller");
+        };
+        assert_eq!(failures.rows().len(), 1);
+        assert!(failures.to_string().contains("row failed"));
+
+        let not_saved: Result<(), AppError> = Err(AppError::Validation("nothing written".into()));
+        assert_eq!(
+            state_flush_terminal_message(&not_saved, budget, Path::new(".")),
+            cleanup_stage_terminal_message(&not_saved, "state flushed.", "state flush failed")
         );
     }
 
