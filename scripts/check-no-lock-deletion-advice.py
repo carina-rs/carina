@@ -24,7 +24,8 @@ LOCK_TARGET = (
 )
 FORMAT_ONLY_FILE = r"\b(?:file|it)\b[^,;:.!?]*?\bversion\s+line\b"
 TARGET = re.compile(
-    rf"(?:{LOCK_TARGET})|(?P<entry>\bentr(?:y|ies)\b)|(?:{FORMAT_ONLY_FILE})",
+    rf"(?P<lock_target>{LOCK_TARGET})|(?P<entry>\bentr(?:y|ies)\b)|"
+    rf"(?:{FORMAT_ONLY_FILE})|(?P<bare_lock>\block\b(?![.-]\w))",
     re.IGNORECASE,
 )
 LOCK_CONTEXT = re.compile(
@@ -107,7 +108,7 @@ def rust_strings(text):
             yield literal, text.count("\n", 0, match.start()) + 1
 
 
-def deletion_advice(sentence, previous_sentence=""):
+def deletion_advice(sentence, previous_sentence="", rust=False):
     # Formatting and quote marks do not change which noun is the object.
     sentence = re.sub(r"[`'\"*_]", "", sentence)
     previous_sentence = re.sub(r"[`'\"*_]", "", previous_sentence)
@@ -121,14 +122,27 @@ def deletion_advice(sentence, previous_sentence=""):
                      or ANTECEDENT.search(previous_sentence))):
             return True
         for target in TARGET.finditer(sentence):
+            gap = sentence[verb.end():target.start()]
+            if target.group("bare_lock") and not (
+                re.fullmatch(r"\s+the\s+", gap, re.IGNORECASE)
+                and re.search(r"\bcarina\s+init\b|\{init\}|\bproviders?\b", sentence,
+                              re.IGNORECASE)
+            ):
+                continue
             if target.group("entry") and not (
                 LOCK_CONTEXT.search(sentence)
                 or re.search(r"\bcarina\s+init\b|\bentr(?:y|ies)\s+from\b", sentence,
                              re.IGNORECASE)
+                or (rust and re.search(r"\{[^{}]*\}", sentence)
+                    and not re.search(r"\b(?:cache|cached|resource|state)\s+$",
+                                      sentence[:target.start()], re.IGNORECASE))
             ):
                 continue
             if (target.start() >= verb.end()
-                    and OBJECT_GAP.fullmatch(sentence[verb.end():target.start()])):
+                    and (OBJECT_GAP.fullmatch(gap)
+                         or (target.group("lock_target")
+                             and re.fullmatch(r"\s+[^,;:]*\bfrom\s+(?:the\s+)?", gap,
+                                              re.IGNORECASE)))):
                 if not moving or "aside" in verb[0].lower() or re.match(
                     r"\s+aside\b", sentence[target.end():], re.IGNORECASE
                 ):
@@ -163,7 +177,7 @@ def scan(root):
         for literal, line in strings:
             previous_sentence = ""
             for location, sentence in sentences(literal, line):
-                if deletion_advice(sentence, previous_sentence):
+                if deletion_advice(sentence, previous_sentence, rust=path.suffix == ".rs"):
                     hits.append((name, location, sentence))
                 previous_sentence = sentence
     return hits

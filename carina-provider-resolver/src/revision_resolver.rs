@@ -482,10 +482,13 @@ mod revision_artifact_selection {
             let init = ProjectCommand::for_display_path("init", project_dir.display());
             match self {
                 Self::Pinned => {
+                    let upgrade =
+                        ProjectCommand::for_display_path("init --upgrade", project_dir.display());
                     let consent_notice =
                         revision_entry_removal_consent_notice(project_dir.display());
                     format!(
-                        "If the rebuilt artifact differs from the pinned sha256, remove this provider's \
+                        "After pushing or choosing a new commit, run `{upgrade}`. \
+                         If the rebuilt artifact differs from the pinned sha256, remove this provider's \
                          entry from carina-providers.lock and run `{init}`. {consent_notice}"
                     )
                 }
@@ -3714,9 +3717,13 @@ mod tests {
         assert_eq!(
             error,
             format!(
-                "All artifacts in successful workflow runs for {}@{} have expired: first-build, second-build. Re-run CI for this commit or push a new commit (or point `revision` at one). If the rebuilt artifact differs from the pinned sha256, remove this provider's entry from carina-providers.lock and run `{}`. Removing the entry also removes the consent to the provider's egress hosts and credential variables, so `{}` asks for it again.",
+                "All artifacts in successful workflow runs for {}@{} have expired: first-build, second-build. Re-run CI for this commit or push a new commit (or point `revision` at one). After pushing or choosing a new commit, run `{}`. If the rebuilt artifact differs from the pinned sha256, remove this provider's entry from carina-providers.lock and run `{}`. Removing the entry also removes the consent to the provider's egress hosts and credential variables, so `{}` asks for it again.",
                 test_source(),
                 test_sha(),
+                ProjectCommand::for_display_path(
+                    "init --upgrade",
+                    ResolvedPath::new(project_dir).unwrap().display()
+                ),
                 ProjectCommand::for_display_path(
                     "init",
                     ResolvedPath::new(project_dir).unwrap().display()

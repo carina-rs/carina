@@ -7,6 +7,7 @@ site/src/content/reference/cli/init.md	1	- If it contains nothing but the `versi
 # GitHub revision entries have no registry verification records (protocol §2 exception).
 carina-provider-resolver/src/revision_resolver.rs	1	If the rebuilt artifact differs from the pinned sha256, remove this provider's entry from carina-providers.lock and run `{init}`.
 carina-provider-resolver/src/verified_artifact.rs	1	Push a new commit (or point `revision` at one) and run `{}`, or remove this provider's entry from carina-providers.lock and run `{}` to accept the current build.
+carina-provider-resolver/src/verified_artifact.rs	1	Removing the entry also removes the consent to the provider's egress hosts and credential variables, so `{}` asks for it again.
 site/src/content/providers/writing/getting-started.md	1	Push a new commit, or point `revision` at one, and run `carina init --upgrade`; or accept the new build by removing the provider's entry from `carina-providers.lock` and running `carina init`.
 site/src/content/providers/writing/getting-started.md	1	Removing the entry also removes your consent to the provider's egress hosts and credential variables, so `carina init` asks for it again; without a terminal it fails unless you pass `--accept-egress` and `--accept-credentials`.
 

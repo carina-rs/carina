@@ -74,6 +74,11 @@ for advice in \
   'The lock entry needs to be removed from carina-providers.lock.' \
   'The lock file should never be regenerated.' \
   'Delete the lock file.' \
+  'Delete the lock and run `carina init` again.' \
+  'Delete the lock and run `{init}` again.' \
+  'Delete the lock for the aws provider.' \
+  'Remove the pinned aws provider block from the lock file.' \
+  'Delete the aws section from the lock file.' \
   'Deleting lock entries loses records.' \
   'Remove the lock entry.' \
   'Removing an entry from the provider lock loses records.' \
@@ -106,6 +111,18 @@ for prose in \
   'Clear the cache; retain the lock file.' \
   'The lock file records discovery. The recovery clears it.' \
   'Removing the entry is not a yank; it breaks lock-pinned resolutions.' \
+  'Release the lock.' \
+  'Release the lock and run `carina init`.' \
+  'remove the state lock' \
+  'Remove the state lock and run `carina init`.' \
+  'Delete the lock.' \
+  'Delete the lock and run `{}` again.' \
+  'Delete the lock and run `{other}` again.' \
+  'Remove the lock-pinned aws provider block.' \
+  'Remove the resource entry and run `{init}`.' \
+  'Remove the provider block from the configuration; the lock file keeps its entry.' \
+  'Remove the provider block from the configuration, then update the lock file.' \
+  'Remove the provider block from the configuration: the lock file keeps its entry.' \
   'Rename the provider block; keep the lock file.'; do
   printf '%s\n' "$prose" > "$fixture_dir/guide.md"
   assert_result 0 'OK:'
@@ -132,6 +149,25 @@ fn hint() {
 EOF
 track carina-example/src/lib.rs
 assert_result 1 'carina-example/src/lib.rs:2: new hit:'
+for advice in \
+  "Remove this provider's entry and run \`{init}\`." \
+  "If the change is legitimate, remove the '{}' entry and re-run \`{}\`." \
+  "Removing the entry also removes the consent to the provider's egress hosts and credential variables, so \`{}\` asks for it again."; do
+  printf 'fn hint() { let _ = "%s"; }\n' "$advice" > "$fixture_dir/carina-example/src/lib.rs"
+  assert_result 1 'carina-example/src/lib.rs:1: new hit:'
+done
+for prose in \
+  'Remove the resource entry.' \
+  'Remove the resource entry. Run `{init}`.' \
+  'Failed to remove the incomplete cache entry: {cleanup_error}.' \
+  'Remove the cached entry for {name}.' \
+  'Remove the resource entry for {name}.' \
+  'Remove the state entry for {name}.' \
+  'Release the lock and run `{init}`.' \
+  'Remove the state lock and run `{init}`.'; do
+  printf 'fn hint() { let _ = "%s"; }\n' "$prose" > "$fixture_dir/carina-example/src/lib.rs"
+  assert_result 0 'OK:'
+done
 cat > "$fixture_dir/carina-example/src/lib.rs" <<'EOF'
 fn hint() {
     let _ = r##"
