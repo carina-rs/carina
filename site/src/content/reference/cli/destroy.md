@@ -39,6 +39,14 @@ Maximum number of destroy effects executed concurrently. Defaults to `8`. The pr
 
 Every provider must load before destroy starts. Progress is shown the same way as for `carina apply`: spinners on a terminal, and plain lines with a periodic `… Still running` line otherwise (see [Progress output](/reference/cli/apply/#progress-output)).
 
+## Exports After a Destroy
+
+Destroy clears the `exports` values recorded in state only when every delete succeeded.
+
+If a delete failed or was skipped, its outcome is unknown, or the run was interrupted before the final state save, all export values stay exactly as they were before the run. Resources that were deleted are still removed from state, so the kept exports may include stale values that point at resources that no longer exist. `carina export` and configurations that read this state through `upstream_state` see those values until the next successful `carina apply` or `carina destroy`.
+
+To clear them, fix the cause and run `carina destroy` again. This also works when the interrupted run had already deleted every resource: destroy then finds no resources to destroy and clears the remaining exports without asking for confirmation.
+
 ## Backend Drift
 
 Before destroying resources, Carina checks the current project backend
