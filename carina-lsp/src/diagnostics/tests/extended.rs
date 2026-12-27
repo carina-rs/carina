@@ -1508,6 +1508,514 @@ fn anonymous_loop_import_to_legacy_diagnostic_has_exact_range() {
     );
 }
 
+fn state_block_destination_directory(main: &str, files: &[(&str, &str)]) -> tempfile::TempDir {
+    let directory = tempfile::tempdir().expect("create state-block diagnostic fixture");
+    for (filename, source) in [
+        ("providers.crn", "provider mock {}\n"),
+        (
+            "backend.crn",
+            "backend local { path = 'carina.state.json' }\n",
+        ),
+        ("main.crn", main),
+    ]
+    .into_iter()
+    .chain(files.iter().copied())
+    {
+        std::fs::write(directory.path().join(filename), source)
+            .expect("write state-block diagnostic fixture");
+    }
+    directory
+}
+
+fn state_block_destination_engine() -> DiagnosticEngine {
+    DiagnosticEngine::new(
+        loaded_providers_from_factories(vec![Box::new(
+            carina_provider_mock::ConfiguredBuiltinMock::new(
+                Default::default(),
+                carina_provider_mock::MockScope::memory(),
+            ),
+        )]),
+        vec!["mock".to_string()],
+    )
+}
+
+fn state_block_destination_diagnostic<'a>(
+    diagnostics: &'a [Diagnostic],
+    kind: &str,
+) -> &'a Diagnostic {
+    let matching = diagnostics
+        .iter()
+        .filter(|diagnostic| diagnostic.message.to_ascii_lowercase().contains(kind))
+        .collect::<Vec<_>>();
+    assert_eq!(matching.len(), 1, "{kind}: {diagnostics:#?}");
+    matching[0]
+}
+
+#[test]
+fn state_block_destination_undeclared_moved_diagnostic_is_on_to_address() {
+    let source = concat!(
+        "moved {\n",
+        "  from = mock.test.resource 'old'\n",
+        "  to = mock.test.resource 'new'\n",
+        "}\n",
+    );
+    let directory = state_block_destination_directory(
+        "let keep = mock.test.resource { name = 'k' }\n",
+        &[("moved.crn", source)],
+    );
+    let diagnostics = analyze_with_buffer(
+        &state_block_destination_engine(),
+        directory.path(),
+        "moved.crn",
+        source,
+    );
+    let diagnostic = state_block_destination_diagnostic(&diagnostics, "undeclared");
+    let message = diagnostic.message.to_ascii_lowercase();
+    assert!(
+        message.starts_with("undeclared `moved.to`"),
+        "{diagnostic:#?}"
+    );
+    assert_eq!(diagnostic.severity, Some(DiagnosticSeverity::ERROR));
+    assert_eq!(
+        diagnostic.range,
+        Range::new(Position::new(2, 7), Position::new(2, 31))
+    );
+    for fragment in [
+        "moved.to",
+        "mock.test.resource 'new'",
+        "no resource declares",
+        "removed",
+        "stop managing",
+    ] {
+        assert!(message.contains(fragment), "{diagnostic:#?}");
+    }
+    assert!(
+        message.contains("delete the block") && message.contains("declare "),
+        "{diagnostic:#?}",
+    );
+}
+
+#[test]
+fn state_block_destination_undeclared_import_diagnostic_is_on_to_address() {
+    let source = concat!(
+        "import {\n",
+        "  to = mock.test.resource 'new'\n",
+        "  id = 'resource-existing'\n",
+        "}\n",
+    );
+    let directory = state_block_destination_directory("", &[("import.crn", source)]);
+    let diagnostics = analyze_with_buffer(
+        &state_block_destination_engine(),
+        directory.path(),
+        "import.crn",
+        source,
+    );
+    let diagnostic = state_block_destination_diagnostic(&diagnostics, "undeclared");
+    let message = diagnostic.message.to_ascii_lowercase();
+    assert!(
+        message.starts_with("undeclared `import.to`"),
+        "{diagnostic:#?}"
+    );
+    assert_eq!(diagnostic.severity, Some(DiagnosticSeverity::ERROR));
+    assert_eq!(
+        diagnostic.range,
+        Range::new(Position::new(1, 7), Position::new(1, 31))
+    );
+    for fragment in [
+        "import.to",
+        "mock.test.resource 'new'",
+        "no resource declares",
+    ] {
+        assert!(message.contains(fragment), "{diagnostic:#?}");
+    }
+    assert!(
+        message.contains("delete the block") && message.contains("declare "),
+        "{diagnostic:#?}",
+    );
+    assert!(!message.contains("removed"), "{diagnostic:#?}");
+}
+
+#[test]
+fn state_block_destination_cross_file_duplicate_is_reported_in_each_open_document() {
+    for (main, target) in [
+        ("let new = mock.test.resource { name = 'a' }\n", "new"),
+        (
+            "let rs = for (_, x) in producer.generated_strings { mock.test.resource { name = x } }\n",
+            "rs[0]",
+        ),
+    ] {
+        let moved = format!(
+            "moved {{\n  from = mock.test.resource 'old'\n  to = mock.test.resource '{target}'\n}}\n"
+        );
+        let import = format!(
+            "import {{\n  to = mock.test.resource '{target}'\n  id = 'resource-existing'\n}}\n"
+        );
+        let directory = state_block_destination_directory(
+            main,
+            &[
+                (
+                    "producer.crn",
+                    "let producer = mock.test.deferred_source { name = 'producer' }\n",
+                ),
+                ("moved.crn", &moved),
+                ("import.crn", &import),
+            ],
+        );
+        for (filename, source, line) in [("moved.crn", &moved, 2), ("import.crn", &import, 1)] {
+            let diagnostics = analyze_with_buffer(
+                &state_block_destination_engine(),
+                directory.path(),
+                filename,
+                source,
+            );
+            let diagnostic = state_block_destination_diagnostic(&diagnostics, "duplicate");
+            let message = diagnostic.message.to_ascii_lowercase();
+            assert!(
+                !message.contains('/') && !message.contains('\\'),
+                "{target}: {filename}: duplicate paths must be relative: {diagnostic:#?}",
+            );
+            assert_eq!(diagnostic.severity, Some(DiagnosticSeverity::ERROR));
+            assert_eq!(
+                diagnostic.range,
+                Range::new(
+                    Position::new(line, 7),
+                    Position::new(
+                        line,
+                        7 + format!("mock.test.resource '{target}'").len() as u32
+                    ),
+                ),
+                "{target}: {filename}: {diagnostic:#?}",
+            );
+            for fragment in [target, "delete one of the blocks"] {
+                assert!(
+                    message.contains(fragment),
+                    "{target}: {filename}: {diagnostic:#?}"
+                );
+            }
+            for file in ["moved.crn", "import.crn"] {
+                let prefix = format!("{file}:");
+                assert!(
+                    message.match_indices(&prefix).any(|(offset, _)| {
+                        message[offset + prefix.len()..]
+                            .chars()
+                            .take_while(char::is_ascii_digit)
+                            .collect::<String>()
+                            .parse::<usize>()
+                            .is_ok_and(|line| (1..=4).contains(&line))
+                    }),
+                    "{target}: {filename}: missing file:line for {file}: {diagnostic:#?}",
+                );
+            }
+            assert!(
+                diagnostics.iter().all(|diagnostic| !diagnostic
+                    .message
+                    .to_ascii_lowercase()
+                    .contains("undeclared")),
+                "{target}: {filename}: {diagnostics:#?}",
+            );
+        }
+    }
+}
+
+#[test]
+fn state_block_destination_deferred_children_have_no_destination_diagnostic() {
+    for target in ["rs[0]", "rs[5]", "rs.a"] {
+        for (filename, source) in [
+            (
+                "moved.crn",
+                format!(
+                    "moved {{ from = mock.test.resource 'old' to = mock.test.resource '{target}' }}\n"
+                ),
+            ),
+            (
+                "import.crn",
+                format!(
+                    "import {{ to = mock.test.resource '{target}' id = 'resource-existing' }}\n"
+                ),
+            ),
+        ] {
+            let directory = state_block_destination_directory(
+                "let rs = for (_, x) in producer.generated_strings { mock.test.resource { name = x } }\n",
+                &[
+                    (
+                        "producer.crn",
+                        "let producer = mock.test.deferred_source { name = 'producer' }\n",
+                    ),
+                    (filename, &source),
+                ],
+            );
+            let diagnostics = analyze_with_buffer(
+                &state_block_destination_engine(),
+                directory.path(),
+                filename,
+                &source,
+            );
+            assert!(
+                diagnostics
+                    .iter()
+                    .all(|diagnostic| diagnostic.severity != Some(DiagnosticSeverity::ERROR)),
+                "{target}: {filename}: {diagnostics:#?}",
+            );
+        }
+    }
+}
+
+#[test]
+fn state_block_destination_anonymous_resource_without_schema_has_no_undeclared_diagnostic() {
+    for (filename, source) in [
+        (
+            "moved.crn",
+            "moved { from = awscc.ec2.Vpc 'old' to = awscc.ec2.Vpc 'awscc_ec2_vpc_0123456789abcdef' }\n",
+        ),
+        (
+            "import.crn",
+            "import { to = awscc.ec2.Vpc 'awscc_ec2_vpc_0123456789abcdef' id = 'vpc-existing' }\n",
+        ),
+    ] {
+        let directory = state_block_destination_directory(
+            "awscc.ec2.Vpc { cidr_block = '10.0.0.0/16' }\n",
+            &[
+                (
+                    "providers.crn",
+                    "provider awscc { source = 'file:///definitely-missing/broken.wasm' }\n",
+                ),
+                (filename, source),
+            ],
+        );
+        let diagnostics = analyze_with_buffer(&test_engine(), directory.path(), filename, source);
+        assert!(
+            diagnostics.iter().all(|diagnostic| {
+                !diagnostic
+                    .message
+                    .to_ascii_lowercase()
+                    .contains("undeclared")
+                    && !diagnostic
+                        .message
+                        .to_ascii_lowercase()
+                        .contains("no resource declares")
+            }),
+            "{filename}: {diagnostics:#?}",
+        );
+    }
+}
+
+#[test]
+fn state_block_destination_legacy_loop_has_no_second_undeclared_diagnostic() {
+    for (filename, source) in [
+        (
+            "moved.crn",
+            "moved {\n  from = mock.test.resource 'old'\n  to = mock.test.resource '_for0[0]'\n}\n",
+        ),
+        (
+            "import.crn",
+            "import {\n  to = mock.test.resource '_for0[0]'\n  id = 'resource-existing'\n}\n",
+        ),
+    ] {
+        let directory = state_block_destination_directory(
+            "for (_, x) in ['a'] { mock.test.resource { name = x } }\n",
+            &[(filename, source)],
+        );
+        let diagnostics = analyze_with_buffer(
+            &state_block_destination_engine(),
+            directory.path(),
+            filename,
+            source,
+        );
+        only_message_diagnostic(&diagnostics, "legacy synthetic loop address");
+        assert!(
+            diagnostics.iter().all(|diagnostic| {
+                !diagnostic
+                    .message
+                    .to_ascii_lowercase()
+                    .contains("undeclared")
+                    && !diagnostic
+                        .message
+                        .to_ascii_lowercase()
+                        .contains("no resource declares")
+            }),
+            "{filename}: {diagnostics:#?}",
+        );
+    }
+}
+
+#[test]
+fn state_block_destination_uses_expanded_module_children() {
+    for (target, undeclared) in [("c.new", false), ("c.typo", true)] {
+        let moved = format!(
+            "moved {{ from = mock.test.resource 'old' to = mock.test.resource '{target}' }}\n"
+        );
+        let directory = state_block_destination_directory(
+            "let m = use { source = './mod' }\nlet c = m { n = 'a' }\n",
+            &[("moved.crn", &moved)],
+        );
+        std::fs::create_dir(directory.path().join("mod")).unwrap();
+        std::fs::write(
+            directory.path().join("mod/arguments.crn"),
+            "arguments { n: String }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            directory.path().join("mod/main.crn"),
+            "let new = mock.test.resource { name = n }\n",
+        )
+        .unwrap();
+        let diagnostics = analyze_with_buffer(
+            &state_block_destination_engine(),
+            directory.path(),
+            "moved.crn",
+            &moved,
+        );
+        assert_eq!(
+            diagnostics.iter().any(|diagnostic| diagnostic
+                .message
+                .to_ascii_lowercase()
+                .contains("undeclared")),
+            undeclared,
+            "{target}: {diagnostics:#?}"
+        );
+        assert_eq!(
+            diagnostics
+                .iter()
+                .filter(|diagnostic| diagnostic.severity == Some(DiagnosticSeverity::ERROR))
+                .count(),
+            usize::from(undeclared),
+            "{target}: unexpected error diagnostics: {diagnostics:#?}"
+        );
+    }
+}
+
+#[test]
+fn state_block_destination_stays_silent_when_modules_cannot_expand() {
+    let moved = "moved { from = mock.test.resource 'old' to = mock.test.resource 'c.new' }\n";
+    let main = "let m = use { source = './missing-module' }\nlet c = m {}\n";
+    let directory = state_block_destination_directory(main, &[("moved.crn", moved)]);
+    let engine = state_block_destination_engine();
+    let root_diagnostics = analyze_with_buffer(&engine, directory.path(), "main.crn", main);
+    assert!(
+        root_diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.severity == Some(DiagnosticSeverity::ERROR)),
+        "the missing module must prevent expansion: {root_diagnostics:#?}"
+    );
+    let diagnostics = analyze_with_buffer(&engine, directory.path(), "moved.crn", moved);
+    assert!(
+        diagnostics.iter().all(|diagnostic| !diagnostic
+            .message
+            .to_ascii_lowercase()
+            .contains("undeclared")),
+        "{diagnostics:#?}"
+    );
+    assert!(
+        diagnostics
+            .iter()
+            .all(|diagnostic| diagnostic.severity != Some(DiagnosticSeverity::ERROR)),
+        "unexpected errors in the moved-block document: {diagnostics:#?}"
+    );
+}
+
+#[test]
+fn state_block_destination_uses_anonymous_module_provenance_including_bound_nested_calls() {
+    for nested in [false, true] {
+        for bound in [false, true] {
+            let child = if nested { "child.new" } else { "new" };
+            let moved = format!(
+                "moved {{ from = mock.test.resource 'old' to = mock.test.resource 'm_1111111111111111.{child}' }}\n"
+            );
+            let call = if bound {
+                "let m_5ed0a43f43d0027a = m { n = 'a' }\n"
+            } else {
+                "m { n = 'a' }\n"
+            };
+            let directory = state_block_destination_directory(
+                &format!("let m = use {{ source = './mod' }}\n{call}"),
+                &[("moved.crn", &moved)],
+            );
+            std::fs::create_dir(directory.path().join("mod")).unwrap();
+            std::fs::write(
+                directory.path().join("mod/arguments.crn"),
+                "arguments { n: String }\n",
+            )
+            .unwrap();
+            if nested {
+                std::fs::create_dir(directory.path().join("mod/inner")).unwrap();
+                std::fs::write(
+                    directory.path().join("mod/inner/arguments.crn"),
+                    "arguments { n: String }\n",
+                )
+                .unwrap();
+                std::fs::write(
+                    directory.path().join("mod/main.crn"),
+                    "let inner = use { source = './inner' }\nlet child = inner { n = n }\n",
+                )
+                .unwrap();
+                std::fs::write(
+                    directory.path().join("mod/inner/main.crn"),
+                    "let new = mock.test.resource { name = n }\n",
+                )
+                .unwrap();
+            } else {
+                std::fs::write(
+                    directory.path().join("mod/main.crn"),
+                    "let new = mock.test.resource { name = n }\n",
+                )
+                .unwrap();
+            }
+            let diagnostics = analyze_with_buffer(
+                &state_block_destination_engine(),
+                directory.path(),
+                "moved.crn",
+                &moved,
+            );
+            assert_eq!(
+                diagnostics
+                    .iter()
+                    .any(|diagnostic| diagnostic.message.contains("Undeclared `moved.to`")),
+                bound,
+                "nested={nested}, bound={bound}: {diagnostics:#?}"
+            );
+            assert_eq!(
+                diagnostics
+                    .iter()
+                    .filter(|diagnostic| diagnostic.severity == Some(DiagnosticSeverity::ERROR))
+                    .count(),
+                usize::from(bound),
+                "nested={nested}, bound={bound}: unexpected error diagnostics: {diagnostics:#?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn state_block_destination_unbound_deferred_loop_defers_anonymous_addresses_only() {
+    for (target, undeclared) in [
+        ("mock_test_resource_01234567", false),
+        ("typo[0]", true),
+        ("new", true),
+    ] {
+        let moved = format!(
+            "moved {{ from = mock.test.resource 'old' to = mock.test.resource '{target}' }}\n"
+        );
+        let directory = state_block_destination_directory(
+            "let producer = mock.test.deferred_source { name = 'producer' }\nfor (_, x) in producer.generated_strings { mock.test.resource { name = x } }\n",
+            &[("moved.crn", &moved)],
+        );
+        let diagnostics = analyze_with_buffer(
+            &state_block_destination_engine(),
+            directory.path(),
+            "moved.crn",
+            &moved,
+        );
+        assert_eq!(
+            diagnostics.iter().any(|diagnostic| diagnostic
+                .message
+                .to_ascii_lowercase()
+                .contains("undeclared")),
+            undeclared,
+            "{target}: {diagnostics:#?}"
+        );
+    }
+}
+
 #[test]
 fn plain_anonymous_identity_collision_is_reported_on_each_authored_resource() {
     let source = concat!(

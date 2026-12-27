@@ -702,7 +702,7 @@ fn moved_from_kept_anonymous_resource_fails_before_create() {
     assert_kept_anonymous_resource_state_block_collision(
         |identity| {
             format!(
-                "moved {{\n  from = mock.test.resource '{identity}'\n  to = mock.test.resource 'other'\n}}\n"
+                "let other = mock.test.resource {{ name = 'other' }}\nmoved {{\n  from = mock.test.resource '{identity}'\n  to = mock.test.resource 'other'\n}}\n"
             )
         },
         |identity| {

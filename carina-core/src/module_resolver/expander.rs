@@ -4521,7 +4521,7 @@ pub fn instance_prefix_for_call(call: &ModuleCall) -> String {
 /// Split a module-instance prefix into `(module_name, simhash)` when the
 /// tail looks like a 16-hex SimHash. Returns `None` for non-synthetic prefixes
 /// (user-written binding names, pre-SimHash state formats, etc.).
-pub(super) fn parse_synthetic_instance_prefix(prefix: &str) -> Option<(&str, SimHash)> {
+pub(crate) fn parse_synthetic_instance_prefix(prefix: &str) -> Option<(&str, SimHash)> {
     let (module, hex) = prefix.rsplit_once('_')?;
     let simhash = SimHash::parse_16_hex(hex)?;
     if module.is_empty() {
@@ -4532,7 +4532,7 @@ pub(super) fn parse_synthetic_instance_prefix(prefix: &str) -> Option<(&str, Sim
 
 /// Split a resource name into `(instance_prefix, rest)` at the first `.`, or
 /// return `None` if it has no dot (no module instance prefix at all).
-pub(super) fn split_instance_prefix(name: &str) -> Option<(&str, &str)> {
+pub(crate) fn split_instance_prefix(name: &str) -> Option<(&str, &str)> {
     name.split_once('.')
 }
 

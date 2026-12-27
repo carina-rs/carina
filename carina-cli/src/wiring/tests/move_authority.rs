@@ -334,8 +334,56 @@ async fn moved_plan_into_module_same_provider_instance() {
 }
 
 #[tokio::test]
-async fn moved_plan_undeclared_destination_keeps_source_instance() {
-    assert_move(Project::new(None, false, false), "target").await;
+async fn moved_plan_rejects_undeclared_destination() {
+    let project = Project::new(None, false, false);
+    let before = std::fs::read(project.directory.path().join("carina.state.json")).unwrap();
+    let error = project
+        .plan()
+        .await
+        .expect_err("an undeclared target cannot authorize a plan");
+    let message = crate::error::format_error_with_source_chain(&error);
+    assert!(
+        message.contains("Undeclared")
+            && message.contains("moved.to")
+            && message.contains("target"),
+        "{message}"
+    );
+    assert_eq!(
+        std::fs::read(project.directory.path().join("carina.state.json")).unwrap(),
+        before
+    );
+}
+
+#[tokio::test]
+async fn explicit_move_reports_provider_mismatch_before_a_declared_source_collision() {
+    let project = Project::cross_instance_with_separate_moved_file();
+    std::fs::write(
+        project.directory.path().join("old.crn"),
+        "let old = mock.test.resource { name = 'thing' directives { provider = first } }\n",
+    )
+    .unwrap();
+    let before = std::fs::read(project.directory.path().join("carina.state.json")).unwrap();
+    let error = project
+        .plan()
+        .await
+        .expect_err("cross-instance move must fail before pair collisions");
+    let AppError::ResolvedMove(carina_core::effect::ResolvedMoveMismatch::ProviderInstance {
+        location: Some(location),
+        from,
+        to,
+    }) = error
+    else {
+        panic!("expected the located provider-instance mismatch: {error}");
+    };
+    assert_eq!(from.provider_instance(), Some("first"));
+    assert_eq!(to.provider_instance(), Some("second"));
+    assert!(location.file().path().ends_with("moved.crn"));
+    assert_eq!(location.span().start_line(), 4);
+    assert_eq!(location.span().start_column(), 10);
+    assert_eq!(
+        std::fs::read(project.directory.path().join("carina.state.json")).unwrap(),
+        before
+    );
 }
 
 #[test]
@@ -351,15 +399,14 @@ fn moved_present_row_without_loaded_token_is_an_error() {
         ))
         .unwrap();
     let mut warnings = Vec::new();
-    let result = resolve_explicit_moved_blocks(
+    let Err(error) = resolve_explicit_moved_blocks(
         &parsed.state_blocks,
         &Some(state),
-        std::iter::empty(),
+        |_| None,
         &mut |warning| warnings.push(warning),
-    );
-    let error = result
-        .err()
-        .expect("a present in-memory row cannot authorize a move");
+    ) else {
+        panic!("a present in-memory row cannot authorize a move");
+    };
     assert!(
         error.to_string().contains("not read from a state document"),
         "{error}"

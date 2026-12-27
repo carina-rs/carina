@@ -1668,7 +1668,7 @@ fn saved_plan_import_rehydration_respects_current_provider_instance() {
     )];
     parsed.state_blocks = vec![carina_core::parser::StateBlock::Import {
         to: carina_core::parser::StateBlockAddress::new("mock", "test.resource", "example"),
-        to_span: None,
+        to_location: None,
         id: string_value("provider-id"),
     }];
     let identifiers = carina_core::validation::deferred_types::with_session_for_test(
@@ -1681,6 +1681,65 @@ fn saved_plan_import_rehydration_respects_current_provider_instance() {
         !identifiers.contains_key(&planned_id),
         "a current import routed to a different provider instance must not rehydrate the saved effect"
     );
+}
+
+#[test]
+fn saved_plan_import_rehydration_uses_deferred_template_provider_instance() {
+    use carina_core::parser::{
+        DeferredForExpression, DeferredForTarget, ForBinding, ResolvedDeferredForExpressions,
+    };
+    let planned_id = carina_core::resource::ResolvedResourceId::with_provider_identity(
+        "mock",
+        "test.resource",
+        "rs[0]",
+        Some("second".into()),
+    );
+    let mut plan = Plan::new();
+    plan.add(carina_core::effect::Effect::Import {
+        id: planned_id.clone(),
+        identifier: string_value("saved-id"),
+    });
+    for (instance, matches_plan) in [("second", true), ("other", false)] {
+        let mut parsed = carina_core::parser::ExpandedInferredFile::default();
+        parsed.replace_deferred_for_expressions(
+            ResolvedDeferredForExpressions::from_expressions_for_test([
+                DeferredForExpression::new(
+                    None,
+                    1,
+                    "for (_, x) in producer.items".into(),
+                    DeferredForTarget::bound(absolute_binding("rs")).unwrap(),
+                    Value::Concrete(ConcreteValue::List(Vec::new())),
+                    ForBinding::Indexed("_".into(), "x".into()),
+                    Resource::with_provider(
+                        "mock",
+                        "test.resource",
+                        "template",
+                        Some(instance.into()),
+                    ),
+                ),
+            ]),
+        );
+        parsed.state_blocks = vec![carina_core::parser::StateBlock::Import {
+            to: carina_core::parser::StateBlockAddress::new("mock", "test.resource", "rs[0]"),
+            to_location: None,
+            id: string_value("current-id"),
+        }];
+        let identifiers = carina_core::validation::deferred_types::with_session_for_test(
+            &carina_core::parser::LoadedProviderContext::empty_for_test(),
+            |session| import_identifiers_from_current_config(&plan, &parsed, session),
+        )
+        .unwrap();
+        assert_eq!(
+            identifiers.contains_key(planned_id.as_inner()),
+            matches_plan
+        );
+        if matches_plan {
+            assert!(matches!(
+                &identifiers[planned_id.as_inner()],
+                Value::Concrete(ConcreteValue::String(value)) if value.diagnostic_literal() == Some("current-id")
+            ));
+        }
+    }
 }
 
 #[tokio::test]

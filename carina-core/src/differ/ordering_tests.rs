@@ -357,7 +357,7 @@ fn issue_4491_stateless_orphan_dependencies_survive_current_round_trip() {
 }
 
 #[test]
-fn issue_4491_moved_orphan_to_undeclared_address_keeps_source_provider_route() {
+fn issue_4491_orphan_address_projection_keeps_source_provider_route() {
     use crate::effect::ResolvedMove;
     use crate::parser::MovedAddresses;
     use crate::resource::ResolvedResourceId;
@@ -378,7 +378,7 @@ fn issue_4491_moved_orphan_to_undeclared_address_keeps_source_provider_route() {
         &MovedAddresses::new("mock", "test.resource", "old_name", "new_name"),
         &crate::state_document::StateRowId::for_test(from.clone()),
     )
-    .expect("an undeclared move target inherits the source provider instance");
+    .expect("address projection inherits the source provider instance");
     let authority = resolved_move.authority();
     let state: State =
         State::existing(from.as_inner().clone(), HashMap::new()).with_identifier("object-123");
@@ -386,7 +386,7 @@ fn issue_4491_moved_orphan_to_undeclared_address_keeps_source_provider_route() {
     directives.provider_instance = Some("source".to_string());
     let mut orphans = Orphans::from([(from, Orphan::from_state(state, None, directives))]);
 
-    // With no desired resources, move materialization retains this as an orphan.
+    // Recovery address projection must retain the orphan's provider route.
     assert!(orphans.rekey(&authority).unwrap());
     assert!(orphans.get(authority.from()).is_none());
     let orphan = orphans

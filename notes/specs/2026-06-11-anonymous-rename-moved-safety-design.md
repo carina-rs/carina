@@ -450,6 +450,21 @@ block also claims nothing (see "Only effective blocks claim"), so a stale
 `from` cannot pin the block's `to` out of heuristic reconciliation
 either — the warning and the claim release act together.
 
+**Undeclared destinations are errors (2026-12-27, carina#4839).** The two
+rules above apply only when a resource declares `to`. A `moved` or `import`
+block whose `to` no resource declares is an error at validate, whatever the
+state holds, so a leftover block stops every environment until it is deleted.
+A child of a bound `for` whose list is unknown stays allowed until apply. An
+address that only an unbound `for` with an unknown list could produce is an
+error at plan. An address inside a module called without `let` that differs from
+a declared one only in the instance hash is judged at plan, after
+`reconcile_anonymous_module_instances` has run. `destroy` and `state refresh` do
+not make this check.
+
+**One block per destination (carina#4697, carina#2780).** At most one `moved`
+or `import` block may name a destination; validate rejects a second one. The
+plan-time collision checks in RC3 are unchanged.
+
 `removed` blocks have no `to` to disambiguate against, and with claims
 exclusion in place a missing `from` can no longer mean "stolen by the
 heuristic" — it legitimately means "already removed". Their silent no-op

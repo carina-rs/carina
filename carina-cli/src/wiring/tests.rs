@@ -18,6 +18,19 @@ use super::*;
 
 mod move_authority;
 
+fn add_state_block_effects_for_test<D>(
+    plan: &mut impl carina_core::planning_state::StatePlanEdits,
+    blocks: &[StateBlock],
+    state_file: &Option<StateFile>,
+    moved_pairs: &ResolvedMovePairs,
+    resources: &[Resource<ModuleSource, NoPlaceholder, AbsoluteBindingAddress, D>],
+    context: StateBlockEvaluationContext<'_>,
+) -> Result<(), carina_core::resolver::ResolutionError> {
+    let admitted = admit_state_block_effects(blocks, resources, &[], moved_pairs, state_file)
+        .expect("fixture state-block destinations are declared");
+    super::add_state_block_effects(plan, &admitted, state_file, resources, context)
+}
+
 fn loaded_state_for_test(state: &StateFile) -> StateFile {
     carina_state::load_state(&serde_json::to_string(state).unwrap()).unwrap()
 }
@@ -665,7 +678,7 @@ fn state_block_import_propagates_unavailable_historical_secret() {
     );
     let blocks = vec![StateBlock::Import {
         to: StateBlockAddress::new("mock", "test.resource", "target"),
-        to_span: None,
+        to_location: None,
         id: root_resource_ref("source", "password"),
     }];
     let mut plan = Plan::new();
@@ -673,7 +686,7 @@ fn state_block_import_propagates_unavailable_historical_secret() {
     let result = carina_core::validation::deferred_types::with_session_for_test(
         &carina_core::parser::LoadedProviderContext::empty_for_test(),
         |session| {
-            add_state_block_effects(
+            add_state_block_effects_for_test(
                 &mut plan,
                 &blocks,
                 &None,
@@ -5617,20 +5630,7 @@ fn test_merge_default_tags_prevents_false_diff() {
     );
 }
 
-/// Sibling of the Import/Removed routing fix:
-/// `moved { from = X 'a', to = X 'b' }` faces the same address-
-/// equality bug when the state-resident `a` carries
-/// `provider_instance = Some("X")`. Without the root fix
-/// `managed_current.remove(from)` misses (since the key in the map has
-/// the routed id), the moved state is never transferred, and the
-/// orphan Delete for `a` is never suppressed — the operator sees both
-/// `<- moved` and `- delete` for the same address.
-///
-/// Coverage shape: state has `a` under routed id; `materialize_moved_states`
-/// must (a) actually move the entry under `b`'s routed id, and (b)
-/// return a `(from, to)` pair whose ids carry the routing so the
-/// downstream `suppress_delete` set in `add_state_block_effects`
-/// keys correctly.
+/// Address projection must retain the source row's provider instance on both ends.
 #[test]
 fn moved_block_resolves_routed_instance_on_from_and_to() {
     let color_mode = crate::output_style::ColorMode::Plain;
@@ -5870,87 +5870,42 @@ fn moved_in_flight_rebinds_resume_to_destination() {
 }
 
 #[test]
-fn moved_orphan_to_undeclared_address_keeps_binding_on_delete() {
-    let color_mode = crate::output_style::ColorMode::Plain;
-    use carina_core::effect::Effect;
+fn moved_orphan_to_undeclared_address_cannot_authorize_effects() {
     use carina_core::parser::ProviderContext;
-    use carina_state::state::{ResourceState, StateFile};
-
     let parsed = parse(
-        r#"
-            moved {
-                from = mock.test.resource 'old_name'
-                to   = mock.test.resource 'new_name'
-            }
-        "#,
+        "moved { from = mock.test.resource 'old_name' to = mock.test.resource 'new_name' }",
         &ProviderContext::new(carina_core::EnvironmentSnapshot::empty()),
     )
-    .expect("same-type moved block must parse")
+    .unwrap()
     .into_expanded(
-        &carina_core::schema::SchemaRegistry::new(),
-        &carina_core::parser::ProviderContext::new(carina_core::EnvironmentSnapshot::empty()),
-    )
-    .expect("orphan moved-block fixture has no parser placeholders");
-
-    let from = ResourceId::with_provider_identity("mock", "test.resource", "old_name", None);
-    let to = ResourceId::with_provider_identity("mock", "test.resource", "new_name", None);
-    let mut row = ResourceState::try_applied("test.resource", "old_name", "mock", "object-123")
-        .expect("fixture identifier is non-empty");
-    row.binding = Some(absolute_binding("retired"));
-    let mut state_file = StateFile::new();
-    state_file.upsert_resource(row).unwrap();
-
-    let mut orphans = state_file
-        .build_orphans(&HashSet::new())
-        .into_plan_orphans();
-    let mut current_states = HashMap::new();
-    let moved_pairs = materialize_moved_states(
-        color_mode,
-        &mut current_states,
-        &mut orphans,
-        &mut HashMap::new(),
-        &mut crate::empty_lifted_saved_attrs(),
-        &parsed.state_blocks,
-        &Some(state_file.clone()),
-    )
-    .expect("fixture move routes must agree with current state");
-    assert_eq!(
-        move_endpoints(&moved_pairs).as_slice(),
-        &[(
-            ResolvedResourceId::new(from),
-            ResolvedResourceId::new(to.clone())
-        )]
-    );
-    assert!(
-        current_states.is_empty(),
-        "an undeclared move target must remain solely in the orphan collection"
-    );
-    assert_eq!(
-        orphans.get(&to).and_then(|orphan| orphan.binding()),
-        Some("retired")
-    );
-
-    let plan = create_plan(
-        &[],
-        &[],
-        &carina_core::provider::ProviderRouter::new(),
-        &carina_core::resource::into_plan_input_current_map::<
-            carina_core::resource::ModuleSource,
-            carina_core::resource::UnexpandedDependencyFields,
-        >(current_states, &SchemaRegistry::new(), &[]),
-        &state_file.build_directives(),
         &SchemaRegistry::new(),
-        &crate::empty_lifted_saved_attrs(),
-        &HashMap::new(),
-        &orphans,
-        &[],
-    );
-
+        &ProviderContext::new(carina_core::EnvironmentSnapshot::empty()),
+    )
+    .unwrap();
+    let state_file = Some(bucket_state_file(&[]));
+    let pairs = resolved_move_pairs_for_test([(
+        ResolvedResourceId::with_provider_identity("mock", "test.resource", "old_name", None),
+        ResolvedResourceId::with_provider_identity("mock", "test.resource", "new_name", None),
+    )]);
+    let Err(error) = admit_state_block_effects(
+        &parsed.state_blocks,
+        &[] as &[Resource],
+        parsed.deferred_for_expressions(),
+        &pairs,
+        &state_file,
+    ) else {
+        panic!("an undeclared orphan target cannot produce a Move effect");
+    };
+    let AppError::StateBlockAdmission(error) = error else {
+        panic!("expected typed state-block admission failure");
+    };
+    let carina_core::state_block_destination::StateBlockAdmissionError::Destination(error) = *error
+    else {
+        panic!("expected typed destination failure");
+    };
     assert!(matches!(
-        plan.effects(),
-        [Effect::Delete { id, binding, .. }]
-            if id.as_inner() == &to
-                && binding.as_ref().map(|binding| binding.as_str()) == Some("retired")
+        *error,
+        carina_core::state_block_destination::StateBlockDestinationError::Undeclared { .. }
     ));
 }
 
@@ -6008,7 +5963,7 @@ fn removed_block_suppresses_delete_when_state_resource_is_routed_to_named_instan
     carina_core::validation::deferred_types::with_session_for_test(
         &carina_core::parser::LoadedProviderContext::empty_for_test(),
         |session| {
-            add_state_block_effects::<carina_core::resource::UnexpandedDependencyFields>(
+            add_state_block_effects_for_test::<carina_core::resource::UnexpandedDependencyFields>(
                 &mut plan,
                 &state_blocks,
                 &Some(state_file.clone()),
@@ -6096,7 +6051,7 @@ fn removed_block_does_not_suppress_deposed_generation_delete() {
     carina_core::validation::deferred_types::with_session_for_test(
         &carina_core::parser::LoadedProviderContext::empty_for_test(),
         |session| {
-            add_state_block_effects::<carina_core::resource::UnexpandedDependencyFields>(
+            add_state_block_effects_for_test::<carina_core::resource::UnexpandedDependencyFields>(
                 &mut plan,
                 &state_blocks,
                 &Some(state_file.clone()),
@@ -6216,7 +6171,7 @@ fn removed_suppresses_in_flight_orphan_error_and_keeps_deposed() {
     carina_core::validation::deferred_types::with_session_for_test(
         &carina_core::parser::LoadedProviderContext::empty_for_test(),
         |session| {
-            add_state_block_effects::<carina_core::resource::UnexpandedDependencyFields>(
+            add_state_block_effects_for_test::<carina_core::resource::UnexpandedDependencyFields>(
                 &mut plan,
                 &[StateBlock::Removed {
                     from: StateBlockAddress::new("mock", "example.Widget", "pending"),
@@ -6490,7 +6445,7 @@ fn import_suppresses_create_when_target_resource_is_routed_to_named_instance() {
     // is responsible for lifting routing from the matched Create.
     let state_blocks: Vec<carina_core::parser::ExpandedStateBlock> = vec![StateBlock::Import {
         to: StateBlockAddress::new("aws", "route53.RecordSet", "r.delegation_ns"),
-        to_span: None,
+        to_location: None,
         id: Value::Concrete(ConcreteValue::String(
             "|hosted-zone-id|registry-dev.carina-rs.dev|NS"
                 .to_string()
@@ -6503,7 +6458,7 @@ fn import_suppresses_create_when_target_resource_is_routed_to_named_instance() {
     carina_core::validation::deferred_types::with_session_for_test(
         &carina_core::parser::LoadedProviderContext::empty_for_test(),
         |session| {
-            add_state_block_effects::<carina_core::resource::UnexpandedDependencyFields>(
+            add_state_block_effects_for_test::<carina_core::resource::UnexpandedDependencyFields>(
                 &mut plan,
                 &state_blocks,
                 &None,
@@ -6572,7 +6527,7 @@ fn import_replaces_only_a_create_outcome_unknown_row() {
     let state_file = Some(state);
     let state_blocks = vec![StateBlock::Import {
         to: address.clone(),
-        to_span: None,
+        to_location: None,
         id: Value::Concrete(ConcreteValue::String("provider-id".to_string().into())),
     }];
 
@@ -6580,13 +6535,14 @@ fn import_replaces_only_a_create_outcome_unknown_row() {
         &state_blocks,
         &state_file,
         std::slice::from_ref(&resource),
-        &SchemaRegistry::new(),
+        &[],
     );
     assert!(resolution.claims.claims_to(&resource.id));
     let replacements = outcome_unknown_import_replacements(
         &state_blocks,
         &state_file,
         std::slice::from_ref(&resource),
+        &[],
     );
     assert_eq!(replacements.len(), 1);
     assert_eq!(
@@ -6600,7 +6556,7 @@ fn import_replaces_only_a_create_outcome_unknown_row() {
     carina_core::validation::deferred_types::with_session_for_test(
         &carina_core::parser::LoadedProviderContext::empty_for_test(),
         |session| {
-            add_state_block_effects::<carina_core::resource::UnexpandedDependencyFields>(
+            add_state_block_effects_for_test::<carina_core::resource::UnexpandedDependencyFields>(
                 &mut plan,
                 &state_blocks,
                 &state_file,
@@ -6634,7 +6590,7 @@ fn import_replaces_only_a_create_outcome_unknown_row() {
     carina_core::validation::deferred_types::with_session_for_test(
         &carina_core::parser::LoadedProviderContext::empty_for_test(),
         |session| {
-            add_state_block_effects(
+            add_state_block_effects_for_test(
                 &mut removed_plan,
                 &removed_blocks,
                 &state_file,
@@ -6702,7 +6658,7 @@ fn import_does_not_suppress_unknown_outcome_from_another_provider_instance() {
     let state_file = Some(state);
     let state_blocks = vec![StateBlock::Import {
         to: StateBlockAddress::new("mock", "test.Resource", "shared"),
-        to_span: None,
+        to_location: None,
         id: Value::Concrete(ConcreteValue::String("provider-id".to_string().into())),
     }];
 
@@ -6711,6 +6667,7 @@ fn import_does_not_suppress_unknown_outcome_from_another_provider_instance() {
             &state_blocks,
             &state_file,
             std::slice::from_ref(&imported),
+            &[],
         )
         .is_empty(),
         "the import target is vacant on its selected provider instance",
@@ -6731,7 +6688,7 @@ fn import_does_not_suppress_unknown_outcome_from_another_provider_instance() {
     carina_core::validation::deferred_types::with_session_for_test(
         &carina_core::parser::LoadedProviderContext::empty_for_test(),
         |session| {
-            add_state_block_effects::<carina_core::resource::UnexpandedDependencyFields>(
+            add_state_block_effects_for_test::<carina_core::resource::UnexpandedDependencyFields>(
                 &mut plan,
                 &state_blocks,
                 &state_file,
@@ -6771,8 +6728,12 @@ fn test_materialize_moved_states_warns_on_missing_from() {
         &mut Orphans::new(),
         &mut HashMap::new(),
         &mut crate::empty_lifted_saved_attrs(),
-        &state_blocks,
-        &Some(StateFile::new()),
+        MovedStateInputs {
+            state_blocks: &state_blocks,
+            state_file: &Some(StateFile::new()),
+            resources: &[],
+            deferred_for: &[],
+        },
         &mut |warning| warnings.push(warning),
     )
     .expect("empty fixture has no mismatched move route");
@@ -6795,8 +6756,12 @@ fn test_materialize_moved_states_warns_on_missing_from() {
         &mut Orphans::new(),
         &mut HashMap::new(),
         &mut crate::empty_lifted_saved_attrs(),
-        &state_blocks,
-        &Some(state_file.clone()),
+        MovedStateInputs {
+            state_blocks: &state_blocks,
+            state_file: &Some(state_file.clone()),
+            resources: &[],
+            deferred_for: &[],
+        },
         &mut |warning| warnings.push(warning),
     )
     .expect("fixture move routes must agree with current state");
@@ -6886,7 +6851,7 @@ moved {
         &expanded.state_blocks,
         &state_file,
         &expanded.resources,
-        &carina_core::schema::SchemaRegistry::new(),
+        expanded.deferred_for_expressions(),
     );
     let tmp = tempfile::tempdir().expect("tempdir");
     let provider_configs = resolved_provider_configs(&parsed);
@@ -6991,7 +6956,7 @@ removed {
         &expanded.state_blocks,
         &state_file,
         &expanded.resources,
-        &carina_core::schema::SchemaRegistry::new(),
+        expanded.deferred_for_expressions(),
     );
     let tmp = tempfile::tempdir().expect("tempdir");
     let provider_configs = resolved_provider_configs(&parsed);
@@ -7391,7 +7356,12 @@ fn resource_move_invariants_late_move_can_extend_an_early_chain() {
 
 #[test]
 fn test_plan_fails_on_two_moves_to_same_target() {
-    let desired = Vec::new();
+    let desired = vec![Resource::with_provider(
+        "awscc",
+        "s3.Bucket",
+        "target",
+        None,
+    )];
     let state_file = Some(bucket_state_file(&["old_a", "old_b"]));
     let moved_pairs = resolved_move_pairs_for_test([
         (bucket_id("old_a"), bucket_id("target")),
@@ -7414,7 +7384,10 @@ fn test_plan_fails_on_two_moves_to_same_target() {
 
 #[test]
 fn test_plan_fails_on_two_moves_from_same_source() {
-    let desired = Vec::new();
+    let desired = vec![
+        Resource::with_provider("awscc", "s3.Bucket", "target_a", None),
+        Resource::with_provider("awscc", "s3.Bucket", "target_b", None),
+    ];
     let state_file = Some(bucket_state_file(&["old"]));
     let moved_pairs = resolved_move_pairs_for_test([
         (bucket_id("old"), bucket_id("target_a")),
@@ -7478,7 +7451,7 @@ fn test_plan_fails_on_removed_from_colliding_with_desired() {
     let blocks: Vec<carina_core::parser::ExpandedStateBlock> = vec![StateBlock::Removed {
         from: StateBlockAddress::new("awscc", "ec2.SubnetRouteTableAssociation", desired_name),
     }];
-    let resolution = resolve_state_blocks(&blocks, &state_file, &desired, ctx.schemas());
+    let resolution = resolve_state_blocks(&blocks, &state_file, &desired, &[]);
     let state_view = AnonymousReconciliationStateView::for_test(
         &ctx,
         &state,
@@ -7562,8 +7535,7 @@ fn test_plan_removed_deferred_child_collision_matches_binding_and_route() {
             row = row.with_provider_instance_for_test(instance.map(str::to_string));
             state.upsert_resource(row).expect("valid fixture state");
             let state_file = Some(state);
-            let targets =
-                resolve_state_blocks(&blocks, &state_file, &[], &SchemaRegistry::new()).targets;
+            let targets = resolve_state_blocks(&blocks, &state_file, &[], &[]).targets;
             let result =
                 validate_plan_time_state_block_collisions(&desired, &[], &targets, &state_file);
             if collision && same_route {
@@ -7618,8 +7590,12 @@ fn test_plan_allows_from_absent_to_present_idempotent_noop() {
         &mut Orphans::new(),
         &mut HashMap::new(),
         &mut crate::empty_lifted_saved_attrs(),
-        &state_blocks,
-        &state_file,
+        MovedStateInputs {
+            state_blocks: &state_blocks,
+            state_file: &state_file,
+            resources: &[],
+            deferred_for: &[],
+        },
         &mut |warning| warnings.push(warning),
     )
     .expect("fixture move routes must agree with current state");
@@ -9210,12 +9186,8 @@ fn assert_claimed_association_stays_orphaned_after_reconcile() {
     let state_blocks: Vec<carina_core::parser::ExpandedStateBlock> = vec![StateBlock::Removed {
         from: StateBlockAddress::new("awscc", "ec2.SubnetRouteTableAssociation", old_name),
     }];
-    let claims = resolve_state_block_claims(
-        &state_blocks,
-        &Some(state_file.clone()),
-        &resources,
-        ctx.schemas(),
-    );
+    let claims =
+        resolve_state_block_claims(&state_blocks, &Some(state_file.clone()), &resources, &[]);
     assert!(
         claims
             .screen_entries(
@@ -9569,12 +9541,8 @@ fn test_stale_moved_block_releases_claims() {
             "ec2_subnet_route_table_association_aaaaaaaa",
         ),
     }];
-    let claims = resolve_state_block_claims(
-        &state_blocks,
-        &Some(state_file.clone()),
-        &resources,
-        ctx.schemas(),
-    );
+    let claims =
+        resolve_state_block_claims(&state_blocks, &Some(state_file.clone()), &resources, &[]);
 
     assert!(
         !claims.claims_to(&resources[0].id),
@@ -9659,12 +9627,8 @@ fn moved_blocks_are_honored_before_heuristic_reconciliation_for_five_renames() {
         desired_names.push(desired_name);
     }
 
-    let claims = resolve_state_block_claims(
-        &state_blocks,
-        &Some(state_file.clone()),
-        &resources,
-        ctx.schemas(),
-    );
+    let claims =
+        resolve_state_block_claims(&state_blocks, &Some(state_file.clone()), &resources, &[]);
     let state_view = AnonymousReconciliationStateView::for_test(
         &ctx,
         &state_file,
@@ -10062,7 +10026,7 @@ moved {{
         &expanded.state_blocks,
         &Some(state_file.clone()),
         &expanded.resources,
-        &carina_core::schema::SchemaRegistry::new(),
+        expanded.deferred_for_expressions(),
     );
     let tmp = tempfile::tempdir().expect("tempdir");
     let provider_configs = resolved_provider_configs(&parsed);
@@ -13207,7 +13171,7 @@ let records = for (_, opt) in cert.domain_validation_options {{
         &expanded.state_blocks,
         &state_file,
         &expanded.resources,
-        wiring.context().schemas(),
+        expanded.deferred_for_expressions(),
     );
     let canonical_resources = canonical_pair(
         &parsed,

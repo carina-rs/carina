@@ -80,10 +80,13 @@ pub use desired_addresses::ResolvedDesiredAddresses;
 use plan_reads::PostExpansionPlanInput;
 pub(crate) use release_witness::{ReleaseWitness, write_resource_state};
 
-use carina_core::effect::{AddressedMoves, MoveEdge, ResolvedExplicitMove, ResolvedMovePairs};
+use carina_core::effect::{AddressedMoves, MoveEdge, ResolvedMovePairs};
 use carina_core::paths::ResolvedPath;
 use carina_core::provider::{MetadataComparisonResolver, ResourceComparisonResolver};
 use carina_core::resource::PersistedDirectives;
+use carina_core::state_block_destination::{
+    AdmittedStateBlockEffects, DestinationDeclaration, classify_destination,
+};
 #[cfg(test)]
 use carina_core::state_document::CurrentInstance;
 use carina_core::validation::admission::configuration::provider::{
@@ -2924,7 +2927,7 @@ impl<E> ValidatedConfig<CanonicalResourcePair<E>> {
     where
         E: carina_core::parser::ExportParamLike<NoPlaceholder, AbsoluteBindingAddress>,
     {
-        reconcile_canonical_identities(self.wiring.context(), &mut self.resources.inner, state_file)
+        reconcile_canonical_identities(&mut self.resources.inner, state_file)
     }
 
     /// Fixture-only identity preparation that still mutates through the owner.
@@ -2945,7 +2948,6 @@ impl<E> ValidatedConfig<CanonicalResourcePair<E>> {
 }
 
 fn reconcile_canonical_identities<E>(
-    ctx: &WiringContext,
     resources: &mut CanonicalResourcePair<E>,
     state_file: &Option<StateFile>,
 ) -> Result<StateBlockResolution, AppError>
@@ -2958,7 +2960,7 @@ where
         &parsed.state_blocks,
         state_file,
         &parsed.resources,
-        ctx.schemas(),
+        parsed.deferred_for_expressions(),
     );
     if let Some(state) = state_file.as_ref() {
         resources.reconcile_anonymous_module_instances(
@@ -3007,17 +3009,14 @@ impl ValidatedConfig<ExpandedInferredFile> {
         state_file: &Option<StateFile>,
         reconcile_modules: bool,
     ) -> Result<StateBlockResolution, AppError> {
-        let Self {
-            wiring, resources, ..
-        } = self;
-        let ctx = wiring.context();
+        let Self { resources, .. } = self;
         let resources = &mut resources.inner;
         reconcile_prefixed_names(&mut resources.resources, state_file)?;
         let state_blocks = resolve_state_blocks(
             &resources.state_blocks,
             state_file,
             &resources.resources,
-            ctx.schemas(),
+            resources.deferred_for_expressions(),
         );
         if reconcile_modules && let Some(state) = state_file.as_ref() {
             module_resolver::reconcile_anonymous_module_instances(
@@ -6826,8 +6825,12 @@ impl ProjectedDeferredForExpansionPrelude<'_> {
             &mut orphans,
             &mut prelude.prev_explicit,
             &mut prelude.saved_attrs,
-            &parsed.state_blocks,
-            prelude.state_file,
+            MovedStateInputs {
+                state_blocks: &parsed.state_blocks,
+                state_file: prelude.state_file,
+                resources: &prelude.sorted_resources,
+                deferred_for: parsed.deferred_for_expressions(),
+            },
             warning_sink,
         )?;
         let mut addressed = AddressedState {
@@ -7483,7 +7486,7 @@ pub(crate) async fn prepare_refreshed_desired(
         saved_dependencies,
     } = input;
     let mut source = source.inner;
-    let state_blocks = reconcile_canonical_identities(context, &mut source, state_file)?;
+    let state_blocks = reconcile_canonical_identities(&mut source, state_file)?;
     let configs = settle_type_checks_with_warning_policy(
         carina_core::validation::deferred_types::TypeCheckSession::run_async(
             context.provider_context(),
@@ -9260,24 +9263,15 @@ fn resolved_state_row_id(
     )
 }
 
-/// One operator-authored move whose state source and desired destination have
-/// both been resolved to scheduler addresses.
-///
-/// Keeping destination membership with the validated move lets the mutating
-/// plan path transfer state while read-only consumers reuse the
-/// exact same address resolution without fabricating a move pair themselves.
-fn resolve_explicit_moved_blocks<'a>(
+/// Address projection retains the source row's provider route. Plan effects
+/// require separate declaration admission after late identities resolve.
+fn resolve_explicit_moved_blocks(
     state_blocks: &[StateBlock],
     state_file: &Option<StateFile>,
-    desired_ids: impl IntoIterator<Item = &'a ResourceId>,
+    destination: impl FnMut(&StateBlockAddress) -> Option<ResolvedResourceId>,
     warn_missing: &mut dyn FnMut(String),
 ) -> Result<AddressedMoves, AppError> {
-    let desired_ids = desired_ids
-        .into_iter()
-        .cloned()
-        .filter_map(ResolvedResourceId::try_new)
-        .collect::<Vec<_>>();
-    AddressedMoves::resolve(state_blocks, &desired_ids, |addresses| {
+    AddressedMoves::resolve(state_blocks, destination, |addresses| {
         let from = addresses.from();
         let to = addresses.to();
         let resolved_from = state_file
@@ -9323,12 +9317,21 @@ pub(crate) fn resolve_moved_pairs<E>(
     let explicit = resolve_explicit_moved_blocks(
         &parsed.state_blocks,
         state_file,
-        resources.iter().map(|resource| &resource.id),
+        |to| match classify_destination(to, resources, parsed.deferred_for_expressions()) {
+            DestinationDeclaration::Declared(id) => Some(id),
+            DestinationDeclaration::DeferredChild(_)
+            | DestinationDeclaration::Undetermined(_)
+            | DestinationDeclaration::Undeclared => None,
+        },
         &mut suppress_warning,
     )?;
     let mut moved_pairs = ResolvedMovePairs::from_addressed_moves(explicit);
-    let state_block_claims =
-        resolve_state_block_claims(&parsed.state_blocks, state_file, resources, ctx.schemas());
+    let state_block_claims = resolve_state_block_claims(
+        &parsed.state_blocks,
+        state_file,
+        resources,
+        parsed.deferred_for_expressions(),
+    );
     let comparison = MetadataComparisonResolver::new(resources.iter().map(|resource| &resource.id));
     let automatic = detect_late_anonymous_moves(LateAnonymousMoveDetectionInputs {
         ctx,
@@ -9356,14 +9359,12 @@ pub(crate) fn resolve_moved_pairs<E>(
 ///
 /// This must be called BEFORE `create_plan()` so the differ sees the moved
 /// resource's state under its new name and can produce Update/Replace effects
-/// if attributes differ between state and desired. An undeclared destination
-/// remains an orphan and is re-keyed as one value so its binding/directives
-/// travel with its provider state. Transferring
+/// if attributes differ between state and desired. Transferring
 /// `prev_explicit` ensures attribute removals are detected; transferring
 /// `saved_attrs` ensures hydrated attributes are found under the new name.
 ///
 /// Returns a list of active Move pairs (from, to) where the `from` resource
-/// existed in state. Callers use this to add Move effects to the plan.
+/// existed in state. Destination admission is required before emitting effects.
 #[cfg(test)]
 fn materialize_moved_states(
     color_mode: crate::output_style::ColorMode,
@@ -9382,10 +9383,21 @@ fn materialize_moved_states(
         orphans,
         prev_explicit,
         saved_attrs,
-        state_blocks,
-        &state_file,
+        MovedStateInputs {
+            state_blocks,
+            state_file: &state_file,
+            resources: &[],
+            deferred_for: &[],
+        },
         &mut |warning| eprintln!("{}", warning.yellow(color_mode)),
     )
+}
+
+struct MovedStateInputs<'a> {
+    state_blocks: &'a [StateBlock],
+    state_file: &'a Option<StateFile>,
+    resources: &'a [Resource],
+    deferred_for: &'a [carina_core::parser::DeferredForExpression],
 }
 
 fn materialize_moved_states_with_warning_sink(
@@ -9393,39 +9405,35 @@ fn materialize_moved_states_with_warning_sink(
     orphans: &mut Orphans,
     prev_explicit: &mut HashMap<ResourceId, carina_core::explicit::ExplicitFieldsView>,
     saved_attrs: &mut LiftedSavedAttrs,
-    state_blocks: &[StateBlock],
-    state_file: &Option<StateFile>,
+    inputs: MovedStateInputs<'_>,
     warn_missing: &mut dyn FnMut(String),
 ) -> Result<ResolvedMovePairs, AppError> {
+    let MovedStateInputs {
+        state_blocks,
+        state_file,
+        resources,
+        deferred_for,
+    } = inputs;
     let resolved_moves = resolve_explicit_moved_blocks(
         state_blocks,
         state_file,
-        managed_current.keys(),
+        |to| match classify_destination(to, resources, deferred_for) {
+            DestinationDeclaration::Declared(id) | DestinationDeclaration::DeferredChild(id) => {
+                Some(id)
+            }
+            DestinationDeclaration::Undetermined(_) | DestinationDeclaration::Undeclared => None,
+        },
         warn_missing,
     )?;
 
-    for ResolvedExplicitMove {
-        resolved_move,
-        target_is_desired,
-    } in resolved_moves.iter()
-    {
+    for resolved_move in resolved_moves.iter() {
         let authority = resolved_move.authority();
-
-        // Transfer state from the old name to the new name so the
-        // differ compares desired(to) against actual(from).
-        let transfer = if *target_is_desired {
-            promote_orphan_or_move_current_state(
-                managed_current,
-                orphans,
-                &authority,
-                state_file.as_ref(),
-            )?
-        } else if orphans.rekey(&authority)? || rekey_current_for_move(managed_current, &authority)?
-        {
-            MoveTransferOutcome::Transferred
-        } else {
-            classify_unloaded_move_source(state_file.as_ref(), authority.from())
-        };
+        let transfer = promote_orphan_or_move_current_state(
+            managed_current,
+            orphans,
+            &authority,
+            state_file.as_ref(),
+        )?;
         match transfer {
             MoveTransferOutcome::Transferred | MoveTransferOutcome::SourceHasNoCurrentInstance => {}
             MoveTransferOutcome::NotLoaded => {
@@ -9488,16 +9496,16 @@ pub fn resolve_state_block_claims(
     blocks: &[StateBlock],
     state_file: &Option<StateFile>,
     desired: &[Resource],
-    registry: &SchemaRegistry,
+    deferred_for: &[carina_core::parser::DeferredForExpression],
 ) -> StateBlockClaims {
-    resolve_state_blocks(blocks, state_file, desired, registry).claims
+    resolve_state_blocks(blocks, state_file, desired, deferred_for).claims
 }
 
 pub fn resolve_state_blocks(
     blocks: &[StateBlock],
     state_file: &Option<StateFile>,
     desired: &[Resource],
-    _registry: &SchemaRegistry,
+    deferred_for: &[carina_core::parser::DeferredForExpression],
 ) -> StateBlockResolution {
     let mut from = HashSet::new();
     let mut to = HashSet::new();
@@ -9520,16 +9528,13 @@ pub fn resolve_state_blocks(
             StateBlock::Import {
                 to: import_to, id, ..
             } => {
-                let Some(resource) = import_to.find_resource(desired) else {
-                    continue;
+                let target = match classify_destination(import_to, desired, deferred_for) {
+                    DestinationDeclaration::Declared(id)
+                    | DestinationDeclaration::DeferredChild(id) => id,
+                    DestinationDeclaration::Undeclared
+                    | DestinationDeclaration::Undetermined(_) => continue,
                 };
-                if state_block_import(
-                    ResolvedResourceId::new(resource.id.clone()),
-                    state_file.as_ref(),
-                    || id.clone(),
-                )
-                .is_some()
-                {
+                if state_block_import(target, state_file.as_ref(), || id.clone()).is_some() {
                     to.insert(import_to.clone());
                 }
             }
@@ -9643,6 +9648,7 @@ fn outcome_unknown_import_replacements(
     state_blocks: &[StateBlock],
     state_file: &Option<StateFile>,
     desired_resources: &[Resource],
+    deferred_for: &[carina_core::parser::DeferredForExpression],
 ) -> HashSet<OutcomeUnknownImportReplacement> {
     state_blocks
         .iter()
@@ -9650,13 +9656,15 @@ fn outcome_unknown_import_replacements(
             let StateBlock::Import { to, id, .. } = block else {
                 return None;
             };
-            let resource = to.find_resource(desired_resources)?;
-            state_block_import(
-                ResolvedResourceId::new(resource.id.clone()),
-                state_file.as_ref(),
-                || id.clone(),
-            )?
-            .outcome_unknown_replacement
+            let target = match classify_destination(to, desired_resources, deferred_for) {
+                DestinationDeclaration::Declared(id)
+                | DestinationDeclaration::DeferredChild(id) => id,
+                DestinationDeclaration::Undeclared | DestinationDeclaration::Undetermined(_) => {
+                    return None;
+                }
+            };
+            state_block_import(target, state_file.as_ref(), || id.clone())?
+                .outcome_unknown_replacement
         })
         .collect()
 }
@@ -9717,6 +9725,47 @@ pub struct StateBlockEvaluationContext<'a> {
     pub session: &'a ValidationProviderCatalog<'a>,
 }
 
+pub(crate) fn admit_state_block_effects<D>(
+    blocks: &[StateBlock],
+    resources: &[Resource<ModuleSource, NoPlaceholder, AbsoluteBindingAddress, D>],
+    deferred_for: &[carina_core::parser::DeferredForExpression],
+    moved_pairs: &ResolvedMovePairs,
+    state_file: &Option<StateFile>,
+) -> Result<AdmittedStateBlockEffects, AppError> {
+    AdmittedStateBlockEffects::admit(
+        blocks,
+        resources,
+        deferred_for,
+        moved_pairs,
+        |from| {
+            state_file
+                .as_ref()
+                .is_some_and(|state| state.find_resource_by_state_block_address(from).is_some())
+        },
+        |to, resolved| {
+            state_file.as_ref().is_none_or(|state| {
+                if let Some(id) = resolved {
+                    state.import_target_disposition_for_id(id.as_inner())
+                        != carina_state::ImportTargetDisposition::Occupied
+                } else {
+                    state
+                        .find_resource_by_state_block_address(to)
+                        .is_none_or(|row| {
+                            state.import_target_disposition_for_id(row.id().as_inner())
+                                != carina_state::ImportTargetDisposition::Occupied
+                        })
+                }
+            })
+        },
+    )
+    .map_err(|error| match error {
+        carina_core::state_block_destination::StateBlockAdmissionError::Move(error) => {
+            AppError::ResolvedMove(error)
+        }
+        error => AppError::from(error),
+    })
+}
+
 /// Add state block effects (import/removed/moved) to the plan.
 ///
 /// State blocks become no-ops on subsequent runs when:
@@ -9725,17 +9774,16 @@ pub struct StateBlockEvaluationContext<'a> {
 /// - Moved: the old resource does not exist in state (already moved)
 ///
 /// For `moved` blocks, `materialize_moved_states()` must be called before
-/// `create_plan()` to transfer state entries. The pre-computed `moved_pairs`
-/// are passed here to add Move effects without re-checking state.
+/// `create_plan()` to transfer state entries. Admitted destinations authorize
+/// Move and Import effects after late identity resolution.
 ///
 /// This function also removes Delete effects for resources covered by
 /// `removed` blocks, since those operations manage state without
 /// destroying infrastructure.
 pub fn add_state_block_effects<D>(
     plan: &mut impl carina_core::planning_state::StatePlanEdits,
-    state_blocks: &[StateBlock],
+    admitted: &AdmittedStateBlockEffects,
     state_file: &Option<StateFile>,
-    moved_pairs: &ResolvedMovePairs,
     desired_resources: &[Resource<
         ModuleSource,
         carina_core::resource::NoPlaceholder,
@@ -9758,68 +9806,47 @@ pub fn add_state_block_effects<D>(
         std::collections::HashSet::new();
     let mut suppress_identifier_errors: std::collections::HashSet<StateBlockAddress> =
         std::collections::HashSet::new();
-    let desired_ids: std::collections::HashSet<ResourceId> = desired_resources
-        .iter()
-        .map(|resource| resource.id.clone())
-        .collect();
-
     let mut new_effects: Vec<Effect> = Vec::new();
-
-    for block in state_blocks {
-        match block {
-            StateBlock::Import { to, to_span: _, id } => {
-                // Import identifiers retain pending reads until import dispatch.
-                let Some(import) = try_state_block_import(
-                    resolve_import_target(to, desired_resources),
-                    state_file.as_ref(),
-                    || {
-                        carina_core::resolver::resolve_deferred_value_for_plan(
-                            id, bindings, session,
-                        )
-                    },
-                )?
-                else {
-                    continue;
-                };
-                let StateBlockImport {
-                    effect,
-                    outcome_unknown_replacement: _,
-                } = import;
-                let target_id = effect.resource_id().clone();
-                let Effect::Import {
-                    identifier: resolved_id,
-                    ..
-                } = &effect
-                else {
-                    unreachable!("state_block_import always returns an Import effect")
-                };
-                suppress_create.insert(target_id.clone());
-                if resolved_id
-                    .knowledge(&carina_core::resource::knowledge::KnowledgeContext::validation())
-                    .map(|proof| proof.into_classification())
-                    .ok()
-                    .and_then(|value| carina_core::effect::require_import_value(value).ok())
-                    .and_then(|value| carina_core::effect::resolve_import_identifier(&value).ok())
-                    .is_some_and(|value| {
-                        matches!(
-                            carina_core::effect::applied_import_identifier(&value),
-                            Err(carina_core::effect::ImportDispatchError::Empty(_))
-                        )
-                    })
-                {
-                    plan.add_error(carina_core::plan::PlanError::new(
-                        target_id,
-                        carina_core::plan::PlanErrorKind::InvalidImportProviderIdentifier,
-                    ));
-                    continue;
-                }
-                new_effects.push(effect);
-            }
-            StateBlock::Removed { .. } => {}
-            StateBlock::Moved { .. } => {
-                // Moved blocks are handled by materialize_moved_states() + moved_pairs below
-            }
+    for (target, id) in admitted.imports() {
+        let Some(import) = try_state_block_import(target.clone(), state_file.as_ref(), || {
+            carina_core::resolver::resolve_deferred_value_for_plan(id, bindings, session)
+        })?
+        else {
+            continue;
+        };
+        let StateBlockImport {
+            effect,
+            outcome_unknown_replacement: _,
+        } = import;
+        let target_id = effect.resource_id().clone();
+        let Effect::Import {
+            identifier: resolved_id,
+            ..
+        } = &effect
+        else {
+            unreachable!("state_block_import always returns an Import effect")
+        };
+        suppress_create.insert(target_id.clone());
+        if resolved_id
+            .knowledge(&carina_core::resource::knowledge::KnowledgeContext::validation())
+            .map(|proof| proof.into_classification())
+            .ok()
+            .and_then(|value| carina_core::effect::require_import_value(value).ok())
+            .and_then(|value| carina_core::effect::resolve_import_identifier(&value).ok())
+            .is_some_and(|value| {
+                matches!(
+                    carina_core::effect::applied_import_identifier(&value),
+                    Err(carina_core::effect::ImportDispatchError::Empty(_))
+                )
+            })
+        {
+            plan.add_error(carina_core::plan::PlanError::new(
+                target_id,
+                carina_core::plan::PlanErrorKind::InvalidImportProviderIdentifier,
+            ));
+            continue;
         }
+        new_effects.push(effect);
     }
 
     // The same routed claims that prepared refresh inputs own Remove effects.
@@ -9850,18 +9877,13 @@ pub fn add_state_block_effects<D>(
     // Move effects are always added to the plan (for summary counting),
     // but display skips the Move line when an Update/Replace with
     // "(moved from: ...)" annotation already conveys the information.
-    // Also suppress orphan Delete for `to` when there is no desired resource
-    // for the target (the moved state entry would otherwise appear as an orphan).
-    for effect in moved_pairs.effects_with_origin(|to| {
+    for effect in admitted.move_effects_with_origin(|to| {
         desired_resources
             .iter()
             .find(|resource| resource.id == *to.as_inner())
             .and_then(|resource| resource.loop_provenance.display_origin())
             .cloned()
     }) {
-        if !desired_ids.contains(effect.resource_id()) {
-            suppress_delete.insert(effect.resource_id().clone());
-        }
         new_effects.push(effect);
     }
 
@@ -9936,45 +9958,6 @@ pub(crate) fn deposed_delete_effects_for_row(
     state.upsert_resource(row.clone()).unwrap();
     let rows = state.planning_rows();
     carina_core::planning_state::deposed_delete_effects_for_row(&rows[0], moved_pairs)
-}
-
-/// Resolve an import block's `to` address to a matching resource in the plan or state.
-///
-/// Match keys on `(provider, resource_type, name)`. **`provider_instance`
-/// is intentionally not part of the address** — `to = X 'addr'` in DSL
-/// has no syntax for specifying a routed instance, so the parsed `to`
-/// always has `provider_instance = None`. The let-bound resource it
-/// targets may carry `directives { provider = <name> }`, which the
-/// parser stamps as `provider_instance = Some(<name>)`. Treating the
-/// instance as part of the address would falsely make these addresses
-/// non-equal and silently emit both an Import and a Create for the
-/// same infrastructure (carina#3324).
-///
-/// The function returns the matched resource's full id (inheriting
-/// its `provider_instance`), so:
-/// - The Import effect carries the routing the operator's directives
-///   selected — apply-time routing sends the import to the right
-///   provider instance.
-/// - The `suppress_create` set in [`add_state_block_effects`] keys on
-///   exactly the same id as the Create's resource, so the Create is
-///   suppressed.
-///
-/// Match precedence:
-/// 1. Exact `(provider, resource_type, name)` against the prepared desired
-///    resources, inheriting its routed provider instance.
-/// 2. The routing-agnostic address from the state block.
-pub(crate) fn resolve_import_target<D>(
-    to: &StateBlockAddress,
-    desired: &[Resource<
-        ModuleSource,
-        carina_core::resource::NoPlaceholder,
-        carina_core::resource::AbsoluteBindingAddress,
-        D,
-    >],
-) -> ResolvedResourceId {
-    to.find_resource(desired)
-        .map(|resource| ResolvedResourceId::new(resource.id.clone()))
-        .unwrap_or_else(|| to.to_unrouted_resource_id())
 }
 
 /// Read a resource with retry and exponential backoff for typed transient errors.

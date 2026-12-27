@@ -1324,10 +1324,6 @@ impl ResolvedMove {
             None,
         )
     }
-
-    pub fn into_effect(self) -> Effect {
-        Effect::Move(self.into_edge())
-    }
 }
 
 /// Origin-to-destination pairs produced by resolved address reconciliation.
@@ -1339,30 +1335,24 @@ impl ResolvedMove {
 pub struct ResolvedMovePairs(Vec<MoveEdge>);
 
 /// Address resolver output; a caller cannot substitute a literal collection.
-pub struct AddressedMoves(Vec<ResolvedExplicitMove>);
-
-pub struct ResolvedExplicitMove {
-    pub resolved_move: ResolvedMove,
-    pub target_is_desired: bool,
-}
+pub struct AddressedMoves(Vec<ResolvedMove>);
 
 impl AddressedMoves {
     /// Resolve moves from decoded state rows. Core derives the destination
     /// address from each block and retains the source row's provider instance.
-    /// The complete desired-ID collection determines destination membership
-    /// and rejects declarations using another instance, including the default.
+    /// A classified destination, when supplied, must select the source row's instance.
     ///
     /// Loose source IDs cannot authorize a move:
     ///
     /// ```compile_fail,E0308
     /// use carina_core::{effect::{AddressedMoves, ResolvedMoveMismatch}, resource::ResolvedResourceId};
     /// fn forge(id: ResolvedResourceId) {
-    ///     let _ = AddressedMoves::resolve(&[], &[], |_| Ok::<_, ResolvedMoveMismatch>(Some(&id)));
+    ///     let _ = AddressedMoves::resolve(&[], |_| None, |_| Ok::<_, ResolvedMoveMismatch>(Some(&id)));
     /// }
     /// ```
     pub fn resolve<'a, E: From<ResolvedMoveMismatch>>(
         blocks: &[StateBlock],
-        desired_ids: &[ResolvedResourceId],
+        mut destination: impl FnMut(&StateBlockAddress) -> Option<ResolvedResourceId>,
         mut source_row: impl FnMut(
             &MovedAddresses,
         ) -> Result<Option<&'a crate::state_document::StateRowId>, E>,
@@ -1377,25 +1367,17 @@ impl AddressedMoves {
             };
             if let Some(source) = source_row(declared)? {
                 let resolved_move = ResolvedMove::from_moved_block(declared, source)?;
-                let mut target_is_desired = false;
-                for desired in desired_ids
-                    .iter()
-                    .filter(|id| declared.to().matches_resource_id(id.as_inner()))
+                if let Some(desired) = destination(&declared.to())
+                    && desired.provider_instance() != source.id().provider_instance()
                 {
-                    if desired.provider_instance() != source.id().provider_instance() {
-                        return Err(ResolvedMoveMismatch::ProviderInstance {
-                            from: Box::new(source.id().clone()),
-                            to: Box::new(desired.clone()),
-                            location: declared.to_location().cloned(),
-                        }
-                        .into());
+                    return Err(ResolvedMoveMismatch::ProviderInstance {
+                        from: Box::new(source.id().clone()),
+                        to: Box::new(desired),
+                        location: declared.to_location().cloned(),
                     }
-                    target_is_desired = true;
+                    .into());
                 }
-                moves.push(ResolvedExplicitMove {
-                    resolved_move,
-                    target_is_desired,
-                });
+                moves.push(resolved_move);
             }
         }
         Ok(Self(moves))
@@ -1404,11 +1386,11 @@ impl AddressedMoves {
     /// State refresh resolves the declarations under an address-preserving
     /// policy: no declared move is applied to the persisted state.
     pub fn preserve_addresses(blocks: &[StateBlock]) -> Self {
-        Self::resolve(blocks, &[], |_| Ok::<_, ResolvedMoveMismatch>(None))
+        Self::resolve(blocks, |_| None, |_| Ok::<_, ResolvedMoveMismatch>(None))
             .expect("address preservation cannot produce a mismatched move")
     }
 
-    pub fn iter(&self) -> impl Iterator<Item = &ResolvedExplicitMove> {
+    pub fn iter(&self) -> impl Iterator<Item = &ResolvedMove> {
         self.0.iter()
     }
 }
@@ -1490,13 +1472,7 @@ impl ResolvedMovePairs {
     /// assert!(pairs.is_empty());
     /// ```
     pub fn from_addressed_moves(moves: AddressedMoves) -> Self {
-        Self(
-            moves
-                .0
-                .into_iter()
-                .map(|resolved| resolved.resolved_move.into_edge())
-                .collect(),
-        )
+        Self(moves.0.into_iter().map(ResolvedMove::into_edge).collect())
     }
 
     /// Recover the move scope recorded by a complete saved plan.
@@ -1564,16 +1540,6 @@ impl ResolvedMovePairs {
 
     pub fn iter(&self) -> impl Iterator<Item = &MoveEdge> {
         self.0.iter()
-    }
-
-    /// Emit the resolved edges with caller-supplied display provenance.
-    pub fn effects_with_origin(
-        &self,
-        mut origin: impl FnMut(&ResolvedResourceId) -> Option<LoopElementOrigin>,
-    ) -> impl Iterator<Item = Effect> {
-        self.0
-            .iter()
-            .map(move |edge| Effect::Move(edge.clone().with_origin(origin(edge.to()))))
     }
 
     pub fn is_empty(&self) -> bool {
@@ -3736,11 +3702,13 @@ mod tests {
             "new",
             Some("destination".into()),
         );
-        let mismatch = AddressedMoves::resolve(&blocks, &[desired], |_| {
-            Ok::<_, ResolvedMoveMismatch>(Some(&from))
-        })
-        .err()
-        .expect("an explicit move cannot change provider instance");
+        let Err(mismatch) = AddressedMoves::resolve(
+            &blocks,
+            |_| Some(desired.clone()),
+            |_| Ok::<_, ResolvedMoveMismatch>(Some(&from)),
+        ) else {
+            panic!("an explicit move cannot change provider instance");
+        };
         assert!(mismatch.to_string().starts_with("moved block "));
         assert!(matches!(
             mismatch,
@@ -3753,11 +3721,13 @@ mod tests {
             "new",
             Some("source".into()),
         );
-        let validated = AddressedMoves::resolve(&blocks, &[desired], |_| {
-            Ok::<_, ResolvedMoveMismatch>(Some(&from))
-        })
+        let validated = AddressedMoves::resolve(
+            &blocks,
+            |_| Some(desired.clone()),
+            |_| Ok::<_, ResolvedMoveMismatch>(Some(&from)),
+        )
         .unwrap();
-        let movement = &validated.iter().next().unwrap().resolved_move;
+        let movement = validated.iter().next().unwrap();
         assert_eq!(movement.from().provider_instance(), Some("source"));
         assert_eq!(movement.to().provider_instance(), Some("source"));
 
@@ -3765,15 +3735,19 @@ mod tests {
             ResolvedResourceId::with_provider_identity("awscc", "s3.Bucket", "another", None),
         );
         assert!(matches!(
-            AddressedMoves::resolve(&blocks, &[], |_| {
-                Ok::<_, ResolvedMoveMismatch>(Some(&wrong_from))
-            }),
+            AddressedMoves::resolve(
+                &blocks,
+                |_| None,
+                |_| { Ok::<_, ResolvedMoveMismatch>(Some(&wrong_from)) }
+            ),
             Err(ResolvedMoveMismatch::Address { .. })
         ));
         assert!(matches!(
-            AddressedMoves::resolve(&blocks, std::slice::from_ref(movement.to()), |_| {
-                Ok::<_, ResolvedMoveMismatch>(Some(&wrong_from))
-            }),
+            AddressedMoves::resolve(
+                &blocks,
+                |_| Some(movement.to().clone()),
+                |_| { Ok::<_, ResolvedMoveMismatch>(Some(&wrong_from)) }
+            ),
             Err(ResolvedMoveMismatch::Address { .. })
         ));
     }
@@ -3813,11 +3787,13 @@ mod tests {
             "new",
             Some("destination".into()),
         );
-        let mismatch = AddressedMoves::resolve(&blocks, &[desired], |_| {
-            Ok::<_, ResolvedMoveMismatch>(Some(&from))
-        })
-        .err()
-        .expect("an explicit move cannot change provider instance");
+        let Err(mismatch) = AddressedMoves::resolve(
+            &blocks,
+            |_| Some(desired.clone()),
+            |_| Ok::<_, ResolvedMoveMismatch>(Some(&from)),
+        ) else {
+            panic!("an explicit move cannot change provider instance");
+        };
         let ResolvedMoveMismatch::ProviderInstance {
             location: Some(location),
             ..

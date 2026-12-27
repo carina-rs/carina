@@ -1255,6 +1255,10 @@ impl StateBlockDestination {
 }
 
 impl LegacyLoopMoveTargetError {
+    pub fn target(&self) -> &StateBlockAddress {
+        &self.target
+    }
+
     pub fn source_span(&self) -> Option<SourceSpan> {
         self.source_span
     }
@@ -1351,9 +1355,17 @@ pub fn check_legacy_loop_move_targets<S, D>(
         .iter()
         .filter_map(|block| {
             let (target, destination, source_span) = match block {
-                StateBlock::Import { to, to_span, id: _ } => {
-                    (to.clone(), StateBlockDestination::Import, *to_span)
-                }
+                StateBlock::Import {
+                    to,
+                    to_location,
+                    id: _,
+                } => (
+                    to.clone(),
+                    StateBlockDestination::Import,
+                    to_location
+                        .as_ref()
+                        .map(crate::parser::DeclarationLocation::span),
+                ),
                 StateBlock::Moved { addresses } => (
                     addresses.to(),
                     StateBlockDestination::Moved,
@@ -1361,11 +1373,9 @@ pub fn check_legacy_loop_move_targets<S, D>(
                 ),
                 StateBlock::Removed { from: _ } => return None,
             };
-            let is_desired_address = resources.iter().any(|resource| {
-                resource.id.provider == target.provider
-                    && resource.id.resource_type == target.resource_type
-                    && resource.id.identity_str() == Some(target.name_str())
-            });
+            let is_desired_address = resources
+                .iter()
+                .any(|resource| target.matches_resource_id(&resource.id));
             if is_desired_address {
                 return None;
             }

@@ -1284,6 +1284,7 @@ fn lower_file_with_seeded_bindings(
                                     stmt,
                                     &ctx,
                                     &preprocessed_file,
+                                    source_file,
                                 )?);
                             }
                             Rule::removed_block => {

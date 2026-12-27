@@ -24,6 +24,8 @@ carina validate [PATH]
 
 8. **Provider functions** -- Requires `secret(instance.function(...))` as the whole secret payload, a declared provider instance, and arguments known at validate time. Resource outputs, data-source attributes and upstream-state exports are rejected, including through a `let`. Function declarations, arity and parameter types are checked when the provider schema is available; those checks defer when it cannot be loaded. Validation never executes a provider function.
 
+9. **`moved` and `import` destinations** -- Requires the `to` address of every `moved` and `import` block to be a declared resource, including children of loops and modules, and allows only one such block per address across the directory. When a loop's list is not known yet, a child address of a `let`-bound loop is accepted and checked again by `plan` and `apply`. An address that cannot be judged without state or without the loop's list is left to `plan`. State is not read, so a `moved` block that has already been applied is checked too. See [moving resources in state](/guides/state-management/#moving-resources-in-state).
+
 ## Output
 
 On success, Carina prints the number of validated resources and lists each resource ID:
