@@ -1991,6 +1991,8 @@ fn state_block_destination_unbound_deferred_loop_defers_anonymous_addresses_only
         ("mock_test_resource_01234567", false),
         ("typo[0]", true),
         ("new", true),
+        ("foo_deadbeef", true),
+        ("nomodule.mock_test_resource_deadbeef", true),
     ] {
         let moved = format!(
             "moved {{ from = mock.test.resource 'old' to = mock.test.resource '{target}' }}\n"
@@ -2012,6 +2014,52 @@ fn state_block_destination_unbound_deferred_loop_defers_anonymous_addresses_only
                 .contains("undeclared")),
             undeclared,
             "{target}: {diagnostics:#?}"
+        );
+    }
+}
+
+#[test]
+fn state_block_destination_anonymous_uncertainty_requires_the_module_scope_and_stem() {
+    for (target, undeclared) in [
+        ("child.mock_test_resource_deadbeef", false),
+        ("mock_test_resource_deadbeef", true),
+        ("nomodule.mock_test_resource_deadbeef", true),
+        ("child.foo_deadbeef", true),
+    ] {
+        let moved = format!(
+            "moved {{ from = mock.test.resource 'old' to = mock.test.resource '{target}' }}\n"
+        );
+        let directory = state_block_destination_directory(
+            "let m = use { source = './mod' }\nlet child = m { n = 'p' }\n",
+            &[("moved.crn", &moved)],
+        );
+        std::fs::create_dir(directory.path().join("mod")).unwrap();
+        std::fs::write(
+            directory.path().join("mod/arguments.crn"),
+            "arguments { n: String }\n",
+        )
+        .unwrap();
+        std::fs::write(directory.path().join("mod/main.crn"), "let producer = mock.test.deferred_source { name = n }\nfor (_, x) in producer.generated_strings { mock.test.resource { name = x } }\n").unwrap();
+        let diagnostics = analyze_with_buffer(
+            &state_block_destination_engine(),
+            directory.path(),
+            "moved.crn",
+            &moved,
+        );
+        assert_eq!(
+            diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.message.starts_with("Undeclared `moved.to`")),
+            undeclared,
+            "{target}: {diagnostics:#?}"
+        );
+        assert_eq!(
+            diagnostics
+                .iter()
+                .filter(|diagnostic| diagnostic.severity == Some(DiagnosticSeverity::ERROR))
+                .count(),
+            usize::from(undeclared),
+            "{target}: unexpected errors: {diagnostics:#?}"
         );
     }
 }

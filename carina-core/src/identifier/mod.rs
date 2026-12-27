@@ -2629,6 +2629,37 @@ pub fn anonymous_identity_discriminator(identity: &ResourceIdentity) -> Option<S
     extract_hash_from_identifier(identity.as_str()).map(AnonymousHashSuffix::discriminator)
 }
 
+/// Build the stem of an anonymous resource identifier.
+///
+/// Lower provider and type segments to snake_case to follow identifier naming rules.
+/// The provider segment distinguishes providers in plan output and state files.
+/// A module instance prefix prevents pending module resources from colliding with
+/// root resources with matching create-only attributes (#2516).
+///
+/// The generator and state-block classifier share this function.
+pub(crate) fn anonymous_identity_stem<S: AnonymousIdentityModuleSource>(
+    id: &ResourceId,
+    module_source: Option<&S>,
+) -> String {
+    let provider = id
+        .provider
+        .split('.')
+        .map(crate::parser::pascal_to_snake)
+        .collect::<Vec<_>>()
+        .join("_");
+    let resource_type = id
+        .resource_type
+        .split('.')
+        .map(crate::parser::pascal_to_snake)
+        .collect::<Vec<_>>()
+        .join("_");
+    let stem = format!("{provider}_{resource_type}");
+    match module_source.and_then(AnonymousIdentityModuleSource::anonymous_outer_instance_identity) {
+        Some(instance) => format!("{instance}.{stem}"),
+        None => stem,
+    }
+}
+
 /// Build a SimHash over the combined set of provider identity values plus
 /// a resource's user-specified attributes (flattened).
 ///
@@ -3129,42 +3160,10 @@ pub fn compute_anonymous_identifiers_with_provider_configs<
         };
         let hash_str = hash_suffix.discriminator();
 
-        // Build identifier: provider_resource_type_hash (e.g., awscc_ec2_vpc_a3f2b1c8).
-        // The resource_type segments carry PascalCase for the final type name
-        // (e.g., "ec2.Vpc"); identifier names are snake_case values per the
-        // naming-conventions rule, so lower each segment before joining.
-        // The provider segment makes anonymous identifiers self-describe their
-        // provider so plan output and state files distinguish e.g.
-        // `aws.iam.RolePolicy` from `awscc.iam.RolePolicy` at a glance.
-        let provider_snake = resource
-            .id
-            .provider
-            .split('.')
-            .map(crate::parser::pascal_to_snake)
-            .collect::<Vec<_>>()
-            .join("_");
-        let type_snake = resource
-            .id
-            .resource_type
-            .split('.')
-            .map(crate::parser::pascal_to_snake)
-            .collect::<Vec<_>>()
-            .join("_");
-        let bare_identifier = format!("{}_{}_{}", provider_snake, type_snake, hash_str);
-        // If this anonymous resource lives inside a module instantiation,
-        // surface the owning instance in the identifier (`<instance>.<bare>`).
-        // The expander leaves anonymous resources `Pending` so this pass
-        // still sees them; without the prefix, a `Pending` module-internal
-        // resource would land at the same address as a top-level
-        // `Pending` resource with matching create-only attrs (#2516).
-        let identifier = resource
-            .module_source
-            .as_ref()
-            .and_then(AnonymousIdentityModuleSource::anonymous_outer_instance_identity)
-            .map_or_else(
-                || bare_identifier.clone(),
-                |instance| format!("{}.{}", instance, bare_identifier),
-            );
+        let identifier = format!(
+            "{}_{hash_str}",
+            anonymous_identity_stem(&resource.id, resource.module_source.as_ref())
+        );
 
         computed.push((idx, identifier, hash_values));
     }

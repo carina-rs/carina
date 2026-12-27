@@ -2926,18 +2926,18 @@ fn import_identifiers_from_current_config<S, V: PlanValueKind>(
                 to,
                 to_location: _,
                 id: value,
-            } if matches!(
-                carina_core::state_block_destination::classify_destination(
-                    to,
-                    &parsed.resources,
-                    parsed.deferred_for_expressions(),
-                ),
-                carina_core::state_block_destination::DestinationDeclaration::Declared(ref resolved)
-                    | carina_core::state_block_destination::DestinationDeclaration::DeferredChild(ref resolved)
-                    if resolved == id
-            ) => Some(
-                carina_core::resolver::resolve_deferred_value_for_plan(value, &bindings, session),
-            ),
+            } if carina_core::state_block_destination::classify_destination(
+                to,
+                &parsed.resources,
+                parsed.deferred_for_expressions(),
+            )
+            .admissible_id()
+                == Some(id) =>
+            {
+                Some(carina_core::resolver::resolve_deferred_value_for_plan(
+                    value, &bindings, session,
+                ))
+            }
             _ => None,
         }) {
             identifiers.insert(id.as_inner().clone(), value?);

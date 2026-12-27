@@ -10,6 +10,45 @@ use serde_json::Value;
 mod state_ops;
 use state_ops::*;
 
+#[test]
+fn protected_source_can_move_to_a_bound_deferred_child() {
+    for mode in [ApplyMode::Live, ApplyMode::SavedPlan] {
+        let scenario = Scenario::new();
+        scenario.write(
+            "main.crn",
+            "let old = mock.test.resource { name = 'a' directives { prevent_destroy = true } }\n",
+        );
+        assert_success(
+            "seed protected source",
+            &scenario.carina(&["apply", ".", "--auto-approve"]),
+        );
+        let original = identifier(row(&scenario.state(), "old")).to_owned();
+        scenario.deferred_loop(LoopShape::Positional);
+        scenario.state_op(Operation::Move, "rs[0]", &original);
+        let plan = assert_success(
+            "plan protected deferred move",
+            &scenario.plan(mode, GENERATED_STRINGS),
+        );
+        assert!(plan.contains("1 to move"), "{plan}");
+        assert!(plan.contains("0 to destroy"), "{plan}");
+        scenario.clear_operations();
+        assert_success(
+            "apply protected deferred move",
+            &scenario.apply(mode, GENERATED_STRINGS),
+        );
+        let state = scenario.state();
+        assert!(find_row(&state, "old").is_none(), "{state:#}");
+        assert_eq!(identifier(row(&state, "rs[0]")), original);
+        assert!(scenario.objects().contains_key(&original));
+        assert!(
+            scenario
+                .operations()
+                .iter()
+                .all(|line| !line.starts_with("delete "))
+        );
+    }
+}
+
 const REMOVED_COLLISION: &str = "removed block from mock.test.resource rs[0] collides with desired resource mock.test.resource rs[0]: applying this plan would both upsert and clean up the same resource id";
 
 fn assert_pending(text: &str, shape: LoopShape) {

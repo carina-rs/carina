@@ -9,7 +9,7 @@ use crate::module_resolver::expander::{parse_synthetic_instance_prefix, split_in
 use crate::parser::{DeclarationLocation, DeferredForExpression, StateBlock, StateBlockAddress};
 use crate::resource::{
     AbsoluteBindingAddress, LoopElementOrigin, ModuleSource, NoPlaceholder, PlaceholderKind,
-    ResolvedResourceId, Resource, ResourceIdentity, Value, ValueKind,
+    ResolvedResourceId, Resource, ResourceId, ResourceIdentity, Value, ValueKind,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -18,6 +18,15 @@ pub enum DestinationDeclaration {
     DeferredChild(ResolvedResourceId),
     Undetermined(UndeterminedReason),
     Undeclared,
+}
+
+impl DestinationDeclaration {
+    pub fn admissible_id(&self) -> Option<&ResolvedResourceId> {
+        match self {
+            Self::Declared(id) | Self::DeferredChild(id) => Some(id),
+            Self::Undetermined(_) | Self::Undeclared => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -85,19 +94,26 @@ pub fn classify_destination<P: ValueKind, Q: ValueKind, T: ValueKind, D>(
         }
     }
 
-    if crate::identifier::anonymous_identity_discriminator(&address.name).is_some() {
-        if deferred_for.iter().any(|template| {
-            let id = template.template_resource_id();
+    if let Some(hash) = crate::identifier::anonymous_identity_discriminator(&address.name) {
+        let matches_anonymous = |id: &ResourceId, source: Option<&ModuleSource>| {
             id.provider == address.provider
                 && id.resource_type == address.resource_type
-                && template.target().bound_binding_address().is_none()
+                && address.name_str()
+                    == format!(
+                        "{}_{hash}",
+                        crate::identifier::anonymous_identity_stem(id, source)
+                    )
+        };
+        if deferred_for.iter().any(|template| {
+            let id = template.template_resource_id();
+            template.target().bound_binding_address().is_none()
+                && matches_anonymous(id, template.template_resource().module_source())
         }) {
             return DestinationDeclaration::Undetermined(UndeterminedReason::UnboundDeferredLoop);
         }
         if resources.iter().any(|resource| {
-            resource.id.provider == address.provider
-                && resource.id.resource_type == address.resource_type
-                && resource.id.identity().is_none()
+            resource.id.identity().is_none()
+                && matches_anonymous(&resource.id, resource.module_source.as_ref())
         }) {
             return DestinationDeclaration::Undetermined(UndeterminedReason::PendingIdentity);
         }
@@ -470,32 +486,30 @@ impl AdmittedStateBlockEffects {
             let Some((field, address, location)) = destination(block) else {
                 continue;
             };
+            let declaration = classify_destination(&address, resources, deferred_for);
+            let needs_admission = matches!(declaration, DestinationDeclaration::Undeclared)
+                || match block {
+                    StateBlock::Moved { addresses } => has_move_source(&addresses.from()),
+                    StateBlock::Import { .. } => {
+                        import_takes_effect(&address, declaration.admissible_id())
+                    }
+                    StateBlock::Removed { .. } => false,
+                };
+            if !needs_admission {
+                continue;
+            }
+            let target = admit_classification(field, &address, location, declaration)?;
             match block {
-                StateBlock::Moved { addresses } if has_move_source(&addresses.from()) => {
-                    let target =
-                        admit_destination(field, &address, location, resources, deferred_for)?;
+                StateBlock::Moved { .. } => {
                     authored_moves.insert(address, (target, location));
                 }
                 StateBlock::Import { id, .. } => {
-                    let declaration = classify_destination(&address, resources, deferred_for);
-                    let resolved = match &declaration {
-                        DestinationDeclaration::Declared(id)
-                        | DestinationDeclaration::DeferredChild(id) => Some(id),
-                        _ => None,
-                    };
-                    if import_takes_effect(&address, resolved) {
-                        imports.push(AdmittedImport {
-                            destination: admit_classification(
-                                field,
-                                &address,
-                                location,
-                                declaration,
-                            )?,
-                            identifier: id.clone(),
-                        });
-                    }
+                    imports.push(AdmittedImport {
+                        destination: target,
+                        identifier: id.clone(),
+                    });
                 }
-                _ => {}
+                StateBlock::Removed { .. } => unreachable!("a removed block has no destination"),
             }
         }
         for edge in moved_pairs.iter() {

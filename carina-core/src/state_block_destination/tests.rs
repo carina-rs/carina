@@ -112,7 +112,7 @@ fn pending_identity_defers_only_possible_anonymous_addresses_of_the_same_type() 
     let resource: Resource = Resource::pending_with_provider("mock", "test.resource", None);
     for name in [
         "mock_test_resource_01234567",
-        "child.mock_test_resource_0123456789abcdef",
+        "mock_test_resource_0123456789abcdef",
     ] {
         assert_eq!(
             classify_destination(
@@ -126,6 +126,9 @@ fn pending_identity_defers_only_possible_anonymous_addresses_of_the_same_type() 
     for missing in [
         address("new"),
         address("typo[0]"),
+        address("foo_deadbeef"),
+        address("nomodule.mock_test_resource_deadbeef"),
+        address("child.mock_test_resource_0123456789abcdef"),
         StateBlockAddress::new("mock", "other", "mock_other_01234567"),
     ] {
         assert_eq!(
@@ -147,7 +150,7 @@ fn unbound_deferred_loop_defers_only_possible_anonymous_addresses() {
     );
     for name in [
         "mock_test_resource_01234567",
-        "child.mock_test_resource_0123456789abcdef",
+        "mock_test_resource_0123456789abcdef",
     ] {
         assert_eq!(
             classify_destination(
@@ -158,7 +161,13 @@ fn unbound_deferred_loop_defers_only_possible_anonymous_addresses() {
             DestinationDeclaration::Undetermined(UndeterminedReason::UnboundDeferredLoop),
         );
     }
-    for name in ["new", "typo[0]"] {
+    for name in [
+        "new",
+        "typo[0]",
+        "foo_deadbeef",
+        "nomodule.mock_test_resource_deadbeef",
+        "child.mock_test_resource_0123456789abcdef",
+    ] {
         assert_eq!(
             classify_destination(
                 &address(name),
@@ -632,4 +641,131 @@ fn anonymous_module_deferred_destination_uses_the_remapped_call_path() {
             destinations: vec![address(&format!("{PREVIOUS_MODULE}.rs[0]"))],
         }),
     );
+}
+
+#[test]
+fn inactive_state_blocks_still_reject_undeclared_destinations() {
+    for block in [
+        StateBlock::Moved {
+            addresses: crate::parser::MovedAddresses::for_test(
+                "mock",
+                "test.resource",
+                "absent",
+                "missing",
+            ),
+        },
+        StateBlock::Import {
+            to: address("missing"),
+            to_location: None,
+            id: Value::Concrete(ConcreteValue::String("existing".into())),
+        },
+    ] {
+        let Err(StateBlockAdmissionError::Destination(error)) = AdmittedStateBlockEffects::admit(
+            &[block],
+            &[] as &[Resource],
+            &[],
+            &no_moves(),
+            |_| false,
+            |_, _| false,
+        ) else {
+            panic!("an inactive block with an undeclared destination must fail admission");
+        };
+        assert!(
+            matches!(*error, StateBlockDestinationError::Undeclared { address: ref target, .. } if target == &address("missing"))
+        );
+    }
+}
+
+#[test]
+fn inactive_undetermined_import_does_not_authorize_an_effect() {
+    let resources = [module_resource(CURRENT_MODULE, "new", false, false)];
+    let blocks = [StateBlock::Import {
+        to: address(&format!("{PREVIOUS_MODULE}.new")),
+        to_location: None,
+        id: Value::Concrete(ConcreteValue::String("existing".into())),
+    }];
+    let admitted = AdmittedStateBlockEffects::admit(
+        &blocks,
+        &resources,
+        &[],
+        &no_moves(),
+        |_| false,
+        |_, _| false,
+    )
+    .unwrap();
+    assert_eq!(admitted.imports().count(), 0);
+    assert_eq!(admitted.move_effects_with_origin(|_| None).count(), 0);
+}
+
+#[test]
+fn anonymous_uncertainty_matches_the_generated_stem_and_module_scope() {
+    let parsed = expanded(
+        "let producer = mock.test.deferred_source { name = 'p' }\nfor (_, x) in producer.items { mock.test.resource { name = x } }",
+        "main.crn",
+    );
+    let original = &parsed.deferred_for_expressions()[0];
+    for module in [None, Some("child")] {
+        let source = module
+            .and_then(|instance| module_resource(instance, "template", true, false).module_source);
+        let mut pending: Resource = Resource::pending_with_provider("mock", "test.resource", None);
+        pending.module_source = source.clone();
+        let mut resource = original.template_resource().as_resource().clone();
+        resource.module_source = source;
+        let template = DeferredForExpression::new(
+            original.file().map(str::to_owned),
+            original.line(),
+            original.header.clone(),
+            original.target().clone(),
+            original.iterable.clone(),
+            original.binding.clone(),
+            resource,
+        );
+        let scope = module.map_or(String::new(), |instance| format!("{instance}."));
+        let correct = address(&format!("{scope}mock_test_resource_deadbeef"));
+        assert_eq!(
+            classify_destination(
+                &correct,
+                std::slice::from_ref(&pending),
+                &[] as &[DeferredForExpression]
+            ),
+            DestinationDeclaration::Undetermined(UndeterminedReason::PendingIdentity)
+        );
+        assert_eq!(
+            classify_destination(
+                &correct,
+                &[] as &[Resource],
+                std::slice::from_ref(&template)
+            ),
+            DestinationDeclaration::Undetermined(UndeterminedReason::UnboundDeferredLoop)
+        );
+        for missing in [
+            "foo_deadbeef".to_owned(),
+            "nomodule.mock_test_resource_deadbeef".to_owned(),
+            format!("{scope}foo_deadbeef"),
+            if module.is_some() {
+                "mock_test_resource_deadbeef".to_owned()
+            } else {
+                "child.mock_test_resource_deadbeef".to_owned()
+            },
+        ] {
+            assert_eq!(
+                classify_destination(
+                    &address(&missing),
+                    std::slice::from_ref(&pending),
+                    &[] as &[DeferredForExpression]
+                ),
+                DestinationDeclaration::Undeclared,
+                "pending: {missing}"
+            );
+            assert_eq!(
+                classify_destination(
+                    &address(&missing),
+                    &[] as &[Resource],
+                    std::slice::from_ref(&template)
+                ),
+                DestinationDeclaration::Undeclared,
+                "deferred: {missing}"
+            );
+        }
+    }
 }

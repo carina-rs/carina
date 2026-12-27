@@ -9417,11 +9417,10 @@ fn materialize_moved_states_with_warning_sink(
     let resolved_moves = resolve_explicit_moved_blocks(
         state_blocks,
         state_file,
-        |to| match classify_destination(to, resources, deferred_for) {
-            DestinationDeclaration::Declared(id) | DestinationDeclaration::DeferredChild(id) => {
-                Some(id)
-            }
-            DestinationDeclaration::Undetermined(_) | DestinationDeclaration::Undeclared => None,
+        |to| {
+            classify_destination(to, resources, deferred_for)
+                .admissible_id()
+                .cloned()
         },
         warn_missing,
     )?;
@@ -9528,11 +9527,11 @@ pub fn resolve_state_blocks(
             StateBlock::Import {
                 to: import_to, id, ..
             } => {
-                let target = match classify_destination(import_to, desired, deferred_for) {
-                    DestinationDeclaration::Declared(id)
-                    | DestinationDeclaration::DeferredChild(id) => id,
-                    DestinationDeclaration::Undeclared
-                    | DestinationDeclaration::Undetermined(_) => continue,
+                let Some(target) = classify_destination(import_to, desired, deferred_for)
+                    .admissible_id()
+                    .cloned()
+                else {
+                    continue;
                 };
                 if state_block_import(target, state_file.as_ref(), || id.clone()).is_some() {
                     to.insert(import_to.clone());
@@ -9656,13 +9655,9 @@ fn outcome_unknown_import_replacements(
             let StateBlock::Import { to, id, .. } = block else {
                 return None;
             };
-            let target = match classify_destination(to, desired_resources, deferred_for) {
-                DestinationDeclaration::Declared(id)
-                | DestinationDeclaration::DeferredChild(id) => id,
-                DestinationDeclaration::Undeclared | DestinationDeclaration::Undetermined(_) => {
-                    return None;
-                }
-            };
+            let target = classify_destination(to, desired_resources, deferred_for)
+                .admissible_id()
+                .cloned()?;
             state_block_import(target, state_file.as_ref(), || id.clone())?
                 .outcome_unknown_replacement
         })

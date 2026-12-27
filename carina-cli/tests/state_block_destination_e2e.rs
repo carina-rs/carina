@@ -687,6 +687,149 @@ fn upstream_export_loop_is_deferred_at_validate_but_rejected_when_known_at_plan(
 }
 
 #[test]
+fn inactive_blocks_reject_destinations_absent_from_a_plan_time_loop() {
+    let upstream = Scenario::new();
+    upstream.write("main.crn", "let u = mock.test.resource { name = 'u' }\n");
+    upstream.write(
+        "exports.crn",
+        "exports { names: list(String) = ['a', 'b'] }\n",
+    );
+    assert_success(
+        "seed upstream exports",
+        &upstream.carina(&["apply", ".", "--auto-approve"]),
+    );
+    for from_upstream in [false, true] {
+        for bound in [false, true] {
+            for operation in [Operation::Move, Operation::Import] {
+                let scenario = Scenario::new();
+                let producer = if from_upstream { "" } else { PRODUCER };
+                let held = match operation {
+                    Operation::Move => "",
+                    Operation::Import => "let held = mock.test.resource { name = 'held' }\n",
+                };
+                scenario.write("main.crn", &format!("{KEEP}{producer}{held}"));
+                assert_success(
+                    "seed inactive block",
+                    &scenario.carina(&["apply", ".", "--auto-approve"]),
+                );
+                let destination = if bound {
+                    "rs[5]"
+                } else {
+                    "mock_test_resource_deadbeef"
+                };
+                let mut identifier = String::new();
+                if let Operation::Import = operation {
+                    let mut state = scenario.state();
+                    identifier = state_ops::identifier(row(&state, "held")).to_owned();
+                    let held = state["resources"]
+                        .as_array_mut()
+                        .unwrap()
+                        .iter_mut()
+                        .find(|row| row["identity"] == "held")
+                        .unwrap();
+                    held["identity"] = destination.into();
+                    fs::write(
+                        scenario.project.join("carina.state.json"),
+                        serde_json::to_vec_pretty(&state).unwrap(),
+                    )
+                    .unwrap();
+                }
+                let source = if from_upstream {
+                    format!(
+                        "let up = upstream_state {{ source = '{}' }}\n",
+                        upstream.project.display()
+                    )
+                } else {
+                    PRODUCER.to_owned()
+                };
+                let list = if from_upstream {
+                    "up.names"
+                } else {
+                    "producer.generated_strings"
+                };
+                let binding = if bound { "let rs = " } else { "" };
+                scenario.write("main.crn", &format!("{KEEP}{source}{binding}for (_, x) in {list} {{ mock.test.resource {{ name = x }} }}\n"));
+                scenario.state_op(operation, destination, &identifier);
+                assert_success(
+                    "inactive block validate",
+                    &scenario.carina(&["validate", "."]),
+                );
+                let before = fs::read(scenario.project.join("carina.state.json")).unwrap();
+                let objects = scenario.objects();
+                scenario.clear_operations();
+                for args in [
+                    ["plan", "."].as_slice(),
+                    ["apply", ".", "--auto-approve"].as_slice(),
+                ] {
+                    let output = scenario.carina(args);
+                    let field = match operation {
+                        Operation::Move => "moved.to",
+                        Operation::Import => "import.to",
+                    };
+                    assert_undeclared(
+                        &format!(
+                            "upstream={from_upstream}, bound={bound}, {}",
+                            operation.name()
+                        ),
+                        &output,
+                        field,
+                        destination,
+                    );
+                    assert_eq!(
+                        fs::read(scenario.project.join("carina.state.json")).unwrap(),
+                        before
+                    );
+                    assert_eq!(scenario.objects(), objects);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn anonymous_uncertainty_requires_the_right_stem_and_module_at_validate() {
+    for in_module in [false, true] {
+        let correct = if in_module {
+            "child.mock_test_resource_deadbeef"
+        } else {
+            "mock_test_resource_deadbeef"
+        };
+        for (destination, undeclared) in [
+            ("foo_deadbeef", true),
+            ("nomodule.mock_test_resource_deadbeef", true),
+            (correct, false),
+        ] {
+            let scenario = Scenario::new();
+            if in_module {
+                scenario.write("mod/arguments.crn", "arguments { n: String }\n");
+                scenario.write("mod/main.crn", "let producer = mock.test.deferred_source { name = n }\nfor (_, x) in producer.generated_strings { mock.test.resource { name = x } }\n");
+                scenario.write(
+                    "main.crn",
+                    "let m = use { source = './mod' }\nlet child = m { n = 'p' }\n",
+                );
+            } else {
+                scenario.write("main.crn", &format!("{PRODUCER}for (_, x) in producer.generated_strings {{ mock.test.resource {{ name = x }} }}\n"));
+            }
+            scenario.state_op(Operation::Move, destination, "");
+            let output = scenario.carina(&["validate", "."]);
+            if undeclared {
+                assert_undeclared(
+                    "invalid anonymous stem/scope",
+                    &output,
+                    "moved.to",
+                    destination,
+                );
+            } else {
+                assert_success(
+                    "matching anonymous stem/scope remains undetermined",
+                    &output,
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn state_dependent_source_conflicts_stay_at_plan_time() {
     let cases = [
         (

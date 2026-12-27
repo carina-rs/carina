@@ -3755,7 +3755,13 @@ async fn post_reconcile_managed_set_promotes_transformed_orphan_for_bindings_and
     let authority = move_effect
         .move_authority()
         .expect("the fixture effect is a move");
-    assert!(orphans.rekey(&authority).unwrap());
+    assert!(matches!(
+        promote_orphan_or_move_current_state(&mut current_states, &mut orphans, &authority, None)
+            .unwrap(),
+        MoveTransferOutcome::Transferred,
+    ));
+    assert!(orphans.is_empty());
+    assert!(current_states.contains_key(&target_id));
 
     let provider_states =
         carina_core::differ::provider_states_for(&current_states, &orphans, resources.resources());

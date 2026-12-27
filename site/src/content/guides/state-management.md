@@ -473,11 +473,12 @@ let main_vpc = awscc.ec2.Vpc {
 
 Here the resource was previously bound as `let vpc` and is now bound as `let main_vpc`. `from` and `to` must use the same provider and resource type; changing either is not a move (use `removed` plus `import` instead). After the move is applied, you can remove the `moved` block from your code.
 
-The `to` address must be declared, even after the move has been applied. `carina validate`, `plan` and `apply` stop when no resource declares it, and the editor shows the same error. A `moved` block that worked before can start to fail in three ways:
+The `to` address must be declared, even after the move has been applied. `carina validate`, `plan` and `apply` stop when no resource declares it, and the editor shows the same error. A `moved` block that worked before can start to fail in these ways:
 
 - You deleted the declaration of the `to` resource. Delete the `moved` block too.
 - `to` is the address of an anonymous resource, and an edit to the resource changed that address.
 - `to` is a loop child, and its element is no longer in the list.
+- `to` is declared under an `if` whose condition is now false.
 
 If the move has already been applied in every environment, delete the block. In an environment where it has not been applied, deleting the block leaves the old state row without a declaration, so the next plan destroys that object. To stop managing the object without destroying it, use a [`removed` block](#removing-resources-from-state) for the old address. `carina destroy` and `carina state refresh` do not make this check.
 
@@ -525,7 +526,7 @@ unbound loop has no address to target before apply, so `carina plan` rejects a
 `moved` or `import` block for its children. Bind the loop with `let`, or add the
 block once the list is known.
 
-Resources inside a module called without `let` have an address that starts with
+Resources inside a module that the root configuration calls without `let` have an address that starts with
 the module name and a hash of the call's arguments. Editing an argument changes
 the hash, and Carina then looks for the old hash in state. `carina validate`
 does not read state, so it accepts an address that differs from a declared one

@@ -2718,7 +2718,7 @@ fn desired_resource_uses_same_id_orphan_as_its_current_state_without_explicit_pr
 }
 
 #[test]
-fn orphan_collection_rekeys_index_and_provider_state_together() {
+fn orphan_takeover_removes_source_and_rebinds_provider_state() {
     let old_id = ResourceId::with_identity("example.Service", "old");
     let new_id = ResourceId::with_identity("example.Service", "new");
     let orphan = Orphan::from_state(
@@ -2738,9 +2738,14 @@ fn orphan_collection_rekeys_index_and_provider_state_together() {
     let authority = move_effect
         .move_authority()
         .expect("the fixture effect is a move");
-    assert!(orphans.rekey(&authority).unwrap());
+    let current = orphans
+        .take_rebound(&authority)
+        .unwrap()
+        .expect("source orphan exists");
     assert!(!orphans.contains_key(&old_id));
-    let moved = match orphans.get(&new_id).unwrap().current() {
+    assert!(orphans.is_empty());
+    assert_eq!(current.id(), &new_id);
+    let moved = match &current {
         Current::Absent(state) => state.state(),
         Current::Present(present) => present.state(),
         Current::CreateInFlight(_pending) => panic!("test fixture cannot be in flight"),

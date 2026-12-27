@@ -100,7 +100,7 @@ fn reject_instance(kind: &str, move_for: fn(&ResolvedResourceId) -> Effect) {
     );
 }
 
-fn reject_orphan(kind: &str, take: bool, move_for: fn(&ResolvedResourceId) -> Effect) {
+fn reject_orphan(kind: &str, move_for: fn(&ResolvedResourceId) -> Effect) {
     let (id, stored) = fixture(kind);
     let current = current_from_state_row(&id, &stored, &Default::default());
     let orphan = match current {
@@ -117,11 +117,7 @@ fn reject_orphan(kind: &str, take: bool, move_for: fn(&ResolvedResourceId) -> Ef
     let key = ResolvedResourceId::new(authority.from().clone());
     let mut orphans = Orphans::from([(key, orphan)]);
     let before = format!("{orphans:?}");
-    let result = if take {
-        orphans.take_rebound(&authority).map(|_| ())
-    } else {
-        orphans.rekey(&authority).map(|_| ())
-    };
+    let result = orphans.take_rebound(&authority).map(|_| ());
     assert_eq!(
         format!("{orphans:?}"),
         before,
@@ -158,20 +154,12 @@ fn move_authority_rejects_instance_create_outcome_unknown() {
     reject_instance("create_outcome_unknown", unrelated_move);
 }
 #[test]
-fn move_authority_rejects_orphan_rekey_create_in_flight() {
-    reject_orphan("create_in_flight", false, unrelated_move);
-}
-#[test]
-fn move_authority_rejects_orphan_rekey_create_outcome_unknown() {
-    reject_orphan("create_outcome_unknown", false, unrelated_move);
-}
-#[test]
 fn move_authority_rejects_orphan_take_rebound_create_in_flight() {
-    reject_orphan("create_in_flight", true, unrelated_move);
+    reject_orphan("create_in_flight", unrelated_move);
 }
 #[test]
 fn move_authority_rejects_orphan_take_rebound_create_outcome_unknown() {
-    reject_orphan("create_outcome_unknown", true, unrelated_move);
+    reject_orphan("create_outcome_unknown", unrelated_move);
 }
 
 #[test]
@@ -199,20 +187,12 @@ fn move_authority_rejects_instance_provider_instance_create_outcome_unknown() {
     reject_instance("create_outcome_unknown", provider_instance_mismatch);
 }
 #[test]
-fn move_authority_rejects_orphan_rekey_provider_instance_create_in_flight() {
-    reject_orphan("create_in_flight", false, provider_instance_mismatch);
-}
-#[test]
-fn move_authority_rejects_orphan_rekey_provider_instance_create_outcome_unknown() {
-    reject_orphan("create_outcome_unknown", false, provider_instance_mismatch);
-}
-#[test]
 fn move_authority_rejects_orphan_take_rebound_provider_instance_create_in_flight() {
-    reject_orphan("create_in_flight", true, provider_instance_mismatch);
+    reject_orphan("create_in_flight", provider_instance_mismatch);
 }
 #[test]
 fn move_authority_rejects_orphan_take_rebound_provider_instance_create_outcome_unknown() {
-    reject_orphan("create_outcome_unknown", true, provider_instance_mismatch);
+    reject_orphan("create_outcome_unknown", provider_instance_mismatch);
 }
 
 #[test]
