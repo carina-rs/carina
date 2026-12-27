@@ -22,7 +22,7 @@ fn init_plan_and_validate_reject_format5_locks_without_rewriting() {
     let lock_path = project.path().join("carina-providers.lock");
     let init = ProjectCommand::new("init", project.path()).to_string();
     let expected = format!(
-        "uses format version 5, but this Carina reads only version 6. Carina v0.21.0 is the last release that reads format 5. Run `{init}` with Carina v0.21.0 to rewrite it as format 6, then upgrade. If the project declares no provider to install, v0.21.0 leaves the file unchanged; delete the lock file instead, and `{init}` writes a new one once the project declares a provider to install."
+        "uses format version 5, but this Carina reads only version 6. Carina v0.21.0 is the last release that reads format 5. Run `{init}` with Carina v0.21.0 to rewrite it as format 6, then upgrade. If the project declares no provider to install, v0.21.0 leaves the file unchanged. In that case, if the file contains nothing but its `version` line, delete it; `{init}` writes a new one once the project declares a provider to install. Otherwise keep its records: declare one provider temporarily, run `{init}` with Carina v0.21.0, then remove the declaration. The temporary provider's entry stays in the lock file."
     );
     for before in [
         "version = 5\n",

@@ -2298,7 +2298,7 @@ async fn run_apply_locked_owned(
                 let checked_exports_pre_apply =
                     crate::commands::plan::check_exports_pre_apply(CheckExportsPreApplyInput {
                         export_params: &parsed.export_params,
-                        resources: &paired_unresolved_resources,
+                        resources: &resolved_resources,
                         compositions: &parsed.compositions,
                         managed_current: &managed_current,
                         data_source_values: &data_source_values,
@@ -2421,7 +2421,7 @@ async fn run_apply_locked_owned(
             let checked_exports_pre_apply =
                 crate::commands::plan::check_exports_pre_apply(CheckExportsPreApplyInput {
                     export_params: &parsed.export_params,
-                    resources: &paired_unresolved_resources,
+                    resources: &resolved_resources,
                     compositions: &parsed.compositions,
                     managed_current: &managed_current,
                     data_source_values: &data_source_values,

@@ -48,8 +48,8 @@ use crate::resource::composition::CompositionRuntimeRef;
 use crate::resource::{
     AbsoluteBindingAddress, AccessPath, BindingAddress, LiveComposition, ModuleSource,
     ParserPlaceholder, PathSegment, PlaceholderKind, PlanInputCurrent, ReferencePathRef,
-    RelativeBindingName, Resource, ResourceId, SavedComposition, SavedModuleSource, State,
-    Subscript, Value,
+    RelativeBindingName, ResolvedResource, Resource, ResourceId, SavedComposition,
+    SavedModuleSource, State, Subscript, Value,
 };
 use crate::schema::{
     AttrTypeKind, CompiledAttributeType as AttributeType, CompiledResourceSchema as ResourceSchema,
@@ -2809,9 +2809,9 @@ pub struct LivePostObservationInputs<'a, D = crate::resource::UnexpandedDependen
 
 /// Complete live state inputs for pre-apply binding construction. The only
 /// product returned is a binding view; masked state values stay inside core.
-pub struct LivePreApplyStateInputs<'a, D = crate::resource::UnexpandedDependencyFields> {
-    pub managed:
-        &'a [Resource<ModuleSource, crate::resource::NoPlaceholder, AbsoluteBindingAddress, D>],
+pub struct LivePreApplyStateInputs<'a> {
+    /// Resolved inputs keep resources without planned effects at their current values.
+    pub managed: &'a [ResolvedResource],
     pub compositions: &'a [LiveComposition],
     pub managed_current: &'a HashMap<ResourceId, crate::resource::Current>,
     pub data_source_values: &'a DataSourceValues,
@@ -2841,8 +2841,8 @@ impl ExportProjectionBindings {
     /// Build the export projection from current observations and final plan
     /// evidence. Retained instances expose observed readable ignored leaves;
     /// creates and replacements retain their configured inputs.
-    pub fn from_live_state<D>(
-        inputs: LivePreApplyStateInputs<'_, D>,
+    pub fn from_live_state(
+        inputs: LivePreApplyStateInputs<'_>,
         plan: &crate::plan::Plan,
         schemas: &SchemaRegistry,
         persisted: Option<&dyn crate::value::BindingState>,
@@ -2862,19 +2862,69 @@ impl ExportProjectionBindings {
                 }
             }
         }
-        let current =
-            crate::resource::into_plan_input_current_map(current, schemas, inputs.managed);
-        let mut bindings = ResolvedBindings::pre_apply_live(LivePreApplyInputs {
-            managed: inputs.managed,
-            compositions: inputs.compositions,
-            managed_current: &current,
-            data_source_values: inputs.data_source_values,
-            remote_bindings: inputs.remote_bindings,
-            wait_aliases: inputs.wait_aliases,
-        });
-        bindings.apply_plan_stability(inputs.managed, &current, plan, schemas);
-        let stability = managed_binding_stability_from_plan(inputs.managed, plan, schemas);
-        for resource in inputs.managed {
+        let managed: Vec<_> = inputs
+            .managed
+            .iter()
+            .map(|resource| resource.as_inner().clone())
+            .collect();
+        let current = crate::resource::into_plan_input_current_map(current, schemas, &managed);
+        let stability = managed_binding_stability_from_plan(&managed, plan, schemas);
+        let mut bindings = ResolvedBindings::pre_apply_live_with_stability(
+            LivePreApplyInputs {
+                managed: &managed,
+                compositions: inputs.compositions,
+                managed_current: &current,
+                data_source_values: inputs.data_source_values,
+                remote_bindings: inputs.remote_bindings,
+                wait_aliases: inputs.wait_aliases,
+            },
+            &stability,
+        );
+        // Cascade effects retain references that eager input resolution may
+        // already have replaced with values from the previous generation.
+        for effect in plan.effects() {
+            let resource = match effect {
+                crate::effect::Effect::Create(resource)
+                | crate::effect::Effect::ResumeCreate { resource, .. }
+                | crate::effect::Effect::Update { to: resource, .. } => resource,
+                crate::effect::Effect::Read { .. }
+                | crate::effect::Effect::Delete { .. }
+                | crate::effect::Effect::Import { .. }
+                | crate::effect::Effect::Remove { .. }
+                | crate::effect::Effect::Move(_)
+                | crate::effect::Effect::ReleaseListKeys { .. }
+                | crate::effect::Effect::Wait { .. }
+                | crate::effect::Effect::DeferredCreate(_)
+                | crate::effect::Effect::DeferredReplace(_) => continue,
+            };
+            let Some(stability) = stability.get(&resource.id) else {
+                continue;
+            };
+            let Some(binding) = resource
+                .binding
+                .as_ref()
+                .and_then(|name| bindings.by_name.get_mut(name.as_str()))
+            else {
+                continue;
+            };
+            binding.definitive_attributes = resource.attributes.keys().cloned().collect();
+            binding.attributes.retain(|key, value| {
+                let retain = binding.definitive_attributes.contains(key)
+                    || (!matches!(stability, ManagedBindingStability::Unavailable)
+                        && !binding.changed_attributes.contains(key));
+                if !retain && crate::value::contains_secret(value) {
+                    binding.removed_sensitive_attributes.insert(key.clone());
+                }
+                retain
+            });
+            binding.attributes.extend(
+                resource
+                    .attributes
+                    .iter()
+                    .map(|(key, value)| (key.clone(), value.to_snapshot())),
+            );
+        }
+        for resource in &managed {
             if resource.directives.ignore_changes.is_empty() {
                 continue;
             }
@@ -2904,9 +2954,7 @@ impl ExportProjectionBindings {
             let Some(binding) = bindings.by_name.get_mut(binding_name.as_str()) else {
                 continue;
             };
-            // Live resources can precede schema-resolved lifecycle metadata.
-            // Resolve authored paths at this export-only seam with the differ's
-            // resolver, then graft after stability has restored changed siblings.
+            // Graft observed ignored leaves after stability has restored changed siblings.
             let schema = schemas.get_for(resource).ok_or_else(|| {
                 crate::resource::ResolvedResourceError::MissingSchema {
                     id: resource.id.clone(),
@@ -6453,11 +6501,9 @@ let item = mock.Widget { name = "local" comment = secret(value) }
             );
             assert_projection(&replacing, false);
 
-            // The live export boundary also receives resources whose authored
-            // directives have not yet acquired resolved lifecycle metadata.
-            let mut live_resource = resource.clone();
-            live_resource.resolved_ignore_changes = Default::default();
-            let live_managed = [live_resource];
+            let live_managed = [crate::resource::ResolvedResource::new(
+                resource.clone().with_dependency_phase(()),
+            )];
             let observations = current
                 .iter()
                 .map(|(id, current)| (id.clone(), current.current().clone()))
@@ -6500,6 +6546,219 @@ let item = mock.Widget { name = "local" comment = secret(value) }
             }
         }
         crate::assert_differ_eq!(resource.attributes["comment"], string("configured"));
+    }
+
+    #[test]
+    fn export_projection_uses_plan_authority_for_unavailable_values() {
+        use crate::effect::Effect;
+        use crate::parser::{ExpandedInferredExportParam, TypeExpr};
+        use crate::resource::{
+            CompositionCall, CompositionCallPath, InterpolationPart, LiveCompositionAttribute,
+            LiveCompositionSignature, PublicValue, ResolvedResource, ResolvedResourceId,
+            SecretPayload,
+        };
+        use crate::schema::{PatternAttributeSchema, PatternAttributeType, PatternResourceSchema};
+
+        let string = |text: &str| Value::Concrete(ConcreteValue::String(text.into()));
+        let reference = |binding, attribute| Value::root_resource_ref(binding, attribute, vec![]);
+        let param = |name: &str, type_expr, value| {
+            ExpandedInferredExportParam::for_test(
+                name,
+                crate::static_type::ExportStaticType::Declared(type_expr),
+                Some(value),
+            )
+        };
+        let r = make_resource(
+            "r",
+            Some("r"),
+            vec![("name", string("configured")), ("comment", string("new"))],
+        );
+        let d = make_resource(
+            "d",
+            Some("d"),
+            vec![("name", string("d")), ("comment", string("old-id"))],
+        );
+        let observed = State::existing(
+            r.id.clone(),
+            [
+                ("name".into(), string("configured")),
+                ("comment".into(), string("old")),
+                ("identifier".into(), string("old-id")),
+                (
+                    "sensitive".into(),
+                    Value::Concrete(ConcreteValue::List(vec![Value::Deferred(
+                        DeferredValue::Secret(SecretPayload::from_observation(string("private"))),
+                    )])),
+                ),
+            ],
+        )
+        .with_identifier("old-id");
+        let dependent =
+            State::existing(d.id.clone(), d.resolved_attributes()).with_identifier("d-id");
+        let current = crate::resource::current_map_from_states(HashMap::from([
+            (r.id.clone(), observed.clone()),
+            (d.id.clone(), dependent.clone()),
+        ]));
+        let managed = [r.clone(), d.clone()]
+            .map(|resource| ResolvedResource::new(resource.with_dependency_phase(())));
+        let compositions = [LiveComposition {
+            id: ResolvedResourceId::new(ResourceId::with_identity("_virtual", "i")),
+            signature: LiveCompositionSignature {
+                arguments: Default::default(),
+                attributes: indexmap::indexmap! {
+                    "id".into() => LiveCompositionAttribute::from_value(
+                        PublicValue::admit(reference("r", "identifier")).unwrap(),
+                        None,
+                    ),
+                },
+                pending_constraints: Vec::new(),
+            },
+            binding: Some(absolute_binding("i")),
+            dependency_bindings: Default::default(),
+            module_name: "m".into(),
+            instance: "i".into(),
+            call_path: CompositionCallPath::direct(CompositionCall {
+                id: crate::parser::ModuleCallId::test_dummy_in(
+                    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml"),
+                ),
+                module_name: "m".into(),
+                binding: Some(absolute_binding("i")),
+                instance: "i".into(),
+                module_source: None,
+                module_directory: None,
+                loop_origin: None,
+            }),
+            quoted_string_attrs: Default::default(),
+            declaration: Default::default(),
+        }];
+        let aliases = [WaitAliasSpec {
+            binding: absolute_binding("ready"),
+            target: absolute_binding("r"),
+        }];
+        let exports = [
+            param("alone", TypeExpr::String, reference("r", "identifier")),
+            param(
+                "interpolation",
+                TypeExpr::String,
+                Value::Deferred(DeferredValue::Interpolation(vec![
+                    InterpolationPart::Literal("id/".into()),
+                    InterpolationPart::Expr(reference("r", "identifier")),
+                ])),
+            ),
+            param("wait", TypeExpr::String, reference("ready", "identifier")),
+            param("composition", TypeExpr::String, reference("i", "id")),
+            param("dependent", TypeExpr::String, reference("d", "comment")),
+            param("authored", TypeExpr::String, reference("r", "name")),
+        ];
+        let mut schemas = SchemaRegistry::new();
+        schemas.insert(
+            &r.id.provider,
+            PatternResourceSchema::new("test.resource")
+                .attribute(
+                    PatternAttributeSchema::required("name", PatternAttributeType::string())
+                        .build(),
+                )
+                .attribute(
+                    PatternAttributeSchema::optional("comment", PatternAttributeType::string())
+                        .build(),
+                )
+                .attribute(
+                    PatternAttributeSchema::provider_populated(
+                        "identifier",
+                        PatternAttributeType::string(),
+                    )
+                    .build(),
+                )
+                .validate()
+                .unwrap(),
+        );
+        for effect in ["none", "update", "create"] {
+            let mut plan = crate::plan::Plan::new();
+            match effect {
+                "create" => {
+                    plan.add(Effect::Create(ResolvedResource::new(
+                        r.clone().with_dependency_phase(()),
+                    )));
+                    let desired = d
+                        .clone()
+                        .with_attribute("comment", reference("r", "identifier"));
+                    plan.add(Effect::Update {
+                        from: Box::new(dependent.to_snapshot()),
+                        identifier: crate::provider::fixture_applied_identifier("d-id"),
+                        to: ResolvedResource::new(desired.with_dependency_phase(())),
+                        changed_attributes: vec!["comment".into()],
+                    });
+                }
+                "update" => plan.add(Effect::Update {
+                    from: Box::new(observed.to_snapshot()),
+                    identifier: crate::provider::fixture_applied_identifier("old-id"),
+                    to: ResolvedResource::new(r.clone().with_dependency_phase(())),
+                    changed_attributes: vec!["comment".into()],
+                }),
+                _ => {}
+            }
+            let bindings = ExportProjectionBindings::from_live_state(
+                LivePreApplyStateInputs {
+                    managed: &managed,
+                    compositions: &compositions,
+                    managed_current: &current,
+                    data_source_values: &DataSourceValues::empty(),
+                    remote_bindings: &Default::default(),
+                    wait_aliases: &aliases,
+                },
+                &plan,
+                &schemas,
+                None,
+            )
+            .unwrap();
+            crate::validation::deferred_types::with_session_for_test(
+                &crate::parser::LoadedProviderContext::empty_for_test(),
+                |session| {
+                    let checked = bindings.check_exports(&exports, session).unwrap();
+                    let export = |name: &str| {
+                        checked
+                            .display_values()
+                            .iter()
+                            .find(|param| param.name == name)
+                            .unwrap()
+                    };
+                    for name in ["alone", "interpolation", "wait", "composition", "dependent"] {
+                        let param = export(name);
+                        let mut deferred = false;
+                        param
+                            .value
+                            .as_ref()
+                            .unwrap()
+                            .visit_resource_refs(&mut |_, _| deferred = true);
+                        assert_eq!(deferred, effect == "create", "{effect}: {}", param.name);
+                    }
+                    crate::assert_differ_eq!(
+                        export("authored").value.as_deref(),
+                        Some(&string("configured"))
+                    );
+                    if effect != "create" {
+                        crate::assert_differ_eq!(
+                            export("alone").value.as_deref(),
+                            Some(&string("old-id"))
+                        );
+                    } else {
+                        for binding in ["r", "ready"] {
+                            let error = bindings
+                                .check_exports(
+                                    &[param(
+                                        "secret",
+                                        TypeExpr::List(Box::new(TypeExpr::String)),
+                                        reference(binding, "sensitive"),
+                                    )],
+                                    session,
+                                )
+                                .expect_err("removed observations must retain secret taint");
+                            assert!(error.contains("cannot hold a secret value"), "{error}");
+                        }
+                    }
+                },
+            );
+        }
     }
 
     #[test]

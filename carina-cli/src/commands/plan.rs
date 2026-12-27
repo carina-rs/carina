@@ -36,8 +36,9 @@ use carina_core::provider_source::ProviderSource;
 use carina_core::resource::StateValueLeaf;
 use carina_core::resource::{
     AbsoluteBindingAddress, CompositionSourceIdentityResolver, Current, ModuleSource,
-    NoPlaceholder, PlanValueKind, Resource, ResourceId, SavedComposition, SavedDataSource,
-    SavedModuleSource, SavedResource, SnapshotLeaf, SnapshotState, SnapshotValue, State, Value,
+    NoPlaceholder, PlanValueKind, ResolvedResource, Resource, ResourceId, SavedComposition,
+    SavedDataSource, SavedModuleSource, SavedResource, SnapshotLeaf, SnapshotState, SnapshotValue,
+    State, Value,
 };
 #[cfg(test)]
 use carina_core::resource::{ConcreteValue, DeferredValue};
@@ -5924,21 +5925,9 @@ pub(crate) async fn run_plan_using(
         .iter()
         .map(carina_core::binding_index::WaitAliasSpec::from)
         .collect();
-    let resources_for_exports: Vec<
-        Resource<
-            ModuleSource,
-            carina_core::resource::NoPlaceholder,
-            carina_core::resource::AbsoluteBindingAddress,
-            (),
-        >,
-    > = ctx
-        .sorted_resources
-        .iter()
-        .map(|resource| resource.as_inner().clone())
-        .collect();
     let checked_exports = check_exports_pre_apply(CheckExportsPreApplyInput {
         export_params: &parsed.export_params,
-        resources: &resources_for_exports,
+        resources: &ctx.sorted_resources,
         compositions: &parsed.compositions,
         managed_current: &ctx.managed_current,
         data_source_values: &ctx.data_source_values,
@@ -6214,14 +6203,10 @@ pub(crate) async fn prepare_plan_identity_and_provider_inputs(
 ///
 /// Every field is mandatory so plan and apply cannot accidentally omit a
 /// binding layer or the provider-aware builtin context.
-pub(crate) struct CheckExportsPreApplyInput<'a, D = ()> {
+pub(crate) struct CheckExportsPreApplyInput<'a> {
     pub export_params: &'a [carina_core::parser::ExpandedInferredExportParam],
-    pub resources: &'a [Resource<
-        ModuleSource,
-        carina_core::resource::NoPlaceholder,
-        carina_core::resource::AbsoluteBindingAddress,
-        D,
-    >],
+    /// Resolved inputs keep resources without planned effects at their current values.
+    pub resources: &'a [ResolvedResource],
     pub compositions: &'a [carina_core::resource::LiveComposition],
     pub managed_current: &'a HashMap<ResourceId, Current>,
     pub data_source_values: &'a carina_core::data_source_value::DataSourceValues,
@@ -6239,8 +6224,8 @@ pub(crate) struct CheckExportsPreApplyInput<'a, D = ()> {
 
 /// Check export expressions against the pre-apply binding view while retaining
 /// their original unresolved form for a later post-apply resolution.
-pub(crate) fn check_exports_pre_apply<D>(
-    input: CheckExportsPreApplyInput<'_, D>,
+pub(crate) fn check_exports_pre_apply(
+    input: CheckExportsPreApplyInput<'_>,
 ) -> Result<
     carina_core::validation::ExportsCheckedPreApply<
         carina_core::parser::ExpandedInferredExportParam,

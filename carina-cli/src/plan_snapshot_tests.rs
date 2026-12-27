@@ -2401,6 +2401,32 @@ fn plan_snapshot_exports() {
     insta::assert_snapshot!(strip_ansi(&output));
 }
 
+#[test]
+fn plan_snapshot_exports_replaced() {
+    let runtime = crate::test_support::TestCommandRuntime::new();
+    let fp = build_plan_from_fixture_name(&runtime, "exports_replaced")
+        .expect("fixture mock inputs must be valid");
+    let summary = build_fixture_plan_change_summary(&fp);
+    let provider =
+        provider_router_for_plan(&runtime, &fp.plan).expect("fixture mock inputs must be valid");
+    let historical_display = delete_attributes_for_plan(&fp.plan, &fp.managed_current);
+    let output = format_plan_with_delete_instances(
+        crate::output_style::ColorMode::Plain,
+        fp.classified.as_ref().expect("valid exports fixture"),
+        &summary,
+        DetailLevel::Full,
+        &historical_display,
+        Some(&fp.schemas),
+        &fp.moved_origins,
+        Some(&fp.prev_explicit),
+        Some(&fp.expansion_trace),
+        &provider,
+        fp.references.for_display(),
+    )
+    .expect("exports fixture plan must render");
+    insta::assert_snapshot!(strip_ansi(&output));
+}
+
 /// Verifies that a project whose provider/resource/exports blocks are
 /// spread across sibling .crn files produces the same plan as the
 /// single-file `exports` fixture. Guards against regressions where

@@ -184,7 +184,7 @@ fn locked_init_on_format5_lock_is_rejected_without_rewriting() {
         text(&output)
     );
     assert!(
-        text(&output).contains("with Carina v0.21.0 to rewrite it as format 6, then upgrade. If the project declares no provider to install, v0.21.0 leaves the file unchanged; delete the lock file instead"),
+        text(&output).contains("with Carina v0.21.0 to rewrite it as format 6, then upgrade. If the project declares no provider to install, v0.21.0 leaves the file unchanged. In that case, if the file contains nothing but its `version` line, delete it;"),
         "{}",
         text(&output)
     );
@@ -341,7 +341,7 @@ fn init_rejects_format5_lock_without_rewriting() {
         text(&output)
     );
     assert!(
-        text(&output).contains("with Carina v0.21.0 to rewrite it as format 6, then upgrade. If the project declares no provider to install, v0.21.0 leaves the file unchanged; delete the lock file instead"),
+        text(&output).contains("with Carina v0.21.0 to rewrite it as format 6, then upgrade. If the project declares no provider to install, v0.21.0 leaves the file unchanged. In that case, if the file contains nothing but its `version` line, delete it;"),
         "{}",
         text(&output)
     );

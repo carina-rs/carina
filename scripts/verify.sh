@@ -153,6 +153,8 @@ run_kind() {
         docs-spellings)
             bash scripts/test-check-docs-spellings.sh
             bash scripts/check-docs-use-new-spellings.sh
+            bash scripts/test-check-no-lock-deletion-advice.sh
+            python3 scripts/check-no-lock-deletion-advice.py
             ;;
         doctest-module-tree) bash scripts/check-doctest-module-tree.sh ;;
         resources-access) bash scripts/check-no-direct-resources-access.sh ;;

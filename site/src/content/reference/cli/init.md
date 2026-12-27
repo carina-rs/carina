@@ -20,7 +20,11 @@ carina init [OPTIONS] [PATH]
 
 ## Provider Verification
 
-Every installed or cached remote provider artifact is checked against the SHA-256 recorded in `carina-providers.lock`, and `validate`, `plan` and `apply` check the installed copy again before loading it. If a cached copy does not match, `init` stops without changing the lock file, removes the mismatched copy, and asks you to run `carina init` again to download a verified one. If a freshly downloaded artifact does not match the pin, the origin changed the artifact after it was pinned; confirm the change is legitimate before removing that provider's entry from the lock file and running `carina init` again. A cached artifact that has no lock entry is never trusted; `init` downloads it from the origin instead. A `file://` provider is loaded from the copy installed by `init`; its recorded SHA-256 is informational for egress consent, which remains bound to the source path and declaration.
+Every installed or cached remote provider artifact is checked against the SHA-256 recorded in `carina-providers.lock`, and `validate`, `plan` and `apply` check the installed copy again before loading it. If a cached copy does not match, `init` stops without changing the lock file, removes the mismatched copy, and asks you to run `carina init` again to download a verified one. If a freshly downloaded artifact does not match the pin, `init` stops without installing the artifact or changing the provider's pin. A cached artifact that has no lock entry is never trusted; `init` downloads it from the origin instead. A `file://` provider is loaded from the copy installed by `init`; its recorded SHA-256 is informational for egress consent, which remains bound to the source path and declaration.
+
+For a provider pinned to a published version, that mismatch means the origin changed the artifact after you pinned it. A published version must never change, so do not proceed with it. Check with the provider's publisher. To move on, set `version` to another, newer release and run `carina init --upgrade`. For a registry provider selected with `revision`, run `carina init --upgrade` once the publisher has published a new build, or set `revision` to another branch or tag. Keep the provider's lock entry: for a registry provider it holds the [verification records](#--upgrade) that the new version is checked against.
+
+The same applies when the registry itself reports another checksum for the pinned version. If only the downloaded bytes differ from the registry's checksum, run `carina init` once more first, in case the transfer was damaged. A provider taken from GitHub by `revision` follows different rules; see [Your First Provider](/providers/writing/getting-started/#use-it-from-github).
 
 For every remote provider, `init` also records the verified artifact for the current user under `~/.carina/trust/` (override with `CARINA_TRUST_RECORD_DIR`). Cached copies are reused only when this record exists, so the first `init` after upgrading Carina may download remote providers again. A provider signed by the `carina-rs` organization receives consent without a prompt only when this record matches the installed bytes. See [Installation](/getting-started/installation/) for details.
 
@@ -56,7 +60,10 @@ Carina reads and writes only provider lock format 6. Formats 1–5, GitHub entri
 
 For a format-5 lock, run `carina init [path]` with Carina v0.21.0, the last release that reads format 5, to rewrite it as format 6, then upgrade. It rewrites the lock when the project declares a provider that init resolves.
 
-If the project declares no provider to install, v0.21.0 leaves the file unchanged; delete the lock file instead. `carina init [path]` writes a new lock once the project declares a provider to install.
+If the project declares no provider to install, v0.21.0 leaves the file unchanged. What to do depends on what the file holds:
+
+- If it contains nothing but the `version` line, you can delete it. `carina init [path]` writes a new lock once the project declares a provider to install.
+- Otherwise it still holds records of providers the project used to declare, so keep it. Declare one provider temporarily, run `carina init [path]` with Carina v0.21.0, then remove the declaration. Any provider that init resolves will do, including a `file://` one. This rewrites the file as format 6 and keeps the existing records. The entry of the temporary provider stays in the lock as well; leave it there.
 
 For formats 1–4, first run `carina init [path]` with Carina v0.15.0. If it requires a recovery command such as `providers repin-discovery` or `providers repin-identity`, run that command with v0.15.0 first, then run `carina init [path]` again. This writes format 5, so next run `carina init [path]` with Carina v0.21.0 to rewrite it as format 6 before using the current Carina.
 

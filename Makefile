@@ -357,6 +357,9 @@ plan-fixtures:
 	@echo "---"
 	@$(MAKE) plan-deferred-for-with-unrelated-delete
 	@echo ""
+	@echo "=== exports_replaced ==="
+	@$(MAKE) plan-exports-replaced
+	@echo ""
 	@echo "=== policy_pretty ==="
 	@$(MAKE) plan-policy-pretty
 	@echo "---"
@@ -404,6 +407,8 @@ plan-deferred-for-with-unrelated-delete:
 	$(PLAN_FIXTURE) deferred_for_with_unrelated_delete
 plan-exports:
 	$(PLAN_FIXTURE) exports
+plan-exports-replaced:
+	$(PLAN_FIXTURE) exports_replaced
 plan-exports-multifile:
 	$(PLAN_FIXTURE) exports_multifile
 plan-exports-multifile-let-literal:
@@ -475,7 +480,7 @@ plan-multi-instance-module:
         plan-upstream-state-map-subscript plan-upstream-state-map-dot-notation \
         plan-deferred-for-shape-mismatch plan-deferred-for-create-solo plan-deferred-for-anonymous \
         plan-deferred-for-with-paired-destroy plan-deferred-for-with-unrelated-delete \
-        plan-exports plan-exports-multifile \
+        plan-exports plan-exports-replaced plan-exports-multifile \
         plan-exports-multifile-let-literal plan-exports-multifile-let-chain \
         plan-exports-multifile-let-chain-5hop \
         plan-exports-multifile-resource-attribute-ref \
