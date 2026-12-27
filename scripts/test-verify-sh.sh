@@ -223,9 +223,9 @@ def fail(message):
     sys.exit(f"ERROR: Cross.toml: {message}")
 
 
-override = re.search(r"\b(CROSS_(?:[A-Za-z0-9_]*_)?IMAGE)[\"']?[ \t]*[:=]", source)
+override = re.search(r"\b(CROSS_[A-Za-z0-9_]+)[\"']?[ \t]*[:=]", source)
 if override:
-    fail(f"release-build.yml must not override the pinned image via {override[1]}")
+    fail(f"release-build.yml must not override the pinned cross environment via {override[1]}")
 
 # Matrix include rows are block mappings; no YAML dependency is needed.
 targets = []
@@ -244,6 +244,14 @@ if not targets:
         fail("no use_cross targets found in release-build.yml while cross is installed")
     sys.exit(0)
 
+installs = re.findall(
+    r"(?m)^[ \t]*(?:(?:- )?run:[ \t]*)?"
+    r"cargo install cross --git https://github\.com/cross-rs/cross "
+    r"--rev [0-9a-f]{40} --locked[ \t]*$", source,
+)
+if len(installs) != 1:
+    fail("release-build.yml must contain exactly one pinned cross install run line")
+
 try:
     with (root / "Cross.toml").open("rb") as config_file:
         config = tomllib.load(config_file)
@@ -251,11 +259,14 @@ except (OSError, tomllib.TOMLDecodeError) as error:
     fail(str(error))
 
 tables = config.get("target", {})
+if set(config) != {"target"} or not isinstance(tables, dict):
+    fail("only the target table is allowed")
 for target in targets:
-    table = tables.get(target) if isinstance(tables, dict) else None
+    table = tables.get(target)
     image = table.get("image") if isinstance(table, dict) else None
-    if not isinstance(image, str) or not re.fullmatch(r"@sha256:[0-9a-f]{64}", image):
-        fail(f"[target.{target}] must set image = \"@sha256:<64 lowercase hex>\"")
+    if (table != {"image": image} or not isinstance(image, str)
+            or not re.fullmatch(r"@sha256:[0-9a-f]{64}", image)):
+        fail(f"[target.{target}] must contain only image = \"@sha256:<64 lowercase hex>\"")
 PY
 
 fixture=$(mktemp -d)
@@ -400,6 +411,21 @@ class VerifyGuardTests(unittest.TestCase):
             with self.subTest(arguments=arguments):
                 release_build.write_text(original.replace(install, prefix + arguments, 1))
                 self.guard("bypasses verify.sh")
+        step = ("      - name: Install cross\n"
+                "        if: matrix.use_cross\n"
+                f"        run: {install}\n")
+        self.assertIn(step, original)
+        for name, replacement in (
+            ("install action", step.replace(
+                f"run: {install}", "uses: taiki-e/install-action@" + "a" * 40 +
+                "\n        with:\n          tool: cross")),
+            ("missing install", ""),
+            ("commented install", f"      # run: {install}\n"),
+            ("duplicate install", step * 2),
+        ):
+            with self.subTest(name=name):
+                release_build.write_text(original.replace(step, replacement, 1))
+                self.guard("exactly one pinned cross install")
 
     def test_release_cross_image_must_be_pinned_by_digest(self):
         cross = self.root / "Cross.toml"
@@ -419,6 +445,10 @@ class VerifyGuardTests(unittest.TestCase):
             ("short digest", original.replace(image_line, f'image = "{digest[:16]}"', 1)),
             ("commented image", original.replace(image_line, "# " + image_line, 1)),
             ("different target", original.replace(target, "[target.x86_64-unknown-linux-gnu]", 1)),
+            ("pre-build", original + 'pre-build = ["echo setup"]\n'),
+            ("dockerfile", original + 'dockerfile = "Dockerfile"\n'),
+            ("zig", original + 'zig = true\n'),
+            ("build table", original + '\n[build]\npre-build = ["echo setup"]\n'),
         ):
             with self.subTest(name=name):
                 if contents is None:
@@ -431,7 +461,8 @@ class VerifyGuardTests(unittest.TestCase):
         original_release_build = release_build.read_text()
         env = "  CARGO_TERM_COLOR: always\n"
         self.assertIn(env, original_release_build)
-        for name in ("CROSS_TARGET_AARCH64_UNKNOWN_LINUX_GNU_IMAGE", "CROSS_OTHER_IMAGE"):
+        for name in ("CROSS_TARGET_AARCH64_UNKNOWN_LINUX_GNU_IMAGE", "CROSS_OTHER_IMAGE",
+                     "CROSS_CONFIG", "CROSS_TARGET_AARCH64_UNKNOWN_LINUX_GNU_DOCKERFILE"):
             with self.subTest(env=name):
                 release_build.write_text(original_release_build.replace(
                     env, env + f"  {name}: ghcr.io/cross-rs/aarch64-unknown-linux-gnu:main\n", 1))
