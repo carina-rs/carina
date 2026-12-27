@@ -188,7 +188,7 @@ class TouchedCratesTests(unittest.TestCase):
                 self.assertEqual(self.scope(filename), "")
 
     def test_known_non_code_paths_from_main_ci_remain_ignorable(self):
-        for filename in ("Makefile", "LICENSE", "LICENSE-APACHE", "release.toml", "clippy.toml",
+        for filename in ("Makefile", "LICENSE", "LICENSE-APACHE", "release.toml", "Cross.toml", "clippy.toml",
                          "packaging/homebrew/carina.rb.template", "assets/header.png",
                          "editors/vscode/src/extension.ts", "docs/registry/example.json"):
             with self.subTest(filename=filename):
