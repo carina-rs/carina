@@ -265,6 +265,12 @@ fn state_flush_terminal_message<T>(
         .err()
         .and_then(|error| error.state_save_failure_kind());
     match (failure, result) {
+        (Some(SaveFailureKind::Unconfirmed), Err(err @ AppError::StateRecording(_))) => {
+            format!(
+                "{}\n{err}",
+                state_flush_timeout_message(budget, project_dir)
+            )
+        }
         (Some(SaveFailureKind::Unconfirmed), _) => state_flush_timeout_message(budget, project_dir),
         (None, Err(err @ AppError::StateRecording(_))) => {
             format!("Cancellation cleanup: state flushed, but {err}")
@@ -368,6 +374,64 @@ mod tests {
     }
 
     #[test]
+    fn recorded_row_failure_reports_an_unconfirmed_cleanup_flush() {
+        let project_dir = Path::new("infra/team project");
+        let id = carina_core::resource::ResourceId::with_provider_identity(
+            "mock",
+            "test.resource",
+            "target",
+            None,
+        );
+        let result = crate::error::StateRecordingFailures::finish(
+            vec![crate::error::StateRowFailure::new(
+                id.clone(),
+                crate::error::StateRowFallback::CreateOutcomeUnknown {
+                    address: Box::new(id),
+                    identifier: Some("id-1".into()),
+                },
+                AppError::Validation("row failed".into()),
+            )],
+            vec![AppError::Backend(
+                carina_state::BackendError::UnconfirmedStateSave {
+                    error: Box::new(carina_state::BackendError::Io("unconfirmed save".into())),
+                },
+            )],
+            project_dir,
+        );
+        let budget = CleanupBudget::TWO_SECOND;
+        let message = state_flush_terminal_message(&result, budget, project_dir);
+        assert!(
+            message.starts_with(&format!(
+                "{}\n",
+                state_flush_timeout_message(budget, project_dir)
+            )),
+            "{message}"
+        );
+        for expected in [
+            "created identifier: id-1",
+            "use this identifier for import",
+            "row failed",
+        ] {
+            assert_eq!(message.matches(expected).count(), 1, "{message}");
+        }
+    }
+
+    #[test]
+    fn unconfirmed_cleanup_flush_without_row_failure_preserves_timeout_hint() {
+        let result: Result<(), AppError> = Err(AppError::Backend(
+            carina_state::BackendError::UnconfirmedStateSave {
+                error: Box::new(carina_state::BackendError::Io("unconfirmed save".into())),
+            },
+        ));
+        let budget = CleanupBudget::TWO_SECOND;
+        let project_dir = Path::new("infra/team project");
+        assert_eq!(
+            state_flush_terminal_message(&result, budget, project_dir),
+            state_flush_timeout_message(budget, project_dir)
+        );
+    }
+
+    #[test]
     fn cleanup_backend_deadline_prints_unconfirmed_save_hint_but_denial_stays_failed() {
         const CHILD: &str = "CARINA_ROUND12_CLEANUP_SAVE_ERROR";
         let Ok(scenario) = std::env::var(CHILD) else {
@@ -419,6 +483,11 @@ mod tests {
                     };
                     assert!(stderr.contains(&format!("Cancellation cleanup: the state save could not be confirmed within {flush}; continuing to state lock release. Run `carina state refresh 'infra/team project'` to reconcile state with the provider.")), "{scenario}: {stderr}");
                     assert!(!stderr.contains("state flush failed"), "{stderr}");
+                    if scenario == "aggregate_deadline" {
+                        assert_eq!(stderr.matches("row failed").count(), 1, "{stderr}");
+                    } else {
+                        assert!(!stderr.contains("row failed"), "{scenario}: {stderr}");
+                    }
                 }
             }
             return;
