@@ -8264,7 +8264,14 @@ async fn prelude_multifile_plan_migrates_legacy_and_renames_named_orphan() {
         parsed.resources.clone(), // allow: direct — plan-time reconciliation
         wiring.context().schemas(),
     );
-    let validated = ValidatedConfig::from_wiring_for_test(wiring, canonical_resources);
+    let mut validated = ValidatedConfig::from_wiring_for_test(wiring, canonical_resources);
+    let identity_errors = validated
+        .compute_anonymous_identifiers_for_fixture(provider_configs.as_provider_configs())
+        .expect("prepare fixture identities before loading current rows");
+    assert!(
+        identity_errors.is_empty(),
+        "fixture identities must resolve: {identity_errors:?}"
+    );
     let planned = create_plan_from_parsed_with_upstream_with_ctx(
         validated,
         &provider_configs,

@@ -833,3 +833,146 @@ fn value_keyed_deferred_children_are_noop_on_second_plan() {
 fn module_deferred_children_are_noop_on_second_plan() {
     assert_deferred_replan(LoopShape::Module);
 }
+
+const UNUSABLE_MOVE_SOURCES: [(&str, &str); 3] = [
+    (
+        "create_in_flight",
+        "saved state contains a create still in progress",
+    ),
+    ("create_outcome_unknown", "its outcome is unknown"),
+    (
+        "missing_identifier",
+        "saved state has no provider identifier",
+    ),
+];
+
+fn move_with_unusable_source(kind: &str, known_list: bool) -> Scenario {
+    let scenario = Scenario::new();
+    let original_identifier = scenario.prepare_object(Operation::Move);
+    let mut state = scenario.state();
+    assert_eq!(rows(&state).len(), 1);
+    assert_eq!(state["resources"][0]["identity"], "old");
+    let current = &mut state["resources"][0]["current"];
+    match kind {
+        "create_in_flight" => {
+            *current = serde_json::json!({
+                "kind": "create_in_flight",
+                "started_at": "2026-10-23T08:00:00Z",
+                "envelope": {
+                    "token": "pending",
+                    "identifier": "issued-id",
+                    "write_only": {},
+                    "secrets": {},
+                    "issued_names": {}
+                }
+            });
+        }
+        "create_outcome_unknown" => {
+            *current = serde_json::json!({
+                "kind": "create_outcome_unknown",
+                "started_at": "2026-10-23T08:00:00Z",
+                "issued_names": {}
+            });
+        }
+        "missing_identifier" => {
+            current["kind"] = "missing_identifier".into();
+            assert!(
+                current
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("identifier")
+                    .is_some()
+            );
+        }
+        _ => panic!("unsupported source row kind: {kind}"),
+    }
+    fs::write(
+        scenario.project.join("carina.state.json"),
+        serde_json::to_vec_pretty(&state).unwrap(),
+    )
+    .unwrap();
+    scenario.deferred_loop(LoopShape::Positional);
+    if known_list {
+        scenario.write(
+            "main.crn",
+            "let rs = for (_, x) in ['a', 'b'] { mock.test.resource { name = x } }\n",
+        );
+    }
+    scenario.state_op(Operation::Move, "rs[0]", &original_identifier);
+    scenario.clear_operations();
+    scenario
+}
+
+fn assert_unusable_move_source_fails(scenario: &Scenario, expected: &str) {
+    let state_path = scenario.project.join("carina.state.json");
+    let state_before = fs::read(&state_path).unwrap();
+    let before: Value = serde_json::from_slice(&state_before).unwrap();
+    let objects_before = scenario.objects();
+    for args in [
+        ["plan", "."].as_slice(),
+        ["apply", ".", "--auto-approve"].as_slice(),
+    ] {
+        let output = scenario.carina(args);
+        let text = output_text(&output);
+        assert_eq!(output.status.code(), Some(1), "{args:?}: {text}");
+        assert!(
+            text.lines()
+                .any(|line| line.contains(expected) && line.contains("rs[0]")),
+            "{args:?}: expected {expected:?} naming rs[0]:\n{text}"
+        );
+        let state_after = fs::read(&state_path).unwrap();
+        if state_after != state_before {
+            let after: Value = serde_json::from_slice(&state_after).unwrap();
+            assert_eq!(
+                rows(&after),
+                rows(&before),
+                "{args:?}: resource rows changed after failure:\n{text}"
+            );
+        }
+        assert_eq!(scenario.objects(), objects_before, "{args:?}: {text}");
+        let operations = scenario.operations();
+        assert!(
+            operations.iter().all(|line| !line.starts_with("create ")),
+            "{args:?}: no objects may be created: {operations:?}\n{text}"
+        );
+    }
+}
+
+#[test]
+fn moved_to_deferred_child_rejects_unusable_source_rows_before_creating_objects() {
+    for (kind, expected) in UNUSABLE_MOVE_SOURCES {
+        assert_unusable_move_source_fails(&move_with_unusable_source(kind, false), expected);
+    }
+}
+
+#[test]
+fn moved_to_known_loop_child_rejects_unusable_sources_and_resumes_in_flight() {
+    for (kind, expected) in UNUSABLE_MOVE_SOURCES {
+        let scenario = move_with_unusable_source(kind, true);
+        if kind != "create_in_flight" {
+            assert_unusable_move_source_fails(&scenario, expected);
+            continue;
+        }
+        assert_success(
+            "plan known child move with in-flight source",
+            &scenario.carina(&["plan", "."]),
+        );
+        assert_success(
+            "resume in-flight source at known child",
+            &scenario.carina(&["apply", ".", "--auto-approve"]),
+        );
+        let state = scenario.state();
+        assert!(find_row(&state, "old").is_none(), "{state:#}");
+        let resumed = row(&state, "rs[0]");
+        assert_eq!(resumed["current"]["kind"], "applied", "{state:#}");
+        assert_eq!(identifier(resumed), "issued-id", "{state:#}");
+        assert!(scenario.objects().contains_key("issued-id"));
+        let operations = scenario.operations();
+        assert!(
+            operations
+                .iter()
+                .all(|line| line != "create test.resource.rs[0]"),
+            "the in-flight source must resume: {operations:?}"
+        );
+    }
+}

@@ -520,6 +520,185 @@ fn saved_resume_contains_no_token() {
 }
 
 #[test]
+fn current_without_a_plan_time_declaration_is_judged_without_effects() {
+    use crate::provider::{CreateAttempt, PendingToken, Sent};
+
+    let id = ResourceId::with_identity("test.resource", "rs[0]");
+    let pending = CreateAttempt::new(id.clone())
+        .0
+        .pending(PendingToken::new("opaque"), Sent::AllRequestAttributes, 1)
+        .persist(Default::default(), Default::default());
+    let unknown = unknown_create_outcome(id.clone());
+    let unknown_error = crate::plan::PlanError::create_outcome_unknown(&unknown).kind;
+    let cases = [
+        (
+            Current::create_in_flight(pending),
+            Some(PlanErrorKind::CreateInFlightOrphan),
+        ),
+        (
+            Current::create_outcome_unknown(unknown),
+            Some(unknown_error),
+        ),
+        (
+            Current::from_state(State::existing(id.clone(), HashMap::new())),
+            Some(PlanErrorKind::MissingProviderIdentifier),
+        ),
+        (
+            Current::from_state(existing_state(id.clone(), HashMap::new())),
+            None,
+        ),
+        (Current::absent(id.clone()), None),
+    ];
+    let mut directives = PersistedDirectives::default();
+    directives.set_prevent_destroy(true);
+    let directives = HashMap::from([(id.clone(), directives)]);
+    for (current, expected) in cases {
+        let current = crate::resource::into_plan_input_current_map(
+            HashMap::from([(id.clone(), current)]),
+            &SchemaRegistry::new(),
+            &[] as &[Resource],
+        );
+        let plan = create_plan(
+            &[],
+            &[],
+            &crate::provider::ProviderRouter::new(),
+            &current,
+            &directives,
+            &SchemaRegistry::new(),
+            &empty_lifted_saved_attrs(),
+            &HashMap::new(),
+            &Orphans::new(),
+            &[],
+        );
+        assert!(plan.effects().is_empty(), "{plan:#?}");
+        let expected = expected
+            .into_iter()
+            .map(|kind| crate::plan::PlanError::new(id.clone(), kind))
+            .collect::<Vec<_>>();
+        assert_eq!(plan.errors(), expected.as_slice());
+    }
+}
+
+#[test]
+fn pending_current_keys_are_all_judged_without_plan_time_declarations() {
+    let first = ResourceId::pending("test.resource");
+    let second = ResourceId::pending("test.resource");
+    let absent = ResourceId::pending("test.resource");
+    let current = crate::resource::into_plan_input_current_map(
+        HashMap::from([
+            (
+                first.clone(),
+                Current::from_state(State::existing(first.clone(), HashMap::new())),
+            ),
+            (
+                second.clone(),
+                Current::from_state(State::existing(second.clone(), HashMap::new())),
+            ),
+            (absent.clone(), Current::absent(absent)),
+        ]),
+        &SchemaRegistry::new(),
+        &[] as &[Resource],
+    );
+    let plan = create_plan(
+        &[],
+        &[],
+        &crate::provider::ProviderRouter::new(),
+        &current,
+        &HashMap::new(),
+        &SchemaRegistry::new(),
+        &empty_lifted_saved_attrs(),
+        &HashMap::new(),
+        &Orphans::new(),
+        &[],
+    );
+    assert!(plan.effects().is_empty(), "{plan:#?}");
+    assert_eq!(plan.errors().len(), 2, "{plan:#?}");
+    assert!(
+        plan.errors()
+            .iter()
+            .all(|error| error.kind == PlanErrorKind::MissingProviderIdentifier)
+    );
+    assert_eq!(
+        plan.errors()
+            .iter()
+            .map(|error| &error.resource_id)
+            .collect::<HashSet<_>>(),
+        HashSet::from([&first, &second])
+    );
+}
+
+#[test]
+fn current_without_plan_time_declarations_is_ordered_after_declared_and_orphan_errors() {
+    let id = |name: &str| {
+        ResourceId::with_identity(
+            "test.resource",
+            crate::resource::ResourceIdentity::new(name),
+        )
+    };
+    let desired = [
+        Resource::new("test.resource", "declared_z"),
+        Resource::new("test.resource", "declared_a"),
+    ];
+    let orphans = ["orphan_a", "orphan_z"]
+        .into_iter()
+        .map(|name| {
+            let mut state = State::existing(id(name), HashMap::new());
+            if name == "orphan_z" {
+                state =
+                    state.with_dependency_bindings(crate::test_support::persisted([resolved_id(
+                        &id("orphan_a"),
+                    )]));
+            }
+            (
+                resolved_id(&state.id),
+                Orphan::from_state(state, None, PersistedDirectives::default()),
+            )
+        })
+        .collect::<Orphans>();
+    let names = ["rs[2]", "declared_a", "rs[0]", "declared_z", "rs[1]"];
+    let expected = [
+        "declared_z",
+        "declared_a",
+        "orphan_z",
+        "orphan_a",
+        "rs[0]",
+        "rs[1]",
+        "rs[2]",
+    ]
+    .map(|name| crate::plan::PlanError::new(id(name), PlanErrorKind::MissingProviderIdentifier));
+    for offset in 0..names.len() {
+        let mut insertion_order = names;
+        insertion_order.rotate_left(offset);
+        let current = crate::resource::into_plan_input_current_map(
+            insertion_order
+                .into_iter()
+                .map(|name| {
+                    let id = id(name);
+                    let current = Current::from_state(State::existing(id.clone(), HashMap::new()));
+                    (id, current)
+                })
+                .collect(),
+            &SchemaRegistry::new(),
+            &desired,
+        );
+        let plan = create_plan(
+            &desired,
+            &[],
+            &crate::provider::ProviderRouter::new(),
+            &current,
+            &HashMap::new(),
+            &SchemaRegistry::new(),
+            &empty_lifted_saved_attrs(),
+            &HashMap::new(),
+            &orphans,
+            &[],
+        );
+        assert!(plan.effects().is_empty(), "{plan:#?}");
+        assert_eq!(plan.errors(), expected.as_slice(), "offset {offset}");
+    }
+}
+
+#[test]
 fn in_flight_orphan_is_create_in_flight_orphan_error() {
     use crate::provider::{CreateAttempt, PendingToken, Sent};
 
