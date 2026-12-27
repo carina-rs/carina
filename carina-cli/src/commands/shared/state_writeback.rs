@@ -2181,10 +2181,57 @@ fn apply_planned_depose(state: &mut StateFile, planned: PlannedDepose) -> Result
     Ok(())
 }
 
+mod destroy_completion {
+    use super::DestroyedInstance;
+    use carina_core::planning_state::DestroyPlan;
+    use carina_core::shutdown::{ShutdownPhase, ShutdownToken};
+
+    pub(crate) struct PlannedDeletes {
+        count: usize,
+    }
+
+    impl PlannedDeletes {
+        pub(crate) fn of<S>(plan: &DestroyPlan<S>) -> Self {
+            Self {
+                count: plan.plan().effects().len(),
+            }
+        }
+
+        #[cfg(test)]
+        pub(crate) fn for_test(count: usize) -> Self {
+            Self { count }
+        }
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) struct DestroyCompletion {
+        complete: bool,
+    }
+
+    impl DestroyCompletion {
+        pub(crate) fn judge(
+            planned: PlannedDeletes,
+            destroyed: &[DestroyedInstance],
+            shutdown: &ShutdownToken,
+        ) -> Self {
+            Self {
+                complete: shutdown.phase() == ShutdownPhase::Running
+                    && destroyed.len() == planned.count,
+            }
+        }
+
+        pub(super) fn is_complete(self) -> bool {
+            self.complete
+        }
+    }
+}
+
+pub(crate) use destroy_completion::{DestroyCompletion, PlannedDeletes};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DestroyStateWrite {
     Checkpoint,
-    Final,
+    Final(DestroyCompletion),
 }
 
 /// Apply destroy results to the state file.
@@ -2212,8 +2259,13 @@ pub(crate) fn apply_destroy_to_state(
             }
         }
     }
-    if write == DestroyStateWrite::Final {
-        state.exports.clear();
+    match write {
+        DestroyStateWrite::Checkpoint => {}
+        DestroyStateWrite::Final(completion) => {
+            if completion.is_complete() {
+                state.exports.clear();
+            }
+        }
     }
 }
 

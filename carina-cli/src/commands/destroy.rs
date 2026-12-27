@@ -70,7 +70,8 @@ use crate::commands::shared::progress::{
 };
 use crate::commands::shared::retry::is_retryable_delete_error;
 use crate::commands::shared::state_writeback::{
-    DestroyStateWrite, DestroyedInstance, apply_destroy_to_state, build_orphan_resource,
+    DestroyCompletion, DestroyStateWrite, DestroyedInstance, PlannedDeletes,
+    apply_destroy_to_state, build_orphan_resource,
 };
 use crate::commands::state::map_lock_error;
 use crate::cursor::CursorReveal;
@@ -304,6 +305,7 @@ enum DestroyAfterHeartbeat {
 struct DestroyExecuted {
     state_base: FinalStateBase,
     destroyed_instances: Vec<DestroyedInstance>,
+    planned: PlannedDeletes,
     success_count: usize,
     removed_count: usize,
     failures: FailureSink,
@@ -866,6 +868,7 @@ validated_config.provider_plan())
         Err(carina_core::planning_state::DestroyPlanError::Admission(error)) => return Err(error.into()),
         Err(error @ carina_core::planning_state::DestroyPlanError::IdentifierMismatch { .. }) => return Err(error.into()),
     };
+    let planned = PlannedDeletes::of(&execution_plan);
     let delete_effects = execution_plan.plan().effects();
     let mut delete_scheduler = DeleteScheduler::for_destroy(&execution_plan)
         .map_err(|error| match error {
@@ -897,8 +900,40 @@ validated_config.provider_plan())
         && missing_retirements.is_empty()
         && prevent_destroy_resources.is_empty()
     {
-        println!("{}", "No resources to destroy.".green(color_mode));
-        return Ok(DestroyAfterHeartbeat::Done);
+        if !state_file.as_ref().is_some_and(|state| {
+            state.resources().is_empty() && !state.exports.is_empty()
+        }) {
+            println!("{}", "No resources to destroy.".green(color_mode));
+            return Ok(DestroyAfterHeartbeat::Done);
+        }
+        match cancel.phase() {
+            ShutdownPhase::Running => {}
+            ShutdownPhase::Graceful | ShutdownPhase::CleanupPriority => {
+                return Err(AppError::Interrupted);
+            }
+        }
+        println!(
+            "{}",
+            "No resources to destroy. Clearing exports left in state.".green(color_mode)
+        );
+        let saver = IncrementalStateSaver::<Vec<DestroyedInstance>>::start(
+            state_file.into_file().expect("state with exports must exist"),
+            mid_run_writer,
+            |state, _| Ok(state),
+        );
+        let state_base = saver.stop(&cancel).await;
+        let destroyed_instances = Vec::new();
+        return Ok(DestroyAfterHeartbeat::Executed(Box::new(DestroyExecuted {
+            state_base,
+            destroyed_instances,
+            planned,
+            success_count: 0,
+            removed_count: 0,
+            failures: FailureSink::default(),
+            skip_count: 0,
+            unknown_count: 0,
+            cancelled: false,
+        })));
     }
 
     // Build a Plan from the delete effects for tree display
@@ -1479,6 +1514,7 @@ validated_config.provider_plan())
     Ok(DestroyAfterHeartbeat::Executed(Box::new(DestroyExecuted {
         state_base,
         destroyed_instances,
+        planned,
         success_count,
         removed_count,
         failures,
@@ -1508,6 +1544,7 @@ validated_config.provider_plan())
                 let DestroyExecuted {
                     state_base,
                     destroyed_instances,
+                    planned,
                     success_count,
                     removed_count,
                     failures,
@@ -1545,6 +1582,8 @@ validated_config.provider_plan())
                                 lock: lock.as_ref(),
                                 state_base,
                                 destroyed_instances: &destroyed_instances,
+                                planned,
+                                shutdown: backend.shutdown(),
                             },
                             persistence,
                         )
@@ -2146,6 +2185,8 @@ pub(crate) struct FinalizeDestroyInput<'a> {
     pub lock: StateLockRef<'a>,
     pub state_base: FinalStateBase,
     pub destroyed_instances: &'a [DestroyedInstance],
+    pub planned: PlannedDeletes,
+    pub shutdown: &'a ShutdownToken,
 }
 
 pub(crate) async fn finalize_destroy(
@@ -2155,10 +2196,12 @@ pub(crate) async fn finalize_destroy(
 ) -> Result<(), AppError> {
     let mut state = input.state_base.into_state();
 
+    let completion =
+        DestroyCompletion::judge(input.planned, input.destroyed_instances, input.shutdown);
     apply_destroy_to_state(
         &mut state,
         input.destroyed_instances,
-        DestroyStateWrite::Final,
+        DestroyStateWrite::Final(completion),
     );
 
     match input.lock.mode() {
@@ -2193,6 +2236,7 @@ pub(crate) async fn finalize_destroy(
 mod tests {
     use crate::provider_text_fixtures::BindProviderText;
     use carina_core::provider::HostError as ProviderError;
+    use carina_core::shutdown::testing::shutdown_channel;
 
     use super::*;
     use crate::provider_upstream_test_support::{
@@ -3088,6 +3132,80 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn run_destroy_without_resources_or_exports_leaves_state_unchanged() {
+        let fixture = DestroyCancellationFixture::new().with_existing_resources([]);
+        let mut state = fixture.read_state().await;
+        state.exports.clear();
+        let before = carina_core::utils::pretty_with_newline_bytes(&state).unwrap();
+        std::fs::write(fixture.state_path(), &before).unwrap();
+
+        run_destroy(
+            fixture.runtime(),
+            fixture.config_path(),
+            false,
+            true,
+            false,
+            false,
+            NonZeroUsize::new(1).unwrap(),
+            fixture.provider_context(),
+            fixture.cancel_token(),
+        )
+        .await
+        .expect("destroy without resources or exports must succeed");
+
+        assert_eq!(std::fs::read(fixture.state_path()).unwrap(), before);
+        assert!(!fixture.lock_path().exists(), "lock must be released");
+    }
+
+    #[tokio::test]
+    async fn run_destroy_without_state_does_not_create_state() {
+        let fixture = DestroyCancellationFixture::new().with_existing_resources([]);
+        std::fs::remove_file(fixture.state_path()).unwrap();
+
+        run_destroy(
+            fixture.runtime(),
+            fixture.config_path(),
+            false,
+            true,
+            false,
+            false,
+            NonZeroUsize::new(1).unwrap(),
+            fixture.provider_context(),
+            fixture.cancel_token(),
+        )
+        .await
+        .expect("destroy without state must succeed");
+
+        assert!(!fixture.state_path().exists(), "state must not be created");
+        assert!(!fixture.lock_path().exists(), "lock must be released");
+    }
+
+    #[tokio::test]
+    async fn run_destroy_cancelled_without_resources_keeps_exports_and_state_bytes() {
+        let fixture = DestroyCancellationFixture::new().with_existing_resources([]);
+        let before = std::fs::read(fixture.state_path()).unwrap();
+        fixture.request_graceful_shutdown();
+
+        let error = run_destroy(
+            fixture.runtime(),
+            fixture.config_path(),
+            false,
+            true,
+            false,
+            false,
+            NonZeroUsize::new(1).unwrap(),
+            fixture.provider_context(),
+            fixture.cancel_token(),
+        )
+        .await
+        .unwrap_err();
+
+        assert!(matches!(error, AppError::Interrupted));
+        assert_eq!(std::fs::read(fixture.state_path()).unwrap(), before);
+        assert!(!fixture.lock_path().exists(), "lock must be released");
+    }
+
+    #[tokio::test]
     async fn run_destroy_cancelled_after_partial_execution_persists_deletions_and_releases_lock() {
         let fixture = DestroyCancellationFixture::new()
             .with_existing_resources(["first", "second"])
@@ -3135,10 +3253,110 @@ mod tests {
         assert!(!fixture.lock_path().exists(), "lock file must be released");
         assert_eq!(state.resources().len(), 1);
         assert!(state.serial >= 1, "state must be written");
-        assert!(
-            state.exports.is_empty(),
-            "exports must be cleared on partial destroy"
+        assert_eq!(
+            state.exports["surviving_export"].as_json(),
+            &serde_json::json!("value"),
+            "exports must be preserved on partial destroy"
         );
+    }
+
+    #[tokio::test]
+    async fn run_destroy_cancelled_after_last_delete_persists_deletion_and_keeps_exports() {
+        let fixture = DestroyCancellationFixture::new()
+            .with_existing_resources(["last"])
+            .cancel_after_successes(1);
+
+        let err = run_destroy(
+            fixture.runtime(),
+            fixture.config_path(),
+            true,
+            true,
+            false,
+            false,
+            NonZeroUsize::new(1).unwrap(),
+            fixture.provider_context(),
+            fixture.cancel_token(),
+        )
+        .await
+        .unwrap_err();
+
+        assert!(matches!(err, AppError::Interrupted));
+        let state = fixture.read_state().await;
+        assert!(state.resources().is_empty(), "delete must persist");
+        assert_eq!(
+            state.exports["surviving_export"].as_json(),
+            &serde_json::json!("value"),
+            "interruption must preserve exports"
+        );
+        assert!(!fixture.lock_path().exists(), "lock must be released");
+    }
+
+    #[tokio::test]
+    async fn run_destroy_cancelled_during_last_delete_persists_deletion_and_keeps_exports() {
+        let fixture = DestroyCancellationFixture::new()
+            .with_existing_resources(["slow"])
+            .with_blocked_delete("slow");
+
+        let destroy = run_destroy(
+            fixture.runtime(),
+            fixture.config_path(),
+            true,
+            true,
+            false,
+            false,
+            NonZeroUsize::new(1).unwrap(),
+            fixture.provider_context(),
+            fixture.cancel_token(),
+        );
+        tokio::pin!(destroy);
+        tokio::select! {
+            () = fixture.wait_for_blocked_delete() => {}
+            result = &mut destroy => panic!("destroy returned before the blocking delete started: {result:?}"),
+        }
+        assert!(fixture.lock_path().exists(), "fixture must hold the lock");
+        fixture.request_graceful_shutdown();
+        assert!(
+            futures::poll!(&mut destroy).is_pending(),
+            "graceful shutdown must wait for the in-flight delete"
+        );
+        fixture.release_blocked_delete();
+        let err = destroy.await.unwrap_err();
+
+        assert!(
+            matches!(err, AppError::Interrupted),
+            "expected Interrupted, got {err:?}"
+        );
+        let state = fixture.read_state().await;
+        assert!(
+            state.resources().is_empty(),
+            "the completed delete must persist"
+        );
+        assert_eq!(
+            state.exports["surviving_export"].as_json(),
+            &serde_json::json!("value"),
+            "interruption must preserve exports even after the last delete"
+        );
+        assert!(!fixture.lock_path().exists(), "lock must be released");
+
+        run_destroy(
+            fixture.runtime(),
+            fixture.config_path(),
+            false,
+            true,
+            false,
+            false,
+            NonZeroUsize::new(1).unwrap(),
+            fixture.provider_context(),
+            fixture.fresh_cancel_token(),
+        )
+        .await
+        .expect("retry must clear exports without a confirmation prompt");
+
+        let finished = fixture.read_state().await;
+        assert!(finished.resources().is_empty());
+        assert!(finished.exports.is_empty());
+        assert!(finished.serial > state.serial, "retry must save state");
+        assert!(!fixture.lock_path().exists(), "retry must release the lock");
     }
 
     #[tokio::test]
@@ -3854,10 +4072,73 @@ mod tests {
             id: ResolvedResourceId::with_provider_identity("awscc", "ec2.Vpc", "main", None),
             generation: EffectGeneration::Current,
         }];
-        apply_destroy_to_state(&mut state, &destroyed, DestroyStateWrite::Final);
+        let (_trigger, shutdown) = shutdown_channel();
+        let completion =
+            DestroyCompletion::judge(PlannedDeletes::for_test(1), &destroyed, &shutdown);
+        apply_destroy_to_state(&mut state, &destroyed, DestroyStateWrite::Final(completion));
 
         assert!(state.resources().is_empty(), "resource should be removed");
         assert!(state.exports.is_empty(), "exports should be cleared");
+    }
+
+    #[test]
+    fn destroy_final_with_fewer_successes_than_planned_keeps_exports() {
+        let mut state = StateFile::new();
+        for name in ["first", "second"] {
+            state
+                .upsert_resource(carina_state::ResourceState::new("ec2.Vpc", name, "awscc"))
+                .unwrap();
+        }
+        state.insert_export_json_for_test("vpc_id", serde_json::json!("vpc-12345"));
+        let exports = state.exports.clone();
+        let destroyed = [DestroyedInstance {
+            id: ResolvedResourceId::with_provider_identity("awscc", "ec2.Vpc", "first", None),
+            generation: EffectGeneration::Current,
+        }];
+        let (_trigger, shutdown) = shutdown_channel();
+        let completion =
+            DestroyCompletion::judge(PlannedDeletes::for_test(2), &destroyed, &shutdown);
+
+        apply_destroy_to_state(&mut state, &destroyed, DestroyStateWrite::Final(completion));
+
+        assert!(state.find_resource("awscc", "ec2.Vpc", "first").is_none());
+        assert!(state.find_resource("awscc", "ec2.Vpc", "second").is_some());
+        assert_eq!(state.exports, exports);
+    }
+
+    #[test]
+    fn destroy_final_cancelled_with_all_successes_keeps_exports() {
+        let mut state = StateFile::new();
+        state
+            .upsert_resource(carina_state::ResourceState::new("ec2.Vpc", "main", "awscc"))
+            .unwrap();
+        state.insert_export_json_for_test("vpc_id", serde_json::json!("vpc-12345"));
+        let exports = state.exports.clone();
+        let destroyed = [DestroyedInstance {
+            id: ResolvedResourceId::with_provider_identity("awscc", "ec2.Vpc", "main", None),
+            generation: EffectGeneration::Current,
+        }];
+        let (trigger, shutdown) = shutdown_channel();
+        trigger.request_graceful_shutdown();
+        let completion =
+            DestroyCompletion::judge(PlannedDeletes::for_test(1), &destroyed, &shutdown);
+
+        apply_destroy_to_state(&mut state, &destroyed, DestroyStateWrite::Final(completion));
+
+        assert!(state.resources().is_empty());
+        assert_eq!(state.exports, exports);
+    }
+
+    #[test]
+    fn destroy_final_without_planned_deletes_clears_exports() {
+        let mut state = StateFile::new();
+        state.insert_export_json_for_test("vpc_id", serde_json::json!("vpc-12345"));
+        let (_trigger, shutdown) = shutdown_channel();
+        let completion = DestroyCompletion::judge(PlannedDeletes::for_test(0), &[], &shutdown);
+
+        apply_destroy_to_state(&mut state, &[], DestroyStateWrite::Final(completion));
+
+        assert!(state.exports.is_empty());
     }
 
     #[test]
@@ -3926,7 +4207,10 @@ mod tests {
             id: ResolvedResourceId::with_provider_identity("awscc", "ec2.Vpc", "main", None),
             generation: EffectGeneration::Current,
         }];
-        apply_destroy_to_state(&mut state, &destroyed, DestroyStateWrite::Final);
+        let (_trigger, shutdown) = shutdown_channel();
+        let completion =
+            DestroyCompletion::judge(PlannedDeletes::for_test(1), &destroyed, &shutdown);
+        apply_destroy_to_state(&mut state, &destroyed, DestroyStateWrite::Final(completion));
 
         let retained = state
             .find_resource("awscc", "ec2.Vpc", "main")
@@ -3975,7 +4259,10 @@ mod tests {
             id: ResolvedResourceId::with_provider_identity("awscc", "ec2.Vpc", "main", None),
             generation: EffectGeneration::Deposed(removed_key),
         }];
-        apply_destroy_to_state(&mut state, &destroyed, DestroyStateWrite::Final);
+        let (_trigger, shutdown) = shutdown_channel();
+        let completion =
+            DestroyCompletion::judge(PlannedDeletes::for_test(1), &destroyed, &shutdown);
+        apply_destroy_to_state(&mut state, &destroyed, DestroyStateWrite::Final(completion));
 
         let retained = state
             .find_resource("awscc", "ec2.Vpc", "main")
@@ -4026,7 +4313,10 @@ mod tests {
                 generation: EffectGeneration::Deposed(deposed_key),
             },
         ];
-        apply_destroy_to_state(&mut state, &destroyed, DestroyStateWrite::Final);
+        let (_trigger, shutdown) = shutdown_channel();
+        let completion =
+            DestroyCompletion::judge(PlannedDeletes::for_test(2), &destroyed, &shutdown);
+        apply_destroy_to_state(&mut state, &destroyed, DestroyStateWrite::Final(completion));
 
         assert!(
             state.find_resource("awscc", "ec2.Vpc", "main").is_none(),
