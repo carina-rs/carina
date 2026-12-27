@@ -173,7 +173,7 @@ def is_ignorable(filename):
     # known non-code paths excluded by main ci.yml changes regex. Unknown
     # paths still require the workspace; verification plumbing is handled above.
     return (
-        filename in {".gitignore", ".gitmodules", "Makefile", "release.toml", "clippy.toml"}
+        filename in {".gitignore", ".gitmodules", "Makefile", "release.toml", "Cross.toml", "clippy.toml"}
         or (len(path.parts) == 1 and filename.startswith("LICENSE"))
         or path.parts[0] in {".github", "scripts", "site", "notes", "infra", "examples",
                              "packaging", "assets", "editors", "docs"}

@@ -511,6 +511,8 @@ mod tests {
                     lock: lock.as_ref(),
                     state_base: super::FinalStateBase::for_test(None),
                     destroyed_instances: &[],
+                    planned: PlannedDeletes::for_test([]),
+                    shutdown: &ShutdownToken::running(),
                 },
                 crate::commands::shared::finalize::StatePersistence::Normal,
                 std::path::Path::new("."),
@@ -636,6 +638,8 @@ mod tests {
                 lock: lock.as_ref(),
                 state_base: panicked_base(state).await,
                 destroyed_instances: &destroyed,
+                planned: PlannedDeletes::for_test(destroyed.clone()),
+                shutdown: &ShutdownToken::running(),
             },
             crate::commands::shared::finalize::StatePersistence::Normal,
             directory.path(),
@@ -705,6 +709,7 @@ mod tests {
     use super::{ClearCheckpointOnDrop, IncrementalStateSaver, MidRunStateWriter};
     use crate::commands::apply::save_state_unlocked;
     use crate::commands::shared::lock_heartbeat::StateLock;
+    use crate::commands::shared::state_writeback::PlannedDeletes;
 
     struct RecordingBackend {
         writes: std::sync::Mutex<Vec<u64>>,
