@@ -142,8 +142,10 @@ Provider lock formats older than 6 are rejected (carina#4741). Init writes forma
 Carina v0.21.0 is the last release that reads format 5. Run its init to rewrite
 the lock as format 6, then upgrade. It rewrites the lock when the project declares
 a provider that init resolves. If the project declares no provider to install,
-v0.21.0 leaves the file unchanged; delete the lock file instead. Init writes a
-new lock once the project declares a provider to install. Formats 1–4 must first be rewritten
+v0.21.0 leaves the file unchanged: a file with nothing but the `version` line may be
+deleted; otherwise keep its records by declaring one provider temporarily, running
+v0.21.0 init, then removing the declaration (the temporary provider's entry stays in
+the lock). Formats 1–4 must first be rewritten
 with Carina v0.15.0 init as format 5, then with Carina v0.21.0 init as format 6.
 
 Resolver/CLI retain concrete source-bound consent witnesses. Only the resolver's
