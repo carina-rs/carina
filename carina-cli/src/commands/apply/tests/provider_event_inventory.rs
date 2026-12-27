@@ -142,6 +142,7 @@ async fn exercise(deferred: bool) {
     let lock = StateLock::held(backend.acquire_lock("apply", section).await.unwrap());
     let outcome = run_apply_from_plan_locked_owned(
         fixture.runtime().color_mode(),
+        fixture.runtime().hooks(),
         bound,
         &context,
         true,

@@ -259,7 +259,8 @@ impl<S: Clone> ScheduledResume<S> {
         resource: &crate::resource::ResolvedResource<S>,
         write: super::PreparedWrite<crate::provider::CreateRequest>,
     ) -> Result<(PreparedResume, super::AcceptedRequest), super::EffectFailureKind> {
-        let accepted = super::AcceptedRequest::from_prepared_create(&write);
+        let accepted =
+            super::AcceptedRequest::from_prepared_create(&write, super::CreateProvenance::Resumed);
         let request = match self {
             Self::Resend { pending, create } => PreparedResume::Resend(
                 crate::provider::ResumeCreateRequest::new(*pending, create.authorize(write))

@@ -6,6 +6,133 @@ use std::future::Future;
 use std::pin::Pin;
 use tokio::sync::{Semaphore, mpsc};
 
+#[tokio::test]
+async fn missing_one_create_record_does_not_reject_a_written_sibling_record() {
+    let (mut accumulator, _) = ExecutionAccumulator::<ModuleSource>::new(ExecutionResult::empty());
+    let missing = accumulator
+        .record_create(crate::test_utils::prepared_write::create_permit(
+            &make_resource("missing", &[]),
+        ))
+        .unwrap();
+    let written = accumulator
+        .record_create(crate::test_utils::prepared_write::create_permit(
+            &make_resource("written", &[]),
+        ))
+        .unwrap();
+    let record = written.slot().record().clone();
+    let (sink, mut receiver) = checkpoint_channel();
+    accumulator.publish_if_dirty(&sink);
+    let checkpoint = receiver.recv().await.unwrap();
+    let document = crate::test_utils::CreateRecordTestDocument::new(vec![(
+        record.id().clone(),
+        crate::state_document::CurrentInstance::CreateOutcomeUnknown { unknown: record },
+    )]);
+    assert!(
+        checkpoint
+            .commit(&document, |_| std::future::ready(Ok::<_, std::io::Error>(
+                StateWritten
+            )))
+            .await
+            .is_err()
+    );
+    assert!(missing.wait().await.is_err());
+    assert!(written.wait().await.is_ok());
+}
+
+#[tokio::test]
+async fn fresh_create_results_retain_their_own_slot_record() {
+    for fixture in [
+        None,
+        Some(ClassifiedCreateFixture::OutcomeUnknown),
+        Some(ClassifiedCreateFixture::IdentifierReported),
+        Some(ClassifiedCreateFixture::InFlight),
+    ] {
+        let resource = make_resource("recorded", &[]);
+        let provider = MockProvider::new();
+        if let Some(fixture) = fixture {
+            provider.push_classified_create(fixture);
+        } else {
+            provider.push_create(Ok(ok_state(&resource.id)));
+        }
+        let (mut accumulator, _) =
+            ExecutionAccumulator::<ModuleSource>::new(ExecutionResult::empty());
+        let waiting = accumulator
+            .record_create(crate::test_utils::prepared_write::create_permit(&resource))
+            .unwrap();
+        let original = waiting.slot().record().clone();
+        accumulator.publish_if_dirty(&ExecutionCheckpointSink::noop());
+        let recorded = waiting.wait().await.unwrap();
+        let outcome = recorded
+            .dispatch(&crate::provider::ProviderBoundary::fixture(&provider))
+            .await;
+        let retained = match outcome {
+            Ok(completed) => match completed.request.kind() {
+                AcceptedRequestKind::Create(CreateProvenance::Fresh(record)) => record.clone(),
+                other => panic!("fresh create must retain its record: {other:?}"),
+            },
+            Err(failure) => match failure.into_kind() {
+                crate::provider::HostCreateFailureKind::OutcomeUnknown { unknown, .. } => {
+                    Arc::new(unknown)
+                }
+                crate::provider::HostCreateFailureKind::IdentifierReported {
+                    identified, ..
+                } => match identified.writeback().provenance() {
+                    CreateProvenance::Fresh(record) => record.clone(),
+                    CreateProvenance::Resumed => panic!("fresh observation cannot be resumed"),
+                },
+                crate::provider::HostCreateFailureKind::InFlight { pending, .. } => match pending
+                    .persistence()
+                {
+                    crate::provider::InFlightPersistence::Fresh(fresh) => match fresh
+                        .writeback()
+                        .provenance()
+                    {
+                        CreateProvenance::Fresh(record) => record.clone(),
+                        CreateProvenance::Resumed => panic!("fresh continuation cannot be resumed"),
+                    },
+                    crate::provider::InFlightPersistence::Persisted => {
+                        panic!("fresh continuation cannot be persisted")
+                    }
+                },
+                other => panic!("unexpected create outcome: {other:?}"),
+            },
+        };
+        assert_eq!(retained.as_ref(), &original);
+        assert_eq!(
+            serde_json::to_value(retained.as_ref()).unwrap(),
+            serde_json::to_value(&original).unwrap()
+        );
+    }
+}
+
+#[test]
+fn import_answer_for_another_id_records_a_failed_import() {
+    let effect: Effect = Effect::Import {
+        id: resolved(make_resource("expected", &[])).resolved_id(),
+        identifier: Value::Concrete(ConcreteValue::String("import-id".into())),
+    };
+    let mut owner = crate::test_utils::execution_writeback(
+        ExecutionResult::empty(),
+        ExecutionCheckpointSink::noop(),
+    );
+    owner.record_import_outcome(
+        effect.as_import().unwrap(),
+        ImportOutcome::Imported(ok_state(&make_resource("other", &[]).id)),
+        &NoopExecutionObserver,
+        &ProgressCounter::new(1),
+    );
+    assert_eq!(owner.result().failure_count(), 1);
+    assert_eq!(owner.result().success_count, 0);
+    assert!(owner.result().applied_states.is_empty());
+    assert_eq!(
+        owner.result().failures()[0]
+            .endpoint()
+            .unwrap()
+            .resource_id(),
+        effect.resource_id()
+    );
+}
+
 #[derive(Clone, Copy)]
 enum SlotProviderOutcome {
     Hold,
@@ -1419,7 +1546,7 @@ async fn runtime_delete_first_record_keeps_child_definition_replacement_and_all_
     };
     let import_counter = ProgressCounter::with_completed(3, 5);
     writeback.record_import_outcome(
-        &import,
+        import.as_import().expect("import fixture"),
         ImportOutcome::Imported(ok_state(&imported.id)),
         &observer,
         &import_counter,
@@ -1429,7 +1556,7 @@ async fn runtime_delete_first_record_keeps_child_definition_replacement_and_all_
         identifier: Value::Concrete(ConcreteValue::String("missing-id".into())),
     };
     writeback.record_import_outcome(
-        &failed_import,
+        failed_import.as_import().expect("import fixture"),
         ImportOutcome::Failed(EffectFailureKind::message("import failed")),
         &observer,
         &import_counter,

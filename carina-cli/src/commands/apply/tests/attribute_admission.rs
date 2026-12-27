@@ -153,6 +153,7 @@ async fn saved_plan_unknown_role_arn_is_checked_before_schedule_dispatch() {
         );
         let outcome = run_apply_from_plan_locked_owned(
             fixture.runtime().color_mode(),
+            fixture.runtime().hooks(),
             bound,
             fixture.provider_context(),
             true,

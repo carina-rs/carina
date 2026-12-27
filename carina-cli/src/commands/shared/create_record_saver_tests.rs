@@ -21,7 +21,7 @@ enum RecordWriteCase {
     LockLost,
     Stale,
     StopDuringWrite,
-    BuildFailure,
+    ConflictingAddress,
 }
 
 async fn exercise_real_record_write(case: RecordWriteCase) {
@@ -29,14 +29,15 @@ async fn exercise_real_record_write(case: RecordWriteCase) {
     let stale = matches!(case, RecordWriteCase::Stale);
     let write_fails = lose_lock || stale;
     let stop_during_write = matches!(case, RecordWriteCase::StopDuringWrite);
-    let fail_build = matches!(case, RecordWriteCase::BuildFailure);
+    let conflicting_address = matches!(case, RecordWriteCase::ConflictingAddress);
     let directory = tempfile::tempdir().unwrap();
     let provider_entry = directory.path().join("provider-entered.json");
+    let state_path = directory.path().join("state.json");
     let mock = ConfiguredBuiltinMock::new(
         MockBehavior {
             observations: MockObservations {
                 create_entry_snapshot: Some(CreateEntrySnapshot {
-                    state_path: directory.path().join("absent-state.json"),
+                    state_path: state_path.clone(),
                     snapshot_path: provider_entry.clone(),
                 }),
                 ..Default::default()
@@ -106,8 +107,7 @@ async fn exercise_real_record_write(case: RecordWriteCase) {
         !provider_entry.exists(),
         "waiting for the write cannot enter the provider"
     );
-    // Duplicate desired definitions make the real state builder reject its upserts.
-    let resources = if fail_build {
+    let resources = if conflicting_address {
         vec![resource.clone(), resource]
     } else {
         vec![resource]
@@ -124,62 +124,19 @@ async fn exercise_real_record_write(case: RecordWriteCase) {
     ));
     // Only the fixed inputs are supplied. The saver must build the actual file
     // itself from the same checkpoint whose acknowledgement it will settle.
-    let backend = Arc::new(RecordingBackend::slow_first());
+    let backend = Arc::new(RecordingBackend {
+        state_path: Some(state_path),
+        ..RecordingBackend::slow_first()
+    });
     backend.lose_lock.store(lose_lock, Ordering::SeqCst);
     backend.reject_stale.store(stale, Ordering::SeqCst);
     let writer = MidRunStateWriter::unlocked_for_test(backend.clone());
     let mut base = StateFile::new();
     base.insert_export_json_for_test("checkpoint", serde_json::json!(1));
-    if fail_build {
+    if conflicting_address {
         base.serial = 41;
     }
     let fixed = ApplyCheckpointWriter::new(base, writer, inputs);
-    if fail_build {
-        let initial = fixed.base_state.clone();
-        let fixed = Arc::new(fixed);
-        let build_failed = Arc::new(tokio::sync::Notify::new());
-        let failed_notification = Arc::clone(&build_failed);
-        let saver = IncrementalStateSaver::start_with_write(
-            initial,
-            move |snapshot: Arc<ExecutionCheckpoint>, serial| {
-                let fixed = Arc::clone(&fixed);
-                let failed_notification = Arc::clone(&failed_notification);
-                Box::pin(async move {
-                    let error = write_apply_checkpoint(snapshot.as_ref(), fixed.as_ref(), serial)
-                        .await
-                        .expect_err("duplicate desired definitions must fail the real state build");
-                    assert!(
-                        crate::error::format_error_with_source_chain(&error)
-                            .contains("two upserts")
-                    );
-                    failed_notification.notify_one();
-                    Err(error)
-                })
-            },
-        );
-        saver.publisher().send_replace(Some(checkpoint));
-        build_failed.notified().await;
-        let outcome = execution.as_mut().await;
-        let ExecutionOutcome::Completed(owner) = outcome else {
-            panic!("a state build failure is not cancellation")
-        };
-        let final_checkpoint = owner.finish();
-        assert_eq!(
-            (
-                final_checkpoint.success_count,
-                final_checkpoint.failure_count()
-            ),
-            (0, 1)
-        );
-        assert!(!final_checkpoint.applied_states.contains_key(&id));
-        assert!(!provider_entry.exists());
-        assert!(backend.writes().is_empty());
-        assert_eq!(backend.attempts.load(Ordering::SeqCst), 0);
-        assert_eq!(saver.final_state_base().into_state().serial, 41);
-        let final_base = saver.stop(&ShutdownToken::running()).await;
-        assert_eq!(final_base.into_state().serial, 41);
-        return;
-    }
     if stop_during_write {
         let initial = fixed.base_state.clone();
         let fixed = Arc::new(fixed);
@@ -215,7 +172,9 @@ async fn exercise_real_record_write(case: RecordWriteCase) {
         return;
     }
     let serial = StateWriteSerial {
-        latest_attempted_serial: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        latest_attempted_serial: Arc::new(std::sync::atomic::AtomicU64::new(
+            fixed.base_state.serial,
+        )),
     };
     let writing = write_apply_checkpoint(checkpoint.as_ref(), &fixed, serial);
     tokio::pin!(writing);
@@ -292,7 +251,20 @@ async fn exercise_real_record_write(case: RecordWriteCase) {
         );
         assert!(!final_checkpoint.applied_states.contains_key(&id));
     } else {
-        assert!(provider_entry.exists());
+        let document: StateFile =
+            carina_state::load_state(&std::fs::read_to_string(&provider_entry).unwrap()).unwrap();
+        let row = document.find_resource_for_id(&id).unwrap();
+        let carina_state::CurrentInstance::CreateOutcomeUnknown { unknown } = row.current() else {
+            panic!("the provider must observe its own record before it is entered")
+        };
+        let Some(Applied::CreateOutcomeUnknown(record)) = checkpoint.applied_states.get(&id) else {
+            unreachable!()
+        };
+        assert_eq!(unknown, record);
+        assert_eq!(
+            backend.serials(),
+            [if conflicting_address { 42 } else { 1 }]
+        );
         assert_eq!(
             (
                 final_checkpoint.success_count,
@@ -328,6 +300,6 @@ async fn stopping_saver_rejects_create_record_waiters_during_a_write() {
 }
 
 #[tokio::test]
-async fn state_build_failure_rejects_create_without_dispatch_or_serial_consumption() {
-    exercise_real_record_write(RecordWriteCase::BuildFailure).await;
+async fn conflicting_desired_address_writes_create_record_before_dispatch() {
+    exercise_real_record_write(RecordWriteCase::ConflictingAddress).await;
 }

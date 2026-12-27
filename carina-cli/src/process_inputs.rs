@@ -169,6 +169,11 @@ impl ProcessInputs {
                 color_mode: self.color_mode,
                 cursor: self.cursor.clone(),
                 hooks: InvocationHooks {
+                    #[cfg(any(test, feature = "test-utils"))]
+                    fail_state_row: self
+                        .environment
+                        .get("CARINA_TEST_FAIL_STATE_ROW")
+                        .map(|value| value.to_string_lossy().into_owned()),
                     plan_drift_handshake_dir: self
                         .environment
                         .get("CARINA_TEST_PLAN_DRIFT_HANDSHAKE_DIR")

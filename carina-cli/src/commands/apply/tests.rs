@@ -4483,6 +4483,7 @@ async fn saved_plan_provider_validation_preserves_typed_source_and_replan_hint()
     let backend = carina_state::PublishedBackend::for_test(fixture.backend_handle(), &cancel);
     let outcome = run_apply_from_plan_locked_owned(
         fixture.runtime().color_mode(),
+        fixture.runtime().hooks(),
         bound,
         &ProviderContext::new(carina_core::EnvironmentSnapshot::empty()),
         true,
@@ -9816,6 +9817,39 @@ fn failed_apply_final_error_names_endpoint_and_typed_cause() {
     };
     assert_eq!(report.failures().len(), 1);
     assert!(report.failures()[0].to_string().contains("root detail"));
+
+    for error in [
+        AppError::Validation("row failed".into()),
+        AppError::StateLockLost {
+            error: carina_state::BackendError::LockNotHeld("lost lock".into()),
+        },
+        AppError::Backend(carina_state::BackendError::UnconfirmedStateSave {
+            error: Box::new(carina_state::BackendError::Io("unconfirmed save".into())),
+        }),
+    ] {
+        let save_kind = error.state_save_failure_kind();
+        let lost_lock = error.state_lock_was_lost();
+        let cause = error.to_string();
+        let combined = retain_apply_failures(error, &result, Path::new("."));
+        assert_eq!(combined.state_save_failure_kind(), save_kind);
+        assert_eq!(combined.state_lock_was_lost(), lost_lock);
+        let message = combined.to_string();
+        assert_eq!(message.matches(&cause).count(), 1, "{message}");
+        assert_eq!(message.matches(&rendered).count(), 1, "{message}");
+    }
+    assert!(matches!(
+        retain_apply_failures(AppError::Interrupted, &result, Path::new(".")),
+        AppError::Interrupted
+    ));
+    let empty: ExecutionResult = ExecutionResult::empty();
+    assert!(matches!(
+        retain_apply_failures(
+            AppError::Validation("row failed".into()),
+            &empty,
+            Path::new(".")
+        ),
+        AppError::Validation(_)
+    ));
 }
 
 #[test]

@@ -21,7 +21,7 @@ use carina_core::plan::ReplacementPreviousAttributesForStateWriteback;
 use carina_core::provider::{
     AppliedIdentifier, EmptyAppliedIdentifier, HostCreateObservation, HostIdentifiedCreate,
     InFlightPersistence, NestedWriteOnlyRecord, PersistedAttributes, PersistedAttributesError,
-    RawSavedAttrs, Sent, SentAttributes, SentRecord, StateTransformMap,
+    RawSavedAttrs, Sent, SentAttributes, SentRecord, StateTransformMap, UnknownCreateOutcome,
     merge_previous_secret_hashes_into_provider_value, previous_hash,
     restrict_previous_secret_hashes_to_leaves,
 };
@@ -304,7 +304,7 @@ impl SelectedStateAttributes {
                 || DesiredKey::from_attributes(request_attributes, key) == DesiredKey::KnownPublic)
         {
             match request.kind() {
-                AcceptedRequestKind::Create => return PreviousSecretHashDecision::Release,
+                AcceptedRequestKind::Create(_) => return PreviousSecretHashDecision::Release,
                 AcceptedRequestKind::Update { sent, removed: _ } => {
                     if let Some(sent) = sent.get(key) {
                         return if sent.grafted_leaves().is_empty() {
@@ -537,6 +537,8 @@ impl SelectedStateAttributes {
 /// A provider or desired value could not be encoded into persisted state.
 #[derive(Debug, thiserror::Error)]
 pub enum ResourceStateEncodingError {
+    #[error(transparent)]
+    DuplicateCreateResource(#[from] DuplicateCreateResource),
     #[error("create record '{id}' is absent from desired resources")]
     MissingCreateResource { id: Box<ResourceId> },
     #[error("could not project the complete state row")] // error-chain: caller-renders-sources
@@ -1340,6 +1342,89 @@ impl StateFile {
             self.resources.push(resource);
         }
         Ok(())
+    }
+
+    pub fn restore_resource_row(&mut self, prior: &Self, id: &ResourceId) {
+        let Some(identity) = id.identity_str() else {
+            return;
+        };
+        let previous = prior
+            .find_resource(&id.provider, &id.resource_type, identity)
+            .cloned();
+        let position = self.resources.iter().position(|row| {
+            row.provider == id.provider
+                && row.resource_type == id.resource_type
+                && row.identity.as_str() == identity
+        });
+        match (position, previous) {
+            (Some(position), Some(row)) => self.resources[position] = row,
+            (Some(position), None) => {
+                self.resources.remove(position);
+            }
+            (None, Some(row)) => self.resources.push(row),
+            (None, None) => {}
+        }
+    }
+
+    /// Retain a completed update's identifier without changing any other row data.
+    /// Non-applied current instances and other provider routes cannot be changed.
+    pub fn update_applied_identifier(
+        &mut self,
+        id: &ResolvedResourceId,
+        identifier: AppliedIdentifier,
+    ) -> bool {
+        let Some(row) = self.resources.iter_mut().find(|row| row.id() == *id) else {
+            return false;
+        };
+        let CurrentInstance::Applied {
+            identifier: current,
+            ..
+        } = &mut row.current
+        else {
+            return false;
+        };
+        *current = identifier;
+        true
+    }
+
+    pub fn record_failed_create<S>(
+        &mut self,
+        resource: &ResolvedResource<S>,
+        record: &UnknownCreateOutcome,
+        existing: Option<&ResourceState>,
+        old: impl IntoIterator<Item = DeposedInstance>,
+    ) {
+        let mut row = ResourceState::from_failed_create_record(record, existing);
+        row.update_directives(PersistedDirectives::desired_for(resource));
+        row.binding = resource.binding.clone();
+        row.dependency_bindings = resource.state_value_destroy_dependencies().clone();
+        for mut old in old {
+            if let Some(position) = row.deposed.iter().position(|generation| {
+                generation.identifier == old.identifier
+                    && generation.provider_instance == old.provider_instance
+            }) {
+                old.key = row.deposed[position].key.clone();
+                row.deposed[position] = old;
+            } else {
+                while row
+                    .deposed
+                    .iter()
+                    .any(|generation| generation.key == old.key)
+                {
+                    old.key = DeposedKey::new_unique();
+                }
+                row.deposed.push(old);
+            }
+        }
+        if let Some(position) = self.resources.iter().position(|existing| {
+            existing.provider == row.provider
+                && existing.resource_type == row.resource_type
+                && existing.identity == row.identity
+        }) {
+            self.resources[position] = row;
+        } else {
+            self.resources.push(row);
+        }
     }
 
     /// Add or refresh one deposed generation through the row-write seam.
@@ -3507,6 +3592,20 @@ impl ResourceState {
         row
     }
 
+    fn from_failed_create_record(
+        record: &UnknownCreateOutcome,
+        existing: Option<&ResourceState>,
+    ) -> Self {
+        let id = ResolvedResourceId::new(record.id().clone());
+        let mut row = existing.cloned().unwrap_or_else(|| Self::for_id(&id));
+        row.current = CurrentInstance::CreateOutcomeUnknown {
+            unknown: record.clone(),
+        };
+        row.bind_to_id(&id);
+        row.prefixes = record.prefixes().clone();
+        row
+    }
+
     /// Build a `ResourceState` from a desired resource, provider-returned
     /// state, optional previous row state, and optional schema.
     ///
@@ -3588,7 +3687,7 @@ impl ResourceState {
         let mut accepted = BTreeSet::new();
         match row_basis {
             RowBasis::Applied(request) => match request.kind() {
-                AcceptedRequestKind::Create => {
+                AcceptedRequestKind::Create(_) => {
                     accepted.extend(
                         request
                             .sent_attributes()
@@ -3647,7 +3746,7 @@ impl ResourceState {
                 let carries_previous = match row_basis {
                     RowBasis::Imported | RowBasis::Carried => true,
                     RowBasis::Applied(request) => match request.kind() {
-                        AcceptedRequestKind::Create => false,
+                        AcceptedRequestKind::Create(_) => false,
                         AcceptedRequestKind::Update { removed, .. } => !removed.contains(key),
                     },
                 };
@@ -3707,7 +3806,7 @@ impl ResourceState {
             .unwrap_or_default();
         let (mut nested_write_only, keys_to_record) = match row_basis {
             RowBasis::Applied(request) => match request.kind() {
-                AcceptedRequestKind::Create => (
+                AcceptedRequestKind::Create(_) => (
                     NestedWriteOnlyRecord::default(),
                     request
                         .sent_attributes()

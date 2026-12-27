@@ -6,6 +6,39 @@ mod create_writeback_fixtures;
 mod provider_text_secret_redaction;
 
 #[test]
+fn update_applied_identifier_changes_only_the_current_identifier_on_the_exact_route() {
+    let mut row = ResourceState::try_applied("test.resource", "target", "mock", "old-id")
+        .unwrap()
+        .with_provider_instance_for_test(Some("west".into()))
+        .with_attribute("comment", serde_json::json!("before"));
+    row.deposed.push(DeposedInstance::from_persisted_json(
+        DeposedKey::new_unique(),
+        "older-id".into(),
+        Some("west".into()),
+        HashMap::new(),
+        Default::default(),
+    ));
+    let id = row.id();
+    let mut state = StateFile::new();
+    state.upsert_resource(row.clone()).unwrap();
+    let mut expected = serde_json::to_value(&state).unwrap();
+    assert!(!state.update_applied_identifier(
+        &ResolvedResourceId::with_provider_identity("mock", "test.resource", "target", None),
+        AppliedIdentifier::new("new-id").unwrap(),
+    ));
+    assert_eq!(serde_json::to_value(&state).unwrap(), expected);
+    assert!(state.update_applied_identifier(&id, AppliedIdentifier::new("new-id").unwrap()));
+    expected["resources"][0]["current"]["identifier"] = serde_json::json!("new-id");
+    assert_eq!(serde_json::to_value(&state).unwrap(), expected);
+
+    row.current = CurrentInstance::None;
+    state.upsert_resource(row).unwrap();
+    let before = serde_json::to_value(&state).unwrap();
+    assert!(!state.update_applied_identifier(&id, AppliedIdentifier::new("new-id").unwrap()));
+    assert_eq!(serde_json::to_value(&state).unwrap(), before);
+}
+
+#[test]
 fn state_load_row_tokens_follow_canonical_addresses_and_complete_ids() {
     let mut row = ResourceState::new("test.resource", "items[\"first\"]", "mock")
         .with_provider_instance_for_test(Some("west".into()));
@@ -1020,7 +1053,6 @@ fn create_outcome_unknown_row_retains_recorded_issued_names() {
         let resolved = resolved(&resource);
         let row = ResourceState::from_unknown_create_outcome(
             crate::CreateRowResources::new([&resolved])
-                .unwrap()
                 .outcome_unknown(&unknown)
                 .unwrap(),
             Some(&state.resources()[0]),
@@ -9118,7 +9150,6 @@ async fn dropped_key_create_rows(secret: bool, nested: bool) -> [ResourceState; 
     let resource = graph.resolve_resource(transport, &schemas).unwrap();
     let in_flight = ResourceState::from_in_flight(
         crate::CreateRowResources::new([&resource])
-            .unwrap()
             .in_flight(&pending)
             .unwrap(),
         None,
@@ -9326,7 +9357,6 @@ fn in_flight_create_records_only_prepared_sent_prefix_names() {
             resource.prefixes = prefixes;
             let row = ResourceState::from_in_flight(
                 crate::CreateRowResources::new([&resolved(&resource)])
-                    .unwrap()
                     .in_flight(&pending)
                     .unwrap(),
                 None,
@@ -9435,7 +9465,6 @@ fn in_flight_create_explicit_matches_applied_after_request_canonicalization() {
     let resource = resolved(&resource);
     let in_flight = ResourceState::from_in_flight(
         crate::CreateRowResources::new([&resource])
-            .unwrap()
             .in_flight(&pending)
             .unwrap(),
         None,

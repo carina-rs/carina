@@ -262,13 +262,19 @@ fn split_execution_outcome<S>(outcome: ExecutionOutcome<S>) -> (ExecutionWriteba
     }
 }
 
-fn start_apply_state_saver<S: Clone + Send + Sync + 'static>(
+async fn with_apply_state_saver<
+    S: Clone + Send + Sync + 'static,
+    T,
+    Fut: std::future::Future<Output = T>,
+>(
     state_file: Option<StateFile>,
     writer: MidRunStateWriter,
     state_save_inputs: Arc<ApplyStateSaveInputs<S>>,
-) -> IncrementalStateSaver<ExecutionCheckpoint<S>> {
+    shutdown: &ShutdownToken,
+    execute: impl FnOnce(carina_core::executor::ExecutionCheckpointSink<S>) -> Fut,
+) -> crate::commands::shared::incremental_state_saver::ScopedState<T> {
     use crate::commands::shared::incremental_state_saver::{
-        ApplyCheckpointWriter, write_apply_checkpoint,
+        ApplyCheckpointWriter, StateSaverWrites, write_apply_checkpoint,
     };
     let base = state_file.unwrap_or_default();
     let fixed = Arc::new(ApplyCheckpointWriter::new(
@@ -276,7 +282,7 @@ fn start_apply_state_saver<S: Clone + Send + Sync + 'static>(
         writer,
         state_save_inputs,
     ));
-    IncrementalStateSaver::start_with_write(
+    let writes = StateSaverWrites::new(
         base,
         move |checkpoint: Arc<ExecutionCheckpoint<S>>, serial| {
             let fixed = Arc::clone(&fixed);
@@ -284,7 +290,8 @@ fn start_apply_state_saver<S: Clone + Send + Sync + 'static>(
                 write_apply_checkpoint(checkpoint.as_ref(), fixed.as_ref(), serial).await
             })
         },
-    )
+    );
+    IncrementalStateSaver::scope(writes, shutdown, |handle| execute(handle.checkpoint_sink())).await
 }
 
 fn finalize_module_constraints(
@@ -998,13 +1005,15 @@ pub(crate) async fn finalize_apply<S: Clone>(
     color_mode: crate::output_style::ColorMode,
     input: FinalizeApplyInput<'_, S>,
     persistence: StatePersistence<'_>,
+    project_dir: &Path,
 ) -> Result<(SkippedExports, Vec<SkippedRetirement>), AppError> {
     println!();
     println!("{}", "Saving state...".cyan(color_mode));
 
+    let (base_state, saver_error) = input.state_base.into_parts();
     let post_writeback = input
         .state_save_inputs
-        .build_state(input.state_base.into_state(), input.result)?;
+        .build_state(base_state, input.result);
     // Retain warnings until after persistence, when the witness has been consumed.
     let skipped_retirements = post_writeback.skipped_retirements().to_vec();
 
@@ -1034,7 +1043,7 @@ pub(crate) async fn finalize_apply<S: Clone>(
     } else {
         None
     };
-    let mut state = post_writeback.into_state();
+    let (mut state, row_failures) = post_writeback.into_parts();
     let export_resolution = match export_resolution {
         Some(resolution) => {
             resolution.map(|resolution| resolution.write_into(color_mode, &mut state))
@@ -1046,25 +1055,43 @@ pub(crate) async fn finalize_apply<S: Clone>(
     // secondary concern, so an export error must not prevent durable resource
     // writeback. Save the resource state first, then return the original
     // export error to the caller.
-    match input.lock.mode() {
+    let save_result = match input.lock.mode() {
         StateLockMode::Held(lock) => {
-            save_state_locked_after_execute(input.backend, lock, &mut state, persistence).await?;
+            save_state_locked_after_execute(input.backend, lock, &mut state, persistence).await
         }
         StateLockMode::Disabled(disabled) => {
             save_state_unlocked_after_execute(input.backend, disabled, &mut state, persistence)
-                .await?;
+                .await
         }
-    }
+    };
     for skipped in &skipped_retirements {
         log::warn!("{skipped}");
     }
-    println!(
-        "  {} State saved (serial: {})",
-        "✓".green(color_mode),
-        state.serial
-    );
+    if save_result.is_ok() {
+        println!(
+            "  {} State saved (serial: {})",
+            "✓".green(color_mode),
+            state.serial
+        );
+    }
 
-    export_resolution.map(|skipped_exports| (skipped_exports, skipped_retirements))
+    let mut errors = Vec::new();
+    errors.extend(saver_error);
+    if let Err(error) = save_result {
+        errors.push(error);
+    }
+    let skipped_exports = match export_resolution {
+        Ok(skipped) => skipped,
+        Err(error) => {
+            errors.push(error);
+            SkippedExports::default()
+        }
+    };
+    if !skipped_exports.is_empty() && (!row_failures.is_empty() || !errors.is_empty()) {
+        errors.push(AppError::Validation(skipped_exports.failure_message()));
+    }
+    crate::error::StateRecordingFailures::finish(row_failures, errors, project_dir)?;
+    Ok((skipped_exports, skipped_retirements))
 }
 
 /// Renew the lock and write state with lock validation.
@@ -2484,8 +2511,9 @@ async fn run_apply_locked_owned(
                     None,
                     removals,
                     provider.as_ref(),
+                    state_file.as_ref(),
                 )?
-                .with_recovery_state(state_file.as_ref())
+                .with_invocation_hooks(runtime.hooks())
                 .with_reference_evidence(Some(plan.references().clone()))
                 .with_final_desired(final_desired)
                 .with_name_override_cleanup(name_override_cleanup),
@@ -2498,51 +2526,54 @@ async fn run_apply_locked_owned(
                     &cancel,
                 )
                 .await?;
-            let saver = start_apply_state_saver(
+            let scoped = with_apply_state_saver(
                 state_file.into_file(),
                 mid_run_writer,
                 Arc::clone(&state_save_inputs),
-            );
-            let checkpoint_sink = saver.checkpoint_sink();
-            let outcome = execute_effects_with_observer(
-                plan.checked(),
-                &pre_resolve_compositions,
-                ApplyExecutionContext {
-                    provider: provider.as_ref(),
-                    normalizer: provider.as_ref(),
-                    provider_configs,
-                    factories: ctx.factories(),
-                    schemas: ctx.schemas(),
-                    cancel: cancel.clone(),
-                    parallelism,
-                    observer: observer.as_ref(),
-                    provider_context: ctx.provider_context(),
-                },
-                ApplyExecutionState {
-                    bindings: &mut bindings,
-                    managed_current: &mut managed_current,
-                    data_source_values: executable_data_source_values,
-                    unresolved_resources: &unresolved_resources,
-                    data_source_origins: &data_sources,
-                    precompleted_success_count: state_only_success_count,
-                    checkpoint_sink,
-                },
-            )
-            .await;
-            let (mut result, cancelled) = split_execution_outcome(outcome);
-
-            // Execute import effects: read imported resources from the provider
-            execute_import_effects(
-                color_mode,
-                execution_plan,
-                provider.as_ref(),
-                &mut result,
                 &cancel,
-                observer.as_ref(),
+                |checkpoint_sink| async {
+                    let outcome = execute_effects_with_observer(
+                        plan.checked(),
+                        &pre_resolve_compositions,
+                        ApplyExecutionContext {
+                            provider: provider.as_ref(),
+                            normalizer: provider.as_ref(),
+                            provider_configs,
+                            factories: ctx.factories(),
+                            schemas: ctx.schemas(),
+                            cancel: cancel.clone(),
+                            parallelism,
+                            observer: observer.as_ref(),
+                            provider_context: ctx.provider_context(),
+                        },
+                        ApplyExecutionState {
+                            bindings: &mut bindings,
+                            managed_current: &mut managed_current,
+                            data_source_values: executable_data_source_values,
+                            unresolved_resources: &unresolved_resources,
+                            data_source_origins: &data_sources,
+                            precompleted_success_count: state_only_success_count,
+                            checkpoint_sink,
+                        },
+                    )
+                    .await;
+                    let (mut result, cancelled) = split_execution_outcome(outcome);
+
+                    // Execute import effects: read imported resources from the provider
+                    execute_import_effects(
+                        color_mode,
+                        execution_plan,
+                        provider.as_ref(),
+                        &mut result,
+                        &cancel,
+                        observer.as_ref(),
+                    )
+                    .await;
+                    (result.finish(), cancelled)
+                },
             )
             .await;
-            let result = result.finish();
-            let state_base = saver.stop(&cancel).await;
+            let ((result, cancelled), state_base) = scoped.into_parts();
             let resources_finished = Instant::now();
 
             Ok::<_, AppError>(SourceApplyAfterHeartbeat::Executed(Box::new(
@@ -2683,11 +2714,13 @@ async fn run_apply_locked_owned(
                                 pre_resolve_compositions: &pre_resolve_compositions,
                             },
                             persistence,
+                            project_display,
                         )
                     },
                     cancelled,
                 )
-                .await?;
+                .await
+                .map_err(|error| retain_apply_failures(error, &result, project_display))?;
 
                 finish_apply(
                     color_mode,
@@ -3537,6 +3570,7 @@ async fn run_apply_from_plan_using(
 
     let outcome = run_apply_from_plan_locked_owned(
         color_mode,
+        runtime.hooks(),
         inspected_plan,
         provider_context,
         auto_approve,
@@ -3566,6 +3600,7 @@ async fn run_apply_from_plan_using(
 #[allow(clippy::too_many_arguments)]
 async fn run_apply_from_plan_locked_owned(
     color_mode: crate::output_style::ColorMode,
+    hooks: &crate::runtime::InvocationHooks,
     inspected_plan: ProviderBoundPlanFile,
     provider_context: &ProviderContext,
     auto_approve: bool,
@@ -4034,16 +4069,17 @@ async fn run_apply_from_plan_locked_owned(
                 Some(rehydrated_plan_file.planned_secret_hashes().clone()),
                 removals,
                 provider.as_ref(),
-            )?.with_recovery_state(state_file.as_ref()).with_name_override_cleanup(name_override_cleanup));
+                state_file.as_ref(),
+            )?.with_invocation_hooks(hooks).with_name_override_cleanup(name_override_cleanup));
             let state_only_success_count = state_save_inputs.execute_state_only_effects(
                 color_mode,
                 state_file.as_mut(),
                 &mid_run_writer,
                 &cancel,
             ).await?;
-            let saver =
-                start_apply_state_saver(state_file, mid_run_writer, Arc::clone(&state_save_inputs));
-            let checkpoint_sink = saver.checkpoint_sink();
+            let scoped = with_apply_state_saver(
+                state_file, mid_run_writer, Arc::clone(&state_save_inputs), &cancel,
+                |checkpoint_sink| async {
             let outcome = execute_rehydrated_saved_plan(
                 &checked_plan_file,
                 plan_compositions,
@@ -4081,8 +4117,10 @@ async fn run_apply_from_plan_locked_owned(
                 observer.as_ref(),
             )
             .await;
-            let result = result.finish();
-            let state_base = saver.stop(&cancel).await;
+            (result.finish(), cancelled)
+                },
+            ).await;
+            let ((result, cancelled), state_base) = scoped.into_parts();
 
             Ok(SavedPlanApplyAfterHeartbeat::Executed(Box::new(
                 SavedPlanApplyExecuted {
@@ -4163,11 +4201,13 @@ async fn run_apply_from_plan_locked_owned(
                                 pre_resolve_compositions: &[],
                             },
                             persistence,
+                            project_dir,
                         )
                     },
                     cancelled,
                 )
-                .await?;
+                .await
+                .map_err(|error| retain_apply_failures(error, &result, project_dir))?;
 
                 finish_apply(
                     color_mode,
@@ -4234,6 +4274,7 @@ async fn run_apply_from_plan_locked(
     };
     let outcome = run_apply_from_plan_locked_owned(
         color_mode,
+        runtime.hooks(),
         inspected_plan,
         provider_context,
         auto_approve,
@@ -4301,6 +4342,36 @@ fn finish_apply<S>(
         return Ok(Some(elapsed));
     }
 
+    Err(apply_failure(result, &skipped_exports, exit_code))
+}
+
+fn retain_apply_failures<S>(
+    error: AppError,
+    result: &ExecutionResult<S>,
+    project_dir: &Path,
+) -> AppError {
+    if matches!(error, AppError::Interrupted)
+        || (result.failure_count() + result.skip_count + result.interrupted_count == 0
+            && result.partial_count == 0)
+    {
+        return error;
+    }
+    crate::error::StateRecordingFailures::finish(
+        Vec::new(),
+        vec![
+            error,
+            apply_failure(result, &SkippedExports::default(), ApplyExitCode::Failure),
+        ],
+        project_dir,
+    )
+    .expect_err("two failures must be reported together")
+}
+
+fn apply_failure<S>(
+    result: &ExecutionResult<S>,
+    skipped_exports: &SkippedExports,
+    exit_code: ApplyExitCode,
+) -> AppError {
     let mut parts = vec![format!("{} succeeded", result.success_count)];
     if result.partial_count > 0 {
         parts.push(format!("{} partial", result.partial_count));
@@ -4333,9 +4404,9 @@ fn finish_apply<S>(
     let message = format!("Apply failed. {}{}.", parts.join(", "), export_hint);
 
     if exit_code == ApplyExitCode::PartialSuccess {
-        Err(AppError::PartialSuccess(message))
+        AppError::PartialSuccess(message)
     } else {
-        Err(crate::error::ExecutionFailureReport::new(message, result.failures()).into())
+        crate::error::ExecutionFailureReport::new(message, result.failures()).into()
     }
 }
 

@@ -245,13 +245,10 @@ where
         ShutdownPhase::Running if !already_cancelled => {}
         ShutdownPhase::Running | ShutdownPhase::Graceful | ShutdownPhase::CleanupPriority => {
             if let Some(stage_result) = result.as_ref() {
-                let failure = match stage_result {
-                    Err(AppError::Backend(error)) => Some(error.save_failure_kind()),
-                    Err(AppError::ProjectBackend(error)) => {
-                        Some(error.backend_error().save_failure_kind())
-                    }
-                    Ok(_) | Err(_) => None,
-                };
+                let failure = stage_result
+                    .as_ref()
+                    .err()
+                    .and_then(|error| error.state_save_failure_kind());
                 let message = match failure {
                     Some(SaveFailureKind::Unconfirmed) => {
                         state_flush_timeout_message(budget, context.project_dir)
@@ -325,7 +322,14 @@ mod tests {
     fn cleanup_backend_deadline_prints_unconfirmed_save_hint_but_denial_stays_failed() {
         const CHILD: &str = "CARINA_ROUND12_CLEANUP_SAVE_ERROR";
         let Ok(scenario) = std::env::var(CHILD) else {
-            for scenario in ["deadline", "transport_deadline", "s3_timeout", "denied"] {
+            for scenario in [
+                "deadline",
+                "transport_deadline",
+                "s3_timeout",
+                "denied",
+                "aggregate_deadline",
+                "aggregate_denied",
+            ] {
                 let output = std::process::Command::new(std::env::current_exe().unwrap())
                     .args(["--exact", "commands::shared::finalize::tests::cleanup_backend_deadline_prints_unconfirmed_save_hint_but_denial_stays_failed", "--nocapture"])
                     .env(CHILD, scenario)
@@ -340,8 +344,20 @@ mod tests {
                     stderr.contains("Cancellation cleanup: state lock released."),
                     "{stderr}"
                 );
-                if scenario == "denied" {
-                    assert!(stderr.contains("Cancellation cleanup: state flush failed: GitHub token needs Contents write"), "{stderr}");
+                if scenario.ends_with("denied") {
+                    if scenario == "denied" {
+                        assert!(stderr.contains("Cancellation cleanup: state flush failed: GitHub token needs Contents write"), "{stderr}");
+                    } else {
+                        assert!(
+                            stderr.contains("Cancellation cleanup: state flush failed:"),
+                            "{stderr}"
+                        );
+                        assert!(
+                            stderr.contains("GitHub token needs Contents write"),
+                            "{stderr}"
+                        );
+                        assert!(stderr.contains("row failed"), "{stderr}");
+                    }
                     assert!(
                         !stderr.contains("state save could not be confirmed"),
                         "{stderr}"
@@ -365,9 +381,11 @@ mod tests {
             .unwrap()
             .block_on(async {
                 let error: carina_state::BackendError = match scenario.as_str() {
-                    "deadline" => carina_state::BackendError::UnconfirmedStateSave {
-                        error: Box::new(carina_state::GitHubError::MutationDeadline.into()),
-                    },
+                    "deadline" | "aggregate_deadline" => {
+                        carina_state::BackendError::UnconfirmedStateSave {
+                            error: Box::new(carina_state::GitHubError::MutationDeadline.into()),
+                        }
+                    }
                     "transport_deadline" => carina_state::BackendError::UnconfirmedStateSave {
                         error: Box::new(
                             carina_state::GitHubError::MutationTransportDeadline {
@@ -381,10 +399,12 @@ mod tests {
                             "offline S3 state PUT timeout".into(),
                         )),
                     },
-                    "denied" => carina_state::GitHubError::ContentsWriteDenied {
-                        target: "owner/repo".into(),
+                    "denied" | "aggregate_denied" => {
+                        carina_state::GitHubError::ContentsWriteDenied {
+                            target: "owner/repo".into(),
+                        }
+                        .into()
                     }
-                    .into(),
                     _ => panic!("unknown cleanup scenario"),
                 };
                 let latency = if scenario == "s3_timeout" {
@@ -407,15 +427,36 @@ mod tests {
                 trigger.prioritize_cleanup();
                 let start = tokio::time::Instant::now();
                 let context = FinalizationContext::new(&published, Path::new("infra/team project"));
+                let aggregate = scenario.starts_with("aggregate_");
+                let save_backend = Arc::clone(&backend);
+                let save_lock = &lock;
                 let result = finalize_after_execute(
                     context,
-                    |mode| {
-                        crate::commands::apply::save_state_locked_after_execute(
-                            backend.as_ref(),
-                            &lock,
+                    |mode| async move {
+                        let result = crate::commands::apply::save_state_locked_after_execute(
+                            save_backend.as_ref(),
+                            save_lock,
                             &mut state,
                             mode,
                         )
+                        .await;
+                        if aggregate && let Err(error) = result {
+                            return crate::error::StateRecordingFailures::finish(
+                                vec![crate::error::StateRowFailure::new(
+                                    carina_core::resource::ResourceId::with_provider_identity(
+                                        "mock",
+                                        "test.resource",
+                                        "target",
+                                        None,
+                                    ),
+                                    crate::error::StateRowFallback::NoRow,
+                                    AppError::Validation("row failed".into()),
+                                )],
+                                vec![error],
+                                Path::new("infra/team project"),
+                            );
+                        }
+                        result
                     },
                     true,
                 )

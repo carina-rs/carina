@@ -5806,7 +5806,6 @@ fn moved_in_flight_rebinds_resume_to_destination() {
         crate::fixture_in_flight_create(&from, "opaque-token", None, Sent::AllRequestAttributes);
     let row = ResourceState::from_in_flight(
         carina_state::CreateRowResources::new([&old_resource])
-            .unwrap()
             .in_flight(&pending)
             .unwrap(),
         None,
@@ -6167,7 +6166,6 @@ fn removed_suppresses_in_flight_orphan_error_and_keeps_deposed() {
     );
     let mut row = ResourceState::from_in_flight(
         carina_state::CreateRowResources::new([&resource])
-            .unwrap()
             .in_flight(&pending)
             .unwrap(),
         None,
@@ -6421,7 +6419,6 @@ fn deposed_delete_waits_for_the_rows_in_flight_create() {
         crate::fixture_in_flight_create(&resource.id, "opaque", None, Sent::AllRequestAttributes);
     let mut row = ResourceState::from_in_flight(
         carina_state::CreateRowResources::new([&resource])
-            .unwrap()
             .in_flight(&pending)
             .unwrap(),
         None,
@@ -9022,7 +9019,6 @@ fn resource_move_invariants_unprojected_in_flight_target_blocks_orphan_match() {
     );
     let in_flight = ResourceState::from_in_flight(
         carina_state::CreateRowResources::new([&resolved_persisted_target])
-            .unwrap()
             .in_flight(&pending)
             .unwrap(),
         None,
