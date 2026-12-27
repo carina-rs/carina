@@ -2924,11 +2924,20 @@ fn import_identifiers_from_current_config<S, V: PlanValueKind>(
         if let Some(value) = parsed.state_blocks.iter().find_map(|block| match block {
             carina_core::parser::StateBlock::Import {
                 to,
-                to_span: _,
+                to_location: _,
                 id: value,
-            } if crate::wiring::resolve_import_target(to, &parsed.resources) == *id => Some(
-                carina_core::resolver::resolve_deferred_value_for_plan(value, &bindings, session),
-            ),
+            } if carina_core::state_block_destination::classify_destination(
+                to,
+                &parsed.resources,
+                parsed.deferred_for_expressions(),
+            )
+            .admissible_id()
+                == Some(id) =>
+            {
+                Some(carina_core::resolver::resolve_deferred_value_for_plan(
+                    value, &bindings, session,
+                ))
+            }
             _ => None,
         }) {
             identifiers.insert(id.as_inner().clone(), value?);

@@ -12,18 +12,18 @@ use tempfile::TempDir;
 const RULE: &str = "state blocks (moved, removed, and import) are not allowed inside modules";
 
 const MOVED_BLOCK: &str = r#"moved {
-  from = mock.test.Resource 'old'
-  to = mock.test.Resource 'new'
+  from = mock.test.resource 'old'
+  to = mock.test.resource 'new'
 }
 "#;
 
 const REMOVED_BLOCK: &str = r#"removed {
-  from = mock.test.Resource 'old'
+  from = mock.test.resource 'old'
 }
 "#;
 
 const IMPORT_BLOCK: &str = r#"import {
-  to = mock.test.Resource 'existing'
+  to = mock.test.resource 'existing'
   id = 'resource-123'
 }
 "#;
@@ -140,7 +140,9 @@ fn state_blocks_in_root_directory_are_allowed() {
     write(
         &fixture.caller,
         "state.crn",
-        &format!("{MOVED_BLOCK}\n{REMOVED_BLOCK}\n{IMPORT_BLOCK}"),
+        &format!(
+            "provider mock {{}}\nlet new = mock.test.resource {{ name = 'new' }}\nlet existing = mock.test.resource {{ name = 'existing' }}\n{MOVED_BLOCK}\n{REMOVED_BLOCK}\n{IMPORT_BLOCK}"
+        ),
     );
 
     let diagnostics = fixture.validate();

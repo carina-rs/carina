@@ -591,6 +591,36 @@ impl DiagnosticRun<'_> {
                 }),
         );
 
+        if let Some(expanded) = expanded {
+            let mut declarations = expanded.clone();
+            if carina_core::schema::resolve_file_block_names_with_schemas(
+                &mut declarations,
+                &self.schemas,
+            )
+            .is_ok()
+            {
+                for error in carina_core::state_block_destination::check_state_block_destinations(
+                    &declarations.state_blocks,
+                    &resources,
+                    declarations.deferred_for_expressions(),
+                ) {
+                    for location in error.locations() {
+                        if location.file().path() != doc.source_file() {
+                            continue;
+                        }
+                        if let Some(range) = super::parser_span_range(doc, location.span()) {
+                            diagnostics.push(Diagnostic {
+                                range,
+                                severity: Some(DiagnosticSeverity::ERROR),
+                                message: error.display_for_diagnostic(root).to_string(),
+                                ..Default::default()
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
         diagnostics
     }
 

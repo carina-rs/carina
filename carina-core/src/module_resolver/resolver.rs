@@ -2775,7 +2775,7 @@ where
         match block {
             StateBlock::Import {
                 to: _to,
-                to_span: _to_span,
+                to_location: _to_location,
                 id,
             } => audit(id, "state import id")?,
             StateBlock::Removed { from: _from } => {}

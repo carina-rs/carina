@@ -17,6 +17,23 @@ use crate::resource::{
 type ParserValue = Value<ParserPlaceholder, RelativeBindingName>;
 type ParserValidateExpr = ValidateExpr<ParserPlaceholder, RelativeBindingName>;
 
+fn import_location() -> crate::parser::DeclarationLocation {
+    let parsed = crate::parser::parse_file(
+        "import { to = mock.Widget 'example' id = 'existing' }",
+        std::path::Path::new("import.crn"),
+        &crate::parser::ProviderContext::new(crate::EnvironmentSnapshot::empty()),
+    )
+    .unwrap();
+    let StateBlock::Import {
+        to_location: Some(location),
+        ..
+    } = &parsed.state_blocks[0]
+    else {
+        panic!("parsed import has a destination location");
+    };
+    location.clone()
+}
+
 fn loop_value() -> ParserValue {
     // This is the same placeholder installed for the loop variable by for_expr.
     Value::Deferred(DeferredValue::Placeholder(ParserPlaceholder::Loop(
@@ -82,7 +99,7 @@ fn same_content_parser_composites_with_unknowns_are_reflexive_but_differ_eq_is_n
     resource.attributes.insert("name".into(), value.clone());
     let import: StateBlock<ParserPlaceholder, RelativeBindingName> = StateBlock::Import {
         to: address("example"),
-        to_span: Some(SourceSpan::dummy()),
+        to_location: Some(import_location()),
         id: value.clone(),
     };
 
@@ -341,11 +358,11 @@ fn same_content_parser_live_composition_arguments_compare_metadata() {
 }
 
 #[test]
-fn same_content_parser_state_blocks_compare_values_spans_addresses_and_variants() {
+fn same_content_parser_state_blocks_compare_values_locations_addresses_and_variants() {
     let blocks: Vec<StateBlock<ParserPlaceholder, RelativeBindingName>> = vec![
         StateBlock::Import {
             to: address("example"),
-            to_span: Some(SourceSpan::dummy()),
+            to_location: Some(import_location()),
             id: loop_value(),
         },
         StateBlock::Removed {
@@ -364,13 +381,13 @@ fn same_content_parser_state_blocks_compare_values_spans_addresses_and_variants(
     let mut different = blocks.clone();
     different[0] = StateBlock::Import {
         to: address("example"),
-        to_span: None,
+        to_location: None,
         id: loop_value(),
     };
     assert!(!blocks.same_content(&different));
     different[0] = StateBlock::Import {
         to: address("example"),
-        to_span: Some(SourceSpan::dummy()),
+        to_location: Some(import_location()),
         id: Value::Concrete(ConcreteValue::Int(1)),
     };
     assert!(!blocks.same_content(&different));

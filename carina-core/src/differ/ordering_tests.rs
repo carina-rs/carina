@@ -357,50 +357,6 @@ fn issue_4491_stateless_orphan_dependencies_survive_current_round_trip() {
 }
 
 #[test]
-fn issue_4491_moved_orphan_to_undeclared_address_keeps_source_provider_route() {
-    use crate::effect::ResolvedMove;
-    use crate::parser::MovedAddresses;
-    use crate::resource::ResolvedResourceId;
-
-    let from = ResolvedResourceId::with_provider_identity(
-        "mock",
-        "test.resource",
-        "old_name",
-        Some("source".to_string()),
-    );
-    let to = ResolvedResourceId::with_provider_identity(
-        "mock",
-        "test.resource",
-        "new_name",
-        Some("source".to_string()),
-    );
-    let resolved_move = ResolvedMove::from_moved_block(
-        &MovedAddresses::new("mock", "test.resource", "old_name", "new_name"),
-        &crate::state_document::StateRowId::for_test(from.clone()),
-    )
-    .expect("an undeclared move target inherits the source provider instance");
-    let authority = resolved_move.authority();
-    let state: State =
-        State::existing(from.as_inner().clone(), HashMap::new()).with_identifier("object-123");
-    let mut directives = PersistedDirectives::default();
-    directives.provider_instance = Some("source".to_string());
-    let mut orphans = Orphans::from([(from, Orphan::from_state(state, None, directives))]);
-
-    // With no desired resources, move materialization retains this as an orphan.
-    assert!(orphans.rekey(&authority).unwrap());
-    assert!(orphans.get(authority.from()).is_none());
-    let orphan = orphans
-        .get(authority.to())
-        .expect("the orphan lookup key must carry the destination provider route");
-    assert_eq!(orphan.current().id(), authority.to());
-    assert!(matches!(
-        plan(&orphans).effects(),
-        [Effect::Delete { id, .. }]
-            if id == &to && id.provider_instance() == Some("source")
-    ));
-}
-
-#[test]
 fn issue_4491_resolved_orphan_addresses_have_total_order() {
     use crate::resource::ResolvedResourceId;
     let first = ResolvedResourceId::with_provider_identity("mock", "a.b", "c", None);

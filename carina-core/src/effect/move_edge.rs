@@ -120,7 +120,7 @@ impl MoveEdge {
         }
     }
 
-    pub(super) fn with_origin(mut self, origin: Option<LoopElementOrigin>) -> Self {
+    pub(crate) fn with_origin(mut self, origin: Option<LoopElementOrigin>) -> Self {
         self.origin = origin.map(Box::new);
         self
     }

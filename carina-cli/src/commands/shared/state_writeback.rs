@@ -8623,9 +8623,15 @@ mod apply_state_save_tests {
             |session| {
                 crate::wiring::add_state_block_effects(
                     &mut plan,
-                    &state_blocks,
+                    &crate::wiring::admit_state_block_effects(
+                        &state_blocks,
+                        &raw_sorted_resources,
+                        &[],
+                        &moved_pairs,
+                        &state_file_for_wiring,
+                    )
+                    .expect("fixture move destination is declared"),
                     &state_file_for_wiring,
-                    &moved_pairs,
                     &raw_sorted_resources,
                     crate::wiring::StateBlockEvaluationContext {
                         removed: &carina_state::ResolvedRemovedClaims::resolve(

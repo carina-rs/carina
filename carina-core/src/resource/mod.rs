@@ -8828,6 +8828,7 @@ impl From<PersistedDirectives> for Directives<AbsoluteBindingAddress, SnapshotLe
 pub struct ModuleInstanceScope {
     key: String,
     display: ModuleInstanceScopeDisplay,
+    outermost_call_is_unbound: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -8849,6 +8850,7 @@ impl ModuleInstanceScope {
         Self {
             key: instance_prefix.to_string(),
             display,
+            outermost_call_is_unbound: binding.is_none(),
         }
     }
 
@@ -8863,6 +8865,7 @@ impl ModuleInstanceScope {
         Self {
             key: format!("{}.{}", self.key, child.key),
             display,
+            outermost_call_is_unbound: self.outermost_call_is_unbound,
         }
     }
 
@@ -8886,6 +8889,7 @@ impl ModuleInstanceScope {
         Self {
             key,
             display: self.display.clone(),
+            outermost_call_is_unbound: self.outermost_call_is_unbound,
         }
     }
 
@@ -8945,6 +8949,13 @@ impl ModuleCallSource {
 
     pub(crate) fn identity_scope(&self) -> &ModuleInstanceScope {
         &self.scope
+    }
+
+    pub(crate) fn unbound_outer_instance(&self) -> Option<(&str, &str)> {
+        let root = self.module_call_path().root();
+        self.scope
+            .outermost_call_is_unbound
+            .then_some((root.module_name.as_str(), root.instance.as_str()))
     }
 
     /// Return the complete call path for this live module source.

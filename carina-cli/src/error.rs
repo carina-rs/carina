@@ -1383,6 +1383,16 @@ pub enum AppError {
     #[error(transparent)]
     AnonymousIdentity(#[from] carina_core::identifier::AnonymousIdentityError),
 
+    #[error(transparent)]
+    StateBlockDestination(
+        #[from] Box<carina_core::state_block_destination::StateBlockDestinationError>,
+    ),
+
+    #[error(transparent)]
+    StateBlockAdmission(
+        #[from] Box<carina_core::state_block_destination::StateBlockAdmissionError>,
+    ),
+
     /// The path passed to `apply` does not exist, so its input kind is unknown.
     #[error(
         "Apply input '{}' does not exist.\n{}\nCause: {error}",
@@ -1627,6 +1637,18 @@ impl AppError {
     }
 }
 
+impl From<carina_core::state_block_destination::StateBlockDestinationError> for AppError {
+    fn from(error: carina_core::state_block_destination::StateBlockDestinationError) -> Self {
+        Self::StateBlockDestination(Box::new(error))
+    }
+}
+
+impl From<carina_core::state_block_destination::StateBlockAdmissionError> for AppError {
+    fn from(error: carina_core::state_block_destination::StateBlockAdmissionError) -> Self {
+        Self::StateBlockAdmission(Box::new(error))
+    }
+}
+
 /// Render an error and every typed source once, one diagnostic per line.
 ///
 /// Callers add presentation such as the CLI's `Error:` prefix at their own
@@ -1839,6 +1861,8 @@ fn parse_failures_for_display(error: &AppError) -> Option<Vec<&carina_core::pars
         | AppError::Config(_)
         | AppError::ExecutionFailed(_)
         | AppError::AnonymousIdentity(_)
+        | AppError::StateBlockDestination(_)
+        | AppError::StateBlockAdmission(_)
         | AppError::ApplyInputNotFound { .. }
         | AppError::ApplyInputDanglingSymlink { .. }
         | AppError::ApplyInputInspection { .. }

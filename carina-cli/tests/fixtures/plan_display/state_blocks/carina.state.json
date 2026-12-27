@@ -34,7 +34,7 @@
       "binding": "old_sg",
       "current": {
         "attributes": {
-          "group_description": "Old security group",
+          "group_name": "fixture-sg",
           "group_id": "sg-0abc123"
         },
         "identifier": "sg-0abc123",

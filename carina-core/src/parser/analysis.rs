@@ -2495,7 +2495,9 @@ where
         for block in &file.state_blocks {
             let span = match block {
                 super::StateBlock::Moved { addresses } => addresses.to_span(),
-                super::StateBlock::Import { to_span, .. } => *to_span,
+                super::StateBlock::Import { to_location, .. } => {
+                    to_location.as_ref().map(super::DeclarationLocation::span)
+                }
                 super::StateBlock::Removed { .. } => continue,
             };
             require_syntax(

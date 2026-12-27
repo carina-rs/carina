@@ -1010,7 +1010,7 @@ fn state_refresh_missing_export_in_provider_attribute_stops_before_execution() {
 fn missing_export_in_import_id_stops_before_execution() {
     for id in ["\"${up.extra}\"", "\"${up.extra}|suffix\""] {
         missing_export_in_required_expression(&format!(
-            "let up = upstream_state {{ source = '../up' }}\nmock.test.resource {{ name = 'sibling' }}\nimport {{ to = mock.test.resource 'imported'\nid = {id} }}\n"
+            "let up = upstream_state {{ source = '../up' }}\nmock.test.resource {{ name = 'sibling' }}\nlet imported = mock.test.resource {{ name = 'imported' }}\nimport {{ to = mock.test.resource 'imported'\nid = {id} }}\n"
         ));
     }
 }

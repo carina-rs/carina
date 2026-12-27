@@ -16,15 +16,15 @@ use crate::plan::{
     CreateBeforeDestroyError, Plan, PlanError, PlanErrorKind, PreventDestroyAction,
     PriorConsumerUpdateBlock, ReplacementGroup, SatisfiedWait,
 };
-use crate::provider::{LiftedSavedAttrs, ProviderRouter, UnknownCreateOutcome};
+use crate::provider::{InFlightCreate, LiftedSavedAttrs, ProviderRouter, UnknownCreateOutcome};
 use crate::replacement::{Dependent, Dependents, ReplacementRequest, resolve_replacement};
 use crate::resolved_graph::{ExpandedBindingIndex, ExpandedGraphResolutionError};
 #[cfg(any(test, feature = "test-utils"))]
 use crate::resource::plan_input_desired_resources;
 use crate::resource::{
     AbsoluteBindingAddress, ConcreteValue, Current, Directives, PlanInputCurrent, PlanInputDesired,
-    PlanInputDesiredResources, ResolvedDataSource, ResolvedResource, ResolvedResourceId, Resource,
-    ResourceId, SnapshotState as State, Value,
+    PlanInputDesiredResources, PresentResourceState, ResolvedDataSource, ResolvedResource,
+    ResolvedResourceId, Resource, ResourceId, SnapshotState as State, Value,
 };
 use crate::schema::{
     AttrTypeKind, CompiledAttributeType as AttributeType, CompiledResourceSchema as ResourceSchema,
@@ -1302,6 +1302,109 @@ struct PlanBuild {
     pending_replaces: HashMap<ResolvedResourceId, ReplacementGroup>,
 }
 
+enum PlanningRow<'a, 'r> {
+    Declared {
+        desired: &'a PlanInputDesired<'r>,
+        current: Option<&'a PlanInputCurrent>,
+    },
+    Orphan {
+        id: &'a ResourceId,
+        orphan: &'a super::Orphan,
+    },
+    /// No declaration exists yet at plan; today only the source row of a move
+    /// into a deferred loop child can reach this case.
+    NoDeclarationYet {
+        id: &'a ResourceId,
+        current: &'a PlanInputCurrent,
+    },
+}
+
+fn classify_plan_rows<'a, 'r>(
+    managed: &'a PlanInputDesiredResources<'r>,
+    current_states: &'a HashMap<ResourceId, PlanInputCurrent>,
+    orphans: &'a super::Orphans,
+) -> Vec<PlanningRow<'a, 'r>> {
+    let mut current_worklist = current_states.iter().collect::<HashMap<_, _>>();
+    let mut orphan_worklist = orphans
+        .iter()
+        .enumerate()
+        .map(|(order, (id, orphan))| (id, (order, orphan)))
+        .collect::<HashMap<_, _>>();
+    let mut rows = Vec::new();
+    for desired in managed.iter() {
+        let id = &desired.authored().id;
+        let current = current_worklist.remove(id);
+        if orphan_worklist.remove(id).is_some() && current.is_none() {
+            unreachable!(
+                "PlanPriorStates::materialize_current_states must materialize same-id managed orphans before row classification"
+            );
+        }
+        rows.push(PlanningRow::Declared { desired, current });
+    }
+    let ordered_orphans = orphan_worklist
+        .into_iter()
+        .map(|(id, (order, orphan))| (order, (id, orphan)))
+        .collect::<BTreeMap<_, _>>();
+    rows.extend(
+        ordered_orphans
+            .into_values()
+            .map(|(id, orphan)| PlanningRow::Orphan { id, orphan }),
+    );
+    #[allow(clippy::iter_over_hash_type)]
+    // Sort before planning; equal pending-id projections must retain every row.
+    let mut ordered_current = current_worklist.into_iter().collect::<Vec<_>>();
+    ordered_current.sort_by(|(left, _), (right, _)| {
+        (
+            &left.provider,
+            &left.resource_type,
+            left.identity_str(),
+            &left.provider_instance,
+        )
+            .cmp(&(
+                &right.provider,
+                &right.resource_type,
+                right.identity_str(),
+                &right.provider_instance,
+            ))
+    });
+    rows.extend(
+        ordered_current
+            .into_iter()
+            .map(|(id, current)| PlanningRow::NoDeclarationYet { id, current }),
+    );
+    rows
+}
+
+enum JudgedCurrent<'a> {
+    Absent,
+    Present(&'a PresentResourceState),
+    CreateInFlight(&'a InFlightCreate),
+}
+
+fn judge_current<'a>(
+    plan: &mut Plan,
+    id: &ResourceId,
+    current: &'a Current,
+    outcome_unknown_import_replacements: &HashSet<OutcomeUnknownImportReplacement>,
+) -> Option<JudgedCurrent<'a>> {
+    match current {
+        Current::Absent(_) => Some(JudgedCurrent::Absent),
+        Current::Present(present) => Some(JudgedCurrent::Present(present)),
+        Current::CreateInFlight(pending) => Some(JudgedCurrent::CreateInFlight(pending)),
+        Current::CreateOutcomeUnknown(unknown) => {
+            add_outcome_unknown_error(plan, unknown, outcome_unknown_import_replacements);
+            None
+        }
+        Current::MissingIdentifier(_) => {
+            plan.add_error(PlanError::new(
+                id.clone(),
+                PlanErrorKind::MissingProviderIdentifier,
+            ));
+            None
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn create_plan_parts(
     managed: &PlanInputDesiredResources<'_>,
@@ -1315,6 +1418,7 @@ fn create_plan_parts(
     outcome_unknown_import_replacements: &HashSet<OutcomeUnknownImportReplacement>,
     references: &crate::references::ResolvedReferences,
 ) -> super::PlanComparisonResult<PlanBuild> {
+    let rows = classify_plan_rows(managed, current_states, orphans);
     let mut plan = Plan::new();
     let mut pending_replaces = HashMap::new();
     let authored_managed = managed.authored();
@@ -1335,223 +1439,234 @@ fn create_plan_parts(
         });
     }
 
-    for comparison_desired in managed.iter() {
-        let resource = comparison_desired.authored();
-        let current = current_states
-            .get(&resource.id)
-            .cloned()
-            .unwrap_or_else(|| PlanInputCurrent::absent(resource.id.clone()));
-        let saved = comparison_saved.get(&resource.id);
-        let prev_explicit_for_resource = prev_explicit.get(&resource.id);
-        match current.current() {
-            Current::Absent(_absent) => plan.add(Effect::Create(resource.clone())),
-            Current::CreateInFlight(pending) => {
-                if pending.id() == &resource.id {
-                    plan.add_resume_create(resource.clone(), pending.started_at().clone());
-                } else {
+    for row in rows {
+        match row {
+            PlanningRow::Declared {
+                desired: comparison_desired,
+                current,
+            } => {
+                let resource = comparison_desired.authored();
+                let current = current
+                    .cloned()
+                    .unwrap_or_else(|| PlanInputCurrent::absent(resource.id.clone()));
+                let saved = comparison_saved.get(&resource.id);
+                let prev_explicit_for_resource = prev_explicit.get(&resource.id);
+                let Some(judged) = judge_current(
+                    &mut plan,
+                    &resource.id,
+                    current.current(),
+                    outcome_unknown_import_replacements,
+                ) else {
+                    continue;
+                };
+                match judged {
+                    JudgedCurrent::Absent => plan.add(Effect::Create(resource.clone())),
+                    JudgedCurrent::CreateInFlight(pending) => {
+                        if pending.id() == &resource.id {
+                            plan.add_resume_create(resource.clone(), pending.started_at().clone());
+                        } else {
+                            plan.add_error(PlanError::new(
+                                resource.id.clone(),
+                                PlanErrorKind::ResumeCreateRoutingMismatch {
+                                    persisted: pending.id().clone(),
+                                },
+                            ));
+                        }
+                    }
+                    JudgedCurrent::Present(present) => {
+                        let current_attributes = current.comparison_attributes();
+                        let resolved_comparison =
+                            comparison_provider.comparison_for(registry, &resource.id)?;
+                        let owner_schema = resolved_comparison.owner_schema();
+                        let validated_schema = owner_schema.schema();
+                        let schema = validated_schema.as_schema();
+                        let masked = comparison_desired.masked_comparison(
+                            current_attributes,
+                            saved,
+                            Some(schema),
+                        );
+                        let result = PlanningComparison::with_references(
+                            references,
+                            &resource.id,
+                            |context| {
+                                diff_present_with_releases(
+                                    comparison_desired,
+                                    present,
+                                    ExistingComparisonInputs {
+                                        masked: &masked,
+                                        current_attributes,
+                                        saved,
+                                        nested_write_only: saved_attrs
+                                            .nested_write_only(&resource.id),
+                                        prev_explicit: prev_explicit_for_resource,
+                                        schema: Some(schema),
+                                        context,
+                                        observations: &context.observation(),
+                                    },
+                                    validated_schema,
+                                )
+                            },
+                        )?;
+                        match result.diff {
+                            PresentDiff::Update {
+                                id,
+                                from,
+                                to,
+                                changes,
+                                ignored_readable_differences,
+                            } => {
+                                plan.record_ignored_readable_differences(
+                                    id.clone(),
+                                    ignored_readable_differences,
+                                );
+                                let to = *to;
+                                let (changed_attributes, changed_create_only) =
+                                    changes.into_parts();
+
+                                if !resource.ignore_changes().is_empty()
+                                    && let Err(error) = crate::provider::plan_update_patch(
+                                        &changed_attributes,
+                                        resource,
+                                        &from,
+                                        schema,
+                                    )
+                                    .map(|planned| planned.to_patch())
+                                {
+                                    plan.add_error(PlanError::new(id, error.into()));
+                                    continue;
+                                }
+
+                                let identifier = present.identifier().clone();
+                                if let Some(changed_create_only) = changed_create_only {
+                                    let prevent_destroy_source = owner_schema
+                                        .resolve_directives(&resource.directives)
+                                        .prevent_destroy_source();
+                                    if let Some(source) = prevent_destroy_source {
+                                        plan.add_error(PlanError::prevent_destroy(
+                                            id.clone(),
+                                            PreventDestroyAction::Replace,
+                                            source,
+                                        ));
+                                        continue;
+                                    }
+                                    let to = resource.replace_inner(to);
+                                    match pending_replace_from_parts(
+                                        from,
+                                        identifier,
+                                        to,
+                                        resource.directives.clone(),
+                                        changed_create_only,
+                                        Vec::new(),
+                                        registry,
+                                    ) {
+                                        Ok(pending) => {
+                                            pending_replaces.insert(
+                                                pending.replacement.target().resolved_id(),
+                                                pending,
+                                            );
+                                        }
+                                        Err(err) => plan.add_error(PlanError::new(id, err.into())),
+                                    }
+                                } else {
+                                    plan.add(Effect::Update {
+                                        from,
+                                        identifier,
+                                        to: resource.replace_inner(to),
+                                        changed_attributes,
+                                    });
+                                    add_key_releases(&mut plan, &resource.id, result.releases);
+                                }
+                            }
+                            PresentDiff::RejectedAttributeRemoval {
+                                error,
+                                ignored_readable_differences,
+                            } => {
+                                plan.record_ignored_readable_differences(
+                                    resource.id.clone(),
+                                    ignored_readable_differences,
+                                );
+                                plan.add_error(error.into());
+                            }
+                            PresentDiff::NoChange {
+                                ignored_readable_differences,
+                            } => {
+                                plan.record_ignored_readable_differences(
+                                    resource.id.clone(),
+                                    ignored_readable_differences,
+                                );
+                                add_key_releases(&mut plan, &resource.id, result.releases);
+                            }
+                        }
+                    }
+                }
+            }
+            PlanningRow::Orphan { id, orphan } => {
+                let (state, identifier) = match judge_current(
+                    &mut plan,
+                    id,
+                    orphan.current(),
+                    outcome_unknown_import_replacements,
+                ) {
+                    Some(JudgedCurrent::Absent) | None => continue,
+                    Some(JudgedCurrent::Present(present)) => {
+                        (present.state(), present.identifier().clone())
+                    }
+                    Some(JudgedCurrent::CreateInFlight(_)) => {
+                        plan.add_error(PlanError::new(
+                            id.clone(),
+                            PlanErrorKind::CreateInFlightOrphan,
+                        ));
+                        continue;
+                    }
+                };
+                let persisted_directives = orphan.directives().clone();
+                let directives: Directives = (&persisted_directives).into();
+                let resolved_directives =
+                    registry.resolve_directives(id, SchemaKind::Resource, &directives);
+                let prevent_destroy_source = resolved_directives.prevent_destroy_source();
+                if let Some(source) = prevent_destroy_source {
+                    plan.add_error(PlanError::prevent_destroy(
+                        id.clone(),
+                        PreventDestroyAction::DeleteRemovedFromConfiguration,
+                        source,
+                    ));
+                    continue;
+                }
+                let binding = orphan.binding_address().cloned();
+                let explicit_dependencies =
+                    persisted_directives.depends_on.to_resolved_dependencies();
+                let mut dependencies = orphan.destroy_dependencies().clone();
+                dependencies.extend_projected(
+                    &crate::resource::StateDestroyDependencies::without_recorded_kinds(
+                        persisted_directives.depends_on.clone(),
+                    ),
+                );
+                plan.add_delete(DeferredReplaceDelete {
+                    id: ResolvedResourceId::new(id.clone()),
+                    identifier,
+                    generation: crate::effect::EffectGeneration::Current,
+                    directives,
+                    binding,
+                    dependencies: dependencies.into(),
+                    explicit_dependencies,
+                    blocked_by_updates: ResolvedDependencies::default(),
+                    previous_attributes: state.attributes.clone(),
+                });
+            }
+            PlanningRow::NoDeclarationYet { id, current } => {
+                if let Some(JudgedCurrent::CreateInFlight(_pending)) = judge_current(
+                    &mut plan,
+                    id,
+                    current.current(),
+                    outcome_unknown_import_replacements,
+                ) {
                     plan.add_error(PlanError::new(
-                        resource.id.clone(),
-                        PlanErrorKind::ResumeCreateRoutingMismatch {
-                            persisted: pending.id().clone(),
-                        },
+                        id.clone(),
+                        PlanErrorKind::CreateInFlightOrphan,
                     ));
                 }
             }
-            Current::CreateOutcomeUnknown(unknown) => {
-                add_outcome_unknown_error(&mut plan, unknown, outcome_unknown_import_replacements);
-            }
-            Current::MissingIdentifier(_unidentified) => {
-                plan.add_error(PlanError::new(
-                    resource.id.clone(),
-                    PlanErrorKind::MissingProviderIdentifier,
-                ));
-            }
-            Current::Present(present) => {
-                let current_attributes = current.comparison_attributes();
-                let resolved_comparison =
-                    comparison_provider.comparison_for(registry, &resource.id)?;
-                let owner_schema = resolved_comparison.owner_schema();
-                let validated_schema = owner_schema.schema();
-                let schema = validated_schema.as_schema();
-                let masked =
-                    comparison_desired.masked_comparison(current_attributes, saved, Some(schema));
-                let result =
-                    PlanningComparison::with_references(references, &resource.id, |context| {
-                        diff_present_with_releases(
-                            comparison_desired,
-                            present,
-                            ExistingComparisonInputs {
-                                masked: &masked,
-                                current_attributes,
-                                saved,
-                                nested_write_only: saved_attrs.nested_write_only(&resource.id),
-                                prev_explicit: prev_explicit_for_resource,
-                                schema: Some(schema),
-                                context,
-                                observations: &context.observation(),
-                            },
-                            validated_schema,
-                        )
-                    })?;
-                match result.diff {
-                    PresentDiff::Update {
-                        id,
-                        from,
-                        to,
-                        changes,
-                        ignored_readable_differences,
-                    } => {
-                        plan.record_ignored_readable_differences(
-                            id.clone(),
-                            ignored_readable_differences,
-                        );
-                        let to = *to;
-                        let (changed_attributes, changed_create_only) = changes.into_parts();
-
-                        if !resource.ignore_changes().is_empty()
-                            && let Err(error) = crate::provider::plan_update_patch(
-                                &changed_attributes,
-                                resource,
-                                &from,
-                                schema,
-                            )
-                            .map(|planned| planned.to_patch())
-                        {
-                            plan.add_error(PlanError::new(id, error.into()));
-                            continue;
-                        }
-
-                        let identifier = present.identifier().clone();
-                        if let Some(changed_create_only) = changed_create_only {
-                            let prevent_destroy_source = owner_schema
-                                .resolve_directives(&resource.directives)
-                                .prevent_destroy_source();
-                            if let Some(source) = prevent_destroy_source {
-                                plan.add_error(PlanError::prevent_destroy(
-                                    id.clone(),
-                                    PreventDestroyAction::Replace,
-                                    source,
-                                ));
-                                continue;
-                            }
-                            let to = resource.replace_inner(to);
-                            match pending_replace_from_parts(
-                                from,
-                                identifier,
-                                to,
-                                resource.directives.clone(),
-                                changed_create_only,
-                                Vec::new(),
-                                registry,
-                            ) {
-                                Ok(pending) => {
-                                    pending_replaces.insert(
-                                        pending.replacement.target().resolved_id(),
-                                        pending,
-                                    );
-                                }
-                                Err(err) => plan.add_error(PlanError::new(id, err.into())),
-                            }
-                        } else {
-                            plan.add(Effect::Update {
-                                from,
-                                identifier,
-                                to: resource.replace_inner(to),
-                                changed_attributes,
-                            });
-                            add_key_releases(&mut plan, &resource.id, result.releases);
-                        }
-                    }
-                    PresentDiff::RejectedAttributeRemoval {
-                        error,
-                        ignored_readable_differences,
-                    } => {
-                        plan.record_ignored_readable_differences(
-                            resource.id.clone(),
-                            ignored_readable_differences,
-                        );
-                        plan.add_error(error.into());
-                    }
-                    PresentDiff::NoChange {
-                        ignored_readable_differences,
-                    } => {
-                        plan.record_ignored_readable_differences(
-                            resource.id.clone(),
-                            ignored_readable_differences,
-                        );
-                        add_key_releases(&mut plan, &resource.id, result.releases);
-                    }
-                }
-            }
         }
-    }
-
-    // Same-id managed orphans were materialized into the managed
-    // `PlanInputCurrent` map by `PlanPriorStates`; skip them here so only
-    // still-unmanaged orphans emit Deletes. Binding, directives, and provider
-    // state remain paired.
-    let managed_ids: HashSet<&ResourceId> = authored_managed
-        .iter()
-        .map(|resource| &resource.id)
-        .collect();
-    for (id, orphan) in orphans {
-        if managed_ids.contains(id) {
-            continue;
-        }
-        let (state, identifier) = match orphan.current() {
-            Current::Absent(_state) => continue,
-            Current::Present(present) => (present.state(), present.identifier().clone()),
-            Current::CreateInFlight(_pending) => {
-                plan.add_error(PlanError::new(
-                    id.clone(),
-                    PlanErrorKind::CreateInFlightOrphan,
-                ));
-                continue;
-            }
-            Current::CreateOutcomeUnknown(unknown) => {
-                add_outcome_unknown_error(&mut plan, unknown, outcome_unknown_import_replacements);
-                continue;
-            }
-            Current::MissingIdentifier(_state) => {
-                plan.add_error(PlanError::new(
-                    id.clone(),
-                    PlanErrorKind::MissingProviderIdentifier,
-                ));
-                continue;
-            }
-        };
-        let persisted_directives = orphan.directives().clone();
-        let directives: Directives = (&persisted_directives).into();
-        let resolved_directives =
-            registry.resolve_directives(id, SchemaKind::Resource, &directives);
-        let prevent_destroy_source = resolved_directives.prevent_destroy_source();
-        if let Some(source) = prevent_destroy_source {
-            plan.add_error(PlanError::prevent_destroy(
-                id.clone(),
-                PreventDestroyAction::DeleteRemovedFromConfiguration,
-                source,
-            ));
-            continue;
-        }
-        let binding = orphan.binding_address().cloned();
-        let explicit_dependencies = persisted_directives.depends_on.to_resolved_dependencies();
-        let mut dependencies = orphan.destroy_dependencies().clone();
-        dependencies.extend_projected(
-            &crate::resource::StateDestroyDependencies::without_recorded_kinds(
-                persisted_directives.depends_on.clone(),
-            ),
-        );
-        plan.add_delete(DeferredReplaceDelete {
-            id: ResolvedResourceId::new(id.clone()),
-            identifier,
-            generation: crate::effect::EffectGeneration::Current,
-            directives,
-            binding,
-            dependencies: dependencies.into(),
-            explicit_dependencies,
-            blocked_by_updates: ResolvedDependencies::default(),
-            previous_attributes: state.attributes.clone(),
-        });
     }
 
     Ok(PlanBuild {
@@ -2338,26 +2453,18 @@ fn promote_resource_to_pending_replace(
     let (from, identifier) = if let Some(update) = take_update_from_plan(plan, &resource.id) {
         update
     } else {
-        let (from, identifier) = match current_states.get(&resource.id)?.current() {
-            Current::Absent(_state) => return None,
-            Current::Present(present) => (
+        match judge_current(
+            plan,
+            &resource.id,
+            current_states.get(&resource.id)?.current(),
+            outcome_unknown_import_replacements,
+        )? {
+            JudgedCurrent::Present(present) => (
                 Box::new(present.state().clone()),
                 present.identifier().clone(),
             ),
-            Current::CreateInFlight(_pending) => return None,
-            Current::CreateOutcomeUnknown(unknown) => {
-                add_outcome_unknown_error(plan, unknown, outcome_unknown_import_replacements);
-                return None;
-            }
-            Current::MissingIdentifier(_state) => {
-                plan.add_error(PlanError::new(
-                    resource.id.clone(),
-                    PlanErrorKind::MissingProviderIdentifier,
-                ));
-                return None;
-            }
-        };
-        (from, identifier)
+            JudgedCurrent::Absent | JudgedCurrent::CreateInFlight(_) => return None,
+        }
     };
 
     match pending_replace_from_parts(
@@ -2435,22 +2542,15 @@ fn ensure_consumer_update(
     let Some(current) = current_states.get(&resource.id) else {
         return false;
     };
-    let (from, identifier) = match current.current() {
-        Current::Absent(_state) => return false,
-        Current::Present(present) => (present.state().clone(), present.identifier().clone()),
-        Current::CreateInFlight(_pending) => return false,
-        Current::CreateOutcomeUnknown(unknown) => {
-            add_outcome_unknown_error(plan, unknown, outcome_unknown_import_replacements);
-            return false;
-        }
-        Current::MissingIdentifier(_state) => {
-            plan.add_error(PlanError::new(
-                resource.id.clone(),
-                PlanErrorKind::MissingProviderIdentifier,
-            ));
-            return false;
-        }
+    let Some(JudgedCurrent::Present(present)) = judge_current(
+        plan,
+        &resource.id,
+        current.current(),
+        outcome_unknown_import_replacements,
+    ) else {
+        return false;
     };
+    let (from, identifier) = (present.state().clone(), present.identifier().clone());
 
     plan.add(Effect::Update {
         from: Box::new(from),

@@ -13,16 +13,17 @@ use crate::parser::context::first_inner;
 use crate::parser::error::ParseError;
 use crate::parser::expressions::string_literal::parse_string_value;
 use crate::parser::util::parse_state_block_address;
-use crate::parser::{DeclarationLocation, ParseContext, PreprocessedFile, SourceSpan};
+use crate::parser::{DeclarationLocation, ParseContext, PreprocessedFile};
 
 /// Parse an import state block
 pub(in crate::parser) fn parse_import_state_block(
     pair: pest::iterators::Pair<Rule>,
     ctx: &ParseContext,
     file: &PreprocessedFile,
+    source_file: &Path,
 ) -> Result<StateBlock, ParseError> {
     let mut to: Option<StateBlockAddress> = None;
-    let mut to_span: Option<SourceSpan> = None;
+    let mut to_location: Option<DeclarationLocation> = None;
     let mut id: Option<Value> = None;
 
     for attr in pair.into_inner() {
@@ -31,7 +32,7 @@ pub(in crate::parser) fn parse_import_state_block(
             match inner.as_rule() {
                 Rule::import_to_attr => {
                     let addr = first_inner(inner, "resource address", "import to")?;
-                    to_span = Some(SourceSpan::from_pest(&addr, file));
+                    to_location = Some(DeclarationLocation::from_pair(&addr, file, source_file));
                     to = Some(parse_state_block_address(addr)?);
                 }
                 Rule::import_id_attr => {
@@ -60,7 +61,7 @@ pub(in crate::parser) fn parse_import_state_block(
 
     Ok(StateBlock::Import {
         to,
-        to_span: Some(to_span.expect("parsed import.to address has a source span")),
+        to_location: Some(to_location.expect("parsed import.to address has a source location")),
         id,
     })
 }

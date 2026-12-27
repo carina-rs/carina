@@ -3,282 +3,53 @@
 
 use std::collections::BTreeSet;
 use std::fs;
-use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
 
 use serde_json::Value;
-use tempfile::TempDir;
 
-const GENERATED_STRINGS: &str = r#"["a","b"]"#;
-const REMOVED_COLLISION: &str = "removed block from mock.test.resource rs[0] collides with desired resource mock.test.resource rs[0]: applying this plan would both upsert and clean up the same resource id";
+#[path = "support/state_ops.rs"]
+mod state_ops;
+use state_ops::*;
 
-#[derive(Clone, Copy)]
-enum LoopShape {
-    Positional,
-    ValueKeyed,
-    Module,
-}
-
-impl LoopShape {
-    fn binding(self) -> &'static str {
-        match self {
-            Self::Positional | Self::ValueKeyed => "rs",
-            Self::Module => "r.rs",
-        }
-    }
-
-    fn child(self, index: usize) -> String {
-        match self {
-            Self::Positional | Self::Module => format!("{}[{index}]", self.binding()),
-            Self::ValueKeyed => format!("rs.{}", ["a", "b"][index]),
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-enum Operation {
-    Move,
-    Import,
-}
-
-impl Operation {
-    fn name(self) -> &'static str {
-        match self {
-            Self::Move => "move",
-            Self::Import => "import",
-        }
-    }
-
-    fn applied_line(self, target: &str) -> String {
-        match self {
-            Self::Move => {
-                format!("-> Moving mock.test.resource.old -> mock.test.resource.{target}")
-            }
-            Self::Import => format!("✓ Imported mock.test.resource.{target}"),
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-enum ApplyMode {
-    Live,
-    SavedPlan,
-}
-
-struct Scenario {
-    _temp: TempDir,
-    project: PathBuf,
-    mock_state: PathBuf,
-    operation_log: PathBuf,
-}
-
-impl Scenario {
-    fn new() -> Self {
-        let temp = tempfile::tempdir().expect("create deferred-child state-op fixture");
-        let project = temp.path().to_path_buf();
-        let scenario = Self {
-            mock_state: project.join("mock-provider-state.json"),
-            operation_log: project.join("mock-provider-operations.log"),
-            project,
-            _temp: temp,
-        };
+#[test]
+fn protected_source_can_move_to_a_bound_deferred_child() {
+    for mode in [ApplyMode::Live, ApplyMode::SavedPlan] {
+        let scenario = Scenario::new();
         scenario.write(
-            "backend.crn",
-            "backend local { path = 'carina.state.json' }\n",
-        );
-        scenario.write("providers.crn", "provider mock {}\n");
-        scenario.write("main.crn", "");
-        assert_success("carina init", &scenario.carina(&["init", "."]));
-        scenario
-    }
-
-    fn write(&self, relative: &str, source: &str) {
-        let path = self.project.join(relative);
-        fs::create_dir_all(path.parent().expect("fixture file parent"))
-            .expect("create fixture directory");
-        fs::write(path, source).expect("write fixture configuration");
-    }
-
-    fn carina(&self, args: &[&str]) -> Output {
-        self.carina_with_strings(args, GENERATED_STRINGS)
-    }
-
-    fn carina_with_strings(&self, args: &[&str], strings: &str) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_carina"))
-            .current_dir(&self.project)
-            .env("NO_COLOR", "1")
-            .env_remove("CLICOLOR_FORCE")
-            .env("CARINA_MOCK_STATE_FILE", &self.mock_state)
-            .env("CARINA_MOCK_OP_LOG", &self.operation_log)
-            .env("CARINA_MOCK_GENERATED_STRINGS", strings)
-            .args(args)
-            .output()
-            .expect("run carina")
-    }
-
-    fn deferred_loop(&self, shape: LoopShape) {
-        self.producer("producer");
-        let main = match shape {
-            LoopShape::Positional => {
-                "let rs = for (_, x) in producer.generated_strings { mock.test.resource { name = x } }\n"
-            }
-            LoopShape::ValueKeyed => {
-                "let rs = for x in producer.generated_strings { mock.test.resource { name = x } }\n"
-            }
-            LoopShape::Module => {
-                self.write("mod/arguments.crn", "arguments { items: list(String) }\n");
-                self.write(
-                    "mod/main.crn",
-                    "let rs = for (_, x) in items { mock.test.resource { name = x } }\n",
-                );
-                "let m = use { source = './mod' }\nlet r = m { items = producer.generated_strings }\n"
-            }
-        };
-        self.write("main.crn", main);
-    }
-
-    fn producer(&self, name: &str) {
-        self.write(
-            "producer.crn",
-            &format!("let producer = mock.test.deferred_source {{ name = '{name}' }}\n"),
-        );
-    }
-
-    fn prepare_object(&self, operation: Operation) -> String {
-        match operation {
-            Operation::Move => {
-                self.write("main.crn", "let old = mock.test.resource { name = 'a' }\n");
-                assert_success(
-                    "create moved-from object",
-                    &self.carina(&["apply", ".", "--auto-approve"]),
-                );
-                identifier(row(&self.state(), "old")).to_owned()
-            }
-            Operation::Import => self.prepare_external_object("a"),
-        }
-    }
-
-    fn prepare_external_object(&self, name: &str) -> String {
-        // Create a real external object with the same mock store, then
-        // discard its managing state without deleting the object.
-        let mut seed = Self::new();
-        seed.mock_state = self.mock_state.clone();
-        seed.write(
             "main.crn",
-            &format!("let external = mock.test.resource {{ name = '{name}' }}\n"),
+            "let old = mock.test.resource { name = 'a' directives { prevent_destroy = true } }\n",
         );
         assert_success(
-            "create external object to import",
-            &seed.carina(&["apply", ".", "--auto-approve"]),
+            "seed protected source",
+            &scenario.carina(&["apply", ".", "--auto-approve"]),
         );
-        let identifier = identifier(row(&seed.state(), "external")).to_owned();
-        fs::remove_file(seed.project.join("carina.state.json"))
-            .expect("discard external object's managing state");
-        identifier
-    }
-
-    fn state_op(&self, operation: Operation, target: &str, identifier: &str) {
-        match operation {
-            Operation::Move => self.write(
-                "moved.crn",
-                &format!(
-                    "moved {{ from = mock.test.resource 'old' to = mock.test.resource '{target}' }}\n"
-                ),
-            ),
-            Operation::Import => self.write(
-                "import.crn",
-                &format!(
-                    "import {{ to = mock.test.resource '{target}' id = '{identifier}' }}\n"
-                ),
-            ),
-        }
-    }
-
-    fn plan(&self, mode: ApplyMode, strings: &str) -> Output {
-        let args: &[&str] = match mode {
-            ApplyMode::Live => &["plan", "."],
-            ApplyMode::SavedPlan => &["plan", ".", "--out", "p.json"],
-        };
-        self.carina_with_strings(args, strings)
-    }
-
-    fn apply(&self, mode: ApplyMode, strings: &str) -> Output {
-        let path = match mode {
-            ApplyMode::Live => ".",
-            ApplyMode::SavedPlan => "p.json",
-        };
-        self.carina_with_strings(&["apply", path, "--auto-approve"], strings)
-    }
-
-    fn state(&self) -> Value {
-        read_json(&self.project.join("carina.state.json"))
-    }
-
-    fn objects(&self) -> serde_json::Map<String, Value> {
-        read_json(&self.mock_state)["states"]
-            .as_object()
-            .expect("mock provider states object")
-            .clone()
-    }
-
-    fn clear_operations(&self) {
-        fs::write(&self.operation_log, "").expect("clear mock operation log");
-    }
-
-    fn operations(&self) -> Vec<String> {
-        fs::read_to_string(&self.operation_log)
-            .expect("read mock operation log")
-            .lines()
-            .map(str::to_owned)
-            .collect()
+        let original = identifier(row(&scenario.state(), "old")).to_owned();
+        scenario.deferred_loop(LoopShape::Positional);
+        scenario.state_op(Operation::Move, "rs[0]", &original);
+        let plan = assert_success(
+            "plan protected deferred move",
+            &scenario.plan(mode, GENERATED_STRINGS),
+        );
+        assert!(plan.contains("1 to move"), "{plan}");
+        assert!(plan.contains("0 to destroy"), "{plan}");
+        scenario.clear_operations();
+        assert_success(
+            "apply protected deferred move",
+            &scenario.apply(mode, GENERATED_STRINGS),
+        );
+        let state = scenario.state();
+        assert!(find_row(&state, "old").is_none(), "{state:#}");
+        assert_eq!(identifier(row(&state, "rs[0]")), original);
+        assert!(scenario.objects().contains_key(&original));
+        assert!(
+            scenario
+                .operations()
+                .iter()
+                .all(|line| !line.starts_with("delete "))
+        );
     }
 }
 
-fn read_json(path: &Path) -> Value {
-    serde_json::from_slice(
-        &fs::read(path).unwrap_or_else(|error| panic!("read {}: {error}", path.display())),
-    )
-    .unwrap_or_else(|error| panic!("parse {}: {error}", path.display()))
-}
-
-fn output_text(output: &Output) -> String {
-    format!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr),
-    )
-}
-
-fn assert_success(label: &str, output: &Output) -> String {
-    let text = output_text(output);
-    assert!(output.status.success(), "{label} failed:\n{text}");
-    text
-}
-
-fn rows(state: &Value) -> &[Value] {
-    state["resources"].as_array().expect("state resources")
-}
-
-fn find_row<'a>(state: &'a Value, address: &str) -> Option<&'a Value> {
-    rows(state).iter().find(|row| row["identity"] == address)
-}
-
-fn row<'a>(state: &'a Value, address: &str) -> &'a Value {
-    find_row(state, address).unwrap_or_else(|| panic!("missing state row {address}: {state:#}"))
-}
-
-fn identifier(row: &Value) -> &str {
-    row["current"]["identifier"]
-        .as_str()
-        .expect("state row provider identifier")
-}
-
-fn assert_line_ends_with(text: &str, expected: &str) {
-    assert!(
-        text.lines().any(|line| line.trim_end().ends_with(expected)),
-        "missing line ending in {expected:?}:\n{text}",
-    );
-}
+const REMOVED_COLLISION: &str = "removed block from mock.test.resource rs[0] collides with desired resource mock.test.resource rs[0]: applying this plan would both upsert and clean up the same resource id";
 
 fn assert_pending(text: &str, shape: LoopShape) {
     assert_line_ends_with(
@@ -610,6 +381,12 @@ fn assert_moved_source_collision(original_shape: LoopShape, target: &str, apply:
     let objects_before = fs::read(&scenario.mock_state).expect("objects before collision");
     scenario.deferred_loop(LoopShape::Positional);
     scenario.producer("producer2");
+    if target == "keep" {
+        scenario.write(
+            "keep.crn",
+            "let keep = mock.test.resource { name = 'keep' }\n",
+        );
+    }
     let pending = assert_success(
         "plan producer replacement",
         &scenario.carina(&["plan", "."]),
@@ -824,50 +601,38 @@ fn saved_plan_import_takes_over_module_deferred_child() {
 }
 
 #[test]
-fn conflicting_move_and_import_keep_move_and_report_unapplied_import() {
+fn conflicting_move_and_import_are_rejected_before_deferred_child_takeover() {
     let scenario = Scenario::new();
     let moved_identifier = scenario.prepare_object(Operation::Move);
     let imported_identifier = scenario.prepare_object(Operation::Import);
     scenario.deferred_loop(LoopShape::Positional);
     scenario.state_op(Operation::Move, "rs[0]", &moved_identifier);
     scenario.state_op(Operation::Import, "rs[0]", &imported_identifier);
-    let plan = assert_success(
-        "plan conflicting child takeovers",
-        &scenario.plan(ApplyMode::Live, GENERATED_STRINGS),
-    );
-    assert_pending(&plan, LoopShape::Positional);
+    let state_before = fs::read(scenario.project.join("carina.state.json")).unwrap();
+    let objects_before = scenario.objects();
     scenario.clear_operations();
-
-    let apply = scenario.apply(ApplyMode::Live, GENERATED_STRINGS);
-    let text = output_text(&apply);
-    assert!(!apply.status.success(), "{text}");
-    let state = scenario.state();
-    assert_eq!(rows(&state).len(), 3, "{state:#}\n{text}");
-    assert_eq!(identifier(row(&state, "rs[0]")), moved_identifier);
-    assert_eq!(row(&state, "rs[1]")["current"]["attributes"]["name"], "b");
-    assert!(find_row(&state, "old").is_none(), "{state:#}");
-    let objects = scenario.objects();
-    assert_eq!(objects.len(), 4, "{objects:#?}");
-    assert_eq!(objects[&imported_identifier]["name"], "a");
-    let mut owned = rows(&state).iter().map(identifier).collect::<BTreeSet<_>>();
-    owned.insert(&imported_identifier);
-    assert_eq!(owned, objects.keys().map(String::as_str).collect());
-    let operations = scenario.operations();
-    assert!(
-        !operations.contains(&"create test.resource.rs[0]".into()),
-        "{operations:?}"
-    );
-    assert!(
-        !operations.contains(&"read test.resource.rs[0]".into()),
-        "{operations:?}"
-    );
-    assert_line_ends_with(&text, &Operation::Move.applied_line("rs[0]"));
-    assert!(
-        text.contains("child mock.test.resource.rs[0] already has a move")
-            && text.contains("import was not applied")
-            && !text.contains("did not produce child"),
-        "the produced child has conflicting takeovers:\n{text}",
-    );
+    for args in [
+        ["validate", "."].as_slice(),
+        ["plan", "."].as_slice(),
+        ["apply", ".", "--auto-approve"].as_slice(),
+    ] {
+        let output = scenario.carina(args);
+        let text = output_text(&output);
+        assert_eq!(output.status.code(), Some(1), "{text}");
+        assert!(
+            text.contains("Duplicate")
+                && text.contains("rs[0]")
+                && text.contains("delete one of the blocks"),
+            "{text}"
+        );
+        assert_eq!(
+            fs::read(scenario.project.join("carina.state.json")).unwrap(),
+            state_before
+        );
+        assert_eq!(scenario.objects(), objects_before);
+        assert_eq!(identifier(row(&scenario.state(), "old")), moved_identifier);
+        assert!(scenario.operations().is_empty());
+    }
 }
 
 #[test]
@@ -1067,4 +832,147 @@ fn value_keyed_deferred_children_are_noop_on_second_plan() {
 #[test]
 fn module_deferred_children_are_noop_on_second_plan() {
     assert_deferred_replan(LoopShape::Module);
+}
+
+const UNUSABLE_MOVE_SOURCES: [(&str, &str); 3] = [
+    (
+        "create_in_flight",
+        "saved state contains a create still in progress",
+    ),
+    ("create_outcome_unknown", "its outcome is unknown"),
+    (
+        "missing_identifier",
+        "saved state has no provider identifier",
+    ),
+];
+
+fn move_with_unusable_source(kind: &str, known_list: bool) -> Scenario {
+    let scenario = Scenario::new();
+    let original_identifier = scenario.prepare_object(Operation::Move);
+    let mut state = scenario.state();
+    assert_eq!(rows(&state).len(), 1);
+    assert_eq!(state["resources"][0]["identity"], "old");
+    let current = &mut state["resources"][0]["current"];
+    match kind {
+        "create_in_flight" => {
+            *current = serde_json::json!({
+                "kind": "create_in_flight",
+                "started_at": "2026-10-23T08:00:00Z",
+                "envelope": {
+                    "token": "pending",
+                    "identifier": "issued-id",
+                    "write_only": {},
+                    "secrets": {},
+                    "issued_names": {}
+                }
+            });
+        }
+        "create_outcome_unknown" => {
+            *current = serde_json::json!({
+                "kind": "create_outcome_unknown",
+                "started_at": "2026-10-23T08:00:00Z",
+                "issued_names": {}
+            });
+        }
+        "missing_identifier" => {
+            current["kind"] = "missing_identifier".into();
+            assert!(
+                current
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("identifier")
+                    .is_some()
+            );
+        }
+        _ => panic!("unsupported source row kind: {kind}"),
+    }
+    fs::write(
+        scenario.project.join("carina.state.json"),
+        serde_json::to_vec_pretty(&state).unwrap(),
+    )
+    .unwrap();
+    scenario.deferred_loop(LoopShape::Positional);
+    if known_list {
+        scenario.write(
+            "main.crn",
+            "let rs = for (_, x) in ['a', 'b'] { mock.test.resource { name = x } }\n",
+        );
+    }
+    scenario.state_op(Operation::Move, "rs[0]", &original_identifier);
+    scenario.clear_operations();
+    scenario
+}
+
+fn assert_unusable_move_source_fails(scenario: &Scenario, expected: &str) {
+    let state_path = scenario.project.join("carina.state.json");
+    let state_before = fs::read(&state_path).unwrap();
+    let before: Value = serde_json::from_slice(&state_before).unwrap();
+    let objects_before = scenario.objects();
+    for args in [
+        ["plan", "."].as_slice(),
+        ["apply", ".", "--auto-approve"].as_slice(),
+    ] {
+        let output = scenario.carina(args);
+        let text = output_text(&output);
+        assert_eq!(output.status.code(), Some(1), "{args:?}: {text}");
+        assert!(
+            text.lines()
+                .any(|line| line.contains(expected) && line.contains("rs[0]")),
+            "{args:?}: expected {expected:?} naming rs[0]:\n{text}"
+        );
+        let state_after = fs::read(&state_path).unwrap();
+        if state_after != state_before {
+            let after: Value = serde_json::from_slice(&state_after).unwrap();
+            assert_eq!(
+                rows(&after),
+                rows(&before),
+                "{args:?}: resource rows changed after failure:\n{text}"
+            );
+        }
+        assert_eq!(scenario.objects(), objects_before, "{args:?}: {text}");
+        let operations = scenario.operations();
+        assert!(
+            operations.iter().all(|line| !line.starts_with("create ")),
+            "{args:?}: no objects may be created: {operations:?}\n{text}"
+        );
+    }
+}
+
+#[test]
+fn moved_to_deferred_child_rejects_unusable_source_rows_before_creating_objects() {
+    for (kind, expected) in UNUSABLE_MOVE_SOURCES {
+        assert_unusable_move_source_fails(&move_with_unusable_source(kind, false), expected);
+    }
+}
+
+#[test]
+fn moved_to_known_loop_child_rejects_unusable_sources_and_resumes_in_flight() {
+    for (kind, expected) in UNUSABLE_MOVE_SOURCES {
+        let scenario = move_with_unusable_source(kind, true);
+        if kind != "create_in_flight" {
+            assert_unusable_move_source_fails(&scenario, expected);
+            continue;
+        }
+        assert_success(
+            "plan known child move with in-flight source",
+            &scenario.carina(&["plan", "."]),
+        );
+        assert_success(
+            "resume in-flight source at known child",
+            &scenario.carina(&["apply", ".", "--auto-approve"]),
+        );
+        let state = scenario.state();
+        assert!(find_row(&state, "old").is_none(), "{state:#}");
+        let resumed = row(&state, "rs[0]");
+        assert_eq!(resumed["current"]["kind"], "applied", "{state:#}");
+        assert_eq!(identifier(resumed), "issued-id", "{state:#}");
+        assert!(scenario.objects().contains_key("issued-id"));
+        let operations = scenario.operations();
+        assert!(
+            operations
+                .iter()
+                .all(|line| line != "create test.resource.rs[0]"),
+            "the in-flight source must resume: {operations:?}"
+        );
+    }
 }
