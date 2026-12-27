@@ -2181,10 +2181,76 @@ fn apply_planned_depose(state: &mut StateFile, planned: PlannedDepose) -> Result
     Ok(())
 }
 
+mod destroy_completion {
+    use super::DestroyedInstance;
+    use carina_core::effect::Effect;
+    use carina_core::planning_state::DestroyPlan;
+    use carina_core::shutdown::{ShutdownPhase, ShutdownToken};
+    use std::collections::HashSet;
+
+    pub(crate) struct PlannedDeletes {
+        instances: HashSet<DestroyedInstance>,
+    }
+
+    impl PlannedDeletes {
+        pub(crate) fn of<S>(plan: &DestroyPlan<S>) -> Self {
+            Self {
+                instances: plan
+                    .plan()
+                    .effects()
+                    .iter()
+                    .map(|effect| match effect {
+                        Effect::Delete { id, generation, .. } => DestroyedInstance {
+                            id: id.clone(),
+                            generation: generation.clone(),
+                        },
+                        _ => unreachable!("destroy plan only contains delete effects"),
+                    })
+                    .collect(),
+            }
+        }
+
+        #[cfg(test)]
+        pub(crate) fn for_test(instances: impl IntoIterator<Item = DestroyedInstance>) -> Self {
+            Self {
+                instances: instances.into_iter().collect(),
+            }
+        }
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) struct DestroyCompletion {
+        complete: bool,
+    }
+
+    impl DestroyCompletion {
+        pub(crate) fn judge(
+            planned: PlannedDeletes,
+            destroyed: &[DestroyedInstance],
+            shutdown: &ShutdownToken,
+        ) -> Self {
+            let destroyed: HashSet<_> = destroyed.iter().collect();
+            Self {
+                complete: shutdown.phase() == ShutdownPhase::Running
+                    && planned
+                        .instances
+                        .iter()
+                        .all(|instance| destroyed.contains(instance)),
+            }
+        }
+
+        pub(super) fn is_complete(self) -> bool {
+            self.complete
+        }
+    }
+}
+
+pub(crate) use destroy_completion::{DestroyCompletion, PlannedDeletes};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DestroyStateWrite {
     Checkpoint,
-    Final,
+    Final(DestroyCompletion),
 }
 
 /// Apply destroy results to the state file.
@@ -2212,12 +2278,17 @@ pub(crate) fn apply_destroy_to_state(
             }
         }
     }
-    if write == DestroyStateWrite::Final {
-        state.exports.clear();
+    match write {
+        DestroyStateWrite::Checkpoint => {}
+        DestroyStateWrite::Final(completion) => {
+            if completion.is_complete() {
+                state.exports.clear();
+            }
+        }
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct DestroyedInstance {
     pub id: ResolvedResourceId,
     pub generation: EffectGeneration,

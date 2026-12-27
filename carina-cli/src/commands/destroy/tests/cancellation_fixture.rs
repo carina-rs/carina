@@ -278,6 +278,10 @@ impl DestroyCancellationFixture {
         self.base.shutdown_token()
     }
 
+    pub(super) fn fresh_cancel_token(&self) -> ShutdownToken {
+        carina_core::shutdown::testing::shutdown_channel().1
+    }
+
     pub(super) async fn read_state(&self) -> StateFile {
         self.base.read_state().await
     }
