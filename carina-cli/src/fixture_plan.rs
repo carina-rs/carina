@@ -912,14 +912,10 @@ where
             let moved_hints =
                 detect_moved_block_hints(&plan, &managed_current, &schemas, &provider_router)
                     .expect("fixture moved-hint comparisons must resolve");
-            let resources_for_exports = resolved_resources
-                .iter()
-                .map(|resource| resource.as_inner().clone())
-                .collect::<Vec<_>>();
             let resolved_export_params = crate::commands::plan::check_exports_pre_apply(
                 crate::commands::plan::CheckExportsPreApplyInput {
                     export_params: &export_params,
-                    resources: &resources_for_exports,
+                    resources: &resolved_resources,
                     compositions: &compositions,
                     managed_current: &managed_current,
                     data_source_values: &data_source_values,

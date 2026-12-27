@@ -1,0 +1,9 @@
+exports {
+  direct: String = r.identifier
+  list: list(String) = ['fixed', r.identifier]
+  map: map(String) = { fixed = 'f', id = r.identifier }
+  interpolation: String = "id/${r.identifier}"
+  dependent: String = d.comment
+  constant: String = 'const'
+  authored: String = r.name
+}

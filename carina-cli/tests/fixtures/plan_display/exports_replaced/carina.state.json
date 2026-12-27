@@ -1,0 +1,101 @@
+{
+  "version": 23,
+  "exports_version": 1,
+  "serial": 1,
+  "lineage": "test-exports-replaced",
+  "carina_version": "0.24.0",
+  "resources": [
+    {
+      "resource_type": "test.resource",
+      "identity": "r",
+      "provider": "mock",
+      "current": {
+        "kind": "applied",
+        "identifier": "alpha-id",
+        "attributes": {
+          "identifier": "alpha-id",
+          "name": "alpha"
+        },
+        "nested_write_only": {}
+      },
+      "protected": false,
+      "directives": {
+        "force_delete": false,
+        "create_before_destroy": false,
+        "prevent_destroy": {
+          "kind": "unspecified"
+        }
+      },
+      "prefixes": {},
+      "explicit": {
+        "kind": "struct",
+        "children": {
+          "name": {
+            "kind": "leaf"
+          }
+        }
+      },
+      "binding": "r",
+      "dependency_bindings": []
+    },
+    {
+      "resource_type": "test.resource",
+      "identity": "d",
+      "provider": "mock",
+      "current": {
+        "kind": "applied",
+        "identifier": "d-id",
+        "attributes": {
+          "comment": "alpha-id",
+          "identifier": "d-id",
+          "name": "d"
+        },
+        "nested_write_only": {}
+      },
+      "protected": false,
+      "directives": {
+        "force_delete": false,
+        "create_before_destroy": false,
+        "prevent_destroy": {
+          "kind": "unspecified"
+        }
+      },
+      "prefixes": {},
+      "explicit": {
+        "kind": "struct",
+        "children": {
+          "comment": {
+            "kind": "leaf"
+          },
+          "name": {
+            "kind": "leaf"
+          }
+        }
+      },
+      "binding": "d",
+      "dependency_bindings": [
+        {
+          "provider": "mock",
+          "resource_type": "test.resource",
+          "identity": "r",
+          "kind": "Value"
+        }
+      ]
+    }
+  ],
+  "exports": {
+    "authored": "alpha",
+    "constant": "const",
+    "dependent": "alpha-id",
+    "direct": "alpha-id",
+    "interpolation": "id/alpha-id",
+    "list": [
+      "fixed",
+      "alpha-id"
+    ],
+    "map": {
+      "fixed": "f",
+      "id": "alpha-id"
+    }
+  }
+}
