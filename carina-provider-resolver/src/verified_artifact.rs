@@ -1094,7 +1094,7 @@ impl PublishedVersionIntent {
                 format!("set `version` to another, newer release and run `{upgrade}`.")
             }
             Self::Revision => format!(
-                "run `{upgrade}` once the publisher has published a new build, or set `revision` to another branch."
+                "run `{upgrade}` once the publisher has published a new build, or set `revision` to another branch or tag."
             ),
         };
         format!(
@@ -1949,7 +1949,7 @@ mod tests {
                 },
                 "0.0.0-main.1",
                 "run",
-                " once the publisher has published a new build, or set `revision` to another branch.",
+                " once the publisher has published a new build, or set `revision` to another branch or tag.",
             ),
         ] {
             let project = tempfile::tempdir().unwrap();

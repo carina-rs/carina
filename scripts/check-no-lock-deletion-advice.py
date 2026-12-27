@@ -125,6 +125,7 @@ def deletion_advice(sentence, previous_sentence="", rust=False):
             gap = sentence[verb.end():target.start()]
             if target.group("bare_lock") and not (
                 re.fullmatch(r"\s+the\s+", gap, re.IGNORECASE)
+                and not re.match(r"\s+held\s+by\b", sentence[target.end():], re.IGNORECASE)
                 and re.search(r"\bcarina\s+init\b|\{init\}|\bproviders?\b", sentence,
                               re.IGNORECASE)
             ):
@@ -134,15 +135,20 @@ def deletion_advice(sentence, previous_sentence="", rust=False):
                 or re.search(r"\bcarina\s+init\b|\bentr(?:y|ies)\s+from\b", sentence,
                              re.IGNORECASE)
                 or (rust and re.search(r"\{[^{}]*\}", sentence)
+                    and re.search(r"\bproviders?\b|\b(?:re-?)?run(?:ning)?\b", sentence,
+                                  re.IGNORECASE)
                     and not re.search(r"\b(?:cache|cached|resource|state)\s+$",
                                       sentence[:target.start()], re.IGNORECASE))
             ):
                 continue
+            from_lock = (target.group("lock_target")
+                         and re.fullmatch(r"\s+[^,;:]*\bfrom\s+(?:the\s+)?", gap,
+                                          re.IGNORECASE))
+            # A later clause describing reads from the lock is not a deletion object.
+            if from_lock and re.search(r"\b(?:and|so|then|that|to)\b", gap, re.IGNORECASE):
+                continue
             if (target.start() >= verb.end()
-                    and (OBJECT_GAP.fullmatch(gap)
-                         or (target.group("lock_target")
-                             and re.fullmatch(r"\s+[^,;:]*\bfrom\s+(?:the\s+)?", gap,
-                                              re.IGNORECASE)))):
+                    and (OBJECT_GAP.fullmatch(gap) or from_lock)):
                 if not moving or "aside" in verb[0].lower() or re.match(
                     r"\s+aside\b", sentence[target.end():], re.IGNORECASE
                 ):

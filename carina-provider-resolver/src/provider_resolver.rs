@@ -17045,7 +17045,7 @@ hosts = ["api.example.com"]
             .expect_err("changed origin bytes must not be installed");
 
             let suffix = if revision.is_some() {
-                " once the publisher has published a new build, or set `revision` to another branch."
+                " once the publisher has published a new build, or set `revision` to another branch or tag."
             } else {
                 "."
             };
@@ -17106,7 +17106,7 @@ hosts = ["api.example.com"]
         assert_eq!(
             error,
             format!(
-                "provider 'awscc': registry shasum pin mismatch for {source}@{version}: lock has {expected}, registry returned {actual}. A published version must not change. Do not use it; check with the provider's publisher. To move on, run `carina init --upgrade {}` once the publisher has published a new build, or set `revision` to another branch.",
+                "provider 'awscc': registry shasum pin mismatch for {source}@{version}: lock has {expected}, registry returned {actual}. A published version must not change. Do not use it; check with the provider's publisher. To move on, run `carina init --upgrade {}` once the publisher has published a new build, or set `revision` to another branch or tag.",
                 project.path().display(),
             )
         );

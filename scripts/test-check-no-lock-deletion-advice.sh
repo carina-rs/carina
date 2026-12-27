@@ -123,6 +123,12 @@ for prose in \
   'Remove the provider block from the configuration; the lock file keeps its entry.' \
   'Remove the provider block from the configuration, then update the lock file.' \
   'Remove the provider block from the configuration: the lock file keeps its entry.' \
+  'Remove the `version` attribute so that `init` takes the version from the lock file.' \
+  'Delete `.carina/` and run `carina init` to reinstall everything from the lock file.' \
+  'Remove the lock held by another carina process before running `carina init`.' \
+  'Remove `version` then reinstall from carina-providers.lock.' \
+  'Remove `version` and reinstall from carina-providers.lock.' \
+  'Remove `version` to reinstall from carina-providers.lock.' \
   'Rename the provider block; keep the lock file.'; do
   printf '%s\n' "$prose" > "$fixture_dir/guide.md"
   assert_result 0 'OK:'
@@ -163,6 +169,13 @@ for prose in \
   'Remove the cached entry for {name}.' \
   'Remove the resource entry for {name}.' \
   'Remove the state entry for {name}.' \
+  'Failed to remove entry {name}: {error}' \
+  "Failed to remove directory entry '{}': {}" \
+  'Dropping duplicate entry {key}' \
+  'removed {count} entries' \
+  'Remove the `version` attribute so that `init` takes the version from the lock file.' \
+  'Delete `.carina/` and run `carina init` to reinstall everything from the lock file.' \
+  'Remove the lock held by another carina process before running `carina init`.' \
   'Release the lock and run `{init}`.' \
   'Remove the state lock and run `{init}`.'; do
   printf 'fn hint() { let _ = "%s"; }\n' "$prose" > "$fixture_dir/carina-example/src/lib.rs"
