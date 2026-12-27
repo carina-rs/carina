@@ -456,7 +456,7 @@ block whose `to` no resource declares is an error at validate, whatever the
 state holds, so a leftover block stops every environment until it is deleted.
 A child of a bound `for` whose list is unknown stays allowed until apply. An
 address that only an unbound `for` with an unknown list could produce is an
-error at plan. An address inside a module called without `let` that differs from
+error at plan when the block would take effect. An address inside a module called without `let` that differs from
 a declared one only in the instance hash is judged at plan, after
 `reconcile_anonymous_module_instances` has run. `destroy` and `state refresh` do
 not make this check.

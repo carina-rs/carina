@@ -479,6 +479,7 @@ The `to` address must be declared, even after the move has been applied. `carina
 - `to` is the address of an anonymous resource, and an edit to the resource changed that address.
 - `to` is a loop child, and its element is no longer in the list.
 - `to` is declared under an `if` whose condition is now false.
+- `to` is inside a module that another module calls without `let`, and an argument of that inner call changed.
 
 If the move has already been applied in every environment, delete the block. In an environment where it has not been applied, deleting the block leaves the old state row without a declaration, so the next plan destroys that object. To stop managing the object without destroying it, use a [`removed` block](#removing-resources-from-state) for the old address. `carina destroy` and `carina state refresh` do not make this check.
 
