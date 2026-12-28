@@ -10,7 +10,6 @@ use super::{
     ExecutionResult, FailureEventContext, FailureReport, ImportOutcome, ProgressCounter,
     complete_create_for_writeback,
 };
-use crate::effect::Effect;
 use crate::provider::{
     HostCreateFailure, HostCreateOutcome, HostError, HostProvider, Timestamp, UnknownCreateOutcome,
 };
@@ -145,7 +144,10 @@ impl RecordedCreate {
         self,
         provider: &P,
     ) -> Result<CreateWriteback, HostCreateFailure> {
-        let request = AcceptedRequest::from_prepared_create(self.prepared_write());
+        let request = AcceptedRequest::from_prepared_create(
+            self.prepared_write(),
+            super::CreateProvenance::Fresh(Arc::clone(&self.guard.slot.record)),
+        );
         dispatch_recorded_create(provider, self)
             .await
             .map(|outcome| {
@@ -268,7 +270,8 @@ async fn dispatch_recorded_create<P: HostProvider + ?Sized>(
     let dispatched = recorded.into_dispatched();
     let slot = Arc::clone(&dispatched.slot);
     let (permit, attempt) = crate::provider::CreateAttempt::from_dispatched(dispatched);
-    let (request, writeback) = permit.into_write().into_parts();
+    let (request, prepared) = permit.into_write().into_parts();
+    let writeback = super::CreateResultWriteback::fresh(prepared, Arc::clone(&slot.record));
     let id = request.resource().id.clone();
     let request_attributes = writeback.sent_attributes().as_set();
     let outcome = match provider.create(&id, request, attempt).await {
@@ -891,10 +894,10 @@ impl<S> std::fmt::Debug for ExecutionCheckpointSink<S> {
 /// ```
 ///
 /// ```compile_fail,E0382
-/// use carina_core::{effect::Effect, executor::{ExecutionWriteback, ImportOutcome, ExecutionObserver, ProgressCounter}};
-/// fn import_cannot_publish_after_finish(mut owner: ExecutionWriteback, effect: &Effect, outcome: ImportOutcome, observer: &dyn ExecutionObserver, counter: &ProgressCounter) {
+/// use carina_core::{effect::ImportEffect, executor::{ExecutionWriteback, ImportOutcome, ExecutionObserver, ProgressCounter}, resource::ModuleSource};
+/// fn import_cannot_publish_after_finish(mut owner: ExecutionWriteback, import: ImportEffect<'_, ModuleSource>, outcome: ImportOutcome, observer: &dyn ExecutionObserver, counter: &ProgressCounter) {
 ///     let _ = owner.finish();
-///     owner.record_import_outcome(effect, outcome, observer, counter);
+///     owner.record_import_outcome(import, outcome, observer, counter);
 /// }
 /// ```
 pub struct ExecutionWriteback<S = ModuleSource> {
@@ -947,22 +950,24 @@ impl<S> ExecutionWriteback<S> {
 impl<S: Clone> ExecutionWriteback<S> {
     pub fn record_import_outcome(
         &mut self,
-        effect: &Effect<S>,
+        import: crate::effect::ImportEffect<'_, S>,
         outcome: ImportOutcome,
         observer: &dyn ExecutionObserver<S>,
         counter: &ProgressCounter,
     ) {
-        assert!(
-            matches!(effect, Effect::Import { .. }),
-            "only import outcomes can mutate the writeback owner"
-        );
+        let effect = import.effect();
+        let outcome = match outcome {
+            ImportOutcome::Imported(state) if effect.resource_id() != &state.id => {
+                ImportOutcome::Failed(EffectFailureKind::message(format!(
+                    "provider returned import outcome for {} instead of {}",
+                    state.id,
+                    effect.resource_id(),
+                )))
+            }
+            outcome => outcome,
+        };
         match outcome {
             ImportOutcome::Imported(state) => {
-                assert_eq!(
-                    effect.resource_id(),
-                    &state.id,
-                    "import outcome belongs to another resource"
-                );
                 self.result
                     .applied_states
                     .insert(state.id.clone(), super::Applied::Imported(state));

@@ -102,15 +102,210 @@ pub struct LocatedResourceStateEncodingError {
 
 impl std::fmt::Display for LocatedResourceStateEncodingError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "Failed to encode state for resource {}: {}",
-            self.resource, self.source
-        )
+        write!(f, "Failed to encode state for resource {}", self.resource)
     }
 }
 
-impl std::error::Error for LocatedResourceStateEncodingError {}
+impl std::error::Error for LocatedResourceStateEncodingError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum WritebackConflict {
+    #[error(
+        "writeback planned two upserts for the same resource id: {id} (apply pipeline produced overlapping post-apply states)"
+    )]
+    DuplicateUpsert { id: ResourceId },
+    #[error(
+        "writeback planned both an upsert and a cleanup for the same resource id: {id} (likely a moved-block `from` colliding with a desired-side resource)"
+    )]
+    UpsertCleanupOverlap { id: ResourceId },
+}
+
+#[derive(Debug)]
+pub struct StateRowFailure {
+    id: ResourceId,
+    fallback: StateRowFallback,
+    cause: AppError,
+}
+
+/// The result selected by writeback recovery, after successful deletes and moves
+/// have been reconciled. Presentation never infers recovery from an identifier.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum StateRowFallback {
+    PriorRow {
+        source: Option<Box<ResourceId>>,
+        current: RetainedCurrentInstance,
+    },
+    PriorRowKeptAfterDelete,
+    CreateOutcomeUnknown {
+        address: Box<ResourceId>,
+        identifier: Option<String>,
+    },
+    KeyReleaseNotRecorded {
+        deposed_attributes_missing: bool,
+    },
+    DeposedWithoutAttributes {
+        identifier: String,
+    },
+    NoRow,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RetainedCurrentInstance {
+    Applied,
+    MissingIdentifier,
+    CreateInFlight,
+    CreateOutcomeUnknown,
+    None,
+}
+
+impl StateRowFallback {
+    fn fmt_with_project_dir(
+        &self,
+        f: &mut std::fmt::Formatter<'_>,
+        project_dir: &Path,
+    ) -> std::fmt::Result {
+        match self {
+            Self::PriorRowKeptAfterDelete => f.write_str("the state holds the prior row's values, although its prior current instance was deleted"),
+            Self::CreateOutcomeUnknown { address, identifier } => {
+                write!(f, "the state records this create as outcome unknown at {address}")?;
+                if let Some(identifier) = identifier {
+                    write!(f, " (created identifier: {identifier}; use this identifier for import)")?;
+                }
+                Ok(())
+            }
+            Self::KeyReleaseNotRecorded { deposed_attributes_missing } => f.write_str(if *deposed_attributes_missing {
+                "the state holds the updated values; the key release and old generation attributes were not recorded"
+            } else {
+                "the state holds the updated values; only the key release was not recorded"
+            }),
+            Self::DeposedWithoutAttributes { identifier } => write!(f, "the old generation's identifier {identifier} is recorded for deletion but its attributes are not"),
+            Self::NoRow => f.write_str("the state holds no row at this address"),
+            Self::PriorRow { source: Some(source), current } => {
+                write!(f, "the state keeps the move source {source}")?;
+                f.write_str(match current {
+                    RetainedCurrentInstance::Applied => " with its prior current values",
+                    RetainedCurrentInstance::MissingIdentifier => " with its prior attributes but without a current identifier",
+                    RetainedCurrentInstance::CreateInFlight => " with its prior in-flight create record",
+                    RetainedCurrentInstance::CreateOutcomeUnknown => " with its prior outcome-unknown create record",
+                    RetainedCurrentInstance::None => " with metadata and surviving deposed generations, without a current instance",
+                })
+            }
+            Self::PriorRow { source: None, current } => match current {
+                RetainedCurrentInstance::Applied => write!(
+                    f,
+                    "the state still holds this row as it was before this apply; run `{}` to read it again",
+                    ProjectCommand::new("state refresh", project_dir),
+                ),
+                RetainedCurrentInstance::MissingIdentifier => f.write_str("the state holds the prior row's attributes without a current identifier"),
+                RetainedCurrentInstance::CreateInFlight => f.write_str("the state holds the prior in-flight create record"),
+                RetainedCurrentInstance::CreateOutcomeUnknown => f.write_str("the state holds the prior outcome-unknown create record"),
+                RetainedCurrentInstance::None => f.write_str("the state holds the prior row's metadata and surviving deposed generations, without a current instance"),
+            },
+        }
+    }
+}
+
+impl StateRowFailure {
+    pub(crate) fn new(id: ResourceId, fallback: StateRowFallback, cause: AppError) -> Self {
+        Self {
+            id,
+            fallback,
+            cause,
+        }
+    }
+
+    pub(crate) fn id(&self) -> &ResourceId {
+        &self.id
+    }
+
+    pub fn cause(&self) -> &AppError {
+        &self.cause
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fallback(&self) -> &StateRowFallback {
+        &self.fallback
+    }
+
+    #[cfg(test)]
+    pub(crate) fn into_cause(self) -> AppError {
+        self.cause
+    }
+}
+
+#[derive(Debug)]
+pub struct StateRecordingFailures {
+    rows: Vec<StateRowFailure>,
+    other: Vec<AppError>,
+    project_dir: PathBuf,
+}
+
+impl StateRecordingFailures {
+    pub(crate) fn finish(
+        rows: Vec<StateRowFailure>,
+        mut other: Vec<AppError>,
+        project_dir: &Path,
+    ) -> Result<(), AppError> {
+        if rows.is_empty() && other.len() <= 1 {
+            return match other.pop() {
+                Some(error) => Err(error.with_project_dir(project_dir)),
+                None => Ok(()),
+            };
+        }
+        Err(AppError::StateRecording(Box::new(Self {
+            rows,
+            other,
+            project_dir: project_dir.to_path_buf(),
+        }))
+        .with_project_dir(project_dir))
+    }
+
+    pub fn rows(&self) -> &[StateRowFailure] {
+        &self.rows
+    }
+
+    pub fn other_errors(&self) -> &[AppError] {
+        &self.other
+    }
+
+    fn causes(&self) -> impl Iterator<Item = &AppError> {
+        self.rows
+            .iter()
+            .map(StateRowFailure::cause)
+            .chain(&self.other)
+    }
+}
+
+impl std::fmt::Display for StateRecordingFailures {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for (index, row) in self.rows.iter().enumerate() {
+            if index > 0 {
+                writeln!(f)?;
+            }
+            write!(
+                f,
+                "provider operation finished but row {} could not be recorded",
+                row.id
+            )?;
+            f.write_str("; ")?;
+            row.fallback.fmt_with_project_dir(f, &self.project_dir)?;
+            write!(f, ": {}", format_error_with_source_chain(&row.cause))?;
+        }
+        for (index, error) in self.other.iter().enumerate() {
+            if !self.rows.is_empty() || index > 0 {
+                writeln!(f)?;
+            }
+            write!(f, "{}", format_error_with_source_chain(error))?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for StateRecordingFailures {}
 
 impl LocatedResourceStateEncodingError {
     /// Resource row whose value could not be encoded.
@@ -1157,7 +1352,21 @@ pub enum AppError {
     PrefixReconciliation(#[from] carina_state::PrefixReconciliationError),
 
     #[error(transparent)]
-    DuplicateCreateResource(#[from] carina_state::DuplicateCreateResource),
+    WritebackConflict(#[from] WritebackConflict),
+
+    #[error(
+        "move destination {to} could not be recorded because source {from} could not be recorded"
+    )]
+    MoveWritebackBlocked {
+        from: Box<ResourceId>,
+        to: Box<ResourceId>,
+    },
+
+    #[error(transparent)]
+    StateRecording(Box<StateRecordingFailures>),
+
+    #[error("incremental state saver task failed")] // error-chain: caller-renders-sources
+    StateSaverTask(#[source] tokio::task::JoinError),
 
     /// A recorded state-only directive target no longer exists in the
     /// resolved desired-resource set supplied to writeback.
@@ -1545,6 +1754,52 @@ impl carina_core::validation::ValidationClientError for AppError {
 }
 
 impl AppError {
+    pub(crate) fn state_save_failure_kind(&self) -> Option<carina_state::SaveFailureKind> {
+        use carina_state::SaveFailureKind;
+        match self {
+            Self::Backend(error) | Self::StateLockLost { error } => Some(error.save_failure_kind()),
+            Self::ProjectBackend(error) => Some(error.backend_error().save_failure_kind()),
+            Self::StateRecording(failures) => failures
+                .causes()
+                .filter_map(Self::state_save_failure_kind)
+                .reduce(|left, right| match (left, right) {
+                    (SaveFailureKind::Unconfirmed, _) | (_, SaveFailureKind::Unconfirmed) => {
+                        SaveFailureKind::Unconfirmed
+                    }
+                    (SaveFailureKind::Failed, SaveFailureKind::Failed) => SaveFailureKind::Failed,
+                }),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn state_lock_was_lost(&self) -> bool {
+        match self {
+            Self::StateLockLost { .. } | Self::Backend(BackendError::LockNotHeld(_)) => {
+                return true;
+            }
+            Self::ProjectBackend(error)
+                if matches!(error.backend_error(), BackendError::LockNotHeld(_)) =>
+            {
+                return true;
+            }
+            Self::StateRecording(failures) => {
+                return failures.causes().any(Self::state_lock_was_lost);
+            }
+            _ => {}
+        }
+        let mut source: Option<&(dyn std::error::Error + 'static)> = Some(self);
+        while let Some(error) = source {
+            if matches!(
+                error.downcast_ref::<BackendError>(),
+                Some(BackendError::LockNotHeld(_))
+            ) {
+                return true;
+            }
+            source = error.source();
+        }
+        false
+    }
+
     pub(crate) fn invalid_saved_plan_provider_evidence(
         path: carina_core::paths::DisplayPath,
         replan_command: Option<String>,
@@ -1596,9 +1851,26 @@ impl AppError {
         }))
     }
 
-    /// Enrich legacy-state recovery guidance with the command's project path.
+    /// Enrich recovery guidance with the command's project path.
     pub fn with_project_dir(self, project_dir: &Path) -> Self {
         match self {
+            Self::StateRecording(failures) => {
+                let StateRecordingFailures { rows, other, .. } = *failures;
+                Self::StateRecording(Box::new(StateRecordingFailures {
+                    rows: rows
+                        .into_iter()
+                        .map(|row| StateRowFailure {
+                            cause: row.cause.with_project_dir(project_dir),
+                            ..row
+                        })
+                        .collect(),
+                    other: other
+                        .into_iter()
+                        .map(|error| error.with_project_dir(project_dir))
+                        .collect(),
+                    project_dir: project_dir.to_path_buf(),
+                }))
+            }
             Self::Backend(source) if source.invalid_resource_identity().is_some() => {
                 match carina_core::paths::DisplayPath::new(project_dir) {
                     Ok(project_dir) => Self::ProjectBackend(Box::new(ProjectBackendError::new(
@@ -1811,7 +2083,10 @@ fn parse_failures_for_display(error: &AppError) -> Option<Vec<&carina_core::pars
         | AppError::StateForget(_)
         | AppError::LockedStateReload(_)
         | AppError::ResourceStateEncoding(_)
-        | AppError::DuplicateCreateResource(_)
+        | AppError::WritebackConflict(_)
+        | AppError::MoveWritebackBlocked { .. }
+        | AppError::StateRecording(_)
+        | AppError::StateSaverTask(_)
         | AppError::PrefixReconciliation(_)
         | AppError::PersistedDirectiveTargetMissingFromDesired { .. }
         | AppError::PersistedDirectiveTargetMissingFromLockedState { .. }
@@ -1974,6 +2249,237 @@ impl From<carina_core::upstream_exports::UpstreamSourceLoadError> for AppError {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn row_failure_describes_the_recorded_fallback() {
+        let id = ResourceId::with_provider_identity("mock", "test.resource", "target", None);
+        let project_dir = Path::new(".");
+        let refresh_command = ProjectCommand::new("state refresh", project_dir).to_string();
+        let refresh_advice = format!(
+            "the state still holds this row as it was before this apply; run `{refresh_command}` to read it again"
+        );
+        for (fallback, expected, refresh) in [
+            (
+                StateRowFallback::PriorRow {
+                    source: None,
+                    current: RetainedCurrentInstance::Applied,
+                },
+                refresh_advice.as_str(),
+                true,
+            ),
+            (
+                StateRowFallback::CreateOutcomeUnknown {
+                    address: Box::new(id.clone()),
+                    identifier: Some("created-id".into()),
+                },
+                "created identifier: created-id; use this identifier for import",
+                false,
+            ),
+            (
+                StateRowFallback::CreateOutcomeUnknown {
+                    address: Box::new(id.clone()),
+                    identifier: None,
+                },
+                "the state records this create as outcome unknown at mock.test.resource.target",
+                false,
+            ),
+            (
+                StateRowFallback::KeyReleaseNotRecorded {
+                    deposed_attributes_missing: false,
+                },
+                "the state holds the updated values; only the key release was not recorded",
+                false,
+            ),
+            (
+                StateRowFallback::DeposedWithoutAttributes {
+                    identifier: "old-id".into(),
+                },
+                "the old generation's identifier old-id is recorded for deletion but its attributes are not",
+                false,
+            ),
+            (
+                StateRowFallback::NoRow,
+                "the state holds no row at this address",
+                false,
+            ),
+            (
+                StateRowFallback::PriorRow {
+                    source: Some(Box::new(id.clone())),
+                    current: RetainedCurrentInstance::Applied,
+                },
+                "the state keeps the move source mock.test.resource.target with its prior current values",
+                false,
+            ),
+            (
+                StateRowFallback::PriorRow {
+                    source: None,
+                    current: RetainedCurrentInstance::None,
+                },
+                "the state holds the prior row's metadata and surviving deposed generations, without a current instance",
+                false,
+            ),
+            (
+                StateRowFallback::PriorRowKeptAfterDelete,
+                "the state holds the prior row's values, although its prior current instance was deleted",
+                false,
+            ),
+        ] {
+            let error = StateRecordingFailures::finish(
+                vec![StateRowFailure::new(
+                    id.clone(),
+                    fallback,
+                    AppError::Validation("row cause".into()),
+                )],
+                vec![],
+                project_dir,
+            )
+            .unwrap_err();
+            let message = error.to_string();
+            assert!(message.contains(expected), "{message}");
+            assert_eq!(message.contains(&refresh_command), refresh, "{message}");
+            assert!(message.contains("row cause"), "{message}");
+        }
+    }
+
+    #[test]
+    fn row_failure_refresh_hint_keeps_project_directory_with_spaces() {
+        let error = StateRecordingFailures::finish(
+            vec![StateRowFailure::new(
+                ResourceId::with_provider_identity("mock", "test.resource", "target", None),
+                StateRowFallback::PriorRow {
+                    source: None,
+                    current: RetainedCurrentInstance::Applied,
+                },
+                AppError::Validation("row cause".into()),
+            )],
+            vec![],
+            Path::new("."),
+        )
+        .unwrap_err()
+        .with_project_dir(Path::new("infra/team project"));
+        let message = error.to_string();
+        assert!(
+            message.contains("run `carina state refresh 'infra/team project'` to read it again"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn recording_failures_preserve_backend_save_and_lock_classification() {
+        for (backend, expected_kind, lost_lock) in [
+            (
+                BackendError::Io("save failed".into()),
+                carina_state::SaveFailureKind::Failed,
+                false,
+            ),
+            (
+                BackendError::LockNotHeld("lost lock".into()),
+                carina_state::SaveFailureKind::Failed,
+                true,
+            ),
+            (
+                BackendError::UnconfirmedStateSave {
+                    error: Box::new(BackendError::Io("unconfirmed save".into())),
+                },
+                carina_state::SaveFailureKind::Unconfirmed,
+                false,
+            ),
+        ] {
+            let error = AppError::Backend(backend);
+            assert_eq!(error.state_save_failure_kind(), Some(expected_kind));
+            assert_eq!(error.state_lock_was_lost(), lost_lock);
+            let unchanged = StateRecordingFailures::finish(Vec::new(), vec![error], Path::new("."))
+                .unwrap_err();
+            assert!(matches!(unchanged, AppError::Backend(_)));
+            let aggregate = StateRecordingFailures::finish(
+                vec![StateRowFailure::new(
+                    ResourceId::with_provider_identity("mock", "test.resource", "target", None),
+                    StateRowFallback::NoRow,
+                    AppError::Validation("row failed".into()),
+                )],
+                vec![unchanged],
+                Path::new("."),
+            )
+            .unwrap_err();
+            assert_eq!(aggregate.state_save_failure_kind(), Some(expected_kind));
+            assert_eq!(aggregate.state_lock_was_lost(), lost_lock);
+            let nested = StateRecordingFailures::finish(
+                Vec::new(),
+                vec![AppError::Validation("export failed".into()), aggregate],
+                Path::new("."),
+            )
+            .unwrap_err();
+            assert_eq!(nested.state_save_failure_kind(), Some(expected_kind));
+            assert_eq!(nested.state_lock_was_lost(), lost_lock);
+        }
+        let lost = StateRecordingFailures::finish(
+            Vec::new(),
+            vec![
+                AppError::Validation("row failed".into()),
+                AppError::StateLockLost {
+                    error: BackendError::LockNotHeld("lost lock".into()),
+                },
+            ],
+            Path::new("."),
+        )
+        .unwrap_err();
+        assert!(lost.state_lock_was_lost());
+    }
+
+    #[test]
+    fn row_failure_summary_retains_all_rows_export_errors_and_typed_sources() {
+        let id = ResourceId::with_provider_identity("mock", "test.resource", "first", None);
+        let source = serde_json::from_str::<serde_json::Value>("{").unwrap_err();
+        let terminal = source.to_string();
+        let rows = vec![
+            StateRowFailure::new(
+                id.clone(),
+                StateRowFallback::CreateOutcomeUnknown {
+                    address: Box::new(id.clone()),
+                    identifier: Some("created-id".into()),
+                },
+                AppError::from_resource_state_encoding(
+                    id,
+                    carina_state::ResourceStateEncodingError::StateRowProjection(source),
+                ),
+            ),
+            StateRowFailure::new(
+                ResourceId::with_provider_identity("mock", "test.resource", "second", None),
+                StateRowFallback::NoRow,
+                AppError::Validation("second cause".into()),
+            ),
+        ];
+        let error = StateRecordingFailures::finish(
+            rows,
+            vec![AppError::Validation("export resolution failed".into())],
+            Path::new("."),
+        )
+        .unwrap_err();
+        let AppError::StateRecording(ref failures) = error else {
+            panic!("row failures must remain typed")
+        };
+        assert_eq!(failures.rows().len(), 2);
+        assert_eq!(failures.other_errors().len(), 1);
+        let mut source: Option<&(dyn std::error::Error + 'static)> =
+            Some(failures.rows()[0].cause());
+        let mut found_original = false;
+        while let Some(error) = source {
+            found_original |= error.downcast_ref::<serde_json::Error>().is_some();
+            source = error.source();
+        }
+        assert!(found_original);
+        let rendered = format_error_with_source_chain(&error);
+        for expected in [
+            "mock.test.resource.first",
+            "mock.test.resource.second",
+            "created-id",
+            "export resolution failed",
+            "second cause",
+        ] {
+            assert!(rendered.contains(expected), "{rendered}");
+        }
+        assert_eq!(rendered.matches(&terminal).count(), 1, "{rendered}");
+    }
+
     #[test]
     fn issued_names_prefix_reconciliation_error_keeps_row_context_and_source_chain() {
         let id = ResourceId::with_provider_identity(

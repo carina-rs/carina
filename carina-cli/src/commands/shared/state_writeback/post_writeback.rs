@@ -1,71 +1,89 @@
 use super::{
-    AppError, ApplyStateSave, ApplyStateSaveInputs, CheckpointResult, DeletedInstanceKey, HashSet,
-    ResourceId, StateFile, build_state_after_apply_with_comparisons,
+    ApplyStateSave, ApplyStateSaveInputs, AssembledState, CheckpointResult, DeletedInstanceKey,
+    HashSet, ResourceId, StateAssemblyContext, StateFile, build_state_after_apply_with_comparisons,
+};
+use crate::commands::shared::incremental_state_saver::{
+    FinalStateBase, FinalStateWrite, MidRunStateWriter, StateWriteSerial,
 };
 use crate::commands::shared::managed_refresh::{MissingStateRetirements, SkippedRetirement};
+use crate::error::AppError;
+#[cfg(test)]
+use crate::error::StateRowFailure;
 
-/// State that completed writeback together with its execution's outcomes.
-///
-/// Only `build_state` constructs this witness, capturing outcome identities
-/// from the same execution used by that writeback step. Private fields keep
-/// that pairing immutable until `into_state` releases the state for export
-/// materialization and persistence.
+/// Final writeback and the same execution's outcome identities for exports.
 pub(crate) struct PostWritebackState {
-    state: StateFile,
+    write: FinalStateWrite,
     execution_identities: HashSet<ResourceId>,
-    skipped_retirements: Vec<SkippedRetirement>,
 }
 
 impl PostWritebackState {
-    pub(crate) fn state(&self) -> &StateFile {
-        &self.state
-    }
-
-    pub(super) fn execution_identities(&self) -> impl Iterator<Item = &ResourceId> {
-        self.execution_identities.iter()
+    pub(super) fn post_apply_states(
+        &self,
+        resources: &[super::Resource<
+            super::ModuleSource,
+            carina_core::resource::NoPlaceholder,
+            super::AbsoluteBindingAddress,
+            (),
+        >],
+        data_source_values: &super::ExecutableDataSourceValues,
+    ) -> super::PostApplyStates {
+        let observations = super::managed_observations::ManagedObservations::from_saved_state(
+            self.write.state(),
+            resources
+                .iter()
+                .map(|resource| &resource.id)
+                .chain(self.execution_identities.iter()),
+        );
+        super::PostApplyStates::from_observations(
+            resources,
+            observations,
+            data_source_values.to_values(),
+            self.write.state(),
+        )
     }
 
     pub(crate) fn skipped_retirements(&self) -> &[SkippedRetirement] {
-        &self.skipped_retirements
+        self.write.skipped_retirements()
     }
 
-    pub(crate) fn into_state(self) -> StateFile {
-        self.state
+    pub(crate) fn into_final_write(self) -> FinalStateWrite {
+        self.write
+    }
+
+    #[cfg(test)]
+    pub(crate) fn into_parts(self) -> (StateFile, Vec<StateRowFailure>) {
+        self.write.into_parts()
+    }
+}
+
+/// A checkpoint write only. Row failures are rebuilt and reported by the final write.
+pub(crate) struct CheckpointState {
+    state: StateFile,
+}
+
+impl CheckpointState {
+    pub(crate) async fn write<S>(
+        mut self,
+        checkpoint: &carina_core::executor::ExecutionCheckpoint<S>,
+        writer: &MidRunStateWriter,
+        serial: StateWriteSerial,
+    ) -> Result<(), AppError> {
+        let prepared = serial.assign_to(&mut self.state);
+        checkpoint
+            .commit(&prepared, |state| writer.write_state(state))
+            .await
+            .map(|_| ())
+            .map_err(AppError::Checkpoint)
     }
 }
 
 impl<S: Clone> ApplyStateSaveInputs<S> {
-    pub(crate) fn build_state(
+    pub(crate) fn build_final_state(
         &self,
-        mut state: StateFile,
+        base: FinalStateBase,
         result: &CheckpointResult<S>,
-    ) -> Result<PostWritebackState, AppError> {
-        #[allow(clippy::iter_over_hash_type)]
-        // commutative: evidence is indexed by routed identity into an ordered map
-        let recovery_missing = MissingStateRetirements::from_recovery(
-            result.recovery_reads.values().filter(|read| {
-                !result.applied_states.contains_key(read.id())
-                    && !result.failed_refreshes.contains(read.id())
-            }),
-            self.recovery_state.as_ref(),
-        );
-        state.apply_name_override_cleanup(&self.name_override_cleanup);
-        let mut state = build_state_after_apply_with_comparisons(
-            ApplyStateSave {
-                state_file: state,
-                sorted_resources: &self.sorted_resources,
-                cumulative: result,
-                plan: &self.plan,
-                schemas: &self.schemas,
-            },
-            self.planned_secret_hashes.as_ref(),
-            &self.comparisons,
-            self.references.as_ref(),
-            self.final_desired.as_ref(),
-            &self.removals,
-        )?;
-        let skipped_retirements = recovery_missing.retire_in(&mut state);
-        state.apply_name_override_cleanup(&self.name_override_cleanup);
+    ) -> PostWritebackState {
+        let write = FinalStateWrite::after_apply(base, self, result);
         let execution_identities = result
             .applied_states
             .keys()
@@ -77,10 +95,90 @@ impl<S: Clone> ApplyStateSaveInputs<S> {
             )
             .cloned()
             .collect();
-        Ok(PostWritebackState {
-            state,
+        PostWritebackState {
+            write,
             execution_identities,
-            skipped_retirements,
-        })
+        }
+    }
+
+    pub(crate) fn build_checkpoint_state(
+        &self,
+        base: &StateFile,
+        result: &CheckpointResult<S>,
+    ) -> CheckpointState {
+        let (assembled, _) = self.assemble_state(base.clone(), result);
+        CheckpointState {
+            state: assembled.state,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn build_state(
+        &self,
+        state: StateFile,
+        result: &CheckpointResult<S>,
+    ) -> PostWritebackState {
+        self.build_final_state(FinalStateBase::for_test(Some(state)), result)
+    }
+
+    pub(in crate::commands::shared) fn assemble_state(
+        &self,
+        mut state: StateFile,
+        result: &CheckpointResult<S>,
+    ) -> (AssembledState, Vec<SkippedRetirement>) {
+        let recording_base = state.clone();
+        state.apply_name_override_cleanup(&self.name_override_cleanup);
+        let mut assembled = build_state_after_apply_with_comparisons(
+            ApplyStateSave {
+                state_file: state,
+                sorted_resources: &self.sorted_resources,
+                cumulative: result,
+                plan: &self.plan,
+                schemas: &self.schemas,
+            },
+            StateAssemblyContext {
+                planned_secret_hashes: self.planned_secret_hashes.as_ref(),
+                comparisons: &self.comparisons,
+                references: self.references.as_ref(),
+                final_desired: self.final_desired.as_ref(),
+                removals: &self.removals,
+                resolved_removals: &self.resolved_removals,
+                releases: &self.releases,
+                row_encoding: &self.row_encoding,
+                recording_base: &recording_base,
+            },
+        );
+        let mut failed_addresses = assembled
+            .failures
+            .iter()
+            .map(|failure| failure.id().clone())
+            .collect::<indexmap::IndexSet<_>>();
+        for authority in self.plan.move_authorities() {
+            if failed_addresses.contains(authority.from())
+                || failed_addresses.contains(authority.to())
+            {
+                failed_addresses.insert(authority.from().clone());
+                failed_addresses.insert(authority.to().clone());
+            }
+        }
+        #[allow(clippy::iter_over_hash_type)]
+        // commutative: evidence is indexed by routed identity into an ordered map
+        let recovery_missing = MissingStateRetirements::from_recovery(
+            result.recovery_reads.values().filter(|read| {
+                !result.applied_states.contains_key(read.id())
+                    && !result.failed_refreshes.contains(read.id())
+                    && !failed_addresses.contains(read.id())
+            }),
+            self.recovery_state.as_ref(),
+        );
+        let skipped_retirements = recovery_missing.retire_in(&mut assembled.state);
+        let before_cleanup = assembled.state.clone();
+        assembled
+            .state
+            .apply_name_override_cleanup(&self.name_override_cleanup);
+        for id in &failed_addresses {
+            assembled.state.restore_resource_row(&before_cleanup, id);
+        }
+        (assembled, skipped_retirements)
     }
 }

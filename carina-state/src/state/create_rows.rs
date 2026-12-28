@@ -9,7 +9,12 @@ use super::ResourceStateEncodingError;
 /// select their metadata through this index; callers cannot supply a row/record
 /// pair directly to the state writers.
 pub struct CreateRowResources<'a, S> {
-    by_id: HashMap<ResolvedResourceId, &'a ResolvedResource<S>>,
+    by_id: HashMap<ResolvedResourceId, CreateResource<'a, S>>,
+}
+
+enum CreateResource<'a, S> {
+    Unique(&'a ResolvedResource<S>),
+    Duplicate,
 }
 
 /// More than one desired resource supplied the same complete create address.
@@ -20,39 +25,48 @@ pub struct DuplicateCreateResource {
 }
 
 impl<'a, S> CreateRowResources<'a, S> {
-    pub fn new(
-        resources: impl IntoIterator<Item = &'a ResolvedResource<S>>,
-    ) -> Result<Self, DuplicateCreateResource> {
+    pub fn new(resources: impl IntoIterator<Item = &'a ResolvedResource<S>>) -> Self {
         let mut by_id = HashMap::new();
         for resource in resources {
             let id = resource.resolved_id();
             match by_id.entry(id) {
                 std::collections::hash_map::Entry::Vacant(entry) => {
-                    entry.insert(resource);
+                    entry.insert(CreateResource::Unique(resource));
                 }
-                std::collections::hash_map::Entry::Occupied(entry) => {
-                    return Err(DuplicateCreateResource {
-                        id: Box::new(entry.key().clone()),
-                    });
+                std::collections::hash_map::Entry::Occupied(mut entry) => {
+                    entry.insert(CreateResource::Duplicate);
                 }
             }
         }
-        Ok(Self { by_id })
+        Self { by_id }
+    }
+
+    pub fn get(
+        &self,
+        id: &ResolvedResourceId,
+    ) -> Result<&'a ResolvedResource<S>, ResourceStateEncodingError> {
+        match self.by_id.get(id) {
+            Some(CreateResource::Unique(resource)) => Ok(*resource),
+            Some(CreateResource::Duplicate) => Err(DuplicateCreateResource {
+                id: Box::new(id.clone()),
+            }
+            .into()),
+            None => Err(ResourceStateEncodingError::MissingCreateResource {
+                id: Box::new(id.clone().into_inner()),
+            }),
+        }
     }
 
     pub fn in_flight<'b>(
         &'b self,
         record: &'b InFlightCreate,
     ) -> Result<InFlightResource<'b, S>, ResourceStateEncodingError> {
-        let (id, resource) = self.by_id.get_key_value(record.id()).ok_or_else(|| {
-            ResourceStateEncodingError::MissingCreateResource {
-                id: Box::new(record.id().clone()),
-            }
-        })?;
+        let id = ResolvedResourceId::new(record.id().clone());
+        let resource = self.get(&id)?;
         Ok(InFlightResource {
             resource,
             record,
-            id: id.clone(),
+            id,
         })
     }
 
@@ -60,15 +74,12 @@ impl<'a, S> CreateRowResources<'a, S> {
         &'b self,
         record: &'b UnknownCreateOutcome,
     ) -> Result<UnknownCreateResource<'b, S>, ResourceStateEncodingError> {
-        let (id, resource) = self.by_id.get_key_value(record.id()).ok_or_else(|| {
-            ResourceStateEncodingError::MissingCreateResource {
-                id: Box::new(record.id().clone()),
-            }
-        })?;
+        let id = ResolvedResourceId::new(record.id().clone());
+        let resource = self.get(&id)?;
         Ok(UnknownCreateResource {
             resource,
             record,
-            id: id.clone(),
+            id,
         })
     }
 }

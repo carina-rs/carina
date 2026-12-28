@@ -5075,7 +5075,6 @@ mod tests {
         );
         let mut row = ResourceState::from_in_flight(
             carina_state::CreateRowResources::new([&resource])
-                .unwrap()
                 .in_flight(&pending)
                 .unwrap(),
             None,

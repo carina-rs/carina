@@ -375,6 +375,7 @@ async fn apply_saved(fixture: &ApplyCancellationFixture, cloud: &Cloud, saved_pl
         carina_state::PublishedBackend::for_test(fixture.backend_handle(), &fixture.cancel_token());
     let outcome = run_apply_from_plan_locked_owned(
         fixture.runtime().color_mode(),
+        fixture.runtime().hooks(),
         bound,
         fixture.provider_context(),
         true,

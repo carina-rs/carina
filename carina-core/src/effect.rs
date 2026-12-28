@@ -2451,6 +2451,39 @@ pub struct ReleaseListKeysEffect<'a> {
     keys: &'a ReleasedListKeys,
 }
 
+pub struct ImportEffect<'a, S> {
+    effect: &'a Effect<S>,
+    id: &'a ResolvedResourceId,
+    identifier: &'a Value,
+}
+
+impl<'a, S> ImportEffect<'a, S> {
+    pub fn id(&self) -> &'a ResolvedResourceId {
+        self.id
+    }
+
+    pub fn identifier(&self) -> &'a Value {
+        self.identifier
+    }
+
+    pub(crate) fn effect(&self) -> &'a Effect<S> {
+        self.effect
+    }
+}
+
+impl<S> Effect<S> {
+    pub fn as_import(&self) -> Option<ImportEffect<'_, S>> {
+        match self {
+            Self::Import { id, identifier } => Some(ImportEffect {
+                effect: self,
+                id,
+                identifier,
+            }),
+            _ => None,
+        }
+    }
+}
+
 impl<'a> ReleaseListKeysEffect<'a> {
     pub fn id(self) -> &'a ResolvedResourceId {
         self.id

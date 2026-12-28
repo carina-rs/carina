@@ -528,7 +528,7 @@ pub(crate) struct ApplyStateRemovals {
 
 pub(crate) enum RemovalAuthority<'a> {
     Explicit,
-    RecordedInSavedPlan(&'a RecordedSavedPlanRemoval),
+    RecordedInSavedPlan,
     ConfirmedMissing(&'a ConfirmedNotFound),
     AlreadyRemoved,
 }
@@ -587,8 +587,8 @@ impl ApplyStateRemovals {
         if self.explicit.ids().any(|claimed| claimed == id) {
             return Ok(RemovalAuthority::Explicit);
         }
-        if let Some(recorded) = self.recorded.get(id) {
-            return Ok(RemovalAuthority::RecordedInSavedPlan(recorded));
+        if self.recorded.contains_key(id) {
+            return Ok(RemovalAuthority::RecordedInSavedPlan);
         }
         if self.already_removed.contains(id) {
             return Ok(RemovalAuthority::AlreadyRemoved);
@@ -605,36 +605,6 @@ impl ApplyStateRemovals {
         for effect in effects {
             if let Effect::Remove { id } = effect {
                 self.authority(id)?;
-            }
-        }
-        Ok(())
-    }
-
-    pub(crate) fn apply_to<S>(
-        &self,
-        state: &mut StateFile,
-        effects: &[Effect<S>],
-    ) -> Result<(), AppError> {
-        for effect in effects {
-            if let Effect::Remove { id } = effect {
-                match self.authority(id)? {
-                    RemovalAuthority::ConfirmedMissing(evidence) => {
-                        retire_confirmed_missing(state, evidence)?;
-                    }
-                    RemovalAuthority::AlreadyRemoved
-                        if state
-                            .find_resource_for_id(id.as_inner())
-                            .is_some_and(|row| row.has_current_instance()) =>
-                    {
-                        return Err(AppError::Validation(format!(
-                            "Cannot skip saved removal for {}: the persisted current instance changed; create a new plan before applying",
-                            id.human(),
-                        )));
-                    }
-                    RemovalAuthority::Explicit
-                    | RemovalAuthority::RecordedInSavedPlan(_)
-                    | RemovalAuthority::AlreadyRemoved => {}
-                }
             }
         }
         Ok(())
@@ -955,13 +925,13 @@ mod tests {
                 .unwrap();
                 assert!(changed.find_resource_for_id(&written.id).is_none());
                 for save in ["checkpoint", "final save"] {
-                    let writeback = inputs
-                        .build_state(
-                            changed.clone(),
-                            &carina_core::test_utils::execution_checkpoint(result.clone()),
-                        )
-                        .unwrap_or_else(|error| panic!("{save} must keep writing: {error}"));
-                    let saved = writeback.state();
+                    let writeback = inputs.build_state(
+                        changed.clone(),
+                        &carina_core::test_utils::execution_checkpoint(result.clone()),
+                    );
+                    let skipped_retirements = writeback.skipped_retirements().to_vec();
+                    let (saved, failures) = writeback.into_parts();
+                    assert!(failures.is_empty(), "{failures:?}");
                     assert_eq!(
                         serde_json::to_value(
                             saved.find_resource("mock", "test.resource", "r").unwrap()
@@ -985,7 +955,7 @@ mod tests {
                         id: target.id().clone(),
                         reason: RetirementSkipReason::CurrentInstanceChanged,
                     }];
-                    assert_eq!(writeback.skipped_retirements(), expected, "{save}");
+                    assert_eq!(skipped_retirements, expected, "{save}");
                     let missing = MissingStateRetirements::from_recovery(
                         [
                             &result.recovery_reads[target.id()],
@@ -1000,31 +970,29 @@ mod tests {
                     );
                 }
             }
-            let checkpoint = inputs
-                .build_state(
-                    original.clone(),
-                    &carina_core::test_utils::execution_checkpoint(result.clone()),
-                )
-                .unwrap();
-            let final_state = inputs
-                .build_state(
-                    original,
-                    &carina_core::test_utils::execution_checkpoint(result.clone()),
-                )
-                .unwrap();
-            let repeated = inputs
-                .build_state(
-                    checkpoint.state().clone(),
-                    &carina_core::test_utils::execution_checkpoint(result.clone()),
-                )
-                .unwrap();
-            for writeback in [checkpoint, final_state, repeated] {
-                assert!(!writeback.state().resources()[0].has_current_instance());
-                assert_eq!(
-                    writeback.state().resources()[0].deposed[0].identifier,
-                    "old-id"
-                );
-                assert!(writeback.skipped_retirements().is_empty());
+            let take_parts =
+                |writeback: crate::commands::shared::state_writeback::PostWritebackState| {
+                    let skipped = writeback.skipped_retirements().to_vec();
+                    let (state, failures) = writeback.into_parts();
+                    assert!(failures.is_empty(), "{failures:?}");
+                    (state, skipped)
+                };
+            let checkpoint = take_parts(inputs.build_state(
+                original.clone(),
+                &carina_core::test_utils::execution_checkpoint(result.clone()),
+            ));
+            let final_state = take_parts(inputs.build_state(
+                original,
+                &carina_core::test_utils::execution_checkpoint(result.clone()),
+            ));
+            let repeated = take_parts(inputs.build_state(
+                checkpoint.0.clone(),
+                &carina_core::test_utils::execution_checkpoint(result.clone()),
+            ));
+            for (state, skipped_retirements) in [checkpoint, final_state, repeated] {
+                assert!(!state.resources()[0].has_current_instance());
+                assert_eq!(state.resources()[0].deposed[0].identifier, "old-id");
+                assert!(skipped_retirements.is_empty());
             }
         }
     }
@@ -1104,6 +1072,7 @@ mod tests {
                         pre_resolve_compositions: &[],
                     },
                     StatePersistence::Normal,
+                    directory.path(),
                 )
                 .await
                 .expect("stale recovery evidence must not prevent the final save");
@@ -1185,75 +1154,6 @@ mod tests {
         let result = read_managed_observation(&provider, &target(&state), Some(&state)).await;
         assert!(matches!(result, Err(HostError::ApiError(_))));
         assert_eq!(serde_json::to_value(&state).unwrap(), before);
-    }
-
-    #[test]
-    fn automatic_remove_without_live_evidence_is_rejected_before_execution() {
-        let mut state = state();
-        let before = serde_json::to_value(&state).unwrap();
-        let mut plan: carina_core::plan::Plan = carina_core::plan::Plan::new();
-        plan.add(Effect::Remove {
-            id: ResolvedResourceId::with_provider_identity("mock", "test.resource", "r", None),
-        });
-        let no_evidence = || {
-            ApplyStateRemovals::new(
-                ResolvedRemovedClaims::resolve(&[], None),
-                MissingStateRetirements::default(),
-            )
-        };
-        let error = crate::commands::shared::state_writeback::ApplyStateSaveInputs::new(
-            vec![],
-            plan.clone(),
-            carina_core::schema::SchemaRegistry::new(),
-            None,
-            no_evidence(),
-            &carina_core::provider::ProviderRouter::new(),
-        )
-        .err()
-        .expect("a bare Remove must fail apply setup");
-        assert!(
-            error
-                .to_string()
-                .contains("without an explicit `removed` claim or live not-found evidence")
-        );
-        assert!(
-            super::super::effect_execution::execute_state_only_effects(
-                crate::output_style::ColorMode::Plain,
-                plan.effects(),
-                &no_evidence(),
-            )
-            .is_err()
-        );
-        assert!(no_evidence().apply_to(&mut state, plan.effects()).is_err());
-        assert_eq!(serde_json::to_value(&state).unwrap(), before);
-    }
-
-    #[test]
-    fn already_removed_saved_effect_is_a_noop_and_cannot_retire_current() {
-        let id = ResolvedResourceId::with_provider_identity("mock", "test.resource", "r", None);
-        let mut plan: carina_core::plan::Plan = carina_core::plan::Plan::new();
-        plan.add(Effect::Remove { id: id.clone() });
-        let removals = ApplyStateRemovals::new(
-            ResolvedRemovedClaims::resolve(&[], None),
-            MissingStateRetirements::default(),
-        )
-        .with_already_removed([id]);
-        assert_eq!(
-            super::super::effect_execution::execute_state_only_effects(
-                crate::output_style::ColorMode::Plain,
-                plan.effects(),
-                &removals,
-            )
-            .unwrap(),
-            0,
-        );
-        let mut absent = StateFile::new();
-        removals.apply_to(&mut absent, plan.effects()).unwrap();
-        assert!(absent.resources().is_empty());
-        let mut current = state();
-        let before = serde_json::to_value(&current).unwrap();
-        assert!(removals.apply_to(&mut current, plan.effects()).is_err());
-        assert_eq!(serde_json::to_value(&current).unwrap(), before);
     }
 
     #[tokio::test]
@@ -1394,27 +1294,27 @@ mod tests {
             ApplyStateRemovals::new(ResolvedRemovedClaims::resolve(&[], None), missing),
         );
         let result = carina_core::executor::ExecutionResult::empty();
-        let checkpoint = inputs
+        let (checkpoint, row_failures) = inputs
             .build_state(
                 state.clone(),
                 &carina_core::test_utils::execution_checkpoint(result.clone()),
             )
-            .unwrap()
-            .into_state();
-        let final_state = inputs
+            .into_parts();
+        assert!(row_failures.is_empty(), "{row_failures:?}");
+        let (final_state, row_failures) = inputs
             .build_state(
                 state,
                 &carina_core::test_utils::execution_checkpoint(result.clone()),
             )
-            .unwrap()
-            .into_state();
-        let repeated = inputs
+            .into_parts();
+        assert!(row_failures.is_empty(), "{row_failures:?}");
+        let (repeated, row_failures) = inputs
             .build_state(
                 checkpoint.clone(),
                 &carina_core::test_utils::execution_checkpoint(result.clone()),
             )
-            .unwrap()
-            .into_state();
+            .into_parts();
+        assert!(row_failures.is_empty(), "{row_failures:?}");
         for state in [checkpoint, final_state, repeated] {
             assert_eq!(state.resources().len(), 1);
             let row = &state.resources()[0];

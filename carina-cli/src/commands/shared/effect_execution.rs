@@ -26,34 +26,32 @@ pub(crate) async fn execute_import_effects<S: Clone>(
         + result.result().partial_count
         + result.result().skip_count
         + result.result().interrupted_count;
-    let imports = || {
-        plan.effects()
-            .iter()
-            .filter(|effect| matches!(effect, Effect::Import { .. }))
-    };
+    let imports = || plan.effects().iter().filter_map(Effect::as_import);
     let total = completed_before_imports + imports().count();
     let counter = ProgressCounter::with_completed(completed_before_imports, total);
-    for effect in imports() {
-        if let Effect::Import { id, identifier } = effect {
-            let outcome =
-                execute_import(id, identifier, provider, shutdown, |identifier_display| {
-                    println!(
-                        "  {} Importing {} (id: {})...",
-                        "<-".cyan(color_mode),
-                        id,
-                        identifier_display
-                    );
-                })
-                .await;
-            match &outcome {
-                ImportOutcome::Imported(_) => {
-                    println!("  {} Imported {}", "✓".green(color_mode), id)
-                }
-                ImportOutcome::Interrupted => return,
-                ImportOutcome::Failed(_) => {}
-            }
-            result.record_import_outcome(effect, outcome, observer, &counter);
+    for import in imports() {
+        let id = import.id();
+        let outcome = execute_import(
+            id,
+            import.identifier(),
+            provider,
+            shutdown,
+            |identifier_display| {
+                println!(
+                    "  {} Importing {} (id: {})...",
+                    "<-".cyan(color_mode),
+                    id,
+                    identifier_display
+                );
+            },
+        )
+        .await;
+        match &outcome {
+            ImportOutcome::Imported(_) => println!("  {} Imported {}", "✓".green(color_mode), id),
+            ImportOutcome::Interrupted => return,
+            ImportOutcome::Failed(_) => {}
         }
+        result.record_import_outcome(import, outcome, observer, &counter);
     }
 }
 
@@ -135,7 +133,7 @@ pub(crate) fn execute_state_only_effects<S>(
                     continue;
                 }
                 super::managed_refresh::RemovalAuthority::Explicit
-                | super::managed_refresh::RemovalAuthority::RecordedInSavedPlan(_) => {}
+                | super::managed_refresh::RemovalAuthority::RecordedInSavedPlan => {}
             }
         }
         if let Some(line) = format_state_only_effect_line(color_mode, effect) {
@@ -180,7 +178,7 @@ mod tests {
         };
         let counter = ProgressCounter::new(2);
         result.record_import_outcome(
-            &effect,
+            effect.as_import().expect("import fixture"),
             ImportOutcome::Imported(
                 State::existing(id.clone(), std::collections::BTreeMap::new())
                     .with_identifier("import-id"),
@@ -195,7 +193,7 @@ mod tests {
             assert!(saved[0].applied_states.contains_key(&id));
         }
         result.record_import_outcome(
-            &effect,
+            effect.as_import().expect("import fixture"),
             ImportOutcome::Failed(EffectFailureKind::message("fixture failure")),
             &carina_core::executor::NoopExecutionObserver,
             &counter,

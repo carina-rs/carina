@@ -35,8 +35,8 @@ use carina_core::value::PersistedExportValue;
 #[cfg(test)]
 use carina_core::value::PersistedValue;
 use carina_state::{
-    BackendError, DeposedAttributes, DeposedInstance, DeposedKey, ResourceState, RowBasis,
-    StateBackend, StateFile,
+    BackendError, CurrentInstance, DeposedAttributes, DeposedInstance, DeposedKey, ResourceState,
+    RowBasis, StateBackend, StateFile,
 };
 use serde::{Deserialize, Serialize};
 
@@ -44,10 +44,15 @@ use crate::commands::plan::{LoadedUpstreamBindings, MovedOrigins};
 use crate::commands::shared::incremental_state_saver::FinalStateBase;
 use crate::commands::shared::lock_heartbeat::StateLockRef;
 use crate::commands::shared::managed_refresh::{ApplyStateRemovals, RemovalAuthority};
-use crate::error::AppError;
+use crate::error::{
+    AppError, RetainedCurrentInstance, StateRowFailure, StateRowFallback, WritebackConflict,
+};
 
 mod post_writeback;
 pub(crate) use post_writeback::PostWritebackState;
+
+#[cfg(test)]
+mod normal_displaced_tests;
 
 #[cfg(test)]
 fn absolute_binding(name: impl Into<String>) -> AbsoluteBindingAddress {
@@ -73,7 +78,6 @@ pub(crate) fn post_writeback_fixture(
         state,
         &carina_core::test_utils::execution_checkpoint(result.clone()),
     )
-    .expect("observation fixture must pass the actual state-building boundary")
 }
 
 #[cfg(test)]
@@ -327,20 +331,7 @@ impl PostApplyStates {
         data_source_values: &ExecutableDataSourceValues,
         post_writeback: &PostWritebackState,
     ) -> Self {
-        let state = post_writeback.state();
-        let managed_observations = managed_observations::ManagedObservations::from_saved_state(
-            state,
-            resources
-                .iter()
-                .map(|resource| &resource.id)
-                .chain(post_writeback.execution_identities()),
-        );
-        Self::from_observations(
-            resources,
-            managed_observations,
-            data_source_values.to_values(),
-            state,
-        )
+        post_writeback.post_apply_states(resources, data_source_values)
     }
 
     /// Combine refreshed observations when no mutation ran in this process.
@@ -438,6 +429,167 @@ fn writeback_comparison_ids<'a, S>(
     ids
 }
 
+#[derive(Default)]
+struct StateRowEncoding {
+    #[cfg(any(test, feature = "test-utils"))]
+    fail_row: Option<String>,
+}
+
+impl StateRowEncoding {
+    fn check(&self, _id: &ResourceId) -> Result<(), AppError> {
+        #[cfg(any(test, feature = "test-utils"))]
+        if self.fail_row.as_deref().is_some_and(|fail_row| {
+            let id = _id.to_string();
+            fail_row.split(',').any(|address| address == id)
+        }) {
+            return Err(AppError::from_resource_state_encoding(
+                _id.clone(),
+                carina_state::ResourceStateEncodingError::StateRowProjection(
+                    serde_json::Error::io(std::io::Error::other(format!(
+                        "injected state encoding failure for {_id}"
+                    ))),
+                ),
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn resolve_key_releases<S>(
+    plan: &Plan<S>,
+    schemas: &SchemaRegistry,
+) -> Result<Vec<(usize, carina_core::schema::FieldName)>, AppError> {
+    let mut releases = Vec::new();
+    for (index, effect) in plan.effects().iter().enumerate() {
+        let Some(release) = effect.as_release_list_keys() else {
+            continue;
+        };
+        let schema = schemas
+            .get(
+                &release.id().provider,
+                &release.id().resource_type,
+                carina_core::schema::SchemaKind::Resource,
+            )
+            .ok_or_else(|| {
+                BackendError::InvalidState(format!(
+                    "cannot apply keyed list release for {}: validated schema is missing",
+                    release.id()
+                ))
+            })?;
+        let keyed = schema.schema().effective_attribute(release.attribute()).and_then(|attribute| attribute.keyed_partial_update()).ok_or_else(|| {
+            BackendError::InvalidState(format!("cannot apply keyed list release for {}.{}: validated keyed partial-update declaration is missing", release.id(), release.attribute()))
+        })?;
+        if keyed.key_field() != release.key_field() {
+            return Err(BackendError::InvalidState(format!("cannot apply keyed list release for {}.{}: saved key field '{}' does not match validated schema key field '{}'", release.id(), release.attribute(), release.key_field(), keyed.key_field())).into());
+        }
+        releases.push((index, keyed.key_field().clone()));
+    }
+    Ok(releases)
+}
+
+enum ResolvedRemoval {
+    Cleanup,
+    Missing(Box<super::managed_refresh::ConfirmedNotFound>),
+    AlreadyRemoved,
+}
+
+struct ResolvedStateRemovals {
+    rows: Vec<(ResolvedResourceId, ResolvedRemoval)>,
+}
+
+impl ResolvedStateRemovals {
+    fn new<S>(plan: &Plan<S>, removals: &ApplyStateRemovals) -> Result<Self, AppError> {
+        let mut rows = Vec::new();
+        for effect in plan.effects() {
+            if let Effect::Remove { id } = effect {
+                let removal = match removals.authority(id)? {
+                    RemovalAuthority::Explicit | RemovalAuthority::RecordedInSavedPlan => {
+                        ResolvedRemoval::Cleanup
+                    }
+                    RemovalAuthority::ConfirmedMissing(evidence) => {
+                        ResolvedRemoval::Missing(Box::new(evidence.clone()))
+                    }
+                    RemovalAuthority::AlreadyRemoved => ResolvedRemoval::AlreadyRemoved,
+                };
+                rows.push((id.clone(), removal));
+            }
+        }
+        Ok(Self { rows })
+    }
+
+    fn cleanup(&self, id: &ResolvedResourceId) -> bool {
+        self.rows
+            .iter()
+            .any(|(row, action)| row == id && matches!(action, ResolvedRemoval::Cleanup))
+    }
+
+    fn apply_to(&self, state: &mut StateFile) -> Vec<(ResourceId, AppError)> {
+        let mut failures = Vec::new();
+        for (id, action) in &self.rows {
+            let result = match action {
+                ResolvedRemoval::Cleanup => Ok(()),
+                ResolvedRemoval::Missing(evidence) => {
+                    super::managed_refresh::retire_confirmed_missing(state, evidence).map(|_| ())
+                }
+                ResolvedRemoval::AlreadyRemoved
+                    if state
+                        .find_resource_for_id(id.as_inner())
+                        .is_some_and(ResourceState::has_current_instance) =>
+                {
+                    Err(AppError::Validation(format!(
+                        "Cannot skip saved removal for {}: the persisted current instance changed; create a new plan before applying",
+                        id.human()
+                    )))
+                }
+                ResolvedRemoval::AlreadyRemoved => Ok(()),
+            };
+            if let Err(error) = result {
+                failures.push((id.as_inner().clone(), error));
+            }
+        }
+        failures
+    }
+}
+
+pub(super) struct AssembledState {
+    state: StateFile,
+    failures: Vec<StateRowFailure>,
+}
+
+impl AssembledState {
+    pub(super) fn without_failures(state: StateFile) -> Self {
+        Self {
+            state,
+            failures: Vec::new(),
+        }
+    }
+
+    pub(super) fn state(&self) -> &StateFile {
+        &self.state
+    }
+
+    pub(super) fn state_mut(&mut self) -> &mut StateFile {
+        &mut self.state
+    }
+
+    pub(super) fn has_failures(&self) -> bool {
+        !self.failures.is_empty()
+    }
+
+    pub(super) fn finish(
+        self,
+        errors: Vec<AppError>,
+        project_dir: &std::path::Path,
+    ) -> Result<(), AppError> {
+        crate::error::StateRecordingFailures::finish(self.failures, errors, project_dir)
+    }
+
+    #[cfg(test)]
+    pub(super) fn into_parts(self) -> (StateFile, Vec<StateRowFailure>) {
+        (self.state, self.failures)
+    }
+}
+
 pub(crate) struct ApplyStateSaveInputs<S = ModuleSource> {
     sorted_resources: Vec<ResolvedResource<S>>,
     plan: Plan<S>,
@@ -448,7 +600,10 @@ pub(crate) struct ApplyStateSaveInputs<S = ModuleSource> {
     final_desired: Option<crate::wiring::ReleaseWitness>,
     name_override_cleanup: carina_core::name_override::NameOverrideCleanup,
     removals: ApplyStateRemovals,
+    resolved_removals: ResolvedStateRemovals,
     recovery_state: Option<StateFile>,
+    releases: Vec<(usize, carina_core::schema::FieldName)>,
+    row_encoding: StateRowEncoding,
 }
 
 impl<S: Clone> ApplyStateSaveInputs<S> {
@@ -459,8 +614,19 @@ impl<S: Clone> ApplyStateSaveInputs<S> {
         planned_secret_hashes: Option<HashMap<ResourceId, PersistedAttributes>>,
         removals: ApplyStateRemovals,
         provider: &ProviderRouter,
+        locked_state: Option<&StateFile>,
     ) -> Result<Self, AppError> {
-        removals.validate(plan.effects())?;
+        let resolved_removals = ResolvedStateRemovals::new(&plan, &removals)?;
+        if let Some(state) = locked_state {
+            let failures = resolved_removals.apply_to(&mut state.clone());
+            if let Some((_, error)) = failures.into_iter().next() {
+                return Err(error);
+            }
+            for resource in &sorted_resources {
+                removals.confirms_displaced_missing(state, &resource.id)?;
+            }
+        }
+        let releases = resolve_key_releases(&plan, &schemas)?;
         let comparison_ids = writeback_comparison_ids(&sorted_resources, &plan);
         let comparisons = provider.resolve_comparisons(&schemas, comparison_ids)?;
         Ok(Self {
@@ -473,10 +639,24 @@ impl<S: Clone> ApplyStateSaveInputs<S> {
             final_desired: None,
             name_override_cleanup: Default::default(),
             removals,
-            recovery_state: None,
+            resolved_removals,
+            recovery_state: locked_state.cloned(),
+            releases,
+            row_encoding: StateRowEncoding::default(),
         })
     }
 
+    pub(crate) fn with_invocation_hooks(self, _hooks: &crate::runtime::InvocationHooks) -> Self {
+        Self {
+            row_encoding: StateRowEncoding {
+                #[cfg(any(test, feature = "test-utils"))]
+                fail_row: _hooks.fail_state_row.clone(),
+            },
+            ..self
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn with_recovery_state(mut self, state: Option<&StateFile>) -> Self {
         self.recovery_state = state.cloned();
         self
@@ -548,6 +728,7 @@ impl<S: Clone> ApplyStateSaveInputs<S> {
             planned_secret_hashes,
             removals,
             &provider,
+            None,
         )
         .expect("test state-save inputs must resolve every comparison")
     }
@@ -1014,10 +1195,56 @@ pub(crate) struct ApplyStateSave<'a, S = ModuleSource> {
 pub(crate) struct WritebackPlan<'a, S = ModuleSource> {
     upserts: indexmap::IndexMap<ResourceId, PlannedUpsert<'a, S>>,
     deposes: Vec<PlannedDepose>,
+    replacement_recovery: Vec<ReplacementRecovery<'a>>,
     remove_deposed: Vec<PlannedRemoveDeposed>,
     clear_currents: HashSet<ResolvedResourceId>,
     cleanups: HashSet<ResolvedResourceId>,
     moved_from_rows: HashSet<ResolvedResourceId>,
+    failures: Vec<PendingRowFailure>,
+    failed_rows: indexmap::IndexSet<ResourceId>,
+}
+
+/// A cause collected before row recovery has selected what can be recorded.
+/// It becomes a StateRowFailure only after that recovery is complete.
+struct PendingRowFailure {
+    id: ResourceId,
+    cause: AppError,
+    context: RowFailureContext,
+}
+
+enum RowFailureContext {
+    RecoverRow,
+    KeyRelease,
+    DeposedAttributes {
+        identifier: String,
+        provider_instance: Option<String>,
+    },
+}
+
+impl PendingRowFailure {
+    fn new(id: ResourceId, cause: AppError) -> Self {
+        Self {
+            id,
+            cause,
+            context: RowFailureContext::RecoverRow,
+        }
+    }
+
+    fn deposed(id: ResourceId, instance: &DeposedInstance, cause: AppError) -> Self {
+        Self {
+            id,
+            cause,
+            context: RowFailureContext::DeposedAttributes {
+                identifier: instance.identifier.clone(),
+                provider_instance: instance.provider_instance.clone(),
+            },
+        }
+    }
+
+    #[cfg(test)]
+    fn into_cause(self) -> AppError {
+        self.cause
+    }
 }
 
 /// One planned upsert. Carrying the desired `&ResolvedResource` here (rather
@@ -1048,6 +1275,27 @@ enum UpsertSource<'a> {
 }
 
 impl<'a> UpsertSource<'a> {
+    fn fresh_create_record(&self) -> Option<&UnknownCreateOutcome> {
+        use carina_core::executor::{AcceptedRequestKind, CreateProvenance};
+        let provenance = match self {
+            Self::Complete { request, .. } => match request.kind() {
+                AcceptedRequestKind::Create(provenance) => provenance,
+                AcceptedRequestKind::Update { .. } => return None,
+            },
+            Self::Observed(identified) => identified.writeback().provenance(),
+            Self::CreateInFlight(pending) => match pending.persistence() {
+                InFlightPersistence::Fresh(fresh) => fresh.writeback().provenance(),
+                InFlightPersistence::Persisted => return None,
+            },
+            Self::CreateOutcomeUnknown(record) => return Some(record),
+            _ => return None,
+        };
+        match provenance {
+            CreateProvenance::Fresh(record) => Some(record),
+            CreateProvenance::Resumed => None,
+        }
+    }
+
     fn created_identifier(&self) -> Option<&str> {
         match self {
             Self::Complete { state, .. } | Self::Imported(state) => state.identifier.as_deref(),
@@ -1095,6 +1343,7 @@ impl<'a> UpsertSource<'a> {
 struct PlannedDepose {
     id: ResolvedResourceId,
     instance: DeposedInstance,
+    encoding_failure: Option<AppError>,
 }
 
 struct PlannedRemoveDeposed {
@@ -1105,7 +1354,7 @@ struct PlannedRemoveDeposed {
 enum ReplacementOutcome {
     CurrentRowOnly,
     CurrentRowRetireOldAddress(ResolvedResourceId),
-    CreateAppliedDeposeOld(PlannedDepose),
+    CreateAppliedDeposeOld(Box<PlannedDepose>),
     DeleteSucceededCreateAbsent(ResolvedResourceId),
     DeposedDeleteSucceeded(PlannedRemoveDeposed),
     KeepOld,
@@ -1117,33 +1366,33 @@ enum ReplacementCreateResult<'upsert, 'resource, S = ModuleSource> {
     Absent,
 }
 
-#[derive(Debug, thiserror::Error)]
-pub(crate) enum WritebackConflict {
-    #[error(
-        "writeback planned two upserts for the same resource id: {id} (apply pipeline produced overlapping post-apply states)"
-    )]
-    DuplicateUpsert { id: ResourceId },
-    #[error(
-        "writeback planned both an upsert and a cleanup for the same resource id: {id} (likely a moved-block `from` colliding with a desired-side resource)"
-    )]
-    UpsertCleanupOverlap { id: ResourceId },
-}
-
-impl From<WritebackConflict> for AppError {
-    fn from(e: WritebackConflict) -> Self {
-        AppError::Validation(e.to_string())
-    }
-}
-
 impl<'a, S> WritebackPlan<'a, S> {
     fn new() -> Self {
         Self {
             upserts: indexmap::IndexMap::new(),
             deposes: Vec::new(),
+            replacement_recovery: Vec::new(),
             remove_deposed: Vec::new(),
             clear_currents: HashSet::new(),
             cleanups: HashSet::new(),
             moved_from_rows: HashSet::new(),
+            failures: Vec::new(),
+            failed_rows: indexmap::IndexSet::new(),
+        }
+    }
+
+    fn fail(&mut self, id: ResourceId, error: AppError) {
+        self.failed_rows.insert(id.clone());
+        self.failures.push(PendingRowFailure::new(id, error));
+    }
+
+    fn note_conflict(&mut self, result: Result<(), WritebackConflict>) {
+        if let Err(error) = result {
+            let id = match &error {
+                WritebackConflict::DuplicateUpsert { id }
+                | WritebackConflict::UpsertCleanupOverlap { id } => id.clone(),
+            };
+            self.fail(id, error.into());
         }
     }
 
@@ -1227,13 +1476,14 @@ impl<'a, S> WritebackPlan<'a, S> {
 
     fn apply_replacement_outcome(
         &mut self,
-        outcome: ReplacementOutcome,
+        classified: ClassifiedReplacement<'a>,
     ) -> Result<(), WritebackConflict> {
-        match outcome {
+        self.replacement_recovery.extend(classified.recovery);
+        match classified.outcome {
             ReplacementOutcome::CurrentRowOnly | ReplacementOutcome::KeepOld => Ok(()),
             ReplacementOutcome::CurrentRowRetireOldAddress(id) => self.add_cleanup(id),
             ReplacementOutcome::CreateAppliedDeposeOld(depose) => {
-                self.deposes.push(depose);
+                self.deposes.push(*depose);
                 Ok(())
             }
             ReplacementOutcome::DeleteSucceededCreateAbsent(id) => {
@@ -1260,6 +1510,7 @@ enum WriteClaim {
     MovedFromRow,
 }
 
+#[derive(Clone)]
 struct ReplacementDeleteInput<'a> {
     id: &'a ResolvedResourceId,
     identifier: &'a str,
@@ -1296,7 +1547,62 @@ fn identifier_was_successfully_deleted(
     ))
 }
 
-fn classify_replacement_outcome<S>(
+struct ReplacementRecovery<'a> {
+    target: ResourceId,
+    delete: ReplacementDeleteInput<'a>,
+}
+
+struct ClassifiedReplacement<'a> {
+    outcome: ReplacementOutcome,
+    recovery: Option<ReplacementRecovery<'a>>,
+}
+
+fn classify_replacement_outcome<'a, S>(
+    delete: ReplacementDeleteInput<'a>,
+    create_result: ReplacementCreateResult<'_, '_, S>,
+    state_file: &StateFile,
+    managed_current: &HashMap<ResourceId, Current>,
+    moved_origins: &MovedOrigins,
+    successfully_deleted: &HashSet<DeletedInstanceKey>,
+    schemas: &SchemaRegistry,
+) -> ClassifiedReplacement<'a> {
+    let recovery = match &create_result {
+        ReplacementCreateResult::Upsert(upsert)
+            if delete.generation.is_current() && upsert.source.fresh_create_record().is_some() =>
+        {
+            let old_address = StateBlockAddress::new(
+                delete.id.provider.clone(),
+                delete.id.resource_type.clone(),
+                delete.id.identity().clone(),
+            );
+            if old_address.matches_resource_id(&upsert.resource.id)
+                || old_address.matches_resource_id(moved_origins.origin_for(&upsert.resource.id))
+            {
+                Some(ReplacementRecovery {
+                    target: upsert.resource.id.clone(),
+                    delete: delete.clone(),
+                })
+            } else {
+                None
+            }
+        }
+        ReplacementCreateResult::Upsert(_)
+        | ReplacementCreateResult::Ended
+        | ReplacementCreateResult::Absent => None,
+    };
+    let outcome = classify_replacement_action(
+        delete,
+        create_result,
+        state_file,
+        managed_current,
+        moved_origins,
+        successfully_deleted,
+        schemas,
+    );
+    ClassifiedReplacement { outcome, recovery }
+}
+
+fn classify_replacement_action<S>(
     delete: ReplacementDeleteInput<'_>,
     create_result: ReplacementCreateResult<'_, '_, S>,
     state_file: &StateFile,
@@ -1304,34 +1610,32 @@ fn classify_replacement_outcome<S>(
     moved_origins: &MovedOrigins,
     successfully_deleted: &HashSet<DeletedInstanceKey>,
     schemas: &SchemaRegistry,
-) -> Result<ReplacementOutcome, AppError> {
+) -> ReplacementOutcome {
     match delete.generation {
         EffectGeneration::Current => {}
         EffectGeneration::Deposed(key) => {
-            return Ok(
-                if delete_succeeded(
-                    successfully_deleted,
-                    delete.id,
-                    delete.generation,
-                    delete.identifier,
-                ) {
-                    ReplacementOutcome::DeposedDeleteSucceeded(PlannedRemoveDeposed {
-                        id: delete.id.clone(),
-                        key: key.clone(),
-                    })
-                } else {
-                    ReplacementOutcome::KeepOld
-                },
-            );
+            return if delete_succeeded(
+                successfully_deleted,
+                delete.id,
+                delete.generation,
+                delete.identifier,
+            ) {
+                ReplacementOutcome::DeposedDeleteSucceeded(PlannedRemoveDeposed {
+                    id: delete.id.clone(),
+                    key: key.clone(),
+                })
+            } else {
+                ReplacementOutcome::KeepOld
+            };
         }
     }
     let create_upsert = match create_result {
         ReplacementCreateResult::Upsert(upsert) => Some(upsert),
-        ReplacementCreateResult::Ended => return Ok(ReplacementOutcome::CurrentRowOnly),
+        ReplacementCreateResult::Ended => return ReplacementOutcome::CurrentRowOnly,
         ReplacementCreateResult::Absent => None,
     };
     let create_result = create_upsert.filter(|upsert| upsert.source.is_create_result());
-    Ok(match create_result {
+    match create_result {
         Some(upsert)
             if delete_succeeded(
                 successfully_deleted,
@@ -1359,9 +1663,9 @@ fn classify_replacement_outcome<S>(
         Some(upsert) => {
             let new_identifier = upsert.source.created_identifier();
             if new_identifier == Some(delete.identifier) {
-                return Ok(ReplacementOutcome::CurrentRowOnly);
+                return ReplacementOutcome::CurrentRowOnly;
             }
-            ReplacementOutcome::CreateAppliedDeposeOld(planned_depose(
+            ReplacementOutcome::CreateAppliedDeposeOld(Box::new(planned_depose(
                 delete,
                 upsert.resource,
                 schemas
@@ -1370,7 +1674,7 @@ fn classify_replacement_outcome<S>(
                 state_file,
                 managed_current,
                 moved_origins,
-            )?)
+            )))
         }
         None if delete_succeeded(
             successfully_deleted,
@@ -1392,7 +1696,7 @@ fn classify_replacement_outcome<S>(
             ReplacementOutcome::DeleteSucceededCreateAbsent(delete.id.clone())
         }
         None => ReplacementOutcome::KeepOld,
-    })
+    }
 }
 
 fn replacement_create_result<'upsert, 'resource, S>(
@@ -1426,7 +1730,7 @@ fn planned_depose<S>(
     state_file: &StateFile,
     managed_current: &HashMap<ResourceId, Current>,
     moved_origins: &MovedOrigins,
-) -> Result<PlannedDepose, AppError> {
+) -> PlannedDepose {
     let existing = moved_origins.find_persisted_row_at_address(state_file, delete.id.as_inner());
     let current = managed_current.get(delete.id.as_inner());
     let current_state = current.and_then(|current| match current {
@@ -1438,7 +1742,7 @@ fn planned_depose<S>(
     });
     let existing_attributes = existing.and_then(ResourceState::persisted_attributes);
 
-    let attributes = if let Some(existing) = existing
+    let encoded_attributes = if let Some(existing) = existing
         && existing.identifier().map(AppliedIdentifier::as_str) == Some(delete.identifier)
     {
         // Desired secret shapes only mask values carried by the old
@@ -1464,9 +1768,7 @@ fn planned_depose<S>(
             Ok(DeposedAttributes::default())
         }
     }
-    .map_err(|source| {
-        AppError::from_resource_state_encoding(delete.id.as_inner().clone(), source)
-    })?;
+    .map_err(|source| AppError::from_resource_state_encoding(delete.id.as_inner().clone(), source));
 
     let refreshed_dependencies = current_state
         .map(PriorInstanceDestroyDependencies::from_refreshed_state)
@@ -1476,18 +1778,31 @@ fn planned_depose<S>(
         .map(|rs| rs.dependency_bindings.clone())
         .filter(|bindings| !bindings.is_empty())
         .or(refreshed_dependencies)
-        .unwrap_or_else(|| delete.prior_dependencies.into_persisted());
+        .unwrap_or_else(|| delete.prior_dependencies.clone().into_persisted());
 
-    Ok(PlannedDepose {
+    assemble_deposed_generation(delete, dependency_bindings, encoded_attributes)
+}
+
+fn assemble_deposed_generation(
+    delete: ReplacementDeleteInput<'_>,
+    dependency_bindings: carina_core::resource::StateDestroyDependencies,
+    encoded_attributes: Result<DeposedAttributes, AppError>,
+) -> PlannedDepose {
+    let (attributes, encoding_failure) = match encoded_attributes {
+        Ok(attributes) => (attributes, None),
+        Err(error) => (DeposedAttributes::default(), Some(error)),
+    };
+    PlannedDepose {
         id: delete.id.clone(),
+        encoding_failure,
         instance: DeposedInstance::from_persisted_attributes(
             DeposedKey::new_unique(),
-            delete.identifier.to_string(),
+            delete.identifier.to_owned(),
             delete.provider_instance,
             attributes,
             dependency_bindings,
         ),
-    })
+    }
 }
 
 fn delete_input_from_effect<'a, S>(
@@ -1562,7 +1877,7 @@ fn plan_displaced_identifier_deposes<S>(
     input: &DecomposeInput<'_, '_, S>,
     moved_origins: &MovedOrigins,
     removals: &ApplyStateRemovals,
-) -> Result<(), AppError> {
+) {
     let create_side_ids = create_side_upsert_ids(input.plan);
     for (id, upsert) in &wb.upserts {
         if !upsert.source.is_create_result() {
@@ -1581,10 +1896,17 @@ fn plan_displaced_identifier_deposes<S>(
         else {
             continue;
         };
-        if !input.failed_refreshes.contains(id.as_inner())
-            && removals.confirms_displaced_missing(input.state_file, id.as_inner())?
-        {
-            continue;
+        if !input.failed_refreshes.contains(id.as_inner()) {
+            match removals.confirms_displaced_missing(input.state_file, id.as_inner()) {
+                Ok(true) => continue,
+                Ok(false) => {}
+                Err(error) => {
+                    wb.failed_rows.insert(id.as_inner().clone());
+                    wb.failures
+                        .push(PendingRowFailure::new(id.into_inner(), error));
+                    continue;
+                }
+            }
         }
         let new_identifier = upsert.source.created_identifier();
         if new_identifier == Some(displaced_identifier) {
@@ -1623,9 +1945,8 @@ fn plan_displaced_identifier_deposes<S>(
             input.state_file,
             input.managed_current,
             moved_origins,
-        )?);
+        ));
     }
-    Ok(())
 }
 
 /// Build the typed writeback plan from the raw apply inputs.
@@ -1654,7 +1975,13 @@ struct DecomposeInput<'a, 's, S = ModuleSource> {
 fn decompose<'a, S>(input: DecomposeInput<'a, '_, S>) -> Result<WritebackPlan<'a, S>, AppError> {
     let moved_origins = MovedOrigins::from_plan(input.plan);
     let removals = explicit_removals_for_test(input.plan);
-    decompose_with_moved_origins(input, &moved_origins, &[], &removals)
+    let resolved_removals = ResolvedStateRemovals::new(input.plan, &removals)?;
+    let mut writeback =
+        decompose_with_moved_origins(input, &moved_origins, &[], &removals, &resolved_removals);
+    if !writeback.failures.is_empty() {
+        return Err(writeback.failures.remove(0).into_cause());
+    }
+    Ok(writeback)
 }
 
 fn decompose_with_moved_origins<'a, S>(
@@ -1662,7 +1989,8 @@ fn decompose_with_moved_origins<'a, S>(
     moved_origins: &MovedOrigins,
     runtime_replacements: &'a [carina_core::replacement::ReplacementWriteback],
     removals: &ApplyStateRemovals,
-) -> Result<WritebackPlan<'a, S>, AppError> {
+    resolved_removals: &ResolvedStateRemovals,
+) -> WritebackPlan<'a, S> {
     let state_file = input.state_file;
     let sorted_resources = input.sorted_resources;
     let runtime_synthesized_resources = input.runtime_synthesized_resources;
@@ -1707,37 +2035,38 @@ fn decompose_with_moved_origins<'a, S>(
     }
 
     for resource in sorted_resources {
-        if let Some(applied) = applied_states.get(&resource.id) {
-            add_applied(&mut wb, resource, applied)?;
-        } else if failed_refreshes.contains(&resource.id) {
-            // Refresh failed; we don't know whether the live resource
-            // still exists, so leave any pre-existing row untouched.
-            continue;
-        } else if let Some(current) = managed_current.get(&resource.id) {
-            match current {
-                // This projection can be synthesized from a snapshot. Only
-                // classified recovery evidence can retire the persisted row.
-                Current::Absent(_state) => {}
-                Current::Present(present) => {
-                    wb.add_upsert(resource, UpsertSource::CurrentPresent(present.state()))?
+        let row_result = (|| -> Result<(), WritebackConflict> {
+            if let Some(applied) = applied_states.get(&resource.id) {
+                add_applied(&mut wb, resource, applied)?;
+            } else if failed_refreshes.contains(&resource.id) {
+                return Ok(());
+            } else if let Some(current) = managed_current.get(&resource.id) {
+                match current {
+                    Current::Absent(_) => {}
+                    Current::Present(present) => {
+                        wb.add_upsert(resource, UpsertSource::CurrentPresent(present.state()))?
+                    }
+                    Current::CreateInFlight(pending) => {
+                        wb.add_upsert(resource, UpsertSource::CurrentCreateInFlight(pending))?
+                    }
+                    Current::CreateOutcomeUnknown(unknown) => {
+                        wb.add_upsert(resource, UpsertSource::CurrentCreateOutcomeUnknown(unknown))?
+                    }
+                    Current::MissingIdentifier(state) => wb.add_upsert(
+                        resource,
+                        UpsertSource::CurrentMissingIdentifier(state.state()),
+                    )?,
                 }
-                Current::CreateInFlight(pending) => {
-                    wb.add_upsert(resource, UpsertSource::CurrentCreateInFlight(pending))?
-                }
-                Current::CreateOutcomeUnknown(unknown) => {
-                    wb.add_upsert(resource, UpsertSource::CurrentCreateOutcomeUnknown(unknown))?
-                }
-                Current::MissingIdentifier(state) => wb.add_upsert(
-                    resource,
-                    UpsertSource::CurrentMissingIdentifier(state.state()),
-                )?,
             }
-        }
+            Ok(())
+        })();
+        wb.note_conflict(row_result);
     }
 
     for resource in runtime_synthesized_resources {
         if let Some(applied) = applied_states.get(&resource.id) {
-            add_applied(&mut wb, resource, applied)?;
+            let row_result = add_applied(&mut wb, resource, applied);
+            wb.note_conflict(row_result);
         }
     }
 
@@ -1768,112 +2097,114 @@ fn decompose_with_moved_origins<'a, S>(
         .collect();
 
     for (idx, effect) in plan.effects().iter().enumerate() {
-        if let Some(replacement) = replacement_by_delete_idx.get(&idx) {
-            let previous_attributes =
-                plan.replacement_previous_attributes_for_state_writeback(replacement.delete_idx);
-            if let Some(delete) = delete_input_from_effect(effect, previous_attributes) {
-                let create_id = plan.effects()[replacement.create_idx].resource_id();
-                let outcome = classify_replacement_outcome(
-                    delete,
-                    replacement_create_result(create_id, &wb.upserts, applied_states),
-                    state_file,
-                    managed_current,
-                    moved_origins,
-                    successfully_deleted,
-                    schemas,
-                )?;
-                wb.apply_replacement_outcome(outcome)?;
-            }
-            continue;
-        }
-
-        if let Effect::Delete {
-            id,
-            identifier,
-            generation,
-            ..
-        } = effect
-        {
-            let key = DeletedInstanceKey::new(
-                id.as_inner().clone(),
-                generation.clone(),
-                identifier.as_str().to_owned(),
-            );
-            if let Some((target, old, previous)) = runtime_by_delete.get(&key) {
-                let mut delete = delete_input_from_deferred(old);
-                delete.previous_attributes = Some(*previous);
-                let outcome = classify_replacement_outcome(
-                    delete,
-                    replacement_create_result(target.as_inner(), &wb.upserts, applied_states),
-                    state_file,
-                    managed_current,
-                    moved_origins,
-                    successfully_deleted,
-                    schemas,
-                )?;
-                wb.apply_replacement_outcome(outcome)?;
-                continue;
-            }
-        }
-
-        if let Effect::DeferredReplace(payload) = effect {
-            for delete in &payload.deletes {
-                let key = delete.instance_key();
-                let mut delete = delete_input_from_deferred(delete);
-                let target = if let Some((target, _old, previous)) = runtime_by_delete.get(&key) {
-                    delete.previous_attributes = Some(*previous);
-                    target.as_inner()
-                } else {
-                    delete.id.as_inner()
-                };
-                let create_result = replacement_create_result(target, &wb.upserts, applied_states);
-                let outcome = classify_replacement_outcome(
-                    delete,
-                    create_result,
-                    state_file,
-                    managed_current,
-                    moved_origins,
-                    successfully_deleted,
-                    schemas,
-                )?;
-                wb.apply_replacement_outcome(outcome)?;
-            }
-            continue;
-        }
-
-        if let Effect::Delete {
-            id,
-            identifier,
-            generation: generation @ EffectGeneration::Deposed(key),
-            ..
-        } = effect
-            && delete_succeeded(successfully_deleted, id, generation, identifier.as_str())
-        {
-            wb.add_remove_deposed(id.clone(), key.clone());
-        }
-
-        if let Effect::Move(edge) = effect {
-            wb.add_moved_from_row(edge.from().clone())?;
-        } else if let Effect::Remove { id } = effect {
-            match removals.authority(id)? {
-                RemovalAuthority::Explicit => wb.add_cleanup(id.clone())?,
-                RemovalAuthority::RecordedInSavedPlan(recorded) => {
-                    wb.add_cleanup(recorded.id().clone())?;
+        let row_result = (|| -> Result<(), WritebackConflict> {
+            if let Some(replacement) = replacement_by_delete_idx.get(&idx) {
+                let previous_attributes = plan
+                    .replacement_previous_attributes_for_state_writeback(replacement.delete_idx);
+                if let Some(delete) = delete_input_from_effect(effect, previous_attributes) {
+                    let create_id = plan.effects()[replacement.create_idx].resource_id();
+                    let outcome = classify_replacement_outcome(
+                        delete,
+                        replacement_create_result(create_id, &wb.upserts, applied_states),
+                        state_file,
+                        managed_current,
+                        moved_origins,
+                        successfully_deleted,
+                        schemas,
+                    );
+                    wb.apply_replacement_outcome(outcome)?;
                 }
-                // Confirmed retirements use the shared function; already
-                // absent current instances must retain deposed generations.
-                RemovalAuthority::ConfirmedMissing(_) | RemovalAuthority::AlreadyRemoved => {}
+                return Ok(());
             }
-        } else {
-            for id in effect.writeback_cleanup_ids(successfully_deleted) {
-                wb.add_cleanup(id)?;
+
+            if let Effect::Delete {
+                id,
+                identifier,
+                generation,
+                ..
+            } = effect
+            {
+                let key = DeletedInstanceKey::new(
+                    id.as_inner().clone(),
+                    generation.clone(),
+                    identifier.as_str().to_owned(),
+                );
+                if let Some((target, old, previous)) = runtime_by_delete.get(&key) {
+                    let mut delete = delete_input_from_deferred(old);
+                    delete.previous_attributes = Some(*previous);
+                    let outcome = classify_replacement_outcome(
+                        delete,
+                        replacement_create_result(target.as_inner(), &wb.upserts, applied_states),
+                        state_file,
+                        managed_current,
+                        moved_origins,
+                        successfully_deleted,
+                        schemas,
+                    );
+                    wb.apply_replacement_outcome(outcome)?;
+                    return Ok(());
+                }
             }
-        }
+
+            if let Effect::DeferredReplace(payload) = effect {
+                for delete in &payload.deletes {
+                    let key = delete.instance_key();
+                    let mut delete = delete_input_from_deferred(delete);
+                    let target = if let Some((target, _old, previous)) = runtime_by_delete.get(&key)
+                    {
+                        delete.previous_attributes = Some(*previous);
+                        target.as_inner()
+                    } else {
+                        delete.id.as_inner()
+                    };
+                    let create_result =
+                        replacement_create_result(target, &wb.upserts, applied_states);
+                    let outcome = classify_replacement_outcome(
+                        delete,
+                        create_result,
+                        state_file,
+                        managed_current,
+                        moved_origins,
+                        successfully_deleted,
+                        schemas,
+                    );
+                    let claim = wb.apply_replacement_outcome(outcome);
+                    wb.note_conflict(claim);
+                }
+                return Ok(());
+            }
+
+            if let Effect::Delete {
+                id,
+                identifier,
+                generation: generation @ EffectGeneration::Deposed(key),
+                ..
+            } = effect
+                && delete_succeeded(successfully_deleted, id, generation, identifier.as_str())
+            {
+                wb.add_remove_deposed(id.clone(), key.clone());
+            }
+
+            if let Effect::Move(edge) = effect {
+                wb.add_moved_from_row(edge.from().clone())?;
+            } else if let Effect::Remove { id } = effect {
+                if resolved_removals.cleanup(id) {
+                    wb.add_cleanup(id.clone())?;
+                }
+            } else {
+                for id in effect.writeback_cleanup_ids(successfully_deleted) {
+                    let claim = wb.add_cleanup(id);
+                    wb.note_conflict(claim);
+                }
+            }
+            Ok(())
+        })();
+        wb.note_conflict(row_result);
     }
 
-    plan_displaced_identifier_deposes(&mut wb, &input, moved_origins, removals)?;
+    plan_displaced_identifier_deposes(&mut wb, &input, moved_origins, removals);
 
-    Ok(wb)
+    wb
 }
 
 #[cfg(test)]
@@ -1913,7 +2244,8 @@ pub(crate) fn build_state_after_apply<S: Clone>(
         )
         .map_err(AppError::from)?;
 
-    build_state_after_apply_with_comparisons(
+    let recording_base = state_file.clone();
+    let assembled = build_state_after_apply_with_comparisons(
         ApplyStateSave {
             state_file,
             sorted_resources,
@@ -1921,22 +2253,511 @@ pub(crate) fn build_state_after_apply<S: Clone>(
             plan,
             schemas: &complete_schemas,
         },
-        planned_secret_hashes,
-        &comparisons,
-        None,
-        None,
-        &explicit_removals_for_test(plan),
-    )
+        StateAssemblyContext {
+            planned_secret_hashes,
+            comparisons: &comparisons,
+            references: None,
+            final_desired: None,
+            removals: &explicit_removals_for_test(plan),
+            resolved_removals: &ResolvedStateRemovals::new(
+                plan,
+                &explicit_removals_for_test(plan),
+            )?,
+            releases: &resolve_key_releases(plan, &complete_schemas)?,
+            row_encoding: &StateRowEncoding::default(),
+            recording_base: &recording_base,
+        },
+    );
+    let (state, mut failures) = assembled.into_parts();
+    if !failures.is_empty() {
+        return Err(failures.remove(0).into_cause());
+    }
+    Ok(state)
+}
+
+fn upsert_at_address<'a, 'resource, S>(
+    upserts: &'a indexmap::IndexMap<ResourceId, PlannedUpsert<'resource, S>>,
+    id: &ResourceId,
+) -> Option<&'a PlannedUpsert<'resource, S>> {
+    upserts.get(id).or_else(|| {
+        upserts.values().find(|planned| {
+            let resource_id = planned.resource.resolved_id();
+            StateBlockAddress::new(
+                resource_id.provider.clone(),
+                resource_id.resource_type.clone(),
+                resource_id.identity().clone(),
+            )
+            .matches_resource_id(id)
+        })
+    })
+}
+
+struct RowRecoveryInputs<'a> {
+    prior: &'a StateFile,
+    managed_current: &'a HashMap<ResourceId, Current>,
+    moved_origins: &'a MovedOrigins,
+    schemas: &'a SchemaRegistry,
+    successfully_deleted: &'a HashSet<DeletedInstanceKey>,
+    failed_refreshes: &'a HashSet<ResourceId>,
+    removals: &'a ApplyStateRemovals,
+    replacement_recovery: &'a [ReplacementRecovery<'a>],
+}
+
+struct RecoveredGeneration {
+    id: ResolvedResourceId,
+    instance: DeposedInstance,
+    encoding_failure: Option<AppError>,
+}
+
+fn recover_displaced_generation<S>(
+    planned: &PlannedUpsert<'_, S>,
+    inputs: &RowRecoveryInputs<'_>,
+    deposes: &[RecoveredGeneration],
+    failures: &mut Vec<PendingRowFailure>,
+) -> Option<RecoveredGeneration> {
+    let id = planned.resource.resolved_id();
+    let existing = inputs
+        .moved_origins
+        .find_persisted_row_at_address(inputs.prior, &id)?;
+    let identifier = existing.identifier()?.as_str();
+    if (planned.source.created_identifier() == Some(identifier)
+        && existing.provider_instance() == id.provider_instance.as_deref())
+        || deposes.iter().any(|old| {
+            (old.id == id || old.id == existing.id())
+                && old.instance.identifier == identifier
+                && old.instance.provider_instance == existing.directives().provider_instance
+        })
+        || [id.as_inner(), inputs.moved_origins.origin_for(&id)]
+            .into_iter()
+            .any(|address| {
+                identifier_was_successfully_deleted(
+                    inputs.successfully_deleted,
+                    &ResolvedResourceId::new(address.clone()),
+                    &existing.directives().provider_instance,
+                    identifier,
+                )
+            })
+    {
+        return None;
+    }
+    if !inputs.failed_refreshes.contains(id.as_inner()) {
+        match inputs
+            .removals
+            .confirms_displaced_missing(inputs.prior, &id)
+        {
+            Ok(true) => return None,
+            Ok(false) => {}
+            Err(error) => failures.push(PendingRowFailure::new(id.as_inner().clone(), error)),
+        }
+    }
+    let depose = planned_depose(
+        ReplacementDeleteInput {
+            id: &id,
+            identifier,
+            provider_instance: existing.directives().provider_instance.clone(),
+            generation: &EffectGeneration::Current,
+            previous_attributes: None,
+            prior_dependencies: PriorInstanceDestroyDependencies::default(),
+        },
+        planned.resource,
+        inputs
+            .schemas
+            .get_for(planned.resource)
+            .map(|schema| schema.schema().as_schema()),
+        inputs.prior,
+        inputs.managed_current,
+        inputs.moved_origins,
+    );
+    Some(RecoveredGeneration {
+        id: depose.id,
+        instance: depose.instance,
+        encoding_failure: depose.encoding_failure,
+    })
+}
+
+fn recover_failed_upsert<S>(
+    state: &mut StateFile,
+    planned: &PlannedUpsert<'_, S>,
+    inputs: &RowRecoveryInputs<'_>,
+    failures: &mut Vec<PendingRowFailure>,
+) -> Option<StateRowFallback> {
+    let id = &planned.resource.id;
+    let Some(record) = planned.source.fresh_create_record() else {
+        if let UpsertSource::Complete {
+            state: updated,
+            request,
+        } = &planned.source
+            && matches!(
+                request.kind(),
+                carina_core::executor::AcceptedRequestKind::Update { .. }
+            )
+            && let Some(identifier) = &updated.identifier
+            && let Ok(identifier) = AppliedIdentifier::new(identifier)
+        {
+            state.update_applied_identifier(
+                &ResolvedResourceId::new(inputs.moved_origins.origin_for(id).clone()),
+                identifier,
+            );
+        }
+        return None;
+    };
+    let existing = inputs
+        .moved_origins
+        .find_persisted_row_at_address(inputs.prior, id);
+    if existing
+        .and_then(ResourceState::identifier)
+        .map(AppliedIdentifier::as_str)
+        == planned.source.created_identifier()
+        && planned.source.created_identifier().is_some()
+        && existing.is_some_and(|row| row.id().as_inner() == id)
+    {
+        return None;
+    }
+    let mut old_generations = Vec::new();
+    for recovery in inputs
+        .replacement_recovery
+        .iter()
+        .filter(|recovery| &recovery.target == id)
+    {
+        let depose = planned_depose(
+            recovery.delete.clone(),
+            planned.resource,
+            inputs
+                .schemas
+                .get_for(planned.resource)
+                .map(|schema| schema.schema().as_schema()),
+            inputs.prior,
+            inputs.managed_current,
+            inputs.moved_origins,
+        );
+        old_generations.push(RecoveredGeneration {
+            id: depose.id,
+            instance: depose.instance,
+            encoding_failure: depose.encoding_failure,
+        });
+    }
+    if let Some(depose) = recover_displaced_generation(planned, inputs, &old_generations, failures)
+    {
+        old_generations.push(depose);
+    }
+    state.record_failed_create(
+        planned.resource,
+        record,
+        existing,
+        old_generations.into_iter().filter_map(|mut depose| {
+            let deleted = |address: &ResourceId| {
+                identifier_was_successfully_deleted(
+                    inputs.successfully_deleted,
+                    &ResolvedResourceId::new(address.clone()),
+                    &depose.instance.provider_instance,
+                    &depose.instance.identifier,
+                )
+            };
+            // Only live Current instances may become new deposed generations.
+            if deleted(depose.id.as_inner())
+                || deleted(inputs.moved_origins.origin_for(id))
+                || deleted(id)
+            {
+                return None;
+            }
+            if let Some(error) = depose.encoding_failure.take() {
+                failures.push(PendingRowFailure::deposed(
+                    id.clone(),
+                    &depose.instance,
+                    error,
+                ));
+            }
+            Some(depose.instance)
+        }),
+    );
+    Some(StateRowFallback::CreateOutcomeUnknown {
+        address: Box::new(record.id().clone()),
+        identifier: planned.source.created_identifier().map(str::to_owned),
+    })
+}
+
+fn reconcile_successful_deletes<S>(
+    state: &mut StateFile,
+    successfully_deleted: &HashSet<DeletedInstanceKey>,
+    failed_rows: &[PendingRowFailure],
+    upserts: &indexmap::IndexMap<ResourceId, PlannedUpsert<'_, S>>,
+    plan: &Plan<S>,
+) {
+    if successfully_deleted.is_empty() || failed_rows.is_empty() {
+        return;
+    }
+    let failed_addresses: Vec<_> = failed_rows
+        .iter()
+        .filter_map(|failure| {
+            let id = &failure.id;
+            Some(StateBlockAddress::new(
+                id.provider.clone(),
+                id.resource_type.clone(),
+                id.identity()?.clone(),
+            ))
+        })
+        .collect();
+    let removals: Vec<_> = state
+        .resources()
+        .iter()
+        .filter_map(|row| {
+            let id = row.id();
+            let address = StateBlockAddress::new(
+                id.provider.clone(),
+                id.resource_type.clone(),
+                id.identity().clone(),
+            );
+            let mut addresses = vec![id.as_inner()];
+            for authority in plan.move_authorities() {
+                if address.matches_resource_id(authority.from())
+                    || address.matches_resource_id(authority.to())
+                {
+                    addresses.extend([authority.from(), authority.to()]);
+                }
+            }
+            // Normally recorded rows already applied their deletes through the plan.
+            if !addresses.iter().any(|id| {
+                failed_addresses
+                    .iter()
+                    .any(|address| address.matches_resource_id(id))
+            }) {
+                return None;
+            }
+            let deleted = |generation: EffectGeneration,
+                           identifier: &str,
+                           provider_instance: &Option<String>| {
+                addresses.iter().any(|address| {
+                    let mut instance_id = (*address).clone();
+                    instance_id.provider_instance = provider_instance.clone();
+                    successfully_deleted.contains(&DeletedInstanceKey::new(
+                        instance_id,
+                        generation.clone(),
+                        identifier,
+                    ))
+                })
+            };
+            let recreated = addresses
+                .iter()
+                .filter_map(|address| upsert_at_address(upserts, address))
+                .any(|planned| {
+                    let create_returned = match &planned.source {
+                        UpsertSource::Complete { request, .. } => matches!(
+                            request.kind(),
+                            carina_core::executor::AcceptedRequestKind::Create(_)
+                        ),
+                        UpsertSource::Observed(_) | UpsertSource::CreateInFlight(_) => true,
+                        _ => false,
+                    };
+                    create_returned
+                        && planned.source.created_identifier().is_some()
+                        && planned.source.created_identifier()
+                            == row.identifier().map(AppliedIdentifier::as_str)
+                        && planned.resource.id.provider_instance.as_deref()
+                            == row.provider_instance()
+                });
+            let clear_current = !recreated
+                && row.identifier().is_some_and(|identifier| {
+                    deleted(
+                        EffectGeneration::Current,
+                        identifier.as_str(),
+                        &row.directives().provider_instance,
+                    )
+                });
+            let deposed: Vec<_> = row
+                .deposed
+                .iter()
+                .filter(|old| {
+                    deleted(
+                        EffectGeneration::Deposed(old.key.clone()),
+                        &old.identifier,
+                        &old.provider_instance,
+                    )
+                })
+                .map(|old| old.key.clone())
+                .collect();
+            let clear_current =
+                clear_current || (!row.has_current_instance() && !deposed.is_empty());
+            (clear_current || !deposed.is_empty()).then_some((id, clear_current, deposed))
+        })
+        .collect();
+    for (id, clear_current, deposed) in removals {
+        for key in deposed {
+            state.remove_deposed_generation(
+                &id.provider,
+                &id.resource_type,
+                id.identity_str(),
+                &key,
+            );
+        }
+        // Clear last so an address with no surviving instances is removed.
+        if clear_current {
+            state.clear_current_instance_preserving_address_metadata(
+                &id.provider,
+                &id.resource_type,
+                id.identity_str(),
+            );
+        }
+    }
+}
+
+fn retained_current(row: &ResourceState) -> RetainedCurrentInstance {
+    match row.current() {
+        CurrentInstance::Applied { .. } => RetainedCurrentInstance::Applied,
+        CurrentInstance::MissingIdentifier { .. } => RetainedCurrentInstance::MissingIdentifier,
+        CurrentInstance::CreateInFlight { .. } => RetainedCurrentInstance::CreateInFlight,
+        CurrentInstance::CreateOutcomeUnknown { .. } => {
+            RetainedCurrentInstance::CreateOutcomeUnknown
+        }
+        CurrentInstance::None => RetainedCurrentInstance::None,
+    }
+}
+
+fn row_at_address<'a>(state: &'a StateFile, id: &ResourceId) -> Option<&'a ResourceState> {
+    state.find_resource(&id.provider, &id.resource_type, id.identity_str()?)
+}
+
+fn move_source_for_row<S>(plan: &Plan<S>, id: &ResourceId) -> Option<ResourceId> {
+    let address = StateBlockAddress::new(
+        id.provider.clone(),
+        id.resource_type.clone(),
+        id.identity()?.clone(),
+    );
+    plan.move_authorities()
+        .find(|authority| {
+            address.matches_resource_id(authority.from())
+                || address.matches_resource_id(authority.to())
+        })
+        .map(|authority| authority.from().clone())
+}
+
+fn retained_row_fallback<S>(
+    state: &StateFile,
+    id: &ResourceId,
+    plan: &Plan<S>,
+    successfully_deleted: &HashSet<DeletedInstanceKey>,
+) -> StateRowFallback {
+    let source = move_source_for_row(plan, id);
+    let Some(row) = row_at_address(state, source.as_ref().unwrap_or(id)) else {
+        return StateRowFallback::NoRow;
+    };
+    if source.is_none()
+        && row.identifier().is_some_and(|identifier| {
+            identifier_was_successfully_deleted(
+                successfully_deleted,
+                &row.id(),
+                &row.directives().provider_instance,
+                identifier.as_str(),
+            )
+        })
+    {
+        return StateRowFallback::PriorRowKeptAfterDelete;
+    }
+    StateRowFallback::PriorRow {
+        source: source.map(Box::new),
+        current: retained_current(row),
+    }
+}
+
+fn unencoded_deposed_is_recorded<S>(
+    state: &StateFile,
+    failure: &PendingRowFailure,
+    plan: &Plan<S>,
+) -> bool {
+    let RowFailureContext::DeposedAttributes {
+        identifier,
+        provider_instance,
+    } = &failure.context
+    else {
+        return false;
+    };
+    let source = move_source_for_row(plan, &failure.id);
+    [Some(&failure.id), source.as_ref()]
+        .into_iter()
+        .flatten()
+        .filter_map(|id| row_at_address(state, id))
+        .any(|row| {
+            row.deposed.iter().any(|old| {
+                &old.identifier == identifier
+                    && &old.provider_instance == provider_instance
+                    && old.persisted_attributes().is_empty()
+            })
+        })
+}
+
+fn finish_row_failures<S>(
+    state: &StateFile,
+    pending: Vec<PendingRowFailure>,
+    restored_rows: &indexmap::IndexSet<ResourceId>,
+    recovered_fallbacks: &HashMap<ResourceId, StateRowFallback>,
+    plan: &Plan<S>,
+    successfully_deleted: &HashSet<DeletedInstanceKey>,
+) -> Vec<StateRowFailure> {
+    // Restoration can undo earlier release/depose writes, and successful deletes
+    // can remove a restored current instance. Decide the retained-row fallback
+    // here, at the end of recovery, so all causes describe the final row.
+    let unencoded_deposed: HashSet<_> = pending
+        .iter()
+        .filter(|failure| unencoded_deposed_is_recorded(state, failure, plan))
+        .map(|failure| failure.id.clone())
+        .collect();
+    pending
+        .into_iter()
+        .map(|failure| {
+            let recovered = || {
+                recovered_fallbacks
+                    .get(&failure.id)
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        retained_row_fallback(state, &failure.id, plan, successfully_deleted)
+                    })
+            };
+            let fallback = match &failure.context {
+                RowFailureContext::DeposedAttributes { identifier, .. }
+                    if unencoded_deposed_is_recorded(state, &failure, plan) =>
+                {
+                    StateRowFallback::DeposedWithoutAttributes {
+                        identifier: identifier.clone(),
+                    }
+                }
+                RowFailureContext::KeyRelease if !restored_rows.contains(&failure.id) => {
+                    StateRowFallback::KeyReleaseNotRecorded {
+                        deposed_attributes_missing: unencoded_deposed.contains(&failure.id),
+                    }
+                }
+                _ => recovered(),
+            };
+            StateRowFailure::new(failure.id, fallback, failure.cause)
+        })
+        .collect()
+}
+
+struct StateAssemblyContext<'a> {
+    planned_secret_hashes: Option<&'a HashMap<ResourceId, PersistedAttributes>>,
+    comparisons: &'a ResolvedComparisonTable,
+    references: Option<&'a carina_core::references::ResolvedReferences>,
+    final_desired: Option<&'a crate::wiring::ReleaseWitness>,
+    removals: &'a ApplyStateRemovals,
+    resolved_removals: &'a ResolvedStateRemovals,
+    releases: &'a [(usize, carina_core::schema::FieldName)],
+    row_encoding: &'a StateRowEncoding,
+    recording_base: &'a StateFile,
 }
 
 fn build_state_after_apply_with_comparisons<S: Clone>(
     save: ApplyStateSave<'_, S>,
-    planned_secret_hashes: Option<&HashMap<ResourceId, PersistedAttributes>>,
-    comparisons: &ResolvedComparisonTable,
-    references: Option<&carina_core::references::ResolvedReferences>,
-    final_desired: Option<&crate::wiring::ReleaseWitness>,
-    removals: &ApplyStateRemovals,
-) -> Result<StateFile, AppError> {
+    context: StateAssemblyContext<'_>,
+) -> AssembledState {
+    let StateAssemblyContext {
+        planned_secret_hashes,
+        comparisons,
+        references,
+        final_desired,
+        removals,
+        resolved_removals,
+        releases,
+        row_encoding,
+        recording_base,
+    } = context;
     let ApplyStateSave {
         state_file,
         sorted_resources,
@@ -1949,11 +2770,12 @@ fn build_state_after_apply_with_comparisons<S: Clone>(
     let applied_states = &cumulative.applied_states;
     let successfully_deleted = &cumulative.successfully_deleted;
     let failed_refreshes = &cumulative.failed_refreshes;
+    let prior = recording_base;
     let mut state = state_file;
-    removals.apply_to(&mut state, plan.effects())?;
+    let removal_failures = resolved_removals.apply_to(&mut state);
     let moved_origins = MovedOrigins::from_plan(plan);
 
-    let writeback = decompose_with_moved_origins(
+    let mut writeback = decompose_with_moved_origins(
         DecomposeInput {
             state_file: &state,
             sorted_resources,
@@ -1968,130 +2790,175 @@ fn build_state_after_apply_with_comparisons<S: Clone>(
         &moved_origins,
         &cumulative.replacement_writeback,
         removals,
-    )?;
+        resolved_removals,
+    );
+    for (id, error) in removal_failures {
+        writeback.fail(id, error);
+    }
     let create_resources = carina_state::CreateRowResources::new(
         sorted_resources
             .iter()
             .chain(runtime_synthesized_resources.iter()),
-    )?;
+    );
     for (id, planned) in &writeback.upserts {
-        let resource = planned.resource;
-        let existing = moved_origins.find_persisted_row(&state, id);
-        let preferred_hashes = planned_secret_hashes.and_then(|hashes| hashes.get(id));
-        let resolved_comparison = comparisons
-            .comparison_for(&resource.id)
-            .map_err(AppError::from)?;
-        let owner_schema = resolved_comparison.owner_schema();
-        let resource_state = carina_core::differ::AuthoringComparison::with_authoring(
-            references,
-            &resource.id,
-            |comparison| {
-                let schema = Some(owner_schema.schema().as_schema());
-                Ok::<_, AppError>(match &planned.source {
-                    UpsertSource::Complete { state, request } => {
-                        crate::wiring::write_resource_state(
-                            resource,
-                            carina_state::ResourceStateWrite::Provider {
-                                state,
-                                basis: RowBasis::Applied(request),
-                            },
-                            existing,
-                            schema,
-                            final_desired,
-                            preferred_hashes,
-                            comparison,
-                        )
-                        .map_err(|source| {
-                            AppError::from_resource_state_encoding(id.clone(), source)
-                        })?
-                    }
-                    UpsertSource::Imported(state) => {
-                        // Import sends no resource attributes, so it establishes no
-                        // write-only baseline. An updatable key is sent by the next
-                        // plan; a create-only key remains subject to the #1232 guard.
-                        crate::wiring::write_resource_state(
-                            resource,
-                            carina_state::ResourceStateWrite::Provider {
-                                state,
-                                basis: RowBasis::Imported,
-                            },
-                            existing,
-                            schema,
-                            final_desired,
-                            preferred_hashes,
-                            comparison,
-                        )
-                        .map_err(|source| {
-                            AppError::from_resource_state_encoding(id.clone(), source)
-                        })?
-                    }
-                    UpsertSource::CurrentPresent(state)
-                    | UpsertSource::CurrentMissingIdentifier(state) => {
-                        crate::wiring::write_resource_state(
-                            resource,
-                            carina_state::ResourceStateWrite::Provider {
-                                state,
-                                basis: RowBasis::Carried,
-                            },
-                            existing,
-                            schema,
-                            final_desired,
-                            preferred_hashes,
-                            comparison,
-                        )
-                        .map_err(|source| {
-                            AppError::from_resource_state_encoding(id.clone(), source)
-                        })?
-                    }
-                    UpsertSource::Observed(identified) => crate::wiring::write_resource_state(
-                        resource,
-                        carina_state::ResourceStateWrite::Observation(identified),
-                        existing,
-                        schema,
-                        final_desired,
-                        preferred_hashes,
-                        comparison,
-                    )
-                    .map_err(|source| AppError::from_resource_state_encoding(id.clone(), source))?,
-                    UpsertSource::CreateInFlight(pending)
-                    | UpsertSource::CurrentCreateInFlight(pending) => {
-                        ResourceState::from_in_flight(
-                            create_resources.in_flight(pending).map_err(|source| {
+        if writeback.failed_rows.contains(id) {
+            continue;
+        }
+        let row_result = (|| -> Result<(), AppError> {
+            let resource = planned.resource;
+            let existing = moved_origins.find_persisted_row(&state, id);
+            create_resources
+                .get(&resource.resolved_id())
+                .map_err(|source| AppError::from_resource_state_encoding(id.clone(), source))?;
+            if !matches!(
+                planned.source,
+                UpsertSource::CreateOutcomeUnknown(_)
+                    | UpsertSource::CurrentCreateOutcomeUnknown(_)
+            ) {
+                row_encoding.check(id)?;
+            }
+            let preferred_hashes = planned_secret_hashes.and_then(|hashes| hashes.get(id));
+            let resolved_comparison = comparisons
+                .comparison_for(&resource.id)
+                .map_err(AppError::from)?;
+            let owner_schema = resolved_comparison.owner_schema();
+            let resource_state = carina_core::differ::AuthoringComparison::with_authoring(
+                references,
+                &resource.id,
+                |comparison| {
+                    let schema = Some(owner_schema.schema().as_schema());
+                    Ok::<_, AppError>(match &planned.source {
+                        UpsertSource::Complete { state, request } => {
+                            crate::wiring::write_resource_state(
+                                resource,
+                                carina_state::ResourceStateWrite::Provider {
+                                    state,
+                                    basis: RowBasis::Applied(request),
+                                },
+                                existing,
+                                schema,
+                                final_desired,
+                                preferred_hashes,
+                                comparison,
+                            )
+                            .map_err(|source| {
                                 AppError::from_resource_state_encoding(id.clone(), source)
-                            })?,
+                            })?
+                        }
+                        UpsertSource::Imported(state) => {
+                            // Import sends no resource attributes, so it establishes no
+                            // write-only baseline. An updatable key is sent by the next
+                            // plan; a create-only key remains subject to the #1232 guard.
+                            crate::wiring::write_resource_state(
+                                resource,
+                                carina_state::ResourceStateWrite::Provider {
+                                    state,
+                                    basis: RowBasis::Imported,
+                                },
+                                existing,
+                                schema,
+                                final_desired,
+                                preferred_hashes,
+                                comparison,
+                            )
+                            .map_err(|source| {
+                                AppError::from_resource_state_encoding(id.clone(), source)
+                            })?
+                        }
+                        UpsertSource::CurrentPresent(state)
+                        | UpsertSource::CurrentMissingIdentifier(state) => {
+                            crate::wiring::write_resource_state(
+                                resource,
+                                carina_state::ResourceStateWrite::Provider {
+                                    state,
+                                    basis: RowBasis::Carried,
+                                },
+                                existing,
+                                schema,
+                                final_desired,
+                                preferred_hashes,
+                                comparison,
+                            )
+                            .map_err(|source| {
+                                AppError::from_resource_state_encoding(id.clone(), source)
+                            })?
+                        }
+                        UpsertSource::Observed(identified) => crate::wiring::write_resource_state(
+                            resource,
+                            carina_state::ResourceStateWrite::Observation(identified),
                             existing,
                             schema,
+                            final_desired,
                             preferred_hashes,
                             comparison,
                         )
                         .map_err(|source| {
                             AppError::from_resource_state_encoding(id.clone(), source)
-                        })?
-                    }
-                    UpsertSource::CreateOutcomeUnknown(unknown)
-                    | UpsertSource::CurrentCreateOutcomeUnknown(unknown) => {
-                        ResourceState::from_unknown_create_outcome(
-                            create_resources
-                                .outcome_unknown(unknown)
-                                .map_err(|source| {
+                        })?,
+                        UpsertSource::CreateInFlight(pending)
+                        | UpsertSource::CurrentCreateInFlight(pending) => {
+                            ResourceState::from_in_flight(
+                                create_resources.in_flight(pending).map_err(|source| {
                                     AppError::from_resource_state_encoding(id.clone(), source)
                                 })?,
-                            existing,
-                            schema,
-                            comparison,
-                        )
-                    }
-                })
-            },
-        )??;
-        state.upsert_resource(resource_state)?;
+                                existing,
+                                schema,
+                                preferred_hashes,
+                                comparison,
+                            )
+                            .map_err(|source| {
+                                AppError::from_resource_state_encoding(id.clone(), source)
+                            })?
+                        }
+                        UpsertSource::CreateOutcomeUnknown(unknown)
+                        | UpsertSource::CurrentCreateOutcomeUnknown(unknown) => {
+                            ResourceState::from_unknown_create_outcome(
+                                create_resources
+                                    .outcome_unknown(unknown)
+                                    .map_err(|source| {
+                                        AppError::from_resource_state_encoding(id.clone(), source)
+                                    })?,
+                                existing,
+                                schema,
+                                comparison,
+                            )
+                        }
+                    })
+                },
+            )??;
+            state.upsert_resource(resource_state)?;
+            Ok(())
+        })();
+        if let Err(error) = row_result {
+            writeback.failed_rows.insert(id.clone());
+            writeback
+                .failures
+                .push(PendingRowFailure::new(id.clone(), error));
+        }
     }
 
-    for planned in writeback.deposes {
-        apply_planned_depose(&mut state, planned)?;
+    for mut planned in writeback.deposes {
+        let id = planned.id.as_inner().clone();
+        if writeback.failed_rows.contains(&id) {
+            continue;
+        }
+        if let Some(error) = planned.encoding_failure.take() {
+            writeback.failures.push(PendingRowFailure::deposed(
+                id.clone(),
+                &planned.instance,
+                error,
+            ));
+        }
+        if let Err(error) = apply_planned_depose(&mut state, planned) {
+            writeback.failed_rows.insert(id.clone());
+            writeback.failures.push(PendingRowFailure::new(id, error));
+        }
     }
 
-    for planned in writeback.remove_deposed {
+    for planned in &writeback.remove_deposed {
+        if writeback.failed_rows.contains(planned.id.as_inner()) {
+            continue;
+        }
         state.remove_deposed_generation(
             &planned.id.provider,
             &planned.id.resource_type,
@@ -2103,6 +2970,9 @@ fn build_state_after_apply_with_comparisons<S: Clone>(
     #[allow(clippy::iter_over_hash_type)]
     // commutative: clearing distinct current rows preserves retained row order
     for id in &writeback.clear_currents {
+        if writeback.failed_rows.contains(id.as_inner()) {
+            continue;
+        }
         state.clear_current_instance_preserving_address_metadata(
             &id.provider,
             &id.resource_type,
@@ -2113,60 +2983,117 @@ fn build_state_after_apply_with_comparisons<S: Clone>(
     #[allow(clippy::iter_over_hash_type)]
     // commutative: removing distinct rows preserves survivor order
     for id in &writeback.cleanups {
+        if writeback.failed_rows.contains(id.as_inner()) {
+            continue;
+        }
         state.remove_resource(&id.provider, &id.resource_type, id.identity_str());
     }
 
-    // State-only keyed-list releases are intentionally applied after all
-    // upserts, so release-only and mixed Update+release plans converge through
-    // one final row write. This helper has no provider handle and accepts only
-    // the typed capability minted by `Effect::as_release_list_keys`.
-    for effect in plan.effects() {
-        let Some(release) = effect.as_release_list_keys() else {
+    for (index, key_field) in releases {
+        let Some(release) = plan.effects()[*index].as_release_list_keys() else {
             continue;
         };
-        let schema = schemas
-            .get(
-                &release.id().provider,
-                &release.id().resource_type,
-                carina_core::schema::SchemaKind::Resource,
-            )
-            .ok_or_else(|| {
-                BackendError::InvalidState(format!(
-                    "cannot apply keyed list release for {}: validated schema is missing",
-                    release.id()
-                ))
-            })?;
-        let keyed = schema
-            .schema()
-            .effective_attribute(release.attribute())
-            .and_then(|attribute| attribute.keyed_partial_update())
-            .ok_or_else(|| {
-                BackendError::InvalidState(format!(
-                    "cannot apply keyed list release for {}.{}: validated keyed partial-update declaration is missing",
-                    release.id(),
-                    release.attribute(),
-                ))
-            })?;
-        if keyed.key_field() != release.key_field() {
-            return Err(BackendError::InvalidState(format!(
-                "cannot apply keyed list release for {}.{}: saved key field '{}' does not match validated schema key field '{}'",
-                release.id(),
-                release.attribute(),
-                release.key_field(),
-                keyed.key_field(),
-            ))
-            .into());
+        if writeback.failed_rows.contains(release.id().as_inner()) {
+            continue;
         }
-        state.release_list_keys(release, keyed.key_field())?;
+        if let Err(error) = state.release_list_keys(release, key_field) {
+            writeback.failures.push(PendingRowFailure {
+                id: release.id().as_inner().clone(),
+                cause: error.into(),
+                context: RowFailureContext::KeyRelease,
+            });
+        }
+    }
+
+    let recovery_inputs = RowRecoveryInputs {
+        prior,
+        managed_current,
+        moved_origins: &moved_origins,
+        schemas,
+        successfully_deleted,
+        failed_refreshes,
+        removals,
+        replacement_recovery: &writeback.replacement_recovery,
+    };
+    let mut restored_rows = writeback.failed_rows.clone();
+    let mut recovered_fallbacks = HashMap::new();
+    for id in &writeback.failed_rows {
+        state.restore_resource_row(prior, id);
+        if let Some(planned) = upsert_at_address(&writeback.upserts, id)
+            && let Some(fallback) = recover_failed_upsert(
+                &mut state,
+                planned,
+                &recovery_inputs,
+                &mut writeback.failures,
+            )
+        {
+            recovered_fallbacks.insert(id.clone(), fallback);
+        }
     }
 
     for authority in plan.move_authorities() {
-        if writeback.moved_from_rows.contains(authority.from()) {
-            state.complete_resource_move(authority)?;
+        let failed_source = writeback.failed_rows.contains(authority.from());
+        let failed_destination = writeback.failed_rows.contains(authority.to());
+        let move_error = if (failed_source || failed_destination)
+            && !recovered_fallbacks.contains_key(authority.to())
+        {
+            None
+        } else if writeback.moved_from_rows.contains(authority.from()) {
+            match state.complete_resource_move(authority) {
+                Ok(_) => continue,
+                Err(error) => Some(error),
+            }
+        } else {
+            continue;
+        };
+        if !recovered_fallbacks.contains_key(authority.from()) {
+            state.restore_resource_row(prior, authority.from());
+            restored_rows.insert(authority.from().clone());
+        }
+        state.restore_resource_row(prior, authority.to());
+        restored_rows.insert(authority.to().clone());
+        let planned = writeback.upserts.get(authority.to());
+        if let Some(error) = move_error {
+            writeback
+                .failures
+                .push(PendingRowFailure::new(authority.to().clone(), error.into()));
+        } else if failed_source && !failed_destination {
+            writeback.failures.push(PendingRowFailure::new(
+                authority.to().clone(),
+                AppError::MoveWritebackBlocked {
+                    from: Box::new(authority.from().clone()),
+                    to: Box::new(authority.to().clone()),
+                },
+            ));
+        }
+        if let Some(planned) = planned
+            && let Some(fallback) = recover_failed_upsert(
+                &mut state,
+                planned,
+                &recovery_inputs,
+                &mut writeback.failures,
+            )
+        {
+            recovered_fallbacks.insert(authority.to().clone(), fallback);
         }
     }
 
-    Ok(state)
+    reconcile_successful_deletes(
+        &mut state,
+        successfully_deleted,
+        &writeback.failures,
+        &writeback.upserts,
+        plan,
+    );
+    let failures = finish_row_failures(
+        &state,
+        writeback.failures,
+        &restored_rows,
+        &recovered_fallbacks,
+        plan,
+        successfully_deleted,
+    );
+    AssembledState { state, failures }
 }
 
 fn apply_planned_depose(state: &mut StateFile, planned: PlannedDepose) -> Result<(), AppError> {
@@ -2346,8 +3273,7 @@ mod post_apply_states_tests {
         .build_state(
             StateFile::new(),
             &carina_core::test_utils::execution_checkpoint(result.clone()),
-        )
-        .unwrap();
+        );
         drop(result);
 
         let post = PostApplyStates::from_execution(
@@ -2764,6 +3690,7 @@ mod post_apply_states_tests {
 
 #[cfg(test)]
 mod apply_state_save_tests {
+    use crate::commands::shared::managed_refresh::MissingStateRetirements;
     use crate::test_support::StoredAuthoringAssertions;
     use carina_core::schema::{
         PatternAttributeSchema, PatternAttributeType, PatternResourceSchema,
@@ -2773,6 +3700,7 @@ mod apply_state_save_tests {
     use carina_core::differ::create_plan_for_test as create_plan;
     use carina_core::effect::{DeferredReplaceDelete, Effect, NonEmptyDeletes};
     use carina_core::explicit::ExplicitFields;
+    use carina_core::hint::ProjectCommand;
     use carina_core::parser::{DeferredForExpression, ForBinding};
     use carina_core::plan::Plan;
     use carina_core::provider::ProviderRouter;
@@ -2782,6 +3710,7 @@ mod apply_state_save_tests {
     };
     use carina_core::schema::SchemaRegistry;
     use carina_state::{CurrentInstance, DeposedInstance, DeposedKey, NameOverride};
+    use std::path::Path;
 
     const LEGACY_SECRET_PREFIX: &str = "_secret:argon2:";
 
@@ -2800,6 +3729,1498 @@ mod apply_state_save_tests {
             )
             .expect("fixture row is unique");
         state
+    }
+
+    fn removal_state() -> StateFile {
+        let mut state = StateFile::new();
+        state
+            .upsert_resource(
+                ResourceState::try_applied("test.resource", "r", "mock", "r-id").unwrap(),
+            )
+            .unwrap();
+        state
+    }
+
+    #[test]
+    fn automatic_remove_without_live_evidence_is_rejected_before_execution() {
+        let mut state = removal_state();
+        let before = serde_json::to_value(&state).unwrap();
+        let mut plan: Plan = Plan::new();
+        plan.add(Effect::Remove {
+            id: ResolvedResourceId::with_provider_identity("mock", "test.resource", "r", None),
+        });
+        let no_evidence = || {
+            ApplyStateRemovals::new(
+                carina_state::ResolvedRemovedClaims::resolve(&[], None),
+                MissingStateRetirements::default(),
+            )
+        };
+        let error = ApplyStateSaveInputs::new(
+            vec![],
+            plan.clone(),
+            SchemaRegistry::new(),
+            None,
+            no_evidence(),
+            &ProviderRouter::new(),
+            None,
+        )
+        .err()
+        .expect("a bare Remove must fail apply setup");
+        assert!(
+            error
+                .to_string()
+                .contains("without an explicit `removed` claim or live not-found evidence")
+        );
+        assert!(
+            super::super::effect_execution::execute_state_only_effects(
+                crate::output_style::ColorMode::Plain,
+                plan.effects(),
+                &no_evidence(),
+            )
+            .is_err()
+        );
+        assert!(
+            ResolvedStateRemovals::new(&plan, &no_evidence())
+                .map(|removals| removals.apply_to(&mut state))
+                .is_err()
+        );
+        assert_eq!(serde_json::to_value(&state).unwrap(), before);
+    }
+
+    #[test]
+    fn already_removed_saved_effect_is_a_noop_and_cannot_retire_current() {
+        let id = ResolvedResourceId::with_provider_identity("mock", "test.resource", "r", None);
+        let mut plan: Plan = Plan::new();
+        plan.add(Effect::Remove { id: id.clone() });
+        let removals = ApplyStateRemovals::new(
+            carina_state::ResolvedRemovedClaims::resolve(&[], None),
+            MissingStateRetirements::default(),
+        )
+        .with_already_removed([id.clone()]);
+        assert_eq!(
+            super::super::effect_execution::execute_state_only_effects(
+                crate::output_style::ColorMode::Plain,
+                plan.effects(),
+                &removals,
+            )
+            .unwrap(),
+            0,
+        );
+        let removals = ResolvedStateRemovals::new(&plan, &removals).unwrap();
+        let mut absent = StateFile::new();
+        assert!(removals.apply_to(&mut absent).is_empty());
+        assert!(absent.resources().is_empty());
+        let mut current = removal_state();
+        let before = serde_json::to_value(&current).unwrap();
+        let failures = removals.apply_to(&mut current);
+        assert_eq!(failures.len(), 1);
+        assert_eq!(&failures[0].0, id.as_inner());
+        assert!(
+            failures[0]
+                .1
+                .to_string()
+                .contains("the persisted current instance changed")
+        );
+        assert_eq!(serde_json::to_value(&current).unwrap(), before);
+    }
+
+    #[test]
+    fn recovery_selects_one_retained_row_fallback_for_all_its_causes() {
+        for (live, moved) in [(true, false), (true, true), (false, false), (false, true)] {
+            let id =
+                ResolvedResourceId::with_provider_identity("mock", "test.resource", "target", None);
+            let source = ResolvedResourceId::with_provider_identity(
+                "mock",
+                "test.resource",
+                if moved { "source" } else { "target" },
+                None,
+            );
+            let old = DeposedInstance::from_persisted_json(
+                DeposedKey::new_unique(),
+                "old-id".into(),
+                None,
+                HashMap::from([("comment".into(), serde_json::json!("before"))]),
+                Default::default(),
+            );
+            let mut row = ResourceState::try_applied(
+                "test.resource",
+                if moved { "source" } else { "target" },
+                "mock",
+                "current-id",
+            )
+            .unwrap();
+            row.deposed.push(old.clone());
+            let mut state = StateFile::new();
+            state.upsert_resource(row).unwrap();
+            if !live {
+                state.clear_current_instance_preserving_address_metadata(
+                    "mock",
+                    "test.resource",
+                    source.identity_str(),
+                );
+            }
+            let mut plan: Plan<ModuleSource> = Plan::new();
+            if moved {
+                plan.add(Effect::Move(carina_core::effect::MoveEdge::for_test(
+                    source.clone(),
+                    id.clone(),
+                    None,
+                )));
+            }
+            let failures = finish_row_failures(
+                &state,
+                vec![
+                    PendingRowFailure::new(
+                        id.as_inner().clone(),
+                        AppError::Validation("row failed".into()),
+                    ),
+                    PendingRowFailure::deposed(
+                        id.as_inner().clone(),
+                        &old,
+                        AppError::Validation("depose failed before restoration".into()),
+                    ),
+                    PendingRowFailure {
+                        id: id.as_inner().clone(),
+                        cause: AppError::Validation("release failed before restoration".into()),
+                        context: RowFailureContext::KeyRelease,
+                    },
+                ],
+                &indexmap::IndexSet::from([id.as_inner().clone()]),
+                &HashMap::new(),
+                &plan,
+                &HashSet::new(),
+            );
+            let expected = if moved {
+                StateRowFallback::PriorRow {
+                    source: Some(Box::new(source.into_inner())),
+                    current: if live {
+                        RetainedCurrentInstance::Applied
+                    } else {
+                        RetainedCurrentInstance::None
+                    },
+                }
+            } else if live {
+                StateRowFallback::PriorRow {
+                    source: None,
+                    current: RetainedCurrentInstance::Applied,
+                }
+            } else {
+                StateRowFallback::PriorRow {
+                    source: None,
+                    current: RetainedCurrentInstance::None,
+                }
+            };
+            assert!(
+                failures
+                    .iter()
+                    .all(|failure| failure.fallback() == &expected)
+            );
+            let message =
+                crate::error::StateRecordingFailures::finish(failures, vec![], Path::new("."))
+                    .unwrap_err()
+                    .to_string();
+            assert_eq!(
+                message.contains(&ProjectCommand::new("state refresh", Path::new(".")).to_string()),
+                live && !moved,
+                "{message}"
+            );
+            assert!(!message.contains("only the key release"), "{message}");
+            assert!(!message.contains("attributes are not"), "{message}");
+        }
+        let state = StateFile::new();
+        let id = ResourceId::with_provider_identity("mock", "test.resource", "target", None);
+        assert_eq!(
+            retained_row_fallback(&state, &id, &Plan::<ModuleSource>::new(), &HashSet::new()),
+            StateRowFallback::NoRow
+        );
+    }
+
+    #[test]
+    fn recorded_depose_and_release_failures_do_not_claim_only_release_failed() {
+        let id = ResourceId::with_provider_identity("mock", "test.resource", "target", None);
+        let old = DeposedInstance::from_persisted_attributes(
+            DeposedKey::new_unique(),
+            "old-id".into(),
+            None,
+            DeposedAttributes::default(),
+            Default::default(),
+        );
+        let mut row =
+            ResourceState::try_applied("test.resource", "target", "mock", "new-id").unwrap();
+        row.deposed.push(old.clone());
+        let mut state = StateFile::new();
+        state.upsert_resource(row).unwrap();
+        let failures = finish_row_failures(
+            &state,
+            vec![
+                PendingRowFailure::deposed(
+                    id.clone(),
+                    &old,
+                    AppError::Validation("depose cause".into()),
+                ),
+                PendingRowFailure {
+                    id,
+                    cause: AppError::Validation("release cause".into()),
+                    context: RowFailureContext::KeyRelease,
+                },
+            ],
+            &indexmap::IndexSet::new(),
+            &HashMap::new(),
+            &Plan::<ModuleSource>::new(),
+            &HashSet::new(),
+        );
+        assert_eq!(
+            failures[0].fallback(),
+            &StateRowFallback::DeposedWithoutAttributes {
+                identifier: "old-id".into()
+            }
+        );
+        assert_eq!(
+            failures[1].fallback(),
+            &StateRowFallback::KeyReleaseNotRecorded {
+                deposed_attributes_missing: true
+            }
+        );
+        let message =
+            crate::error::StateRecordingFailures::finish(failures, vec![], Path::new("."))
+                .unwrap_err()
+                .to_string();
+        assert!(
+            message.contains("old-id is recorded for deletion but its attributes are not"),
+            "{message}"
+        );
+        assert!(!message.contains("only the key release"), "{message}");
+        assert!(!message.contains("carina state refresh"), "{message}");
+    }
+
+    #[test]
+    fn conflicting_row_keeps_prior_and_saves_other_rows() {
+        let target = resolved(Resource::with_provider(
+            "mock",
+            "test.resource",
+            "target",
+            None,
+        ));
+        let sibling = resolved(Resource::with_provider(
+            "mock",
+            "test.resource",
+            "sibling",
+            None,
+        ));
+        let mut prior = StateFile::new();
+        let target_row = ResourceState::try_applied("test.resource", "target", "mock", "prior-id")
+            .unwrap()
+            .with_attribute("comment", serde_json::json!("before"));
+        prior.upsert_resource(target_row.clone()).unwrap();
+        let plan = Plan::new();
+        let inputs = ApplyStateSaveInputs::new_for_test(
+            vec![target.clone(), target.clone(), sibling.clone()],
+            plan.clone(),
+            SchemaRegistry::new(),
+            None,
+            explicit_removals_for_test(&plan),
+        );
+        let mut result = ExecutionResult::empty();
+        for resource in [&target, &sibling] {
+            result.applied_states.insert(
+                resource.id.clone(),
+                Applied::Imported(
+                    State::<carina_core::resource::NoPlaceholder>::existing(
+                        resource.id.clone(),
+                        HashMap::new(),
+                    )
+                    .with_identifier("after-id")
+                    .to_snapshot(),
+                ),
+            );
+        }
+        let (state, failures) = inputs
+            .build_state(
+                prior,
+                &carina_core::test_utils::execution_checkpoint(result),
+            )
+            .into_parts();
+        assert_eq!(failures.len(), 1, "{failures:?}");
+        assert_eq!(failures[0].id(), &target.id);
+        assert!(matches!(
+            failures[0].cause(),
+            AppError::WritebackConflict(_)
+        ));
+        assert_eq!(
+            failures[0].fallback(),
+            &StateRowFallback::PriorRow {
+                source: None,
+                current: RetainedCurrentInstance::Applied
+            }
+        );
+        assert_eq!(
+            serde_json::to_value(state.find_resource_for_id(&target.id).unwrap()).unwrap(),
+            serde_json::to_value(target_row).unwrap()
+        );
+        assert_eq!(
+            state
+                .find_resource_for_id(&sibling.id)
+                .unwrap()
+                .identifier()
+                .unwrap()
+                .as_str(),
+            "after-id"
+        );
+    }
+
+    #[test]
+    fn failed_update_keeps_the_prior_row_with_the_returned_identifier_even_at_a_move_source() {
+        for moved in [false, true] {
+            let resource = resolved(
+                Resource::with_provider("mock", "test.resource", "target", None).with_attribute(
+                    "comment",
+                    Value::Concrete(ConcreteValue::String("after".into())),
+                ),
+            );
+            let source = ResolvedResourceId::with_provider_identity(
+                "mock",
+                "test.resource",
+                if moved { "source" } else { "target" },
+                None,
+            );
+            let mut prior_row = ResourceState::try_applied(
+                "test.resource",
+                source.identity().clone(),
+                "mock",
+                "old-id",
+            )
+            .unwrap()
+            .with_attribute("comment", serde_json::json!("before"));
+            prior_row.binding = Some(absolute_binding("prior_binding"));
+            prior_row.deposed.push(DeposedInstance::from_persisted_json(
+                DeposedKey::new_unique(),
+                "older-id".into(),
+                None,
+                HashMap::new(),
+                Default::default(),
+            ));
+            let mut prior = StateFile::new();
+            prior.upsert_resource(prior_row.clone()).unwrap();
+            let mut plan = Plan::new();
+            if moved {
+                plan.add(Effect::Move(carina_core::effect::MoveEdge::for_test(
+                    source.clone(),
+                    resource.resolved_id(),
+                    None,
+                )));
+            }
+            let inputs = ApplyStateSaveInputs::new_for_test(
+                vec![resource.clone()],
+                plan.clone(),
+                SchemaRegistry::new(),
+                None,
+                explicit_removals_for_test(&plan),
+            )
+            .with_invocation_hooks(&{
+                let mut hooks = crate::runtime::InvocationHooks::default();
+                hooks.fail_state_row = Some(resource.id.to_string());
+                hooks
+            });
+            let mut result = ExecutionResult::empty();
+            result.applied_states.insert(
+                resource.id.clone(),
+                complete_update(
+                    State::<carina_core::resource::NoPlaceholder>::existing(
+                        resource.id.clone(),
+                        HashMap::from([(
+                            "comment".into(),
+                            Value::Concrete(ConcreteValue::String("before".into())),
+                        )]),
+                    )
+                    .with_identifier("old-id")
+                    .to_snapshot(),
+                    State::existing(
+                        resource.id.clone(),
+                        HashMap::from([(
+                            "comment".into(),
+                            Value::Concrete(ConcreteValue::String("after".into())),
+                        )]),
+                    )
+                    .with_identifier("new-id"),
+                    &["comment"],
+                    resource.as_resource(),
+                ),
+            );
+            let (state, failures) = inputs
+                .build_state(
+                    prior,
+                    &carina_core::test_utils::execution_checkpoint(result),
+                )
+                .into_parts();
+            assert_eq!(failures.len(), 1);
+            let mut expected = serde_json::to_value(prior_row).unwrap();
+            expected["current"]["identifier"] = serde_json::json!("new-id");
+            assert_eq!(
+                serde_json::to_value(state.find_resource_for_id(&source).unwrap()).unwrap(),
+                expected
+            );
+            if moved {
+                assert!(state.find_resource_for_id(&resource.id).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn conflicting_unknown_create_keeps_its_own_record() {
+        let target = resolved(Resource::with_provider(
+            "mock",
+            "test.resource",
+            "target",
+            None,
+        ));
+        let sibling = resolved(Resource::with_provider(
+            "mock",
+            "test.resource",
+            "sibling",
+            None,
+        ));
+        let permit = carina_core::test_utils::prepared_write::create_permit(target.as_resource());
+        let request = AcceptedRequest::from_create_permit_for_test(&permit);
+        let carina_core::executor::AcceptedRequestKind::Create(
+            carina_core::executor::CreateProvenance::Fresh(record),
+        ) = request.kind()
+        else {
+            unreachable!()
+        };
+        let record = record.as_ref();
+        let plan = Plan::new();
+        let inputs = ApplyStateSaveInputs::new_for_test(
+            vec![target.clone(), target.clone(), sibling.clone()],
+            plan.clone(),
+            SchemaRegistry::new(),
+            None,
+            explicit_removals_for_test(&plan),
+        );
+        let mut result = ExecutionResult::empty();
+        result.applied_states.insert(
+            target.id.clone(),
+            Applied::CreateOutcomeUnknown(record.clone()),
+        );
+        result.applied_states.insert(
+            sibling.id.clone(),
+            Applied::Imported(
+                State::<carina_core::resource::NoPlaceholder>::existing(
+                    sibling.id.clone(),
+                    HashMap::new(),
+                )
+                .with_identifier("sibling-id")
+                .to_snapshot(),
+            ),
+        );
+        let (state, failures) = inputs
+            .build_state(
+                StateFile::new(),
+                &carina_core::test_utils::execution_checkpoint(result),
+            )
+            .into_parts();
+        assert_eq!(failures.len(), 1);
+        let CurrentInstance::CreateOutcomeUnknown { unknown } =
+            state.find_resource_for_id(&target.id).unwrap().current()
+        else {
+            panic!("an unknown create must retain its record")
+        };
+        assert_eq!(unknown, record);
+        assert_eq!(
+            state
+                .find_resource_for_id(&sibling.id)
+                .unwrap()
+                .identifier()
+                .unwrap()
+                .as_str(),
+            "sibling-id"
+        );
+    }
+
+    #[test]
+    fn failed_fresh_create_uses_its_result_record_and_preserves_equal_identifier() {
+        for existing_identifier in [None, Some("created-id")] {
+            let resource = resolved(
+                Resource::with_provider("mock", "test.resource", "target", None).with_attribute(
+                    "name",
+                    Value::Concrete(ConcreteValue::String("issued-name".into())),
+                ),
+            );
+            let plan = Plan::new();
+            let inputs = ApplyStateSaveInputs::new_for_test(
+                vec![resource.clone()],
+                plan.clone(),
+                SchemaRegistry::new(),
+                None,
+                explicit_removals_for_test(&plan),
+            )
+            .with_invocation_hooks(&{
+                let mut hooks = crate::runtime::InvocationHooks::default();
+                hooks.fail_state_row = Some(resource.id.to_string());
+                hooks
+            });
+            let mut prior = StateFile::new();
+            if let Some(identifier) = existing_identifier {
+                prior
+                    .upsert_resource(
+                        ResourceState::try_applied("test.resource", "target", "mock", identifier)
+                            .unwrap()
+                            .with_attribute("comment", serde_json::json!("before")),
+                    )
+                    .unwrap();
+            }
+            let applied = complete_create(
+                State::existing(resource.id.clone(), HashMap::new()).with_identifier("created-id"),
+                resource.as_resource(),
+            );
+            let Applied::Complete { request, .. } = &applied else {
+                unreachable!()
+            };
+            let carina_core::executor::AcceptedRequestKind::Create(
+                carina_core::executor::CreateProvenance::Fresh(record),
+            ) = request.kind()
+            else {
+                unreachable!()
+            };
+            let expected_record = record.clone();
+            let mut result = ExecutionResult::empty();
+            result.applied_states.insert(resource.id.clone(), applied);
+            let (state, failures) = inputs
+                .build_state(
+                    prior.clone(),
+                    &carina_core::test_utils::execution_checkpoint(result),
+                )
+                .into_parts();
+            assert_eq!(failures.len(), 1);
+            let row = state.find_resource_for_id(&resource.id).unwrap();
+            if existing_identifier.is_some() {
+                assert_eq!(
+                    failures[0].fallback(),
+                    &StateRowFallback::PriorRow {
+                        source: None,
+                        current: RetainedCurrentInstance::Applied
+                    }
+                );
+                assert_eq!(
+                    serde_json::to_value(row).unwrap(),
+                    serde_json::to_value(prior.find_resource_for_id(&resource.id).unwrap())
+                        .unwrap()
+                );
+            } else {
+                let CurrentInstance::CreateOutcomeUnknown { unknown } = row.current() else {
+                    panic!("failed fresh create must block a second create")
+                };
+                assert!(
+                    matches!(failures[0].fallback(), StateRowFallback::CreateOutcomeUnknown { identifier: Some(identifier), .. } if identifier == "created-id")
+                );
+                assert_eq!(unknown, expected_record.as_ref());
+                let error =
+                    crate::error::StateRecordingFailures::finish(failures, vec![], Path::new("."))
+                        .unwrap_err();
+                assert!(error.to_string().contains("created-id"));
+            }
+        }
+    }
+
+    #[test]
+    fn failed_create_row_still_records_successful_deposed_deletes() {
+        let resource = resolved(Resource::with_provider(
+            "mock",
+            "test.resource",
+            "target",
+            None,
+        ));
+        let old_key = DeposedKey::new_unique();
+        let mut prior_row =
+            ResourceState::try_applied("test.resource", "target", "mock", "old-current").unwrap();
+        prior_row
+            .deposed
+            .push(DeposedInstance::from_persisted_attributes(
+                old_key.clone(),
+                "old-deposed".into(),
+                None,
+                DeposedAttributes::default(),
+                Default::default(),
+            ));
+        let mut prior = StateFile::new();
+        prior.upsert_resource(prior_row).unwrap();
+        let mut plan = Plan::new();
+        plan.add(Effect::Create(resource.clone()));
+        plan.add(Effect::Delete {
+            id: resource.resolved_id(),
+            identifier: crate::fixture_applied_identifier("old-deposed"),
+            generation: EffectGeneration::Deposed(old_key.clone()),
+            directives: Default::default(),
+            binding: None,
+            dependencies: Default::default(),
+            explicit_dependencies: Default::default(),
+            blocked_by_updates: Default::default(),
+        });
+        let inputs = ApplyStateSaveInputs::new_for_test(
+            vec![resource.clone()],
+            plan.clone(),
+            SchemaRegistry::new(),
+            None,
+            explicit_removals_for_test(&plan),
+        )
+        .with_invocation_hooks(&{
+            let mut hooks = crate::runtime::InvocationHooks::default();
+            hooks.fail_state_row = Some(resource.id.to_string());
+            hooks
+        });
+        let mut result = ExecutionResult::empty();
+        result.applied_states.insert(
+            resource.id.clone(),
+            complete_create(
+                State::existing(resource.id.clone(), HashMap::new()).with_identifier("new-id"),
+                resource.as_resource(),
+            ),
+        );
+        result.successfully_deleted.insert(DeletedInstanceKey::new(
+            resource.id.clone(),
+            EffectGeneration::Deposed(old_key.clone()),
+            "old-deposed",
+        ));
+        let (state, failures) = inputs
+            .build_state(
+                prior,
+                &carina_core::test_utils::execution_checkpoint(result),
+            )
+            .into_parts();
+        assert_eq!(failures.len(), 1);
+        let row = state.find_resource_for_id(&resource.id).unwrap();
+        assert!(matches!(
+            row.current(),
+            CurrentInstance::CreateOutcomeUnknown { .. }
+        ));
+        assert!(!row.deposed.iter().any(|old| old.key == old_key));
+        assert!(
+            row.deposed
+                .iter()
+                .any(|old| old.identifier == "old-current")
+        );
+    }
+
+    #[test]
+    fn failed_row_fallback_removes_only_the_exact_deleted_deposed_generation() {
+        for moved in [false, true] {
+            for mismatch in [
+                None,
+                Some("generation"),
+                Some("identifier"),
+                Some("provider"),
+            ] {
+                let resource = resolved(Resource::with_provider(
+                    "mock",
+                    "test.resource",
+                    "target",
+                    None,
+                ));
+                let prior_id = ResolvedResourceId::with_provider_identity(
+                    "mock",
+                    "test.resource",
+                    if moved { "source" } else { "target" },
+                    None,
+                );
+                let key = DeposedKey::new_unique();
+                let mut prior_row = ResourceState::try_applied(
+                    "test.resource",
+                    if moved { "source" } else { "target" },
+                    "mock",
+                    "current-id",
+                )
+                .unwrap();
+                for (key, route) in [(key.clone(), "old"), (DeposedKey::new_unique(), "other")] {
+                    prior_row
+                        .deposed
+                        .push(DeposedInstance::from_persisted_attributes(
+                            key,
+                            "deposed-id".into(),
+                            Some(route.into()),
+                            DeposedAttributes::default(),
+                            Default::default(),
+                        ));
+                }
+                let mut prior = StateFile::new();
+                prior.upsert_resource(prior_row.clone()).unwrap();
+                let mut delete_id = resource.id.clone();
+                delete_id.provider_instance = Some("old".into());
+                let mut plan = Plan::new();
+                if moved {
+                    plan.add(Effect::Move(carina_core::effect::MoveEdge::for_test(
+                        prior_id.clone(),
+                        resource.resolved_id(),
+                        None,
+                    )));
+                }
+                plan.add(Effect::Delete {
+                    id: ResolvedResourceId::new(delete_id.clone()),
+                    identifier: crate::fixture_applied_identifier("deposed-id"),
+                    generation: EffectGeneration::Deposed(key.clone()),
+                    directives: Default::default(),
+                    binding: None,
+                    dependencies: Default::default(),
+                    explicit_dependencies: Default::default(),
+                    blocked_by_updates: Default::default(),
+                });
+                let inputs = ApplyStateSaveInputs::new_for_test(
+                    vec![resource.clone()],
+                    plan.clone(),
+                    SchemaRegistry::new(),
+                    None,
+                    explicit_removals_for_test(&plan),
+                )
+                .with_invocation_hooks(&{
+                    let mut hooks = crate::runtime::InvocationHooks::default();
+                    hooks.fail_state_row = Some(resource.id.to_string());
+                    hooks
+                });
+                let mut result = ExecutionResult::empty();
+                result.applied_states.insert(
+                    resource.id.clone(),
+                    Applied::Imported(
+                        State::<carina_core::resource::NoPlaceholder>::existing(
+                            resource.id.clone(),
+                            HashMap::new(),
+                        )
+                        .with_identifier("current-id")
+                        .to_snapshot(),
+                    ),
+                );
+                if mismatch == Some("provider") {
+                    delete_id.provider_instance = Some("unrelated".into());
+                }
+                result.successfully_deleted.insert(DeletedInstanceKey::new(
+                    delete_id,
+                    EffectGeneration::Deposed(if mismatch == Some("generation") {
+                        DeposedKey::new_unique()
+                    } else {
+                        key.clone()
+                    }),
+                    if mismatch == Some("identifier") {
+                        "unrelated-id"
+                    } else {
+                        "deposed-id"
+                    },
+                ));
+                let checkpoint = carina_core::test_utils::execution_checkpoint(result);
+                for _ in 0..2 {
+                    let (state, failures) = inputs.build_state(prior, &checkpoint).into_parts();
+                    assert_eq!(failures.len(), 1);
+                    let row = state.find_resource_for_id(prior_id.as_inner()).unwrap();
+                    assert_eq!(row.identifier(), prior_row.identifier());
+                    assert_eq!(row.persisted_attributes(), prior_row.persisted_attributes());
+                    assert_eq!(
+                        row.deposed.iter().any(|old| old.key == key),
+                        mismatch.is_some()
+                    );
+                    assert!(
+                        row.deposed
+                            .iter()
+                            .any(|old| old.provider_instance.as_deref() == Some("other"))
+                    );
+                    if moved {
+                        assert!(state.find_resource_for_id(&resource.id).is_none());
+                    }
+                    prior = state;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn failed_row_fallback_preserves_deposed_generation_after_current_delete_with_same_identifier()
+    {
+        for moved in [false, true] {
+            let resource = resolved(Resource::with_provider(
+                "mock",
+                "test.resource",
+                "target",
+                None,
+            ));
+            let prior_id = ResolvedResourceId::with_provider_identity(
+                "mock",
+                "test.resource",
+                if moved { "source" } else { "target" },
+                None,
+            );
+            let mut prior_row = ResourceState::try_applied(
+                "test.resource",
+                if moved { "source" } else { "target" },
+                "mock",
+                "current-id",
+            )
+            .unwrap();
+            prior_row.deposed.push(DeposedInstance::from_persisted_json(
+                DeposedKey::new_unique(),
+                "shared-id".into(),
+                None,
+                HashMap::from([("name".into(), serde_json::json!("old-name"))]),
+                Default::default(),
+            ));
+            let mut prior = StateFile::new();
+            prior.upsert_resource(prior_row.clone()).unwrap();
+            let mut plan = Plan::new();
+            if moved {
+                plan.add(Effect::Move(carina_core::effect::MoveEdge::for_test(
+                    prior_id.clone(),
+                    resource.resolved_id(),
+                    None,
+                )));
+            }
+            let inputs = ApplyStateSaveInputs::new_for_test(
+                vec![resource.clone()],
+                plan.clone(),
+                SchemaRegistry::new(),
+                None,
+                explicit_removals_for_test(&plan),
+            )
+            .with_invocation_hooks(&{
+                let mut hooks = crate::runtime::InvocationHooks::default();
+                hooks.fail_state_row = Some(resource.id.to_string());
+                hooks
+            });
+            let mut result = ExecutionResult::empty();
+            result.applied_states.insert(
+                resource.id.clone(),
+                Applied::Imported(
+                    State::<carina_core::resource::NoPlaceholder>::existing(
+                        resource.id.clone(),
+                        HashMap::new(),
+                    )
+                    .with_identifier("current-id")
+                    .to_snapshot(),
+                ),
+            );
+            result
+                .successfully_deleted
+                .insert(DeletedInstanceKey::current(
+                    resource.id.clone(),
+                    "shared-id",
+                ));
+            let checkpoint = carina_core::test_utils::execution_checkpoint(result);
+            for _ in 0..2 {
+                let (state, failures) = inputs.build_state(prior, &checkpoint).into_parts();
+                assert_eq!(failures.len(), 1);
+                let row = state.find_resource_for_id(prior_id.as_inner()).unwrap();
+                assert_eq!(
+                    serde_json::to_value(row).unwrap(),
+                    serde_json::to_value(&prior_row).unwrap(),
+                    "a Current-generation delete result must not remove an existing deposed generation"
+                );
+                if moved {
+                    assert!(state.find_resource_for_id(&resource.id).is_none());
+                }
+                let message =
+                    crate::error::StateRecordingFailures::finish(failures, vec![], Path::new("."))
+                        .unwrap_err()
+                        .to_string();
+                assert_eq!(
+                    message.contains(
+                        &ProjectCommand::new("state refresh", Path::new(".")).to_string()
+                    ),
+                    !moved,
+                    "{message}"
+                );
+                prior = state;
+            }
+        }
+    }
+
+    #[test]
+    fn failed_row_fallback_clears_deleted_current_and_preserves_live_deposed_metadata() {
+        for (deposed_deleted, moved, current_already_cleared) in [
+            (None, false, false),
+            (Some(false), false, false),
+            (Some(true), false, false),
+            (Some(true), false, true),
+            (None, true, false),
+            (Some(false), true, false),
+            (Some(true), true, false),
+            (Some(true), true, true),
+        ] {
+            let resource = resolved(Resource::with_provider(
+                "mock",
+                "test.resource",
+                if moved { "destination" } else { "target" },
+                None,
+            ));
+            let prior_id = ResolvedResourceId::with_provider_identity(
+                "mock",
+                "test.resource",
+                if moved { "source" } else { "target" },
+                None,
+            );
+            let mut prior_row = ResourceState::try_applied(
+                "test.resource",
+                if moved { "source" } else { "target" },
+                "mock",
+                "deleted-id",
+            )
+            .unwrap()
+            .into_writable()
+            .unwrap()
+            .with_prefixes_for_test([("name".into(), "target-".into())].into());
+            prior_row.binding = Some(absolute_binding("target"));
+            prior_row.dependency_bindings =
+                crate::test_support::persisted([ResolvedResourceId::with_provider_identity(
+                    "mock",
+                    "test.resource",
+                    "dependency",
+                    None,
+                )]);
+            let deposed_key = DeposedKey::new_unique();
+            if deposed_deleted.is_some() {
+                prior_row
+                    .deposed
+                    .push(DeposedInstance::from_persisted_attributes(
+                        deposed_key.clone(),
+                        "deposed-id".into(),
+                        None,
+                        DeposedAttributes::default(),
+                        Default::default(),
+                    ));
+            }
+            let mut prior = StateFile::new();
+            prior.upsert_resource(prior_row.clone()).unwrap();
+            if current_already_cleared {
+                prior.clear_current_instance_preserving_address_metadata(
+                    "mock",
+                    "test.resource",
+                    prior_id.identity_str(),
+                );
+            }
+            let mut plan = Plan::new();
+            if moved {
+                plan.add(Effect::Move(carina_core::effect::MoveEdge::for_test(
+                    prior_id.clone(),
+                    resource.resolved_id(),
+                    None,
+                )));
+            }
+            let inputs = ApplyStateSaveInputs::new_for_test(
+                vec![resource.clone()],
+                plan.clone(),
+                SchemaRegistry::new(),
+                None,
+                explicit_removals_for_test(&plan),
+            )
+            .with_invocation_hooks(&{
+                let mut hooks = crate::runtime::InvocationHooks::default();
+                hooks.fail_state_row = Some(resource.id.to_string());
+                hooks
+            });
+            let mut result = ExecutionResult::empty();
+            result.applied_states.insert(
+                resource.id.clone(),
+                Applied::Imported(
+                    State::<carina_core::resource::NoPlaceholder>::existing(
+                        resource.id.clone(),
+                        HashMap::new(),
+                    )
+                    .with_identifier("deleted-id")
+                    .to_snapshot(),
+                ),
+            );
+            result
+                .successfully_deleted
+                .insert(DeletedInstanceKey::current(
+                    resource.id.clone(),
+                    "deleted-id",
+                ));
+            if deposed_deleted == Some(true) {
+                result.successfully_deleted.insert(DeletedInstanceKey::new(
+                    resource.id.clone(),
+                    EffectGeneration::Deposed(deposed_key),
+                    "deposed-id",
+                ));
+            }
+            let checkpoint = carina_core::test_utils::execution_checkpoint(result);
+            for _ in 0..2 {
+                let (state, failures) = inputs.build_state(prior, &checkpoint).into_parts();
+                assert_eq!(failures.len(), 1);
+                if deposed_deleted == Some(false) {
+                    let row = state.find_resource_for_id(prior_id.as_inner()).unwrap();
+                    assert!(!row.has_current_instance());
+                    let mut expected = serde_json::to_value(&prior_row).unwrap();
+                    expected["current"] = serde_json::to_value(CurrentInstance::None).unwrap();
+                    assert_eq!(serde_json::to_value(row).unwrap(), expected);
+                } else {
+                    assert!(state.resources().is_empty());
+                }
+                if moved {
+                    assert!(state.find_resource_for_id(&resource.id).is_none());
+                }
+                let message =
+                    crate::error::StateRecordingFailures::finish(failures, vec![], Path::new("."))
+                        .unwrap_err()
+                        .to_string();
+                assert!(!message.contains("carina state refresh"), "{message}");
+                prior = state;
+            }
+        }
+    }
+
+    #[test]
+    fn delete_first_replacement_with_same_identifier_survives_row_failure() {
+        for fail_row in [false, true] {
+            let resource = resolved(Resource::new("test.resource", "target").with_attribute(
+                "name",
+                Value::Concrete(ConcreteValue::String("after".into())),
+            ));
+            let old = State::existing(
+                resource.id.clone(),
+                HashMap::from([(
+                    "name".into(),
+                    Value::Concrete(ConcreteValue::String("before".into())),
+                )]),
+            )
+            .with_identifier("reused-id");
+            let mut prior = StateFile::new();
+            prior
+                .upsert_resource(
+                    ResourceState::from_provider_state("test.resource", "target", "", &old)
+                        .unwrap(),
+                )
+                .unwrap();
+            let mut schemas = SchemaRegistry::new();
+            schemas.insert(
+                "",
+                PatternResourceSchema::new("test.resource")
+                    .attribute(
+                        PatternAttributeSchema::optional("name", PatternAttributeType::string())
+                            .create_only()
+                            .build(),
+                    )
+                    .validate()
+                    .unwrap(),
+            );
+            let plan = create_plan(
+                std::slice::from_ref(&resource),
+                &[],
+                &ProviderRouter::new(),
+                carina_core::differ::PlanPriorStates::new(
+                    &crate::plan_input_current_from_states::<
+                        carina_core::resource::UnexpandedDependencyFields,
+                    >(
+                        HashMap::from([(resource.id.clone(), old)]),
+                        &SchemaRegistry::new(),
+                        &[],
+                    ),
+                    &carina_core::differ::Orphans::new(),
+                ),
+                &HashMap::new(),
+                &schemas,
+                &crate::empty_lifted_saved_attrs(),
+                &HashMap::new(),
+                &[],
+            )
+            .unwrap();
+            let replacement = plan.replace_display_info().next().unwrap();
+            assert!(replacement.delete_idx < replacement.create_idx);
+            let inputs = ApplyStateSaveInputs::new_for_test(
+                vec![resource.clone()],
+                plan.clone(),
+                schemas,
+                None,
+                explicit_removals_for_test(&plan),
+            )
+            .with_invocation_hooks(&{
+                let mut hooks = crate::runtime::InvocationHooks::default();
+                hooks.fail_state_row = fail_row.then(|| resource.id.to_string());
+                hooks
+            });
+            let mut result = ExecutionResult::empty();
+            result.applied_states.insert(
+                resource.id.clone(),
+                complete_create(
+                    State::existing(resource.id.clone(), HashMap::new())
+                        .with_identifier("reused-id"),
+                    resource.as_resource(),
+                ),
+            );
+            result
+                .successfully_deleted
+                .insert(DeletedInstanceKey::current(
+                    resource.id.clone(),
+                    "reused-id",
+                ));
+            let (state, failures) = inputs
+                .build_state(
+                    prior.clone(),
+                    &carina_core::test_utils::execution_checkpoint(result),
+                )
+                .into_parts();
+            assert_eq!(failures.len(), usize::from(fail_row));
+            let row = state.find_resource_for_id(&resource.id).unwrap();
+            assert_eq!(row.identifier().unwrap().as_str(), "reused-id");
+            assert!(row.deposed.is_empty());
+            if fail_row {
+                assert_eq!(
+                    serde_json::to_value(row).unwrap(),
+                    serde_json::to_value(&prior.resources()[0]).unwrap()
+                );
+                assert_eq!(
+                    failures[0].fallback(),
+                    &StateRowFallback::PriorRowKeptAfterDelete
+                );
+                let message =
+                    crate::error::StateRecordingFailures::finish(failures, vec![], Path::new("."))
+                        .unwrap_err()
+                        .to_string();
+                assert!(!message.contains("carina state refresh"), "{message}");
+            }
+        }
+    }
+
+    #[test]
+    fn failed_replacement_row_keeps_only_live_plan_old_instances() {
+        for (old_deleted, with_prior) in
+            [(false, false), (false, true), (true, false), (true, true)]
+        {
+            let mut desired = Resource::new("test.resource", "target").with_attribute(
+                "name",
+                Value::Concrete(ConcreteValue::String("after".into())),
+            );
+            desired.directives.create_before_destroy = true;
+            let resource = resolved(desired);
+            let old = State::existing(
+                resource.id.clone(),
+                HashMap::from([(
+                    "name".into(),
+                    Value::Concrete(ConcreteValue::String("before".into())),
+                )]),
+            )
+            .with_identifier("old-id");
+            let mut prior = StateFile::new();
+            if with_prior {
+                prior
+                    .upsert_resource(
+                        ResourceState::from_provider_state("test.resource", "target", "", &old)
+                            .unwrap(),
+                    )
+                    .unwrap();
+            }
+            let current_states = HashMap::from([(resource.id.clone(), old)]);
+            let mut schemas = SchemaRegistry::new();
+            schemas.insert(
+                "",
+                PatternResourceSchema::new("test.resource")
+                    .attribute(
+                        PatternAttributeSchema::optional("name", PatternAttributeType::string())
+                            .create_only()
+                            .build(),
+                    )
+                    .with_unique_name_attribute("name")
+                    .validate()
+                    .unwrap(),
+            );
+            let plan = create_plan(
+                std::slice::from_ref(&resource),
+                &[],
+                &ProviderRouter::new(),
+                carina_core::differ::PlanPriorStates::new(
+                    &crate::plan_input_current_from_states::<
+                        carina_core::resource::UnexpandedDependencyFields,
+                    >(current_states.clone(), &SchemaRegistry::new(), &[]),
+                    &carina_core::differ::Orphans::new(),
+                ),
+                &HashMap::new(),
+                &schemas,
+                &crate::empty_lifted_saved_attrs(),
+                &HashMap::new(),
+                &[],
+            )
+            .unwrap();
+            assert_eq!(plan.replace_display_info().count(), 1);
+            let inputs = ApplyStateSaveInputs::new_for_test(
+                vec![resource.clone()],
+                plan.clone(),
+                schemas,
+                None,
+                explicit_removals_for_test(&plan),
+            )
+            .with_invocation_hooks(&{
+                let mut hooks = crate::runtime::InvocationHooks::default();
+                hooks.fail_state_row = Some(resource.id.to_string());
+                hooks
+            });
+            let mut result = ExecutionResult::empty();
+            result.managed_current = crate::managed_current_from_states(current_states);
+            result.applied_states.insert(
+                resource.id.clone(),
+                complete_create(
+                    State::existing(resource.id.clone(), HashMap::new()).with_identifier("new-id"),
+                    resource.as_resource(),
+                ),
+            );
+            if old_deleted {
+                result
+                    .successfully_deleted
+                    .insert(DeletedInstanceKey::current(resource.id.clone(), "old-id"));
+            }
+            let (state, failures) = inputs
+                .build_state(
+                    prior,
+                    &carina_core::test_utils::execution_checkpoint(result),
+                )
+                .into_parts();
+            assert_eq!(failures.len(), 1);
+            let row = state.find_resource_for_id(&resource.id).unwrap();
+            assert!(matches!(
+                row.current(),
+                CurrentInstance::CreateOutcomeUnknown { .. }
+            ));
+            if old_deleted {
+                assert!(row.deposed.is_empty());
+                assert!(!serde_json::to_string(&state).unwrap().contains("old-id"));
+            } else {
+                assert_eq!(row.deposed[0].identifier, "old-id");
+            }
+        }
+    }
+
+    #[test]
+    fn failed_create_on_a_new_provider_instance_keeps_the_old_generation_route() {
+        for (created_identifier, old_deleted) in [
+            ("new-id", false),
+            ("old-id", false),
+            ("new-id", true),
+            ("old-id", true),
+        ] {
+            let resource = resolved(Resource::with_provider(
+                "mock",
+                "test.resource",
+                "target",
+                Some("new".into()),
+            ));
+            let plan = Plan::new();
+            let inputs = ApplyStateSaveInputs::new_for_test(
+                vec![resource.clone()],
+                plan.clone(),
+                SchemaRegistry::new(),
+                None,
+                explicit_removals_for_test(&plan),
+            )
+            .with_invocation_hooks(&{
+                let mut hooks = crate::runtime::InvocationHooks::default();
+                hooks.fail_state_row = Some(resource.id.to_string());
+                hooks
+            });
+            let mut prior = StateFile::new();
+            prior
+                .upsert_resource(
+                    ResourceState::try_applied("test.resource", "target", "mock", "old-id")
+                        .unwrap()
+                        .with_provider_instance_for_test(Some("old".into())),
+                )
+                .unwrap();
+            let mut result = ExecutionResult::empty();
+            result.applied_states.insert(
+                resource.id.clone(),
+                complete_create(
+                    State::existing(resource.id.clone(), HashMap::new())
+                        .with_identifier(created_identifier),
+                    resource.as_resource(),
+                ),
+            );
+            if old_deleted {
+                let mut deleted_id = resource.id.clone();
+                deleted_id.provider_instance = Some("old".into());
+                result
+                    .successfully_deleted
+                    .insert(DeletedInstanceKey::current(deleted_id, "old-id"));
+            }
+            let (state, failures) = inputs
+                .build_state(
+                    prior,
+                    &carina_core::test_utils::execution_checkpoint(result),
+                )
+                .into_parts();
+            assert_eq!(failures.len(), 1);
+            let row = state.find_resource_for_id(&resource.id).unwrap();
+            assert!(matches!(
+                row.current(),
+                CurrentInstance::CreateOutcomeUnknown { .. }
+            ));
+            if old_deleted {
+                assert!(row.deposed.is_empty());
+            } else {
+                assert_eq!(row.deposed[0].identifier, "old-id");
+                assert_eq!(row.deposed[0].provider_instance.as_deref(), Some("old"));
+            }
+        }
+    }
+
+    #[test]
+    fn failed_moved_fresh_create_records_at_destination_and_deposes_source() {
+        let source = resolved(Resource::with_provider(
+            "mock",
+            "test.resource",
+            "source",
+            None,
+        ));
+        let destination = resolved(Resource::with_provider(
+            "mock",
+            "test.resource",
+            "destination",
+            None,
+        ));
+        let mut plan = Plan::new();
+        plan.add(Effect::Move(carina_core::effect::MoveEdge::for_test(
+            source.resolved_id(),
+            destination.resolved_id(),
+            None,
+        )));
+        let inputs = ApplyStateSaveInputs::new_for_test(
+            vec![destination.clone()],
+            plan.clone(),
+            SchemaRegistry::new(),
+            None,
+            explicit_removals_for_test(&plan),
+        )
+        .with_invocation_hooks(&{
+            let mut hooks = crate::runtime::InvocationHooks::default();
+            hooks.fail_state_row = Some(destination.id.to_string());
+            hooks
+        });
+        let mut prior = StateFile::new();
+        prior
+            .upsert_resource(
+                ResourceState::try_applied("test.resource", "source", "mock", "old-id").unwrap(),
+            )
+            .unwrap();
+        let applied = complete_create(
+            State::existing(destination.id.clone(), HashMap::new()).with_identifier("new-id"),
+            destination.as_resource(),
+        );
+        let Applied::Complete { request, .. } = &applied else {
+            unreachable!()
+        };
+        let carina_core::executor::AcceptedRequestKind::Create(
+            carina_core::executor::CreateProvenance::Fresh(record),
+        ) = request.kind()
+        else {
+            unreachable!()
+        };
+        let expected = record.clone();
+        let mut result = ExecutionResult::empty();
+        result
+            .applied_states
+            .insert(destination.id.clone(), applied);
+        let (state, failures) = inputs
+            .build_state(
+                prior,
+                &carina_core::test_utils::execution_checkpoint(result),
+            )
+            .into_parts();
+        assert_eq!(failures.len(), 1);
+        assert!(state.find_resource_for_id(&source.id).is_none());
+        let row = state.find_resource_for_id(&destination.id).unwrap();
+        let CurrentInstance::CreateOutcomeUnknown { unknown } = row.current() else {
+            panic!("the destination must retain its dispatched create record")
+        };
+        assert_eq!(unknown, expected.as_ref());
+        assert_eq!(row.deposed[0].identifier, "old-id");
+        assert!(matches!(
+            failures[0].fallback(),
+            StateRowFallback::CreateOutcomeUnknown { address, .. } if address.as_ref() == &destination.id
+        ));
+    }
+
+    #[test]
+    fn failed_resumed_create_encoding_keeps_prior_in_flight_row() {
+        let prior_row: ResourceState = serde_json::from_value(serde_json::json!({
+            "provider": "mock", "resource_type": "test.resource", "identity": "target",
+            "current": { "kind": "create_in_flight", "started_at": "2026-10-23T08:00:00Z", "envelope": {
+                "token": "prior-token", "identifier": null, "write_only": {}, "secrets": {}, "issued_names": { "name": "prior-name" }
+            }}
+        })).unwrap();
+        let CurrentInstance::CreateInFlight { pending } = prior_row.current() else {
+            unreachable!()
+        };
+        let mut result = ExecutionResult::empty();
+        result.applied_states.insert(
+            pending.id().clone(),
+            Applied::CreateInFlight(pending.clone()),
+        );
+        let resource = resolved(Resource::with_provider(
+            "mock",
+            "test.resource",
+            "target",
+            None,
+        ));
+        let plan = Plan::new();
+        let inputs = ApplyStateSaveInputs::new_for_test(
+            vec![resource.clone()],
+            plan.clone(),
+            SchemaRegistry::new(),
+            None,
+            explicit_removals_for_test(&plan),
+        )
+        .with_invocation_hooks(&{
+            let mut hooks = crate::runtime::InvocationHooks::default();
+            hooks.fail_state_row = Some(resource.id.to_string());
+            hooks
+        });
+        let mut prior = StateFile::new();
+        prior.upsert_resource(prior_row.clone()).unwrap();
+        let (state, failures) = inputs
+            .build_state(
+                prior,
+                &carina_core::test_utils::execution_checkpoint(result),
+            )
+            .into_parts();
+        assert_eq!(failures.len(), 1);
+        assert_eq!(
+            failures[0].fallback(),
+            &StateRowFallback::PriorRow {
+                source: None,
+                current: RetainedCurrentInstance::CreateInFlight
+            }
+        );
+        assert_eq!(
+            serde_json::to_value(state.find_resource_for_id(&resource.id).unwrap()).unwrap(),
+            serde_json::to_value(prior_row).unwrap()
+        );
+    }
+
+    #[test]
+    fn depose_encoding_failure_keeps_old_identity_route_and_dependencies() {
+        let id = ResolvedResourceId::with_provider_identity(
+            "mock",
+            "test.resource",
+            "target",
+            Some("second".into()),
+        );
+        let dependencies =
+            crate::test_support::persisted([ResolvedResourceId::with_provider_identity(
+                "mock",
+                "test.resource",
+                "dependency",
+                None,
+            )]);
+        let mut deposed = assemble_deposed_generation(
+            ReplacementDeleteInput {
+                id: &id,
+                identifier: "old-id",
+                provider_instance: Some("second".into()),
+                generation: &EffectGeneration::Current,
+                prior_dependencies: PriorInstanceDestroyDependencies::default(),
+                previous_attributes: None,
+            },
+            dependencies.clone(),
+            Err(AppError::Validation(
+                "injected depose encoding failure".into(),
+            )),
+        );
+        assert!(deposed.encoding_failure.take().is_some());
+        let mut state = StateFile::new();
+        apply_planned_depose(&mut state, deposed).unwrap();
+        let old = &state.find_resource_for_id(id.as_inner()).unwrap().deposed[0];
+        assert_eq!(old.identifier, "old-id");
+        assert_eq!(old.provider_instance.as_deref(), Some("second"));
+        assert_eq!(old.dependency_bindings, dependencies);
+        assert!(old.persisted_attributes().is_empty());
     }
 
     #[test]
@@ -3131,6 +5552,7 @@ mod apply_state_save_tests {
             None,
             removals,
             &provider,
+            None,
         );
         let Err(error) = result else {
             panic!("apply setup must reject a missing comparison before execution starts")
@@ -3266,19 +5688,26 @@ mod apply_state_save_tests {
             .unwrap();
         let plan = Plan::new();
         let removals = explicit_removals_for_test(&plan);
-        let inputs =
-            ApplyStateSaveInputs::new(vec![resource], plan, schemas, None, removals, &provider)
-                .unwrap()
-                .with_reference_evidence(Some(references));
+        let inputs = ApplyStateSaveInputs::new(
+            vec![resource],
+            plan,
+            schemas,
+            None,
+            removals,
+            &provider,
+            None,
+        )
+        .unwrap()
+        .with_reference_evidence(Some(references));
         let mut result = ExecutionResult::empty();
         result.managed_current = current;
-        let state = inputs
+        let (state, row_failures) = inputs
             .build_state(
                 state,
                 &carina_core::test_utils::execution_checkpoint(result.clone()),
             )
-            .unwrap()
-            .into_state();
+            .into_parts();
+        assert!(row_failures.is_empty(), "{row_failures:?}");
         let row = state
             .find_resource("mock", "keys.Resource", "example")
             .unwrap();
@@ -5447,7 +7876,6 @@ mod apply_state_save_tests {
         );
         let mut existing = ResourceState::from_in_flight(
             carina_state::CreateRowResources::new([&resolved_resource])
-                .unwrap()
                 .in_flight(&fresh)
                 .unwrap(),
             None,
@@ -5476,7 +7904,6 @@ mod apply_state_save_tests {
 
         let seeded_without_prior = ResourceState::from_in_flight(
             carina_state::CreateRowResources::new([&resolved_resource])
-                .unwrap()
                 .in_flight(&repended)
                 .unwrap(),
             None,
@@ -5496,7 +7923,6 @@ mod apply_state_save_tests {
 
         let repaired = ResourceState::from_in_flight(
             carina_state::CreateRowResources::new([&resolved_resource])
-                .unwrap()
                 .in_flight(&repended)
                 .unwrap(),
             Some(&existing),
@@ -5539,7 +7965,6 @@ mod apply_state_save_tests {
         );
         let source_row = ResourceState::from_in_flight(
             carina_state::CreateRowResources::new([&source_resource])
-                .unwrap()
                 .in_flight(&source_pending)
                 .unwrap(),
             None,
@@ -5563,7 +7988,6 @@ mod apply_state_save_tests {
         );
         let destination_row = ResourceState::from_in_flight(
             carina_state::CreateRowResources::new([&destination_resource])
-                .unwrap()
                 .in_flight(&destination_pending)
                 .unwrap(),
             None,
@@ -5933,20 +8357,20 @@ mod apply_state_save_tests {
             id.clone(),
             complete_create(applied_name_state(&id, "dsl-new"), &resources[0]),
         );
-        let checkpoint = inputs
+        let (checkpoint, row_failures) = inputs
             .build_state(
                 base,
                 &carina_core::test_utils::execution_checkpoint(result.clone()),
             )
-            .unwrap()
-            .into_state();
-        let final_state = inputs
+            .into_parts();
+        assert!(row_failures.is_empty(), "{row_failures:?}");
+        let (final_state, row_failures) = inputs
             .build_state(
                 checkpoint.clone(),
                 &carina_core::test_utils::execution_checkpoint(result.clone()),
             )
-            .unwrap()
-            .into_state();
+            .into_parts();
+        assert!(row_failures.is_empty(), "{row_failures:?}");
         for state in [checkpoint, final_state] {
             let row = state.find_resource_for_id(&id).unwrap();
             assert!(row.name_overrides.is_empty());
@@ -6058,6 +8482,87 @@ mod apply_state_save_tests {
                     && row.resource_type() == child_id.resource_type
                     && row.identity().as_str() == "validation_records[0]"),
             "runtime-synthesized child must be persisted in state"
+        );
+    }
+
+    #[test]
+    fn runtime_synthesized_resource_without_applied_result_preserves_prior_row() {
+        let runtime_child = resolved(
+            Resource::with_provider("mock", "test.resource", "rs[0]", None)
+                .with_test_binding("rs[0]")
+                .with_attribute("name", Value::Concrete(ConcreteValue::String("a".into()))),
+        );
+        let id = runtime_child.id.clone();
+        let current_state = State::<carina_core::resource::NoPlaceholder>::existing(
+            id.clone(),
+            HashMap::from([
+                (
+                    "name".into(),
+                    Value::Concrete(ConcreteValue::String("a".into())),
+                ),
+                (
+                    "parent".into(),
+                    Value::Concrete(ConcreteValue::String("x-id".into())),
+                ),
+            ]),
+        )
+        .with_identifier("child-id");
+        let mut prior_row =
+            ResourceState::from_provider_state("test.resource", "rs[0]", "mock", &current_state)
+                .unwrap();
+        prior_row.binding = Some(absolute_binding("rs[0]"));
+        prior_row.dependency_bindings =
+            crate::test_support::persisted([ResolvedResourceId::with_provider_identity(
+                "mock",
+                "test.resource",
+                "x",
+                None,
+            )]);
+        let before = serde_json::to_value(&prior_row).unwrap();
+        let mut state_file = StateFile::new();
+        state_file.upsert_resource(prior_row).unwrap();
+        let mut result = ExecutionResult::empty();
+        result.runtime_synthesized_resources.push(runtime_child);
+        result
+            .managed_current
+            .insert(id.clone(), Current::from_state(current_state));
+        assert!(matches!(
+            result.managed_current.get(&id),
+            Some(Current::Present(_))
+        ));
+        assert!(!result.applied_states.contains_key(&id));
+        let cumulative = carina_core::test_utils::execution_checkpoint(result);
+        let plan = Plan::new();
+        let schemas = SchemaRegistry::new();
+
+        let writeback = decompose(DecomposeInput {
+            state_file: &state_file,
+            sorted_resources: &[],
+            runtime_synthesized_resources: &cumulative.runtime_synthesized_resources,
+            managed_current: &cumulative.managed_current,
+            applied_states: &cumulative.applied_states,
+            plan: &plan,
+            successfully_deleted: &cumulative.successfully_deleted,
+            failed_refreshes: &cumulative.failed_refreshes,
+            schemas: &schemas,
+        })
+        .unwrap();
+        assert!(writeback.upserts.is_empty());
+
+        let state = build_state_after_apply(
+            ApplyStateSave {
+                state_file,
+                sorted_resources: &[],
+                cumulative: &cumulative,
+                plan: &plan,
+                schemas: &schemas,
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::to_value(state.find_resource_for_id(&id).unwrap()).unwrap(),
+            before
         );
     }
 
@@ -6670,43 +9175,67 @@ mod apply_state_save_tests {
             carina_core::resource::ResolvedResource::new((desired.clone()).into_value_snapshot()),
         ));
 
-        let inputs = ApplyStateSaveInputs::new_for_test(
-            vec![resolved(desired.clone())],
-            plan,
-            SchemaRegistry::new(),
-            None,
-            ApplyStateRemovals::new(
-                carina_state::ResolvedRemovedClaims::resolve(&[], None),
-                Default::default(),
-            )
-            .with_displaced_missing(missing),
-        );
-        let mut result = ExecutionResult::empty();
-        result
-            .managed_current
-            .insert(id.clone(), Current::from_snapshot(read.value));
-        result
-            .applied_states
-            .insert(id, complete_create(applied_state, &desired));
-        let state = inputs
-            .build_state(
-                state_file,
-                &carina_core::test_utils::execution_checkpoint(result.clone()),
-            )
-            .expect("writeback should treat the old identifier as already absent")
-            .into_state();
-
-        let row = state
-            .find_resource("awscc", "ec2.Vpc", "main")
-            .expect("current row should remain");
-        assert_eq!(
-            row.identifier().map(|value| value.as_str()),
-            Some("vpc-new")
-        );
-        assert!(
-            row.deposed.is_empty(),
-            "live absence evidence proves the displaced identifier is already gone"
-        );
+        for confirmed_missing in [false, true] {
+            for failed_refresh in [false, true] {
+                for fail_row in [false, true] {
+                    let inputs = ApplyStateSaveInputs::new_for_test(
+                        vec![resolved(desired.clone())],
+                        plan.clone(),
+                        SchemaRegistry::new(),
+                        None,
+                        ApplyStateRemovals::new(
+                            carina_state::ResolvedRemovedClaims::resolve(&[], None),
+                            Default::default(),
+                        )
+                        .with_displaced_missing(if confirmed_missing {
+                            missing.clone()
+                        } else {
+                            Default::default()
+                        }),
+                    )
+                    .with_invocation_hooks(&{
+                        let mut hooks = crate::runtime::InvocationHooks::default();
+                        hooks.fail_state_row = fail_row.then(|| id.to_string());
+                        hooks
+                    });
+                    let mut result = ExecutionResult::empty();
+                    result
+                        .managed_current
+                        .insert(id.clone(), Current::from_snapshot(read.value.clone()));
+                    result
+                        .applied_states
+                        .insert(id.clone(), complete_create(applied_state.clone(), &desired));
+                    if failed_refresh {
+                        result.failed_refreshes.insert(id.clone());
+                    }
+                    let (state, row_failures) = inputs
+                        .build_state(
+                            state_file.clone(),
+                            &carina_core::test_utils::execution_checkpoint(result),
+                        )
+                        .into_parts();
+                    assert_eq!(
+                        row_failures.len(),
+                        usize::from(fail_row),
+                        "{row_failures:?}"
+                    );
+                    let row = state.find_resource("awscc", "ec2.Vpc", "main").unwrap();
+                    if fail_row {
+                        assert!(matches!(
+                            row.current(),
+                            CurrentInstance::CreateOutcomeUnknown { .. }
+                        ));
+                    } else {
+                        assert_eq!(row.identifier().unwrap().as_str(), "vpc-new");
+                    }
+                    assert_eq!(row.deposed.is_empty(), confirmed_missing && !failed_refresh);
+                    if !row.deposed.is_empty() {
+                        assert_eq!(row.deposed.len(), 1);
+                        assert_eq!(row.deposed[0].identifier, "vpc-old");
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -7617,8 +10146,7 @@ mod apply_state_save_tests {
             &state_file,
             &managed_current,
             &moved_origins,
-        )
-        .expect("deposed attributes must encode");
+        );
         assert_eq!(from_refreshed.instance.dependency_bindings, expected);
 
         let from_delete = planned_depose(
@@ -7628,8 +10156,7 @@ mod apply_state_save_tests {
             &state_file,
             &HashMap::new(),
             &moved_origins,
-        )
-        .expect("deposed attributes must encode");
+        );
         assert_eq!(
             from_delete.instance.dependency_bindings, expected,
             "the new generation's B dependency must never replace old-generation A"
@@ -8123,6 +10650,7 @@ mod apply_state_save_tests {
         apply_planned_depose(
             &mut state,
             PlannedDepose {
+                encoding_failure: None,
                 id: ResolvedResourceId::new(id.clone()),
                 instance: DeposedInstance::from_persisted_json(
                     DeposedKey::new_unique(),
@@ -8183,6 +10711,7 @@ mod apply_state_save_tests {
         apply_planned_depose(
             &mut state,
             PlannedDepose {
+                encoding_failure: None,
                 id: ResolvedResourceId::new(id.clone()),
                 instance: DeposedInstance::from_persisted_json(
                     west_key.clone(),
@@ -8218,6 +10747,7 @@ mod apply_state_save_tests {
         apply_planned_depose(
             &mut state,
             PlannedDepose {
+                encoding_failure: None,
                 id: ResolvedResourceId::new(id),
                 instance: DeposedInstance::from_persisted_json(
                     replacement_west_key.clone(),
@@ -8789,9 +11319,10 @@ mod apply_state_save_tests {
             Err(err) => err,
         };
 
-        let AppError::Validation(message) = err else {
-            panic!("overlapping writeback claims must remain a validation error: {err:?}");
+        let AppError::WritebackConflict(error) = err else {
+            panic!("overlapping writeback claims must retain their conflict: {err:?}");
         };
+        let message = error.to_string();
         assert_eq!(
             message,
             WritebackConflict::UpsertCleanupOverlap { id }.to_string()
@@ -8842,20 +11373,20 @@ mod apply_state_save_tests {
                 &result.runtime_synthesized_resources[0],
             ),
         );
-        let checkpoint = inputs
+        let (checkpoint, row_failures) = inputs
             .build_state(
                 StateFile::new(),
                 &carina_core::test_utils::execution_checkpoint(result.clone()),
             )
-            .unwrap()
-            .into_state();
-        let final_state = inputs
+            .into_parts();
+        assert!(row_failures.is_empty(), "{row_failures:?}");
+        let (final_state, row_failures) = inputs
             .build_state(
                 checkpoint.clone(),
                 &carina_core::test_utils::execution_checkpoint(result.clone()),
             )
-            .unwrap()
-            .into_state();
+            .into_parts();
+        assert!(row_failures.is_empty(), "{row_failures:?}");
         for state in [&checkpoint, &final_state] {
             let row = state.find_resource_for_id(&id).unwrap();
             assert!(row.name_overrides.is_empty());

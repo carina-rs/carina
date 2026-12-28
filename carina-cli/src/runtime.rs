@@ -50,6 +50,8 @@ pub struct InvocationHooks {
     pub plan_drift_handshake_dir: Option<PathBuf>,
     pub provider_load_handshake_dir: Option<PathBuf>,
     pub capture_live_apply_plan: Option<PathBuf>,
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fail_state_row: Option<String>,
     #[cfg(test)]
     test: Arc<TestInvocationHooks>,
 }

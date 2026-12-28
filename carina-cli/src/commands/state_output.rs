@@ -431,7 +431,6 @@ mod tests {
         );
         let mut pending = ResourceState::from_in_flight(
             carina_state::CreateRowResources::new([&pending_resource])
-                .unwrap()
                 .in_flight(&pending)
                 .unwrap(),
             None,
@@ -452,7 +451,6 @@ mod tests {
         );
         let mut unknown = ResourceState::from_unknown_create_outcome(
             carina_state::CreateRowResources::new([&unknown_resource])
-                .unwrap()
                 .outcome_unknown(&unknown)
                 .unwrap(),
             None,

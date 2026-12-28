@@ -245,28 +245,40 @@ where
         ShutdownPhase::Running if !already_cancelled => {}
         ShutdownPhase::Running | ShutdownPhase::Graceful | ShutdownPhase::CleanupPriority => {
             if let Some(stage_result) = result.as_ref() {
-                let failure = match stage_result {
-                    Err(AppError::Backend(error)) => Some(error.save_failure_kind()),
-                    Err(AppError::ProjectBackend(error)) => {
-                        Some(error.backend_error().save_failure_kind())
-                    }
-                    Ok(_) | Err(_) => None,
-                };
-                let message = match failure {
-                    Some(SaveFailureKind::Unconfirmed) => {
-                        state_flush_timeout_message(budget, context.project_dir)
-                    }
-                    Some(SaveFailureKind::Failed) | None => cleanup_stage_terminal_message(
-                        stage_result,
-                        "state flushed.",
-                        "state flush failed",
-                    ),
-                };
-                eprintln!("{}", message);
+                eprintln!(
+                    "{}",
+                    state_flush_terminal_message(stage_result, budget, context.project_dir)
+                );
             }
         }
     }
     result
+}
+
+fn state_flush_terminal_message<T>(
+    result: &Result<T, AppError>,
+    budget: CleanupBudget,
+    project_dir: &Path,
+) -> String {
+    let failure = result
+        .as_ref()
+        .err()
+        .and_then(|error| error.state_save_failure_kind());
+    match (failure, result) {
+        (Some(SaveFailureKind::Unconfirmed), Err(err @ AppError::StateRecording(_))) => {
+            format!(
+                "{}\n{err}",
+                state_flush_timeout_message(budget, project_dir)
+            )
+        }
+        (Some(SaveFailureKind::Unconfirmed), _) => state_flush_timeout_message(budget, project_dir),
+        (None, Err(err @ AppError::StateRecording(_))) => {
+            format!("Cancellation cleanup: state flushed, but {err}")
+        }
+        (Some(SaveFailureKind::Failed) | None, _) => {
+            cleanup_stage_terminal_message(result, "state flushed.", "state flush failed")
+        }
+    }
 }
 
 fn cleanup_stage_terminal_message<T, E: std::fmt::Display>(
@@ -322,10 +334,115 @@ mod tests {
     }
 
     #[test]
+    fn recorded_row_failure_reports_a_successful_cleanup_flush() {
+        let result = crate::error::StateRecordingFailures::finish(
+            vec![crate::error::StateRowFailure::new(
+                carina_core::resource::ResourceId::with_provider_identity(
+                    "mock",
+                    "test.resource",
+                    "target",
+                    None,
+                ),
+                crate::error::StateRowFallback::NoRow,
+                AppError::Validation("row failed".into()),
+            )],
+            vec![],
+            Path::new("."),
+        );
+        let budget = CleanupBudget::TWO_SECOND;
+        assert_eq!(
+            state_flush_terminal_message(&result, budget, Path::new(".")),
+            "Cancellation cleanup: state flushed, but provider operation finished but row mock.test.resource.target could not be recorded; the state holds no row at this address: row failed"
+        );
+        let Err(AppError::StateRecording(failures)) = result else {
+            panic!("the row failure must remain available to the caller");
+        };
+        assert_eq!(failures.rows().len(), 1);
+        assert!(failures.to_string().contains("row failed"));
+
+        let saved: Result<(), AppError> = Ok(());
+        assert_eq!(
+            state_flush_terminal_message(&saved, budget, Path::new(".")),
+            "Cancellation cleanup: state flushed."
+        );
+
+        let not_saved: Result<(), AppError> = Err(AppError::Validation("nothing written".into()));
+        assert_eq!(
+            state_flush_terminal_message(&not_saved, budget, Path::new(".")),
+            cleanup_stage_terminal_message(&not_saved, "state flushed.", "state flush failed")
+        );
+    }
+
+    #[test]
+    fn recorded_row_failure_reports_an_unconfirmed_cleanup_flush() {
+        let project_dir = Path::new("infra/team project");
+        let id = carina_core::resource::ResourceId::with_provider_identity(
+            "mock",
+            "test.resource",
+            "target",
+            None,
+        );
+        let result = crate::error::StateRecordingFailures::finish(
+            vec![crate::error::StateRowFailure::new(
+                id.clone(),
+                crate::error::StateRowFallback::CreateOutcomeUnknown {
+                    address: Box::new(id),
+                    identifier: Some("id-1".into()),
+                },
+                AppError::Validation("row failed".into()),
+            )],
+            vec![AppError::Backend(
+                carina_state::BackendError::UnconfirmedStateSave {
+                    error: Box::new(carina_state::BackendError::Io("unconfirmed save".into())),
+                },
+            )],
+            project_dir,
+        );
+        let budget = CleanupBudget::TWO_SECOND;
+        let message = state_flush_terminal_message(&result, budget, project_dir);
+        assert!(
+            message.starts_with(&format!(
+                "{}\n",
+                state_flush_timeout_message(budget, project_dir)
+            )),
+            "{message}"
+        );
+        for expected in [
+            "created identifier: id-1",
+            "use this identifier for import",
+            "row failed",
+        ] {
+            assert_eq!(message.matches(expected).count(), 1, "{message}");
+        }
+    }
+
+    #[test]
+    fn unconfirmed_cleanup_flush_without_row_failure_preserves_timeout_hint() {
+        let result: Result<(), AppError> = Err(AppError::Backend(
+            carina_state::BackendError::UnconfirmedStateSave {
+                error: Box::new(carina_state::BackendError::Io("unconfirmed save".into())),
+            },
+        ));
+        let budget = CleanupBudget::TWO_SECOND;
+        let project_dir = Path::new("infra/team project");
+        assert_eq!(
+            state_flush_terminal_message(&result, budget, project_dir),
+            state_flush_timeout_message(budget, project_dir)
+        );
+    }
+
+    #[test]
     fn cleanup_backend_deadline_prints_unconfirmed_save_hint_but_denial_stays_failed() {
         const CHILD: &str = "CARINA_ROUND12_CLEANUP_SAVE_ERROR";
         let Ok(scenario) = std::env::var(CHILD) else {
-            for scenario in ["deadline", "transport_deadline", "s3_timeout", "denied"] {
+            for scenario in [
+                "deadline",
+                "transport_deadline",
+                "s3_timeout",
+                "denied",
+                "aggregate_deadline",
+                "aggregate_denied",
+            ] {
                 let output = std::process::Command::new(std::env::current_exe().unwrap())
                     .args(["--exact", "commands::shared::finalize::tests::cleanup_backend_deadline_prints_unconfirmed_save_hint_but_denial_stays_failed", "--nocapture"])
                     .env(CHILD, scenario)
@@ -340,8 +457,20 @@ mod tests {
                     stderr.contains("Cancellation cleanup: state lock released."),
                     "{stderr}"
                 );
-                if scenario == "denied" {
-                    assert!(stderr.contains("Cancellation cleanup: state flush failed: GitHub token needs Contents write"), "{stderr}");
+                if scenario.ends_with("denied") {
+                    if scenario == "denied" {
+                        assert!(stderr.contains("Cancellation cleanup: state flush failed: GitHub token needs Contents write"), "{stderr}");
+                    } else {
+                        assert!(
+                            stderr.contains("Cancellation cleanup: state flush failed:"),
+                            "{stderr}"
+                        );
+                        assert!(
+                            stderr.contains("GitHub token needs Contents write"),
+                            "{stderr}"
+                        );
+                        assert!(stderr.contains("row failed"), "{stderr}");
+                    }
                     assert!(
                         !stderr.contains("state save could not be confirmed"),
                         "{stderr}"
@@ -354,6 +483,11 @@ mod tests {
                     };
                     assert!(stderr.contains(&format!("Cancellation cleanup: the state save could not be confirmed within {flush}; continuing to state lock release. Run `carina state refresh 'infra/team project'` to reconcile state with the provider.")), "{scenario}: {stderr}");
                     assert!(!stderr.contains("state flush failed"), "{stderr}");
+                    if scenario == "aggregate_deadline" {
+                        assert_eq!(stderr.matches("row failed").count(), 1, "{stderr}");
+                    } else {
+                        assert!(!stderr.contains("row failed"), "{scenario}: {stderr}");
+                    }
                 }
             }
             return;
@@ -365,9 +499,11 @@ mod tests {
             .unwrap()
             .block_on(async {
                 let error: carina_state::BackendError = match scenario.as_str() {
-                    "deadline" => carina_state::BackendError::UnconfirmedStateSave {
-                        error: Box::new(carina_state::GitHubError::MutationDeadline.into()),
-                    },
+                    "deadline" | "aggregate_deadline" => {
+                        carina_state::BackendError::UnconfirmedStateSave {
+                            error: Box::new(carina_state::GitHubError::MutationDeadline.into()),
+                        }
+                    }
                     "transport_deadline" => carina_state::BackendError::UnconfirmedStateSave {
                         error: Box::new(
                             carina_state::GitHubError::MutationTransportDeadline {
@@ -381,10 +517,12 @@ mod tests {
                             "offline S3 state PUT timeout".into(),
                         )),
                     },
-                    "denied" => carina_state::GitHubError::ContentsWriteDenied {
-                        target: "owner/repo".into(),
+                    "denied" | "aggregate_denied" => {
+                        carina_state::GitHubError::ContentsWriteDenied {
+                            target: "owner/repo".into(),
+                        }
+                        .into()
                     }
-                    .into(),
                     _ => panic!("unknown cleanup scenario"),
                 };
                 let latency = if scenario == "s3_timeout" {
@@ -407,15 +545,36 @@ mod tests {
                 trigger.prioritize_cleanup();
                 let start = tokio::time::Instant::now();
                 let context = FinalizationContext::new(&published, Path::new("infra/team project"));
+                let aggregate = scenario.starts_with("aggregate_");
+                let save_backend = Arc::clone(&backend);
+                let save_lock = &lock;
                 let result = finalize_after_execute(
                     context,
-                    |mode| {
-                        crate::commands::apply::save_state_locked_after_execute(
-                            backend.as_ref(),
-                            &lock,
+                    |mode| async move {
+                        let result = crate::commands::apply::save_state_locked_after_execute(
+                            save_backend.as_ref(),
+                            save_lock,
                             &mut state,
                             mode,
                         )
+                        .await;
+                        if aggregate && let Err(error) = result {
+                            return crate::error::StateRecordingFailures::finish(
+                                vec![crate::error::StateRowFailure::new(
+                                    carina_core::resource::ResourceId::with_provider_identity(
+                                        "mock",
+                                        "test.resource",
+                                        "target",
+                                        None,
+                                    ),
+                                    crate::error::StateRowFallback::NoRow,
+                                    AppError::Validation("row failed".into()),
+                                )],
+                                vec![error],
+                                Path::new("infra/team project"),
+                            );
+                        }
+                        result
                     },
                     true,
                 )

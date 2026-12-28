@@ -227,7 +227,7 @@ async fn dispatch_resume_create_raw<P: HostProvider + ?Sized>(
     provider: &P,
     request: ResumeCreateRequest,
 ) -> Result<HostResumeOutcome, HostResumeFailure> {
-    let writeback = request.writeback().clone();
+    let writeback = CreateResultWriteback::resumed(request.writeback().clone());
     let id = request.id().clone();
     let starting = request.pending_for_dispatch();
     let request_attributes = writeback.sent_attributes().as_set();
@@ -318,11 +318,61 @@ pub struct AcceptedRequest {
 /// Read-only shape of the request accepted by the provider.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AcceptedRequestKind {
-    Create,
+    Create(CreateProvenance),
     Update {
         sent: BTreeMap<String, SentKey>,
         removed: BTreeSet<String>,
     },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CreateProvenance {
+    Fresh(Arc<crate::provider::UnknownCreateOutcome>),
+    Resumed,
+}
+
+#[derive(Debug, Clone)]
+pub struct CreateResultWriteback {
+    prepared: PreparedCreateWriteback,
+    provenance: CreateProvenance,
+}
+
+impl CreateResultWriteback {
+    pub(crate) fn fresh(
+        prepared: PreparedCreateWriteback,
+        record: Arc<crate::provider::UnknownCreateOutcome>,
+    ) -> Self {
+        Self {
+            prepared,
+            provenance: CreateProvenance::Fresh(record),
+        }
+    }
+
+    pub(crate) fn resumed(prepared: PreparedCreateWriteback) -> Self {
+        Self {
+            prepared,
+            provenance: CreateProvenance::Resumed,
+        }
+    }
+
+    pub fn provenance(&self) -> &CreateProvenance {
+        &self.provenance
+    }
+}
+
+impl std::ops::Deref for CreateResultWriteback {
+    type Target = PreparedCreateWriteback;
+
+    fn deref(&self) -> &Self::Target {
+        &self.prepared
+    }
+}
+
+impl crate::resource::DifferEq for CreateResultWriteback {
+    fn differ_eq(&self, other: &Self) -> bool {
+        self.provenance == other.provenance
+            && crate::resource::DifferEq::differ_eq(&self.prepared, &other.prepared)
+    }
 }
 
 /// One sent update key and the observed leaves grafted into its payload.
@@ -338,10 +388,13 @@ impl SentKey {
 }
 
 impl AcceptedRequest {
-    fn from_prepared_create(write: &PreparedWrite<CreateRequest>) -> Self {
+    fn from_prepared_create(
+        write: &PreparedWrite<CreateRequest>,
+        provenance: CreateProvenance,
+    ) -> Self {
         let writeback = write.create_writeback();
         Self {
-            kind: AcceptedRequestKind::Create,
+            kind: AcceptedRequestKind::Create(provenance),
             sent_attributes: writeback.sent_attributes().clone(),
             resolved_desired_attributes: writeback.attributes().clone(),
         }
@@ -381,7 +434,14 @@ impl AcceptedRequest {
     #[cfg(any(test, feature = "test-utils"))]
     #[doc(hidden)]
     pub fn from_create_permit_for_test(permit: &crate::replacement::CreatePermit) -> Self {
-        Self::from_prepared_create(permit.prepared_write())
+        Self::from_prepared_create(
+            permit.prepared_write(),
+            CreateProvenance::Fresh(Arc::new(
+                crate::provider::UnknownCreateOutcome::from_prepared_create(
+                    permit.prepared_write(),
+                ),
+            )),
+        )
     }
 
     /// Retain the exact prepared update's values and checked patch in fixtures.
@@ -402,7 +462,7 @@ impl AcceptedRequest {
     /// Desired values, sent membership, and removals from the same accepted write.
     pub fn sent_desired_attributes(&self) -> SentDesiredAttributes<'_> {
         let (kind, removed) = match &self.kind {
-            AcceptedRequestKind::Create => {
+            AcceptedRequestKind::Create(_) => {
                 (crate::provider::SentDesiredKind::Create, BTreeSet::new())
             }
             AcceptedRequestKind::Update { removed, .. } => {

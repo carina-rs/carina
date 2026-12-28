@@ -4585,7 +4585,6 @@ mod managed_current_serde_tests {
 
         let row = ResourceState::from_unknown_create_outcome(
             carina_state::CreateRowResources::new([&resource])
-                .unwrap()
                 .outcome_unknown(&unknown)
                 .unwrap(),
             None,
@@ -4717,7 +4716,6 @@ mod managed_current_serde_tests {
         );
         let row = ResourceState::from_in_flight(
             carina_state::CreateRowResources::new([&resource])
-                .unwrap()
                 .in_flight(&pending)
                 .unwrap(),
             None,
@@ -4774,7 +4772,6 @@ mod managed_current_serde_tests {
         );
         let row = ResourceState::from_in_flight(
             carina_state::CreateRowResources::new([&unexpected_resource])
-                .unwrap()
                 .in_flight(&pending)
                 .unwrap(),
             None,
@@ -4817,7 +4814,6 @@ mod managed_current_serde_tests {
         );
         let row = ResourceState::from_in_flight(
             carina_state::CreateRowResources::new([&source_resource])
-                .unwrap()
                 .in_flight(&pending)
                 .unwrap(),
             None,
@@ -4885,7 +4881,6 @@ mod managed_current_serde_tests {
         let started_at = unknown.started_at().clone();
         let row = ResourceState::from_unknown_create_outcome(
             carina_state::CreateRowResources::new([&source_resource])
-                .unwrap()
                 .outcome_unknown(&unknown)
                 .unwrap(),
             None,

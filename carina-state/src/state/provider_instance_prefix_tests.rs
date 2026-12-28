@@ -208,8 +208,8 @@ fn issued_names_create_row_witness_selects_address_and_keeps_recorded_prefixes()
                     .remove(0)
             })
             .collect();
-        let index = CreateRowResources::new(resources.iter()).unwrap();
-        let wrong_route = CreateRowResources::new([&resources[0]]).unwrap();
+        let index = CreateRowResources::new(resources.iter());
+        let wrong_route = CreateRowResources::new([&resources[0]]);
         let comparison = carina_core::differ::exact_comparison_context_for_tests();
         let result = match row.current() {
             CurrentInstance::CreateInFlight { pending } => {
@@ -264,9 +264,11 @@ fn issued_names_create_row_resources_reject_duplicate_ids_in_either_order() {
     let first = make("first");
     let second = make("second");
     for resources in [[&first, &second], [&second, &first], [&first, &first]] {
-        let error = match CreateRowResources::new(resources) {
+        let index = CreateRowResources::new(resources);
+        let error = match index.get(&first.resolved_id()) {
             Ok(_) => panic!("duplicate ids must not silently replace desired metadata"),
-            Err(error) => error,
+            Err(ResourceStateEncodingError::DuplicateCreateResource(error)) => error,
+            Err(error) => panic!("unexpected lookup failure: {error}"),
         };
         assert_eq!(*error.id, first.resolved_id());
         assert!(error.to_string().contains(&first.id.to_string()));

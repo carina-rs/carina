@@ -30,7 +30,7 @@ pub use carina_provider_protocol::types::{
 };
 
 use crate::binding_index::SecretPreservingAttributes;
-use crate::executor::PreparedCreateWriteback;
+use crate::executor::{CreateResultWriteback, PreparedCreateWriteback};
 use crate::parser::ProviderConfig;
 #[cfg(test)]
 use crate::provider_text::OpaqueFixtureDisplay as _;
@@ -94,15 +94,15 @@ pub type HostUpdateOutcomeKind = UpdateOutcomeKind<Bound>;
 pub type HostPartialReadDiagnostic = PartialReadDiagnostic<Bound>;
 pub type HostCreateObservation = CreateObservation<Bound>;
 pub type HostUnobservedReason = UnobservedReason<Bound>;
-pub type HostIdentifiedCreate = IdentifiedCreate<Bound, PreparedCreateWriteback>;
-pub type HostCreateFailure = CreateFailure<Bound, PreparedCreateWriteback>;
-pub type HostCreateFailureKind = CreateFailureKind<Bound, PreparedCreateWriteback>;
-pub type HostResumeOutcome<W = PreparedCreateWriteback> = ResumeOutcome<Bound, W>;
-pub type HostResumeOutcomeKind<W = PreparedCreateWriteback> = ResumeOutcomeKind<Bound, W>;
-pub type HostCompletedResume = CompletedResume<Bound, PreparedCreateWriteback>;
-pub type HostPartialResume = PartialResume<Bound, PreparedCreateWriteback>;
-pub type HostResumeFailure<W = PreparedCreateWriteback> = ResumeFailure<Bound, W>;
-pub type HostResumeFailureKind<W = PreparedCreateWriteback> = ResumeFailureKind<Bound, W>;
+pub type HostIdentifiedCreate = IdentifiedCreate<Bound, CreateResultWriteback>;
+pub type HostCreateFailure = CreateFailure<Bound, CreateResultWriteback>;
+pub type HostCreateFailureKind = CreateFailureKind<Bound, CreateResultWriteback>;
+pub type HostResumeOutcome<W = CreateResultWriteback> = ResumeOutcome<Bound, W>;
+pub type HostResumeOutcomeKind<W = CreateResultWriteback> = ResumeOutcomeKind<Bound, W>;
+pub type HostCompletedResume = CompletedResume<Bound, CreateResultWriteback>;
+pub type HostPartialResume = PartialResume<Bound, CreateResultWriteback>;
+pub type HostResumeFailure<W = CreateResultWriteback> = ResumeFailure<Bound, W>;
+pub type HostResumeFailureKind<W = CreateResultWriteback> = ResumeFailureKind<Bound, W>;
 
 /// Provider-produced records have no desired values. Only dispatch can turn
 /// this stage into a host writeback record, supplying secret-preserving values.
@@ -3256,9 +3256,9 @@ pub struct PendingCreate {
 /// Read-only record retained after a provider returns a fresh pending create.
 /// Unlike [`PendingCreate`], this is storage, not transition authority.
 /// The provider stage carries [`ProviderCreateRecord`]; only the host stage
-/// carries [`PreparedCreateWriteback`] and can reach state writers.
+/// carries [`CreateResultWriteback`] and can reach state writers.
 #[derive(Debug, Clone, PartialEq)]
-pub struct FreshPendingCreate<W = PreparedCreateWriteback> {
+pub struct FreshPendingCreate<W = CreateResultWriteback> {
     id: ResourceId,
     writeback: Box<W>,
     token: PendingToken,
@@ -3314,7 +3314,7 @@ impl From<PendingCreate> for FreshPendingCreate<ProviderCreateRecord> {
 
 impl FreshPendingCreate {
     /// Values and request membership retained from the same prepared create.
-    pub fn writeback(&self) -> &PreparedCreateWriteback {
+    pub fn writeback(&self) -> &CreateResultWriteback {
         &self.writeback
     }
 
@@ -3842,19 +3842,19 @@ impl std::fmt::Display for UnobservedReason<Bound> {
 }
 
 /// A provider-reported identifier, its observation, and the accepted create's sent values.
-/// Provider records acquire the required [`PreparedCreateWriteback`] when
+/// Provider records acquire the required [`CreateResultWriteback`] when
 /// dispatch converts them into [`HostIdentifiedCreate`] records.
 ///
 /// Callers outside core cannot attach writeback to a provider-stage record.
 ///
 /// ```compile_fail,E0624
 /// use carina_core::{
-///     executor::PreparedCreateWriteback,
+///     executor::CreateResultWriteback,
 ///     provider::{IdentifiedCreate, ProviderCreateRecord},
 ///     provider_text::Unbound,
 /// };
 ///
-/// fn forge(record: IdentifiedCreate<Unbound, ProviderCreateRecord>, writeback: PreparedCreateWriteback) {
+/// fn forge(record: IdentifiedCreate<Unbound, ProviderCreateRecord>, writeback: CreateResultWriteback) {
 ///     let _ = record.into_writeback(writeback);
 /// }
 /// ```
@@ -3871,8 +3871,8 @@ pub struct IdentifiedCreate<S: TextState = Unbound, W = ProviderCreateRecord> {
 impl<S: TextState> IdentifiedCreate<S> {
     pub(crate) fn into_writeback(
         self,
-        attributes: PreparedCreateWriteback,
-    ) -> IdentifiedCreate<S, PreparedCreateWriteback> {
+        attributes: CreateResultWriteback,
+    ) -> IdentifiedCreate<S, CreateResultWriteback> {
         self.map_writeback(|ProviderCreateRecord| attributes)
     }
 
@@ -3911,9 +3911,9 @@ impl<S: TextState> IdentifiedCreate<S> {
     }
 }
 
-impl<S: TextState> IdentifiedCreate<S, PreparedCreateWriteback> {
+impl<S: TextState> IdentifiedCreate<S, CreateResultWriteback> {
     /// Values and request membership retained from the same prepared create.
-    pub fn writeback(&self) -> &PreparedCreateWriteback {
+    pub fn writeback(&self) -> &CreateResultWriteback {
         &self.writeback
     }
 
@@ -4065,7 +4065,7 @@ impl<W: crate::resource::DifferEq> crate::resource::DifferEq for PendingRecord<W
 }
 
 /// Exhaustive borrowed view of how an in-flight create entered this process.
-pub enum InFlightPersistence<'a, W = PreparedCreateWriteback> {
+pub enum InFlightPersistence<'a, W = CreateResultWriteback> {
     /// Produced by a provider call in this process and not encoded yet.
     Fresh(&'a FreshPendingCreate<W>),
     /// Loaded from a validated persisted-state row.
@@ -4107,7 +4107,7 @@ pub enum InFlightPersistence<'a, W = PreparedCreateWriteback> {
 /// let _: StateRowInFlightCreate = serde_json::from_str("{}").unwrap();
 /// ```
 #[derive(Debug, Clone)]
-pub struct InFlightCreate<W = PreparedCreateWriteback> {
+pub struct InFlightCreate<W = CreateResultWriteback> {
     prefixes: BTreeMap<String, String>,
     id: ResourceId,
     pending: PendingRecord<W>,
@@ -4346,7 +4346,7 @@ impl InFlightCreate<ProviderCreateRecord> {
         }
     }
 
-    pub(crate) fn into_writeback(mut self, attributes: PreparedCreateWriteback) -> InFlightCreate {
+    pub(crate) fn into_writeback(mut self, attributes: CreateResultWriteback) -> InFlightCreate {
         if matches!(self.pending, PendingRecord::Fresh(_)) {
             self.prefixes = attributes.prefixes().clone();
         }
@@ -5321,7 +5321,7 @@ impl<S: TextState, W> PartialResume<S, W> {
     }
 }
 
-impl PartialResume<Bound, PreparedCreateWriteback> {
+impl PartialResume<Bound, CreateResultWriteback> {
     pub fn observed_state(&self) -> SnapshotState {
         self.diagnostic
             .clone()
@@ -5412,7 +5412,7 @@ impl<S: TextState, W> ResumeOutcome<S, W> {
 }
 
 impl ResumeOutcome<Bound> {
-    pub(crate) fn into_writeback(self, attributes: PreparedCreateWriteback) -> HostResumeOutcome {
+    pub(crate) fn into_writeback(self, attributes: CreateResultWriteback) -> HostResumeOutcome {
         ResumeOutcome {
             kind: match self.kind {
                 ResumeOutcomeKind::Resumed(completed) => ResumeOutcomeKind::Resumed(Box::new(
@@ -13082,7 +13082,12 @@ mod tests {
             Value::Concrete(ConcreteValue::String("b-issued34".into())),
         );
         let permit = crate::test_utils::prepared_write::create_permit(&resource);
-        let writeback = permit.prepared_write().create_writeback().clone();
+        let writeback = CreateResultWriteback::fresh(
+            permit.prepared_write().create_writeback().clone(),
+            std::sync::Arc::new(UnknownCreateOutcome::from_prepared_create(
+                permit.prepared_write(),
+            )),
+        );
         for (sent, expected) in [
             (
                 Sent::AllRequestAttributes,
@@ -13163,7 +13168,9 @@ mod tests {
         );
         let outcome = outcome
             .into_host_for_test()
-            .into_writeback(permit.prepared_write().create_writeback().clone());
+            .into_writeback(CreateResultWriteback::resumed(
+                permit.prepared_write().create_writeback().clone(),
+            ));
         let ResumeOutcomeKind::PartialSuccess(partial) = outcome.into_kind() else {
             panic!("resumed partial read-back must remain distinct from a resent create")
         };

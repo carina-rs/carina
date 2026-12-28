@@ -984,7 +984,7 @@ pub(super) fn process_basic_result<S: Clone>(
         } => {
             started.partially_succeeded(&state, &diagnostic, duration);
             let operation = match request.kind() {
-                super::AcceptedRequestKind::Create => AppliedOperation::Create,
+                super::AcceptedRequestKind::Create(_) => AppliedOperation::Create,
                 super::AcceptedRequestKind::Update { .. } => AppliedOperation::Update,
             };
             let completeness = BindingCompleteness::PartialReadBack(

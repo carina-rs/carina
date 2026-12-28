@@ -2,12 +2,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, PoisonError};
 
 use carina_core::shutdown::{CleanupInterrupted, LoopStep, ShutdownToken};
-use carina_state::{BackendError, LockedStateWriter, PreparedStateWrite, StateBackend, StateFile};
+use carina_state::{LockedStateWriter, PreparedStateWrite, StateBackend, StateFile};
 use tokio::sync::{oneshot, watch};
 use tokio::task::JoinHandle;
 
 use crate::commands::shared::lock_heartbeat::UnlockedStateLock;
 use crate::error::AppError;
+
+mod final_state_write;
+pub(crate) use final_state_write::FinalStateWrite;
 
 /// State-write capability used only while effect execution is still running.
 ///
@@ -76,18 +79,69 @@ impl MidRunStateWriter {
 /// write statically follow saver shutdown.
 pub(crate) struct FinalStateBase {
     state: StateFile,
+    error: Option<AppError>,
 }
 
 impl FinalStateBase {
-    pub(crate) fn into_state(self) -> StateFile {
-        self.state
+    pub(crate) fn end_without_writing(
+        self,
+        reason: AppError,
+        project_dir: &std::path::Path,
+    ) -> AppError {
+        crate::error::StateRecordingFailures::finish(
+            Vec::new(),
+            std::iter::once(reason).chain(self.error).collect(),
+            project_dir,
+        )
+        .expect_err("ending without writing always includes a reason")
+    }
+
+    #[cfg(test)]
+    pub(crate) fn into_parts(self) -> (StateFile, Option<AppError>) {
+        (self.state, self.error)
     }
 
     #[cfg(test)]
     pub(crate) fn for_test(state: Option<StateFile>) -> Self {
         Self {
             state: state.unwrap_or_default(),
+            error: None,
         }
+    }
+}
+
+pub(crate) struct ScopedState<T> {
+    value: T,
+    base: FinalStateBase,
+}
+
+impl<T> ScopedState<T> {
+    pub(crate) fn into_parts(self) -> (T, FinalStateBase) {
+        (self.value, self.base)
+    }
+}
+
+pub(crate) struct StateSaverHandle<S> {
+    publisher: watch::Sender<Option<Arc<S>>>,
+    accepting: Arc<std::sync::Mutex<bool>>,
+}
+
+impl<S> StateSaverHandle<S> {
+    #[cfg(test)]
+    pub(crate) fn publisher(&self) -> watch::Sender<Option<Arc<S>>> {
+        self.publisher.clone()
+    }
+
+    pub(crate) fn into_publisher(self) -> watch::Sender<Option<Arc<S>>> {
+        self.publisher
+    }
+
+    #[cfg(test)]
+    fn accepting(&self) -> bool {
+        *self
+            .accepting
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -114,7 +168,7 @@ pub(crate) struct StateWriteSerial {
 }
 
 impl StateWriteSerial {
-    fn assign_to(self, state: &mut StateFile) -> PreparedStateWrite<'_> {
+    pub(super) fn assign_to(self, state: &mut StateFile) -> PreparedStateWrite<'_> {
         let previous_serial = self.latest_attempted_serial.fetch_add(1, Ordering::SeqCst);
         state.prepare_write_after(previous_serial)
     }
@@ -146,48 +200,57 @@ pub(crate) async fn write_apply_checkpoint<S: Clone>(
     fixed: &ApplyCheckpointWriter<S>,
     serial: StateWriteSerial,
 ) -> Result<(), AppError> {
-    use carina_core::executor::CheckpointWriteError;
-    let result = async {
-        let mut state = fixed
-            .inputs
-            .build_state(fixed.base_state.clone(), checkpoint.result())?
-            .into_state();
-        let prepared = serial.assign_to(&mut state);
-        checkpoint
-            .commit(&prepared, |state| fixed.writer.write_state(state))
-            .await
-            .map(|_| ())
-            .map_err(AppError::Checkpoint)
-    }
-    .await;
-    result.map_err(|error| {
-        let error = match error {
-            AppError::Checkpoint(error) => error,
-            // AppError's transparent backend arm otherwise skips the backend
-            // value in its source chain. Retain the original typed write error.
-            AppError::Backend(error) => CheckpointWriteError::new(error),
-            error => CheckpointWriteError::new(error),
-        };
-        checkpoint.reject(error.clone());
-        AppError::Checkpoint(error)
-    })
+    fixed
+        .inputs
+        .build_checkpoint_state(&fixed.base_state, checkpoint.result())
+        .write(checkpoint, &fixed.writer, serial)
+        .await
 }
 
-fn lost_state_lock(error: &AppError) -> bool {
-    if matches!(error, AppError::Backend(BackendError::LockNotHeld(_))) {
-        return true;
-    }
-    let mut source: Option<&(dyn std::error::Error + 'static)> = Some(error);
-    while let Some(error) = source {
-        if matches!(
-            error.downcast_ref::<BackendError>(),
-            Some(BackendError::LockNotHeld(_))
-        ) {
-            return true;
+type CheckpointWriteFuture =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), AppError>> + Send>>;
+
+type CheckpointWrite<S> =
+    Box<dyn Fn(Arc<S>, StateWriteSerial) -> CheckpointWriteFuture + Send + Sync>;
+
+pub(crate) struct StateSaverWrites<S> {
+    base: StateFile,
+    write: CheckpointWrite<S>,
+}
+
+impl<S: Send + Sync + 'static> StateSaverWrites<S> {
+    pub(crate) fn new(
+        base: StateFile,
+        write: impl Fn(Arc<S>, StateWriteSerial) -> CheckpointWriteFuture + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            base,
+            write: Box::new(write),
         }
-        source = error.source();
     }
-    false
+
+    pub(crate) fn snapshots(
+        base: StateFile,
+        writer: MidRunStateWriter,
+        build: impl Fn(StateFile, &S) -> Result<StateFile, AppError> + Send + Sync + 'static,
+    ) -> Self {
+        let snapshot_base = base.clone();
+        let build = Arc::new(build);
+        Self::new(base, move |snapshot: Arc<S>, serial: StateWriteSerial| {
+            let base = snapshot_base.clone();
+            let build = Arc::clone(&build);
+            let writer = writer.clone();
+            Box::pin(async move {
+                let mut state = build(base, snapshot.as_ref())?;
+                let prepared = serial.assign_to(&mut state);
+                writer
+                    .write_state(&prepared)
+                    .await
+                    .map(|_| ())
+                    .map_err(AppError::Backend)
+            })
+        })
+    }
 }
 
 /// Coalescing background state saver.
@@ -207,42 +270,43 @@ pub(crate) struct IncrementalStateSaver<S> {
 }
 
 impl<S: Send + Sync + 'static> IncrementalStateSaver<S> {
-    pub(crate) fn start(
+    pub(crate) async fn scope<T, Fut: std::future::Future<Output = T>>(
+        writes: StateSaverWrites<S>,
+        shutdown: &ShutdownToken,
+        execute: impl FnOnce(StateSaverHandle<S>) -> Fut,
+    ) -> ScopedState<T> {
+        Self::start_with_write(writes.base, writes.write)
+            .run(shutdown, execute)
+            .await
+    }
+
+    async fn run<T, Fut: std::future::Future<Output = T>>(
+        self,
+        shutdown: &ShutdownToken,
+        execute: impl FnOnce(StateSaverHandle<S>) -> Fut,
+    ) -> ScopedState<T> {
+        let handle = StateSaverHandle {
+            publisher: self.publisher.clone(),
+            accepting: Arc::clone(&self.accepting),
+        };
+        let value = execute(handle).await;
+        let base = self.stop(shutdown).await;
+        ScopedState { value, base }
+    }
+
+    #[cfg(test)]
+    fn start(
         base_state: StateFile,
         writer: MidRunStateWriter,
         build_state: impl Fn(StateFile, &S) -> Result<StateFile, AppError> + Send + Sync + 'static,
     ) -> Self {
-        let base = base_state.clone();
-        let build_state = Arc::new(build_state);
-        Self::start_with_write(
-            base_state,
-            move |snapshot: Arc<S>, serial: StateWriteSerial| {
-                let base = base.clone();
-                let build_state = Arc::clone(&build_state);
-                let writer = writer.clone();
-                Box::pin(async move {
-                    let mut state = build_state(base, snapshot.as_ref())?;
-                    let prepared = serial.assign_to(&mut state);
-                    writer
-                        .write_state(&prepared)
-                        .await
-                        .map(|_| ())
-                        .map_err(AppError::Backend)
-                })
-            },
-        )
+        let writes = StateSaverWrites::snapshots(base_state, writer, build_state);
+        Self::start_with_write(writes.base, writes.write)
     }
 
-    pub(crate) fn start_with_write(
+    fn start_with_write(
         base_state: StateFile,
-        write: impl Fn(
-            Arc<S>,
-            StateWriteSerial,
-        ) -> std::pin::Pin<
-            Box<dyn std::future::Future<Output = Result<(), AppError>> + Send>,
-        > + Send
-        + Sync
-        + 'static,
+        write: impl Fn(Arc<S>, StateWriteSerial) -> CheckpointWriteFuture + Send + Sync + 'static,
     ) -> Self {
         let (sender, mut receiver) = watch::channel::<Option<Arc<S>>>(None);
         let (stop_tx, mut stop_rx) = oneshot::channel();
@@ -275,7 +339,7 @@ impl<S: Send + Sync + 'static> IncrementalStateSaver<S> {
                 };
                 match write(snapshot, serial).await {
                     Ok(()) => warned_for_failure_streak = false,
-                    Err(error) if lost_state_lock(&error) => break,
+                    Err(error) if error.state_lock_was_lost() => break,
                     Err(error) => {
                         if !warned_for_failure_streak {
                             log::warn!(
@@ -304,42 +368,46 @@ impl<S: Send + Sync + 'static> IncrementalStateSaver<S> {
         }
     }
 
-    pub(crate) fn publisher(&self) -> watch::Sender<Option<Arc<S>>> {
+    #[cfg(test)]
+    fn publisher(&self) -> watch::Sender<Option<Arc<S>>> {
         self.publisher.clone()
     }
 
-    pub(crate) async fn stop(mut self, shutdown: &ShutdownToken) -> FinalStateBase {
+    async fn stop(mut self, shutdown: &ShutdownToken) -> FinalStateBase {
+        let mut error = None;
         if let Some(stop) = self.stop.take() {
             let _ = stop.send(());
         }
         if let Some(mut task) = self.task.take() {
-            match shutdown.cleanup_aware_loop().step() {
+            error = match shutdown.cleanup_aware_loop().step() {
                 LoopStep::Abandon => Self::abort_task(task).await,
                 LoopStep::Continue(wait) => match wait.until_cleanup_priority(&mut task).await {
                     CleanupInterrupted::Completed(outcome) => {
-                        outcome.expect("incremental state saver task panicked");
+                        outcome.err().map(AppError::StateSaverTask)
                     }
                     CleanupInterrupted::Abandoned => Self::abort_task(task).await,
                 },
-            }
+            };
         }
         self.publisher.send_replace(None);
-        self.final_state_base()
+        let mut base = self.final_state_base();
+        base.error = error;
+        base
     }
 
-    async fn abort_task(task: JoinHandle<()>) {
+    async fn abort_task(task: JoinHandle<()>) -> Option<AppError> {
         task.abort();
         match task.await {
-            Ok(()) => {}
-            Err(error) if error.is_cancelled() => {}
-            Err(error) => panic!("incremental state saver task panicked: {error}"),
+            Ok(()) => None,
+            Err(error) if error.is_cancelled() => None,
+            Err(error) => Some(AppError::StateSaverTask(error)),
         }
     }
 
     fn final_state_base(&self) -> FinalStateBase {
         let mut state = self.base_state.clone();
         state.serial = self.latest_attempted_serial.load(Ordering::SeqCst);
-        FinalStateBase { state }
+        FinalStateBase { state, error: None }
     }
 }
 
@@ -357,15 +425,13 @@ impl<S> Drop for IncrementalStateSaver<S> {
 }
 
 impl<S: Clone + Send + Sync + 'static>
-    IncrementalStateSaver<carina_core::executor::ExecutionCheckpoint<S>>
+    StateSaverHandle<carina_core::executor::ExecutionCheckpoint<S>>
 {
     pub(crate) fn checkpoint_sink(&self) -> carina_core::executor::ExecutionCheckpointSink<S> {
         let publisher = self.publisher.clone();
         let accepting = Arc::clone(&self.accepting);
         carina_core::executor::ExecutionCheckpointSink::new(move |checkpoint| {
-            let accepting = accepting
-                .lock()
-                .expect("checkpoint publication gate poisoned");
+            let accepting = accepting.lock().unwrap_or_else(PoisonError::into_inner);
             if *accepting {
                 publisher.send_replace(Some(checkpoint));
             } else {
@@ -388,13 +454,378 @@ mod tests {
     use carina_state::{BackendError, BackendResult, LockInfo, StateBackend, StateFile};
     use tokio::sync::{Notify, Semaphore, watch};
 
+    fn stopped_state(base: super::FinalStateBase) -> StateFile {
+        let (state, error) = base.into_parts();
+        assert!(error.is_none(), "{error:?}");
+        state
+    }
+
+    async fn panicked_base(state: StateFile) -> super::FinalStateBase {
+        let writes = super::StateSaverWrites::new(state, |_snapshot: Arc<u64>, _serial| {
+            Box::pin(async { panic!("injected saver panic") })
+        });
+        let scoped =
+            IncrementalStateSaver::scope(writes, &ShutdownToken::running(), |handle| async move {
+                handle.publisher().send_replace(Some(Arc::new(1)));
+                while handle.accepting() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await;
+        let ((), base) = scoped.into_parts();
+        base
+    }
+
+    #[tokio::test]
+    async fn final_write_reports_row_failure_saver_panic_and_save_error_together() {
+        use crate::commands::shared::state_writeback::{ApplyStateSaveInputs, FinalizeApplyInput};
+        use crate::error::AppError;
+        use carina_core::resource::{ModuleSource, ResolvedResource, Resource, SnapshotState};
+
+        let backend = RecordingBackend::immediate();
+        backend.reject_stale.store(true, Ordering::SeqCst);
+        let lock = StateLock::disabled_for_test();
+        let resource =
+            ResolvedResource::collect_resolved([Resource::<ModuleSource>::with_provider(
+                "mock",
+                "test.resource",
+                "target",
+                None,
+            )])
+            .unwrap()
+            .remove(0);
+        let inputs = ApplyStateSaveInputs::new_for_test(
+            vec![resource.clone()],
+            carina_core::plan::Plan::new(),
+            carina_core::schema::SchemaRegistry::new(),
+            None,
+            crate::commands::shared::managed_refresh::ApplyStateRemovals::new(
+                carina_state::ResolvedRemovedClaims::resolve(&[], None),
+                Default::default(),
+            ),
+        )
+        .with_invocation_hooks(&{
+            let mut hooks = crate::runtime::InvocationHooks::default();
+            hooks.fail_state_row = Some(resource.id.to_string());
+            hooks
+        });
+        let mut result = carina_core::executor::ExecutionResult::empty();
+        result.applied_states.insert(
+            resource.id.clone(),
+            carina_core::executor::Applied::Imported(
+                SnapshotState::existing(resource.id.clone(), []).with_identifier("imported-id"),
+            ),
+        );
+        let result = carina_core::test_utils::execution_checkpoint(result);
+        let error = crate::commands::apply::finalize_apply(
+            crate::output_style::ColorMode::Plain,
+            FinalizeApplyInput {
+                result: &result,
+                state_base: panicked_base(StateFile::new()).await,
+                state_save_inputs: Arc::new(inputs),
+                export_resolution_inputs: None,
+                backend: &backend,
+                lock: lock.as_ref(),
+                wait_aliases: &[],
+                pre_resolve_compositions: &[],
+            },
+            crate::commands::shared::finalize::StatePersistence::Normal,
+            std::path::Path::new("."),
+        )
+        .await
+        .unwrap_err();
+
+        assert_eq!(backend.attempts.load(Ordering::SeqCst), 1);
+        let AppError::StateRecording(failures) = error else {
+            panic!("expected all three recording failures, got {error:?}");
+        };
+        assert_eq!(failures.rows().len(), 1);
+        assert_eq!(failures.rows()[0].id(), &resource.id);
+        assert!(matches!(
+            failures.rows()[0].cause(),
+            AppError::ResourceStateEncoding(_)
+        ));
+        assert_eq!(failures.other_errors().len(), 2);
+        assert!(matches!(
+            &failures.other_errors()[0],
+            AppError::StateSaverTask(error) if error.is_panic()
+        ));
+        assert!(matches!(
+            &failures.other_errors()[1],
+            AppError::Backend(BackendError::StaleStateWrite { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn ending_without_writing_keeps_interrupted_and_the_saver_error() {
+        use crate::error::AppError;
+
+        let error = panicked_base(StateFile::new())
+            .await
+            .end_without_writing(AppError::Interrupted, std::path::Path::new("."));
+        let AppError::StateRecording(failures) = error else {
+            panic!("expected interruption and saver failure, got {error:?}");
+        };
+        assert!(failures.rows().is_empty());
+        assert_eq!(failures.other_errors().len(), 2);
+        assert!(matches!(failures.other_errors()[0], AppError::Interrupted));
+        assert!(matches!(
+            &failures.other_errors()[1],
+            AppError::StateSaverTask(error) if error.is_panic()
+        ));
+    }
+
+    #[tokio::test]
+    async fn ordinary_save_errors_keep_backend_variants_in_both_finalizers() {
+        use crate::commands::shared::state_writeback::{ApplyStateSaveInputs, FinalizeApplyInput};
+        for lose_lock in [false, true] {
+            let backend = Arc::new(RecordingBackend::immediate());
+            backend.lose_lock.store(lose_lock, Ordering::SeqCst);
+            backend.reject_stale.store(!lose_lock, Ordering::SeqCst);
+            let lock = StateLock::disabled_for_test();
+            let inputs = Arc::new(
+                ApplyStateSaveInputs::<carina_core::resource::ModuleSource>::new_for_test(
+                    Vec::new(),
+                    carina_core::plan::Plan::new(),
+                    carina_core::schema::SchemaRegistry::new(),
+                    None,
+                    crate::commands::shared::managed_refresh::ApplyStateRemovals::new(
+                        carina_state::ResolvedRemovedClaims::resolve(&[], None),
+                        Default::default(),
+                    ),
+                ),
+            );
+            let result = carina_core::test_utils::execution_checkpoint(
+                carina_core::executor::ExecutionResult::empty(),
+            );
+            let apply = crate::commands::apply::finalize_apply(
+                crate::output_style::ColorMode::Plain,
+                FinalizeApplyInput {
+                    result: &result,
+                    state_base: super::FinalStateBase::for_test(None),
+                    state_save_inputs: inputs,
+                    export_resolution_inputs: None,
+                    backend: backend.as_ref(),
+                    lock: lock.as_ref(),
+                    wait_aliases: &[],
+                    pre_resolve_compositions: &[],
+                },
+                crate::commands::shared::finalize::StatePersistence::Normal,
+                std::path::Path::new("."),
+            )
+            .await
+            .unwrap_err();
+            let destroy = crate::commands::destroy::finalize_destroy(
+                crate::output_style::ColorMode::Plain,
+                crate::commands::destroy::FinalizeDestroyInput {
+                    backend: backend.as_ref(),
+                    lock: lock.as_ref(),
+                    state_base: super::FinalStateBase::for_test(None),
+                    destroyed_instances: &[],
+                    planned: PlannedDeletes::for_test([]),
+                    shutdown: &ShutdownToken::running(),
+                },
+                crate::commands::shared::finalize::StatePersistence::Normal,
+                std::path::Path::new("."),
+            )
+            .await
+            .unwrap_err();
+            for error in [apply, destroy] {
+                if lose_lock {
+                    assert!(matches!(
+                        error,
+                        crate::error::AppError::Backend(BackendError::LockNotHeld(_))
+                    ));
+                } else {
+                    assert!(matches!(
+                        error,
+                        crate::error::AppError::Backend(BackendError::StaleStateWrite { .. })
+                    ));
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn apply_saves_provider_rows_before_returning_a_saver_panic() {
+        use crate::commands::shared::state_writeback::{ApplyStateSaveInputs, FinalizeApplyInput};
+        use carina_core::resource::{ModuleSource, ResolvedResource, Resource};
+        let directory = tempfile::tempdir().unwrap();
+        let backend = crate::commands::local_backend_for_test(directory.path().join("state.json"));
+        let lock = StateLock::disabled_for_test();
+        let resource =
+            ResolvedResource::collect_resolved([Resource::<ModuleSource>::with_provider(
+                "mock",
+                "test.resource",
+                "target",
+                None,
+            )])
+            .unwrap()
+            .remove(0);
+        let inputs = Arc::new(ApplyStateSaveInputs::new_for_test(
+            vec![resource.clone()],
+            carina_core::plan::Plan::new(),
+            carina_core::schema::SchemaRegistry::new(),
+            None,
+            crate::commands::shared::managed_refresh::ApplyStateRemovals::new(
+                carina_state::ResolvedRemovedClaims::resolve(&[], None),
+                Default::default(),
+            ),
+        ));
+        let mut result = carina_core::executor::ExecutionResult::empty();
+        result.applied_states.insert(
+            resource.id.clone(),
+            carina_core::executor::Applied::Imported(
+                carina_core::resource::SnapshotState::existing(
+                    resource.id.clone(),
+                    std::collections::BTreeMap::new(),
+                )
+                .with_identifier("created-id"),
+            ),
+        );
+        let checkpoint = carina_core::test_utils::execution_checkpoint(result);
+        let error = crate::commands::apply::finalize_apply(
+            crate::output_style::ColorMode::Plain,
+            FinalizeApplyInput {
+                result: &checkpoint,
+                state_base: panicked_base(StateFile::new()).await,
+                state_save_inputs: inputs,
+                export_resolution_inputs: None,
+                backend: backend.as_ref(),
+                lock: lock.as_ref(),
+                wait_aliases: &[],
+                pre_resolve_compositions: &[],
+            },
+            crate::commands::shared::finalize::StatePersistence::Normal,
+            directory.path(),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(error, crate::error::AppError::StateSaverTask(_)));
+        let saved = backend.read_state().await.unwrap().unwrap();
+        assert_eq!(
+            saved
+                .find_resource_for_id(&resource.id)
+                .unwrap()
+                .identifier()
+                .unwrap()
+                .as_str(),
+            "created-id"
+        );
+    }
+
+    #[tokio::test]
+    async fn destroy_saves_deleted_rows_before_returning_a_saver_panic() {
+        let directory = tempfile::tempdir().unwrap();
+        let backend = crate::commands::local_backend_for_test(directory.path().join("state.json"));
+        let lock = StateLock::disabled_for_test();
+        let mut state = StateFile::new();
+        state
+            .upsert_resource(
+                carina_state::ResourceState::try_applied(
+                    "test.resource",
+                    "target",
+                    "mock",
+                    "old-id",
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let destroyed = [
+            crate::commands::shared::state_writeback::DestroyedInstance {
+                id: carina_core::resource::ResolvedResourceId::with_provider_identity(
+                    "mock",
+                    "test.resource",
+                    "target",
+                    None,
+                ),
+                generation: carina_core::effect::EffectGeneration::Current,
+            },
+        ];
+        let error = crate::commands::destroy::finalize_destroy(
+            crate::output_style::ColorMode::Plain,
+            crate::commands::destroy::FinalizeDestroyInput {
+                backend: backend.as_ref(),
+                lock: lock.as_ref(),
+                state_base: panicked_base(state).await,
+                destroyed_instances: &destroyed,
+                planned: PlannedDeletes::for_test(destroyed.clone()),
+                shutdown: &ShutdownToken::running(),
+            },
+            crate::commands::shared::finalize::StatePersistence::Normal,
+            directory.path(),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(error, crate::error::AppError::StateSaverTask(_)));
+        assert!(
+            backend
+                .read_state()
+                .await
+                .unwrap()
+                .unwrap()
+                .resources()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn early_closure_error_still_returns_the_stopped_base() {
+        let writes =
+            super::StateSaverWrites::new(StateFile::new(), |_snapshot: Arc<u64>, _serial| {
+                Box::pin(async { Ok(()) })
+            });
+        let scoped =
+            IncrementalStateSaver::scope(writes, &ShutdownToken::running(), |_handle| async {
+                Err::<(), _>(crate::error::AppError::Validation(
+                    "execution failed".into(),
+                ))?;
+                Ok::<_, crate::error::AppError>(())
+            })
+            .await;
+        let (execution, base) = scoped.into_parts();
+        assert!(execution.is_err());
+        let (_, saver_error) = base.into_parts();
+        assert!(saver_error.is_none());
+    }
+
+    #[tokio::test]
+    async fn panicked_saver_still_returns_the_scope_value_and_final_base() {
+        let mut base = StateFile::new();
+        base.serial = 41;
+        let scoped = IncrementalStateSaver::scope(
+            super::StateSaverWrites::new(base, |_snapshot: Arc<u64>, _serial| {
+                Box::pin(async { panic!("injected saver panic") })
+            }),
+            &ShutdownToken::running(),
+            |handle| async move {
+                handle.publisher().send_replace(Some(Arc::new(1)));
+                while handle.accepting() {
+                    tokio::task::yield_now().await;
+                }
+                7
+            },
+        )
+        .await;
+        let (value, base) = scoped.into_parts();
+        let (state, error) = base.into_parts();
+        assert_eq!(value, 7);
+        assert_eq!(state.serial, 41);
+        assert!(matches!(
+            error,
+            Some(crate::error::AppError::StateSaverTask(_))
+        ));
+    }
+
     use super::{ClearCheckpointOnDrop, IncrementalStateSaver, MidRunStateWriter};
     use crate::commands::apply::save_state_unlocked;
     use crate::commands::shared::lock_heartbeat::StateLock;
+    use crate::commands::shared::state_writeback::PlannedDeletes;
 
     struct RecordingBackend {
         writes: std::sync::Mutex<Vec<u64>>,
         serials: std::sync::Mutex<Vec<u64>>,
+        state_path: Option<std::path::PathBuf>,
         attempts: AtomicUsize,
         block_first: AtomicBool,
         first_started: Notify,
@@ -409,6 +840,7 @@ mod tests {
             Self {
                 writes: std::sync::Mutex::new(Vec::new()),
                 serials: std::sync::Mutex::new(Vec::new()),
+                state_path: None,
                 attempts: AtomicUsize::new(0),
                 block_first: AtomicBool::new(true),
                 first_started: Notify::new(),
@@ -494,6 +926,9 @@ mod tests {
                 .lock()
                 .expect("serials lock")
                 .push(state.serial);
+            if let Some(path) = &self.state_path {
+                std::fs::write(path, serde_json::to_vec(state).unwrap()).unwrap();
+            }
             self.write_completed.notify_one();
             Ok(carina_state::StateWritten)
         }
@@ -645,7 +1080,7 @@ mod tests {
         build_failed.notified().await;
         assert!(backend.writes().is_empty());
         assert_eq!(backend.attempts.load(Ordering::SeqCst), 0);
-        assert_eq!(saver.final_state_base().into_state().serial, 41);
+        assert_eq!(stopped_state(saver.final_state_base()).serial, 41);
 
         publisher.send_replace(Some(Arc::new(2)));
         backend.write_completed.notified().await;
@@ -656,7 +1091,7 @@ mod tests {
             "a failed build must not reserve a serial"
         );
 
-        let mut final_state = saver.stop(&ShutdownToken::running()).await.into_state();
+        let mut final_state = stopped_state(saver.stop(&ShutdownToken::running()).await);
         assert_eq!(
             final_state.serial, 42,
             "final state starts at the last attempted write"
@@ -704,7 +1139,7 @@ mod tests {
         backend.write_completed.notified().await;
 
         let final_base = saver.stop(&ShutdownToken::running()).await;
-        let mut final_state = final_base.into_state();
+        let mut final_state = stopped_state(final_base);
         final_state.insert_export_json_for_test("checkpoint", serde_json::json!(99));
         let lock = StateLock::disabled_for_test();
         let super::super::lock_heartbeat::StateLockMode::Disabled(disabled) = lock.as_ref().mode()
@@ -732,7 +1167,7 @@ mod tests {
             tokio::time::timeout(std::time::Duration::from_millis(100), saver.stop(&shutdown))
                 .await
                 .expect("cleanup stop must not wait for the blocked checkpoint write");
-        let mut final_state = final_base.into_state();
+        let mut final_state = stopped_state(final_base);
         final_state.insert_export_json_for_test("checkpoint", serde_json::json!(99));
         let lock = StateLock::disabled_for_test();
         let super::super::lock_heartbeat::StateLockMode::Disabled(disabled) = lock.as_ref().mode()
@@ -770,7 +1205,7 @@ mod tests {
             .expect("checked above")
             .expect("stop task must not panic");
 
-        assert_eq!(final_base.into_state().serial, 1);
+        assert_eq!(stopped_state(final_base).serial, 1);
         assert!(backend.writes().is_empty());
     }
 

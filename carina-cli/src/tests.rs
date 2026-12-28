@@ -709,13 +709,13 @@ async fn refresh_pending_states_updates_saved_state_from_provider_read() {
         ),
     )
     .with_recovery_state(Some(&existing_state));
-    let saved = inputs
+    let (saved, row_failures) = inputs
         .build_state(
             existing_state,
             &carina_core::test_utils::execution_checkpoint(refresh.clone()),
         )
-        .unwrap()
-        .into_state();
+        .into_parts();
+    assert!(row_failures.is_empty(), "{row_failures:?}");
 
     let saved_resource = saved.find_resource("aws", "s3.Bucket", "bucket").unwrap();
     carina_core::assert_differ_eq!(
@@ -788,13 +788,13 @@ async fn refresh_pending_states_removes_not_found_resource_from_saved_state() {
         ),
     )
     .with_recovery_state(Some(&existing_state));
-    let saved = inputs
+    let (saved, row_failures) = inputs
         .build_state(
             existing_state,
             &carina_core::test_utils::execution_checkpoint(refresh.clone()),
         )
-        .unwrap()
-        .into_state();
+        .into_parts();
+    assert!(row_failures.is_empty(), "{row_failures:?}");
 
     assert!(saved.find_resource("aws", "s3.Bucket", "bucket").is_none());
 }
@@ -854,13 +854,13 @@ async fn refresh_pending_states_does_not_overwrite_with_stale_snapshot_when_refr
         ),
     )
     .with_recovery_state(Some(&existing_state));
-    let saved = inputs
+    let (saved, row_failures) = inputs
         .build_state(
             existing_state,
             &carina_core::test_utils::execution_checkpoint(refresh.clone()),
         )
-        .unwrap()
-        .into_state();
+        .into_parts();
+    assert!(row_failures.is_empty(), "{row_failures:?}");
 
     let saved_resource = saved.find_resource("aws", "s3.Bucket", "bucket").unwrap();
     carina_core::assert_differ_eq!(
@@ -2535,6 +2535,7 @@ async fn lock_released_on_write_state_failure() {
             pre_resolve_compositions: &[],
         },
         StatePersistence::Normal,
+        std::path::Path::new("."),
     )
     .await;
 
@@ -2686,6 +2687,7 @@ async fn finalize_apply_uses_write_state_locked() {
             pre_resolve_compositions: &[],
         },
         StatePersistence::Normal,
+        std::path::Path::new("."),
     )
     .await;
 
@@ -3060,6 +3062,7 @@ async fn finalize_apply_without_lock_uses_write_state() {
             pre_resolve_compositions: &[],
         },
         StatePersistence::Normal,
+        std::path::Path::new("."),
     )
     .await;
 
@@ -3142,6 +3145,7 @@ async fn finalize_apply_resolves_exports_from_execution_result_data_sources() {
             pre_resolve_compositions: &[],
         },
         StatePersistence::Normal,
+        std::path::Path::new("."),
     )
     .await
     .expect("finalize apply must save data-source-derived exports");
@@ -5458,6 +5462,7 @@ async fn finalize_apply_clears_state_exports_when_params_empty() {
             pre_resolve_compositions: &[],
         },
         StatePersistence::Normal,
+        std::path::Path::new("."),
     )
     .await;
 
@@ -5508,6 +5513,7 @@ async fn finalize_apply_preserves_state_exports_when_params_none() {
             pre_resolve_compositions: &[],
         },
         StatePersistence::Normal,
+        std::path::Path::new("."),
     )
     .await;
 
@@ -5625,6 +5631,7 @@ async fn finalize_apply_persists_successful_state_when_one_export_is_unresolved(
             pre_resolve_compositions: &[],
         },
         StatePersistence::Normal,
+        std::path::Path::new("."),
     )
     .await;
 
@@ -5745,6 +5752,7 @@ async fn finalize_apply_persists_resource_state_before_reporting_export_error() 
             pre_resolve_compositions: &[],
         },
         StatePersistence::Normal,
+        std::path::Path::new("."),
     )
     .await
     .expect_err("post-apply secret export must still be reported");

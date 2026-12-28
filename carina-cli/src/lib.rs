@@ -530,7 +530,6 @@ pub(crate) fn fixture_in_flight_create(
     let pending = fixture_in_flight_create_for_resource(resource, token, identifier, sent);
     let row = carina_state::ResourceState::from_in_flight(
         carina_state::CreateRowResources::new([&resolved])
-            .expect("fixture has one resource")
             .in_flight(&pending)
             .expect("fixture continuation matches its resource"),
         None,

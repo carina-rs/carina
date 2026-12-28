@@ -56,9 +56,13 @@ use crate::commands::shared::finalize::{
     FinalizationContext, LockCommandOutcome, StatePersistence, finalize_after_execute,
     finish_lock_command,
 };
-use crate::commands::shared::incremental_state_saver::{FinalStateBase, IncrementalStateSaver};
+use crate::commands::shared::incremental_state_saver::{
+    FinalStateBase, FinalStateWrite, IncrementalStateSaver, StateSaverWrites,
+};
+#[cfg(test)]
+use crate::commands::shared::lock_heartbeat::StateLockMode;
 use crate::commands::shared::lock_heartbeat::{
-    HeartbeatOutcome, StateLock, StateLockMode, StateLockRef, with_lock_heartbeat,
+    HeartbeatOutcome, StateLock, StateLockRef, with_lock_heartbeat,
 };
 use crate::commands::shared::managed_refresh::{
     ApplyStateRemovals, ManagedRefreshRead, MissingStateRetirements, format_missing_removal_reasons,
@@ -312,6 +316,7 @@ struct DestroyExecuted {
     skip_count: usize,
     unknown_count: usize,
     cancelled: bool,
+    schedule_error: Option<DeleteScheduleError>,
 }
 
 /// Every deferred retry owns the provider failure that made it necessary.
@@ -427,6 +432,15 @@ impl DestroyedInstances {
     fn into_instances(self) -> Vec<DestroyedInstance> {
         self.instances
     }
+}
+
+fn record_destroyed_before_completion(
+    destroyed: &mut DestroyedInstances,
+    instance: DestroyedInstance,
+    complete: impl FnOnce() -> Result<(), DeleteScheduleError>,
+) -> Result<(), DeleteScheduleError> {
+    destroyed.record(instance);
+    complete()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -916,13 +930,14 @@ validated_config.provider_plan())
             "{}",
             "No resources to destroy. Clearing exports left in state.".green(color_mode)
         );
-        let saver = IncrementalStateSaver::<Vec<DestroyedInstance>>::start(
+        let writes = StateSaverWrites::<Vec<DestroyedInstance>>::snapshots(
             state_file.into_file().expect("state with exports must exist"),
             mid_run_writer,
             |state, _| Ok(state),
         );
-        let state_base = saver.stop(&cancel).await;
-        let destroyed_instances = Vec::new();
+        let scoped =
+            IncrementalStateSaver::scope(writes, &cancel, |_handle| async { Vec::new() }).await;
+        let (destroyed_instances, state_base) = scoped.into_parts();
         return Ok(DestroyAfterHeartbeat::Executed(Box::new(DestroyExecuted {
             state_base,
             destroyed_instances,
@@ -933,6 +948,7 @@ validated_config.provider_plan())
             skip_count: 0,
             unknown_count: 0,
             cancelled: false,
+            schedule_error: None,
         })));
     }
 
@@ -1109,7 +1125,7 @@ validated_config.provider_plan())
     let mut failures = FailureSink::default();
     let mut skip_count = 0;
     let mut unknown_count = 0;
-    let saver = IncrementalStateSaver::start(
+    let writes = StateSaverWrites::snapshots(
         state_file.into_file().unwrap_or_default(),
         mid_run_writer,
         |mut state, checkpoint: &Vec<DestroyedInstance>| {
@@ -1121,7 +1137,8 @@ validated_config.provider_plan())
             Ok(state)
         },
     );
-    let mut destroyed_instances = DestroyedInstances::new(saver.publisher());
+    let scoped = IncrementalStateSaver::scope(writes, &cancel, |handle| async {
+    let mut destroyed_instances = DestroyedInstances::new(handle.into_publisher());
     let mut cancelled = false;
 
     let completed_counter = ProgressCounter::new(delete_effects.len());
@@ -1160,6 +1177,7 @@ validated_config.provider_plan())
     let mut in_flight = FuturesUnordered::new();
     let cleanup_loop = cancel.cleanup_aware_loop();
 
+    let schedule_result = async {
     'destroy: loop {
         let undispatched_at_loop_start = all_indices
             .iter()
@@ -1190,8 +1208,9 @@ validated_config.provider_plan())
             if capacity > 0 {
                 for &idx in &candidates {
                     if let Some((failure, completion)) = pending_retries.remove(&idx) {
-                        delete_scheduler.retry(completion)?;
+                        let retry_result = delete_scheduler.retry(completion);
                         active_retries.insert(idx, failure);
+                        retry_result?;
                     }
                 }
             }
@@ -1277,7 +1296,6 @@ validated_config.provider_plan())
             let mut exhausted_retries = false;
             for &idx in &remaining {
                 if let Some((retry, completion)) = pending_retries.remove(&idx) {
-                    delete_scheduler.complete(completion)?;
                     let (_, effect) = &resource_info[idx];
                     record_destroy_failure(
                         &mut failures,
@@ -1296,6 +1314,7 @@ validated_config.provider_plan())
                     completed_indices.insert(idx);
                     retry_pending.remove(&idx);
                     exhausted_retries = true;
+                    delete_scheduler.complete(completion)?;
                 }
             }
             if exhausted_retries {
@@ -1361,7 +1380,6 @@ validated_config.provider_plan())
 
         match delete_result {
             Ok(()) => {
-                delete_scheduler.complete(completion)?;
                 active_retries.remove(&finished_idx);
                 let timing = format!("took {}", format_duration(duration.get())).dimmed(color_mode);
                 emit_destroy_outcome_summary(color_mode,
@@ -1376,7 +1394,7 @@ validated_config.provider_plan())
                     id: resource_id,
                     generation,
                 };
-                destroyed_instances.record(destroyed);
+                record_destroyed_before_completion(&mut destroyed_instances, destroyed, || delete_scheduler.complete(completion))?;
             }
             Err(e) => {
                 let retries = active_retries.remove(&finished_idx).map_or(0, |retry| retry.attempts);
@@ -1402,7 +1420,6 @@ validated_config.provider_plan())
                     ));
                     active_progress.finish(outcome);
                 } else {
-                    delete_scheduler.complete(completion)?;
                     let kind = if retries > 0 {
                         let reason = if !retryable {
                             DeleteRetryStop::NotRetryable
@@ -1432,10 +1449,15 @@ validated_config.provider_plan())
                             );
                         },
                     );
+                    delete_scheduler.complete(completion)?;
                 }
             }
         }
     }
+
+        Ok::<(), DeleteScheduleError>(())
+    }.await;
+    if schedule_result.is_err() { cancelled = true; }
 
     // Both graceful cancellation and cleanup priority may leave failed deletes
     // waiting for retry. Report those causes before classifying untouched work
@@ -1508,8 +1530,10 @@ validated_config.provider_plan())
         skip_count += interrupted.skipped;
         unknown_count += interrupted.unknown;
     }
-    let state_base = saver.stop(&cancel).await;
-    let destroyed_instances = destroyed_instances.into_instances();
+    (destroyed_instances.into_instances(), cancelled, schedule_result.err())
+        },
+    ).await;
+    let ((destroyed_instances, cancelled, schedule_error), state_base) = scoped.into_parts();
 
     Ok(DestroyAfterHeartbeat::Executed(Box::new(DestroyExecuted {
         state_base,
@@ -1521,6 +1545,7 @@ validated_config.provider_plan())
         skip_count,
         unknown_count,
         cancelled,
+        schedule_error,
     })))
         },
     )
@@ -1537,6 +1562,7 @@ validated_config.provider_plan())
         }
     };
 
+    let project_dir = base_dir.source_label();
     let op_result = async {
         match heartbeat_result? {
             DestroyAfterHeartbeat::Done => Ok(()),
@@ -1551,9 +1577,10 @@ validated_config.provider_plan())
                     skip_count,
                     unknown_count,
                     cancelled,
+                    schedule_error,
                 } = *context;
                 let failure_count = failures.failures().len();
-                if cancelled && destroyed_instances.is_empty() {
+                if cancelled && destroyed_instances.is_empty() && schedule_error.is_none() {
                     println!();
                     println!(
                         "{}",
@@ -1566,14 +1593,14 @@ validated_config.provider_plan())
                         .yellow(color_mode)
                         .bold(color_mode)
                     );
-                    return Err(AppError::Interrupted);
+                    return Err(state_base.end_without_writing(AppError::Interrupted, &project_dir));
                 }
 
                 println!();
                 println!("{}", "Saving state...".cyan(color_mode));
 
                 let finalize_result = finalize_after_execute(
-                    FinalizationContext::new(&backend, &base_dir.source_label()),
+                    FinalizationContext::new(&backend, &project_dir),
                     |persistence| {
                         finalize_destroy(
                             color_mode,
@@ -1586,13 +1613,32 @@ validated_config.provider_plan())
                                 shutdown: backend.shutdown(),
                             },
                             persistence,
+                            &project_dir,
                         )
                     },
-                    cancelled,
+                    cancelled && schedule_error.is_none(),
                 )
                 .await;
 
+                let mut final_errors = Vec::new();
                 if let Err(error) = finalize_result {
+                    final_errors.push(error);
+                }
+                if let Some(error) = schedule_error {
+                    if failure_count > 0 || skip_count > 0 || unknown_count > 0 {
+                        println!(
+                            "{}",
+                            destroy_execution_error(
+                                success_count,
+                                failures.failures(),
+                                skip_count,
+                                unknown_count
+                            )
+                        );
+                    }
+                    final_errors.push(AppError::DeleteSchedule(error));
+                }
+                if !final_errors.is_empty() {
                     if cancelled {
                         println!();
                         println!(
@@ -1601,13 +1647,17 @@ validated_config.provider_plan())
                                 success_count,
                                 failure_count,
                                 skip_count,
-                                unknown_count,
+                                unknown_count
                             )
                             .yellow(color_mode)
                             .bold(color_mode)
                         );
                     }
-                    return Err(error);
+                    crate::error::StateRecordingFailures::finish(
+                        Vec::new(),
+                        final_errors,
+                        &project_dir,
+                    )?;
                 }
 
                 println!();
@@ -2193,43 +2243,30 @@ pub(crate) async fn finalize_destroy(
     color_mode: crate::output_style::ColorMode,
     input: FinalizeDestroyInput<'_>,
     persistence: StatePersistence<'_>,
+    project_dir: &Path,
 ) -> Result<(), AppError> {
-    let mut state = input.state_base.into_state();
+    let mut write = FinalStateWrite::from_base(input.state_base);
 
     let completion =
         DestroyCompletion::judge(input.planned, input.destroyed_instances, input.shutdown);
-    apply_destroy_to_state(
-        &mut state,
-        input.destroyed_instances,
-        DestroyStateWrite::Final(completion),
-    );
-
-    match input.lock.mode() {
-        StateLockMode::Held(lock) => {
-            crate::commands::apply::save_state_locked_after_execute(
-                input.backend,
-                lock,
-                &mut state,
-                persistence,
-            )
-            .await?;
-        }
-        StateLockMode::Disabled(disabled) => {
-            crate::commands::apply::save_state_unlocked_after_execute(
-                input.backend,
-                disabled,
-                &mut state,
-                persistence,
-            )
-            .await?;
-        }
-    }
-    println!(
-        "  {} State saved (serial: {})",
-        "✓".green(color_mode),
-        state.serial
-    );
-    Ok(())
+    write.edit_state(|state| {
+        apply_destroy_to_state(
+            state,
+            input.destroyed_instances,
+            DestroyStateWrite::Final(completion),
+        );
+    });
+    write
+        .write(
+            color_mode,
+            input.backend,
+            input.lock,
+            persistence,
+            project_dir,
+            Ok(Default::default()),
+        )
+        .await
+        .map(|_| ())
 }
 
 #[cfg(test)]
@@ -2645,6 +2682,106 @@ mod tests {
             format_destroy_failure_summary(1, 2, 3, 0),
             "Destroy failed. 1 succeeded, 2 failed, 3 skipped."
         );
+    }
+
+    #[tokio::test]
+    async fn scheduling_error_after_successful_delete_still_persists_that_delete() {
+        let directory = tempfile::tempdir().unwrap();
+        let backend: Arc<dyn StateBackend> =
+            crate::commands::local_backend_for_test(directory.path().join("state.json")).into();
+        let lock = StateLock::disabled_for_test();
+        let StateLockMode::Disabled(disabled) = lock.as_ref().mode() else {
+            unreachable!()
+        };
+        let writer = crate::commands::shared::incremental_state_saver::MidRunStateWriter::unlocked(
+            Arc::clone(&backend),
+            disabled,
+        );
+        let mut state = StateFile::new();
+        for identity in ["deleted", "kept"] {
+            state
+                .upsert_resource(
+                    carina_state::ResourceState::try_applied(
+                        "test.resource",
+                        identity,
+                        "mock",
+                        identity,
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+        }
+        state.insert_export_json_for_test("surviving_export", serde_json::json!("value"));
+        let exports = state.exports.clone();
+        let planned =
+            PlannedDeletes::for_test(["deleted", "kept"].map(|identity| DestroyedInstance {
+                id: ResolvedResourceId::with_provider_identity(
+                    "mock",
+                    "test.resource",
+                    identity,
+                    None,
+                ),
+                generation: EffectGeneration::Current,
+            }));
+        let writes = StateSaverWrites::snapshots(
+            state,
+            writer,
+            |mut state, deleted: &Vec<DestroyedInstance>| {
+                apply_destroy_to_state(&mut state, deleted, DestroyStateWrite::Checkpoint);
+                Ok(state)
+            },
+        );
+        let scoped =
+            IncrementalStateSaver::scope(writes, &ShutdownToken::running(), |handle| async {
+                let mut destroyed = DestroyedInstances::new(handle.into_publisher());
+                let error = record_destroyed_before_completion(
+                    &mut destroyed,
+                    DestroyedInstance {
+                        id: ResolvedResourceId::with_provider_identity(
+                            "mock",
+                            "test.resource",
+                            "deleted",
+                            None,
+                        ),
+                        generation: EffectGeneration::Current,
+                    },
+                    || Err(DeleteScheduleError::ForeignCompletion),
+                );
+                (destroyed.into_instances(), error)
+            })
+            .await;
+        let ((destroyed, schedule_result), state_base) = scoped.into_parts();
+        assert!(matches!(
+            schedule_result,
+            Err(DeleteScheduleError::ForeignCompletion)
+        ));
+        finalize_destroy(
+            crate::output_style::ColorMode::Plain,
+            FinalizeDestroyInput {
+                backend: backend.as_ref(),
+                lock: lock.as_ref(),
+                state_base,
+                destroyed_instances: &destroyed,
+                planned,
+                shutdown: &ShutdownToken::running(),
+            },
+            StatePersistence::Normal,
+            directory.path(),
+        )
+        .await
+        .unwrap();
+        let saved = backend.read_state().await.unwrap().unwrap();
+        assert!(
+            saved
+                .find_resource("mock", "test.resource", "deleted")
+                .is_none()
+        );
+        assert!(
+            saved
+                .find_resource("mock", "test.resource", "kept")
+                .is_some()
+        );
+        assert_eq!(saved.exports, exports);
     }
 
     #[test]
@@ -3531,6 +3668,41 @@ mod tests {
             "an abandoned refresh must preserve the persisted orphan"
         );
         assert!(!fixture.lock_path().exists(), "lock must be released");
+    }
+
+    #[tokio::test]
+    async fn destroy_cancelled_without_deletions_does_not_write_state() {
+        let fixture = DestroyCancellationFixture::new()
+            .with_existing_resources(["blocked"])
+            .with_blocked_delete("blocked");
+        let before = serde_json::to_value(fixture.read_state().await).unwrap();
+        let destroy = run_destroy(
+            fixture.runtime(),
+            fixture.config_path(),
+            true,
+            true,
+            false,
+            false,
+            NonZeroUsize::new(1).unwrap(),
+            fixture.provider_context(),
+            fixture.cancel_token(),
+        );
+        tokio::pin!(destroy);
+        tokio::select! {
+            () = fixture.wait_for_blocked_delete() => {}
+            result = &mut destroy => panic!("destroy returned before the blocking delete started: {result:?}"),
+        }
+        fixture.prioritize_cleanup();
+        let error = destroy.await.unwrap_err();
+        assert!(matches!(error, AppError::Interrupted));
+        assert_eq!(
+            serde_json::to_value(fixture.read_state().await).unwrap(),
+            before
+        );
+        assert!(
+            !fixture.lock_path().exists(),
+            "cleanup must release the lock"
+        );
     }
 
     #[tokio::test]
