@@ -3792,6 +3792,49 @@ mod tests {
     }
 
     #[test]
+    fn upgrade_pinned_sha_expiry_keeps_the_pinned_remedy() {
+        let source = test_source();
+        let sha = test_sha();
+        let project_dir = ResolvedPath::new(Path::new("infra/project")).unwrap();
+        let mut lock_file = crate::provider_resolver::LockFile::default();
+        lock_file.upsert(LockEntry {
+            name: "aws".into(),
+            kind: crate::provider_resolver::LockEntryKind::Revision {
+                source: test_github_source(TEST_SOURCE),
+                revision: "main".into(),
+                resolved_sha: sha.clone(),
+                artifact_id: test_artifact_id(42),
+            },
+            sha256: sha256_bytes(b"locked provider"),
+            registry: None,
+        });
+        let pin =
+            lookup_revision_artifact_pin(&lock_file, &source.source_key(), "main", &sha, "aws");
+
+        let error = resolve_revision_artifact(
+            &pin,
+            RevisionArtifactLocation::new(&source, &sha, &project_dir),
+            LockMode::Upgrade,
+            || Ok(vec![workflow_run_id(100)]),
+            |_| Ok(vec![artifact("expired-build", 42, true)]),
+            |_| panic!("upgrade must not inspect locked artifact metadata"),
+            |_| -> Result<Vec<u8>, ArtifactDownloadError> {
+                panic!("expired artifacts must not be downloaded")
+            },
+        )
+        .unwrap_err();
+
+        let init = ProjectCommand::for_display_path("init", project_dir.display());
+        let upgrade = ProjectCommand::for_display_path("init --upgrade", project_dir.display());
+        assert_eq!(
+            error,
+            format!(
+                "All artifacts in successful workflow runs for {source}@{sha} have expired: expired-build. Re-run CI for this commit or push a new commit (or point `revision` at one). After pushing or choosing a new commit, run `{upgrade}`. If the rebuilt artifact differs from the pinned sha256, remove this provider's entry from carina-providers.lock and run `{init}`. Removing the entry also removes the consent to the provider's egress hosts and credential variables, so `{init}` asks for it again."
+            )
+        );
+    }
+
+    #[test]
     fn candidate_download_error_has_one_download_prefix() {
         let source = test_source();
         let repo = RepoSlug::try_from(&source).unwrap();
