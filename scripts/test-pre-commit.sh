@@ -271,6 +271,12 @@ RS
     while IFS= read -r line; do assert_output_line "$line"; done <<<"$full_scan"
 
     git commit -qm "Record an existing violation"
+    printf '// Modified file.\n' >>timing_tests.rs
+    git add timing_tests.rs
+    run_hook 1 "the hook must scan modified files"
+    assert_output_contains "$hook_repo/timing_tests.rs:3: wall-clock test assertion:"
+    git reset --hard -q HEAD
+
     cp "$scratch_dir/violation.rs" unstaged_tests.rs
     printf 'fn check() { assert_eq!(1, 1); }\n' >clean_tests.rs
     git add clean_tests.rs
@@ -296,6 +302,10 @@ SH
     PATH="$scratch_dir/awk-bin:$PATH" run_hook 0 "non-Rust changes must pass without scanning committed violations"
     assert_no_finding timing_tests.rs
     assert_no_finding unstaged_tests.rs
+    scan_exit=0
+    output=$(PATH="$scratch_dir/awk-bin:$PATH" bash scripts/check-no-wall-clock-test-assertions.sh --staged 2>&1) || scan_exit=$?
+    assert_equals 0 "$scan_exit" "the staged checker must pass without staged Rust files"
+    assert_equals "OK: no unannotated wall-clock test assertions." "$output" "an empty staged Rust file list must report only success"
     if [ -e "$WALL_CLOCK_AWK_MARKER" ]; then
         echo "Assertion failed: awk ran without staged Rust files"
         exit 1
