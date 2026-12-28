@@ -25,13 +25,13 @@ hook_static_checks=(
     check-rust-cache-via-local-action
     check-actions-pinned
     check-doctest-module-tree
+    check-no-wall-clock-test-assertions
 )
 
 excluded_static_checks=(
     # Imports tomllib (Python 3.11+); macOS /usr/bin/python3 is 3.9,
     # so commits fail with a traceback unless a newer python3 is first on PATH.
     check-pinned-toolchain
-    check-no-wall-clock-test-assertions # Full Rust source scan takes 37s, too slow for a hook.
     check-provider-sdk-bindings # Uses cargo metadata to resolve provider dependencies.
     check-test-utils-dev-only # Uses cargo tree to resolve workspace dependency features.
     check-crates-not-publishable # Uses cargo metadata to read effective publish settings.
@@ -59,7 +59,11 @@ run_static_checks() (
         (
             start=$(date +%s)
             check_exit=0
-            bash "$scripts_dir/$script.sh" >"$log_dir/$script.log" 2>&1 || check_exit=$?
+            if [ "$script" = check-no-wall-clock-test-assertions ]; then
+                bash "$scripts_dir/$script.sh" --staged
+            else
+                bash "$scripts_dir/$script.sh"
+            fi >"$log_dir/$script.log" 2>&1 || check_exit=$?
             echo "$(( $(date +%s) - start ))" >"$log_dir/$script.elapsed"
             exit "$check_exit"
         ) &
