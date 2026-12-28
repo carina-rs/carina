@@ -493,6 +493,23 @@ impl FormattingClient {
 }
 
 #[tokio::test]
+async fn lsp_format_document_preserves_discard_bindings() {
+    let project = Project::new(CALLERS[0]);
+    let mut client = FormattingClient::new();
+    client.initialize(project.root()).await;
+    let actual = client
+        .format_document(
+            &project.root().join("envs/a/discard.crn"),
+            "let   _='x'\nlet _=mock.test.resource{rules=[]}\n",
+        )
+        .await;
+    assert_eq!(
+        actual,
+        "let _ = 'x'\n\nlet _ = mock.test.resource {\n  rules = []\n}\n"
+    );
+}
+
+#[tokio::test]
 async fn lsp_format_document_keeps_plain_lists_with_schemas_loaded() {
     let project = Project::new(CALLERS[0]);
     let mut client = FormattingClient::new();

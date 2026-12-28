@@ -465,6 +465,33 @@ mod tests {
         assert!(result.contains("let bucket = aws.s3.Bucket {"));
     }
 
+    #[test]
+    fn test_format_let_discard_binding() {
+        let config = FormatConfig::default();
+        let context = crate::parser::ProviderContext::new(crate::EnvironmentSnapshot::empty());
+        for (rhs, head) in [
+            ("'x'", "'x'"),
+            ("mock.test.resource { name = 'r' }", "mock.test.resource {"),
+            (
+                "read mock.iam.Roles { name_regex = 'x' }",
+                "read mock.iam.Roles {",
+            ),
+            ("use { source = './net' }", "use {"),
+            ("net { name = 'n' }", "net {"),
+        ] {
+            let input = format!("let   _={rhs}\n");
+            let result = format(&input, &config).unwrap();
+            assert!(
+                result.starts_with(&format!("let _ = {head}")),
+                "discard binding and RHS head must stay on the same line for {rhs}:\n{result}"
+            );
+            crate::parser::parse(&result, &context).unwrap_or_else(|error| {
+                panic!("formatted discard binding must parse for {rhs}: {error}\n{result}")
+            });
+            assert_eq!(format(&result, &config).unwrap(), result, "RHS: {rhs}");
+        }
+    }
+
     // Regression: `if cond { ... }` must keep the condition `cond` on
     // the same line as `if`, even when a module-call-shaped node sits in
     // an expression position. An earlier draft of the #2504 fix added
