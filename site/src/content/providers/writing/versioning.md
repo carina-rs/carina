@@ -96,7 +96,7 @@ Protocol 29 requires each config entry to retain its type and mandatory secrecy,
 
 Protocol 30 requires WIT 0.5.0. It removes the AWS credential interface, the `carina-provider-aws` world, AWS session material and plan permission declarations (`required_permissions`), and adds provider functions. Every provider schema must carry a `functions` list, `[]` when the provider declares none, and a declared function may return only a String. A provider that needs AWS keys declares them as Secret configuration attributes with default environment variable names, configures its own SDK credentials, and registers any credential it derives, such as an STS session token, with `register_secret`.
 
-Providers that declared reference templates must match short and long forms through `resolve-references`; `initialize` returns `()`. Saved-plan format 55 records only provider instance keys and supersedes 54.
+Providers that declared reference templates must match short and long forms through `resolve-references`; `initialize` returns `()`. Saved-plan format 55 records only provider instance keys and supersedes 54. Format 56 supersedes 55 with the same contents, so providers need no change for it.
 
 ## When the protocol changes
 

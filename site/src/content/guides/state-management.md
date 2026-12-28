@@ -559,7 +559,7 @@ Use the original element values to pair old indices with new keys. When the list
 
 When the iterable is still unknown at plan time, the loop's existing children are replaced. To preserve the old addresses, keep `for (i, x) in list`. Materialize and inspect the collection, then switch to value keys and author moves when the list is known at plan time.
 
-Regenerate saved plans after upgrading. The current saved-plan format is 55; plans from earlier formats, including 54, are rejected. Recreate them with `carina plan --out`. State uses version 23 and upgrades v21 and v22 on read without requiring a new format 55 plan.
+Regenerate saved plans after upgrading. The current saved-plan format is 56; plans from earlier formats, including 55, are rejected. Recreate them with `carina plan --out`. State uses version 23 and upgrades v21 and v22 on read without requiring a new format 56 plan.
 
 ## Removing resources from state
 

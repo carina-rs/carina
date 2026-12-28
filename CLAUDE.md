@@ -761,7 +761,7 @@ type each bullet names; read that type's rustdoc for the details.
   Analysis never reads them or sends secret attributes to validate_config.
   Authored runtime recipes read the command EnvironmentSnapshot directly into SecretPayload;
   ProviderConfigValue keeps public constructors separate from protected storage.
-  Session masking derives from payloads before callbacks. Saved-plan format 55
+  Session masking derives from payloads before callbacks. Saved-plan format 56
   stores SecretEnv selected-name/Argon2id markers and verifies fresh checked
   recipes at the existing rehydration boundary. These markers were introduced
   in format 54. Markers grant no env-read

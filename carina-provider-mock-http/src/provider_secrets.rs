@@ -317,7 +317,7 @@ mod tests {
             )
             .unwrap();
         let fixture = include_str!(
-            "../../carina-cli/tests/fixtures/provider_secrets/wire_round_trip/carina.v55.plan.json"
+            "../../carina-cli/tests/fixtures/provider_secrets/wire_round_trip/carina.v56.plan.json"
         );
         let fingerprint = schema.semantic_fingerprint();
         assert!(

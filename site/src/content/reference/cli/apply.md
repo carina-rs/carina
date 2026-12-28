@@ -55,8 +55,11 @@ A saved plan also records the providers it was computed with: for each provider,
 
 Saved plans are tied to the plan-file format of the Carina version that wrote them. A plan written by another version is rejected with `Unsupported plan file version`; create it again with `carina plan --out`.
 
-The current saved-plan format is `55`, superseding `54`, and no longer records
-provider reference scopes; plans saved by older releases must be re-planned. It
+The current saved-plan format is `56`, superseding `55`. Its contents are
+the same as format 55; the number changed so that plans saved before Carina
+rejected a `moved` or `import` to an undeclared destination, or two `import`
+blocks for one destination, cannot be applied. Plans saved by older releases
+must be re-planned. The format does not record provider reference scopes. It
 records value dependency routes through waits so replay preserves consumer
 placement. It omits
 generated replacement naming metadata and retains evidence of waits satisfied by unchanged
