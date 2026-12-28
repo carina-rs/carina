@@ -946,6 +946,10 @@ struct ProviderEvidence {
 /// inventory to match every referenced type exactly and the provider-artifact
 /// keys to match the providers implied by the saved provider configurations.
 ///
+/// Format 56 has the contents of format 55. It rejects plans made before a
+/// `moved` or `import` to an undeclared destination, or two `import` blocks for
+/// one destination, became planning errors (carina#4839).
+///
 /// Format 55 records provider instance keys without reference scopes.
 ///
 /// Format 37 requires relative diagnostic files (or null) and line numbers
@@ -2041,7 +2045,7 @@ impl UnresolvedPlanFileContents {
 }
 
 impl PlanFile {
-    pub const CURRENT_VERSION: u32 = 55;
+    pub const CURRENT_VERSION: u32 = 56;
 
     #[cfg(test)]
     pub(crate) fn decode_for_test(self) -> DecodedPlanFile {

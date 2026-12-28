@@ -71,6 +71,14 @@ the provider's `resolve-references` export. Saved-plan format 55 no longer
 records provider reference scopes, and the schema fingerprint encoding is
 `carina-resource-schema-semantic-v14`.
 
+Saved-plan format 56 has the same contents as format 55. The number changed
+because a `moved` or `import` to an undeclared destination, and two `import`
+blocks for one destination, are rejected when a plan is created, not when it is
+applied (carina#4839). A format-55 plan made before that check can still carry
+them, so format 55 and older plans fail the version gate before payload decoding
+and must be regenerated with `carina plan --out` (carina#4905). The provider
+protocol is unchanged.
+
 ## Version 29
 
 Each provider configuration attribute is a record with `attr_type` and a

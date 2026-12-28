@@ -34,9 +34,9 @@ Display the plan in an interactive TUI (terminal user interface) mode. Allows na
 
 Save the plan to a JSON file for later use with `carina apply`. The saved plan includes the effects, resource definitions, provider configurations, state metadata for drift detection, and the identity (SHA-256, source and version) and schema fingerprints of the providers it was computed with. Re-run `carina plan --out` after re-installing or upgrading a provider: `carina apply` rejects a saved plan whose providers no longer match (see [Applying a Saved Plan](/reference/cli/apply/#applying-a-saved-plan)).
 
-Saved-plan format 55 supersedes 54 and no longer records provider reference scopes; plans saved by older releases must be re-planned.
+Saved-plan format 56 supersedes 55 with the same contents. The number changed so that plans saved before Carina rejected a `moved` or `import` to an undeclared destination, or two `import` blocks for one destination, cannot be applied; plans saved by older releases must be re-planned.
 
-It also records value dependency routes through waits so replay preserves
+The format records value dependency routes through waits so replay preserves
 consumer placement. Generated replacement naming
 metadata is omitted. A name generated from a prefix that is not yet fixed in state is
 stored as an apply-time unknown with its prefix, never as a generated string;
