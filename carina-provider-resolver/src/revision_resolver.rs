@@ -475,15 +475,23 @@ mod revision_artifact_selection {
     pub(super) enum RevisionArtifactPinState {
         Pinned,
         Unpinned,
+        UnpinnedUpgrade,
     }
 
     impl RevisionArtifactPinState {
+        pub(super) fn new(is_pinned: bool, mode: LockMode) -> Self {
+            match (is_pinned, mode) {
+                (true, LockMode::Normal | LockMode::Locked | LockMode::Upgrade) => Self::Pinned,
+                (false, LockMode::Normal | LockMode::Locked) => Self::Unpinned,
+                (false, LockMode::Upgrade) => Self::UnpinnedUpgrade,
+            }
+        }
+
         fn expired_artifact_remedy(self, project_dir: &ResolvedPath) -> String {
             let init = ProjectCommand::for_display_path("init", project_dir.display());
+            let upgrade = ProjectCommand::for_display_path("init --upgrade", project_dir.display());
             match self {
                 Self::Pinned => {
-                    let upgrade =
-                        ProjectCommand::for_display_path("init --upgrade", project_dir.display());
                     let consent_notice =
                         revision_entry_removal_consent_notice(project_dir.display());
                     format!(
@@ -493,6 +501,7 @@ mod revision_artifact_selection {
                     )
                 }
                 Self::Unpinned => format!("Then run `{init}` again."),
+                Self::UnpinnedUpgrade => format!("After that, run `{upgrade}` again."),
             }
         }
     }
@@ -913,11 +922,7 @@ where
         sha,
         project_dir,
     } = location;
-    let pin_state = if artifact_pin.lock_pin().is_some() {
-        RevisionArtifactPinState::Pinned
-    } else {
-        RevisionArtifactPinState::Unpinned
-    };
+    let pin_state = RevisionArtifactPinState::new(artifact_pin.lock_pin().is_some(), mode);
     let mut prefetched_artifacts = HashMap::new();
     let mut fallback_run_ids = None;
     let mut recovery = None;
@@ -3765,6 +3770,15 @@ mod tests {
         )
         .unwrap_err();
 
+        let project_dir = ResolvedPath::new(Path::new("infra/project")).unwrap();
+        let init = ProjectCommand::for_display_path("init", project_dir.display());
+        assert_eq!(
+            error,
+            format!(
+                "All artifacts in successful workflow runs for {source}@{} have expired: expired-build. Re-run CI for this commit or push a new commit (or point `revision` at one). Then run `{init}` again.",
+                test_sha(),
+            )
+        );
         assert!(error.contains("expired-build"), "{error}");
         assert!(!error.contains("pinned sha256"), "{error}");
         assert!(!error.contains("Removing the entry"), "{error}");
@@ -3774,6 +3788,49 @@ mod tests {
                 carina_core::paths::DisplayPath::new("infra/project").unwrap()
             )),
             "{error}"
+        );
+    }
+
+    #[test]
+    fn upgrade_pinned_sha_expiry_keeps_the_pinned_remedy() {
+        let source = test_source();
+        let sha = test_sha();
+        let project_dir = ResolvedPath::new(Path::new("infra/project")).unwrap();
+        let mut lock_file = crate::provider_resolver::LockFile::default();
+        lock_file.upsert(LockEntry {
+            name: "aws".into(),
+            kind: crate::provider_resolver::LockEntryKind::Revision {
+                source: test_github_source(TEST_SOURCE),
+                revision: "main".into(),
+                resolved_sha: sha.clone(),
+                artifact_id: test_artifact_id(42),
+            },
+            sha256: sha256_bytes(b"locked provider"),
+            registry: None,
+        });
+        let pin =
+            lookup_revision_artifact_pin(&lock_file, &source.source_key(), "main", &sha, "aws");
+
+        let error = resolve_revision_artifact(
+            &pin,
+            RevisionArtifactLocation::new(&source, &sha, &project_dir),
+            LockMode::Upgrade,
+            || Ok(vec![workflow_run_id(100)]),
+            |_| Ok(vec![artifact("expired-build", 42, true)]),
+            |_| panic!("upgrade must not inspect locked artifact metadata"),
+            |_| -> Result<Vec<u8>, ArtifactDownloadError> {
+                panic!("expired artifacts must not be downloaded")
+            },
+        )
+        .unwrap_err();
+
+        let init = ProjectCommand::for_display_path("init", project_dir.display());
+        let upgrade = ProjectCommand::for_display_path("init --upgrade", project_dir.display());
+        assert_eq!(
+            error,
+            format!(
+                "All artifacts in successful workflow runs for {source}@{sha} have expired: expired-build. Re-run CI for this commit or push a new commit (or point `revision` at one). After pushing or choosing a new commit, run `{upgrade}`. If the rebuilt artifact differs from the pinned sha256, remove this provider's entry from carina-providers.lock and run `{init}`. Removing the entry also removes the consent to the provider's egress hosts and credential variables, so `{init}` asks for it again."
+            )
         );
     }
 
@@ -5493,6 +5550,124 @@ mod tests {
                 revision,
                 resolved_sha,
                 artifact_id,
+            } if revision == "main"
+                && resolved_sha == &moved_sha
+                && artifact_id.get() == 99
+        ));
+    }
+
+    #[test]
+    fn upgrade_moved_sha_expiry_advises_upgrade_and_following_it_locks_the_new_commit() {
+        let user_dirs = carina_core::TestUserDirs::new();
+        let project = tempfile::tempdir().unwrap();
+        let global = user_dirs.plugin_cache_dir();
+        std::fs::create_dir_all(global).unwrap();
+        let source = test_source();
+        let moved_sha = commit_sha(OTHER_SHA);
+        let moved_wasm = b"provider from moved commit";
+        let mut lock_file = crate::provider_resolver::LockFile::default();
+        lock_file.upsert(LockEntry {
+            name: "aws".into(),
+            kind: crate::provider_resolver::LockEntryKind::Revision {
+                source: test_github_source(TEST_SOURCE),
+                revision: "main".into(),
+                resolved_sha: test_sha(),
+                artifact_id: test_artifact_id(42),
+            },
+            sha256: sha256_bytes(b"old provider"),
+            registry: None,
+        });
+        let project_dir = ResolvedPath::new(project.path()).unwrap();
+        let install_lock = ProviderInstallLock::acquire(&project_dir).unwrap();
+        let mut guarded = install_lock.guard_lock_file_for_test(lock_file);
+
+        let error = resolve_provider_by_revision_with(
+            &user_dirs,
+            &mut guarded,
+            &source,
+            "main",
+            "aws",
+            LockMode::Upgrade,
+            RevisionGithubOps {
+                resolve_ref: || Ok(moved_sha.clone()),
+                list_runs: |sha: CommitSha| {
+                    assert_eq!(sha, moved_sha);
+                    Ok(vec![workflow_run_id(7)])
+                },
+                list_artifacts: |_| Ok(vec![artifact("build-b", 98, true)]),
+                artifact_head_sha: |_| {
+                    panic!("moved-commit selection must not inspect locked artifact metadata")
+                },
+                download_artifact: |_| -> Result<Vec<u8>, ArtifactDownloadError> {
+                    panic!("expired artifacts must not be downloaded")
+                },
+            },
+        )
+        .expect_err("all artifacts for the moved commit have expired");
+
+        let upgrade = ProjectCommand::for_display_path("init --upgrade", project_dir.display());
+        assert_eq!(
+            error,
+            format!(
+                "All artifacts in successful workflow runs for {source}@{moved_sha} have expired: build-b. Re-run CI for this commit or push a new commit (or point `revision` at one). After that, run `{upgrade}` again."
+            )
+        );
+        assert!(!error.contains("Then run `carina init"), "{error}");
+        let entry = guarded.find_by_source_key(&source.source_key()).unwrap();
+        assert_eq!(entry.sha256, sha256_bytes(b"old provider"));
+        assert!(matches!(
+            &entry.kind,
+            crate::provider_resolver::LockEntryKind::Revision {
+                revision,
+                resolved_sha,
+                artifact_id,
+                ..
+            } if revision == "main"
+                && resolved_sha == &test_sha()
+                && artifact_id.get() == 42
+        ));
+        assert!(
+            guarded
+                .find_by_source_key_and_sha(&source.source_key(), &moved_sha)
+                .is_none()
+        );
+
+        let (installed, resolved_sha) = resolve_provider_by_revision_with(
+            &user_dirs,
+            &mut guarded,
+            &source,
+            "main",
+            "aws",
+            LockMode::Upgrade,
+            RevisionGithubOps {
+                resolve_ref: || Ok(moved_sha.clone()),
+                list_runs: |sha: CommitSha| {
+                    assert_eq!(sha, moved_sha);
+                    Ok(vec![workflow_run_id(7)])
+                },
+                list_artifacts: |_| Ok(vec![artifact("rebuilt-b", 99, false)]),
+                artifact_head_sha: |_| {
+                    panic!("moved-commit selection must not inspect locked artifact metadata")
+                },
+                download_artifact: |_| Ok(artifact_zip(&[("provider.wasm", moved_wasm)])),
+            },
+        )
+        .expect("following the upgrade advice must install the rebuilt moved commit");
+
+        assert_eq!(resolved_sha, moved_sha);
+        assert_eq!(
+            std::fs::read(installed.path().as_path()).unwrap(),
+            moved_wasm
+        );
+        let entry = guarded.find_by_source_key(&source.source_key()).unwrap();
+        assert_eq!(entry.sha256, sha256_bytes(moved_wasm));
+        assert!(matches!(
+            &entry.kind,
+            crate::provider_resolver::LockEntryKind::Revision {
+                revision,
+                resolved_sha,
+                artifact_id,
+                ..
             } if revision == "main"
                 && resolved_sha == &moved_sha
                 && artifact_id.get() == 99
