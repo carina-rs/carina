@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Reject stopwatch comparisons and unannotated real-time assertion timeouts in
 # Rust tests. Use work/attempt counts, configured durations, or a paused clock.
+# Scan all Rust files by default, staged Rust paths with --staged, or explicit
+# file arguments without filtering. Always read working-tree contents.
 #
 # Escape hatch: // wall-clock-ok: <reason>
 # Applies to the immediately following statement/condition only. Retained real
@@ -17,15 +19,41 @@ repo_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 output=$(mktemp)
 trap 'rm -f "$output"' EXIT
 
-if [ "$#" -gt 0 ]; then
+excluded_dirs=(vendor target .git .worktrees node_modules scripts/tests)
+find_prunes=()
+git_excludes=()
+for dir in "${excluded_dirs[@]}"; do
+  if [ "${#find_prunes[@]}" -gt 0 ]; then
+    find_prunes+=(-o)
+  fi
+  find_prunes+=(-path "*/$dir")
+  git_excludes+=(":(top,exclude,glob)**/$dir/**")
+done
+
+files=()
+if [ "${1:-}" = --staged ]; then
+  git -C "$repo_root" diff --cached --name-only -z --diff-filter=ACMR -- \
+    ':(top,glob)**/*.rs' "${git_excludes[@]}" >"$output"
+  while IFS= read -r -d '' file; do
+    file="$repo_root/$file"
+    if [ -f "$file" ] && [ ! -L "$file" ]; then
+      files+=("$file")
+    fi
+  done <"$output"
+  : >"$output"
+elif [ "$#" -gt 0 ]; then
   files=("$@")
 else
-  files=()
   while IFS= read -r file; do
     files+=("$file")
   done < <(find "$repo_root" \
-    -type d \( -name vendor -o -name target -o -name .git -o -name .worktrees -o -name node_modules -o -path '*/scripts/tests' \) -prune -o \
+    -type d \( "${find_prunes[@]}" \) -prune -o \
     -type f -name '*.rs' -print | sort)
+fi
+
+if [ "${#files[@]}" -eq 0 ]; then
+  echo "OK: no unannotated wall-clock test assertions."
+  exit 0
 fi
 
 for file in "${files[@]}"; do
