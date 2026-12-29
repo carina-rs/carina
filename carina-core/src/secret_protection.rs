@@ -88,12 +88,7 @@ impl SecretProtection {
         Self { shape, source }
     }
     pub(super) fn from_persisted(value: PersistedView<'_>) -> Self {
-        Self::persisted_for(value, ProjectionSource::Observation)
-    }
-    pub(super) fn for_persisted_binding(value: PersistedView<'_>) -> Self {
-        Self::persisted_for(value, ProjectionSource::PersistedBinding)
-    }
-    fn persisted_for(value: PersistedView<'_>, source: ProjectionSource) -> Self {
+        let source = ProjectionSource::Observation;
         value.decode_value().as_ref().map_or(
             Self {
                 shape: ProtectionShape::Public,
@@ -101,6 +96,9 @@ impl SecretProtection {
             },
             |value| Self::from_shape_inner(value, source),
         )
+    }
+    pub(crate) fn for_persisted_binding<P: ValueKind>(value: &Value<P>) -> Self {
+        Self::from_shape_inner(value, ProjectionSource::PersistedBinding)
     }
     /// Previous hashes supply reusable evidence only; they never add sensitivity
     /// to a freshly authored public value.

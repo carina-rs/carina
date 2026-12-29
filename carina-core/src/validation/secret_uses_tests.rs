@@ -459,6 +459,70 @@ fn keyed_loop_secret_leaf_reads_match_dot_and_subscript() {
 }
 
 #[test]
+fn bound_keyed_loop_secret_child_reads_match_dot_subscript_and_dynamic_index() {
+    for (reader, codes) in [
+        (r#"rs["a"].comment"#, &["secret-reference"][..]),
+        ("rs.a.comment", &["secret-reference"][..]),
+        ("rs[key].comment", &["secret-reference"][..]),
+        (r#"rs["a"].name"#, &[][..]),
+    ] {
+        assert_codes(
+            &format!(
+                r#"let key = "a"
+let items = {{ a = "public" }}
+let rs = for (k, v) in items {{
+  mock.test.resource {{ name = v comment = secret("x") }}
+}}
+exports {{ x: String = {reader} }}"#
+            ),
+            codes,
+        );
+    }
+}
+
+#[test]
+fn bound_loop_child_passed_as_handle_has_no_finding() {
+    assert_codes(
+        r#"let rs = for (_, v) in ["a", "b"] {
+  mock.test.resource { name = v comment = secret("x") }
+}
+fn f(r: mock.test.resource): String { "public" }
+exports { x: String = f(rs[0]) }"#,
+        &[],
+    );
+}
+
+#[test]
+fn if_bound_resource_secret_read_has_no_authored_finding() {
+    assert_codes(
+        r#"let rs = if true {
+  mock.test.resource { name = "r" comment = secret("x") }
+}
+exports { x: String = rs.comment }"#,
+        &[],
+    );
+}
+
+#[test]
+fn ordinary_resource_map_alias_keeps_initializer_finding() {
+    let report = report(
+        &(source(r#"tags = { k = secret("x") p = "public" }"#)
+            + "let c = src.tags\nexports { x: String = c.k }\n"),
+    );
+    assert_eq!(
+        report
+            .findings()
+            .iter()
+            .map(|finding| {
+                let span = finding.location().span();
+                (finding.code(), span.start_line(), span.start_column())
+            })
+            .collect::<Vec<_>>(),
+        [("secret-reference", 5, 9)]
+    );
+}
+
+#[test]
 fn complete_paths_preserve_public_siblings_in_functions() {
     let seed = source(r#"tags = { private = secret("x") pub = "public" }"#);
     let functions = r#"
