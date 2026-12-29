@@ -97,7 +97,10 @@ fn assert_secret_operand_rejection(
 #[test]
 fn round5_generated_p1_covers_every_grammar_context() {
     use std::collections::BTreeSet;
-    let grammar = include_str!("../../carina-core/src/parser/carina.pest");
+    let grammar = concat!(
+        include_str!("../../carina-core/src/parser/carina.pest"),
+        include_str!("../../carina-core/src/parser/names.pest")
+    );
     let rules: BTreeSet<_> = grammar
         .lines()
         .filter_map(|line| {

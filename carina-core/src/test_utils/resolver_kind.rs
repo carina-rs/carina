@@ -402,6 +402,17 @@ pub(crate) fn same_parse_error(
                 false
             }
         }
+        ParseErrorLeaf::KeywordAsName { keyword, span } => {
+            if let ParseErrorLeaf::KeywordAsName {
+                keyword: other_keyword,
+                span: other_span,
+            } = other
+            {
+                keyword == other_keyword && span == other_span
+            } else {
+                false
+            }
+        }
         ParseErrorLeaf::RequireOutsideArguments { span } => {
             if let ParseErrorLeaf::RequireOutsideArguments { span: other_span } = other {
                 span == other_span

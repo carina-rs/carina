@@ -1,16 +1,79 @@
 use crate::parser::ParseErrorLeaf;
-use pest::Parser;
 use pest::error::{InputLocation, LineColLocation};
 use pest::iterators::Pairs;
-use pest_derive::Parser;
 use std::sync::Arc;
 
 use super::error::ParseError;
 
-#[derive(Parser)]
-#[grammar = "parser/lexical.pest"]
-#[grammar = "parser/carina.pest"]
-struct CarinaParser;
+// The derived parser is unnameable outside this module. Every tree-producing
+// parse admits the complete tree before any consumer can receive its pairs.
+mod admission {
+    use crate::keywords::ReservedName;
+    use pest::Parser;
+    use pest::iterators::Pairs;
+    use pest_derive::Parser;
+    use std::ops::Range;
+
+    #[derive(Parser)]
+    #[grammar = "parser/names.pest"]
+    #[grammar = "parser/lexical.pest"]
+    #[grammar = "parser/carina.pest"]
+    struct CarinaParser;
+
+    #[derive(Debug, thiserror::Error)]
+    pub(crate) enum Failure {
+        #[error(transparent)]
+        Syntax(#[from] pest::error::Error<Rule>),
+        #[error("{}", keyword.name_error_message())]
+        ReservedName {
+            keyword: ReservedName,
+            range: Range<usize>,
+        },
+        #[error("{}", super::super::error::REQUIRE_OUTSIDE_ARGUMENTS_MESSAGE)]
+        MisplacedRequire { range: Range<usize> },
+    }
+
+    pub(super) fn parse(rule: Rule, source: &str) -> Result<Pairs<'_, Rule>, Failure> {
+        let pairs = CarinaParser::parse(rule, source)?;
+        for pair in pairs.clone().flatten() {
+            match pair.as_rule() {
+                Rule::declared_name => {
+                    if let Some(keyword) = ReservedName::parse(pair.as_str()) {
+                        return Err(Failure::ReservedName {
+                            keyword,
+                            range: pair.as_span().start()..pair.as_span().end(),
+                        });
+                    }
+                }
+                Rule::statement => {
+                    let member = pair.into_inner().next().expect("statement member");
+                    if member.as_rule() == Rule::require_statement {
+                        let keyword = member
+                            .into_inner()
+                            .next()
+                            .expect("require_statement keyword");
+                        return Err(Failure::MisplacedRequire {
+                            range: keyword.as_span().start()..keyword.as_span().end(),
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(pairs)
+    }
+
+    // Classification must still protect secrets in a file rejected for a name.
+    // This raw parse can return only classified ranges, never syntax pairs.
+    pub(super) fn classify_secrets(
+        source: &str,
+    ) -> Option<super::super::protected_regions::SecretOwnedRanges> {
+        let pairs = CarinaParser::parse(Rule::file, source).ok()?;
+        Some(super::super::protected_regions::SecretOwnedRanges::from_pairs(pairs))
+    }
+}
+
+pub use admission::Rule;
 
 /// Syntax presentation with parser-owned coordinates and admitted excerpts.
 /// Raw pest errors cannot be admitted without their complete source.
@@ -37,14 +100,14 @@ impl std::fmt::Display for SyntaxDiagnostic {
 }
 
 pub(super) fn literal_key_pair(source: &str) -> pest::iterators::Pair<'_, Rule> {
-    CarinaParser::parse(Rule::string, source)
+    admission::parse(Rule::string, source)
         .expect("encoded literal key parses")
         .next()
         .unwrap()
 }
 
 pub(super) fn complete_string_pair(source: &str) -> Result<pest::iterators::Pair<'_, Rule>, ()> {
-    let pair = CarinaParser::parse(Rule::string, source)
+    let pair = admission::parse(Rule::string, source)
         .map_err(|_| ())?
         .next()
         .ok_or(())?;
@@ -60,7 +123,7 @@ pub fn decode_attribute_key(source: &str) -> Option<String> {
     let pair = if source.starts_with(['\'', '"']) {
         complete_string_pair(source).ok()?
     } else {
-        CarinaParser::parse(Rule::identifier, source).ok()?.next()?
+        admission::parse(Rule::identifier, source).ok()?.next()?
     };
     if pair.as_span().start() != 0 || pair.as_span().end() != source.len() {
         return None;
@@ -71,7 +134,7 @@ pub fn decode_attribute_key(source: &str) -> Option<String> {
 /// The wait parser joins only identifiers and field accesses with dots. Check
 /// that same grammar and spelling when admitting a saved enum identifier.
 pub(crate) fn is_wait_enum_identifier(source: &str) -> bool {
-    let Ok(mut pairs) = CarinaParser::parse(Rule::variable_ref, source) else {
+    let Ok(mut pairs) = admission::parse(Rule::variable_ref, source) else {
         return false;
     };
     let Some(pair) = pairs
@@ -99,7 +162,7 @@ pub(crate) fn is_wait_enum_identifier(source: &str) -> bool {
 /// Classify one complete spelling through the runtime expression grammar.
 /// Only forms the expression parser treats as enum identifiers are admitted.
 pub(crate) fn parse_enum_identifier(source: &str) -> Option<crate::resource::RawEnumIdentifier> {
-    let primary = CarinaParser::parse(Rule::primary, source).ok()?.next()?;
+    let primary = admission::parse(Rule::primary, source).ok()?.next()?;
     if primary.as_span().start() != 0 || primary.as_span().end() != source.len() {
         return None;
     }
@@ -133,8 +196,8 @@ impl ParserBindingName {
 
     pub(super) fn from_let_binding_pair(pair: pest::iterators::Pair<'_, Rule>) -> Self {
         assert!(
-            matches!(pair.as_rule(), Rule::identifier | Rule::discard_pattern),
-            "let-binding grammar must yield an identifier or discard pattern"
+            matches!(pair.as_rule(), Rule::declared_name | Rule::discard_pattern),
+            "let-binding grammar must yield a declared name or discard pattern"
         );
         Self(pair.as_str().to_string())
     }
@@ -226,50 +289,55 @@ impl PreprocessedFile {
 
     /// Classification needs syntax without constructing (and recursively
     /// redacting) a syntax diagnostic. Never expose the raw pest failure.
-    pub(super) fn syntax_for_secret_classification(&self) -> Option<Pairs<'_, Rule>> {
-        CarinaParser::parse(Rule::file, self.preprocess_result.transformed_source()).ok()
+    pub(super) fn syntax_for_secret_classification(
+        &self,
+    ) -> Option<super::protected_regions::SecretOwnedRanges> {
+        admission::classify_secrets(self.preprocess_result.transformed_source())
     }
 
     pub(crate) fn parse(&self) -> Result<Pairs<'_, Rule>, ParseError> {
-        let pairs = CarinaParser::parse(Rule::file, self.preprocess_result.transformed_source())
-            .map_err(|error| {
-                let error = map_pest_error_lines(error, self);
-                match super::failed_file_text(self.preprocess_result.authored_source()) {
-                    super::FailedFileText::Public(_) => {
-                        ParseError::Leaf(ParseErrorLeaf::Syntax(SyntaxDiagnostic(error)))
-                    }
-                    super::FailedFileText::Protected => {
-                        ParseError::Leaf(ParseErrorLeaf::ProtectedFile(Box::new(
-                            super::ProtectedParseFailure::syntax(&error),
-                        )))
+        admission::parse(Rule::file, self.preprocess_result.transformed_source()).map_err(
+            |failure| match failure {
+                admission::Failure::Syntax(error) => {
+                    let error = map_pest_error_lines(error, self);
+                    match super::failed_file_text(self.preprocess_result.authored_source()) {
+                        super::FailedFileText::Public(_) => {
+                            ParseError::Leaf(ParseErrorLeaf::Syntax(SyntaxDiagnostic(error)))
+                        }
+                        super::FailedFileText::Protected => {
+                            ParseError::Leaf(ParseErrorLeaf::ProtectedFile(Box::new(
+                                super::ProtectedParseFailure::syntax(&error),
+                            )))
+                        }
                     }
                 }
-            })?;
-        for statement in pairs
-            .clone()
-            .flat_map(|file| file.into_inner())
-            .filter(|pair| pair.as_rule() == Rule::statement)
-        {
-            let member = statement.into_inner().next().expect("statement member");
-            if member.as_rule() == Rule::require_statement {
-                let keyword = member
-                    .into_inner()
-                    .next()
-                    .expect("require_statement keyword");
-                return Err(ParseError::Leaf(ParseErrorLeaf::RequireOutsideArguments {
-                    span: super::SourceSpan::from_pest(&keyword, self),
-                }));
-            }
-        }
-        Ok(pairs)
+                admission::Failure::ReservedName { keyword, range } => {
+                    ParseError::Leaf(ParseErrorLeaf::KeywordAsName {
+                        keyword,
+                        span: super::SourceSpan::from_preprocessed_range(
+                            range.start,
+                            range.end,
+                            self,
+                        ),
+                    })
+                }
+                admission::Failure::MisplacedRequire { range } => {
+                    ParseError::Leaf(ParseErrorLeaf::RequireOutsideArguments {
+                        span: super::SourceSpan::from_preprocessed_range(
+                            range.start,
+                            range.end,
+                            self,
+                        ),
+                    })
+                }
+            },
+        )
     }
 
     pub(super) fn protected_regions(&self) -> &super::protected_regions::SecretOwnedRanges {
         self.secret_regions.get_or_init(|| {
-            let pairs = self
-                .syntax_for_secret_classification()
-                .expect("provenance is collected only from parsed files");
-            super::protected_regions::SecretOwnedRanges::from_pairs(pairs)
+            self.syntax_for_secret_classification()
+                .expect("provenance is collected only from parsed files")
         })
     }
 
@@ -348,18 +416,16 @@ pub(crate) fn indexed_bound_loop_rewrite(source: &str) -> Option<std::borrow::Co
     Some(rewritten.into())
 }
 
-pub(super) fn parse_type_expr_fragment(
-    input: &str,
-) -> Result<Pairs<'_, Rule>, pest::error::Error<Rule>> {
-    CarinaParser::parse(Rule::type_expr, input)
+pub(super) fn parse_type_expr_fragment(input: &str) -> Result<Pairs<'_, Rule>, admission::Failure> {
+    admission::parse(Rule::type_expr, input)
 }
 
 #[cfg(test)]
 pub(crate) fn parse_rule_for_test(
     rule: Rule,
     input: &str,
-) -> Result<Pairs<'_, Rule>, pest::error::Error<Rule>> {
-    CarinaParser::parse(rule, input)
+) -> Result<Pairs<'_, Rule>, admission::Failure> {
+    admission::parse(rule, input)
 }
 
 fn map_pest_error_lines(
@@ -388,7 +454,7 @@ pub(super) fn is_secret_identifier(input: &str) -> bool {
 // Parse only the trivia between two already parsed coalesce operands, so a
 // comment containing question marks cannot become the diagnostic anchor.
 pub(super) fn coalesce_operator_offset(source: &str) -> usize {
-    CarinaParser::parse(Rule::coalesce_separator, source)
+    admission::parse(Rule::coalesce_separator, source)
         .expect("coalesce operand separator")
         .next()
         .expect("separator")
@@ -404,6 +470,105 @@ mod tests {
     use super::*;
 
     #[test]
+    fn syntax_admission_rejects_reserved_names_in_every_parsed_rule() {
+        for (rule, source, offset) in [
+            (Rule::declared_name, "let", 0),
+            (Rule::let_binding, "let let = 'x'", 4),
+            (Rule::fn_param, "let: String", 0),
+            (Rule::file, "let let = 'x'\n", 4),
+            (Rule::file, "let ok = 'x'\nfn let() { 'y' }\n", 16),
+        ] {
+            let error = admission::parse(rule, source).unwrap_err();
+            let admission::Failure::ReservedName { keyword, range, .. } = error else {
+                panic!("expected a reserved-name failure for {source:?}");
+            };
+            assert_eq!(
+                keyword,
+                crate::keywords::ReservedName::parse("let").unwrap()
+            );
+            assert_eq!(range, offset..offset + 3);
+        }
+    }
+
+    #[test]
+    fn reserved_prefixes_and_ordinary_name_pairs_are_preserved() {
+        for word in crate::keywords::KEYWORDS
+            .iter()
+            .map(|(word, _)| *word)
+            .chain(["true", "false"])
+        {
+            for suffix in ["x", "_x", "0"] {
+                let name = format!("{word}{suffix}");
+                let source = format!("let {name} = 'x'");
+                let pairs: Vec<_> = admission::parse(Rule::file, &source)
+                    .unwrap()
+                    .flatten()
+                    .collect();
+                let names: Vec<_> = pairs
+                    .iter()
+                    .filter(|pair| pair.as_rule() == Rule::declared_name)
+                    .collect();
+                assert_eq!(names.len(), 1);
+                assert_eq!(names[0].as_str(), name);
+                let children: Vec<_> = names[0].clone().into_inner().collect();
+                assert_eq!(children.len(), 1);
+                assert_eq!(children[0].as_rule(), Rule::identifier);
+                assert_eq!(children[0].as_span(), names[0].as_span());
+            }
+        }
+        // Preserve the existing introducer matching, including its lack of a
+        // boundary between `let` and an ordinary following name.
+        let file = preprocess_file("letfoo = 'x'").unwrap();
+        file.parse().unwrap();
+    }
+
+    #[test]
+    fn keyword_name_and_misplaced_require_report_the_first_authored_error() {
+        for (source, expected, line, column) in [
+            (
+                "require true, 'x'\nlet let = 'y'\n",
+                super::super::error::REQUIRE_OUTSIDE_ARGUMENTS_MESSAGE,
+                1,
+                1,
+            ),
+            (
+                "let let = 'y'\nrequire true, 'x'\n",
+                "`let` is a keyword and cannot be used as a name",
+                1,
+                5,
+            ),
+            (
+                "let text = <<EOF\nfirst\nsecond\nEOF\n  require true, 'x'\nlet let = 'y'\n",
+                super::super::error::REQUIRE_OUTSIDE_ARGUMENTS_MESSAGE,
+                5,
+                3,
+            ),
+            (
+                "let text = <<EOF\nfirst\nsecond\nEOF\n  let let = 'y'\nrequire true, 'x'\n",
+                "`let` is a keyword and cannot be used as a name",
+                5,
+                7,
+            ),
+        ] {
+            let file = preprocess_file(source).unwrap();
+            let error = file.parse().unwrap_err();
+            assert_eq!(
+                error.diagnostics(None, super::super::ParseDiagnosticStyle::Machine)[0].message(),
+                expected,
+            );
+            let range = error.diagnostic_range().unwrap();
+            assert_eq!((range.start_line, range.start_column), (line, column));
+            assert_eq!(
+                error.to_string(),
+                format!("Syntax error at {line}:{column}: {expected}")
+            );
+            let formatted = crate::formatter::format(source, &Default::default()).unwrap_err();
+            assert_eq!(formatted.message, expected);
+            assert_eq!((formatted.line, formatted.column), (line, column));
+        }
+    }
+
+    #[test]
     fn provider_call_names_whitespace_and_condition_positions() {
         for source in [
             "let value = secret(mock.decrypt('x'))",
@@ -415,7 +580,7 @@ mod tests {
             "arguments { require mock.kms.decrypt('x') == 'y', 'invalid' }",
             "arguments { x: String { validation { condition = secret(mock.kms.decrypt('x')) == 'y' error_message = 'invalid' } } }",
         ] {
-            let pairs = CarinaParser::parse(Rule::file, source)
+            let pairs = admission::parse(Rule::file, source)
                 .unwrap_or_else(|error| panic!("{source}: {error}"));
             assert_eq!(
                 pairs
@@ -438,7 +603,7 @@ mod tests {
             "let value = 'x' |> mock.kms.decrypt()",
             "for x in mock.kms.decrypt('x') { mock.test.resource { name = x } }",
         ] {
-            assert!(CarinaParser::parse(Rule::file, source).is_err(), "{source}");
+            assert!(admission::parse(Rule::file, source).is_err(), "{source}");
         }
     }
 

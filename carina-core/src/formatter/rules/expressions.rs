@@ -26,7 +26,7 @@ impl Formatter {
                             | "<="
                             | ">"
                             | "<"
-                    ) || token.rule == Some(Rule::as_keyword) =>
+                    ) || token.rule == Rule::as_keyword =>
                 {
                     self.writer.binary_operator(token);
                 }
@@ -42,7 +42,7 @@ impl Formatter {
     pub(in crate::formatter) fn format_require(&mut self, node: &CstNode) {
         for child in &node.children {
             self.format_child(child);
-            if matches!(child, CstChild::Token(token) if matches!(token.text.as_str(), "require" | ","))
+            if matches!(child, CstChild::Token(token) if token.rule == Rule::kw_require || token.text == ",")
             {
                 self.writer.space();
             }

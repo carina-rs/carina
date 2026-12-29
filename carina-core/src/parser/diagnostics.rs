@@ -318,6 +318,7 @@ impl ParseError {
                 | ParseDiagnosticStyle::Display
                 | ParseDiagnosticStyle::ErrorChain { .. } => error.to_string(),
             },
+            ParseErrorLeaf::KeywordAsName { keyword, .. } => keyword.name_error_message(),
             ParseErrorLeaf::RequireOutsideArguments { .. } => {
                 super::error::REQUIRE_OUTSIDE_ARGUMENTS_MESSAGE.to_string()
             }
@@ -424,6 +425,7 @@ impl ParseError {
                 | ParseErrorLeaf::UnavailableSecret(_)
                 | ParseErrorLeaf::ValueWalk(_)
                 | ParseErrorLeaf::ProtectedFile(_)
+                | ParseErrorLeaf::KeywordAsName { .. }
                 | ParseErrorLeaf::RequireOutsideArguments { .. }
                 | ParseErrorLeaf::ForKey(_)
                 | ParseErrorLeaf::ValueKeyedSubscript { .. }

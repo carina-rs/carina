@@ -1,7 +1,8 @@
 //! Lists and inline types share token emission and entry formatting.
 
-use super::super::cst::{CstChild, CstNode};
+use super::super::cst::{CstChild, CstNode, NodeKind};
 use super::super::format::Formatter;
+use super::super::parser::Rule;
 
 struct ListItem<'a> {
     child: &'a CstChild,
@@ -25,21 +26,15 @@ fn list_items(children: &[CstChild]) -> impl Iterator<Item = ListItem<'_>> {
 
 impl Formatter {
     pub(in crate::formatter) fn format_type_expr(&mut self, node: &CstNode) {
-        // Keep the existing keyword-as-name behavior (#4915). A field whose
-        // name is `struct` is not recognized by the existing field heuristic.
-        if Self::struct_field(node) {
-            self.format_entry(node, 0);
-            return;
-        }
         let is_struct = node.children.iter().any(|child| {
             matches!(child,
-                CstChild::Token(token) if token.text == "struct"
+                CstChild::Token(token) if token.rule == Rule::kw_struct
             )
         });
         let has_fields = node.children.iter().any(|child| {
             matches!(child,
                 CstChild::Node(fields) if fields.children.iter().any(|child| matches!(child,
-                    CstChild::Node(field) if Self::struct_field(field)
+                    CstChild::Node(field) if field.kind == NodeKind::StructField
                 ))
             )
         });
@@ -72,18 +67,9 @@ impl Formatter {
                 }
                 // Omit the optional trailing struct-field comma.
                 CstChild::Token(token) if token.text == "," => {}
-                CstChild::Node(field)
-                    if matches!(field.children.first(), Some(CstChild::Token(token)) if token.text == "struct")
-                        && matches!(field.children.get(1), Some(CstChild::Token(token)) if token.text == ":") =>
-                    {}
                 _ => self.format_child(child),
             }
         }
-    }
-
-    fn struct_field(node: &CstNode) -> bool {
-        matches!(node.children.first(), Some(CstChild::Token(token)) if token.text != "struct")
-            && matches!(node.children.get(1), Some(CstChild::Token(token)) if token.text == ":")
     }
 
     pub(in crate::formatter) fn format_list(&mut self, node: &CstNode) {

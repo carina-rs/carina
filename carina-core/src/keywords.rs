@@ -63,6 +63,33 @@ pub fn is_keyword(word: &str) -> bool {
     KEYWORDS.iter().any(|(name, _)| *name == word)
 }
 
+/// Build a `let` declaration hint unless the name is a reserved keyword or boolean.
+pub fn let_declaration(name: &str, value: &str) -> Option<String> {
+    ReservedName::parse(name)
+        .is_none()
+        .then(|| format!("let {name} = {value}"))
+}
+
+/// A reserved spelling selected from the static keyword and boolean inventory.
+/// Diagnostics cannot retain arbitrary source text as a rejected name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReservedName(&'static str);
+
+impl ReservedName {
+    pub(crate) fn parse(spelling: &str) -> Option<Self> {
+        KEYWORDS
+            .iter()
+            .map(|(name, _)| *name)
+            .chain(["true", "false"])
+            .find(|name| *name == spelling)
+            .map(Self)
+    }
+
+    pub(crate) fn name_error_message(self) -> String {
+        format!("`{}` is a keyword and cannot be used as a name", self.0)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -83,16 +110,89 @@ mod tests {
     fn pest_grammar_contains_every_keyword() {
         let pest_grammar = concat!(
             include_str!("parser/carina.pest"),
+            include_str!("parser/names.pest"),
             include_str!("parser/lexical.pest")
         );
         for (name, _) in KEYWORDS {
             let literal = format!("\"{}\"", name);
             assert!(
                 pest_grammar.contains(&literal),
-                "KEYWORDS entry `{}` is not referenced as a string literal in carina.pest. \
+                "KEYWORDS entry `{}` is not referenced as a string literal in the parser grammars. \
                  Either the pest grammar lost a keyword or KEYWORDS has a stale entry.",
                 name
             );
+        }
+    }
+
+    #[test]
+    fn let_declaration_omits_reserved_names() {
+        for name in KEYWORDS
+            .iter()
+            .map(|(name, _)| *name)
+            .chain(["true", "false"])
+        {
+            assert_eq!(let_declaration(name, "..."), None, "{name}");
+            let ordinary = format!("{name}_value");
+            assert_eq!(
+                let_declaration(&ordinary, "..."),
+                Some(format!("let {ordinary} = ..."))
+            );
+        }
+        assert_eq!(
+            let_declaration("example", "provider <kind> { ... }"),
+            Some("let example = provider <kind> { ... }".to_string())
+        );
+    }
+
+    #[test]
+    fn reserved_names_are_exactly_the_27_keywords_and_booleans() {
+        let names: Vec<_> = KEYWORDS
+            .iter()
+            .map(|(name, _)| *name)
+            .chain(["true", "false"])
+            .collect();
+        let actual: std::collections::BTreeSet<_> = names.iter().copied().collect();
+        let expected: std::collections::BTreeSet<_> = [
+            "arguments",
+            "as",
+            "attributes",
+            "backend",
+            "depends_on",
+            "else",
+            "exports",
+            "false",
+            "fn",
+            "for",
+            "if",
+            "ignore_changes",
+            "import",
+            "in",
+            "let",
+            "moved",
+            "null",
+            "provider",
+            "read",
+            "removed",
+            "require",
+            "true",
+            "until",
+            "upstream_state",
+            "use",
+            "validation",
+            "wait",
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(names.len(), 27);
+        assert_eq!(actual, expected);
+        for name in actual {
+            assert_eq!(ReservedName::parse(name), Some(ReservedName(name)));
+            for suffix in ["x", "_x", "0"] {
+                assert_eq!(ReservedName::parse(&format!("{name}{suffix}")), None);
+            }
+        }
+        for name in ["", "zz", "Let", "struct", "list", "map", "id"] {
+            assert_eq!(ReservedName::parse(name), None);
         }
     }
 
