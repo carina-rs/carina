@@ -73,10 +73,10 @@ impl Fixture {
         Self::new(resource(body))
     }
 
-    pub fn for_child(attributes: &str, declarations: &str, export: &str) -> Self {
+    pub fn for_child(iterable: &str, attributes: &str, declarations: &str, export: &str) -> Self {
         Self::new(format!(
             "let src = mock.test.deferred_source {{ name = \"s1\" }}\n\
-             let rs = for (_, v) in src.generated_strings {{\n\
+             let rs = for (_, v) in {iterable} {{\n\
                mock.test.resource {{\n\
                  name = v\n\
                  {attributes}\n\
@@ -737,6 +737,7 @@ mock.test.resource { name = "dst" comment = children["a"].password }
             for_child_secret_attr,
             false,
             Fixture::for_child(
+                "src.generated_strings",
                 r#"comment = secret("PXold9")"#,
                 "",
                 "x: String = rs[0].comment"
@@ -748,6 +749,7 @@ mock.test.resource { name = "dst" comment = children["a"].password }
             for_child_interpolated_secret_attr,
             false,
             Fixture::for_child(
+                "src.generated_strings",
                 r#"comment = secret("PXold9")"#,
                 "",
                 r#"x: String = "p-${rs[0].comment}""#
@@ -758,6 +760,7 @@ mock.test.resource { name = "dst" comment = children["a"].password }
             for_child_coalesced_secret_attr,
             false,
             Fixture::for_child(
+                "src.generated_strings",
                 r#"comment = secret("PXold9")"#,
                 "",
                 r#"x: String = rs[0].comment ?? "none""#
@@ -768,6 +771,7 @@ mock.test.resource { name = "dst" comment = children["a"].password }
             for_child_builtin_secret_attr,
             false,
             Fixture::for_child(
+                "src.generated_strings",
                 r#"comment = secret("PXold9")"#,
                 "",
                 "x: String = upper(rs[0].comment)"
@@ -778,6 +782,7 @@ mock.test.resource { name = "dst" comment = children["a"].password }
             for_child_secret_attr_in_list,
             false,
             Fixture::for_child(
+                "src.generated_strings",
                 r#"comment = secret("PXold9")"#,
                 "",
                 "x: list(String) = [rs[0].comment]"
@@ -788,6 +793,7 @@ mock.test.resource { name = "dst" comment = children["a"].password }
             for_child_alias_secret_attr,
             false,
             Fixture::for_child(
+                "src.generated_strings",
                 r#"comment = secret("PXold9")"#,
                 "let c = rs[0]\n",
                 "x: String = c.comment"
@@ -798,6 +804,7 @@ mock.test.resource { name = "dst" comment = children["a"].password }
             for_child_function_secret_attr,
             false,
             Fixture::for_child(
+                "src.generated_strings",
                 r#"comment = secret("PXold9")"#,
                 "fn f(r: mock.test.resource): String { r.comment }\n",
                 "x: String = f(rs[0])"
@@ -808,6 +815,7 @@ mock.test.resource { name = "dst" comment = children["a"].password }
             for_child_unused_function,
             false,
             Fixture::for_child(
+                "src.generated_strings",
                 r#"comment = secret("PXold9")"#,
                 "fn unused(): String { rs[0].comment }\n",
                 r#"x: String = "x""#
@@ -818,6 +826,7 @@ mock.test.resource { name = "dst" comment = children["a"].password }
             for_child_unused_let,
             false,
             Fixture::for_child(
+                "src.generated_strings",
                 r#"comment = secret("PXold9")"#,
                 "let q = rs[0].comment\n",
                 r#"x: String = "x""#
@@ -828,6 +837,7 @@ mock.test.resource { name = "dst" comment = children["a"].password }
             for_child_unselected_if,
             false,
             Fixture::for_child(
+                "src.generated_strings",
                 r#"comment = secret("PXold9")"#,
                 "let q = if false { rs[0].comment } else { \"x\" }\n",
                 "x: String = q"
@@ -838,6 +848,7 @@ mock.test.resource { name = "dst" comment = children["a"].password }
             for_child_unselected_coalesce,
             false,
             Fixture::for_child(
+                "src.generated_strings",
                 r#"comment = secret("PXold9")"#,
                 "",
                 r#"x: String = "x" ?? rs[0].comment"#
@@ -848,6 +859,7 @@ mock.test.resource { name = "dst" comment = children["a"].password }
             for_child_secret_map_leaf,
             false,
             Fixture::for_child(
+                "src.generated_strings",
                 r#"tags = { k = secret("PXold9") p = "public" }"#,
                 "",
                 "x: String = rs[0].tags.k"
@@ -855,9 +867,43 @@ mock.test.resource { name = "dst" comment = children["a"].password }
             .judgement(SecretUseCode::SecretReference)
         );
         $case!(
+            for_child_public_entry_through_map_alias,
+            false,
+            Fixture::for_child(
+                "src.generated_strings",
+                r#"tags = { k = secret("PXold9") p = "public" }"#,
+                "let e = rs[0].tags\n",
+                "x: String = e.p"
+            )
+            .judgement(SecretUseCode::SecretReference)
+        );
+        $case!(
+            known_for_child_public_entry_through_map_alias,
+            false,
+            Fixture::for_child(
+                r#"["a", "b"]"#,
+                r#"tags = { k = secret("PXold9") p = "public" }"#,
+                "let e = rs[0].tags\n",
+                "x: String = e.p"
+            )
+            .judgement(SecretUseCode::SecretReference)
+        );
+        $case!(
+            known_for_child_public_entry_through_map_function,
+            false,
+            Fixture::for_child(
+                r#"["a", "b"]"#,
+                r#"tags = { k = secret("PXold9") p = "public" }"#,
+                "fn f(m: map(String)): String { m.p }\n",
+                "x: String = f(rs[0].tags)"
+            )
+            .judgement(SecretUseCode::SecretReference)
+        );
+        $case!(
             for_child_public_attr,
             true,
             Fixture::for_child(
+                "src.generated_strings",
                 r#"comment = secret("PXold9")"#,
                 "",
                 "x: String = rs[0].name"
@@ -868,6 +914,7 @@ mock.test.resource { name = "dst" comment = children["a"].password }
             for_child_public_map_leaf,
             true,
             Fixture::for_child(
+                "src.generated_strings",
                 r#"tags = { k = secret("PXold9") p = "public" }"#,
                 "",
                 "x: String = rs[0].tags.p"
@@ -878,6 +925,7 @@ mock.test.resource { name = "dst" comment = children["a"].password }
             for_child_alias_public_attr,
             true,
             Fixture::for_child(
+                "src.generated_strings",
                 r#"comment = secret("PXold9")"#,
                 "let c = rs[0]\n",
                 "x: String = c.name"

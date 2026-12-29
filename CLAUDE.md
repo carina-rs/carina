@@ -615,8 +615,9 @@ type each bullet names; read that type's rustdoc for the details.
   missing keys, including write-only secrets, and extra observed keys never
   widen protection, and unmatched observed keys stay ordinary.
   `ObservedManagedBindings::from_current` applies the protection recorded in state
-  to provider-read values, so every export written by apply, a no-op apply or
-  `state refresh` passes `PublicValue::admit` with its secrets marked (carina#4914).
+  to provider-read values before apply, a no-op apply or `state refresh` computes
+  exports (carina#4914). Lists correspond by position, so a list reordered outside
+  carina can expose a secret element as an ordinary one (carina#4469).
   Dispatch rules consume the separate `RuleUpdatePatch` with the existing lenient
   kind and positional annotation. Diagnostics and `RedactionSet` consume
   `DiagnosticUpdatePatch` with output protection: enroll every string classified
