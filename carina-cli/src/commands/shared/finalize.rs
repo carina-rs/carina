@@ -184,8 +184,8 @@ fn lock_release_failure_warning(error: &AppError, lock_id: &str, project_dir: &P
         "warning: failed to release the state lock: {}",
         crate::error::format_error_with_source_chain(error)
     );
-    // Only LockNotFound and LockMismatch prove our lock is absent. LockNotHeld
-    // can mean a GitHub DELETE conflict while the same lock ID is still present.
+    // Only LockNotFound and LockMismatch prove our lock is absent. LockNotHeld does not:
+    // the GitHub backend can also return it while a lock file with our ID remains.
     if matches!(
         error,
         AppError::Backend(
@@ -374,9 +374,9 @@ mod tests {
                 1,
             ),
             (
-                BackendError::LockNotHeld("GitHub DELETE conflict".into()),
+                BackendError::LockNotHeld("our-lock".into()),
                 concat!(
-                    "warning: failed to release the state lock: Lock no longer held: GitHub DELETE conflict\n",
+                    "warning: failed to release the state lock: Lock no longer held: our-lock\n",
                     "The state lock may still be held. If no other run is using this state, run: `carina force-unlock our-lock 'infra/team project'`",
                 ),
                 2,
