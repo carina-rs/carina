@@ -11038,6 +11038,7 @@ async fn cascading_replacement_child_create_uses_new_parent_binding() {
                 .1,
             ),
             &DataSourceValues::empty(),
+            &[],
         ),
         &[],
         &comparison_provider,

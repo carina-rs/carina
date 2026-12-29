@@ -22,9 +22,9 @@ use crate::resolved_graph::{ExpandedBindingIndex, ExpandedGraphResolutionError};
 #[cfg(any(test, feature = "test-utils"))]
 use crate::resource::plan_input_desired_resources;
 use crate::resource::{
-    AbsoluteBindingAddress, ConcreteValue, Current, Directives, PlanInputCurrent, PlanInputDesired,
-    PlanInputDesiredResources, PresentResourceState, ResolvedDataSource, ResolvedResource,
-    ResolvedResourceId, Resource, ResourceId, SnapshotState as State, Value,
+    AbsoluteBindingAddress, ConcreteValue, Current, Directives, LiveComposition, PlanInputCurrent,
+    PlanInputDesired, PlanInputDesiredResources, PresentResourceState, ResolvedDataSource,
+    ResolvedResource, ResolvedResourceId, Resource, ResourceId, SnapshotState as State, Value,
 };
 use crate::schema::{
     AttrTypeKind, CompiledAttributeType as AttributeType, CompiledResourceSchema as ResourceSchema,
@@ -83,8 +83,8 @@ mod wait_tests;
 /// use carina_core::data_source_value::DataSourceValues;
 /// use carina_core::differ::{CascadeDependents, ResolvedDeferredCreateTargets};
 /// fn reuse(targets: ResolvedDeferredCreateTargets) {
-///     let first = CascadeDependents::new(&[], targets, &DataSourceValues::empty());
-///     let second = CascadeDependents::new(&[], targets, &DataSourceValues::empty());
+///     let first = CascadeDependents::new(&[], targets, &DataSourceValues::empty(), &[]);
+///     let second = CascadeDependents::new(&[], targets, &DataSourceValues::empty(), &[]);
 /// }
 /// ```
 #[derive(Debug)]
@@ -264,7 +264,7 @@ impl CascadeSource {
 /// ```compile_fail,E0308
 /// use carina_core::data_source_value::DataSourceValues;
 /// use carina_core::differ::CascadeDependents;
-/// let dependents = CascadeDependents::new(&[], std::iter::empty(), &DataSourceValues::empty());
+/// let dependents = CascadeDependents::new(&[], std::iter::empty(), &DataSourceValues::empty(), &[]);
 /// ```
 ///
 /// Plain resolved resources do not prove that cascade values carry canonical
@@ -279,11 +279,13 @@ impl CascadeSource {
 ///         managed,
 ///         ResolvedDeferredCreateTargets::default(),
 ///         &DataSourceValues::empty(),
+///         &[],
 ///     );
 /// }
 /// ```
 pub struct CascadeDependents<'a> {
     managed: &'a [CascadeSource],
+    compositions: &'a [LiveComposition],
     deferred: ResolvedDeferredCreateTargets,
     apply_time_reads: ApplyGraphInputs,
 }
@@ -295,9 +297,11 @@ impl<'a> CascadeDependents<'a> {
         managed: &'a [CascadeSource],
         deferred: ResolvedDeferredCreateTargets,
         values: &crate::data_source_value::DataSourceValues,
+        compositions: &'a [LiveComposition],
     ) -> Self {
         Self {
             managed,
+            compositions,
             deferred,
             apply_time_reads: values.apply_graph_inputs(),
         }
@@ -312,6 +316,7 @@ impl<'a> CascadeDependents<'a> {
     pub(crate) fn for_recording_run(&self) -> Self {
         Self {
             managed: self.managed,
+            compositions: self.compositions,
             deferred: self.deferred.clone(),
             apply_time_reads: self.apply_time_reads.clone(),
         }
@@ -1132,6 +1137,7 @@ pub(crate) fn create_plan_with_provider(
     let plan = build.lower_replacements(
         managed,
         &CascadeSource::from_resolved_provenance(managed),
+        &[],
         data_sources,
         ApplyGraphInputs::before_reads(),
         managed_current,
@@ -1187,10 +1193,12 @@ pub fn create_plan_with_cascades(
         provider,
         outcome_unknown_import_replacements,
         references,
+        wait_bindings,
     )?;
     let plan = build.lower_replacements(
         managed.authored(),
         dependents.managed,
+        dependents.compositions,
         data_sources,
         dependents.apply_time_reads,
         managed_current,
@@ -1846,6 +1854,7 @@ impl PlanBuild {
         self,
         authored_managed: &[ResolvedResource],
         sources: &[CascadeSource],
+        compositions: &[LiveComposition],
         data_sources: &[ResolvedDataSource],
         apply_inputs: ApplyGraphInputs,
         current_states: HashMap<ResourceId, PlanInputCurrent>,
@@ -1857,6 +1866,8 @@ impl PlanBuild {
             sources,
             &self.pending_replaces,
             &current_states,
+            compositions,
+            wait_bindings,
         );
         let Self {
             mut plan,
@@ -2109,6 +2120,7 @@ fn cascade_dependent_updates(
     comparison_provider: &ProviderRouter,
     outcome_unknown_import_replacements: &HashSet<OutcomeUnknownImportReplacement>,
     references: &crate::references::ResolvedReferences,
+    wait_bindings: &[ResolvedWaitBinding],
 ) -> super::PlanComparisonResult<()> {
     let errors_before_cascade = plan.errors().len();
     loop {
@@ -2124,12 +2136,13 @@ fn cascade_dependent_updates(
             // Their prior rows are orphan deletes grouped into DeferredReplace
             // by this planner, which replaces them at materialization, including
             // template attributes with create-only producer references.
-            dependents.managed,
+            dependents,
             current_states,
             registry,
             comparison_provider,
             outcome_unknown_import_replacements,
             references,
+            wait_bindings,
         )?;
 
         if !promoted {
@@ -2260,19 +2273,23 @@ fn promote_pending_replaces_for_dependents(
     plan: &mut Plan,
     pending_replaces: &mut HashMap<ResolvedResourceId, ReplacementGroup>,
     managed: &[ResolvedResource],
-    unresolved_managed: &[CascadeSource],
+    dependents: &CascadeDependents<'_>,
     current_states: &HashMap<ResourceId, PlanInputCurrent>,
     registry: &SchemaRegistry,
     comparison_provider: &ProviderRouter,
     outcome_unknown_import_replacements: &HashSet<OutcomeUnknownImportReplacement>,
     references: &crate::references::ResolvedReferences,
+    wait_bindings: &[ResolvedWaitBinding],
 ) -> super::PlanComparisonResult<bool> {
     let mut promoted = false;
+    let unresolved_managed = dependents.managed;
     let mut readers = ReplacementReadView::new(
         managed,
         unresolved_managed,
         pending_replaces,
         current_states,
+        dependents.compositions,
+        wait_bindings,
     );
 
     for source in unresolved_managed {
@@ -2280,11 +2297,14 @@ fn promote_pending_replaces_for_dependents(
         let resource = reader.resource();
         let consumer_identity = resource.resolved_id();
         for dependency in resource.value_dependencies().iter() {
-            if !pending_replaces.contains_key(dependency) {
+            let Some(read) = readers.replacement_read(source, dependency) else {
                 continue;
-            }
-            let replaced_identity = dependency.clone();
-            if consumer_identity == replaced_identity {
+            };
+            if read
+                .replacements()
+                .iter()
+                .all(|id| *id == consumer_identity)
+            {
                 continue;
             }
 
@@ -2312,6 +2332,12 @@ fn promote_pending_replaces_for_dependents(
                     );
                     let ref_attrs = cascade_ref_attrs(resource, dependency)
                         .into_iter()
+                        .filter(|reference| read.attributes().contains(&reference.attribute))
+                        .map(|mut reference| {
+                            reference.hint =
+                                reader.reference_hint(&reference.attribute, &reference.hint);
+                            reference
+                        })
                         .filter(|reference| {
                             if reader.prefix_is_unchanged(&reference.attribute) {
                                 return false;
@@ -2397,26 +2423,30 @@ fn promote_pending_replaces_for_dependents(
                             unresolved_managed,
                             pending_replaces,
                             current_states,
+                            dependents.compositions,
+                            wait_bindings,
                         );
                     } else {
                         continue;
                     }
                 }
-
-                if let Some(replaced) = pending_replaces.get_mut(&replaced_identity) {
-                    replaced.consumer_updates.insert(consumer_identity.clone());
-                }
             } else if !pending_replaces.contains_key(&consumer_identity)
-                && ensure_consumer_update(
+                && !ensure_consumer_update(
                     plan,
                     &reader,
                     &ref_attr_names,
                     current_states,
                     outcome_unknown_import_replacements,
                 )
-                && let Some(replaced) = pending_replaces.get_mut(&replaced_identity)
             {
-                replaced.consumer_updates.insert(consumer_identity.clone());
+                continue;
+            }
+            for replaced_identity in read.replacements() {
+                if *replaced_identity != consumer_identity
+                    && let Some(replaced) = pending_replaces.get_mut(replaced_identity)
+                {
+                    replaced.consumer_updates.insert(consumer_identity.clone());
+                }
             }
         }
     }
@@ -2603,7 +2633,8 @@ mod typed_current_identifier_tests {
         let managed = [resolved.clone()];
         let sources = CascadeSource::from_resolved_provenance(&managed);
         let replacements = HashMap::new();
-        let readers = ReplacementReadView::new(&managed, &sources, &replacements, &current);
+        let readers =
+            ReplacementReadView::new(&managed, &sources, &replacements, &current, &[], &[]);
         let reader = readers.reader(&sources[0]);
         assert!(ensure_consumer_update(
             &mut plan,
@@ -2744,12 +2775,14 @@ mod review_fix_tests {
                 &crate::differ::CascadeSource::from_resolved_provenance(&unresolved),
                 ResolvedDeferredCreateTargets::default(),
                 &crate::data_source_value::DataSourceValues::empty(),
+                &[],
             ),
             &current,
             &schemas,
             &provider,
             &HashSet::new(),
             &references,
+            &[],
         )
         .unwrap();
         assert_eq!(build.plan.errors().first(), Some(&unrelated));

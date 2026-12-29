@@ -89,6 +89,7 @@ let rs = for x in producer.generated_strings {
             &sources,
             targets,
             &crate::data_source_value::DataSourceValues::empty(),
+            &[],
         ),
         &[],
         &provider,
@@ -722,6 +723,7 @@ fn issue_4418_promote_renders_deferred_effect_identity() {
             dependencies,
         }]),
         &crate::data_source_value::DataSourceValues::empty(),
+        &[],
     );
     let mut plan = Plan::new();
     assert!(

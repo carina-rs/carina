@@ -1018,6 +1018,16 @@ pub(crate) fn project_deferred_ref_value_status<P: PlaceholderKind, B: BindingAd
     project_ref_value_status(value, bindings, context).map(ResolvedExpression::deferred)
 }
 
+/// Substitute binding values while keeping runtime-only calls deferred.
+pub(crate) fn project_deferred_ref_value<P: PlaceholderKind, B: BindingAddress>(
+    value: &Value<P, B>,
+    bindings: &ResolvedBindings<P, B>,
+    context: &crate::parser::ProviderContext,
+) -> Result<Value<P, B>, ResolutionError> {
+    resolve_ref_value_inner(value, bindings, RuntimeContext::Projection(context))
+        .map(ResolvedExpression::deferred)
+}
+
 #[derive(Clone, Copy)]
 pub(crate) enum RuntimeContext<'a> {
     Session(&'a dyn crate::validation::deferred_types::ProviderTypeCheckContext),

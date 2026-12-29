@@ -511,6 +511,7 @@ pub(super) async fn prepare_post_expansion_plan<M: PostExpansionMode, E>(
             &cascade_sources,
             deferred_create_targets,
             &data_source_values,
+            &compositions,
         );
         let prepared = reference_preparation
             .plan_with_cascades(

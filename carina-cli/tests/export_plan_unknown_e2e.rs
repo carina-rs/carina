@@ -141,8 +141,8 @@ let e = mock.test.resource { name = "e" comment = d.comment }
 }
 "#,
             edits: &[("main.crn", "alpha", "beta")],
-            listed: &["one"],
-            persisted: serde_json::json!({ "one": "beta-id", "two": "alpha-id" }),
+            listed: &["one", "two"],
+            persisted: serde_json::json!({ "one": "beta-id", "two": "beta-id" }),
         },
         Case {
             name: "new_resource",

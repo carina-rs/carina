@@ -182,6 +182,7 @@ fn plan_from_resolved_fixture(
             &crate::differ::CascadeSource::from_resolved_provenance(&unresolved),
             ResolvedDeferredCreateTargets::default(),
             &crate::data_source_value::DataSourceValues::empty(),
+            &[],
         ),
         &[],
         &provider,
@@ -475,6 +476,269 @@ fn replaced_reader_new_written_create_uses_known_value() {
         })
         .unwrap();
     crate::assert_differ_eq!(to.attributes["vpc_id"], string("pb-"));
+}
+
+fn replacement_chain_plan(
+    reads: &[(&'static str, &'static str, Value, Value)],
+    reversed: bool,
+) -> Plan {
+    let mut schemas = SchemaRegistry::new();
+    schemas.insert(
+        "",
+        PatternResourceSchema::new("test.Resource")
+            .attribute(
+                PatternAttributeSchema::required("name", PatternAttributeType::string())
+                    .create_only()
+                    .build(),
+            )
+            .attribute(
+                PatternAttributeSchema::optional("comment", PatternAttributeType::string()).build(),
+            )
+            .attribute(
+                PatternAttributeSchema::optional(
+                    "tags",
+                    PatternAttributeType::map(PatternAttributeType::string()),
+                )
+                .build(),
+            )
+            .attribute(
+                PatternAttributeSchema::provider_populated(
+                    "identifier",
+                    PatternAttributeType::string(),
+                )
+                .build(),
+            )
+            .with_unique_name_attribute("name")
+            .validate()
+            .unwrap(),
+    );
+    let r = Resource::new("test.Resource", "r")
+        .with_root_binding("r")
+        .with_attribute("name", string("beta"));
+    let mut states = HashMap::from([(
+        r.id.clone(),
+        state(
+            &r.id,
+            &[
+                ("name", string("alpha")),
+                ("identifier", string("alpha-id")),
+            ],
+            "alpha-id",
+        ),
+    )]);
+    let mut authored = vec![r.clone()];
+    let mut managed = vec![r];
+    for (binding, attribute, reference, evaluated) in reads {
+        let resource = Resource::new("test.Resource", *binding)
+            .with_root_binding(*binding)
+            .with_attribute("name", string(binding))
+            .with_attribute(*attribute, evaluated.clone());
+        let mut source = resource.clone();
+        source
+            .attributes
+            .insert((*attribute).into(), reference.clone());
+        let mut attributes = resource.attributes.clone();
+        attributes.insert("identifier".into(), string(&format!("{binding}-id")));
+        states.insert(
+            resource.id.clone(),
+            State::existing(
+                resource.id.clone(),
+                attributes
+                    .into_iter()
+                    .map(|(key, value)| (key, value.to_snapshot()))
+                    .collect::<std::collections::BTreeMap<_, _>>(),
+            )
+            .with_identifier(format!("{binding}-id")),
+        );
+        authored.push(source);
+        managed.push(resource);
+    }
+    if reversed {
+        authored.reverse();
+        managed.reverse();
+    }
+    let mut parsed =
+        crate::parser::ExpandedParsedFile::default().with_resources_for_test(authored.clone());
+    let mut q = crate::resource::DataSource::with_provider("mock", "iam.Roles", "q", None);
+    q.binding = Some(absolute_binding("q"));
+    parsed.data_sources.push(q);
+    let graph = crate::resolved_graph::resolve_expanded_graph(parsed.into()).unwrap();
+    let resolve = |resources: Vec<Resource>| {
+        resources
+            .into_iter()
+            .map(|resource| graph.resolve_resource(resource, &schemas).unwrap())
+            .collect()
+    };
+    plan_from_resolved_fixture(resolve(managed), resolve(authored), states, &schemas)
+}
+
+#[test]
+fn replacement_reaches_two_and_three_hop_updates_in_both_declaration_orders() {
+    for hops in [2, 3] {
+        for reversed in [false, true] {
+            let bindings = ["r", "d", "e", "f"];
+            let reads = (1..=hops)
+                .map(|index| {
+                    (
+                        bindings[index],
+                        "comment",
+                        ref_value(
+                            bindings[index - 1],
+                            if index == 1 { "identifier" } else { "comment" },
+                        ),
+                        string("alpha-id"),
+                    )
+                })
+                .collect::<Vec<_>>();
+            let plan = replacement_chain_plan(&reads, reversed);
+            let r = ResourceId::with_identity("test.Resource", "r");
+            assert!(plan.errors().is_empty(), "{:?}", plan.errors());
+            for (binding, attribute, _, _) in &reads {
+                let id = ResourceId::with_identity("test.Resource", *binding);
+                let Some(Effect::Update {
+                    to,
+                    changed_attributes,
+                    ..
+                }) = update_for(&plan, &id)
+                else {
+                    panic!("missing update for {binding}: {:#?}", plan.effects());
+                };
+                assert_eq!(changed_attributes, &[*attribute]);
+                crate::assert_differ_eq!(to.attributes[*attribute], ref_value("r", "identifier"));
+                assert!(delete_blocked_by(&plan, &r).contains(&resolved_id(&id)));
+            }
+        }
+    }
+}
+
+#[test]
+fn replacement_reaches_a_create_only_second_hop() {
+    for reversed in [false, true] {
+        let plan = replacement_chain_plan(
+            &[
+                (
+                    "d",
+                    "comment",
+                    ref_value("r", "identifier"),
+                    string("alpha-id"),
+                ),
+                ("e", "name", ref_value("d", "comment"), string("alpha-id")),
+            ],
+            reversed,
+        );
+        let r = ResourceId::with_identity("test.Resource", "r");
+        let e = ResourceId::with_identity("test.Resource", "e");
+        let (create, _) = replacement_indices(&plan, &e);
+        let Effect::Create(resource) = &plan.effects()[create] else {
+            panic!("expected replacement create: {:#?}", plan.effects());
+        };
+        crate::assert_differ_eq!(resource.attributes["name"], ref_value("r", "identifier"));
+        assert_eq!(
+            replacement_metadata(&plan, &e).cascade_ref_hints,
+            vec![("name".to_owned(), "r.identifier".to_owned())],
+        );
+        assert!(delete_blocked_by(&plan, &r).contains(&resolved_id(&e)));
+    }
+}
+
+#[test]
+fn replacement_does_not_reach_decided_second_hop_reads() {
+    use crate::resource::{AccessPath, ExpandedInterpolationPart as Part, PathSegment, Subscript};
+
+    for attribute in ["name", "identifier"] {
+        for with_data_source in [false, true] {
+            for reversed in [false, true] {
+                let reference = ref_value("d", attribute);
+                let old = if attribute == "name" { "d" } else { "d-id" };
+                let (reference, evaluated) = if with_data_source {
+                    (
+                        Value::Deferred(DeferredValue::Interpolation(vec![
+                            Part::Expr(reference),
+                            Part::Literal("-".into()),
+                            Part::Expr(Value::Deferred(DeferredValue::ResourceRef {
+                                path: AccessPath::from_binding(
+                                    absolute_binding("q"),
+                                    "names",
+                                    vec![PathSegment::Subscript {
+                                        index: Subscript::Int { index: 0 },
+                                    }],
+                                ),
+                            })),
+                        ])),
+                        string(&format!("{old}-role")),
+                    )
+                } else {
+                    (reference, string(old))
+                };
+                let plan = replacement_chain_plan(
+                    &[
+                        (
+                            "d",
+                            "comment",
+                            ref_value("r", "identifier"),
+                            string("alpha-id"),
+                        ),
+                        ("e", "comment", reference, evaluated),
+                    ],
+                    reversed,
+                );
+                assert!(
+                    update_for(&plan, &ResourceId::with_identity("test.Resource", "d")).is_some()
+                );
+                assert!(
+                    update_for(&plan, &ResourceId::with_identity("test.Resource", "e")).is_none()
+                );
+                assert!(plan.errors().is_empty(), "{:?}", plan.errors());
+            }
+        }
+    }
+}
+
+#[test]
+fn replacement_does_not_reach_a_decided_map_sibling() {
+    use crate::resource::{AccessPath, PathSegment, Subscript};
+
+    let tags = |id: Value| {
+        Value::Concrete(ConcreteValue::Map(IndexMap::from([
+            ("k".into(), id),
+            ("z".into(), string("z")),
+        ])))
+    };
+    let reference = |key: &str| {
+        Value::Deferred(DeferredValue::ResourceRef {
+            path: AccessPath::from_binding(
+                absolute_binding("d"),
+                "tags",
+                vec![PathSegment::Subscript {
+                    index: Subscript::Str {
+                        key: key.to_owned().into(),
+                    },
+                }],
+            ),
+        })
+    };
+    for reversed in [false, true] {
+        let plan = replacement_chain_plan(
+            &[
+                (
+                    "d",
+                    "tags",
+                    tags(ref_value("r", "identifier")),
+                    tags(string("alpha-id")),
+                ),
+                ("e", "comment", reference("k"), string("alpha-id")),
+                ("f", "comment", reference("z"), string("z")),
+            ],
+            reversed,
+        );
+        let Some(Effect::Update { to, .. }) =
+            update_for(&plan, &ResourceId::with_identity("test.Resource", "e"))
+        else {
+            panic!("missing undecided map reader: {:#?}", plan.effects());
+        };
+        crate::assert_differ_eq!(to.attributes["comment"], ref_value("r", "identifier"));
+        assert!(update_for(&plan, &ResourceId::with_identity("test.Resource", "f")).is_none());
+    }
 }
 
 #[test]
@@ -1330,6 +1594,7 @@ fn deferred_for_dependent_promotes_replaced_producer_to_cbd_and_avoids_cycle() {
                 &unresolved,
             ),
             &crate::data_source_value::DataSourceValues::empty(),
+            &[],
         ),
         &[],
         &provider,
@@ -1476,6 +1741,7 @@ fn deferred_for_loop_locals_do_not_promote_colliding_top_level_producer() {
                     &unresolved,
                 ),
                 &crate::data_source_value::DataSourceValues::empty(),
+                &[],
             ),
             &[],
             &provider,
@@ -1555,6 +1821,7 @@ fn deferred_create_cbd_plan(
                 &unresolved,
             ),
             &crate::data_source_value::DataSourceValues::empty(),
+            &[],
         ),
         &[],
         &provider,
@@ -2002,6 +2269,7 @@ fn issue_4283_known_conflicting_child_cbd_rejected_before_parent_applies() {
                 &unresolved,
             ),
             &crate::data_source_value::DataSourceValues::empty(),
+            &[],
         ),
         &[],
         &provider,

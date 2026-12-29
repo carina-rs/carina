@@ -583,6 +583,7 @@ async fn round5_cascade_unordered_list_with_resource_ref_records_its_own_pairs()
         .resolve_graph(&graph)
         .unwrap(),
         &crate::data_source_value::DataSourceValues::empty(),
+        &[],
     );
     let desired = crate::name_override::NameOverrideAdmitted::admit(
         desired,

@@ -959,6 +959,7 @@ fn issue_4418_authored_create_first_promotion_keeps_required_by_absent() {
         &cascade_sources,
         ResolvedDeferredCreateTargets::default(),
         &crate::data_source_value::DataSourceValues::empty(),
+        &[],
     );
     assert!(
         promote_referenced_replaces_to_cbd(&mut plan, &mut pending, &dependents, &schemas())
@@ -1055,7 +1056,7 @@ fn read_dependent_cbd_promotion(reads_at_apply: &[bool], deferred_consumer: bool
         std::slice::from_ref(&consumer)
     };
     let cascade_sources = CascadeSource::from_resolved_provenance(managed);
-    let dependents = CascadeDependents::new(&cascade_sources, targets, &values);
+    let dependents = CascadeDependents::new(&cascade_sources, targets, &values, &[]);
     // Recording comparison passes must retain the same read phases.
     let dependents = dependents.for_recording_run();
     assert!(
