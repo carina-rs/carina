@@ -9,6 +9,8 @@ use tempfile::TempDir;
 
 const OLD: &[(&str, &str, Option<&str>)] = &[("old", "a", None)];
 const TWO_ROWS: &[(&str, &str, Option<&str>)] = &[("old", "a", None), ("o2", "b", None)];
+const THREE_ROWS: &[(&str, &str, Option<&str>)] =
+    &[("old", "a", None), ("o2", "b", None), ("new", "c", None)];
 const CHAIN_CONFIG: &[(&str, &str, Option<&str>)] = &[("new", "b", None), ("o2", "a", None)];
 const CHAIN_MOVES: &[(&str, &str)] = &[("old", "o2"), ("o2", "new")];
 const DECLARED_SOURCE: &[(&str, &str, Option<&str>)] = &[("old", "a", None), ("new", "a", None)];
@@ -783,6 +785,29 @@ fn assert_source_row_protected(fixture: &Fixture, protected_rows: &[&str]) {
     );
 }
 
+fn assert_protected_with_removed_row(fixture: &Fixture, removed: &str, protected_rows: &[&str]) {
+    fixture.write(
+        "removed.crn",
+        format!("removed {{ from = mock.test.resource '{removed}' }}\n"),
+    );
+    assert_source_row_protected(fixture, protected_rows);
+    let state = fixture.state();
+    let mock = fixture.mock_state();
+    let objects = mock["states"].as_object().expect(&fixture.label);
+    for name in protected_rows {
+        let row = state
+            .resources()
+            .iter()
+            .find(|row| row.identity().as_str() == *name)
+            .expect(&fixture.label);
+        assert!(
+            objects.contains_key(row.identifier().expect(&fixture.label).as_str()),
+            "{}: protected {name} object must remain",
+            fixture.label,
+        );
+    }
+}
+
 #[test]
 fn recorded_source_protection_survives_an_unprotected_declaration_on_another_instance() {
     for refresh in [true, false] {
@@ -834,32 +859,7 @@ fn protected_chain_source_survives_when_the_other_object_is_missing_or_removed()
                 );
                 continue;
             }
-            fixture.write(
-                "removed.crn",
-                "removed { from = mock.test.resource 'old' }\n",
-            );
-            let (code, text) = fixture.destroy(false);
-            let context = format!("{}:\n{text}", fixture.label);
-            assert_eq!(code, Some(1), "{context}");
-            let listed: Vec<_> = text
-                .lines()
-                .filter_map(|line| line.trim().strip_prefix("✗ mock.test.resource."))
-                .collect();
-            assert_eq!(listed, ["o2"], "{context}");
-            assert!(fixture.deletes().is_empty(), "{context}");
-            let state = fixture.state();
-            let row = state
-                .resources()
-                .iter()
-                .find(|row| row.identity().as_str() == "o2")
-                .expect(&context);
-            assert!(
-                fixture.mock_state()["states"]
-                    .as_object()
-                    .expect(&context)
-                    .contains_key(row.identifier().expect(&context).as_str()),
-                "{context}: protected o2 object must remain",
-            );
+            assert_protected_with_removed_row(&fixture, "old", &["o2"]);
         }
     }
 }
@@ -972,17 +972,135 @@ fn second_destroy_deletes_the_remaining_chain_row_once() {
 }
 
 #[test]
-fn chain_protection_covers_every_source_row_named_by_the_declaration() {
-    for (target, rows) in [("new", &["o2"][..]), ("o2", &["o2", "old"][..])] {
+fn chain_protection_covers_every_row_in_the_group() {
+    for target in ["new", "o2"] {
         assert_protected(
             &format!("chain protection on {target}"),
             TWO_ROWS,
             CHAIN_CONFIG,
             CHAIN_MOVES,
             &[target],
-            rows,
+            &["o2", "old"],
         );
     }
+}
+
+#[test]
+fn four_row_chain_protection_covers_the_entire_group() {
+    for target in ["b", "c", "d"] {
+        assert_protected(
+            &format!("four-row chain protection on {target}"),
+            &[
+                ("a", "a", None),
+                ("b", "b", None),
+                ("c", "c", None),
+                ("d", "d", None),
+            ],
+            &[("b", "a", None), ("c", "b", None), ("d", "c", None)],
+            &[("a", "b"), ("b", "c"), ("c", "d")],
+            &[target],
+            &["a", "b", "c", "d"],
+        );
+    }
+}
+
+#[test]
+fn chain_protection_survives_a_missing_intermediate_object() {
+    for refresh in [true, false] {
+        let fixture = Fixture::new(
+            "chain protection with missing intermediate object",
+            refresh,
+            THREE_ROWS,
+        );
+        fixture.configure(THREE_ROWS, CHAIN_MOVES, &["new"]);
+        fixture.remove_mock_object("o2");
+        assert_source_row_protected(
+            &fixture,
+            if refresh {
+                &["old", "new"]
+            } else {
+                &["old", "o2", "new"]
+            },
+        );
+    }
+}
+
+#[test]
+fn chain_protection_survives_missing_intermediate_and_destination_objects() {
+    for refresh in [true, false] {
+        let fixture = Fixture::new(
+            "chain protection with missing intermediate and destination objects",
+            refresh,
+            THREE_ROWS,
+        );
+        fixture.configure(THREE_ROWS, CHAIN_MOVES, &["new"]);
+        fixture.remove_mock_object("o2");
+        fixture.remove_mock_object("new");
+        assert_source_row_protected(
+            &fixture,
+            if refresh {
+                &["old"]
+            } else {
+                &["old", "o2", "new"]
+            },
+        );
+    }
+}
+
+#[test]
+fn chain_protection_survives_a_removed_intermediate_row() {
+    for refresh in [true, false] {
+        let fixture = Fixture::new(
+            "chain protection with removed intermediate row",
+            refresh,
+            THREE_ROWS,
+        );
+        fixture.configure(&[("new", "c", None)], CHAIN_MOVES, &["new"]);
+        assert_protected_with_removed_row(&fixture, "o2", &["new", "old"]);
+    }
+}
+
+#[test]
+fn cycle_protection_survives_a_removed_row() {
+    for refresh in [true, false] {
+        let fixture = Fixture::new(
+            "cycle protection with removed row",
+            refresh,
+            &[("o2", "b", None), ("new", "c", None)],
+        );
+        fixture.configure(
+            &[("old", "c", None)],
+            &[("new", "old"), ("o2", "new"), ("old", "o2")],
+            &["old"],
+        );
+        assert_protected_with_removed_row(&fixture, "new", &["o2"]);
+    }
+}
+
+#[test]
+fn protected_move_destination_survives_a_missing_source_object() {
+    for refresh in [true, false] {
+        let fixture = Fixture::new(
+            "protected move destination with missing source object",
+            refresh,
+            &[("old", "a", None), ("new", "b", None)],
+        );
+        fixture.configure(&[("new", "a", None)], SINGLE_MOVE, &["new"]);
+        fixture.remove_mock_object("old");
+        assert_source_row_protected(&fixture, if refresh { &["new"] } else { &["old", "new"] });
+    }
+}
+
+#[test]
+fn move_protection_does_not_cross_unconnected_groups() {
+    assert_protected(
+        "protection on one of two unconnected move groups",
+        &[("a", "a", None), ("c", "c", None)],
+        &[("b", "a", None), ("d", "c", None)],
+        &[("a", "b"), ("c", "d")],
+        &["b"],
+        &["a"],
+    );
 }
 
 #[test]

@@ -425,14 +425,16 @@ replaces the description of `destroy` above. Its targets are the state rows,
 each under the address it is stored at, with the default refresh and with
 `--refresh=false` alike. A declaration never adds a target.
 
-A declaration that a `moved` block names protects the `from` row of every such
-block, whether the block names it as `from` or as `to`; any other declaration
-protects the row at its own address. The row is protected if any of these
-declarations has `prevent_destroy`. The protection recorded in state is
-replaced only by the declaration that stands for the row after the move: the
-one that a `moved` block with this `from` names as `to`, or the one at the
-row's own address if no block names that one as `to`. Every other declaration
-can add protection but not remove it.
+Addresses that `moved` blocks connect, directly or through other addresses and
+in either direction, form a group. If the declaration of any address in the
+group has `prevent_destroy`, every state row at an address in the group is
+protected. Only a move that has a source row in state connects its addresses.
+Any other declaration protects the row at its own address. The protection
+recorded in state is replaced only by the declaration that stands for the row
+after the move: the one that a `moved` block with this `from` names as `to`, or
+the one at the row's own address if no block names that one as `to`. Every other
+declaration can add protection but not remove it. Protection recorded in state
+covers only its own row.
 
 A declaration is compared with a row including the provider instance, so a
 declaration that names another instance than the row does not protect it, with

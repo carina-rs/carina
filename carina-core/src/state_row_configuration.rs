@@ -77,6 +77,36 @@ fn declared_to_row(id: &ResolvedResourceId, moves: &ResolvedMovePairs) -> StateR
     )
 }
 
+fn addresses_connected_by_moves(
+    id: &ResolvedResourceId,
+    moves: &ResolvedMovePairs,
+) -> Vec<StateRowAddress> {
+    if !moves
+        .iter()
+        .any(|edge| edge.from() == id || edge.to() == id)
+    {
+        return Vec::new();
+    }
+    let mut pending = vec![id];
+    let mut visited = HashSet::new();
+    let mut addresses = Vec::new();
+    while let Some(address) = pending.pop() {
+        if !visited.insert(address) {
+            continue;
+        }
+        addresses.push(StateRowAddress(address.clone()));
+        for edge in moves.iter() {
+            if edge.from() == address {
+                pending.push(edge.to());
+            }
+            if edge.to() == address {
+                pending.push(edge.from());
+            }
+        }
+    }
+    addresses
+}
+
 /// Configuration describes ordering only when the address is neither a source
 /// nor a destination of an effective explicit or automatic move, ignoring provider
 /// instances. Otherwise delete ordering comes only from dependencies recorded in state.
@@ -132,9 +162,9 @@ struct StateRowWait {
 /// Configuration claims and ordering resolved once for destroy.
 pub struct StateRowConfiguration {
     claims: IndexMap<StateRowAddress, Vec<StateRowClaim>>,
-    /// Moves only add protection. Keep this separate from claims, which decide
-    /// whether recorded protection is replaced: an added claim could silently
-    /// remove protection recorded in state.
+    /// Moves only add protection throughout each connected group. Keep this
+    /// separate from claims, which decide whether recorded protection is replaced:
+    /// an added claim could silently remove protection recorded in state.
     move_protection: HashMap<StateRowAddress, PreventDestroySource>,
     ordering: HashMap<StateRowAddress, StateRowOrdering>,
     waits: Vec<StateRowWait>,
@@ -183,13 +213,8 @@ impl StateRowConfiguration {
                 )
                 .prevent_destroy_source();
             if let Some(source) = protection {
-                for edge in moves
-                    .iter()
-                    .filter(|edge| edge.from() == &declared || edge.to() == &declared)
-                {
-                    move_protection
-                        .entry(StateRowAddress(edge.from().clone()))
-                        .or_insert(source);
+                for address in addresses_connected_by_moves(&declared, moves) {
+                    move_protection.entry(address).or_insert(source);
                 }
             }
             claims.entry(address).or_default().push(StateRowClaim {
@@ -512,46 +537,78 @@ mod tests {
     }
 
     #[test]
-    fn move_protection_only_adds_protection_to_every_matching_source_row() {
-        for (pairs, sources) in [
-            (&[("old", "o2"), ("o2", "new")][..], ["old", "o2"]),
-            (&[("old", "o2"), ("o2", "old")][..], ["old", "o2"]),
-            (&[("old", "o2"), ("other", "o2")][..], ["old", "other"]),
+    fn move_protection_only_adds_protection_to_every_address_in_the_connected_group() {
+        for (pairs, connected) in [
+            (
+                &[("a", "b"), ("b", "c"), ("c", "d"), ("d", "e")][..],
+                &["a", "b", "c", "d", "e"][..],
+            ),
+            (&[("a", "b"), ("b", "a")][..], &["a", "b"][..]),
+            (
+                &[("a", "b"), ("b", "c"), ("c", "a")][..],
+                &["a", "b", "c"][..],
+            ),
+            (&[("a", "c"), ("b", "c")][..], &["a", "b", "c"][..]),
+            (&[("a", "b"), ("a", "c")][..], &["a", "b", "c"][..]),
         ] {
-            for protected in [false, true] {
-                let mut resource = Resource::from_id(id("o2").into_inner());
-                resource.directives = resource.directives.with_prevent_destroy(protected);
-                let graph = crate::resolved_graph::resolve_expanded_graph(
-                    crate::parser::ExpandedInferredFile {
-                        resources: vec![resource],
-                        ..Default::default()
+            let pairs: Vec<_> = pairs
+                .iter()
+                .copied()
+                .chain([("other", "other_new")])
+                .collect();
+            let moves = moves(&pairs);
+            let names = ["a", "b", "c", "d", "e", "other", "other_new", "unmoved"];
+            for &name in connected {
+                for protected in [false, true] {
+                    for instance in [None, Some("second".to_owned())] {
+                        let declared = ResolvedResourceId::with_provider_identity(
+                            "mock",
+                            "test.Resource",
+                            name,
+                            instance.clone(),
+                        );
+                        let mut resource = Resource::from_id(declared.as_inner().clone());
+                        resource.directives = resource.directives.with_prevent_destroy(protected);
+                        resource.directives.provider_instance = instance.clone();
+                        let graph = crate::resolved_graph::resolve_expanded_graph(
+                            crate::parser::ExpandedInferredFile {
+                                resources: vec![resource],
+                                ..Default::default()
+                            }
+                            .into(),
+                        )
+                        .unwrap();
+                        let configuration = StateRowConfiguration::resolve(
+                            &graph,
+                            &moves,
+                            &names
+                                .map(|name| StateRowAddress(id(name)))
+                                .into_iter()
+                                .collect(),
+                            &SchemaRegistry::new(),
+                        )
+                        .unwrap();
+                        let protects_group = protected && instance.is_none();
+                        for row in names {
+                            assert_eq!(
+                                configuration.move_protection(&StateRowAddress(id(row))),
+                                (protects_group && connected.contains(&row))
+                                    .then_some(PreventDestroySource::ExplicitDirective),
+                                "{pairs:?}, {declared:?}, protected={protected}, {row}",
+                            );
+                        }
+                        assert_eq!(
+                            configuration.move_protection.len(),
+                            if protects_group { connected.len() } else { 0 },
+                            "{pairs:?}, {declared:?}, protected={protected}",
+                        );
+                        assert_eq!(
+                            configuration.claimed_addresses().collect::<Vec<_>>(),
+                            [&declared_to_row(&declared, &moves)],
+                            "added protection must not add claims",
+                        );
                     }
-                    .into(),
-                )
-                .unwrap();
-                let configuration = StateRowConfiguration::resolve(
-                    &graph,
-                    &moves(pairs),
-                    &sources
-                        .map(|name| StateRowAddress(id(name)))
-                        .into_iter()
-                        .collect(),
-                    &SchemaRegistry::new(),
-                )
-                .unwrap();
-                for name in ["old", "o2", "new", "other", "unmoved"] {
-                    assert_eq!(
-                        configuration.move_protection(&StateRowAddress(id(name))),
-                        (protected && sources.contains(&name))
-                            .then_some(PreventDestroySource::ExplicitDirective),
-                        "{pairs:?}, protected={protected}, {name}",
-                    );
                 }
-                assert_eq!(
-                    configuration.claimed_addresses().collect::<Vec<_>>(),
-                    [&StateRowAddress(id("old"))],
-                    "added protection must not add claims",
-                );
             }
         }
     }
