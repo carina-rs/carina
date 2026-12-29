@@ -2,9 +2,17 @@ use std::collections::BTreeSet;
 use std::path::Path;
 
 use carina_core::formatter::{self, FormatConfig};
+use carina_core::identifier::{
+    AnonymousIdentityConflictPolicy, AnonymousIdentityError,
+    compute_anonymous_identifiers_with_provider_configs,
+};
 use carina_core::keywords::KEYWORDS;
 use carina_core::parser::{
     ParseDiagnosticStyle, ParseError, ParsedFile, ProviderContext, parse_file,
+};
+use carina_core::schema::{AttributeSchema, AttributeType, ResourceSchema, SchemaRegistry};
+use carina_core::value::{
+    canonicalize_provider_configs_with_schemas, canonicalize_resources_with_schemas,
 };
 
 // Each placeholder is an authored name, even in bodies that are never evaluated.
@@ -179,6 +187,104 @@ fn parse(source: &str) -> Result<ParsedFile, ParseError> {
         Path::new("keyword-names.crn"),
         &ProviderContext::new(carina_core::EnvironmentSnapshot::empty()),
     )
+}
+
+fn loop_binding_suggestion(source: &str, schemas: &SchemaRegistry) -> String {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("main.crn"), source).unwrap();
+    std::fs::create_dir(root.path().join("val")).unwrap();
+    std::fs::write(
+        root.path().join("val/main.crn"),
+        "arguments { n: String }\nlet leaf = mock.test.Leaf { name = n }\n",
+    )
+    .unwrap();
+    let path = carina_core::paths::ResolvedPath::new(root.path()).unwrap();
+    let context = ProviderContext::new(carina_core::EnvironmentSnapshot::empty());
+    let mut expanded =
+        carina_core::validation::deferred_types::with_session_for_test(&context, |session| {
+            let parsed = carina_core::config_loader::parse_directory(&path, &context).unwrap();
+            carina_core::module_resolver::resolve_modules_providerless(
+                parsed,
+                &path,
+                session,
+                carina_core::upstream_exports::UpstreamTypeSource::Unavailable,
+            )
+            .unwrap()
+        })
+        .into_expanded(schemas, &context)
+        .unwrap();
+    let providers =
+        canonicalize_provider_configs_with_schemas(&expanded.providers, &|_| None).unwrap();
+    let resources = canonicalize_resources_with_schemas(&mut expanded.resources, schemas).unwrap();
+    let error = compute_anonymous_identifiers_with_provider_configs(
+        resources,
+        &providers,
+        schemas,
+        AnonymousIdentityConflictPolicy::RejectAttributeDerived,
+        &|_| Vec::new(),
+    )
+    .expect_err("unbound duplicate loop identities must suggest a binding");
+    assert!(matches!(error, AnonymousIdentityError::Loop(_)), "{error}");
+    error.to_string()
+}
+
+fn check_loop_binding_suggestion(source: &str, schemas: &SchemaRegistry, expected: &str) {
+    let rendered = loop_binding_suggestion(source, schemas);
+    let (_, rewrite) = rendered
+        .split_once("state addresses:\n\n")
+        .expect("loop error includes a suggested rewrite");
+    let rewrite = rewrite.split("\n\nmoved {").next().unwrap();
+    assert!(
+        rewrite.starts_with(&format!("let {expected} = for (_, x)")),
+        "{rendered}",
+    );
+    let loop_start = source.find("for x in").unwrap();
+    let rewritten = format!("{}{rewrite}\n", &source[..loop_start]);
+    parse(&rewritten)
+        .unwrap_or_else(|error| panic!("suggested binding must parse: {error}\n{rewritten}"));
+}
+
+#[test]
+fn module_loop_binding_suggestions_are_parseable() {
+    for (alias, occupied, expected) in [
+        ("Validation", "", "validation_2"),
+        ("Validation", "let validation_2 = 'taken'\n", "validation_3"),
+        ("Network", "", "network"),
+        ("network", "", "network_2"),
+    ] {
+        let source = format!(
+            "let {alias} = use {{ source = './val' }}\n{occupied}\
+             for x in ['a', 'a'] {{ {alias} {{ n = 'same' }} }}\n"
+        );
+        check_loop_binding_suggestion(&source, &SchemaRegistry::new(), expected);
+    }
+}
+
+#[test]
+fn resource_loop_binding_suggestions_are_parseable() {
+    for (resource_type, occupied, expected) in [
+        ("Validation", "", "validation_2"),
+        ("Validation", "let validation_2 = 'taken'\n", "validation_3"),
+        ("Vpc", "", "vpc"),
+        ("Vpc", "let vpc = 'taken'\n", "vpc_2"),
+    ] {
+        let mut schemas = SchemaRegistry::new();
+        schemas.insert(
+            "mock",
+            ResourceSchema::new(format!("test.{resource_type}"))
+                .attribute(
+                    AttributeSchema::optional("name", AttributeType::string())
+                        .create_only()
+                        .build(),
+                )
+                .validate()
+                .unwrap(),
+        );
+        let source = format!(
+            "{occupied}for x in ['a', 'a'] {{ mock.test.{resource_type} {{ name = 'same' }} }}\n"
+        );
+        check_loop_binding_suggestion(&source, &schemas, expected);
+    }
 }
 
 fn without_whitespace(source: &str) -> String {

@@ -2719,7 +2719,9 @@ impl LoopBindingReservations {
             .or_insert_with(|| origin.source().binding_scope().cloned().unwrap_or_default());
         let mut suggested = base.to_string();
         let mut suffix = 2usize;
-        while occupied.contains(&suggested) {
+        while occupied.contains(&suggested)
+            || crate::keywords::ReservedName::parse(&suggested).is_some()
+        {
             suggested = format!("{base}_{suffix}");
             suffix += 1;
         }

@@ -1773,9 +1773,7 @@ impl Expressions {
                     .bound_for_sites
                     .insert(ParseNodeKey::of(&expression));
             }
-            if pair.as_rule() != Rule::declared_name {
-                authored.extend(pair.into_inner());
-            }
+            authored.extend(pair.into_inner());
         }
         for statement in pairs
             .flat_map(|pair| pair.into_inner())
