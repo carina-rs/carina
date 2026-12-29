@@ -3196,10 +3196,13 @@ pub(crate) fn project_persisted_binding_attribute<P: ValueKind>(
     persisted: &crate::provider::PersistedAttributes,
     key: &str,
 ) -> Value<P> {
-    persisted.encoded_value(key).map_or_else(
-        || value.clone(),
-        |shape| SecretProtection::for_persisted_binding(shape.view()).mask(value),
-    )
+    persisted
+        .encoded_value(key)
+        .and_then(PersistedValue::decode)
+        .map_or_else(
+            || value.clone(),
+            |shape| SecretProtection::for_persisted_binding(&shape).mask(value),
+        )
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

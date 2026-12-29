@@ -343,7 +343,7 @@ impl<B: BindingAddress> crate::parser::SyntaxInventory<B> {
             .leaves
             .iter()
             .map(|leaf| SecretLeaf {
-                binding: leaf.binding.clone(),
+                owner: leaf.owner.clone(),
                 resource: leaf.resource.clone(),
                 path: leaf.path.resolve(schemas),
                 location: leaf.location.clone(),
@@ -493,8 +493,23 @@ struct Read<B> {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+enum ResourceOwner<B> {
+    Binding(B),
+    LoopElement(B),
+}
+
+impl<B> ResourceOwner<B> {
+    fn map_bindings<C>(self, map: &mut impl FnMut(B) -> C) -> ResourceOwner<C> {
+        match self {
+            Self::Binding(binding) => ResourceOwner::Binding(map(binding)),
+            Self::LoopElement(binding) => ResourceOwner::LoopElement(map(binding)),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct SecretLeaf<B, P = AuthoredSecretPath> {
-    binding: Option<B>,
+    owner: Option<ResourceOwner<B>>,
     resource: DeclarationLocation,
     path: P,
     location: DeclarationLocation,
@@ -627,6 +642,8 @@ pub(crate) struct SecretUses<B: BindingAddress = RelativeBindingName> {
     defaults: BTreeMap<B, Vec<Option<SelectedPath<B>>>>,
     calls: Vec<Call<B>>,
     aliases: BTreeMap<B, B>,
+    // One-selector aliases name handles only when their target owns loop elements.
+    child_aliases: BTreeMap<B, B>,
     // Output selectors occupy a separate namespace from module-local lets.
     module_outputs: BTreeMap<ModuleOutputKey<B>, B>,
     pending_module_arguments: Vec<PendingModuleArgument<B>>,
@@ -648,6 +665,7 @@ impl<B: BindingAddress> Default for SecretUses<B> {
             defaults: BTreeMap::new(),
             calls: Vec::new(),
             aliases: BTreeMap::new(),
+            child_aliases: BTreeMap::new(),
             module_outputs: BTreeMap::new(),
             pending_module_arguments: Vec::new(),
             module_arguments: BTreeMap::new(),
@@ -671,6 +689,7 @@ impl<B: BindingAddress> SecretUses<B> {
         self.defaults.extend(other.defaults);
         self.calls.extend(other.calls);
         self.aliases.extend(other.aliases);
+        self.child_aliases.extend(other.child_aliases);
         self.module_outputs.extend(other.module_outputs);
         self.pending_module_arguments
             .extend(other.pending_module_arguments);
@@ -692,7 +711,7 @@ impl<B: BindingAddress> SecretUses<B> {
                 .leaves
                 .into_iter()
                 .map(|leaf| SecretLeaf {
-                    binding: leaf.binding.map(&mut *map),
+                    owner: leaf.owner.map(|owner| owner.map_bindings(map)),
                     resource: leaf.resource,
                     path: leaf.path,
                     location: leaf.location,
@@ -740,6 +759,11 @@ impl<B: BindingAddress> SecretUses<B> {
                 .collect(),
             aliases: self
                 .aliases
+                .into_iter()
+                .map(|(name, target)| (map(name), map(target)))
+                .collect(),
+            child_aliases: self
+                .child_aliases
                 .into_iter()
                 .map(|(name, target)| (map(name), map(target)))
                 .collect(),
@@ -866,10 +890,19 @@ impl<B: BindingAddress> SecretUses<B> {
         if path.is_empty() {
             return;
         }
-        if leaves
-            .iter()
-            .any(|leaf| leaf.binding.as_ref() == Some(binding) && paths_overlap(path, &leaf.path))
-        {
+        let child_alias = self
+            .child_aliases
+            .get(binding)
+            .map(|target| self.follow_alias(target));
+        if leaves.iter().any(|leaf| {
+            let path = match &leaf.owner {
+                Some(ResourceOwner::Binding(owner)) if owner == binding => path,
+                Some(ResourceOwner::LoopElement(owner)) if Some(owner) == child_alias => path,
+                Some(ResourceOwner::LoopElement(owner)) if owner == binding => &path[1..],
+                _ => return false,
+            };
+            !path.is_empty() && paths_overlap(path, &leaf.path)
+        }) {
             findings.push(SecretUseFinding {
                 location: location.clone(),
                 kind: SecretUseKind::Reference,
@@ -928,7 +961,7 @@ struct Context {
     position: bool,
     position_kind: SecretPositionKind,
     spine: Option<SecretLeaf<RelativeBindingName>>,
-    binding: Option<RelativeBindingName>,
+    owner: Option<ResourceOwner<RelativeBindingName>>,
     function: Option<RelativeBindingName>,
     selected_operand: bool,
     secret_payload: bool,
@@ -962,7 +995,7 @@ impl SecretUses {
             let facts = collector.walk(
                 root,
                 Context {
-                    binding: binding.clone(),
+                    owner: binding.clone().map(ResourceOwner::Binding),
                     ..Default::default()
                 },
             );
@@ -973,9 +1006,16 @@ impl SecretUses {
                     path,
                 }),
             ) = (binding, facts.selected)
-                && path.is_empty()
             {
-                collector.out.aliases.insert(binding, target);
+                match path.len() {
+                    0 => {
+                        collector.out.aliases.insert(binding, target);
+                    }
+                    1 => {
+                        collector.out.child_aliases.insert(binding, target);
+                    }
+                    _ => {}
+                }
             }
         }
         collector.out
@@ -1090,13 +1130,18 @@ impl Collector {
                     ExprKind::Access(_) | ExprKind::DynamicAccess if index == 0 => {
                         next.selected_operand = true
                     }
+                    ExprKind::For { .. } if index == 1 => {
+                        if let Some(ResourceOwner::Binding(binding)) = &context.owner {
+                            next.owner = Some(ResourceOwner::LoopElement(binding.clone()));
+                        }
+                    }
                     ExprKind::Resource {
                         provider,
                         resource_type,
                         read,
                     } if child.authored_attribute_value().is_some() => {
                         next.spine = Some(SecretLeaf {
-                            binding: context.binding.clone(),
+                            owner: context.owner.clone(),
                             resource: node.location().clone(),
                             path: AuthoredSecretPath {
                                 provider: provider.clone(),
@@ -1141,12 +1186,10 @@ impl Collector {
                             next.position = true;
                         }
                     }
-                    // Lowered block syntax contains a sequence of locals and a
-                    // final literal record. Only that record continues the spine.
-                    ExprKind::Sequence
-                        if context.spine.is_some() && index + 1 == children.len() =>
-                    {
-                        next.spine = context.spine.clone()
+                    // Only the final child continues the resource path and binding.
+                    ExprKind::Sequence if index + 1 == children.len() => {
+                        next.spine = context.spine.clone();
+                        next.owner = context.owner.clone();
                     }
                     _ => {}
                 }
