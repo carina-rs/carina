@@ -2318,9 +2318,21 @@ mod tests {
             "Config",
             vec![
                 StructField::optional("list", AttributeType::list(AttributeType::string())).build(),
+                StructField::optional(
+                    "nested",
+                    AttributeType::struct_(
+                        "Nested",
+                        vec![StructField::optional("value", AttributeType::string()).build()],
+                    ),
+                )
+                .build(),
             ],
         );
         let empty: Value = Value::Concrete(ConcreteValue::Map(IndexMap::new()));
+        let nested_empty = Value::Concrete(ConcreteValue::Map(IndexMap::from([(
+            "nested".into(),
+            empty.clone(),
+        )])));
         let with_list = |items| {
             Value::Concrete(ConcreteValue::Map(IndexMap::from([(
                 "list".into(),
@@ -2337,6 +2349,20 @@ mod tests {
                 with_fields.clone(),
                 empty.clone(),
                 empty.clone(),
+                true,
+            ),
+            (
+                "nested_empty_provider_empty_configured",
+                with_fields.clone(),
+                nested_empty.clone(),
+                empty.clone(),
+                true,
+            ),
+            (
+                "empty_provider_nested_empty_configured",
+                with_fields.clone(),
+                empty.clone(),
+                nested_empty,
                 true,
             ),
             (
