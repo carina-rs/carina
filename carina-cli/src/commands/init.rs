@@ -27,6 +27,8 @@ pub enum InitError {
     #[error(transparent)]
     ProviderResolution(#[from] carina_provider_resolver::ResolveAllError),
     #[error(transparent)]
+    LockFile(#[from] carina_provider_resolver::LockFileError),
+    #[error(transparent)]
     CleanupRefused(#[from] carina_core::shutdown::CleanupRefused),
     #[error("{0}")]
     Other(String),
@@ -158,6 +160,9 @@ async fn run_init_with_provider_resolver(
             )
             .green(color_mode)
         );
+    } else {
+        // Reject invalid provider locks even when there are no providers to resolve.
+        carina_provider_resolver::LockFile::load(base_dir)?;
     }
 
     let backend_config = loaded.backend();
