@@ -23,7 +23,7 @@ impl ReplacedResourceAttributes {
     fn from_authored(
         source: &CascadeSource,
         desired: &ResolvedResource,
-        reads: &BTreeMap<String, UndecidedAttribute>,
+        reads: &BTreeMap<String, ReadAttribute>,
     ) -> Self {
         Self(
             source
@@ -52,15 +52,37 @@ pub(super) struct ReplacementRead {
     direct: bool,
 }
 
-struct UndecidedAttribute {
+/// Whether this apply decides a value, follows replacements, or keeps old inputs.
+#[derive(Clone)]
+enum Reach {
+    /// No replacement uncertainty remains.
+    Decided,
+    /// These replacements decide the value at apply; the set is non-empty.
+    Undecided(BTreeSet<ResolvedResourceId>),
+    /// At least one input stays old, so the entire value must wait.
+    HeldBack,
+}
+
+impl Reach {
+    fn merge(&mut self, other: Self) {
+        match (self, other) {
+            (Self::HeldBack, _) | (_, Self::Decided) => {}
+            (reach, Self::HeldBack) => *reach = Self::HeldBack,
+            (reach @ Self::Decided, undecided @ Self::Undecided(_)) => *reach = undecided,
+            (Self::Undecided(current), Self::Undecided(other)) => current.extend(other),
+        }
+    }
+}
+
+struct ReadAttribute {
     authored: Value,
-    replacements: BTreeSet<ResolvedResourceId>,
     direct: bool,
 }
 
 #[derive(Default)]
 struct ResourceReads {
-    attributes: BTreeMap<String, UndecidedAttribute>,
+    attributes: BTreeMap<String, ReadAttribute>,
+    reach: BTreeMap<String, Reach>,
     dependencies: BTreeMap<ResolvedResourceId, ReplacementRead>,
     new_attributes: BTreeSet<String>,
 }
@@ -79,6 +101,7 @@ impl ReplacementRead {
 /// through this view before the plan leaves replacement lowering. Bindings keep
 /// transitive undecided reads authored and are built after their producers.
 /// Composition outputs contribute provenance without entering these bindings.
+/// Held-back inputs stop propagation for their entire containing attribute.
 pub(super) struct ReplacementReadView<'a> {
     sources: HashMap<ResourceId, &'a CascadeSource>,
     managed: HashMap<ResourceId, &'a ResolvedResource>,
@@ -86,6 +109,7 @@ pub(super) struct ReplacementReadView<'a> {
     compositions: HashMap<AbsoluteBindingAddress, &'a LiveComposition>,
     waits: HashMap<AbsoluteBindingAddress, &'a ResolvedWaitBinding>,
     replacing: HashSet<ResolvedResourceId>,
+    present: HashSet<ResourceId>,
     reads: HashMap<ResourceId, ResourceReads>,
     bindings: ResolvedBindings,
 }
@@ -124,6 +148,15 @@ impl<'a> ReplacementReadView<'a> {
                 .map(|wait| (wait.binding.clone(), wait))
                 .collect(),
             replacing,
+            present: managed
+                .iter()
+                .filter(|resource| {
+                    current
+                        .get(&resource.id)
+                        .is_some_and(|current| matches!(current.current(), Current::Present(_)))
+                })
+                .map(|resource| resource.id.clone())
+                .collect(),
             reads: HashMap::new(),
             bindings: ResolvedBindings::default(),
         };
@@ -148,7 +181,28 @@ impl<'a> ReplacementReadView<'a> {
         for index in order {
             let resource = &managed[index];
             let source = view.sources.get(&resource.id).copied();
-            let mut reads = ResourceReads::default();
+            let authored = source.map_or(resource, |source| &source.resource);
+            let reach = authored
+                .attributes
+                .iter()
+                // A carried generated name is not a configured input.
+                .filter(|(attribute, _)| !authored.prefixes.contains_key(*attribute))
+                .chain(
+                    source
+                        .into_iter()
+                        .flat_map(|source| &source.authored_prefixes),
+                )
+                .map(|(attribute, value)| (attribute.clone(), view.reach(value, false)))
+                .collect();
+            view.reads.insert(
+                resource.id.clone(),
+                ResourceReads {
+                    reach,
+                    ..ResourceReads::default()
+                },
+            );
+            let mut attribute_reads = BTreeMap::new();
+            let mut dependencies = BTreeMap::new();
             if let Some(source) = source {
                 for dependency in source.resource.value_dependencies().iter() {
                     let Some(read) = view.replacement_read(source, dependency) else {
@@ -162,22 +216,23 @@ impl<'a> ReplacementReadView<'a> {
                         else {
                             continue;
                         };
-                        let attribute_read = reads
-                            .attributes
+                        let attribute_read = attribute_reads
                             .entry(attribute.clone())
-                            .or_insert_with(|| UndecidedAttribute {
+                            .or_insert_with(|| ReadAttribute {
                                 authored: authored.clone(),
-                                replacements: BTreeSet::new(),
                                 direct: false,
                             });
-                        attribute_read
-                            .replacements
-                            .extend(read.replacements.iter().cloned());
                         attribute_read.direct |= read.direct;
                     }
-                    reads.dependencies.insert(dependency.clone(), read);
+                    dependencies.insert(dependency.clone(), read);
                 }
             }
+            let reads = view
+                .reads
+                .get_mut(&resource.id)
+                .expect("resource reach is recorded before its reads");
+            reads.attributes = attribute_reads;
+            reads.dependencies = dependencies;
             let (attributes, completeness) = if view.replacing.contains(&resource.resolved_id()) {
                 let source = source.expect("replacement planning retains its authored source");
                 (
@@ -210,7 +265,6 @@ impl<'a> ReplacementReadView<'a> {
                 (attributes, completeness)
             };
             reads.new_attributes = attributes.keys().cloned().collect();
-            view.reads.insert(resource.id.clone(), reads);
             if let Some(binding) = &resource.binding {
                 view.bindings.set_historical_with_completeness(
                     binding.as_str(),
@@ -223,14 +277,19 @@ impl<'a> ReplacementReadView<'a> {
         view
     }
 
+    fn preserves_ignored_values(&self, resource: &ResolvedResource) -> bool {
+        self.present.contains(&resource.id) && !self.replacing.contains(&resource.resolved_id())
+    }
+
     /// The recorded judgement is shared by binding construction and consumers.
     pub(super) fn replacement_read(
         &self,
         source: &CascadeSource,
         dependency: &ResolvedResourceId,
     ) -> Option<ReplacementRead> {
-        if let Some(reads) = self.reads.get(&source.resource.id) {
-            return reads.dependencies.get(dependency).cloned();
+        let reads = self.reads.get(&source.resource.id)?;
+        if let Some(read) = reads.dependencies.get(dependency) {
+            return Some(read.clone());
         }
         let direct = self.replacing.contains(dependency);
         let mut attributes = BTreeSet::new();
@@ -245,6 +304,17 @@ impl<'a> ReplacementReadView<'a> {
             replacements.insert(dependency.clone());
         } else if !source.resource.is_through_wait_only(dependency) {
             for (attribute, _) in source.resource.referencing_attributes(dependency) {
+                if self.preserves_ignored_values(&source.resource)
+                    && source
+                        .resource
+                        .ignore_changes()
+                        .ignores_whole_attribute(attribute)
+                {
+                    continue;
+                }
+                if !matches!(reads.reach.get(attribute), Some(Reach::Undecided(_))) {
+                    continue;
+                }
                 let Some(authored) = source
                     .resource
                     .get_attr(attribute)
@@ -252,8 +322,7 @@ impl<'a> ReplacementReadView<'a> {
                 else {
                     continue;
                 };
-                let behind = self.replacements_behind(authored, true);
-                if !behind.is_empty() {
+                if let Reach::Undecided(behind) = self.reach(authored, true) {
                     attributes.insert(attribute.to_owned());
                     replacements.extend(behind);
                 }
@@ -269,15 +338,11 @@ impl<'a> ReplacementReadView<'a> {
         })
     }
 
-    fn replacements_behind(
-        &self,
-        value: &Value,
-        indirect_only: bool,
-    ) -> BTreeSet<ResolvedResourceId> {
-        let mut replacements = BTreeSet::new();
+    fn reach(&self, value: &Value, indirect_only: bool) -> Reach {
+        let mut reach = Reach::Decided;
         value.visit_resource_refs_for_diagnostics(&mut |reference, _| {
             let _: Result<(), std::convert::Infallible> = reference.check(|path| {
-                replacements.extend(self.reference_replacements(
+                reach.merge(self.reference_reach(
                     path.binding_address(),
                     Some(path.attribute()),
                     path.segments(),
@@ -288,81 +353,104 @@ impl<'a> ReplacementReadView<'a> {
         });
         value.visit_binding_refs_for_diagnostics(&mut |reference| {
             let _: Result<(), std::convert::Infallible> = reference.check(|binding| {
-                replacements.extend(self.reference_replacements(binding, None, &[], indirect_only));
+                reach.merge(self.reference_reach(binding, None, &[], indirect_only));
                 Ok(())
             });
         });
-        replacements
+        reach
     }
 
-    fn reference_replacements(
+    fn reference_reach(
         &self,
         binding: &AbsoluteBindingAddress,
         attribute: Option<&str>,
         segments: &[PathSegment],
         indirect_only: bool,
-    ) -> BTreeSet<ResolvedResourceId> {
+    ) -> Reach {
         if let Some(resource) = self.by_binding.get(binding) {
             return if indirect_only && self.replacing.contains(&resource.resolved_id()) {
-                BTreeSet::new()
+                Reach::Decided
             } else {
-                self.managed_replacements(resource, attribute, segments)
+                self.managed_reach(resource, attribute, segments)
             };
         }
         if let Some(composition) = self.compositions.get(binding) {
-            return composition
+            let mut reach = Reach::Decided;
+            for value in composition
                 .signature
                 .attributes
                 .iter()
                 .filter(|(name, _)| attribute.is_none_or(|attribute| name.as_str() == attribute))
                 .filter_map(|(_, output)| output.value())
-                .flat_map(|value| {
-                    let selected = Self::select_authored(&value, segments).unwrap_or(value);
-                    self.replacements_behind(&selected, false)
-                })
-                .collect();
+            {
+                let selected = Self::select_authored(&value, segments).unwrap_or(value);
+                reach.merge(self.reach(&selected, false));
+            }
+            return reach;
         }
         if let Some(wait) = self.waits.get(binding)
-            && self.replacing.contains(wait.target_id.id())
             && let Some(resource) = self.managed.get(wait.target_id.id().as_inner())
         {
-            return self.managed_replacements(resource, attribute, segments);
+            let reach = self.managed_reach(resource, attribute, segments);
+            return if self.replacing.contains(wait.target_id.id()) {
+                reach
+            } else {
+                match reach {
+                    Reach::Decided => Reach::Decided,
+                    Reach::Undecided(_) | Reach::HeldBack => Reach::HeldBack,
+                }
+            };
         }
-        BTreeSet::new()
+        Reach::Decided
     }
 
-    fn managed_replacements(
+    fn managed_reach(
         &self,
         resource: &ResolvedResource,
         attribute: Option<&str>,
         segments: &[PathSegment],
-    ) -> BTreeSet<ResolvedResourceId> {
+    ) -> Reach {
         let reads = self.reads.get(&resource.id);
         let replacing = self.replacing.contains(&resource.resolved_id());
         let Some(attribute) = attribute else {
-            let mut replacements = reads
-                .into_iter()
-                .flat_map(|reads| reads.attributes.values())
-                .flat_map(|read| read.replacements.iter().cloned())
-                .collect::<BTreeSet<_>>();
-            if replacing {
-                replacements.insert(resource.resolved_id());
-            }
-            return replacements;
-        };
-        if let Some(read) = reads.and_then(|reads| reads.attributes.get(attribute)) {
-            return if segments.is_empty() {
-                read.replacements.clone()
+            let mut reach = if replacing {
+                Reach::Undecided(BTreeSet::from([resource.resolved_id()]))
             } else {
-                Self::select_authored(&read.authored, segments)
-                    .map(|selected| self.replacements_behind(&selected, false))
-                    .unwrap_or_else(|| read.replacements.clone())
+                Reach::Decided
+            };
+            if let Some(reads) = reads {
+                for attribute in reads.reach.keys().chain(&reads.new_attributes) {
+                    reach.merge(self.managed_reach(resource, Some(attribute), &[]));
+                }
+            }
+            return reach;
+        };
+        let source = self.sources.get(&resource.id).copied();
+        let authored = source.map_or(resource, |source| &source.resource);
+        if self.preserves_ignored_values(authored)
+            && authored
+                .ignore_changes()
+                .for_attribute(attribute)
+                .next()
+                .is_some()
+        {
+            return Reach::HeldBack;
+        }
+        if let Some(reach) = reads.and_then(|reads| reads.reach.get(attribute)) {
+            return match reach {
+                Reach::Undecided(_) if !segments.is_empty() => authored
+                    .get_attr(attribute)
+                    .or_else(|| source.and_then(|source| source.authored_prefixes.get(attribute)))
+                    .and_then(|value| Self::select_authored(value, segments))
+                    .map(|selected| self.reach(&selected, false))
+                    .unwrap_or_else(|| reach.clone()),
+                Reach::Decided | Reach::HeldBack | Reach::Undecided(_) => reach.clone(),
             };
         }
         if replacing && !reads.is_some_and(|reads| reads.new_attributes.contains(attribute)) {
-            return BTreeSet::from([resource.resolved_id()]);
+            return Reach::Undecided(BTreeSet::from([resource.resolved_id()]));
         }
-        BTreeSet::new()
+        Reach::Decided
     }
 
     fn select_authored(value: &Value, segments: &[PathSegment]) -> Option<Value> {

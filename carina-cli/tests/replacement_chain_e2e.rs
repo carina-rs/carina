@@ -715,6 +715,30 @@ let g = mock.test.resource { name = "g" comment = d.tags["z"] }
 Plan: 0 to add, 2 to change, 2 to replace, 0 to destroy."#,
             persisted: Value::Null,
         },
+        Case {
+            name: "decided_through_middle",
+            main: r#"let r = mock.test.resource { name = "alpha" }
+let d = mock.test.resource { name = "d" comment = r.name }
+let e = mock.test.resource { name = d.comment }
+"#,
+            exports: "",
+            module: None,
+            new_reader: false,
+            expected: r#"Execution Plan:
+
+  +/- mock.test.resource r (must be replaced, create before destroy)
+      name: 'alpha' → 'beta' (forces replacement)
+        │
+        └─ ~ mock.test.resource d
+              comment: 'alpha' → 'beta'
+              # (1 unchanged attribute hidden)
+              │
+              └─ -/+ mock.test.resource e (must be replaced)
+                    name: 'alpha' → 'beta' (forces replacement)
+
+Plan: 0 to add, 1 to change, 2 to replace, 0 to destroy."#,
+            persisted: Value::Null,
+        },
     ]
 }
 
@@ -891,5 +915,147 @@ fn old_producer_outlives_a_consumer_replaced_for_its_own_reason() {
         position("create test.resource.e") < position("delete test.resource.r"),
         "{log}"
     );
+    scenario.assert_converged();
+}
+
+#[test]
+fn an_ignored_attribute_is_not_carried_further() {
+    let middle = r#"let d = mock.test.resource { name = "d" comment = r.identifier }"#;
+    let ignored_comment = r#"let d = mock.test.resource { name = "d" comment = r.identifier directives { ignore_changes = [comment] } }"#;
+    let ignored_tag = r#"let d = mock.test.resource { name = "d" tags = { k = r.identifier, z = "z" } directives { ignore_changes = [tags["k"]] } }"#;
+    let cases = [
+        (
+            "name",
+            middle,
+            "let e = mock.test.resource { name = d.comment directives { ignore_changes = [name] } }\n",
+            false,
+        ),
+        (
+            "protected_name",
+            middle,
+            "let e = mock.test.resource { name = d.comment directives { ignore_changes = [name] prevent_destroy = true } }\n",
+            false,
+        ),
+        (
+            "comment",
+            middle,
+            "let e = mock.test.resource { name = \"e\" comment = d.comment directives { ignore_changes = [comment] } }\n",
+            false,
+        ),
+        (
+            "middle_comment_to_name",
+            ignored_comment,
+            "let e = mock.test.resource { name = d.comment }\n",
+            false,
+        ),
+        (
+            "middle_comment_to_comment",
+            ignored_comment,
+            "let e = mock.test.resource { name = \"e\" comment = d.comment }\n",
+            false,
+        ),
+        (
+            "middle_tag_to_comment",
+            ignored_tag,
+            "let e = mock.test.resource { name = \"e\" comment = d.tags[\"k\"] }\n",
+            false,
+        ),
+        (
+            "middle_tag_to_name",
+            ignored_tag,
+            "let e = mock.test.resource { name = d.tags[\"k\"] }\n",
+            false,
+        ),
+        (
+            "middle_tags_to_tags",
+            ignored_tag,
+            "let e = mock.test.resource { name = \"e\" tags = d.tags }\n",
+            false,
+        ),
+        (
+            "comment_with_tags",
+            middle,
+            "let e = mock.test.resource { name = \"e\" comment = d.comment tags = { a = d.comment } directives { ignore_changes = [comment] } }\n",
+            true,
+        ),
+    ];
+    for (name, middle, reader, updates_tags) in cases {
+        let main = format!("let r = mock.test.resource {{ name = \"alpha\" }}\n{middle}\n{reader}");
+        let scenario = Scenario::new(&main, "", None);
+        scenario.write("main.crn", &main.replace("alpha", "beta"));
+        let planned = scenario.command(&["plan", "."], &[]);
+        let text = String::from_utf8(planned.stdout).unwrap();
+        assert_eq!(
+            planned.status.code(),
+            Some(0),
+            "{name}: {text}\n{}",
+            String::from_utf8_lossy(&planned.stderr),
+        );
+        let plan = plan_body(&text);
+        if updates_tags {
+            assert!(plan.contains("~ mock.test.resource e"), "{name}: {plan}");
+            let details = plan
+                .split_once("~ mock.test.resource e")
+                .unwrap()
+                .1
+                .split("\n\n")
+                .next()
+                .unwrap();
+            assert!(
+                details.contains("~ a: 'alpha-id' → r.identifier"),
+                "{name}: {plan}"
+            );
+            assert!(!details.contains("comment:"), "{name}: {plan}");
+        } else {
+            assert!(!plan.contains("mock.test.resource e"), "{name}: {plan}");
+        }
+        scenario.write("operations.log", "");
+        let applied = scenario.command(&["apply", ".", "--auto-approve", "--lock=false"], &[]);
+        assert_eq!(
+            applied.status.code(),
+            Some(0),
+            "{name}: {}\n{}",
+            String::from_utf8_lossy(&applied.stdout),
+            String::from_utf8_lossy(&applied.stderr),
+        );
+        let log = fs::read_to_string(scenario.project.join("operations.log")).unwrap();
+        let mutations = log
+            .lines()
+            .filter(|line| {
+                line.starts_with("create ")
+                    || line.starts_with("update ")
+                    || line.starts_with("delete ")
+            })
+            .filter(|line| line.ends_with(" test.resource.e"))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            mutations,
+            if updates_tags {
+                vec!["update test.resource.e"]
+            } else {
+                vec![]
+            },
+            "{name}: {log}",
+        );
+        if updates_tags {
+            let settled: Value =
+                serde_json::from_str(&scenario.ok(&["plan", ".", "--json"])).unwrap();
+            assert_eq!(settled["plan"]["effects"], json!([]), "{name}: {settled:#}");
+        }
+    }
+}
+
+#[test]
+fn two_producers_create_only_converges_in_one_apply() {
+    let main = r#"let r = mock.test.resource { name = "alpha" }
+let r2 = mock.test.resource { name = "alpha-2" }
+let d = mock.test.resource { name = "d" comment = "${r.identifier}/${r2.identifier}" }
+let e = mock.test.resource { name = d.comment }
+"#;
+    let scenario = Scenario::new(main, "", None);
+    scenario.write("main.crn", &main.replace("alpha", "beta"));
+    let plan = scenario.ok(&["plan", "."]);
+    assert!(plan.contains("-/+ mock.test.resource e"), "{plan}");
+    scenario.ok(&["apply", ".", "--auto-approve", "--lock=false"]);
     scenario.assert_converged();
 }
