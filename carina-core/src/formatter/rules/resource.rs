@@ -75,7 +75,6 @@ impl Formatter {
         self.write_indent();
         self.write("let ");
 
-        let mut found_name = false;
         let mut found_equals = false;
 
         for child in &node.children {
@@ -89,14 +88,8 @@ impl Formatter {
                         found_equals = true;
                         continue;
                     }
-                    if !found_name && self.is_identifier(&token.text) {
-                        self.write_token(&token.text);
-                        found_name = true;
-                        continue;
-                    }
-                    if found_equals {
-                        self.write_token(&token.text);
-                    }
+                    // The grammar already validated the binding name.
+                    self.write_token(&token.text);
                 }
                 CstChild::Node(n) => {
                     if found_equals {
