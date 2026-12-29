@@ -15,7 +15,8 @@ use carina_core::resource::{
 };
 use carina_core::schema::{SchemaRegistry, ValidatedResourceSchema};
 use carina_core::state_block_destination::{
-    DeferredDestinationTemplate, InstanceCompanionMoves, SuggestedMove, suggest_live_moves,
+    ConcreteReplacementRows, DeferredDestinationTemplate, RecordedInstanceMoves, SuggestedMove,
+    suggest_live_moves,
 };
 
 pub enum HintAddressSource<'a, R = ResolvedResource, S = ModuleSource> {
@@ -50,7 +51,7 @@ pub enum MovedBlockHint {
     Suggest(MatchedPair),
     /// A connected group for which Carina cannot choose pairs safely.
     Ambiguous(AmbiguousGroup),
-    Companions(InstanceCompanionMoves, String),
+    Companions(RecordedInstanceMoves, String),
     Replan {
         from: ResolvedResourceId,
         created: ResolvedResourceId,
@@ -208,8 +209,12 @@ impl fmt::Display for MovedBlockHint {
                     "Add a moved block for each pair that is the same resource to keep those resources."
                 )
             }
-            Self::Companions(group, command) => {
-                if !group.moves().is_empty() {
+            Self::Companions(instance, command) => {
+                for (group_index, group) in instance.companions().iter().enumerate() {
+                    if group_index > 0 {
+                        writeln!(f)?;
+                        writeln!(f)?;
+                    }
                     writeln!(
                         f,
                         "Warning: the module call recorded in state as '{}' now has the address '{}' because its arguments changed. If you add a moved block suggested above for this module call, Carina no longer matches the call's other resources to state automatically. Add these blocks too, or those resources are destroyed and created again:",
@@ -224,17 +229,17 @@ impl fmt::Display for MovedBlockHint {
                         render_moved_block(f, movement)?;
                     }
                 }
-                if !group.omitted_replaced().is_empty() {
-                    if !group.moves().is_empty() {
+                if !instance.omitted_replaced().is_empty() {
+                    if !instance.companions().is_empty() {
                         writeln!(f)?;
                         writeln!(f)?;
                     }
                     writeln!(
                         f,
                         "Warning: this plan already replaces other resources of the module call recorded in state as '{}', so no moved block is printed for them:",
-                        group.recorded_instance()
+                        instance.recorded_instance()
                     )?;
-                    for id in group.omitted_replaced() {
+                    for id in instance.omitted_replaced() {
                         writeln!(f, "  - {}", render_address(id))?;
                     }
                     write!(
@@ -309,16 +314,13 @@ fn match_moved_pairs<S>(
         replacement_deletes.insert(replacement.delete_idx);
     }
 
-    let mut replaced_rows = HashSet::new();
+    let replaced_rows = ConcreteReplacementRows::from_plan(plan);
     let destroyed = plan
         .effects()
         .iter()
         .enumerate()
         .filter_map(|(index, effect)| match effect {
-            Effect::Delete { id, .. } if replacement_deletes.contains(&index) => {
-                replaced_rows.insert(id.clone());
-                None
-            }
+            Effect::Delete { .. } if replacement_deletes.contains(&index) => None,
             Effect::Delete {
                 id,
                 generation: EffectGeneration::Current,
@@ -498,7 +500,10 @@ pub fn detect_moved_block_hints<S, P: ValueKind, D>(
                 matches,
                 moves
                     .into_iter()
-                    .map(PairDestination::Block)
+                    .map(|movement| match movement {
+                        Some(movement) => PairDestination::Block(movement),
+                        None => PairDestination::Omitted,
+                    })
                     .collect::<Vec<_>>(),
                 companions,
             )
@@ -522,23 +527,24 @@ pub fn detect_moved_block_hints<S, P: ValueKind, D>(
     let mut hints = matches
         .components
         .into_iter()
-        .map(|component| match component {
+        .filter_map(|component| match component {
             MatchComponent::Pair { from, created } => {
                 match destinations
                     .next()
                     .expect("one resolved destination per pair")
                 {
                     PairDestination::Block(movement) => {
-                        MovedBlockHint::Suggest(MatchedPair::new(movement, created))
+                        Some(MovedBlockHint::Suggest(MatchedPair::new(movement, created)))
                     }
-                    PairDestination::Replan(command) => MovedBlockHint::Replan {
+                    PairDestination::Replan(command) => Some(MovedBlockHint::Replan {
                         from,
                         created,
                         command,
-                    },
+                    }),
+                    PairDestination::Omitted => None,
                 }
             }
-            MatchComponent::Ambiguous(group) => MovedBlockHint::Ambiguous(group),
+            MatchComponent::Ambiguous(group) => Some(MovedBlockHint::Ambiguous(group)),
         })
         .collect::<Vec<_>>();
     hints.extend(
@@ -552,7 +558,7 @@ pub fn detect_moved_block_hints<S, P: ValueKind, D>(
 struct MoveMatches {
     components: Vec<MatchComponent>,
     pairs: Vec<(ResolvedResourceId, ResolvedResourceId)>,
-    replaced_rows: HashSet<ResolvedResourceId>,
+    replaced_rows: ConcreteReplacementRows,
 }
 
 enum MatchComponent {
@@ -566,6 +572,7 @@ enum MatchComponent {
 enum PairDestination {
     Block(SuggestedMove),
     Replan(String),
+    Omitted,
 }
 
 fn live_deferred_for<'a>(
@@ -909,6 +916,7 @@ mod tests {
         };
         let residual = [template("residual", resource("residual"))];
         let mut plan = Plan::new();
+        assert_eq!(super::live_deferred_for(&plan, &residual).len(), 1);
         plan.add(Effect::DeferredCreate(DeferredCreatePayload::new(
             Box::new(template(
                 "created",
@@ -916,6 +924,7 @@ mod tests {
             )),
             DeferredDependencyTemplate::empty_for_test(),
         )));
+        assert_eq!(super::live_deferred_for(&plan, &residual).len(), 2);
         plan.add(Effect::DeferredReplace(Box::new(
             DeferredReplacePayload::new(
                 NonEmptyDeletes::try_new(vec![DeferredReplaceDelete {
@@ -937,14 +946,7 @@ mod tests {
                 DeferredDependencyTemplate::empty_for_test(),
             ),
         )));
-        let templates = super::live_deferred_for(&plan, &residual);
-        assert_eq!(
-            templates
-                .iter()
-                .map(|template| template.target().bound_binding_address().unwrap().as_str())
-                .collect::<Vec<_>>(),
-            ["residual", "created", "replaced"],
-        );
+        assert_eq!(super::live_deferred_for(&plan, &residual).len(), 3);
     }
 
     #[test]

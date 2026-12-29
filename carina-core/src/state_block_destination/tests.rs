@@ -962,6 +962,189 @@ fn rematched_resource(current: &str, recorded: &str, local: &str, nested: bool) 
     resource
 }
 
+fn concrete_replacements(
+    rows: impl IntoIterator<Item = ResolvedResourceId>,
+) -> ConcreteReplacementRows {
+    let mut plan = crate::plan::Plan::new();
+    for id in rows {
+        let create_idx = plan.effects().len();
+        plan.add(Effect::Create(crate::resource::ResolvedResource::from_id(
+            id.clone(),
+        )));
+        let delete_idx = plan.effects().len();
+        plan.add(Effect::Delete {
+            id,
+            identifier: crate::effect::fixture_applied_identifier("old"),
+            generation: crate::effect::EffectGeneration::Current,
+            directives: Default::default(),
+            binding: None,
+            dependencies: Default::default(),
+            explicit_dependencies: Default::default(),
+            blocked_by_updates: Default::default(),
+        });
+        plan.replace_display_mut()
+            .push(crate::plan::ReplaceDisplayMetadata {
+                create_idx,
+                delete_idx,
+                create_before_destroy: false,
+                changed_create_only: crate::effect::ChangedCreateOnly::new(vec!["name".into()])
+                    .unwrap(),
+                cascade_ref_hints: Vec::new(),
+                previous_attributes: Default::default(),
+            });
+    }
+    ConcreteReplacementRows::from_plan(&plan)
+}
+
+#[test]
+fn destinations_follow_each_matching_declaration_in_a_shared_recorded_instance() {
+    let current2 = "m_3333333333333333";
+    for reversed in [false, true] {
+        let mut resources = Vec::new();
+        let mut originals = Vec::new();
+        let mut pairs = Vec::new();
+        let mut rows = Vec::new();
+        let mut expected = Vec::new();
+        for (current, suffix) in [(CURRENT_MODULE, "a"), (current2, "b")] {
+            let id = |prefix, local: &str| {
+                suggestion_id(&format!("{prefix}.{local}_{suffix}"), "second")
+            };
+            pairs.push((id(PREVIOUS_MODULE, "first"), id(PREVIOUS_MODULE, "second")));
+            rows.push(id(PREVIOUS_MODULE, "stay"));
+            for local in ["second", "stay"] {
+                let local = format!("{local}_{suffix}");
+                resources.push(rematched_resource(current, PREVIOUS_MODULE, &local, false));
+                originals.push(module_resource(current, &local, false, false));
+            }
+            expected.push(format!("{current}.second_{suffix}"));
+        }
+        if reversed {
+            resources.reverse();
+        }
+        let suggestions =
+            suggest_live_moves(&pairs, &resources, &[], rows, &concrete_replacements([]));
+        assert_eq!(
+            suggestions
+                .pairs
+                .iter()
+                .map(|movement| movement.as_ref().unwrap().to().address().name_str())
+                .collect::<Vec<_>>(),
+            expected,
+            "reversed={reversed}"
+        );
+        let [instance] = suggestions.instances.as_slice() else {
+            panic!("one recorded instance")
+        };
+        assert!(instance.omitted_replaced.is_empty());
+        assert_eq!(
+            instance
+                .companions
+                .iter()
+                .map(|group| group.current_instance())
+                .collect::<Vec<_>>(),
+            [CURRENT_MODULE, current2]
+        );
+        for (group, suffix) in instance.companions.iter().zip(["a", "b"]) {
+            let [movement] = group.moves() else {
+                panic!("one companion per configured call")
+            };
+            assert_eq!(
+                movement.to().address().name_str(),
+                format!("{}.stay_{suffix}", group.current_instance())
+            );
+        }
+        for movement in suggestions
+            .pairs
+            .iter()
+            .flatten()
+            .chain(instance.companions.iter().flat_map(|group| group.moves()))
+        {
+            assert!(
+                classify_destination(
+                    movement.to().address(),
+                    &originals,
+                    &[] as &[DeferredForExpression]
+                )
+                .admissible_id()
+                .is_some(),
+                "reversed={reversed}: {movement:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn deferred_destinations_require_matching_templates_to_agree() {
+    for (current2, ambiguous) in [(CURRENT_MODULE, false), ("m_3333333333333333", true)] {
+        for reversed in [false, true] {
+            let resources = [rematched_resource(
+                CURRENT_MODULE,
+                PREVIOUS_MODULE,
+                "second",
+                false,
+            )];
+            let mut templates: [DeferredForExpression<ModuleSource, NoPlaceholder, NoPlaceholder>;
+                2] = [CURRENT_MODULE, current2].map(|current| {
+                DeferredForExpression::new(
+                    Some("mod/main.crn".into()),
+                    1,
+                    "for x in producer.items".into(),
+                    DeferredForTarget::bound(absolute_binding_address_for_test(format!(
+                        "{PREVIOUS_MODULE}.rs"
+                    )))
+                    .unwrap(),
+                    Value::Concrete(ConcreteValue::List(Vec::new())),
+                    ForBinding::Indexed("_".into(), "x".into()),
+                    rematched_resource(current, PREVIOUS_MODULE, "rs", false),
+                )
+            });
+            if reversed {
+                templates.reverse();
+            }
+            let views = templates
+                .iter()
+                .map(DeferredDestinationTemplate::from)
+                .collect::<Vec<_>>();
+            let id = |local| suggestion_id(&format!("{PREVIOUS_MODULE}.{local}"), "second");
+            let suggestions = suggest_live_moves(
+                &[(id("first"), id("second")), (id("old_loop"), id("rs[2]"))],
+                &resources,
+                &views,
+                [id("rs[1]"), id("rs[0]")],
+                &concrete_replacements([]),
+            );
+            let [instance] = suggestions.instances.as_slice() else {
+                panic!("one recorded instance")
+            };
+            assert_eq!(
+                suggestions.pairs[1].is_none(),
+                ambiguous,
+                "reversed={reversed}"
+            );
+            if ambiguous {
+                assert!(instance.companions.is_empty(), "reversed={reversed}");
+                assert_eq!(instance.omitted_replaced, [id("rs[0]"), id("rs[1]")]);
+            } else {
+                assert!(instance.omitted_replaced.is_empty());
+                let [group] = instance.companions.as_slice() else {
+                    panic!("one configured instance")
+                };
+                assert_eq!(
+                    group
+                        .moves()
+                        .iter()
+                        .map(|movement| movement.to().address().name_str())
+                        .collect::<Vec<_>>(),
+                    [
+                        format!("{CURRENT_MODULE}.rs[0]"),
+                        format!("{CURRENT_MODULE}.rs[1]")
+                    ]
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn suggested_moves_share_destination_classification_and_preserve_pair_order() {
     let old2 = "m_3333333333333333";
@@ -1065,20 +1248,27 @@ fn suggested_moves_share_destination_classification_and_preserve_pair_order() {
             .iter()
             .map(DeferredDestinationTemplate::from)
             .collect::<Vec<_>>();
-        let suggestions =
-            suggest_live_moves(&pairs, &resources, &template_views, rows, &HashSet::new());
+        let suggestions = suggest_live_moves(
+            &pairs,
+            &resources,
+            &template_views,
+            rows,
+            &concrete_replacements([]),
+        );
         assert_eq!(
             suggestions
-                .pairs()
+                .pairs
                 .iter()
+                .flatten()
                 .map(|suggestion| suggestion.to().address().name_str())
                 .collect::<Vec<_>>(),
             expected_pairs,
             "{label}"
         );
         let mut actual_companions = suggestions
-            .companions()
+            .instances
             .iter()
+            .flat_map(|instance| &instance.companions)
             .flat_map(|group| group.moves())
             .map(|suggestion| {
                 (
@@ -1091,7 +1281,7 @@ fn suggested_moves_share_destination_classification_and_preserve_pair_order() {
         actual_companions.sort();
         assert_eq!(actual_companions, expected_companions, "{label}");
         assert_eq!(
-            suggestions.companions().len(),
+            suggestions.instances.len(),
             if claimed { instances.len() } else { 0 }
         );
         let sorted = suggest_live_moves(
@@ -1108,7 +1298,7 @@ fn suggested_moves_share_destination_classification_and_preserve_pair_order() {
                 }
                 rows
             },
-            &HashSet::new(),
+            &concrete_replacements([]),
         );
         assert_eq!(suggestions, sorted, "{label}: deterministic row ordering");
         let only_pairs = suggest_live_moves(
@@ -1116,15 +1306,16 @@ fn suggested_moves_share_destination_classification_and_preserve_pair_order() {
             &resources,
             &template_views,
             pairs.iter().map(|(from, _)| from.clone()),
-            &HashSet::new(),
+            &concrete_replacements([]),
         );
-        assert!(only_pairs.companions().is_empty(), "{label}");
-        assert_eq!(only_pairs.pairs(), suggestions.pairs());
+        assert!(only_pairs.instances.is_empty(), "{label}");
+        assert_eq!(only_pairs.pairs, suggestions.pairs);
         if claimed {
-            for suggestion in suggestions.pairs().iter().chain(
+            for suggestion in suggestions.pairs.iter().flatten().chain(
                 suggestions
-                    .companions()
+                    .instances
                     .iter()
+                    .flat_map(|instance| &instance.companions)
                     .flat_map(|group| group.moves()),
             ) {
                 let declaration = classify_destination(
@@ -1153,7 +1344,7 @@ fn replaced_declared_rows_are_reported_without_companion_moves() {
             .map(|local| rematched_resource(CURRENT_MODULE, PREVIOUS_MODULE, local, false));
         let pairs = [(row("first"), row("second"))];
         let wrong_route = suggestion_id(&format!("{PREVIOUS_MODULE}.stay"), "wrong");
-        let replaced = HashSet::from([
+        let replaced = concrete_replacements([
             row("stay2"),
             row("stay"),
             row("removed"),
@@ -1165,14 +1356,15 @@ fn replaced_declared_rows_are_reported_without_companion_moves() {
             rows.push(row("keep"));
         }
         let suggestions = suggest_live_moves(&pairs, &resources, &[], rows.clone(), &replaced);
-        let [group] = suggestions.companions() else {
+        let [group] = suggestions.instances.as_slice() else {
             panic!("expected one instance group")
         };
         assert_eq!(group.omitted_replaced(), &[row("stay"), row("stay2")]);
         assert_eq!(
             group
-                .moves()
+                .companions
                 .iter()
+                .flat_map(|group| group.moves())
                 .map(|movement| movement.from().clone())
                 .collect::<Vec<_>>(),
             if keep { vec![row("keep")] } else { vec![] }
