@@ -1618,8 +1618,8 @@ require   port >= 1 && port <= 65535  , "port must be valid" }
 
         let line_comments = "let slash=6/ // divide\n2\nlet hash=8% # remainder\n3\n";
         let formatted = format(line_comments, &config).unwrap();
-        assert!(formatted.contains("6 / // divide\n"), "{formatted}");
-        assert!(formatted.contains("8 % # remainder\n"), "{formatted}");
+        assert!(formatted.contains("6 /  // divide\n"), "{formatted}");
+        assert!(formatted.contains("8 %  # remainder\n"), "{formatted}");
         assert_eq!(format(&formatted, &config).unwrap(), formatted);
     }
 
@@ -1632,11 +1632,11 @@ exports {
     * 2
 }
 "#;
-        let expected = r#"let c = (a // why
+        let expected = r#"let c = (a  // why
   + 1)
 
 exports {
-  x: Int = a // lead
+  x: Int = a  // lead
     * 2
 }
 "#;
@@ -2350,9 +2350,9 @@ require limit/2%3==1,"invalid" }
                 };
                 let expected_entry = match (position, comment.starts_with("/*")) {
                     (0, true) => format!("a {comment} = 'x'"),
-                    (0, false) => format!("a {comment}\n    = 'x'"),
+                    (0, false) => format!("a  {comment}\n    = 'x'"),
                     (1, true) => format!("a = {comment} 'x'"),
-                    (1, false) => format!("a = {comment}\n    'x'"),
+                    (1, false) => format!("a =  {comment}\n    'x'"),
                     _ => format!("a = 'x'  {comment}"),
                 };
                 assert_comment_format(
@@ -2372,19 +2372,19 @@ require limit/2%3==1,"invalid" }
             ),
             (
                 "id # key\n= # value\n'PolicyId' # id",
-                "id # key\n    = # value\n    'PolicyId'  # id",
+                "id            # key\n    =           # value\n    'PolicyId'  # id",
             ),
             (
                 "id // key\n= // value\n'PolicyId' // id",
-                "id // key\n    = // value\n    'PolicyId'  // id",
+                "id            // key\n    =           // value\n    'PolicyId'  // id",
             ),
             (
                 "id # key\n/* equals */ = // value\n/* literal */ 'PolicyId' # id",
-                "id # key\n    /* equals */ = // value\n    /* literal */ 'PolicyId'  # id",
+                "id                          # key\n    /* equals */ =            // value\n    /* literal */ 'PolicyId'  # id",
             ),
             (
                 "id # key\n// more key\n= # value\n// more value\n'PolicyId'",
-                "id # key\n    // more key\n    = # value\n    // more value\n    'PolicyId'",
+                "id  # key\n    // more key\n    =  # value\n    // more value\n    'PolicyId'",
             ),
         ] {
             assert_comment_format(
@@ -2398,7 +2398,7 @@ require limit/2%3==1,"invalid" }
     fn test_format_issue_2535_policy_comments() {
         assert_comment_format(
             "let policy = {\nversion\n# policy version\n= '2012-10-17'\nid = # explanation\n'PolicyId'\n}\n",
-            "let policy = {\n  version # policy version\n    = '2012-10-17'\n  id      = # explanation\n    'PolicyId'\n}\n",
+            "let policy = {\n  version  # policy version\n    = '2012-10-17'\n  id      =  # explanation\n    'PolicyId'\n}\n",
         );
     }
 
@@ -2411,15 +2411,15 @@ require limit/2%3==1,"invalid" }
             ),
             (
                 "name # key\n= # value\n'x'\nid = # id\n'id'",
-                "name # key\n    = # value\n    'x'\n  id     = # id\n    'id'",
+                "name  # key\n    =   # value\n    'x'\n  id     =  # id\n    'id'",
             ),
             (
                 "name // key\n= // value\n'x'\nid = // id\n'id'",
-                "name // key\n    = // value\n    'x'\n  id     = // id\n    'id'",
+                "name  // key\n    =   // value\n    'x'\n  id     =  // id\n    'id'",
             ),
             (
                 "name\n# key\n= /* value */ 'x'\nid = 'id'",
-                "name # key\n    = /* value */ 'x'\n  id     = 'id'",
+                "name  # key\n    = /* value */ 'x'\n  id     = 'id'",
             ),
         ] {
             assert_comment_format(
@@ -2436,8 +2436,11 @@ require limit/2%3==1,"invalid" }
             ("[\n'x',\n'y',\n]", "[\n      'x',\n      'y',\n    ]"),
         ] {
             for (key, expected_key) in [
-                ("tags = # value\n", "tags = # value\n"),
-                ("tags # key\n= // value\n", "tags # key\n    = // value\n"),
+                ("tags = # value\n", "tags =  # value\n"),
+                (
+                    "tags # key\n= // value\n",
+                    "tags  # key\n    =   // value\n",
+                ),
             ] {
                 for head in ["let metadata =", "aws.s3.Bucket"] {
                     assert_comment_format(
@@ -2622,8 +2625,9 @@ aws.s3.Bucket {
 ";
         let config = FormatConfig::default();
         let result = format(input, &config).unwrap();
+        let expected = "aws.s3.Bucket {\n  action = [\n    's3:GetObject',  # read\n    's3:PutObject',  # write\n  ]\n}\n";
         assert_eq!(
-            result, input,
+            result, expected,
             "trailing per-element line comments must stay attached. Got:\n{}",
             result
         );
@@ -2649,7 +2653,7 @@ aws.s3.Bucket {
         let expected = "\
 aws.s3.Bucket {
   action = [
-    'a', # post
+    'a',  # post
     'b',
   ]
 }

@@ -4,29 +4,68 @@ use std::collections::BTreeSet;
 use std::ops::Range;
 
 use pest::iterators::{Pair, Pairs};
+use unicode_width::UnicodeWidthStr;
 
 use super::parser::{self, Rule};
 use super::{FormatConfig, format};
 
 fn comments(source: &str) -> Vec<String> {
-    parsed_comments(parser::parse(source).expect("test source parses"))
+    let preprocessed = crate::heredoc::preprocess_heredocs(source).unwrap();
+    parsed_comments(parser::parse(preprocessed.transformed_source()).expect("test source parses"))
 }
 
-fn parsed_comments(pairs: Pairs<'_, Rule>) -> Vec<String> {
-    fn collect(pair: Pair<'_, Rule>, out: &mut Vec<String>) {
+fn comment_pairs(pairs: Pairs<'_, Rule>, opaque_strings: bool) -> Vec<Pair<'_, Rule>> {
+    fn collect<'a>(pair: Pair<'a, Rule>, out: &mut Vec<Pair<'a, Rule>>, opaque_strings: bool) {
         if matches!(pair.as_rule(), Rule::line_comment | Rule::block_comment) {
-            out.push(pair.as_str().to_owned());
-        } else {
+            out.push(pair);
+        } else if !opaque_strings || pair.as_rule() != Rule::string {
             for child in pair.into_inner() {
-                collect(child, out);
+                collect(child, out, opaque_strings);
             }
         }
     }
     let mut result = Vec::new();
     for pair in pairs {
-        collect(pair, &mut result);
+        collect(pair, &mut result, opaque_strings);
     }
     result
+}
+
+fn parsed_comments(pairs: Pairs<'_, Rule>) -> Vec<String> {
+    comment_pairs(pairs, false)
+        .into_iter()
+        .map(|pair| pair.as_str().to_owned())
+        .collect()
+}
+
+fn assert_trailing_comment_alignment(output: &str) {
+    let preprocessed = crate::heredoc::preprocess_heredocs(output).unwrap();
+    let pairs = parser::parse(preprocessed.transformed_source()).unwrap();
+    let mut line_starts = vec![0];
+    line_starts.extend(output.match_indices('\n').map(|(offset, _)| offset + 1));
+    let trailing: Vec<_> = comment_pairs(pairs, true)
+        .into_iter()
+        .filter(|pair| pair.as_rule() == Rule::line_comment)
+        .filter_map(|pair| {
+            let start = preprocessed.original_byte(pair.as_span().start());
+            let line = line_starts.partition_point(|offset| *offset <= start) - 1;
+            let prefix = &output[line_starts[line]..start];
+            let code = prefix.trim_end_matches([' ', '\t']);
+            (!code.is_empty()).then(|| {
+                (
+                    line,
+                    UnicodeWidthStr::width(code),
+                    UnicodeWidthStr::width(prefix),
+                )
+            })
+        })
+        .collect();
+    for group in trailing.chunk_by(|a, b| a.0 + 1 == b.0) {
+        let expected = group.iter().map(|(_, code, _)| code).max().unwrap() + 2;
+        for (line, _, column) in group {
+            assert_eq!(*column, expected, "comment on line {}:\n{output}", line + 1);
+        }
+    }
 }
 
 fn assert_format(source: &str, expected: &str) {
@@ -42,6 +81,7 @@ fn assert_format_with_comment_order(source: &str, expected: &str, sorted: bool) 
     let actual = format(source, &config).unwrap_or_else(|e| panic!("{source}\n{e}"));
     assert_eq!(actual, expected, "source:\n{source}");
     assert_eq!(format(&actual, &config).unwrap(), actual, "idempotency");
+    assert_trailing_comment_alignment(&actual);
     let mut before = comments(source);
     let mut after = comments(&actual);
     if sorted {
@@ -52,6 +92,235 @@ fn assert_format_with_comment_order(source: &str, expected: &str, sorted: bool) 
         after, before,
         "every comment must occur exactly once, in order"
     );
+}
+
+#[test]
+fn trailing_comments_follow_physical_output_lines() {
+    for (case, source, expected) in [
+        (
+            "1a",
+            "mock.test.Resource {\n  a = 'x' # 1\n  b = 'yyyy' # 2\n}\n",
+            "mock.test.Resource {\n  a = 'x'     # 1\n  b = 'yyyy'  # 2\n}\n",
+        ),
+        (
+            "1b",
+            "mock.test.Resource {\n  a = 'x' # 1\n  b = 'yyyyyy'\n  c = 'zzz' # 3\n}\n",
+            "mock.test.Resource {\n  a = 'x'  # 1\n  b = 'yyyyyy'\n  c = 'zzz'  # 3\n}\n",
+        ),
+        (
+            "1c",
+            "mock.test.Resource {\n  a = 'x' # 1\n\n  b = 'yyyyyy' # 2\n}\n",
+            "mock.test.Resource {\n  a = 'x'  # 1\n\n  b = 'yyyyyy'  # 2\n}\n",
+        ),
+        (
+            "1d",
+            "mock.test.Resource {\n  a = 'x' # 1\n  # own\n  b = 'yyyyyy' # 2\n}\n",
+            "mock.test.Resource {\n  a = 'x'  # 1\n  # own\n  b = 'yyyyyy'  # 2\n}\n",
+        ),
+        (
+            "1e",
+            "mock.test.Resource {\n  a = 'x' # 1\n}\n",
+            "mock.test.Resource {\n  a = 'x'  # 1\n}\n",
+        ),
+        (
+            "2a",
+            "mock.test.Resource { # why\n  tags = { # t\n    Name = 'x' # n\n  } # end\n} # out\n",
+            "mock.test.Resource {  # why\n  tags = {            # t\n    Name = 'x'        # n\n  }                   # end\n}                     # out\n",
+        ),
+        (
+            "2b",
+            "mock.test.Resource {\n  a = 1 # a\n  tags = { # t\n    Name = 'x' # n\n  } # end\n  z = 'long value' # z\n}\n",
+            "mock.test.Resource {\n  a = 1  # a\n\n  tags = {      # t\n    Name = 'x'  # n\n  }             # end\n\n  z = 'long value'  # z\n}\n",
+        ),
+        (
+            "2c",
+            "mock.test.Resource {\n  rule { # r1\n    id = 1 # id\n  } # e1\n  rule { # r2\n    identifier = 2 # id\n  } # e2\n}\n",
+            "mock.test.Resource {\n  rule {            # r1\n    id = 1          # id\n  }                 # e1\n  rule {            # r2\n    identifier = 2  # id\n  }                 # e2\n}\n",
+        ),
+        (
+            "2d",
+            "let a = 'x' # 1\nlet bbb = 'yyyy' # 2\n",
+            "let a = 'x'  # 1\n\nlet bbb = 'yyyy'  # 2\n",
+        ),
+        (
+            "2e",
+            "exports { # e\n  a: Int = 1 # a\n  bbb = 2 # b\n} # end\n\narguments { # g\n  a: Int # a\n  b: String = 'x' # b\n  c: Int { # c\n    default = 1 # d\n  } # ce\n}\n",
+            "exports {       # e\n  a  : Int = 1  # a\n  bbb = 2       # b\n}               # end\n\narguments {        # g\n  a: Int           # a\n  b: String = 'x'  # b\n  c: Int {         # c\n    default = 1    # d\n  }                # ce\n}\n",
+        ),
+        (
+            "2f",
+            "for x in xs { # f\n  let a = x # a\n} # fe\n\nif true { # i\n  let a = 1 # a\n} else { # e\n  let bbb = 1 # b\n} # ie\n\nfn f(x: Int) { # fn\n  let s = x # s\n  s # r\n} # fne\n",
+            "for x in xs {  # f\n  let a = x    # a\n}              # fe\n\nif true {      # i\n  let a = 1    # a\n} else {       # e\n  let bbb = 1  # b\n}              # ie\n\nfn f(x: Int) {  # fn\n  let s = x     # s\n  s             # r\n}               # fne\n",
+        ),
+        (
+            "3",
+            "mock.test.Resource {\n  a = 'x'          # 1\n  b = 'yyyy' # 2\n}\n",
+            "mock.test.Resource {\n  a = 'x'     # 1\n  b = 'yyyy'  # 2\n}\n",
+        ),
+        (
+            "4a",
+            "let xs = [\n  'a', # a\n  'bbbbbbb', # b\n]\n",
+            "let xs = [\n  'a',        # a\n  'bbbbbbb',  # b\n]\n",
+        ),
+        (
+            "4b",
+            "let xs = [\n  'a', # a\n  'b',\n]\n",
+            "let xs = [\n  'a',  # a\n  'b',\n]\n",
+        ),
+        (
+            "4c",
+            "let xs = [ # open\n  'a', # a\n] # close\n",
+            "let xs = [\n  # open\n  'a',  # a\n]       # close\n",
+        ),
+        (
+            "4d",
+            "let xs = [\n  'a', # a\n\n  'bbbbbbb', # b\n]\n",
+            "let xs = [\n  'a',        # a\n  'bbbbbbb',  # b\n]\n",
+        ),
+        (
+            "4e",
+            "mock.test.Resource {\n  a = 1 # a\n  xs = [ # o\n    'x', # x\n    { # m\n      k = 'v' # k\n    }, # me\n  ] # c\n  z = 1 # z\n}\n",
+            "mock.test.Resource {\n  a  = 1  # a\n  xs = [\n    # o\n    'x',       # x\n    {          # m\n      k = 'v'  # k\n    },         # me\n  ]            # c\n  z  = 1       # z\n}\n",
+        ),
+        (
+            "4f",
+            "mock.test.Resource {\n  directives {\n    depends_on = [\n      zebraaaa, # z\n      b, # b\n    ]\n  }\n}\n",
+            "mock.test.Resource {\n  directives {\n    depends_on = [\n      b,         # b\n      zebraaaa,  # z\n    ]\n  }\n}\n",
+        ),
+        (
+            "5a",
+            "mock.test.Resource {\n  a = '日本語' # j\n  b = 'abcdefgh' # k\n}\n",
+            "mock.test.Resource {\n  a = '日本語'    # j\n  b = 'abcdefgh'  # k\n}\n",
+        ),
+        (
+            "5b",
+            "mock.test.Resource {\n  a = 'é' # combining\n  b = '😀' # emoji\n  c = '👨‍👩‍👧' # zwj\n  d = 'x' # x\n}\n",
+            "mock.test.Resource {\n  a = 'é'   # combining\n  b = '😀'  # emoji\n  c = '👨‍👩‍👧'  # zwj\n  d = 'x'   # x\n}\n",
+        ),
+        (
+            "5c",
+            "mock.test.Resource {\n  a = '①→…' # j\n  b = 'abc' # k\n}\n",
+            "mock.test.Resource {\n  a = '①→…'  # j\n  b = 'abc'  # k\n}\n",
+        ),
+        (
+            "5d",
+            "mock.test.Resource {\n  a = 'x\ty' # tab\n  b = 'xxxxx' # k\n}\n",
+            "mock.test.Resource {\n  a = 'x\ty'    # tab\n  b = 'xxxxx'  # k\n}\n",
+        ),
+        (
+            "6a",
+            "mock.test.Resource {\n  ab = 'x' # 1\n  id = # why\n  'x'\n}\n",
+            "mock.test.Resource {\n  ab = 'x'  # 1\n  id =      # why\n    'x'\n}\n",
+        ),
+        (
+            "6b",
+            "mock.test.Resource {\n  ab = 'x' # 1\n  n = 1 + # c\n  2 # d\n}\n",
+            "mock.test.Resource {\n  ab = 'x'  # 1\n  n  = 1 +  # c\n    2       # d\n}\n",
+        ),
+        ("6c", "let n = 1 + # c\n2\n", "let n = 1 +  # c\n  2\n"),
+        (
+            "6d",
+            "let x = f(1, # a\n  22222 # b\n) # c\n",
+            "let x = f(1,  # a\n  22222       # b\n  )           # c\n",
+        ),
+        (
+            "6e",
+            "mock.test.Resource {\n  ab = 'x' # 1\n  id = # 2\n  # 3\n  'yyyy' # 4\n}\n",
+            "mock.test.Resource {\n  ab = 'x'  # 1\n  id =      # 2\n    # 3\n    'yyyy'  # 4\n}\n",
+        ),
+        (
+            "7a",
+            "mock.test.Resource {\n  a = 'x' // 1\n  b = 'yyyy' # 2\n}\n",
+            "mock.test.Resource {\n  a = 'x'     // 1\n  b = 'yyyy'  # 2\n}\n",
+        ),
+        (
+            "7b",
+            "mock.test.Resource {\n  a = 'x' # 1\n  b = 'yyyyyy' /* 2 */\n  c = 'zzz' # 3\n}\n",
+            "mock.test.Resource {\n  a = 'x'  # 1\n  b = 'yyyyyy'  /* 2 */\n  c = 'zzz'  # 3\n}\n",
+        ),
+        (
+            "7c",
+            "mock.test.Resource {\n  a = 'x' /* 1 */ # 2\n  b = 'yyyy' # 3\n}\n",
+            "mock.test.Resource {\n  a = 'x'  /* 1 */  # 2\n  b = 'yyyy'        # 3\n}\n",
+        ),
+        (
+            "7d",
+            "let xs = [\n  'a', /* a */\n  'bbbb', # b\n]\n",
+            "let xs = [\n  'a',  /* a */\n  'bbbb',  # b\n]\n",
+        ),
+        (
+            "7e",
+            "mock.test.Resource {\n  a = 'x' # 1\n  b = 1 /* one\ntwo */ # 2\n  c = 'yyyy' # 3\n}\n",
+            "mock.test.Resource {\n  a = 'x'  # 1\n  b = 1  /* one\ntwo */        # 2\n  c = 'yyyy'  # 3\n}\n",
+        ),
+        (
+            "8a",
+            "mock.test.Resource {\n  a = 'x' # 1\n  h = <<EOT\nbody # not a comment\nEOT\n  b = 'yyyy' # 2\n}\n",
+            "mock.test.Resource {\n  a = 'x'  # 1\n  h = 'body # not a comment'\n  b = 'yyyy'  # 2\n}\n",
+        ),
+        (
+            "8a2",
+            "mock.test.Resource {\n  a = 'x' # 1\n  h = <<EOT\none # not a comment\ntwo\nEOT\n  b = 'yyyy' # 2\n}\n",
+            "mock.test.Resource {\n  a = 'x'  # 1\n  h = <<EOT\none # not a comment\ntwo\nEOT\n  b = 'yyyy'  # 2\n}\n",
+        ),
+        (
+            "8b",
+            "mock.test.Resource {\n  a = 'x' # 1\n  xs = [\n    1,\n    2,\n  ] # end\n  b = 'yyyy' # 2\n}\n",
+            "mock.test.Resource {\n  a  = 'x'  # 1\n  xs = [\n    1,\n    2,\n  ]            # end\n  b  = 'yyyy'  # 2\n}\n",
+        ),
+        (
+            "8c",
+            "mock.test.Resource {\n  a = 'x # no' # 1\n  b = 'y' # 2\n}\n",
+            "mock.test.Resource {\n  a = 'x # no'  # 1\n  b = 'y'       # 2\n}\n",
+        ),
+        (
+            "8d",
+            "mock.test.Resource {\n  a = 'x' # 1\n  longer_name = 'y'\n  b = 'yyyy' # 2\n}\n",
+            "mock.test.Resource {\n  a           = 'x'  # 1\n  longer_name = 'y'\n  b           = 'yyyy'  # 2\n}\n",
+        ),
+        (
+            "8e",
+            "mock.test.Resource {\n  a = 'x' # 1\n  s = \"one\ntwo\" # s\n  b = 'yyyy' # 2\n}\n",
+            "mock.test.Resource {\n  a = 'x'  # 1\n  s = \"one\ntwo\"          # s\n  b = 'yyyy'  # 2\n}\n",
+        ),
+        (
+            "combining",
+            "mock.test.Resource {\n  a = 'é' # combining\n  b = '😀' // emoji\n}\n",
+            "mock.test.Resource {\n  a = 'é'   # combining\n  b = '😀'  // emoji\n}\n",
+        ),
+        (
+            "single-line-list-block-comment",
+            "let xs = ['a', /* a */ 'b' /* b */]\n",
+            "let xs = ['a', /* a */ 'b' /* b */]\n",
+        ),
+        (
+            "block-comment-in-expression",
+            "let n = 1 /* c */ + 2 # tail\n",
+            "let n = 1 /* c */ + 2  # tail\n",
+        ),
+        (
+            "block-comment-before-line-comment-mid-item",
+            "mock.test.Resource {\n  a = (1 + # 1\n  /* x */ # 2\n  22222222) # 3\n}\n",
+            "mock.test.Resource {\n  a = (1 +     # 1\n    /* x */    # 2\n    22222222)  # 3\n}\n",
+        ),
+        (
+            "single-break-after-equals",
+            "let id = # why\n'x'\n",
+            "let id =  # why\n  'x'\n",
+        ),
+        (
+            "block-comment-only-splits",
+            "mock.test.Resource {\n  a = 'x' # a\n  /* own */\n  b = 'longer' // b\n}\n",
+            "mock.test.Resource {\n  a = 'x'  # a\n  /* own */\n  b = 'longer'  // b\n}\n",
+        ),
+        (
+            "control",
+            "mock.test.Resource {\n  a = 'x\u{7}y' # control\n  b = 'xxxxx' # b\n}\n",
+            "mock.test.Resource {\n  a = 'x\u{7}y'    # control\n  b = 'xxxxx'  # b\n}\n",
+        ),
+    ] {
+        assert_format_with_comment_order(source, expected, case == "4f");
+    }
 }
 
 #[test]
@@ -150,7 +419,7 @@ fn comments_at_inline_expression_and_type_tokens() {
             "let x = f(/* open */1/* comma */,/* next */2/* close */)",
             "let x = f( /* open */ 1 /* comma */ , /* next */ 2 /* close */ )\n",
         ),
-        ("let x = f(1 # comma\n,2)", "let x = f(1 # comma\n  , 2)\n"),
+        ("let x = f(1 # comma\n,2)", "let x = f(1  # comma\n  , 2)\n"),
         (
             "let x = items[/* index */0/* close */]",
             "let x = items[ /* index */ 0 /* close */ ]\n",
@@ -206,11 +475,11 @@ fn comments_at_inline_expression_and_type_tokens() {
 fn typed_entries_continue_every_head_line_at_the_same_indent() {
     assert_format(
         "fn f(a # key\n: # type\nString # equals\n= # value\n'x') { a }",
-        "fn f(a # key\n  : # type\n  String # equals\n  = # value\n  'x') {\n  a\n}\n",
+        "fn f(a    # key\n  :       # type\n  String  # equals\n  =       # value\n  'x') {\n  a\n}\n",
     );
     assert_format(
         "attributes { x: struct { a # key\n: # type\nString } = {} }",
-        "attributes {\n  x: struct { a # key\n    : # type\n    String } = {}\n}\n",
+        "attributes {\n  x: struct { a  # key\n    :            # type\n    String } = {}\n}\n",
     );
 }
 
@@ -246,7 +515,7 @@ fn issue_4908_resource_and_statement_tails() {
     );
     assert_format(
         "arguments { name: String { # interior\nvalidation {} # validation\n} # param\n}",
-        "arguments {\n  name: String {  # interior\n    validation {\n    }  # validation\n  }  # param\n}\n",
+        "arguments {\n  name: String {  # interior\n    validation {\n    }  # validation\n  }    # param\n}\n",
     );
 }
 
@@ -297,20 +566,22 @@ fn entry_head_comments_have_one_continuation_indent() {
         let source = format!("{head} {key} # key\n= # value\n'x' {tail}");
         let indent = "  ".repeat(level);
         let continuation = "  ".repeat(level + 1);
+        let width = key.len().max(3);
         assert_format(
             &source,
             &format!(
-                "{formatted_head}\n{indent}{key} # key\n{continuation}= # value\n{continuation}'x'\n{formatted_tail}"
+                "{formatted_head}\n{indent}{key:width$}  # key\n{indent}{equals:width$}  # value\n{continuation}'x'\n{formatted_tail}",
+                equals = "  =",
             ),
         );
     }
     assert_format(
         "let a # key\n= # value\n'x'",
-        "let a # key\n  = # value\n  'x'\n",
+        "let a  # key\n  =    # value\n  'x'\n",
     );
     assert_format(
         "attributes { a # k\n: # t\nString # type\n= # v\n{ x = 1 } }",
-        "attributes {\n  a # k\n    : # t\n    String # type\n    = # v\n    {\n      x = 1\n    }\n}\n",
+        "attributes {\n  a         # k\n    :       # t\n    String  # type\n    =       # v\n    {\n      x = 1\n    }\n}\n",
     );
 }
 
@@ -542,22 +813,25 @@ fn lists_use_map_comment_attachment_and_keep_source_order() {
     for (source, expected) in [
         (
             "[\n 1 // c1\n , /* c2\n more */\n]",
-            "[\n  1, // c1\n  /* c2\n more */\n]",
+            "[\n  1,  // c1\n  /* c2\n more */\n]",
         ),
-        ("[\n 1 # c1\n , # c2\n]", "[\n  1, # c1\n  # c2\n]"),
-        ("[1 /* c1 */, # c2\n2]", "[\n  1, /* c1 */ # c2\n  2,\n]"),
-        ("[1 # c1\n, # c2\n2]", "[\n  1, # c1\n  # c2\n  2,\n]"),
+        ("[\n 1 # c1\n , # c2\n]", "[\n  1,  # c1\n  # c2\n]"),
+        ("[1 /* c1 */, # c2\n2]", "[\n  1,  /* c1 */  # c2\n  2,\n]"),
+        ("[1 # c1\n, # c2\n2]", "[\n  1,  # c1\n  # c2\n  2,\n]"),
         (
             "[1 /* c1 */, /* c2 */ # c3\n2]",
-            "[\n  1, /* c1 */ /* c2 */ # c3\n  2,\n]",
+            "[\n  1,  /* c1 */  /* c2 */  # c3\n  2,\n]",
         ),
         ("[1 /* c1 */, /* c2 */2]", "[1 /* c1 */, /* c2 */ 2]"),
         (
             "[1 /* c1 */,\n# c2\n2]",
-            "[\n  1, /* c1 */\n  # c2\n  2,\n]",
+            "[\n  1,  /* c1 */\n  # c2\n  2,\n]",
         ),
-        ("[1 # c1\n, /* c2 */2]", "[\n  1, # c1\n  /* c2 */\n  2,\n]"),
-        ("[1 /* c1 */, # c2\n]", "[\n  1, /* c1 */ # c2\n]"),
+        (
+            "[1 # c1\n, /* c2 */2]",
+            "[\n  1,  # c1\n  /* c2 */\n  2,\n]",
+        ),
+        ("[1 /* c1 */, # c2\n]", "[\n  1,  /* c1 */  # c2\n]"),
         ("[1\n# c1\n, # c2\n2]", "[\n  1,\n  # c1\n  # c2\n  2,\n]"),
     ] {
         let source = format!("let xs = {source}");
@@ -593,22 +867,22 @@ fn list_comment_slots_include_empty_and_last_elements() {
         ("['a', 'b' /* c3 */]", "['a', 'b' /* c3 */]"),
         (
             "['a' /* first */, # next\n'b']",
-            "[\n  'a', /* first */ # next\n  'b',\n]",
+            "[\n  'a',  /* first */  # next\n  'b',\n]",
         ),
         (
             "['a', /* first */ # next\n'b']",
-            "[\n  'a', /* first */ # next\n  'b',\n]",
+            "[\n  'a',  /* first */  # next\n  'b',\n]",
         ),
         ("[\n/* c */\n]", "[\n  /* c */\n]"),
         ("[ # c\n]", "[\n  # c\n]"),
         ("['a' /* c */]", "['a' /* c */]"),
         ("['a', /* c */]", "['a' /* c */]"),
-        ("['a' # c\n]", "[\n  'a', # c\n]"),
+        ("['a' # c\n]", "[\n  'a',  # c\n]"),
         ("['a' /* c */, 'b']", "['a' /* c */, 'b']"),
-        ("[\n'a' /* c */,\n'b'\n]", "[\n  'a', /* c */\n  'b',\n]"),
-        ("[\n'a', /* c */\n'b'\n]", "[\n  'a', /* c */\n  'b',\n]"),
-        ("['a' # c\n, 'b']", "[\n  'a', # c\n  'b',\n]"),
-        ("[\n'a', /* c */\n]", "[\n  'a', /* c */\n]"),
+        ("[\n'a' /* c */,\n'b'\n]", "[\n  'a',  /* c */\n  'b',\n]"),
+        ("[\n'a', /* c */\n'b'\n]", "[\n  'a',  /* c */\n  'b',\n]"),
+        ("['a' # c\n, 'b']", "[\n  'a',  # c\n  'b',\n]"),
+        ("[\n'a', /* c */\n]", "[\n  'a',  /* c */\n]"),
         ("[ # c\n'a']", "[\n  # c\n  'a',\n]"),
     ] {
         assert_format(
@@ -622,7 +896,7 @@ fn list_comment_slots_include_empty_and_last_elements() {
 fn depends_on_sorts_rendered_pieces_with_all_their_comments() {
     assert_sorted_format(
         "mock.test.Resource { directives { depends_on = [zebra /* inside */ [0], # zebra\napple /* apple */, mango] } }",
-        "mock.test.Resource {\n  directives {\n    depends_on = [\n      apple, /* apple */\n      mango,\n      zebra /* inside */ [0], # zebra\n    ]\n  }\n}\n",
+        "mock.test.Resource {\n  directives {\n    depends_on = [\n      apple,  /* apple */\n      mango,\n      zebra /* inside */ [0],  # zebra\n    ]\n  }\n}\n",
     );
     assert_sorted_format(
         "mock.test.Resource { directives { depends_on = [zebra[/* inside */0], /* beside */ apple] } }",
@@ -630,7 +904,7 @@ fn depends_on_sorts_rendered_pieces_with_all_their_comments() {
     );
     assert_sorted_format(
         "mock.test.Resource { directives { depends_on = [zebra[ # inside\n0], # beside\napple] } }",
-        "mock.test.Resource {\n  directives {\n    depends_on = [\n      apple,\n      zebra[ # inside\n        0], # beside\n    ]\n  }\n}\n",
+        "mock.test.Resource {\n  directives {\n    depends_on = [\n      apple,\n      zebra[  # inside\n        0],   # beside\n    ]\n  }\n}\n",
     );
 }
 
@@ -691,7 +965,7 @@ fn depends_on_sort_keeps_comments_with_each_element() {
                         if output_multiline {
                             expected.push(',');
                         }
-                        expected.push(' ');
+                        expected.push_str(if output_multiline { "  " } else { " " });
                         if line {
                             expected.push_str(&format!("{marker} {name}"));
                         } else {
@@ -776,11 +1050,11 @@ fn top_level_comments_and_statement_spacing() {
     );
     assert_format(
         "let a = # value\n'x'\n# tail\nlet b = 'b'",
-        "let a = # value\n  'x'\n\n# tail\nlet b = 'b'\n",
+        "let a =  # value\n  'x'\n\n# tail\nlet b = 'b'\n",
     );
     assert_format(
         "let a = # value\n'x'\n# tail",
-        "let a = # value\n  'x'\n# tail\n",
+        "let a =  # value\n  'x'\n# tail\n",
     );
 }
 
@@ -805,22 +1079,22 @@ fn control_flow_and_functions_get_the_same_statement_separator() {
 #[test]
 fn writer_indentation_uses_the_supplied_config_and_restores_after_values() {
     let source = "mock.test.Resource { a # key\n= # value\n{ b = 1 }\n# next\nx = 2 }";
-    let expected = "mock.test.Resource {\n    a # key\n        = # value\n        {\n            b = 1\n        }\n\n    # next\n    x = 2\n}\n";
     for use_tabs in [false, true] {
         let config = FormatConfig {
             indent_size: 4,
             use_tabs,
             ..Default::default()
         };
-        let expected = if use_tabs {
-            expected.replace("    ", "\t")
-        } else {
-            expected.to_owned()
-        };
+        let indent = if use_tabs { "\t" } else { "    " };
+        let padding = if use_tabs { "   " } else { "      " };
+        let expected = format!(
+            "mock.test.Resource {{\n{indent}a{padding}# key\n{indent}{indent}=  # value\n{indent}{indent}{{\n{indent}{indent}{indent}b = 1\n{indent}{indent}}}\n\n{indent}# next\n{indent}x = 2\n}}\n"
+        );
         let actual = format(source, &config).unwrap();
         assert_eq!(actual, expected);
         assert_eq!(format(&actual, &config).unwrap(), actual);
         assert_eq!(comments(&actual), comments(source));
+        assert_trailing_comment_alignment(&actual);
     }
 }
 
@@ -828,11 +1102,11 @@ fn writer_indentation_uses_the_supplied_config_and_restores_after_values() {
 fn comment_text_including_trailing_whitespace_is_conserved() {
     assert_format(
         "# header \t\nlet a = (1 # operand \t\n+ 2) # tail \t\n",
-        "# header \t\nlet a = (1 # operand \t\n  + 2)  # tail \t\n",
+        "# header \t\nlet a = (1  # operand \t\n  + 2)      # tail \t\n",
     );
     assert_format(
         "let xs = [1, # inline \t\n# tail \t\n]",
-        "let xs = [\n  1, # inline \t\n  # tail \t\n]\n",
+        "let xs = [\n  1,  # inline \t\n  # tail \t\n]\n",
     );
 }
 
@@ -986,6 +1260,7 @@ fn assert_conservation(source: &str) -> Option<bool> {
     let config = FormatConfig::default();
     let output = format(source, &config).unwrap_or_else(|error| panic!("{error}\n{source}"));
     let output_pairs = parser::parse(&output).unwrap_or_else(|error| panic!("{error}\n{output}"));
+    assert_trailing_comment_alignment(&output);
     assert_eq!(
         parsed_comments(output_pairs.clone()),
         before_comments,

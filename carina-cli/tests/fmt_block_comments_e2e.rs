@@ -4,8 +4,18 @@ use std::process::Command;
 
 #[test]
 fn fmt_preserves_block_comments_in_a_multifile_directory() {
+    assert_fmt_fixture("block-comments");
+}
+
+#[test]
+fn fmt_aligns_trailing_comments_in_a_multifile_directory() {
+    assert_fmt_fixture("trailing-comments");
+}
+
+fn assert_fmt_fixture(name: &str) {
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../carina-core/tests/fixtures/fmt_smoke/block-comments");
+        .join("../carina-core/tests/fixtures/fmt_smoke")
+        .join(name);
     let project = tempfile::tempdir().unwrap();
     let files = [
         "main.crn",
@@ -20,7 +30,12 @@ fn fmt_preserves_block_comments_in_a_multifile_directory() {
         let canonical = fs::read_to_string(fixture.join(file)).unwrap();
         let messy = canonical
             .lines()
-            .map(|line| line.trim_start().replace(" = ", "=").replace("  #", " #"))
+            .map(|line| {
+                line.trim_start()
+                    .replace(" = ", "=")
+                    .replace("  #", " #")
+                    .replace("  //", " //")
+            })
             .collect::<Vec<_>>()
             .join("\n");
         assert_ne!(messy, canonical);

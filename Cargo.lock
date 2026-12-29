@@ -1048,6 +1048,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+ "unicode-width 0.2.0",
  "uuid",
  "wasmtime",
  "wasmtime-wasi",

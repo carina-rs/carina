@@ -1,9 +1,9 @@
 let bucket = awscc.s3.Bucket {
   bucket_name /* key */ = /* value */ 'carina-rs-state'
 
-  tags = # bucket tags
+  tags =  # bucket tags
     {
-      Name  = 'state'  # bucket name
+      Name  = 'state'     # bucket name
       Owner = 'platform'  // owning team
       Label /* key */ = /* value */ 'state'  /* label */
     }
@@ -13,9 +13,9 @@ aws.s3.BucketPolicy {
   bucket = bucket.bucket_name
 
   policy = {
-    version # policy version
+    version  # policy version
       = '2012-10-17'
-    id      = # explanation
+    id      =  # explanation
       'PolicyId'
     statement {
       sid    = 'Read'

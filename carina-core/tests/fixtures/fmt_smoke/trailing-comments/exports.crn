@@ -1,0 +1,4 @@
+exports {                 # outputs
+  name  = instance.name   # name
+  total = instance.total  // total
+}                         # end outputs
