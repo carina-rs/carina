@@ -1,8 +1,5 @@
 //! Concrete Syntax Tree for formatting
-//! Preserves all source information including trivia (whitespace and comments)
-
-// Allow dead code for fields/methods that may be used in future enhancements
-#![allow(dead_code)]
+//! Real syntax tokens and nodes; comments belong exclusively to the writer.
 
 /// Source location information
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -14,30 +11,6 @@ pub struct Span {
 impl Span {
     pub fn new(start: usize, end: usize) -> Self {
         Self { start, end }
-    }
-}
-
-/// Trivia types (whitespace and comments)
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Trivia {
-    /// Spaces and tabs (not including newlines)
-    Whitespace(String),
-    /// Single newline
-    Newline,
-    /// Line comment including its prefix (`#` or `//`)
-    LineComment(String),
-    /// Block comment including its `/* */` delimiters.
-    BlockComment(String),
-}
-
-impl Trivia {
-    pub fn text(&self) -> &str {
-        match self {
-            Trivia::Whitespace(s) => s,
-            Trivia::Newline => "\n",
-            Trivia::LineComment(s) => s,
-            Trivia::BlockComment(s) => s,
-        }
     }
 }
 
@@ -67,7 +40,7 @@ impl Token {
     }
 }
 
-/// CST node kinds
+/// Node kinds constructed by the formatter's CST builder.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NodeKind {
     File,
@@ -107,42 +80,16 @@ pub enum NodeKind {
     IndexAccess,
     Attribute,
     NestedBlock,
-    Expression,
     PipeExpr,
     ComposeExpr,
     PostfixExpr,
     Primary,
     FunctionCall,
     VariableRef,
-    NamespacedId,
     SubscriptedId,
-    Identifier,
-    String,
-    Number,
-    Boolean,
     List,
     Map,
     MapEntry,
-    // Delimiters
-    OpenBrace,
-    CloseBrace,
-    OpenBracket,
-    CloseBracket,
-    OpenParen,
-    CloseParen,
-    Equals,
-    Colon,
-    PipeOperator,
-    ComposeOperator,
-    Comma,
-    // Keywords
-    KwImport,
-    KwBackend,
-    KwProvider,
-    KwLet,
-    KwEnv,
-    KwInput,
-    KwOutput,
     // State block types
     ImportStateBlock,
     RemovedBlock,
@@ -168,14 +115,6 @@ pub struct CstNode {
 }
 
 impl CstNode {
-    pub fn new(kind: NodeKind, span: Span) -> Self {
-        Self {
-            kind,
-            span,
-            children: Vec::new(),
-        }
-    }
-
     pub fn with_children(kind: NodeKind, span: Span, children: Vec<CstChild>) -> Self {
         Self {
             kind,
@@ -185,28 +124,60 @@ impl CstNode {
     }
 }
 
-/// Child of a CST node - can be a node, token, or trivia
+/// A real syntax child. Rules never receive comments or whitespace.
 #[derive(Debug, Clone)]
 pub enum CstChild {
     Node(CstNode),
     Token(Token),
-    Trivia(Trivia),
 }
 
-/// Complete CST for a file
+impl CstChild {
+    pub fn start(&self) -> usize {
+        match self {
+            Self::Node(node) => node.start(),
+            Self::Token(token) => token.span.start,
+        }
+    }
+
+    pub fn end(&self) -> usize {
+        match self {
+            Self::Node(node) => node.end(),
+            Self::Token(token) => token.span.end,
+        }
+    }
+
+    pub fn first_token(&self) -> Option<&Token> {
+        match self {
+            Self::Node(node) => node.children.iter().find_map(Self::first_token),
+            Self::Token(token) => Some(token),
+        }
+    }
+}
+
+impl CstNode {
+    pub fn start(&self) -> usize {
+        self.children
+            .first()
+            .map_or(self.span.start, CstChild::start)
+    }
+
+    /// Pest's MapEntry span absorbs trivia and an optional comma. Layout gaps
+    /// begin at the last value token, rather than at that syntactic span end.
+    pub fn end(&self) -> usize {
+        self.children
+            .iter()
+            .rev()
+            .find(|child| {
+                !(self.kind == NodeKind::MapEntry
+                    && matches!(child, CstChild::Token(token) if token.text == ","))
+            })
+            .map_or(self.span.start, CstChild::end)
+    }
+}
+
+/// The syntax tree and its independently owned comment writer.
 #[derive(Debug)]
-pub struct Cst {
+pub(super) struct Cst {
     pub root: CstNode,
-    pub source: String,
-}
-
-impl Cst {
-    pub fn new(root: CstNode, source: String) -> Self {
-        Self { root, source }
-    }
-
-    /// Get the source text for a span
-    pub fn text(&self, span: &Span) -> &str {
-        &self.source[span.start..span.end]
-    }
+    pub writer: super::writer::Writer,
 }
