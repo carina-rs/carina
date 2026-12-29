@@ -120,7 +120,6 @@ impl Formatter {
             | NodeKind::WaitDependsOnAttr => self.format_entry(node, 0),
             NodeKind::ArgumentsParamAttr if Self::has_braces(node) => self.format_block_node(node),
             NodeKind::ArgumentsParamAttr => self.format_entry(node, 0),
-            NodeKind::WaitAttr => self.format_default(node),
             NodeKind::TypeExpr => self.format_type_expr(node),
             NodeKind::List => self.format_list(node),
             NodeKind::PipeExpr | NodeKind::ComposeExpr | NodeKind::ValidateExpr => {

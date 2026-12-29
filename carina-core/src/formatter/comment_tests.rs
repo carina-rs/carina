@@ -538,7 +538,7 @@ fn block_heads_keep_opening_braces_at_the_block_indent() {
 }
 
 #[test]
-fn list_comment_runs_keep_source_order_and_separate_line_comments() {
+fn lists_use_map_comment_attachment_and_keep_source_order() {
     for (source, expected) in [
         (
             "[\n 1 // c1\n , /* c2\n more */\n]",
@@ -551,10 +551,10 @@ fn list_comment_runs_keep_source_order_and_separate_line_comments() {
             "[1 /* c1 */, /* c2 */ # c3\n2]",
             "[\n  1, /* c1 */ /* c2 */ # c3\n  2,\n]",
         ),
-        ("[1 /* c1 */, /* c2 */2]", "[1, /* c1 */ /* c2 */ 2]"),
+        ("[1 /* c1 */, /* c2 */2]", "[1 /* c1 */, /* c2 */ 2]"),
         (
             "[1 /* c1 */,\n# c2\n2]",
-            "[\n  1,\n  /* c1 */\n  # c2\n  2,\n]",
+            "[\n  1, /* c1 */\n  # c2\n  2,\n]",
         ),
         ("[1 # c1\n, /* c2 */2]", "[\n  1, # c1\n  /* c2 */\n  2,\n]"),
         ("[1 /* c1 */, # c2\n]", "[\n  1, /* c1 */ # c2\n]"),
@@ -562,6 +562,25 @@ fn list_comment_runs_keep_source_order_and_separate_line_comments() {
     ] {
         let source = format!("let xs = {source}");
         assert_format(&source, &format!("let xs = {expected}\n"));
+        assert_eq!(assert_conservation(&source), Some(true));
+    }
+}
+
+#[test]
+fn comma_only_lists_keep_comments_without_an_element() {
+    for (source, expected) in [
+        ("[,]", "[]"),
+        ("[ , ]", "[]"),
+        ("[/* c1 */, /* c2 */]", "[/* c1 */ /* c2 */]"),
+        ("[ # c1\n, /* c2 */]", "[\n  # c1\n  /* c2 */\n]"),
+        ("[ // c1\n, # c2\n]", "[\n  // c1\n  # c2\n]"),
+        (
+            "[\n/* c1\nmore */,\n/* c2 */\n]",
+            "[\n  /* c1\nmore */\n  /* c2 */\n]",
+        ),
+    ] {
+        let source = format!("let x = {source}");
+        assert_format(&source, &format!("let x = {expected}\n"));
         assert_eq!(assert_conservation(&source), Some(true));
     }
 }
@@ -585,7 +604,9 @@ fn list_comment_slots_include_empty_and_last_elements() {
         ("['a' /* c */]", "['a' /* c */]"),
         ("['a', /* c */]", "['a' /* c */]"),
         ("['a' # c\n]", "[\n  'a', # c\n]"),
-        ("['a' /* c */, 'b']", "['a', /* c */ 'b']"),
+        ("['a' /* c */, 'b']", "['a' /* c */, 'b']"),
+        ("[\n'a' /* c */,\n'b'\n]", "[\n  'a', /* c */\n  'b',\n]"),
+        ("[\n'a', /* c */\n'b'\n]", "[\n  'a', /* c */\n  'b',\n]"),
         ("['a' # c\n, 'b']", "[\n  'a', # c\n  'b',\n]"),
         ("[\n'a', /* c */\n]", "[\n  'a', /* c */\n]"),
         ("[ # c\n'a']", "[\n  # c\n  'a',\n]"),
@@ -601,7 +622,7 @@ fn list_comment_slots_include_empty_and_last_elements() {
 fn depends_on_sorts_rendered_pieces_with_all_their_comments() {
     assert_sorted_format(
         "mock.test.Resource { directives { depends_on = [zebra /* inside */ [0], # zebra\napple /* apple */, mango] } }",
-        "mock.test.Resource {\n  directives {\n    depends_on = [\n      apple,\n      /* apple */\n      mango,\n      zebra /* inside */ [0], # zebra\n    ]\n  }\n}\n",
+        "mock.test.Resource {\n  directives {\n    depends_on = [\n      apple, /* apple */\n      mango,\n      zebra /* inside */ [0], # zebra\n    ]\n  }\n}\n",
     );
     assert_sorted_format(
         "mock.test.Resource { directives { depends_on = [zebra[/* inside */0], /* beside */ apple] } }",
@@ -610,6 +631,121 @@ fn depends_on_sorts_rendered_pieces_with_all_their_comments() {
     assert_sorted_format(
         "mock.test.Resource { directives { depends_on = [zebra[ # inside\n0], # beside\napple] } }",
         "mock.test.Resource {\n  directives {\n    depends_on = [\n      apple,\n      zebra[ # inside\n        0], # beside\n    ]\n  }\n}\n",
+    );
+}
+
+#[test]
+fn depends_on_sort_keeps_comments_with_each_element() {
+    for names in [
+        ["zebra", "apple", "mango"],
+        ["apple", "mango", "zebra"],
+        ["mango", "zebra", "apple"],
+    ] {
+        for multiline in [false, true] {
+            for after_comma in [false, true] {
+                for marker in ["#", "//", "/*"] {
+                    let line = marker != "/*";
+                    let mut source =
+                        String::from("mock.test.Resource { directives { depends_on = [");
+                    if multiline {
+                        source.push('\n');
+                    }
+                    for (index, name) in names.iter().enumerate() {
+                        let comment = if line {
+                            format!("{marker} {name}")
+                        } else {
+                            format!("/* {name} */")
+                        };
+                        source.push_str(name);
+                        if after_comma {
+                            source.push(',');
+                        }
+                        source.push(' ');
+                        source.push_str(&comment);
+                        if line {
+                            source.push('\n');
+                        }
+                        if !after_comma && (index < 2 || multiline) {
+                            source.push(',');
+                        }
+                        if multiline || line {
+                            source.push('\n');
+                        } else if index < 2 {
+                            source.push(' ');
+                        }
+                    }
+                    source.push_str("] } }");
+                    let mut expected =
+                        String::from("mock.test.Resource {\n  directives {\n    depends_on = [");
+                    let output_multiline = multiline || line;
+                    if output_multiline {
+                        expected.push('\n');
+                    }
+                    for (index, name) in ["apple", "mango", "zebra"].iter().enumerate() {
+                        if output_multiline {
+                            expected.push_str("      ");
+                        } else if index > 0 {
+                            expected.push_str(", ");
+                        }
+                        expected.push_str(name);
+                        if output_multiline {
+                            expected.push(',');
+                        }
+                        expected.push(' ');
+                        if line {
+                            expected.push_str(&format!("{marker} {name}"));
+                        } else {
+                            expected.push_str(&format!("/* {name} */"));
+                        }
+                        if output_multiline {
+                            expected.push('\n');
+                        }
+                    }
+                    if output_multiline {
+                        expected.push_str("    ");
+                    }
+                    expected.push_str("]\n  }\n}\n");
+                    if after_comma && !output_multiline {
+                        // The first two comments lead the following element;
+                        // the final comment trails the final source element.
+                        let mut owned = [
+                            (names[0], names[0].to_owned()),
+                            (names[1], format!("/* {} */ {}", names[0], names[1])),
+                            (
+                                names[2],
+                                format!("/* {} */ {} /* {} */", names[1], names[2], names[2]),
+                            ),
+                        ];
+                        owned.sort_by_key(|(name, _)| *name);
+                        expected = format!(
+                            "mock.test.Resource {{\n  directives {{\n    depends_on = [{}]\n  }}\n}}\n",
+                            owned.map(|(_, piece)| piece).join(", "),
+                        );
+                    }
+                    assert_sorted_format(&source, &expected);
+                }
+            }
+        }
+    }
+    assert_sorted_format(
+        "mock.test.Resource { directives { depends_on = [zebra, apple /* c1 */] } }",
+        "mock.test.Resource {\n  directives {\n    depends_on = [apple /* c1 */, zebra]\n  }\n}\n",
+    );
+    assert_sorted_format(
+        "mock.test.Resource { directives { depends_on = [zebra, /* apple */ apple, /* mango */ mango] } }",
+        "mock.test.Resource {\n  directives {\n    depends_on = [/* apple */ apple, /* mango */ mango, zebra]\n  }\n}\n",
+    );
+    assert_sorted_format(
+        "mock.test.Resource { directives { depends_on = [/* zebra */ zebra, apple, mango] } }",
+        "mock.test.Resource {\n  directives {\n    depends_on = [apple, mango, /* zebra */ zebra]\n  }\n}\n",
+    );
+}
+
+#[test]
+fn quoted_resource_attribute_keys_do_not_widen_alignment() {
+    assert_format(
+        "mock.test.Resource { a = 1 'a.much.longer.key' = 2 longer = 3 }",
+        "mock.test.Resource {\n  a      = 1\n  'a.much.longer.key' = 2\n  longer = 3\n}\n",
     );
 }
 
@@ -802,6 +938,7 @@ let r = read mock.test.Resource { name = 'r' }
 mock.test.Resource { let local = 1 name = 'r' directives { prevent_destroy = false } }
 let ready = wait r { until = r.status == 'ready' timeout = 2min depends_on = [r, instance.r] }
 let values = [1, 1.5, -2, 1s, true, 's', "value ${f(1, 2)}", { value = 1 }, ['nested'],]
+let empty_values = [,]
 let object = { 'quoted' = 1, name = {}, statement { condition { test = 'x' } } }
 let computed = (f(1, 2) |> f() ?? fallback) as String
 let composition = f >> f

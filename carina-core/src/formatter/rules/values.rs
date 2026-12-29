@@ -1,26 +1,26 @@
 //! Lists and inline types share token emission and entry formatting.
 
-use super::super::cst::{CstChild, CstNode, Token};
+use super::super::cst::{CstChild, CstNode};
 use super::super::format::Formatter;
-use super::super::writer::ListPart;
 
 struct ListItem<'a> {
     child: &'a CstChild,
-    comma: Option<&'a Token>,
+    comma_end: Option<usize>,
 }
 
-fn list_items<'a>(children: impl IntoIterator<Item = &'a CstChild>) -> Vec<ListItem<'a>> {
-    let mut items: Vec<ListItem<'a>> = Vec::new();
-    for child in children {
-        if let CstChild::Token(token) = child
-            && token.text == ","
-        {
-            items.last_mut().expect("comma follows an element").comma = Some(token);
-        } else {
-            items.push(ListItem { child, comma: None });
-        }
-    }
-    items
+fn is_comma(child: &CstChild) -> bool {
+    matches!(child, CstChild::Token(token) if token.text == ",")
+}
+
+fn list_items(children: &[CstChild]) -> impl Iterator<Item = ListItem<'_>> {
+    children.split_inclusive(is_comma).filter_map(|segment| {
+        let child = segment.first().filter(|child| !is_comma(child))?;
+        let comma_end = segment
+            .last()
+            .filter(|child| is_comma(child))
+            .map(CstChild::end);
+        Some(ListItem { child, comma_end })
+    })
 }
 
 impl Formatter {
@@ -94,7 +94,7 @@ impl Formatter {
             unreachable!("list close")
         };
         let children = &node.children[1..node.children.len() - 1];
-        let items = list_items(children);
+        let items: Vec<_> = list_items(children).collect();
         // Only direct gaps determine list layout. A line comment or a newline
         // inside a nested expression must not promote the enclosing list.
         let mut from = open.span.end;
@@ -115,90 +115,41 @@ impl Formatter {
             self.writer.indent_more();
         }
         if items.is_empty() {
-            if multiline {
-                self.writer
-                    .list_comments_before(close.span.start, true, true);
-            } else {
-                self.writer.empty_list_comments_before(close.span.start);
-            }
-        } else {
-            self.writer.begin_sequence(multiline);
             self.writer
-                .list_comments_before(items[0].child.start(), multiline, true);
-            self.writer.end_piece(0, String::new(), ListPart::Leading);
-            for (i, item) in items.iter().enumerate() {
+                .empty_list_comments_before(close.span.start, multiline);
+        } else {
+            self.writer.begin_items();
+            for (index, item) in items.iter().enumerate() {
+                self.writer
+                    .list_leading_before(item.child.start(), multiline);
                 if multiline {
                     self.writer.indent();
                 }
                 self.format_child(item.child);
-                let key = if sorted {
+                if multiline {
+                    self.writer.comma();
+                }
+                let next = items.get(index + 1);
+                let to = next.map_or(close.span.start, |item| item.child.start());
+                self.writer.list_trailing_comments(
+                    item.child.end(),
+                    to,
+                    item.comma_end,
+                    next.is_some(),
+                );
+                if multiline {
+                    self.writer.newline();
+                }
+                let sort_key = sorted.then(|| {
                     item.child
                         .first_token()
                         .map(|token| token.text.clone())
                         .unwrap_or_default()
-                } else {
-                    String::new()
-                };
-                self.writer.end_piece(i, key, ListPart::Element);
-
-                let next = items.get(i + 1);
-                let to = next.map_or(close.span.start, |item| item.child.start());
-                let gap = self.writer.gap(item.child.end(), to);
-                let comma_line_end = item.comma.and_then(|comma| {
-                    self.writer
-                        .gap(comma.span.end, to)
-                        .comments
-                        .into_iter()
-                        .take_while(|comment| comment.same_line)
-                        .last()
-                        .map(|comment| comment.end)
                 });
-                let mut run_len = 0;
-                let mut run_ends_line = false;
-                for comment in &gap.comments {
-                    let on_comma_line = item
-                        .comma
-                        .is_some_and(|comma| comment.start >= comma.span.end)
-                        && comma_line_end.is_some_and(|end| comment.end <= end);
-                    if !comment.same_line && !on_comma_line {
-                        break;
-                    }
-                    run_len += 1;
-                    if comment.line {
-                        run_ends_line = true;
-                        break;
-                    }
-                }
-                // Attach the complete initial run together. Moving an earlier
-                // block comment past a trailing line comment changes order.
-                for (index, comment) in gap.comments.iter().enumerate() {
-                    let trailing = index < run_len && (run_ends_line || next.is_none());
-                    let part = if trailing {
-                        ListPart::Trailing
-                    } else if next.is_some() {
-                        ListPart::Leading
-                    } else {
-                        ListPart::Tail
-                    };
-                    self.writer
-                        .list_comments_before(comment.end, multiline, !trailing);
-                    self.writer
-                        .end_piece(if trailing { i } else { i + 1 }, String::new(), part);
-                }
-                if multiline || next.is_some() {
-                    if let Some(comma) = item.comma {
-                        // Gap comments have already been written in source
-                        // order. Reassembly attaches them around this real
-                        // comma without giving a rule ownership of their text.
-                        self.token(comma);
-                    } else {
-                        debug_assert!(next.is_none(), "only the final comma may be absent");
-                        self.writer.comma();
-                    }
-                    self.writer.end_piece(i, String::new(), ListPart::Comma);
-                }
+                self.writer.end_item(sort_key);
             }
-            self.writer.finish_sequence();
+            self.writer.finish_items(if multiline { "" } else { ", " });
+            self.writer.list_leading_before(close.span.start, multiline);
         }
         if multiline {
             self.writer.newline();
@@ -211,27 +162,15 @@ impl Formatter {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::formatter::cst::Span;
-    use std::cell::Cell;
+    use crate::formatter::{FormatConfig, format};
 
     #[test]
-    fn pairing_list_elements_and_commas_visits_each_child_once() {
-        let mut children = Vec::new();
-        for index in 0..10_000 {
-            children.push(CstChild::Token(Token::new(
-                index.to_string(),
-                Span::new(index * 2, index * 2 + 1),
-            )));
-            children.push(CstChild::Token(Token::new(
-                ",".into(),
-                Span::new(index * 2 + 1, index * 2 + 2),
-            )));
-        }
-        let visits = Cell::new(0);
-        let items = list_items(children.iter().inspect(|_| visits.set(visits.get() + 1)));
-        assert_eq!(visits.get(), children.len());
-        assert_eq!(items.len(), 10_000);
-        assert!(items.iter().all(|item| item.comma.is_some()));
+    fn many_list_items_use_only_synthesized_commas() {
+        let elements: Vec<_> = (0..2_048).map(|index| index.to_string()).collect();
+        let source = format!("let xs=[{},]", elements.join(" ,"));
+        let expected = format!("let xs = [{}]\n", elements.join(", "));
+        let actual = format(&source, &FormatConfig::default()).unwrap();
+        assert_eq!(actual, expected);
+        assert_eq!(format(&actual, &FormatConfig::default()).unwrap(), actual);
     }
 }

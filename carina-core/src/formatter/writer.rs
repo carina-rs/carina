@@ -2,8 +2,11 @@
 
 use std::collections::VecDeque;
 
+use pest::iterators::{Pair, Pairs};
+
 use super::config::FormatConfig;
 use super::cst::{Span, Token};
+use super::parser::Rule;
 use crate::parser::{encode_string_literal, unescape_string};
 
 // Neither comments nor their text can be taken out of the writer. Each removal
@@ -54,22 +57,6 @@ pub(super) struct BlockGap {
     pub comma_end: Option<usize>,
 }
 
-#[derive(Debug, Clone, Copy)]
-pub(super) enum ListPart {
-    Leading,
-    Element,
-    Comma,
-    Trailing,
-    Tail,
-}
-
-struct Piece {
-    index: usize,
-    key: String,
-    part: ListPart,
-    written: Written,
-}
-
 // Preserve lexical and whitespace state together with each fragment's bytes.
 struct Written {
     text: String,
@@ -77,19 +64,9 @@ struct Written {
     line_comment: bool,
 }
 
-#[derive(Default)]
-struct RenderedItem {
-    key: String,
-    leading: Vec<Written>,
-    element: Vec<Written>,
-    comma: Vec<Written>,
-    trailing: Vec<Written>,
-}
-
-struct Sequence {
+struct Items {
     prefix: Written,
-    pieces: Vec<Piece>,
-    multiline: bool,
+    written: Vec<(Option<String>, Written)>,
 }
 
 pub(super) struct Writer {
@@ -101,7 +78,7 @@ pub(super) struct Writer {
     comments: VecDeque<Comment>,
     indent: usize,
     indent_unit: String,
-    sequences: Vec<Sequence>,
+    items: Vec<Items>,
 }
 
 impl std::fmt::Debug for Writer {
@@ -113,28 +90,36 @@ impl std::fmt::Debug for Writer {
 }
 
 impl Writer {
-    pub fn new(source: &str, config: &FormatConfig) -> Self {
+    pub fn new(source: &str, pairs: Pairs<'_, Rule>, config: &FormatConfig) -> Self {
+        let mut spans = Vec::new();
+        for pair in pairs {
+            collect_comment_spans(pair, &mut spans);
+        }
+        Self::from_comment_spans(source, spans, config)
+    }
+
+    fn from_comment_spans(
+        source: &str,
+        spans: impl IntoIterator<Item = Span>,
+        config: &FormatConfig,
+    ) -> Self {
         Self {
             output: String::new(),
             content_end: 0,
             line_comment: false,
             source: source.to_owned(),
-            comments: VecDeque::new(),
+            comments: spans
+                .into_iter()
+                .map(|span| {
+                    let text = source[span.start..span.end].to_owned();
+                    let line = !text.starts_with("/*");
+                    Comment { span, text, line }
+                })
+                .collect(),
             indent: 0,
             indent_unit: config.indent_string(),
-            sequences: Vec::new(),
+            items: Vec::new(),
         }
-    }
-
-    pub fn collect_comment(&mut self, span: Span) {
-        let text = self.source[span.start..span.end].to_owned();
-        let line = !text.starts_with("/*");
-        debug_assert!(
-            self.comments
-                .back()
-                .is_none_or(|last| last.span.end <= span.start)
-        );
-        self.comments.push_back(Comment { span, text, line });
     }
 
     pub fn indent_more(&mut self) {
@@ -151,6 +136,7 @@ impl Writer {
         let mut gap = Gap::default();
         let mut cursor = from;
         let mut crossed_newline = false;
+        let mut after_line_comment = false;
         let start = self.comments.partition_point(|c| c.span.start < from);
         let end = self.comments.partition_point(|c| c.span.start < to);
         for comment in self.comments.range(start..end) {
@@ -160,10 +146,11 @@ impl Writer {
                 start: comment.span.start,
                 end: comment.span.end,
                 line: comment.line,
-                same_line: !crossed_newline,
+                same_line: !crossed_newline && !after_line_comment,
                 same_line_as_to: false,
                 blank_before: newlines > 1,
             });
+            after_line_comment |= comment.line;
             cursor = comment.span.end;
         }
         let newlines = newline_count(&self.source[cursor..to]);
@@ -287,36 +274,38 @@ impl Writer {
         self.comments.front().is_some_and(|c| c.span.start < to)
     }
 
-    // Queue removal always writes the complete comment to the private output.
+    // Every queue removal appends the complete comment and protects its own
+    // whitespace. Layout helpers can choose spacing, but cannot take its text.
+    fn append_comment(&mut self) -> bool {
+        let comment = self.comments.pop_front().expect("unwritten comment");
+        self.append(&comment.text, comment.line);
+        self.content_end = self.output.len();
+        comment.line
+    }
+
     fn append_inline_comment(&mut self, spaces: usize, continuation: bool) {
-        if let Some(comment) = self.comments.pop_front() {
-            if self.line_has_content() {
-                self.trim_inline_space();
-                self.append(&" ".repeat(spaces), false);
-            }
-            self.append(&comment.text, comment.line);
-            self.content_end = self.output.len();
-            if continuation {
-                if comment.line {
-                    self.newline();
-                    self.append(&self.indent_unit.repeat(self.indent + 1), false);
-                } else {
-                    self.space();
-                }
+        if self.line_has_content() {
+            self.trim_inline_space();
+            self.append(&" ".repeat(spaces), false);
+        }
+        let line = self.append_comment();
+        if continuation {
+            if line {
+                self.newline();
+                self.append(&self.indent_unit.repeat(self.indent + 1), false);
+            } else {
+                self.space();
             }
         }
     }
 
     fn append_own_comment(&mut self) {
-        if let Some(comment) = self.comments.pop_front() {
-            if !self.output.is_empty() {
-                self.newline();
-            }
-            self.indent();
-            self.append(&comment.text, comment.line);
-            self.content_end = self.output.len();
+        if !self.output.is_empty() {
             self.newline();
         }
+        self.indent();
+        self.append_comment();
+        self.newline();
     }
 
     pub fn inline_before(&mut self, to: usize) {
@@ -339,12 +328,11 @@ impl Writer {
         } = layout;
         let gap = self.gap(from, to);
         let is_own = |c: &CommentFacts| {
-            !c.same_line
-                || (style == BlankLines::Map
-                    && !tail
-                    && !c.line
-                    && c.same_line_as_to
-                    && comma_end.is_some_and(|end| c.start >= end))
+            if style == BlankLines::Map {
+                !trails_previous_item(c, comma_end, !tail)
+            } else {
+                !c.same_line
+            }
         };
         let has_own = gap.comments.iter().any(is_own);
         let blank_above = !first
@@ -432,143 +420,95 @@ impl Writer {
         }
     }
 
-    /// Render list fragments in source order. Their attachment to an element
-    /// is applied only after all fragments have been written.
-    pub fn list_comments_before(&mut self, to: usize, multiline: bool, leading: bool) {
+    pub fn list_leading_before(&mut self, to: usize, multiline: bool) {
         while self.has_comment_before(to) {
-            if leading && multiline {
+            if multiline {
                 self.append_own_comment();
-            } else if let Some(comment) = self.comments.pop_front() {
-                if !leading {
-                    self.append(" ", false);
-                }
-                self.append(&comment.text, comment.line);
-                self.content_end = self.output.len();
-                if leading {
-                    self.append(" ", false);
-                }
+            } else {
+                self.append_comment();
+                self.append(" ", false);
             }
         }
     }
 
-    pub fn empty_list_comments_before(&mut self, to: usize) {
+    pub fn list_trailing_comments(
+        &mut self,
+        from: usize,
+        to: usize,
+        comma_end: Option<usize>,
+        has_next: bool,
+    ) {
+        let gap = self.gap(from, to);
+        for _ in gap
+            .comments
+            .iter()
+            .take_while(|comment| trails_previous_item(comment, comma_end, has_next))
+        {
+            self.append_inline_comment(1, false);
+        }
+    }
+
+    pub fn empty_list_comments_before(&mut self, to: usize, multiline: bool) {
         let mut first = true;
         while self.has_comment_before(to) {
-            if let Some(comment) = self.comments.pop_front() {
+            if multiline {
+                self.append_own_comment();
+            } else {
                 if !first {
                     self.append(" ", false);
                 }
-                self.append(&comment.text, comment.line);
-                self.content_end = self.output.len();
-                first = false;
+                self.append_comment();
             }
+            first = false;
         }
     }
 
-    // Only a missing trailing list comma is synthesized by layout rules.
+    // List commas are layout, so synthesizing one never flushes the queue.
     pub fn comma(&mut self) {
         self.append(",", false);
     }
 
-    pub fn begin_sequence(&mut self, multiline: bool) {
+    pub fn begin_items(&mut self) {
         let prefix = self.take_output();
-        self.sequences.push(Sequence {
+        self.items.push(Items {
             prefix,
-            pieces: Vec::new(),
-            multiline,
+            written: Vec::new(),
         });
     }
 
-    pub fn end_piece(&mut self, index: usize, key: String, part: ListPart) {
+    /// Each boundary encloses leading comments, the element, its optional
+    /// layout comma, trailing comments, and its optional final newline.
+    pub fn end_item(&mut self, sort_key: Option<String>) {
         let written = self.take_output();
-        self.sequences
+        self.items
             .last_mut()
-            .expect("open sequence")
-            .pieces
-            .push(Piece {
-                index,
-                key,
-                part,
-                written,
-            });
+            .expect("open items")
+            .written
+            .push((sort_key, written));
     }
 
-    /// Every written fragment is assigned to exactly one item or to the tail.
-    /// Stable sorting and joining merely permutes these already-written bytes.
-    pub fn finish_sequence(&mut self) {
-        let sequence = self.sequences.pop().expect("open sequence");
-        let mut groups = Vec::<RenderedItem>::new();
-        let mut separators = Vec::new();
-        let mut tail = Vec::new();
-        for piece in sequence.pieces {
-            if matches!(piece.part, ListPart::Tail) {
-                tail.push(piece.written);
-                continue;
+    /// Stable sorting only permutes complete, contiguously written items.
+    pub fn finish_items(&mut self, separator: &str) {
+        assert!(
+            self.output.is_empty(),
+            "every item must have an end boundary"
+        );
+        let mut items = self.items.pop().expect("open items");
+        items.written.sort_by(|(a, _), (b, _)| a.cmp(b));
+        self.append_written(items.prefix);
+        for (index, (_, written)) in items.written.into_iter().enumerate() {
+            if index > 0 {
+                self.append(separator, false);
             }
-            if matches!(piece.part, ListPart::Comma) && !sequence.multiline {
-                separators.push(piece.written);
-                continue;
-            }
-            if groups.len() <= piece.index {
-                groups.resize_with(piece.index + 1, RenderedItem::default);
-            }
-            let group = &mut groups[piece.index];
-            match piece.part {
-                ListPart::Leading => group.leading.push(piece.written),
-                ListPart::Element => {
-                    group.key = piece.key;
-                    group.element.push(piece.written);
-                }
-                ListPart::Comma => group.comma.push(piece.written),
-                ListPart::Trailing => group.trailing.push(piece.written),
-                ListPart::Tail => unreachable!(),
-            }
-        }
-        // Preserve even an unfinished fragment if finish() closes the sequence.
-        let unfinished = self.take_output();
-        if !unfinished.text.is_empty() {
-            tail.push(unfinished);
-        }
-        groups.sort_by(|a, b| a.key.cmp(&b.key));
-        let mut separators = separators.into_iter();
-        self.append_written(sequence.prefix);
-        for (i, group) in groups.into_iter().enumerate() {
-            if i > 0 {
-                if sequence.multiline {
-                    self.newline();
-                } else {
-                    self.append_written(separators.next().expect("one real comma per separator"));
-                    self.append(" ", false);
-                }
-            }
-            for written in group
-                .leading
-                .into_iter()
-                .chain(group.element)
-                .chain(group.comma)
-                .chain(group.trailing)
-            {
-                self.append_written(written);
-            }
-        }
-        // No fragment, including a separator, can be silently discarded.
-        for separator in separators {
-            self.append_written(separator);
-        }
-        if !tail.is_empty() {
-            if sequence.multiline {
-                self.newline();
-            }
-            for written in tail {
-                self.append_written(written);
-            }
+            self.append_written(written);
         }
     }
 
     pub fn finish(mut self) -> String {
-        while !self.sequences.is_empty() {
-            self.finish_sequence();
-        }
+        assert!(
+            self.items.is_empty(),
+            "every item sequence must be finished"
+        );
         self.indent = 0;
         while !self.comments.is_empty() {
             self.append_own_comment();
@@ -579,6 +519,33 @@ impl Writer {
         }
         self.append("\n", false);
         self.output
+    }
+}
+
+// Maps and lists have the same ownership rule. A post-comma block comment
+// beside the next element leads it; other comments on the item line trail it.
+fn trails_previous_item(comment: &CommentFacts, comma_end: Option<usize>, has_next: bool) -> bool {
+    comment.same_line
+        && !(has_next
+            && !comment.line
+            && comment.same_line_as_to
+            && comma_end.is_some_and(|end| comment.start >= end))
+}
+
+// This walk is independent of CST construction. String interpolation comments
+// stay in their opaque string token, and nested block comments stay in theirs.
+fn collect_comment_spans(pair: Pair<'_, Rule>, spans: &mut Vec<Span>) {
+    match pair.as_rule() {
+        Rule::line_comment | Rule::block_comment => {
+            let span = pair.as_span();
+            spans.push(Span::new(span.start(), span.end()));
+        }
+        Rule::string => {}
+        _ => {
+            for child in pair.into_inner() {
+                collect_comment_spans(child, spans);
+            }
+        }
     }
 }
 
@@ -638,10 +605,10 @@ mod tests {
             (2, "1 # c\n   x\n"),
             (3, "1 # c\n    x\n"),
         ] {
-            let mut writer = Writer::new(source, &FormatConfig::default());
-            writer.collect_comment(Span::new(2, 5));
+            let mut writer =
+                Writer::from_comment_spans(source, [Span::new(2, 5)], &FormatConfig::default());
             writer.token(&Token::new("1".into(), Span::new(0, 1)));
-            writer.list_comments_before(6, false, false);
+            writer.append_inline_comment(1, false);
             match action {
                 0 => {}
                 1 => writer.comma(),
@@ -655,40 +622,55 @@ mod tests {
     }
 
     #[test]
-    fn sequence_reassembly_keeps_each_fragments_line_comment_state() {
-        let source = "1 # c1\n/* c2 */";
-        let mut writer = Writer::new(source, &FormatConfig::default());
-        for text in ["# c1", "/* c2 */"] {
-            let start = source.find(text).unwrap();
-            writer.collect_comment(Span::new(start, start + text.len()));
-        }
-        writer.begin_sequence(false);
-        writer.token(&Token::new("1".into(), Span::new(0, 1)));
-        writer.end_piece(0, String::new(), ListPart::Element);
-        writer.list_comments_before(7, false, false);
-        writer.end_piece(0, String::new(), ListPart::Trailing);
-        writer.list_comments_before(source.len(), false, false);
-        writer.end_piece(0, String::new(), ListPart::Trailing);
-        writer.finish_sequence();
-        assert_eq!(writer.finish(), "1 # c1\n   /* c2 */\n");
+    fn whole_items_keep_line_comment_state_when_joined() {
+        let source = "b # c\na";
+        let mut writer =
+            Writer::from_comment_spans(source, [Span::new(2, 5)], &FormatConfig::default());
+        writer.begin_items();
+        writer.token(&Token::new("b".into(), Span::new(0, 1)));
+        writer.append_inline_comment(1, false);
+        writer.end_item(None);
+        writer.token(&Token::new("a".into(), Span::new(6, 7)));
+        writer.end_item(None);
+        writer.finish_items(", ");
+        assert_eq!(writer.finish(), "b # c\n  , a\n");
+    }
+
+    #[test]
+    fn whole_items_sort_stably_and_keep_leading_comments() {
+        let source = "/* b */ b, a, c";
+        let mut writer =
+            Writer::from_comment_spans(source, [Span::new(0, 7)], &FormatConfig::default());
+        writer.begin_items();
+        writer.inline_before(8);
+        writer.token(&Token::new("b".into(), Span::new(8, 9)));
+        writer.end_item(Some("second".into()));
+        writer.token(&Token::new("a".into(), Span::new(11, 12)));
+        writer.end_item(Some("first".into()));
+        writer.token(&Token::new("c".into(), Span::new(14, 15)));
+        writer.end_item(Some("second".into()));
+        writer.finish_items(", ");
+        assert_eq!(writer.finish(), "a, /* b */ b, c\n");
     }
 
     #[test]
     fn finish_writes_comments_never_requested_by_a_rule() {
-        let mut writer = Writer::new("# first\n/* last */", &FormatConfig::default());
-        writer.collect_comment(Span::new(0, 7));
-        writer.collect_comment(Span::new(8, 18));
+        let writer = Writer::from_comment_spans(
+            "# first\n/* last */",
+            [Span::new(0, 7), Span::new(8, 18)],
+            &FormatConfig::default(),
+        );
         assert_eq!(writer.finish(), "# first\n/* last */\n");
     }
 
     #[test]
     fn gap_facts_count_pest_newlines_outside_comment_bodies() {
         let source = "{ /* a\r\nb */ # c\r\n\r\n/* d */\r\n}";
-        let mut writer = Writer::new(source, &FormatConfig::default());
-        for text in ["/* a\r\nb */", "# c", "/* d */"] {
+        let spans = ["/* a\r\nb */", "# c", "/* d */"].map(|text| {
             let start = source.find(text).unwrap();
-            writer.collect_comment(Span::new(start, start + text.len()));
-        }
+            Span::new(start, start + text.len())
+        });
+        let writer = Writer::from_comment_spans(source, spans, &FormatConfig::default());
         let facts = writer.gap(1, source.len() - 1);
         assert_eq!(facts.comments.len(), 3);
         assert!(facts.comments[0].same_line);
