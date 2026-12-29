@@ -355,7 +355,7 @@ pub(super) fn parse_type_expr_fragment(
 }
 
 #[cfg(test)]
-pub(super) fn parse_rule_for_test(
+pub(crate) fn parse_rule_for_test(
     rule: Rule,
     input: &str,
 ) -> Result<Pairs<'_, Rule>, pest::error::Error<Rule>> {

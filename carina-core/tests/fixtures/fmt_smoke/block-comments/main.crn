@@ -1,0 +1,51 @@
+// Module declaration
+let child = use {  # source block
+  source = './module'  /* source */
+}  # module
+
+let instance = child {
+  name = 'example'  // input
+}  /* instance */
+
+let resource = mock.test.Resource {  # resource body
+  name = 'example'  /* name */  # name tail
+
+  // Keep the directive defaults explicit
+
+  directives {}  // empty directives
+
+  tags = {
+    Name = 'example'  # tag
+    statement {
+      condition {
+        test = 'present'
+      }  // condition
+    }  /* statement */
+  }
+
+  /* last resource comment */
+}  # resource
+
+let ready = wait resource {
+  until = resource.status == 'ready'  # predicate
+
+  // Timeout group
+  timeout = 1min
+}  /* ready */
+
+for name in ['example'] {  # loop
+  let suffix = name  // binding
+  child {
+    name = suffix
+  }  # child call
+}
+
+if true {
+  let name = 'yes'
+  child {
+    name = name
+  }
+}  # choose fallback
+else {
+  child {}  /* fallback */
+}

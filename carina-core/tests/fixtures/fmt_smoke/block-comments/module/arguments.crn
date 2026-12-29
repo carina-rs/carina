@@ -1,0 +1,12 @@
+arguments {  # inputs
+  name: String {  // name options
+    description = 'Resource name'  # description
+
+    validation {  /* validation body */
+      condition     = name != ''  // condition
+      error_message = 'Name must not be empty'
+    }  # validation
+  }  /* name */
+
+  require name != '', 'Name required'  # requirement
+}

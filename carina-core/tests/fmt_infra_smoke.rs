@@ -20,6 +20,24 @@ fn fixture_dir(name: &str) -> PathBuf {
     manifest_dir.join("tests/fixtures/fmt_smoke").join(name)
 }
 
+#[test]
+fn fmt_block_comments_fixture_is_canonical() {
+    let root = fixture_dir("block-comments");
+    for file in [
+        "main.crn",
+        "exports.crn",
+        "providers.crn",
+        "backend.crn",
+        "module/arguments.crn",
+        "module/attributes.crn",
+    ] {
+        let source = fs::read_to_string(root.join(file)).unwrap();
+        let first = format(&source, &FormatConfig::default()).unwrap();
+        assert_eq!(first, source, "canonical fixture: {file}");
+        assert_eq!(format(&first, &FormatConfig::default()).unwrap(), first);
+    }
+}
+
 fn format_all_crn_files(dir: &PathBuf) -> Result<(), String> {
     let config = FormatConfig::default();
     let entries = fs::read_dir(dir).map_err(|e| format!("read_dir {}: {}", dir.display(), e))?;

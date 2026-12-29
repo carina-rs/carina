@@ -1,0 +1,4 @@
+attributes {  // module outputs
+  name: String = name  # name output
+  /* end attributes */
+}
