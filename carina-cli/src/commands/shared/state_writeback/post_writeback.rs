@@ -1,6 +1,7 @@
 use super::{
-    ApplyStateSave, ApplyStateSaveInputs, AssembledState, CheckpointResult, DeletedInstanceKey,
-    HashSet, ResourceId, StateAssemblyContext, StateFile, build_state_after_apply_with_comparisons,
+    AbsoluteBindingAddress, ApplyStateSave, ApplyStateSaveInputs, AssembledState, CheckpointResult,
+    DeletedInstanceKey, HashSet, ModuleSource, Resource, ResourceId, StateAssemblyContext,
+    StateFile, build_state_after_apply_with_comparisons, execution_resources,
 };
 use crate::commands::shared::incremental_state_saver::{
     FinalStateBase, FinalStateWrite, MidRunStateWriter, StateWriteSerial,
@@ -9,33 +10,30 @@ use crate::commands::shared::managed_refresh::{MissingStateRetirements, SkippedR
 use crate::error::AppError;
 #[cfg(test)]
 use crate::error::StateRowFailure;
+use carina_core::resource::NoPlaceholder;
 
-/// Final writeback and the same execution's outcome identities for exports.
-pub(crate) struct PostWritebackState {
+/// Final writeback, outcome identities and resources, including runtime children,
+/// from the same execution.
+pub(crate) struct PostWritebackState<S = ModuleSource> {
     write: FinalStateWrite,
     execution_identities: HashSet<ResourceId>,
+    resources: Vec<Resource<S, NoPlaceholder, AbsoluteBindingAddress, ()>>,
 }
 
-impl PostWritebackState {
+impl<S: Clone> PostWritebackState<S> {
     pub(super) fn post_apply_states(
         &self,
-        resources: &[super::Resource<
-            super::ModuleSource,
-            carina_core::resource::NoPlaceholder,
-            super::AbsoluteBindingAddress,
-            (),
-        >],
         data_source_values: &super::ExecutableDataSourceValues,
-    ) -> super::PostApplyStates {
+    ) -> super::PostApplyStates<S> {
         let observations = super::managed_observations::ManagedObservations::from_saved_state(
             self.write.state(),
-            resources
+            self.resources
                 .iter()
                 .map(|resource| &resource.id)
                 .chain(self.execution_identities.iter()),
         );
         super::PostApplyStates::from_observations(
-            resources,
+            &self.resources,
             observations,
             data_source_values.to_values(),
             self.write.state(),
@@ -53,6 +51,15 @@ impl PostWritebackState {
     #[cfg(test)]
     pub(crate) fn into_parts(self) -> (StateFile, Vec<StateRowFailure>) {
         self.write.into_parts()
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_resources_for_test(
+        mut self,
+        resources: &[Resource<S, NoPlaceholder, AbsoluteBindingAddress, ()>],
+    ) -> Self {
+        self.resources = resources.to_vec();
+        self
     }
 }
 
@@ -82,7 +89,7 @@ impl<S: Clone> ApplyStateSaveInputs<S> {
         &self,
         base: FinalStateBase,
         result: &CheckpointResult<S>,
-    ) -> PostWritebackState {
+    ) -> PostWritebackState<S> {
         let write = FinalStateWrite::after_apply(base, self, result);
         let execution_identities = result
             .applied_states
@@ -98,6 +105,9 @@ impl<S: Clone> ApplyStateSaveInputs<S> {
         PostWritebackState {
             write,
             execution_identities,
+            resources: execution_resources(&self.sorted_resources, result)
+                .map(|resource| resource.as_resource().clone())
+                .collect(),
         }
     }
 
@@ -117,7 +127,7 @@ impl<S: Clone> ApplyStateSaveInputs<S> {
         &self,
         state: StateFile,
         result: &CheckpointResult<S>,
-    ) -> PostWritebackState {
+    ) -> PostWritebackState<S> {
         self.build_final_state(FinalStateBase::for_test(Some(state)), result)
     }
 

@@ -169,6 +169,8 @@ locked state, rather than using its embedded historical state as authorization.
 
 If the state is already locked by another process, Carina displays the lock holder, lock ID, operation, and last update and expiry times in UTC. The message explains that a previous run may have been interrupted before releasing the lock; if so, the lock expires on its own at the displayed time. A running process keeps extending its lock's expiry. If no other run is using the state, it suggests `carina force-unlock` to release the lock sooner.
 
+If an apply fails and Carina then cannot release its own lock, it prints a warning with the reason, followed by the error that made the apply fail. When the lock may still be held, the warning includes the `carina force-unlock` command to run.
+
 ## Bootstrap
 
 When an S3 backend is configured but its bucket does not exist, `carina apply` creates it before applying other changes if `auto_create` is enabled (the default). The backend uses its own S3 client and AWS SDK credential chain to create a private bucket with public access blocked. No `provider aws` block is required. The bucket is not recorded in state or added to any `.crn` file.
