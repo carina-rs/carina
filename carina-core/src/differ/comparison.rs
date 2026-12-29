@@ -851,9 +851,25 @@ pub(super) fn planned_values_equal<
     )
 }
 
-/// Compare plaintext provider material with the final desired value through
-/// the same canonical attribute projection and typed comparison as planning.
-/// Missing comparison evidence and comparison failures grant no release.
+fn canonical_planned_values_equal<R: ReferenceEquality>(
+    stored: Option<&Value>,
+    desired: Option<&Value>,
+    attr_type: Option<&AttributeType>,
+    defs: &BTreeMap<String, AttributeType>,
+    context: &ComparisonContext<'_, R>,
+) -> bool {
+    match (stored, desired) {
+        (None, None) => true,
+        (Some(stored), Some(desired)) => {
+            planned_values_equal(stored, desired, attr_type, defs, context)
+        }
+        _ => false,
+    }
+}
+
+/// Compare plaintext provider material with the final desired value through planning's
+/// canonical projection and typed comparison; two absent projections are equal and one is different.
+/// Missing configured attributes, unknown values and comparison failures return false.
 pub fn public_final_desired_matches_provider(
     provider: &crate::resource::Value,
     desired: &crate::validation::admission::final_input::FinalDesiredAttributes,
@@ -879,12 +895,8 @@ pub fn public_final_desired_matches_provider(
     };
     let provider = canonical(provider);
     let desired_value = canonical(desired_value);
-    let provider = provider
-        .get(key)
-        .expect("canonical projection retains the key");
-    let desired_value = desired_value
-        .get(key)
-        .expect("canonical projection retains the key");
+    let provider = provider.get(key);
+    let desired_value = desired_value.get(key);
     let attr_type = schema.and_then(|schema| schema.attributes.get(key).map(|a| &a.attr_type));
     let defs = schema
         .map(|schema| &schema.defs)
@@ -892,7 +904,7 @@ pub fn public_final_desired_matches_provider(
     match desired.prepared_comparison() {
         Some((resource, references)) => {
             crate::differ::PlanningComparison::with_references(references, resource, |context| {
-                planned_values_equal(
+                canonical_planned_values_equal(
                     provider,
                     desired_value,
                     attr_type,
@@ -904,7 +916,7 @@ pub fn public_final_desired_matches_provider(
         }
         // Only test-utils constructors omit the final preparation evidence.
         None => crate::differ::ObservationComparison::with_observation(|context| {
-            planned_values_equal(
+            canonical_planned_values_equal(
                 provider,
                 desired_value,
                 attr_type,
@@ -2293,6 +2305,94 @@ pub(super) fn find_changed_attributes(
 mod tests {
     use super::*;
     use crate::schema::{DslTransform, TypeIdentity};
+
+    #[test]
+    fn public_final_desired_matches_provider_empty_struct_table() {
+        use crate::resource::{ConcreteValue, Value};
+        use crate::schema::{
+            CompiledAttributeSchema as AttributeSchema, CompiledStructField as StructField,
+        };
+        use crate::validation::admission::final_input::FinalDesiredAttributes;
+
+        let with_fields = AttributeType::struct_(
+            "Config",
+            vec![
+                StructField::optional("list", AttributeType::list(AttributeType::string())).build(),
+            ],
+        );
+        let empty: Value = Value::Concrete(ConcreteValue::Map(IndexMap::new()));
+        let with_list = |items| {
+            Value::Concrete(ConcreteValue::Map(IndexMap::from([(
+                "list".into(),
+                Value::Concrete(ConcreteValue::List(items)),
+            )])))
+        };
+        let empty_list = with_list(vec![]);
+        let non_empty = with_list(vec![Value::Concrete(ConcreteValue::String("x".into()))]);
+
+        // Each row lists the provider value before the configured value.
+        for (case, attr_type, provider, configured, expected) in [
+            (
+                "empty_structs",
+                with_fields.clone(),
+                empty.clone(),
+                empty.clone(),
+                true,
+            ),
+            (
+                "empty_provider_non_empty_configured",
+                with_fields.clone(),
+                empty.clone(),
+                non_empty.clone(),
+                false,
+            ),
+            (
+                "non_empty_provider_empty_configured",
+                with_fields.clone(),
+                non_empty.clone(),
+                empty.clone(),
+                false,
+            ),
+            (
+                "empty_provider_configured_empty_list",
+                with_fields.clone(),
+                empty.clone(),
+                empty_list.clone(),
+                false,
+            ),
+            (
+                "provider_empty_list_empty_configured",
+                with_fields.clone(),
+                empty_list,
+                empty.clone(),
+                false,
+            ),
+            (
+                "equal_non_empty_structs",
+                with_fields,
+                non_empty.clone(),
+                non_empty,
+                true,
+            ),
+            (
+                "zero_field_marker_structs",
+                AttributeType::struct_("Marker", vec![]),
+                empty.clone(),
+                empty,
+                true,
+            ),
+        ] {
+            let schema = ResourceSchema::new("test.resource")
+                .attribute(AttributeSchema::optional("config", attr_type).build());
+            let desired =
+                FinalDesiredAttributes::for_test(IndexMap::from([("config".into(), configured)]));
+            assert_eq!(
+                public_final_desired_matches_provider(&provider, &desired, "config", Some(&schema)),
+                expected,
+                "{case}",
+            );
+        }
+    }
 
     fn public_comparison_hash(material: &crate::resource::Value) -> Value {
         crate::value::PersistedValue::encode_desired_value(
