@@ -310,9 +310,12 @@ output displays `(secret)`, and state stores an Argon2id hash.
 
 `secret()` may appear only as the complete value of a resource
 attribute, or of a literal map/struct field reached through that attribute's
-literal maps, structs and lists. A field in a literal list of structs is allowed;
-a bare list element is not. An intervening function call, conditional,
-interpolation or other expression ends that literal path.
+literal maps and structs. Nothing inside a list element may use it, blocks such
+as `rule { ... }` included, except a write-only field, which the provider never
+returns from a read. A provider can return list elements in a different order,
+so Carina could not tell which returned element holds the secret. An intervening
+function call, conditional, interpolation or other expression ends that literal
+path.
 
 The argument inside `secret()` may be an ordinary expression, such as
 `upper(env('DOC_SECRET'))` or `upper(producer.identifier)`. It cannot itself
@@ -332,13 +335,22 @@ mock.test.resource {
   comment = secret(upper(env("DOC_SECRET")))
   password = env("DOC_SECRET") |> secret()
   tags = { private = secret(env("DOC_SECRET")) public = public_part }
-  rules = [{ action = secret(env("DOC_SECRET")) }]
   lifecycle_configuration = {
     transition = { storage_class = secret(env("DOC_SECRET")) }
     transitions = [{ storage_class = "public" }]
   }
 }
 ```
+
+A list in state may still hold a secret hash, for example one written by an
+earlier Carina version. Carina then treats the whole list as secret: it shows
+`(secret)`, public fields included, and an `exports` value that reads the list
+is an error. Remove `secret()` from the list in the configuration and apply the
+change; once an apply has written the list, its public values are shown again.
+If nothing differs from the provider, `carina state refresh` does the same.
+If `ignore_changes` covers the list, no apply writes it: remove
+`ignore_changes` until an apply has written the list, or drop the `exports`
+value.
 
 Pipe positions are judged after expansion. The `password` pipe above expands to
 `secret(env("DOC_SECRET"))`; adding another stage makes it a function argument

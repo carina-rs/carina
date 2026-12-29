@@ -61,8 +61,15 @@ use carina_core::state_document::{
 fn persisted_attributes_from_test_json(
     attributes: impl IntoIterator<Item = (String, serde_json::Value)>,
 ) -> PersistedAttributes {
-    PersistedAttributes::from_encoded(attributes)
-        .expect("test state row contains valid persisted JSON")
+    let values = attributes.into_iter().map(|(key, value)| {
+        (
+            key,
+            serde_json::from_value::<PersistedValue>(value)
+                .expect("test value contains valid persisted JSON"),
+        )
+    });
+    PersistedAttributes::from_persisted_values(values)
+        .expect("test attributes contain typed persisted values")
 }
 
 /// Select persisted values that count as recorded write-only state.

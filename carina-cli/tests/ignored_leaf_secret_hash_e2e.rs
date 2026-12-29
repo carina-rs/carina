@@ -64,6 +64,37 @@ impl Scenario {
         masked
     }
 
+    fn seed_secret_leaves(&self, leaves: &[(&str, String)]) {
+        let state_path = self.project.path().join("carina.state.json");
+        let mut state: Value = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
+        let row = state["resources"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|row| row["binding"] == "sink")
+            .unwrap();
+        let identifier = row["current"]["identifier"].as_str().unwrap().to_string();
+        let provider_path = self.project.path().join("provider-state.json");
+        let mut provider: Value =
+            serde_json::from_slice(&fs::read(&provider_path).unwrap()).unwrap();
+        for (pointer, plaintext) in leaves {
+            let material: carina_core::resource::ExpandedValue =
+                carina_core::resource::Value::Concrete(
+                    carina_core::resource::ConcreteValue::String(plaintext.clone().into()),
+                );
+            let hash = carina_core::resource::SecretPayload::from_observation(material)
+                .hash(None)
+                .unwrap();
+            *row["current"]["attributes"].pointer_mut(pointer).unwrap() =
+                serde_json::json!({"$secret": hash.encoded_digest()});
+            *provider["states"][&identifier]
+                .pointer_mut(pointer)
+                .unwrap() = serde_json::json!(plaintext);
+        }
+        fs::write(state_path, serde_json::to_vec(&state).unwrap()).unwrap();
+        fs::write(provider_path, serde_json::to_vec(&provider).unwrap()).unwrap();
+    }
+
     fn attributes(&self) -> Value {
         let text = fs::read_to_string(self.project.path().join("carina.state.json")).unwrap();
         assert!(
@@ -177,12 +208,17 @@ fn reordered_secret_struct_list_refresh_keeps_provider_order_then_updates_once()
         "test.resource",
         "name = 'sink'\n\
          rules = [\n\
-           { action = secret('__MARKER__-a') conditions = [{ value = 'a' }] },\n\
-           { action = secret('__MARKER__-b') conditions = [{ value = 'b' }] }\n\
+           { action = 'seed-a' conditions = [{ value = 'a' }] },\n\
+           { action = 'seed-b' conditions = [{ value = 'b' }] }\n\
          ]",
     );
     scenario.run(&["init", "."]);
     scenario.run(&["apply", "--auto-approve", "--parallelism=1", "."]);
+    scenario.seed_secret_leaves(&[
+        ("/rules/0/action", format!("{}-a", scenario.marker)),
+        ("/rules/1/action", format!("{}-b", scenario.marker)),
+    ]);
+    let provider_before = fs::read(scenario.project.path().join("provider-state.json")).unwrap();
     let before = scenario.attributes();
     for rule in before["rules"].as_array().unwrap() {
         assert!(
@@ -194,20 +230,20 @@ fn reordered_secret_struct_list_refresh_keeps_provider_order_then_updates_once()
     scenario.write(
         "name = 'sink'\n\
          rules = [\n\
-           { action = secret('__MARKER__-b') conditions = [{ value = 'b' }] },\n\
-           { action = secret('__MARKER__-a') conditions = [{ value = 'a' }] }\n\
+           { action = 'public-b' conditions = [{ value = 'b' }] },\n\
+           { action = 'public-a' conditions = [{ value = 'a' }] }\n\
          ]",
     );
     scenario.run(&["state", "refresh", "."]);
     let refreshed = scenario.attributes();
-    assert!(refreshed["rules"][0]["conditions"][0]["value"] == "a");
-    assert!(refreshed["rules"][1]["conditions"][0]["value"] == "b");
-    for rule in refreshed["rules"].as_array().unwrap() {
-        assert!(
-            rule["action"][PERSISTED_SECRET_KEY].is_string(),
-            "refresh must keep each rule's secret action hashed"
-        );
-    }
+    assert!(
+        refreshed["rules"][PERSISTED_SECRET_KEY].is_string(),
+        "refresh must protect the legacy list as a whole"
+    );
+    assert!(
+        fs::read(scenario.project.path().join("provider-state.json")).unwrap() == provider_before,
+        "refresh must keep the provider's list order"
+    );
     let plan = scenario.run(&["plan", "."]);
     assert!(
         plan.contains("Plan: 0 to add, 1 to change, 0 to destroy."),
@@ -218,12 +254,8 @@ fn reordered_secret_struct_list_refresh_keeps_provider_order_then_updates_once()
     let applied = scenario.attributes();
     assert!(applied["rules"][0]["conditions"][0]["value"] == "b");
     assert!(applied["rules"][1]["conditions"][0]["value"] == "a");
-    for rule in applied["rules"].as_array().unwrap() {
-        assert!(
-            rule["action"][PERSISTED_SECRET_KEY].is_string(),
-            "accepted reordered rules must keep their secret actions hashed"
-        );
-    }
+    assert_eq!(applied["rules"][0]["action"], "public-b");
+    assert_eq!(applied["rules"][1]["action"], "public-a");
     let plan = scenario.run(&["plan", "."]);
     assert!(plan.contains("No changes."), "{plan}");
 }
@@ -353,7 +385,7 @@ fn ignored_nested_struct_leaf_in_sent_attribute_keeps_previous_secret_hash() {
 fn ignored_list_subtree_without_alignment_keeps_whole_hash_on_next_plan() {
     let initial = "name = 'sink'\n\
         lifecycle_configuration = {\n\
-          transitions = [{ storage_class = secret('__MARKER__') }, { storage_class = 'visible-member' }]\n\
+          transitions = [{ storage_class = 'seed-value' }, { storage_class = 'visible-member' }]\n\
           transition = { storage_class = 'before' }\n\
         }";
     let edited = "name = 'sink'\n\
@@ -364,6 +396,10 @@ fn ignored_list_subtree_without_alignment_keeps_whole_hash_on_next_plan() {
     let scenario = Scenario::new("test.resource", initial);
     scenario.run(&["init", "."]);
     scenario.run(&["apply", "--auto-approve", "--parallelism=1", "."]);
+    scenario.seed_secret_leaves(&[(
+        "/lifecycle_configuration/transitions/0/storage_class",
+        scenario.marker.clone(),
+    )]);
     scenario.attributes();
     scenario.write(&format!(
         "{edited}\ndirectives {{ ignore_changes = [lifecycle_configuration.transitions] }}"

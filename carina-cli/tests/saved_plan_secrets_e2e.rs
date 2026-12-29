@@ -507,7 +507,8 @@ let r = mock.test.resource { name = "seed" }
 let b = mock.test.resource {
   name = "b"
   rule { action = r.identifier }
-  rule { action = secret(env("SECRET_V")) }
+  rule { action = "allow" }
+  lifecycle_configuration = { transition = { storage_class = secret(env("SECRET_V")) } }
 }
 "#,
         ENV,
@@ -535,7 +536,8 @@ let b = mock.test.resource {
         .as_array()
         .expect("canonical rules list");
     assert_eq!(rules[0]["action"], "seed-id");
-    assert_secret_hash(&rules[1]["action"]);
+    assert_eq!(rules[1]["action"], "allow");
+    assert_secret_hash(&attributes["lifecycle_configuration"]["transition"]["storage_class"]);
 
     let provider = scenario.provider_json();
     let provider_attributes = provider_resource_by_name(&provider, "b")
@@ -757,7 +759,8 @@ provider mock {}
 
 let t = mock.test.resource {
   name = "t"
-  rule { action = secret(env("SECRET_V")) }
+  rule { action = "allow" }
+  lifecycle_configuration = { transition = { storage_class = secret(env("SECRET_V")) } }
 }
 "#,
         ENV,
@@ -807,7 +810,8 @@ let t = mock.test.resource {
     let rules = attributes["rules"]
         .as_array()
         .expect("canonical rules list");
-    assert_secret_hash(&rules[0]["action"]);
+    assert_eq!(rules[0]["action"], "allow");
+    assert_secret_hash(&attributes["lifecycle_configuration"]["transition"]["storage_class"]);
 
     let second_plan = scenario.carina_with_env(&["plan", "."], ENV);
     assert_success("second plan after saved-plan apply", &second_plan);
@@ -835,8 +839,9 @@ let t = mock.test.resource {
   name = "nested"
   rule {
     action = "allow"
-    condition { value = secret(env("SECRET_V")) }
+    condition { value = "public" }
   }
+  lifecycle_configuration = { transition = { storage_class = secret(env("SECRET_V")) } }
 }
 "#,
         ENV,
@@ -878,7 +883,8 @@ let t = mock.test.resource {
         rule.get("condition").is_none(),
         "nested surface block-name key survived state writeback: {rule:#?}",
     );
-    assert_secret_hash(&rule["conditions"][0]["value"]);
+    assert_eq!(rule["conditions"][0]["value"], "public");
+    assert_secret_hash(&attributes["lifecycle_configuration"]["transition"]["storage_class"]);
 
     let provider = scenario.provider_json();
     let provider_rule = &provider_resource_by_name(&provider, "nested")["rules"][0];
@@ -1675,8 +1681,9 @@ let item = mock.test.resource {
   name = "module-rule-secret"
   rule {
     action = "allow"
-    condition { value = secret(env("MODULE_RULE_SECRET")) }
+    condition { value = "public" }
   }
+  lifecycle_configuration = { transition = { storage_class = secret(env("MODULE_RULE_SECRET")) } }
 }
 "#,
     );
@@ -1704,7 +1711,8 @@ let item = mock.test.resource {
     assert!(!attributes.contains_key("rule"), "{attributes:#?}");
     let rule = &attributes["rules"][0];
     assert!(rule.get("condition").is_none(), "{rule:#?}");
-    assert_secret_hash(&rule["conditions"][0]["value"]);
+    assert_eq!(rule["conditions"][0]["value"], "public");
+    assert_secret_hash(&attributes["lifecycle_configuration"]["transition"]["storage_class"]);
 
     let provider = scenario.provider_json();
     let provider_attributes = provider_resource_by_name(&provider, "module-rule-secret")

@@ -251,8 +251,8 @@ values also support uniqueness.
 Elements containing secrets or unresolved values are excluded from duplicate
 comparison; known public elements in the same list are still checked.
 Environment values are public and participate in duplicate comparison. A
-sensitive scalar can use `secret(env('NAME'))` at a literal map/struct field
-inside a resource's list element; that containing element is excluded from
+sensitive scalar inside a resource's list element can use
+`secret(env('NAME'))` only when its field is write-only; that containing element is excluded from
 duplicate comparison. A call wrapping the whole list or used as a bare list
 element is a validation error. Calls are also forbidden in provider
 configuration and ordinary expressions; see the

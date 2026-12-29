@@ -210,7 +210,12 @@ fn unique_list_source_diagnostics(source: &str) -> Vec<Diagnostic> {
                     AttributeType::refined_list(
                         AttributeType::struct_(
                             "UniqueRule",
-                            vec![StructField::required("label", AttributeType::string()).build()],
+                            vec![
+                                // Secret uniqueness fixtures need a write-only leaf.
+                                StructField::required("label", AttributeType::string())
+                                    .write_only()
+                                    .build(),
+                            ],
                         ),
                         true,
                         None,

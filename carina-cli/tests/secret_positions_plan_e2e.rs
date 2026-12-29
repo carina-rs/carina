@@ -131,7 +131,7 @@ let root = mock.test.resource {
   name = "root"
   comment = secret(upper(env("ATTRIBUTE_SEAM_INPUT")))
   tags = { private = secret(env("ATTRIBUTE_SEAM_INPUT")) pub = "public" }
-  rules = [{ action = secret(env("ATTRIBUTE_SEAM_INPUT")) }]
+  lifecycle_configuration = { transition = { storage_class = secret(env("ATTRIBUTE_SEAM_INPUT")) } }
 }
 let m = use { source = "./m" }
 let inst = m { label = "module" }
@@ -198,7 +198,10 @@ mock.test.resource { name = label comment = secret(env("ATTRIBUTE_SEAM_INPUT")) 
     assert_eq!(root["comment"].as_str(), Some(TOKEN));
     assert_eq!(root["tags"]["private"].as_str(), Some(TOKEN));
     assert_eq!(root["tags"]["pub"], "public");
-    assert_eq!(root["rules"][0]["action"].as_str(), Some(TOKEN));
+    assert_eq!(
+        root["lifecycle_configuration"]["transition"]["storage_class"].as_str(),
+        Some(TOKEN)
+    );
     let state: serde_json::Value =
         serde_json::from_slice(&fs::read(project.path().join("carina.state.json")).unwrap())
             .unwrap();
@@ -211,7 +214,7 @@ mock.test.resource { name = label comment = secret(env("ATTRIBUTE_SEAM_INPUT")) 
     for pointer in [
         "/comment/$secret",
         "/tags/private/$secret",
-        "/rules/0/action/$secret",
+        "/lifecycle_configuration/transition/storage_class/$secret",
     ] {
         assert!(
             root["current"]["attributes"]

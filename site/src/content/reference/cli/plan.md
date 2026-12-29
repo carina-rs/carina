@@ -85,8 +85,8 @@ Provider function calls use `secret(instance.function(...))`. Plan checks the pr
 
 Saved plans never contain secret plaintext. Carina stores each secret as a
 typed placeholder containing only an Argon2id hash. Authored `secret()` calls are allowed only as complete resource attribute values or
-literal map/struct field values along the attribute's literal path, including
-fields in lists of structs. The payload must be a scalar: known map/list types
+literal map/struct field values along the attribute's literal path;
+inside a list element, only write-only fields accept them. The payload must be a scalar: known map/list types
 fail validation; unresolved types are checked during planning before any
 provider mutation in live or saved-plan apply. Ordinary expressions, value bindings,
 module arguments/outputs, exports, provider configuration and backend

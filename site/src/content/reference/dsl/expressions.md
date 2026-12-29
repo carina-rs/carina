@@ -7,7 +7,8 @@ Expressions in the Carina DSL normally produce values. They can appear as
 attribute values, function arguments, or in any context where a value is
 expected. `secret()` have a narrower authored-position rule:
 they must be the complete resource attribute value or a literal map/struct field
-value along that attribute's literal path, including fields in lists of structs.
+value along that attribute's literal path. Inside a list element, only write-only
+fields accept it.
 A provider call, such as `secret(aws.kms.decrypt('...'))`, must be the whole payload of `secret()`. It cannot be interpolated or combined with another expression. A bare `decrypt()` call is rejected; `decrypt` is a reserved name. See the
 [security function reference](/reference/dsl/built-in-functions/#secret).
 Resource and module declarations instead produce structural

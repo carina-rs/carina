@@ -698,8 +698,12 @@ impl<'de> Deserialize<'de> for DecodedResourceState {
                 partial_read,
             } => CurrentInstance::Applied {
                 identifier,
-                attributes: PersistedAttributes::from_encoded(attributes)
-                    .map_err(|error| serde::de::Error::custom(ErrorSourceChain(&error)))?,
+                attributes: PersistedAttributes::from_state_row(
+                    attributes,
+                    &write_only_attributes,
+                    &nested_write_only,
+                )
+                .map_err(|error| serde::de::Error::custom(ErrorSourceChain(&error)))?,
                 write_only_attributes,
                 nested_write_only,
                 partial_read,
@@ -728,8 +732,12 @@ impl<'de> Deserialize<'de> for DecodedResourceState {
                 nested_write_only,
                 partial_read,
             } => CurrentInstance::MissingIdentifier {
-                attributes: PersistedAttributes::from_encoded(attributes)
-                    .map_err(|error| serde::de::Error::custom(ErrorSourceChain(&error)))?,
+                attributes: PersistedAttributes::from_state_row(
+                    attributes,
+                    &write_only_attributes,
+                    &nested_write_only,
+                )
+                .map_err(|error| serde::de::Error::custom(ErrorSourceChain(&error)))?,
                 write_only_attributes,
                 nested_write_only,
                 partial_read,
@@ -743,8 +751,12 @@ impl<'de> Deserialize<'de> for DecodedResourceState {
                     key: instance.key,
                     identifier: instance.identifier,
                     provider_instance: instance.provider_instance,
-                    attributes: PersistedAttributes::from_encoded(instance.attributes)
-                        .map_err(|error| serde::de::Error::custom(ErrorSourceChain(&error)))?,
+                    attributes: PersistedAttributes::from_state_row(
+                        instance.attributes,
+                        &[],
+                        &NestedWriteOnlyRecord::new(),
+                    )
+                    .map_err(|error| serde::de::Error::custom(ErrorSourceChain(&error)))?,
                     dependency_bindings: instance.dependency_bindings,
                 })
             })
@@ -1079,6 +1091,10 @@ pub(crate) fn decode_state_document(
         loaded_rows: LoadedStateRows(loaded_rows),
     })
 }
+
+#[cfg(test)]
+#[path = "state_document_list_secret_tests.rs"]
+mod list_secret_tests;
 
 #[cfg(test)]
 mod tests {

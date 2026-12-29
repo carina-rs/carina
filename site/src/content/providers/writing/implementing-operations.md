@@ -595,7 +595,7 @@ Treat "already gone" as success. Carina does not special-case a `NotFound` error
 
 Create, update and data-source input attributes reach the provider in plain text,
 including scalars authored with `secret(...)` directly at a
-resource attribute or a literal map/struct field along its literal path. These
+resource attribute or a literal map/struct field along its literal path, and inside list elements only at write-only fields. These
 calls cannot appear in ordinary expressions or provider configuration, and
 cannot wrap a map/list payload. See the
 [allowed and rejected forms](/reference/dsl/built-in-functions/#secret).

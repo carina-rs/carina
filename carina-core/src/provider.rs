@@ -2016,15 +2016,24 @@ impl<'a> IntoIterator for &'a SavedAttrs {
 
 /// Attribute storage in the state-file JSON format.
 ///
-/// State-file construction goes through [`Self::from_encoded`]; this type
-/// deliberately implements serialization but not deserialization. The
-/// invariant is that values enter the DSL value layer only through [`Self::get`]
-/// or [`Self::to_values`], which decode structural `$secret` tags as typed
-/// `RedactedSecret` values. Persisted strings always remain strings.
+/// State-row attributes are decoded only by the crate-private `from_state_row`,
+/// using their recorded write-only fields. [`Self::from_persisted_values`] takes
+/// values the state writer already typed.
+/// An outermost list containing any other secret hash becomes an opaque hash;
+/// maps outside lists retain their public siblings. The first hash in list and
+/// persisted map order marks protection, not a digest of the list. Loading never
+/// hashes new data.
+/// Structural `$secret` tags decode as typed `RedactedSecret` values; persisted
+/// strings remain strings.
 ///
-/// Raw JSON cannot be inserted after construction. State loaders call
-/// [`Self::from_encoded`] to validate current structural encodings;
-/// callers that already hold validated values use [`Self::from_persisted_values`].
+/// The former raw constructor is unavailable to downstream crates:
+///
+/// ```compile_fail,E0599
+/// use carina_core::provider::PersistedAttributes;
+/// let _ = PersistedAttributes::from_encoded([
+///     ("rules".to_string(), serde_json::json!([])),
+/// ]);
+/// ```
 ///
 /// ```compile_fail
 /// use carina_core::provider::PersistedAttributes;
@@ -2183,11 +2192,40 @@ impl PersistedAttributes {
         })
     }
 
-    /// Validate current persisted JSON entering through the state-row load seam.
-    pub fn from_encoded(
+    /// Decode a row with the write-only evidence belonging to that generation.
+    pub(crate) fn from_state_row(
+        encoded: impl IntoIterator<Item = (String, serde_json::Value)>,
+        write_only_attributes: &[String],
+        nested_write_only: &NestedWriteOnlyRecord,
+    ) -> Result<Self, PersistedAttributesError> {
+        let mut encoded = Self::decode_encoded_values(encoded)?;
+        for (key, value) in &mut encoded {
+            if write_only_attributes.contains(key) || !contains_secret_hash_view(value.view()) {
+                continue;
+            }
+            if let Some(protected) = protect_legacy_lists(
+                value.view(),
+                &mut Vec::new(),
+                nested_write_only.get(key).unwrap_or_default(),
+            ) {
+                *value = PersistedValue::from_serialized_json(protected)
+                    .expect("list protection preserves validated persisted encoding");
+            }
+        }
+        Ok(Self { encoded })
+    }
+
+    /// Decode sent-value records only. These never project onto a read list.
+    fn from_encoded_sent_values(
         encoded: impl IntoIterator<Item = (String, serde_json::Value)>,
     ) -> Result<Self, PersistedAttributesError> {
-        let encoded = encoded
+        Self::decode_encoded_values(encoded).map(|encoded| Self { encoded })
+    }
+
+    fn decode_encoded_values(
+        encoded: impl IntoIterator<Item = (String, serde_json::Value)>,
+    ) -> Result<BTreeMap<String, PersistedValue>, PersistedAttributesError> {
+        encoded
             .into_iter()
             .collect::<BTreeMap<_, _>>()
             .into_iter()
@@ -2203,8 +2241,7 @@ impl PersistedAttributes {
                         )
                     })
             })
-            .collect::<Result<_, _>>()?;
-        Ok(Self { encoded })
+            .collect()
     }
 
     /// Render one loaded persisted attribute with its structural secret tags.
@@ -2298,13 +2335,85 @@ impl PersistedAttributes {
         &self.encoded
     }
 
-    /// Merge another already-validated persisted value.
-    ///
-    /// Taking `Self` rather than raw JSON keeps context-free and state-row
-    /// decoding as the only construction boundaries.
+    /// Merge another typed persisted attribute map.
     pub fn extend(&mut self, other: Self) {
         self.encoded.extend(other.encoded);
     }
+}
+
+/// Match a recorded write-only field regardless of list element indexes.
+fn recorded_write_only_field(
+    path: &[LeafPathSegment],
+    recorded: &[(LeafPath, PersistedValue)],
+) -> bool {
+    recorded.iter().any(|(recorded, _)| {
+        path.len() >= recorded.segments().len()
+            && path
+                .iter()
+                .zip(recorded.segments())
+                .all(|(actual, saved)| match (actual, saved) {
+                    (LeafPathSegment::ListIndex(_), LeafPathSegment::ListIndex(_)) => true,
+                    (LeafPathSegment::MapKey(actual), LeafPathSegment::StructField(saved)) => {
+                        actual.expose_plaintext() == saved.as_str()
+                    }
+                    (LeafPathSegment::MapKey(actual), LeafPathSegment::MapKey(saved)) => {
+                        actual == saved
+                    }
+                    _ => false,
+                })
+    })
+}
+
+fn inspect_list_hashes(
+    value: PersistedView<'_>,
+    path: &mut Vec<LeafPathSegment>,
+    recorded: &[(LeafPath, PersistedValue)],
+    first: &mut Option<serde_json::Value>,
+    unrecorded: &mut bool,
+) {
+    if value.is_redacted_secret() {
+        first.get_or_insert_with(|| value.to_owned_json());
+        *unrecorded |= !recorded_write_only_field(path, recorded);
+    } else if let Some(map) = value.as_map() {
+        for (key, child) in map.iter() {
+            path.push(LeafPathSegment::MapKey(key.to_string().into()));
+            inspect_list_hashes(child, path, recorded, first, unrecorded);
+            path.pop();
+        }
+    } else if let Some(list) = value.as_list() {
+        for (index, child) in list.iter().enumerate() {
+            path.push(LeafPathSegment::ListIndex(index));
+            inspect_list_hashes(child, path, recorded, first, unrecorded);
+            path.pop();
+        }
+    }
+}
+
+fn protect_legacy_lists(
+    value: PersistedView<'_>,
+    path: &mut Vec<LeafPathSegment>,
+    recorded: &[(LeafPath, PersistedValue)],
+) -> Option<serde_json::Value> {
+    if !contains_secret_hash_view(value) {
+        return None;
+    }
+    if value.as_list().is_some() {
+        let mut first = None;
+        let mut unrecorded = false;
+        inspect_list_hashes(value, path, recorded, &mut first, &mut unrecorded);
+        return unrecorded.then(|| first.expect("an unrecorded hash was found"));
+    }
+    let map = value.as_map()?;
+    let replacements = map
+        .iter()
+        .filter_map(|(key, child)| {
+            path.push(LeafPathSegment::MapKey(key.to_string().into()));
+            let protected = protect_legacy_lists(child, path, recorded);
+            path.pop();
+            protected.map(|value| (key.to_string(), value))
+        })
+        .collect::<Vec<_>>();
+    (!replacements.is_empty()).then(|| map.replacing_children(replacements))
 }
 
 /// Accepted desired values for nested write-only fields, grouped by their
@@ -3608,9 +3717,7 @@ impl PollAttempt {
 /// ```compile_fail,E0308
 /// use carina_core::provider::{IssuedNames, PersistedAttributes};
 ///
-/// let attributes = PersistedAttributes::from_encoded([
-///     ("sibling".to_string(), serde_json::json!("arbitrary")),
-/// ]).unwrap();
+/// let attributes = PersistedAttributes::default();
 /// let _ = IssuedNames::Recorded(attributes);
 /// ```
 ///
@@ -3648,7 +3755,7 @@ impl RecordedNames {
 impl<'de> Deserialize<'de> for RecordedNames {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let encoded = BTreeMap::<String, serde_json::Value>::deserialize(deserializer)?;
-        let names = PersistedAttributes::from_encoded(encoded)
+        let names = PersistedAttributes::from_encoded_sent_values(encoded)
             .map_err(|error| serde::de::Error::custom(ProviderErrorSourceChain(&error)))?;
         Ok(Self(names))
     }
@@ -4313,9 +4420,9 @@ impl<'de> Deserialize<'de> for StateRowInFlightCreate {
                 "state row does not contain an in-flight create",
             ));
         };
-        let write_only = PersistedAttributes::from_encoded(envelope.write_only)
+        let write_only = PersistedAttributes::from_encoded_sent_values(envelope.write_only)
             .map_err(|error| serde::de::Error::custom(ProviderErrorSourceChain(&error)))?;
-        let secrets = PersistedAttributes::from_encoded(envelope.secrets)
+        let secrets = PersistedAttributes::from_encoded_sent_values(envelope.secrets)
             .map_err(|error| serde::de::Error::custom(ProviderErrorSourceChain(&error)))?;
         let id = ResourceId::with_provider_identity(
             row.provider,
@@ -13493,17 +13600,21 @@ mod tests {
     fn marker_shaped_strings_remain_plain_in_persisted_attributes() {
         let marker = format!("_secret:argon2:{}", "ab".repeat(32));
         let encoded = serde_json::json!({ "token": marker });
-        let persisted = PersistedAttributes::from_encoded(
+        let persisted = PersistedAttributes::from_state_row(
             serde_json::from_value::<BTreeMap<String, serde_json::Value>>(encoded.clone())
                 .expect("attribute object"),
+            &[],
+            &NestedWriteOnlyRecord::new(),
         )
         .expect("marker-shaped strings are ordinary persisted values");
         let plain = Value::Concrete(ConcreteValue::String(marker.clone().into()));
         crate::assert_differ_eq!(persisted.get("token"), Some((plain.clone()).to_snapshot()));
 
-        let persisted = PersistedAttributes::from_encoded(
+        let persisted = PersistedAttributes::from_state_row(
             serde_json::from_value::<BTreeMap<String, serde_json::Value>>(encoded)
                 .expect("attribute object"),
+            &[],
+            &NestedWriteOnlyRecord::new(),
         )
         .expect("state row decode");
         crate::assert_differ_eq!(persisted.get("token"), Some((plain).to_snapshot()));
@@ -13511,10 +13622,11 @@ mod tests {
 
     #[test]
     fn invalid_persisted_attribute_preserves_decode_error_as_source_only() {
-        let error = PersistedAttributes::from_encoded(HashMap::from([(
-            "payload".to_string(),
-            serde_json::json!({"$unknown": true}),
-        )]))
+        let error = PersistedAttributes::from_state_row(
+            HashMap::from([("payload".to_string(), serde_json::json!({"$unknown": true}))]),
+            &[],
+            &NestedWriteOnlyRecord::new(),
+        )
         .expect_err("unknown host payload must be rejected");
 
         assert_eq!(

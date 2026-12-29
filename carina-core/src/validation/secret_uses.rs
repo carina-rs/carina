@@ -95,6 +95,7 @@ pub enum SecretPositionKind {
     Expression,
     ConfigurationAttribute,
     CollectionPayload,
+    ListElement,
 }
 
 impl SecretPositionKind {
@@ -102,6 +103,7 @@ impl SecretPositionKind {
         match self {
             Self::Expression => SecretUseCode::SecretPosition.message(),
             Self::CollectionPayload => "secret() payload cannot be a map or list.",
+            Self::ListElement => "secret() cannot be used inside a list element",
             Self::ConfigurationAttribute => {
                 "secret() cannot be used in provider or backend configuration."
             }
@@ -339,14 +341,25 @@ impl<B: BindingAddress> crate::parser::SyntaxInventory<B> {
         schemas: SecretUseSchemaSource<'_>,
     ) -> SecretUseReport {
         let uses = self.secret_uses();
+        let mut findings = self.judge_failed_parse().findings;
         let leaves = uses
             .leaves
             .iter()
-            .map(|leaf| SecretLeaf {
-                owner: leaf.owner.clone(),
-                resource: leaf.resource.clone(),
-                path: leaf.path.resolve(schemas),
-                location: leaf.location.clone(),
+            .map(|leaf| {
+                let (path, list_path) = leaf.path.resolve(schemas);
+                if let Some(path) = list_path {
+                    findings.push(SecretUseFinding {
+                        location: leaf.location.clone(),
+                        kind: SecretUseKind::Position(SecretPositionKind::ListElement),
+                        detail: Some(format!("secret() cannot be used inside a list element ('{path}'): a provider can return list elements in a different order, and the value could then be shown. Use secret() on an attribute, map value or struct field outside a list; inside a list only write-only fields accept it.")),
+                    });
+                }
+                SecretLeaf {
+                    owner: leaf.owner.clone(),
+                    resource: leaf.resource.clone(),
+                    path,
+                    location: leaf.location.clone(),
+                }
             })
             .collect::<Vec<_>>();
         let mut summaries = uses.parameters.clone();
@@ -404,7 +417,6 @@ impl<B: BindingAddress> crate::parser::SyntaxInventory<B> {
                 break;
             }
         }
-        let mut findings = self.judge_failed_parse().findings;
         findings.extend(self.judge_provider_functions());
         if let SecretUseSchemaSource::Available(schemas) = schemas {
             findings.extend(self.judge_provider_declarations(types, schemas));
@@ -541,7 +553,7 @@ enum PathSchema<'a> {
 }
 
 impl AuthoredSecretPath {
-    fn resolve(&self, schemas: SecretUseSchemaSource<'_>) -> CanonicalSecretPath {
+    fn resolve(&self, schemas: SecretUseSchemaSource<'_>) -> (CanonicalSecretPath, Option<String>) {
         let schema = match schemas {
             SecretUseSchemaSource::Available(schemas) => schemas
                 .get(&self.provider, &self.resource_type, self.kind)
@@ -552,6 +564,9 @@ impl AuthoredSecretPath {
         let defs = schema.map_or(&empty_defs, CompiledResourceSchema::defs);
         let mut cursor = schema.map_or(PathSchema::Unavailable, PathSchema::Resource);
         let mut path = Vec::with_capacity(self.segments.len());
+        let mut field_names = Vec::new();
+        let mut inside_list = false;
+        let mut write_only = false;
         for segment in &self.segments {
             let fields = match cursor {
                 PathSchema::Resource(schema) => Some(BlockFields::for_resource(schema)),
@@ -571,6 +586,8 @@ impl AuthoredSecretPath {
                         .as_ref()
                         .and_then(|fields| fields.selected_field(name, *is_list, defs))
                     {
+                        write_only |= field.write_only;
+                        field_names.push(field.name.to_string());
                         (
                             Selector::Key(field.name.to_string()),
                             PathSchema::Value(field.field_type, field.child_ancestry),
@@ -579,6 +596,7 @@ impl AuthoredSecretPath {
                         && let RawShape::Map { value, .. } =
                             ty.resolve_refs_with_defs(defs).as_attr().raw_shape()
                     {
+                        field_names.push(name.clone());
                         (
                             Selector::Key(name.clone()),
                             PathSchema::Value(value, ancestry),
@@ -587,6 +605,7 @@ impl AuthoredSecretPath {
                         // Without a field schema, any list-valued authored key
                         // could be a block alias. Keep its canonical identity
                         // unknown rather than comparing the authored spelling.
+                        field_names.push(name.clone());
                         let key = if *is_list {
                             Selector::Dynamic
                         } else {
@@ -600,12 +619,31 @@ impl AuthoredSecretPath {
                         PathSchema::Value(ty, ancestry) => {
                             match ty.resolve_refs_with_defs(defs).as_attr().raw_shape() {
                                 RawShape::List { element_type, .. } => {
+                                    inside_list = true;
                                     PathSchema::Value(element_type, ancestry)
                                 }
-                                _ => PathSchema::Unavailable,
+                                RawShape::Union(_)
+                                | RawShape::Ref(_)
+                                | RawShape::UnloadedSchemaType(_) => {
+                                    inside_list = true;
+                                    PathSchema::Unavailable
+                                }
+                                // Schema validation reports this non-list type error.
+                                RawShape::Struct { .. }
+                                | RawShape::Map { .. }
+                                | RawShape::String { .. }
+                                | RawShape::Int { .. }
+                                | RawShape::Float { .. }
+                                | RawShape::Bool
+                                | RawShape::Duration
+                                | RawShape::Enum { .. }
+                                | RawShape::Reference { .. } => PathSchema::Value(ty, ancestry),
                             }
                         }
-                        _ => PathSchema::Unavailable,
+                        _ => {
+                            inside_list = true;
+                            PathSchema::Unavailable
+                        }
                     };
                     (Selector::Index(*index), next)
                 }
@@ -613,7 +651,9 @@ impl AuthoredSecretPath {
             path.push(selector);
             cursor = next;
         }
-        CanonicalSecretPath(path)
+        let rejected =
+            (schema.is_some() && inside_list && !write_only).then(|| field_names.join("."));
+        (CanonicalSecretPath(path), rejected)
     }
 }
 

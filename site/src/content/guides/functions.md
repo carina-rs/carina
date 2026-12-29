@@ -119,8 +119,8 @@ mock.test.resource {
 ```
 
 Only complete resource attribute values and literal map/struct field values
-along the attribute's literal path may call `secret()`, including
-fields in literal lists of structs. An ordinary `let` value, module value
+along the attribute's literal path may call `secret()`. Inside a list element,
+only write-only fields may. An ordinary `let` value, module value
 argument/output, export, provider configuration, function argument/body or
 enclosing expression cannot contain `secret()`. Secret-authored attributes and nodes containing them cannot
 be read; move reusable public parts into a `let`. A map/list payload fails at

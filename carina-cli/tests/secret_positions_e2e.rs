@@ -102,7 +102,7 @@ fn assert_validate(fixture: Fixture, accepts: bool) {
     let text = output_text(&output);
     if !accepts {
         assert!(
-            text.contains(fixture.expected_message()),
+            text.contains(&fixture.expected_message()),
             "validate must report {expected:?}: {text}"
         );
     }
@@ -123,19 +123,44 @@ fn assert_validate(fixture: Fixture, accepts: bool) {
             "validate must reject this row with a non-zero exit code: {text}"
         );
     }
+    if let Some(path) = fixture.additional_position_path {
+        let message = format!(
+            "secret() cannot be used inside a list element ('{path}'): a provider can return list elements in a different order, and the value could then be shown. Use secret() on an attribute, map value or struct field outside a list; inside a list only write-only fields accept it."
+        );
+        assert!(text.contains(&message), "{text}");
+        let json = run(&fixture, &["validate", "--json", "."]);
+        let text = output_text(&json);
+        assert_eq!(json.status.code(), Some(1), "{text}");
+        assert!(json.stderr.is_empty(), "{text}");
+        let report: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
+        assert!(
+            report["errors"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|error| { error["code"] == "secret-position" && error["message"] == message }),
+            "{text}"
+        );
+    }
     if fixture.expected_position_kind.is_some()
         && let Some((file, line, column)) = fixture.finding_location
     {
         let code = fixture.expected_code.unwrap();
-        assert!(text.contains(code), "validate must report {code}: {text}");
+        let message = if fixture.expected_position_kind == Some(SecretPositionKind::ListElement) {
+            fixture.expected_message()
+        } else {
+            format!("[{code}] {}", fixture.expected_message())
+        };
         assert_eq!(
             text.lines()
                 .filter(|line| line.starts_with("Error:"))
-                .collect::<Vec<_>>(),
-            [format!(
-                "Error: ./{file}:{line}:{column}: [{code}] {}",
-                fixture.expected_message()
-            )],
+                .count(),
+            fixture.position_count,
+            "{text}"
+        );
+        assert!(
+            text.lines()
+                .any(|actual| actual == format!("Error: ./{file}:{line}:{column}: {message}")),
             "validate must render the complete finding line: {text}"
         );
         let json = run(&fixture, &["validate", "--json", "."]);
@@ -144,7 +169,11 @@ fn assert_validate(fixture: Fixture, accepts: bool) {
         assert!(json.stderr.is_empty(), "{text}");
         let report: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
         let errors = report["errors"].as_array().unwrap();
-        assert_eq!(errors.len(), 1, "{text}");
+        assert_eq!(errors.len(), fixture.position_count, "{text}");
+        for error in errors {
+            assert_eq!(error["code"], code);
+            assert_eq!(error["message"], fixture.expected_message());
+        }
         assert_eq!(errors[0]["code"], code);
         assert_eq!(errors[0]["message"], fixture.expected_message());
         assert!(
@@ -173,6 +202,28 @@ macro_rules! case {
 
 // Provider function positions also run through the real binary in provider_functions_e2e.
 fixtures::secret_position_cases!(case);
+
+#[test]
+fn known_non_list_schema_errors_do_not_add_list_secret_positions() {
+    for (body, expected_type) in [
+        (r#"tags { a = secret("PXold9") }"#, "map"),
+        (r#"comment = [{ x = secret("PXold9") }]"#, "string"),
+    ] {
+        let fixture = Fixture::resource(body);
+        let output = run(&fixture, &["validate", "--json", "."]);
+        let rendered = output_text(&output);
+        assert_eq!(output.status.code(), Some(1), "{rendered}");
+        assert!(!rendered.contains("secret-position"), "{rendered}");
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let errors = report["errors"].as_array().unwrap();
+        assert_eq!(errors.len(), 1, "{rendered}");
+        let message = errors[0]["message"].as_str().unwrap().to_ascii_lowercase();
+        assert!(
+            message.contains(expected_type) && message.contains("list"),
+            "{rendered}"
+        );
+    }
+}
 
 fn assert_no_source(output: &Output, source: &str) -> String {
     let text = output_text(output);

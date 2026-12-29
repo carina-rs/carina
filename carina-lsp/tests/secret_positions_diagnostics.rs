@@ -127,18 +127,37 @@ fn assert_diagnostics(fixture: Fixture, accepts: bool) {
                         ValidateExpectation::Judgement(code)
                         | ValidateExpectation::TypedJudgement(code) => {
                             diagnostic.code == Some(NumberOrString::String(code.code().into()))
-                                && fixture
-                                    .expected_position_kind
-                                    .is_none_or(|kind| diagnostic.message == kind.message())
+                                && fixture.expected_position_kind.is_none_or(|_kind| {
+                                    diagnostic.message == fixture.expected_message()
+                                })
                         }
                         ValidateExpectation::TypeLayer { .. } | ValidateExpectation::Other(_) => {
-                            diagnostic.message.contains(fixture.expected_message())
+                            diagnostic.message.contains(&fixture.expected_message())
                         }
                         ValidateExpectation::Accept => false,
                     }
             }),
             "LSP must report {expected:?}: {rendered}"
         );
+    }
+    if let Some(path) = fixture.additional_position_path {
+        assert!(
+            diagnostics.iter().any(|diagnostic| diagnostic.code
+                == Some(NumberOrString::String("secret-position".into()))
+                && diagnostic.message.contains(&format!("('{path}')"))),
+            "{rendered}"
+        );
+    }
+    if fixture.expected_position_kind.is_some() && fixture.finding_location.is_some() {
+        let mut positions = Vec::new();
+        for diagnostic in &diagnostics {
+            if diagnostic.message == fixture.expected_message()
+                && !positions.contains(&diagnostic.range)
+            {
+                positions.push(diagnostic.range);
+            }
+        }
+        assert_eq!(positions.len(), fixture.position_count, "{rendered}");
     }
     let has_error = diagnostics
         .iter()
@@ -359,9 +378,40 @@ mod secret_positions {
                 // Same-directory findings are published by their own document
                 // analysis; module findings can be routed to another file.
                 let published_count = if path == reader { expected_count } else { 0 };
-                assert_eq!(findings.len(), published_count, "{name}: {findings:?}");
+                let references = findings
+                    .iter()
+                    .filter(|(_, finding)| {
+                        finding.code == Some(NumberOrString::String("secret-reference".into()))
+                    })
+                    .copied()
+                    .collect::<Vec<_>>();
+                assert_eq!(references.len(), published_count, "{name}: {findings:?}");
+                let positions = findings
+                    .iter()
+                    .filter(|(_, finding)| {
+                        finding.code == Some(NumberOrString::String("secret-position".into()))
+                    })
+                    .copied()
+                    .collect::<Vec<_>>();
+                let position_count = usize::from(name == "source.crn");
+                assert_eq!(positions.len(), position_count, "{name}: {findings:?}");
+                assert_eq!(
+                    findings.len(),
+                    published_count + position_count,
+                    "{name}: {findings:?}"
+                );
+                if let Some((owner, finding)) = positions.first().copied() {
+                    assert_eq!(owner, &fixture.path().join("source.crn"));
+                    assert!(
+                        finding
+                            .message
+                            .contains("inside a list element ('rules.action')")
+                    );
+                    assert_eq!(finding.range.start.line, 2);
+                    assert_eq!(finding.range.start.character, 20);
+                }
                 if published_count == 1 {
-                    let (path, finding) = findings[0];
+                    let (path, finding) = references[0];
                     assert_eq!(path, &reader);
                     assert_eq!(
                         finding.code,

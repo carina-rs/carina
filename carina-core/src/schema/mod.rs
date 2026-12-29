@@ -13535,6 +13535,7 @@ impl fmt::Display for BlockNameConflict {
 #[derive(Clone, Copy)]
 pub(crate) struct BlockFieldRef<'a> {
     pub(crate) name: &'a str,
+    pub(crate) write_only: bool,
     block_name: Option<&'a str>,
     pub(crate) field_type: &'a CompiledAttributeType,
     pub(crate) child_ancestry: FieldAncestry,
@@ -13581,6 +13582,8 @@ impl<'a> BlockFields<'a> {
                 block_name: ancestry.block_name(field),
                 field_type: &field.field_type,
                 child_ancestry: ancestry.descend(field),
+                write_only: field.write_only
+                    && !ancestry.effective_input_mode(field).is_provider_populated(),
             })
             .collect()
     }
@@ -14125,6 +14128,7 @@ fn block_fields(schema: &CompiledResourceSchema) -> BlockFields<'_> {
             block_name: attribute.block_name.as_deref(),
             field_type: &attribute.attr_type,
             child_ancestry: FieldAncestry::from_input_mode(attribute.input_mode),
+            write_only: attribute.write_only && !attribute.input_mode.is_provider_populated(),
         })
         .collect()
 }

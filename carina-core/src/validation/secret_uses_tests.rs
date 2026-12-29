@@ -290,6 +290,48 @@ macro_rules! case {
                     assert_eq!(codes, BTreeSet::new(), "{report:?}");
                 }
             }
+            if let Some(path) = fixture.additional_position_path {
+                assert!(
+                    report
+                        .findings()
+                        .iter()
+                        .any(|finding| finding.position_kind()
+                            == Some(SecretPositionKind::ListElement)
+                            && finding.message().contains(&format!("('{path}')"))),
+                    "{report:?}"
+                );
+            }
+            if let Some(kind) = fixture.expected_position_kind
+                && !matches!(
+                    fixture.expectation($accepts),
+                    ValidateExpectation::TypedJudgement(_)
+                )
+            {
+                assert_eq!(
+                    report
+                        .findings()
+                        .iter()
+                        .filter(|finding| finding.position_kind() == Some(kind))
+                        .count(),
+                    fixture.position_count
+                );
+                let finding = report
+                    .findings()
+                    .iter()
+                    .find(|finding| finding.position_kind() == Some(kind))
+                    .expect("expected position kind");
+                assert_eq!(finding.message(), fixture.expected_message());
+                if let Some((file, line, column)) = fixture.finding_location {
+                    assert!(finding.location().file().path().ends_with(file));
+                    assert_eq!(
+                        (
+                            finding.location().span().start_line(),
+                            finding.location().span().start_column()
+                        ),
+                        (line, column)
+                    );
+                }
+            }
             let rendered = format!("{report:?}");
             assert!(
                 !rendered
@@ -691,11 +733,11 @@ fn annotations_and_summaries_are_collected_without_projections() {
     );
     let uses = inventory.secret_uses();
     assert_eq!(uses.leaves.len(), 1);
+    let (CanonicalSecretPath(path), _) = uses.leaves[0]
+        .path
+        .resolve(SecretUseSchemaSource::Unavailable);
     assert_eq!(
-        uses.leaves[0]
-            .path
-            .resolve(SecretUseSchemaSource::Unavailable)
-            .0,
+        path,
         vec![
             Selector::Key("tags".into()),
             Selector::Key("private".into())
@@ -861,7 +903,7 @@ fn known_collection_payloads_are_rejected_by_type_without_evaluation() {
 }
 
 #[test]
-fn literal_list_map_and_struct_fields_are_valid_with_core_built_schema() {
+fn literal_list_map_and_struct_fields_reject_secrets_with_core_built_schema() {
     use crate::schema::{
         PatternAttributeSchema as Attr, PatternAttributeType as Ty, PatternResourceSchema,
         PatternStructField, SchemaRegistry,
@@ -899,7 +941,14 @@ fn literal_list_map_and_struct_fields_are_valid_with_core_built_schema() {
         &config,
         crate::upstream_exports::UpstreamTypeSource::Unavailable,
     );
-    assert!(judged.secret_uses().findings().is_empty());
+    assert_eq!(judged.secret_uses().findings().len(), 2);
+    assert!(
+        judged
+            .secret_uses()
+            .findings()
+            .iter()
+            .all(|finding| finding.position_kind() == Some(SecretPositionKind::ListElement))
+    );
     crate::validation::tests::validate_resource_ref_types_for_test(judged.file(), &schemas)
         .unwrap();
 }
@@ -917,6 +966,33 @@ fn block_alias_schemas() -> crate::schema::SchemaRegistry {
         PatternResourceSchema::new("test.resource")
             .attribute(Attr::required("name", Ty::string()).build())
             .attribute(Attr::optional("comment", Ty::string()).build())
+            .attribute(Attr::optional("domain_validation_options", Ty::list(Ty::string())).build())
+            .attribute(
+                Attr::optional(
+                    "actions",
+                    Ty::list(Ty::struct_(
+                        "Action",
+                        vec![
+                            Field::required("order", Ty::int()).build(),
+                            Field::required("type", Ty::string()).build(),
+                            Field::optional(
+                                "oidc",
+                                Ty::struct_(
+                                    "Oidc",
+                                    vec![
+                                        Field::required("issuer", Ty::string()).build(),
+                                        Field::optional("client_secret", Ty::string())
+                                            .write_only()
+                                            .build(),
+                                    ],
+                                ),
+                            )
+                            .build(),
+                        ],
+                    )),
+                )
+                .build(),
+            )
             .attribute(
                 Attr::optional(
                     "rules",
@@ -993,11 +1069,13 @@ fn assert_block_alias_read(body: &str, destination: &str, loaded: bool, rejects:
         .iter()
         .map(SecretUseFinding::code)
         .collect::<Vec<_>>();
-    let expected = if rejects {
-        vec!["secret-reference"]
-    } else {
-        vec![]
-    };
+    let mut expected = Vec::new();
+    if loaded && !body.contains("transition =") {
+        expected.push("secret-position");
+    }
+    if rejects {
+        expected.push("secret-reference");
+    }
     assert_eq!(codes, expected);
 }
 
@@ -1189,4 +1267,188 @@ fn expanded_nested_anonymous_module_handle_argument_rejects_secret_read() {
         report.findings()[0].location().file().path(),
         fixture.path().join("m/child/main.crn")
     );
+}
+
+#[test]
+fn list_secret_positions_use_write_only_ancestry_and_fail_closed_with_a_schema() {
+    use crate::schema::{
+        PatternAttributeSchema as Attr, PatternAttributeType as Ty, PatternResourceSchema,
+        PatternStructField as Field,
+    };
+    let fields = vec![
+        Field::optional("public", Ty::string()).build(),
+        Field::optional(
+            "nested",
+            Ty::struct_(
+                "Nested",
+                vec![Field::optional("public", Ty::string()).build()],
+            ),
+        )
+        .build(),
+        Field::optional(
+            "children",
+            Ty::list(Ty::struct_(
+                "Child",
+                vec![Field::optional("public", Ty::string()).build()],
+            )),
+        )
+        .build(),
+        Field::optional("private", Ty::string())
+            .write_only()
+            .build(),
+        Field::optional(
+            "credentials",
+            Ty::struct_(
+                "Credentials",
+                vec![Field::optional("value", Ty::string()).build()],
+            ),
+        )
+        .write_only()
+        .build(),
+    ];
+    let mut schemas = SchemaRegistry::new();
+    for read in [false, true] {
+        let mut schema = PatternResourceSchema::new("test.Positions")
+            .with_def("Entry", Ty::struct_("Entry", fields.clone()))
+            // Schema validation forbids write-only union members; rejection blocks no allowed form.
+            .with_def(
+                "UnionEntry",
+                Ty::struct_(
+                    "UnionEntry",
+                    vec![Field::optional("public", Ty::string()).build()],
+                ),
+            )
+            .attribute(Attr::optional("tags", Ty::map(Ty::string())).build())
+            .attribute(Attr::optional("comment", Ty::string()).build())
+            .attribute(Attr::optional("map_entries", Ty::map(Ty::list(Ty::ref_("Entry")))).build())
+            .attribute(Attr::optional("entries", Ty::list(Ty::ref_("Entry"))).build())
+            .attribute(
+                Attr::optional("write_only", Ty::list(Ty::ref_("UnionEntry")))
+                    .write_only()
+                    .build(),
+            )
+            .attribute(
+                Attr::optional(
+                    "parent",
+                    Ty::struct_(
+                        "Parent",
+                        vec![
+                            Field::optional("entries", Ty::list(Ty::ref_("UnionEntry")))
+                                .write_only()
+                                .build(),
+                        ],
+                    ),
+                )
+                .build(),
+            )
+            .attribute(
+                Attr::optional(
+                    "union",
+                    Ty::union(vec![Ty::string(), Ty::list(Ty::ref_("UnionEntry"))]),
+                )
+                .build(),
+            )
+            .attribute(
+                Attr::optional(
+                    "union_entries",
+                    Ty::list(Ty::union(vec![Ty::string(), Ty::ref_("UnionEntry")])),
+                )
+                .build(),
+            )
+            .attribute(Attr::optional("single", Ty::ref_("Entry")).build());
+        if read {
+            schema = schema.as_data_source();
+        }
+        schemas.insert("mock", schema.validate().unwrap());
+    }
+    for (body, rejects) in [
+        ("entries = [{ public = secret('private') }]", true),
+        ("entries = [{ private = secret('private') }]", false),
+        (
+            "entries = [{ credentials = { value = secret('private') } }]",
+            false,
+        ),
+        ("write_only = [{ public = secret('private') }]", false),
+        (
+            "parent = { entries = [{ public = secret('private') }] }",
+            false,
+        ),
+        ("union = [{ public = secret('private') }]", true),
+        ("union_entries = [{ public = secret('private') }]", true),
+        ("tags { a = secret('private') }", false),
+        ("comment = [{ x = secret('private') }]", false),
+        (
+            "map_entries { group = [{ public = secret('private') }] }",
+            true,
+        ),
+        ("unknown = [{ public = secret('private') }]", true),
+        ("entries = [{ unknown = secret('private') }]", true),
+        ("single { public = secret('private') }", false),
+        ("single { nested { public = secret('private') } }", false),
+        ("single { children { public = secret('private') } }", true),
+    ] {
+        for prefix in ["", "let input = read "] {
+            let inventory = syntax(
+                &format!("{prefix}mock.test.Positions {{ {body} }}"),
+                "main.crn",
+            );
+            let report =
+                inventory.judge_with_schemas(None, SecretUseSchemaSource::Available(&schemas));
+            assert_eq!(
+                report.findings().len(),
+                usize::from(rejects),
+                "{body}: {report:?}"
+            );
+            assert!(report.findings().iter().all(|finding| finding.position_kind() == Some(SecretPositionKind::ListElement)));
+            let empty = SchemaRegistry::new();
+            for unavailable in [
+                SecretUseSchemaSource::Unavailable,
+                SecretUseSchemaSource::Available(&empty),
+            ] {
+                assert!(
+                    inventory
+                        .judge_with_schemas(None, unavailable)
+                        .findings()
+                        .is_empty()
+                );
+            }
+        }
+    }
+    let missing = syntax(
+        "mock.test.Missing { entries = [{ public = secret('private') }] }",
+        "main.crn",
+    );
+    assert!(
+        missing
+            .judge_with_schemas(None, SecretUseSchemaSource::Available(&schemas))
+            .findings()
+            .is_empty()
+    );
+}
+
+#[test]
+fn bare_list_secret_keeps_expression_rejection_without_schema_evidence() {
+    let source = "mock.test.resource { rules = [secret('s'), 'public'] }";
+    let inventory = syntax(source, "main.crn");
+    let schemas = block_alias_schemas();
+    let empty = SchemaRegistry::new();
+    for schemas in [
+        SecretUseSchemaSource::Unavailable,
+        SecretUseSchemaSource::Available(&empty),
+        SecretUseSchemaSource::Available(&schemas),
+    ] {
+        let report = inventory.judge_with_schemas(None, schemas);
+        let [finding] = report.findings() else {
+            panic!("{report:?}")
+        };
+        assert_eq!(
+            finding.position_kind(),
+            Some(SecretPositionKind::Expression)
+        );
+        assert_eq!(finding.message(), SecretUseCode::SecretPosition.message());
+        assert_eq!(
+            finding.location().span().start_column(),
+            source.find("secret(").unwrap() + 1
+        );
+    }
 }

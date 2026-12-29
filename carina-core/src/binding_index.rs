@@ -6111,7 +6111,7 @@ mod resolved_bindings_tests {
   name = "top"
   comment = secret(env("BINDING_MASK_TOKEN"))
   tags = { private = secret(env("BINDING_MASK_TOKEN")) public = "visible" }
-  rules = [{ action = secret(env("BINDING_MASK_TOKEN")) public = "visible" }]
+  config = { action = secret(env("BINDING_MASK_TOKEN")) public = "visible" }
 }
 let source = mock.Widget { name = "source" }
 let component = use { source = "./component" }
@@ -6143,14 +6143,14 @@ let item = mock.Widget { name = "local" comment = secret(value) }
                 )
                 .attribute(
                     PatternAttributeSchema::optional(
-                        "rules",
-                        PatternAttributeType::list(PatternAttributeType::struct_(
+                        "config",
+                        PatternAttributeType::struct_(
                             "Rule",
                             vec![
                                 PatternStructField::required("action", string()).build(),
                                 PatternStructField::required("public", string()).build(),
                             ],
-                        )),
+                        ),
                     )
                     .build(),
                 )
@@ -6241,14 +6241,8 @@ let item = mock.Widget { name = "local" comment = secret(value) }
                         crate::resource::Value::Deferred(crate::resource::DeferredValue::Secret(_))
                     ));
                     assert!(!crate::value::contains_secret(&tags["public"]));
-                    let crate::resource::Value::Concrete(crate::resource::ConcreteValue::List(
-                        rules,
-                    )) = &attributes["rules"]
-                    else {
-                        panic!("list shape")
-                    };
                     let crate::resource::Value::Concrete(crate::resource::ConcreteValue::Map(rule)) =
-                        &rules[0]
+                        &attributes["config"]
                     else {
                         panic!("struct shape")
                     };
@@ -7228,10 +7222,14 @@ let item = mock.Widget { name = "local" comment = secret(value) }
         let saved = crate::provider::RawSavedAttrs::from_persisted(
             HashMap::from([(
                 resource.id.clone(),
-                crate::provider::PersistedAttributes::from_encoded([
-                    ("comment".into(), serde_json::json!({ "$secret": hash })),
-                    ("name".into(), serde_json::json!("public")),
-                ])
+                crate::provider::PersistedAttributes::from_state_row(
+                    [
+                        ("comment".into(), serde_json::json!({ "$secret": hash })),
+                        ("name".into(), serde_json::json!("public")),
+                    ],
+                    &[],
+                    &crate::provider::NestedWriteOnlyRecord::new(),
+                )
                 .unwrap(),
             )]),
             HashMap::new(),
@@ -7282,7 +7280,7 @@ let item = mock.Widget { name = "local" comment = secret(value) }
         let accepted = crate::provider::RawSavedAttrs::from_persisted(
             HashMap::from([(
                 resource.id.clone(),
-                crate::provider::PersistedAttributes::from_encoded(BTreeMap::new()).unwrap(),
+                crate::provider::PersistedAttributes::default(),
             )]),
             HashMap::from([(resource.id.clone(), record)]),
         )

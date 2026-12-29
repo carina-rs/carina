@@ -41,6 +41,9 @@ pub struct Fixture {
     pub expected_position_kind: Option<SecretPositionKind>,
     #[allow(dead_code)] // The core syntax-only consumer checks judgement codes.
     pub expected_code: Option<&'static str>,
+    pub additional_position_path: Option<&'static str>,
+    pub position_count: usize,
+    list_path: Option<&'static str>,
     #[allow(dead_code)] // CLI and LSP consumers check the published coordinates.
     pub finding_location: Option<(&'static str, usize, usize)>,
     #[allow(dead_code)] // Only the CLI consumer runs plans.
@@ -57,6 +60,9 @@ impl Fixture {
             expected: ValidateExpectation::Accept,
             expected_position_kind: None,
             expected_code: None,
+            additional_position_path: None,
+            position_count: 1,
+            list_path: None,
             finding_location: None,
             reject_at_plan: false,
             lsp_undefined_child: None,
@@ -116,15 +122,37 @@ impl Fixture {
         self
     }
 
+    pub fn list_element(mut self, path: &'static str) -> Self {
+        self.expected_position_kind = Some(SecretPositionKind::ListElement);
+        self.list_path = Some(path);
+        self
+    }
+
+    pub fn positions(mut self, count: usize) -> Self {
+        self.position_count = count;
+        self
+    }
+
+    pub fn also_list_element(mut self, path: &'static str) -> Self {
+        self.additional_position_path = Some(path);
+        self
+    }
+
     pub fn collection_payload(mut self) -> Self {
         self.expected_position_kind = Some(SecretPositionKind::CollectionPayload);
         self
     }
 
     #[allow(dead_code)] // The core syntax-only consumer checks judgement codes.
-    pub fn expected_message(&self) -> &'static str {
+    pub fn expected_message(&self) -> String {
+        if let Some(path) = self.list_path {
+            return format!(
+                "secret() cannot be used inside a list element ('{path}'): a provider can return list elements in a different order, and the value could then be shown. Use secret() on an attribute, map value or struct field outside a list; inside a list only write-only fields accept it."
+            );
+        }
         self.expected_position_kind
             .map_or_else(|| self.expected.message(), SecretPositionKind::message)
+            .to_string()
     }
 
     pub fn typed_judgement(mut self, code: SecretUseCode) -> Self {
@@ -187,6 +215,7 @@ macro_rules! secret_position_cases {
                     + &resource("comment = src.rules[0].action")
             )
             .judgement(SecretUseCode::SecretReference)
+            .also_list_element("rules.action")
         );
         $case!(
             ref_block_alias_ancestor,
@@ -196,6 +225,7 @@ macro_rules! secret_position_cases {
                     + &resource("rules = src.rules")
             )
             .judgement(SecretUseCode::SecretReference)
+            .also_list_element("rules.action")
         );
         $case!(
             ref_nested_block_alias_leaf,
@@ -205,6 +235,7 @@ macro_rules! secret_position_cases {
                     + &resource("comment = src.lifecycle_configuration.transitions[0].storage_class")
             )
             .judgement(SecretUseCode::SecretReference)
+            .also_list_element("lifecycle_configuration.transitions.storage_class")
         );
         $case!(
             ref_nested_block_alias_ancestor,
@@ -214,6 +245,7 @@ macro_rules! secret_position_cases {
                     + &resource("lifecycle_configuration = { transitions = src.lifecycle_configuration.transitions }")
             )
             .judgement(SecretUseCode::SecretReference)
+            .also_list_element("lifecycle_configuration.transitions.storage_class")
         );
         $case!(
             q1_ancestor_assignment,
@@ -320,8 +352,11 @@ macro_rules! secret_position_cases {
         );
         $case!(
             q4_list_literal_field,
-            true,
+            false,
             Fixture::resource(r#"rules = [{ action = secret("PXold9") }]"#)
+            .judgement(SecretUseCode::SecretPosition)
+            .list_element("rules.action")
+            .at("main.crn", 3, 21)
         );
         $case!(
             q4_list_element,
@@ -332,11 +367,14 @@ macro_rules! secret_position_cases {
         );
         $case!(
             ref_public_attr_of_list_field_secret,
-            true,
+            false,
             Fixture::new(
                 source(r#"rules = [{ action = secret("PXold9") }]"#)
                     + &resource("comment = src.name")
             )
+            .judgement(SecretUseCode::SecretPosition)
+            .list_element("rules.action")
+            .at("main.crn", 3, 21)
         );
         $case!(
             ref_secret_leaf_of_list_field_secret,
@@ -346,6 +384,7 @@ macro_rules! secret_position_cases {
                     + &resource("comment = src.rules[0].action")
             )
             .judgement(SecretUseCode::SecretReference)
+            .also_list_element("rules.action")
         );
         $case!(
             a_attr,
@@ -369,8 +408,102 @@ macro_rules! secret_position_cases {
         );
         $case!(
             d_list_struct_field,
-            true,
+            false,
             Fixture::resource(r#"  rules = [{ action = "pubA" }, { action = secret("PXold9") }]"#)
+            .judgement(SecretUseCode::SecretPosition)
+            .list_element("rules.action")
+            .at("main.crn", 3, 44)
+        );
+        $case!(
+            list_nested,
+            false,
+            Fixture::resource(r#"  rules = [{ conditions = [{ value = secret("PXold9") }] }]"#)
+            .judgement(SecretUseCode::SecretPosition)
+            .list_element("rules.conditions.value")
+            .at("main.crn", 3, 38)
+        );
+        $case!(
+            list_duplicates,
+            false,
+            Fixture::resource(r#"  rules = [{ action = secret("PXold9") }, { action = secret("PXold9") }]"#)
+            .judgement(SecretUseCode::SecretPosition)
+            .list_element("rules.action")
+            .at("main.crn", 3, 23)
+            .positions(2)
+        );
+        $case!(
+            list_block,
+            false,
+            Fixture::resource(r#"  rule { action = secret("PXold9") }"#)
+            .judgement(SecretUseCode::SecretPosition)
+            .list_element("rules.action")
+            .at("main.crn", 3, 19)
+        );
+        $case!(
+            list_nested_block,
+            false,
+            Fixture::resource(r#"  rule { condition { value = secret("PXold9") } }"#)
+            .judgement(SecretUseCode::SecretPosition)
+            .list_element("rules.conditions.value")
+            .at("main.crn", 3, 30)
+        );
+        $case!(
+            list_alias_block,
+            false,
+            Fixture::resource(r#"  lifecycle_configuration = { transition { storage_class = secret("PXold9") } }"#)
+            .judgement(SecretUseCode::SecretPosition)
+            .list_element("lifecycle_configuration.transitions.storage_class")
+            .at("main.crn", 3, 60)
+        );
+        $case!(
+            struct_then_list,
+            false,
+            Fixture::resource(r#"  lifecycle_configuration = { transitions = [{ storage_class = secret("PXold9") }] }"#)
+            .judgement(SecretUseCode::SecretPosition)
+            .list_element("lifecycle_configuration.transitions.storage_class")
+            .at("main.crn", 3, 64)
+        );
+        $case!(
+            list_write_only_member,
+            true,
+            Fixture::resource(r#"  actions = [{ order = 1 type = "oidc" oidc = { issuer = "i" client_secret = secret("PXold9") } }]"#)
+        );
+        $case!(
+            list_without_secrets,
+            true,
+            Fixture::resource(r#"  rules = [{ action = "a" }, { action = "a" }]"#)
+        );
+        $case!(
+            list_inside_for,
+            false,
+            Fixture::new(r#"for k in ["a"] {
+mock.test.resource { name = "dst" rules = [{ action = secret("PXold9") }] }
+}
+"#)
+            .judgement(SecretUseCode::SecretPosition)
+            .list_element("rules.action")
+            .at("main.crn", 2, 55)
+        );
+        $case!(
+            list_inside_if,
+            false,
+            Fixture::new(r#"if true {
+mock.test.resource { name = "dst" rules = [{ action = secret("PXold9") }] }
+}
+"#)
+            .judgement(SecretUseCode::SecretPosition)
+            .list_element("rules.action")
+            .at("main.crn", 2, 55)
+        );
+        $case!(
+            list_inside_module,
+            false,
+            Fixture::new("let m = use { source = './m' }\nlet i = m { n = 'dst' }\n")
+            .file("m/arguments.crn", "arguments { n: String }\n")
+            .file("m/main.crn", &resource(r#"  rules = [{ action = secret("PXold9") }]"#))
+            .judgement(SecretUseCode::SecretPosition)
+            .list_element("rules.action")
+            .at("m/main.crn", 3, 23)
         );
         $case!(
             w_write_only,

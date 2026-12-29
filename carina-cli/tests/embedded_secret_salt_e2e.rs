@@ -171,9 +171,9 @@ let mapped = mock.test.resource {
 
 let listed = mock.test.resource {
   name = "nested-list-secrets"
-  rules = [
-    { action = secret("NESTED_EQUAL_PLAIN") },
-    { action = secret("NESTED_EQUAL_PLAIN") },
+  actions = [
+    { order = 1 type = "oidc" oidc = { issuer = "i" client_secret = secret("NESTED_EQUAL_PLAIN") } },
+    { order = 2 type = "oidc" oidc = { issuer = "i" client_secret = secret("NESTED_EQUAL_PLAIN") } },
   ]
 }
 "#,
@@ -191,12 +191,14 @@ let listed = mock.test.resource {
     assert_digest_verifies(map_x, "NESTED_EQUAL_PLAIN");
     assert_digest_verifies(map_y, "NESTED_EQUAL_PLAIN");
 
-    let list = resource_by_identity(&state, "listed")["attributes"]["rules"]
+    let list = resource_by_identity(&state, "listed")["nested_write_only"]["actions"]
         .as_array()
-        .expect("secret list");
-    assert_ne!(list[0], list[1], "equal list secrets leaked equality");
-    assert_digest_verifies(secret_digest(&list[0]["action"]), "NESTED_EQUAL_PLAIN");
-    assert_digest_verifies(secret_digest(&list[1]["action"]), "NESTED_EQUAL_PLAIN");
+        .expect("accepted write-only list leaves");
+    let first = secret_digest(&list[0][1]);
+    let second = secret_digest(&list[1][1]);
+    assert_ne!(first, second, "equal list secrets leaked equality");
+    assert_digest_verifies(first, "NESTED_EQUAL_PLAIN");
+    assert_digest_verifies(second, "NESTED_EQUAL_PLAIN");
 }
 
 #[test]
