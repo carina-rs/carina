@@ -894,9 +894,11 @@ mock.test.resource { name = "dst" comment = children["a"].password }
             Fixture::for_child(
                 r#"["a", "b"]"#,
                 r#"tags = { k = secret("PXold9") p = "public" }"#,
-                "fn f(m: map(String)): String { m.p }\n",
-                "x: String = f(rs[0].tags)"
+                // The LSP cannot resolve sibling-file functions with map arguments.
+                "fn f(m: map(String)): String { m.p }\nexports {\n  x: String = f(rs[0].tags)\n}\n",
+                ""
             )
+            .file("exports.crn", "")
             .judgement(SecretUseCode::SecretReference)
         );
         $case!(
