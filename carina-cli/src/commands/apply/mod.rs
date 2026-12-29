@@ -2436,6 +2436,12 @@ async fn run_apply_locked_owned(
                 &managed_current,
                 ctx.schemas(),
                 &provider,
+                crate::moved_hint::HintAddressSource::LiveConfiguration {
+                    plan: execution_plan,
+                    resources: &resolved_resources,
+                    residual_deferred_for: &residual_deferred_for,
+                    state_file: state_file.as_ref(),
+                },
             )?;
             moved_hints.eprint(color_mode);
 
@@ -3986,6 +3992,9 @@ async fn run_apply_from_plan_locked_owned(
                 &managed_current,
                 wiring.schemas(),
                 &provider,
+                crate::moved_hint::HintAddressSource::<ResolvedResource>::SavedPlan {
+                    source_dir: apply_target.source_dir(),
+                },
             )?;
             moved_hints.eprint(color_mode);
 

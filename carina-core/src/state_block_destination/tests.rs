@@ -108,6 +108,27 @@ fn direct_deferred_children_use_template_instance_including_modules() {
 }
 
 #[test]
+fn deferred_destination_views_accept_both_dependency_phases() {
+    let residual = bound_template("residual", Some("first"));
+    let compiled = bound_template("compiled", Some("second")).into_compiled();
+    let templates = [
+        DeferredDestinationTemplate::from(&residual),
+        DeferredDestinationTemplate::from(&compiled),
+    ];
+    for (child, instance) in [("residual[0]", "first"), ("compiled[0]", "second")] {
+        assert_eq!(
+            classify_exact_address(&address(child), &[] as &[Resource], &templates),
+            DestinationDeclaration::DeferredChild(ResolvedResourceId::with_provider_identity(
+                "mock",
+                "test.resource",
+                ResourceIdentity::new(child),
+                Some(instance.into()),
+            )),
+        );
+    }
+}
+
+#[test]
 fn pending_identity_defers_only_possible_anonymous_addresses_of_the_same_type() {
     let resource: Resource = Resource::pending_with_provider("mock", "test.resource", None);
     for name in [
@@ -609,15 +630,21 @@ fn anonymous_module_prefix_edit_matches_deferred_children_using_recorded_outer_s
 
 #[test]
 fn anonymous_module_deferred_destination_uses_the_remapped_call_path() {
-    let mut resource = module_resource(CURRENT_MODULE, "rs", false, false);
-    resource
+    let resource = rematched_resource(CURRENT_MODULE, PREVIOUS_MODULE, "rs", false);
+    let module = resource
         .module_source
-        .as_mut()
+        .as_ref()
         .unwrap()
-        .map_absolute_bindings(&mut |binding| {
-            assert_eq!(binding.as_str(), CURRENT_MODULE);
-            absolute_binding_address_for_test(PREVIOUS_MODULE)
-        });
+        .module_call()
+        .unwrap();
+    assert_eq!(
+        module.unbound_outer_instance(),
+        Some(("m", PREVIOUS_MODULE)),
+    );
+    assert_eq!(
+        module.configured_unbound_outer_instance(),
+        Some(CURRENT_MODULE)
+    );
     let template: DeferredForExpression<ModuleSource, NoPlaceholder, NoPlaceholder> =
         DeferredForExpression::new(
             Some("mod/main.crn".into()),
@@ -882,4 +909,255 @@ fn reclassified_module_destinations_take_precedence_over_uncertainty() {
             destinations: vec![address("m_3333333333333333.mock_test_resource_deadbeef")],
         }),
     );
+}
+
+fn suggestion_id(name: &str, instance: &str) -> ResolvedResourceId {
+    ResolvedResourceId::with_provider_identity(
+        "mock",
+        "test.resource",
+        ResourceIdentity::new(name),
+        Some(instance.into()),
+    )
+}
+
+fn rematched_resource(current: &str, recorded: &str, local: &str, nested: bool) -> Resource {
+    let mut resource = module_resource(current, local, false, nested);
+    resource
+        .id
+        .set_identity(ResourceIdentity::new(format!("{recorded}.{local}")));
+    let module = resource
+        .module_source
+        .as_ref()
+        .unwrap()
+        .module_call()
+        .unwrap();
+    resource.module_source = Some(ModuleSource::expanded_module(
+        module.name(),
+        recorded,
+        module.identity_scope().remap_prefix(current, recorded),
+        module.module_call_path().clone(),
+    ));
+    resource
+        .module_source
+        .as_mut()
+        .unwrap()
+        .map_absolute_bindings(&mut |binding| {
+            binding
+                .remap_instance_prefix(current, recorded)
+                .unwrap_or_else(|| binding.clone())
+        });
+    let module = resource
+        .module_source
+        .as_ref()
+        .unwrap()
+        .module_call()
+        .unwrap();
+    assert_eq!(module.configured_unbound_outer_instance(), Some(current));
+    resource.module_source = Some(ModuleSource::expanded_module(
+        module.name(),
+        module.instance(),
+        module.identity_scope().clone(),
+        module.module_call_path().clone(),
+    ));
+    resource
+}
+
+#[test]
+fn suggested_moves_share_destination_classification_and_preserve_pair_order() {
+    let old2 = "m_3333333333333333";
+    let current2 = "m_4444444444444444";
+    for (label, claimed, nested, two_instances, deferred_only) in [
+        ("claimed", true, false, false, false),
+        ("unclaimed", false, false, false, false),
+        ("nested", true, true, false, false),
+        ("two instances", true, false, true, false),
+        ("deferred template claims", true, false, false, true),
+    ] {
+        let rest = if nested { "child.second" } else { "second" };
+        let mut resources = Vec::new();
+        let mut originals = Vec::new();
+        let mut templates = Vec::new();
+        let mut original_templates = Vec::new();
+        let mut pairs = Vec::new();
+        let mut rows = Vec::new();
+        let mut expected_pairs = Vec::new();
+        let mut expected_companions = Vec::new();
+        let instances = if two_instances {
+            vec![(old2, current2), (PREVIOUS_MODULE, CURRENT_MODULE)]
+        } else {
+            vec![(PREVIOUS_MODULE, CURRENT_MODULE)]
+        };
+        for (old, current) in &instances {
+            let from = if claimed {
+                format!("{old}.first")
+            } else {
+                "root".into()
+            };
+            let to = if deferred_only {
+                format!("{old}.rs[1]")
+            } else {
+                format!("{old}.{rest}")
+            };
+            pairs.push((suggestion_id(&from, "second"), suggestion_id(&to, "second")));
+            rows.push(suggestion_id(&from, "second"));
+            expected_pairs.push(if claimed {
+                if deferred_only {
+                    format!("{current}.rs[1]")
+                } else {
+                    format!("{current}.{rest}")
+                }
+            } else {
+                to
+            });
+            for local in if deferred_only {
+                vec![]
+            } else {
+                vec![rest, "stay", "known.p", "new", "first"]
+            } {
+                let original = module_resource(current, local, false, nested);
+                originals.push(original);
+                resources.push(rematched_resource(current, old, local, nested));
+            }
+            for prefix in [*old, *current] {
+                let resource = rematched_resource(current, prefix, "rs", nested);
+                let template: DeferredForExpression<ModuleSource, NoPlaceholder, NoPlaceholder> =
+                    DeferredForExpression::new(
+                        Some("mod/main.crn".into()),
+                        1,
+                        "for (_, x) in producer.items".into(),
+                        DeferredForTarget::bound(absolute_binding_address_for_test(format!(
+                            "{prefix}.rs"
+                        )))
+                        .unwrap(),
+                        Value::Concrete(ConcreteValue::List(Vec::new())),
+                        ForBinding::Indexed("_".into(), "x".into()),
+                        resource,
+                    );
+                if prefix == *old {
+                    templates.push(template);
+                } else {
+                    original_templates.push(template);
+                }
+            }
+            let declared = if deferred_only {
+                vec!["rs[0]"]
+            } else {
+                vec!["stay", "known.p", "rs[0]"]
+            };
+            for local in declared {
+                rows.push(suggestion_id(&format!("{old}.{local}"), "second"));
+                if claimed {
+                    expected_companions
+                        .push((format!("{old}.{local}"), format!("{current}.{local}")));
+                }
+            }
+            for (local, instance) in [
+                ("gone", "second"),
+                ("stay", "wrong"),
+                ("rs[2]", "wrong"),
+                ("rs[0].typo", "second"),
+            ] {
+                rows.push(suggestion_id(&format!("{old}.{local}"), instance));
+            }
+        }
+        rows.reverse();
+        let template_views = templates
+            .iter()
+            .map(DeferredDestinationTemplate::from)
+            .collect::<Vec<_>>();
+        let suggestions = suggest_live_moves(&pairs, &resources, &template_views, rows);
+        assert_eq!(
+            suggestions
+                .pairs()
+                .iter()
+                .map(|suggestion| suggestion.to().address().name_str())
+                .collect::<Vec<_>>(),
+            expected_pairs,
+            "{label}"
+        );
+        let mut actual_companions = suggestions
+            .companions()
+            .iter()
+            .flat_map(|group| group.moves())
+            .map(|suggestion| {
+                (
+                    suggestion.from().identity_str().to_owned(),
+                    suggestion.to().address().name_str().to_owned(),
+                )
+            })
+            .collect::<Vec<_>>();
+        expected_companions.sort();
+        actual_companions.sort();
+        assert_eq!(actual_companions, expected_companions, "{label}");
+        assert_eq!(
+            suggestions.companions().len(),
+            if claimed { instances.len() } else { 0 }
+        );
+        let sorted = suggest_live_moves(&pairs, &resources, &template_views, {
+            let mut rows = pairs
+                .iter()
+                .map(|(from, _)| from.clone())
+                .collect::<Vec<_>>();
+            for (from, _) in &expected_companions {
+                rows.push(suggestion_id(from, "second"));
+            }
+            rows
+        });
+        assert_eq!(suggestions, sorted, "{label}: deterministic row ordering");
+        let only_pairs = suggest_live_moves(
+            &pairs,
+            &resources,
+            &template_views,
+            pairs.iter().map(|(from, _)| from.clone()),
+        );
+        assert!(only_pairs.companions().is_empty(), "{label}");
+        assert_eq!(only_pairs.pairs(), suggestions.pairs());
+        if claimed {
+            for suggestion in suggestions.pairs().iter().chain(
+                suggestions
+                    .companions()
+                    .iter()
+                    .flat_map(|group| group.moves()),
+            ) {
+                let declaration = classify_destination(
+                    suggestion.to().address(),
+                    &originals,
+                    &original_templates,
+                );
+                assert!(
+                    declaration.admissible_id().is_some(),
+                    "{label}: {suggestion:?}"
+                );
+                assert_eq!(
+                    declaration.admissible_id().unwrap().provider_instance(),
+                    suggestion.from().provider_instance()
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn saved_move_suggestions_require_a_non_synthetic_source_prefix() {
+    for (from, to, allowed) in [
+        ("old", "new", true),
+        ("i.first", "i.second", true),
+        ("m_bad.first", "m_bad.second", true),
+        ("m_1111111111111111", "new", true),
+        (
+            "m_1111111111111111.first",
+            "m_1111111111111111.second",
+            false,
+        ),
+        ("m_1111111111111111.child.first", "new", false),
+    ] {
+        let suggestion = SuggestedMove::from_saved_pair(
+            suggestion_id(from, "second"),
+            suggestion_id(to, "second"),
+        );
+        assert_eq!(suggestion.is_some(), allowed, "{from}");
+        if let Some(suggestion) = suggestion {
+            assert_eq!(suggestion.to().address(), &address(to));
+        }
+    }
 }

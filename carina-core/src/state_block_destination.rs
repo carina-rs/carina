@@ -1,12 +1,14 @@
 //! Declaration resolution shared by validation, diagnostics, and plan admission.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::path::Path;
 
 use crate::effect::{Effect, MoveEdge, ResolvedMoveMismatch, ResolvedMovePairs};
 use crate::module_resolver::expander::{parse_synthetic_instance_prefix, split_instance_prefix};
-use crate::parser::{DeclarationLocation, DeferredForExpression, StateBlock, StateBlockAddress};
+use crate::parser::{
+    DeclarationLocation, DeferredForExpression, DeferredForTarget, StateBlock, StateBlockAddress,
+};
 use crate::resource::{
     AbsoluteBindingAddress, LoopElementOrigin, ModuleSource, NoPlaceholder, PlaceholderKind,
     ResolvedResourceId, Resource, ResourceId, ResourceIdentity, Value, ValueKind,
@@ -38,11 +40,51 @@ pub enum UndeterminedReason {
     },
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct DeferredDestinationTemplate<'a> {
+    id: &'a ResourceId,
+    module_source: Option<&'a ModuleSource>,
+    target: &'a DeferredForTarget<AbsoluteBindingAddress>,
+}
+
+impl<'a, P: ValueKind, T: ValueKind, D>
+    From<&'a DeferredForExpression<ModuleSource, P, T, AbsoluteBindingAddress, D>>
+    for DeferredDestinationTemplate<'a>
+{
+    fn from(
+        template: &'a DeferredForExpression<ModuleSource, P, T, AbsoluteBindingAddress, D>,
+    ) -> Self {
+        Self {
+            id: template.template_resource_id(),
+            module_source: template.template_resource().module_source(),
+            target: template.target(),
+        }
+    }
+}
+
+impl DeferredDestinationTemplate<'_> {
+    pub fn target(&self) -> &DeferredForTarget<AbsoluteBindingAddress> {
+        self.target
+    }
+}
+
 /// Match only system-assigned identities; attributes cannot declare an address.
 pub fn classify_destination<P: ValueKind, Q: ValueKind, T: ValueKind, D>(
     address: &StateBlockAddress,
-    resources: &[Resource<ModuleSource, P, AbsoluteBindingAddress, D>],
+    resources: &[impl AsRef<Resource<ModuleSource, P, AbsoluteBindingAddress, D>>],
     deferred_for: &[DeferredForExpression<ModuleSource, Q, T>],
+) -> DestinationDeclaration {
+    let templates = deferred_for
+        .iter()
+        .map(DeferredDestinationTemplate::from)
+        .collect::<Vec<_>>();
+    classify_destination_with_templates(address, resources, &templates)
+}
+
+fn classify_destination_with_templates<P: ValueKind, D>(
+    address: &StateBlockAddress,
+    resources: &[impl AsRef<Resource<ModuleSource, P, AbsoluteBindingAddress, D>>],
+    deferred_for: &[DeferredDestinationTemplate<'_>],
 ) -> DestinationDeclaration {
     let declaration = classify_exact_address(address, resources, deferred_for);
     if !matches!(declaration, DestinationDeclaration::Undeclared) {
@@ -56,11 +98,12 @@ pub fn classify_destination<P: ValueKind, Q: ValueKind, T: ValueKind, D>(
     };
     let instances = resources
         .iter()
+        .map(AsRef::as_ref)
         .filter_map(|resource| resource.module_source.as_ref())
         .chain(
             deferred_for
                 .iter()
-                .filter_map(|template| template.template_resource().module_source()),
+                .filter_map(|template| template.module_source),
         )
         .filter_map(|source| source.module_call()?.unbound_outer_instance())
         .filter_map(|(module, instance)| (module == module_name).then_some(instance))
@@ -68,11 +111,7 @@ pub fn classify_destination<P: ValueKind, Q: ValueKind, T: ValueKind, D>(
     let mut destinations = Vec::new();
     let mut undetermined = None;
     for instance in instances {
-        let current = StateBlockAddress::new(
-            address.provider.clone(),
-            address.resource_type.clone(),
-            ResourceIdentity::new(format!("{instance}.{rest}")),
-        );
+        let current = address_under_instance(address, instance, rest);
         let declaration = classify_exact_address(&current, resources, deferred_for);
         if declaration.admissible_id().is_some() {
             destinations.push(current);
@@ -96,13 +135,14 @@ pub fn classify_destination<P: ValueKind, Q: ValueKind, T: ValueKind, D>(
     }
 }
 
-fn classify_exact_address<P: ValueKind, Q: ValueKind, T: ValueKind, D>(
+fn classify_exact_address<P: ValueKind, D>(
     address: &StateBlockAddress,
-    resources: &[Resource<ModuleSource, P, AbsoluteBindingAddress, D>],
-    deferred_for: &[DeferredForExpression<ModuleSource, Q, T>],
+    resources: &[impl AsRef<Resource<ModuleSource, P, AbsoluteBindingAddress, D>>],
+    deferred_for: &[DeferredDestinationTemplate<'_>],
 ) -> DestinationDeclaration {
     if let Some(resource) = resources
         .iter()
+        .map(AsRef::as_ref)
         .find(|resource| address.matches_resource_id(&resource.id))
     {
         return DestinationDeclaration::Declared(ResolvedResourceId::new(resource.id.clone()));
@@ -123,13 +163,12 @@ fn classify_exact_address<P: ValueKind, Q: ValueKind, T: ValueKind, D>(
                     )
         };
         if deferred_for.iter().any(|template| {
-            let id = template.template_resource_id();
-            template.target().bound_binding_address().is_none()
-                && matches_anonymous(id, template.template_resource().module_source())
+            template.target.bound_binding_address().is_none()
+                && matches_anonymous(template.id, template.module_source)
         }) {
             return DestinationDeclaration::Undetermined(UndeterminedReason::UnboundDeferredLoop);
         }
-        if resources.iter().any(|resource| {
+        if resources.iter().map(AsRef::as_ref).any(|resource| {
             resource.id.identity().is_none()
                 && matches_anonymous(&resource.id, resource.module_source.as_ref())
         }) {
@@ -139,14 +178,229 @@ fn classify_exact_address<P: ValueKind, Q: ValueKind, T: ValueKind, D>(
     DestinationDeclaration::Undeclared
 }
 
-fn deferred_child<P: ValueKind, T: ValueKind>(
+fn address_under_instance(
     address: &StateBlockAddress,
-    template: &DeferredForExpression<ModuleSource, P, T>,
+    instance: &str,
+    rest: &str,
+) -> StateBlockAddress {
+    StateBlockAddress::new(
+        address.provider.clone(),
+        address.resource_type.clone(),
+        ResourceIdentity::new(format!("{instance}.{rest}")),
+    )
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SuggestedMoveDestination(StateBlockAddress);
+
+impl SuggestedMoveDestination {
+    pub fn address(&self) -> &StateBlockAddress {
+        &self.0
+    }
+}
+
+/// A move whose destination was derived from live declarations or a recorded pair.
+///
+/// ```compile_fail,E0616
+/// use carina_core::state_block_destination::SuggestedMove;
+/// fn replace_destination(suggestion: &mut SuggestedMove) {
+///     suggestion.to = unimplemented!();
+/// }
+/// ```
+///
+/// ```compile_fail,E0451
+/// use carina_core::state_block_destination::SuggestedMoveDestination;
+/// use carina_core::parser::StateBlockAddress;
+/// fn forge(address: StateBlockAddress) {
+///     let _ = SuggestedMoveDestination { 0: address };
+/// }
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SuggestedMove {
+    from: ResolvedResourceId,
+    to: SuggestedMoveDestination,
+}
+
+impl SuggestedMove {
+    pub fn from(&self) -> &ResolvedResourceId {
+        &self.from
+    }
+
+    pub fn to(&self) -> &SuggestedMoveDestination {
+        &self.to
+    }
+
+    pub fn from_saved_pair(from: ResolvedResourceId, created: ResolvedResourceId) -> Option<Self> {
+        if split_instance_prefix(from.identity_str())
+            .and_then(|(prefix, _)| parse_synthetic_instance_prefix(prefix))
+            .is_some()
+        {
+            return None;
+        }
+        Some(Self {
+            from,
+            to: SuggestedMoveDestination(state_block_address(&created)),
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstanceCompanionMoves {
+    recorded_instance: String,
+    current_instance: String,
+    moves: Vec<SuggestedMove>,
+}
+
+impl InstanceCompanionMoves {
+    pub fn recorded_instance(&self) -> &str {
+        &self.recorded_instance
+    }
+
+    pub fn current_instance(&self) -> &str {
+        &self.current_instance
+    }
+
+    pub fn moves(&self) -> &[SuggestedMove] {
+        &self.moves
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SuggestedMoves {
+    pairs: Vec<SuggestedMove>,
+    companions: Vec<InstanceCompanionMoves>,
+}
+
+impl SuggestedMoves {
+    pub fn pairs(&self) -> &[SuggestedMove] {
+        &self.pairs
+    }
+
+    pub fn companions(&self) -> &[InstanceCompanionMoves] {
+        &self.companions
+    }
+
+    pub fn into_parts(self) -> (Vec<SuggestedMove>, Vec<InstanceCompanionMoves>) {
+        (self.pairs, self.companions)
+    }
+}
+
+fn state_block_address(id: &ResolvedResourceId) -> StateBlockAddress {
+    StateBlockAddress::new(id.provider(), id.resource_type(), id.identity().clone())
+}
+
+/// Resolve all pairs together: claiming one old instance disables its entire rematch.
+pub fn suggest_live_moves<P: ValueKind, D>(
+    pairs: &[(ResolvedResourceId, ResolvedResourceId)],
+    resources: &[impl AsRef<Resource<ModuleSource, P, AbsoluteBindingAddress, D>>],
+    deferred_for: &[DeferredDestinationTemplate<'_>],
+    state_rows: impl IntoIterator<Item = ResolvedResourceId>,
+) -> SuggestedMoves {
+    let sources = pairs.iter().map(|(from, _)| from).collect::<HashSet<_>>();
+    let source_instances = pairs
+        .iter()
+        .filter_map(|(from, _)| {
+            split_instance_prefix(from.identity_str()).map(|(prefix, _)| prefix)
+        })
+        .collect::<HashSet<_>>();
+    let mut claimed = BTreeMap::new();
+    for (id, source) in resources
+        .iter()
+        .map(AsRef::as_ref)
+        .map(|resource| (&resource.id, resource.module_source.as_ref()))
+        .chain(
+            deferred_for
+                .iter()
+                .map(|template| (template.id, template.module_source)),
+        )
+    {
+        let Some((recorded, _)) = id.identity_str().and_then(split_instance_prefix) else {
+            continue;
+        };
+        let Some(current) = source
+            .and_then(ModuleSource::module_call)
+            .and_then(|call| call.configured_unbound_outer_instance())
+        else {
+            continue;
+        };
+        if recorded != current && source_instances.contains(recorded) {
+            claimed.insert(recorded, current);
+        }
+    }
+    let pair_moves = pairs
+        .iter()
+        .map(|(from, created)| {
+            let address = state_block_address(created);
+            let to = match split_instance_prefix(address.name_str()) {
+                Some((prefix, rest)) if claimed.contains_key(prefix) => {
+                    address_under_instance(&address, claimed[prefix], rest)
+                }
+                Some(_) | None => address,
+            };
+            SuggestedMove {
+                from: from.clone(),
+                to: SuggestedMoveDestination(to),
+            }
+        })
+        .collect();
+    let mut companions: BTreeMap<_, Vec<SuggestedMove>> = BTreeMap::new();
+    for row in state_rows {
+        if sources.contains(&row) {
+            continue;
+        }
+        let Some((prefix, rest)) = split_instance_prefix(row.identity_str()) else {
+            continue;
+        };
+        let Some(&current) = claimed.get(prefix) else {
+            continue;
+        };
+        let address = state_block_address(&row);
+        let declaration = classify_exact_address(&address, resources, deferred_for);
+        if declaration
+            .admissible_id()
+            .is_some_and(|id| id.provider_instance() == row.provider_instance())
+        {
+            let to = address_under_instance(&address, current, rest);
+            companions
+                .entry(prefix.to_owned())
+                .or_default()
+                .push(SuggestedMove {
+                    from: row,
+                    to: SuggestedMoveDestination(to),
+                });
+        }
+    }
+    let companions = companions
+        .into_iter()
+        .map(|(recorded_instance, mut moves)| {
+            moves.sort_by_key(|suggestion| {
+                (
+                    suggestion.from.display_type(),
+                    suggestion.from.identity_str().to_owned(),
+                    suggestion.from.provider_instance().map(str::to_owned),
+                )
+            });
+            InstanceCompanionMoves {
+                current_instance: claimed[recorded_instance.as_str()].to_owned(),
+                recorded_instance,
+                moves,
+            }
+        })
+        .collect();
+    SuggestedMoves {
+        pairs: pair_moves,
+        companions,
+    }
+}
+
+fn deferred_child(
+    address: &StateBlockAddress,
+    template: &DeferredDestinationTemplate<'_>,
 ) -> Option<ResolvedResourceId> {
-    let id = template.template_resource_id();
+    let id = template.id;
     if id.provider != address.provider
         || id.resource_type != address.resource_type
-        || template.target().bound_binding_address().is_none()
+        || template.target.bound_binding_address().is_none()
     {
         return None;
     }
@@ -156,7 +410,7 @@ fn deferred_child<P: ValueKind, T: ValueKind>(
         address.name.clone(),
         id.provider_instance.clone(),
     );
-    crate::differ::binding_matches_deferred_template(&child.binding_address(), template.target())
+    crate::differ::binding_matches_deferred_template(&child.binding_address(), template.target)
         .then_some(child)
 }
 
@@ -320,6 +574,10 @@ pub fn check_state_block_destinations<P: PlaceholderKind, Q: PlaceholderKind, T:
         .into_iter()
         .map(|error| error.target().clone())
         .collect::<HashSet<_>>();
+    let templates = deferred_for
+        .iter()
+        .map(DeferredDestinationTemplate::from)
+        .collect::<Vec<_>>();
     let mut first_by_address: HashMap<StateBlockAddress, Option<DeclarationLocation>> =
         HashMap::new();
     let mut errors = Vec::new();
@@ -328,7 +586,7 @@ pub fn check_state_block_destinations<P: PlaceholderKind, Q: PlaceholderKind, T:
             continue;
         };
         if !legacy.contains(&address)
-            && classify_destination(&address, resources, deferred_for)
+            && classify_destination_with_templates(&address, resources, &templates)
                 == DestinationDeclaration::Undeclared
         {
             errors.push(StateBlockDestinationError::Undeclared {
@@ -452,13 +710,13 @@ fn admit_destination<D>(
     address: &StateBlockAddress,
     location: Option<&DeclarationLocation>,
     resources: &[Resource<ModuleSource, NoPlaceholder, AbsoluteBindingAddress, D>],
-    deferred_for: &[DeferredForExpression],
+    deferred_for: &[DeferredDestinationTemplate<'_>],
 ) -> Result<AdmittedDestination, StateBlockAdmissionError> {
     admit_classification(
         field,
         address,
         location,
-        classify_destination(address, resources, deferred_for),
+        classify_destination_with_templates(address, resources, deferred_for),
     )
 }
 
@@ -497,6 +755,10 @@ impl AdmittedStateBlockEffects {
         mut has_move_source: impl FnMut(&StateBlockAddress) -> bool,
         mut import_takes_effect: impl FnMut(&StateBlockAddress, Option<&ResolvedResourceId>) -> bool,
     ) -> Result<Self, StateBlockAdmissionError> {
+        let templates = deferred_for
+            .iter()
+            .map(DeferredDestinationTemplate::from)
+            .collect::<Vec<_>>();
         let mut moves = Vec::new();
         let mut imports = Vec::new();
         let mut authored_moves = HashMap::new();
@@ -504,7 +766,7 @@ impl AdmittedStateBlockEffects {
             let Some((field, address, location)) = destination(block) else {
                 continue;
             };
-            let declaration = classify_destination(&address, resources, deferred_for);
+            let declaration = classify_destination_with_templates(&address, resources, &templates);
             let needs_admission = matches!(declaration, DestinationDeclaration::Undeclared)
                 || match block {
                     StateBlock::Moved { addresses } => has_move_source(&addresses.from()),
@@ -544,7 +806,7 @@ impl AdmittedStateBlockEffects {
                         &address,
                         None,
                         resources,
-                        deferred_for,
+                        &templates,
                     )?,
                     None,
                 ),

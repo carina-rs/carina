@@ -1,0 +1,508 @@
+use std::fs;
+use std::process::Output;
+
+#[path = "support/state_ops.rs"]
+mod state_ops;
+use state_ops::*;
+
+const OLD: &str = "m_f9f0867ed1984a79";
+const NEW: &str = "m_5ed0a43f43d0027a";
+const ARGUMENTS: &str = "arguments {\n  n: String\n  c: String\n}\n";
+
+struct Config {
+    main: String,
+    files: Vec<(&'static str, String)>,
+}
+
+impl Config {
+    fn new(main: String, body: String) -> Self {
+        Self {
+            main,
+            files: vec![("mod/main.crn", body)],
+        }
+    }
+
+    fn write(&self, scenario: &Scenario) {
+        scenario.write("main.crn", &self.main);
+        for (path, source) in &self.files {
+            scenario.write(path, source);
+        }
+    }
+}
+
+struct Case {
+    number: u8,
+    before: Config,
+    after: Config,
+    counts: Option<[usize; 4]>,
+}
+
+fn resource(binding: &str, name: &str) -> String {
+    format!("let {binding} = mock.test.resource {{\n  name = {name}\n  comment = c\n}}\n")
+}
+
+fn call(name: &str, comment: &str, binding: &str) -> String {
+    format!(
+        "let m = use {{ source = './mod' }}\n\n{binding}m {{\n  n = '{name}'\n  c = '{comment}'\n}}\n"
+    )
+}
+
+fn resource_loop(binding: &str) -> String {
+    format!(
+        "let {binding} = for x in ['p', 'q'] {{\n  mock.test.resource {{\n    name = \"${{n}}-${{x}}\"\n    comment = c\n  }}\n}}\n"
+    )
+}
+
+fn cases() -> Vec<Case> {
+    let first = resource("first", "n");
+    let second = resource("second", "n");
+    let stay = resource("stay", "\"${n}-stay\"");
+    let stays = stay.clone() + &resource("stay2", "\"${n}-stay2\"");
+    let ambiguous_before = resource("f1", "n") + &resource("f2", "n");
+    let ambiguous_after = resource("s1", "n") + &resource("s2", "n");
+    let rows = [
+        (
+            1,
+            first.clone(),
+            second.clone(),
+            "y",
+            "",
+            Some([0, 1, 0, 1]),
+        ),
+        (
+            2,
+            first.clone(),
+            second.clone(),
+            "x",
+            "",
+            Some([0, 0, 0, 1]),
+        ),
+        (
+            3,
+            first.clone(),
+            second.clone(),
+            "y",
+            "let i = ",
+            Some([0, 1, 0, 1]),
+        ),
+        (
+            4,
+            resource("f1", "\"${n}-1\"") + &resource("f2", "\"${n}-2\""),
+            resource("s1", "\"${n}-1\"") + &resource("s2", "\"${n}-2\""),
+            "y",
+            "",
+            Some([0, 2, 0, 2]),
+        ),
+        (
+            5,
+            first.clone() + &stay,
+            second.clone() + &stay,
+            "y",
+            "",
+            Some([0, 2, 0, 2]),
+        ),
+        (
+            6,
+            first.clone() + &stays,
+            second.clone() + &stays,
+            "y",
+            "",
+            Some([0, 3, 0, 3]),
+        ),
+        (
+            7,
+            first.clone() + &stay,
+            second.clone() + &stay,
+            "x",
+            "",
+            Some([0, 0, 0, 1]),
+        ),
+        (
+            8,
+            first.clone() + &resource_loop("rs"),
+            second.clone() + &resource_loop("rs"),
+            "y",
+            "",
+            Some([0, 3, 0, 3]),
+        ),
+        (
+            9,
+            resource_loop("rs") + &stay,
+            resource_loop("ts") + &stay,
+            "y",
+            "",
+            Some([0, 3, 0, 3]),
+        ),
+        (
+            10,
+            ambiguous_before.clone(),
+            ambiguous_after.clone(),
+            "y",
+            "",
+            None,
+        ),
+        (
+            11,
+            ambiguous_before + &resource("g1", "\"${n}-g\"") + &stay,
+            ambiguous_after + &resource("h1", "\"${n}-g\"") + &stay,
+            "y",
+            "",
+            Some([2, 2, 2, 2]),
+        ),
+        (
+            12,
+            first.clone() + &stay.replace("let stay = ", ""),
+            second.clone() + &stay.replace("let stay = ", ""),
+            "y",
+            "",
+            Some([0, 2, 0, 2]),
+        ),
+        (
+            13,
+            first.clone() + &stay,
+            second.clone() + &stay + &resource("extra", "\"${n}-extra\""),
+            "y",
+            "",
+            Some([1, 2, 0, 2]),
+        ),
+        (
+            14,
+            first.clone() + &stay + &resource("gone", "\"${n}-gone\""),
+            second.clone() + &stay,
+            "y",
+            "",
+            Some([0, 2, 1, 2]),
+        ),
+    ];
+    let mut cases = rows
+        .into_iter()
+        .map(|(number, before, after, comment, binding, counts)| Case {
+            number,
+            before: Config::new(call("a", "x", binding), before),
+            after: Config::new(call("a", comment, binding), after),
+            counts,
+        })
+        .collect::<Vec<_>>();
+    for (number, binding) in [(15, "let i = "), (16, "")] {
+        let nested = |comment, body| Config {
+            main: call("a", comment, ""),
+            files: vec![
+                (
+                    "mod/main.crn",
+                    format!(
+                        "let inner = use {{ source = '../inner' }}\n{binding}inner {{ n = n c = c }}\n"
+                    ),
+                ),
+                ("inner/arguments.crn", ARGUMENTS.into()),
+                ("inner/main.crn", body),
+            ],
+        };
+        cases.push(Case {
+            number,
+            before: nested("x", first.clone()),
+            after: nested("y", second.clone()),
+            counts: Some([0, 1, 0, 1]),
+        });
+    }
+    let two_calls = |c1: &str, c2: &str| {
+        call("a", c1, "") + &format!("\nm {{ n = 'b-long-other-name' c = '{c2}' }}\n")
+    };
+    for (number, c2, counts) in [(17, "z", [0, 2, 0, 3]), (18, "w", [0, 4, 0, 4])] {
+        cases.push(Case {
+            number,
+            before: Config::new(two_calls("x", "z"), first.clone() + &stay),
+            after: Config::new(two_calls("y", c2), second.clone() + &stay),
+            counts: Some(counts),
+        });
+    }
+    let root_resource =
+        |binding: &str, name: &str| resource(binding, name).replace("comment = c", "comment = 'x'");
+    cases.push(Case {
+        number: 19,
+        before: Config::new(call("a", "x", ""), first.clone() + &stay),
+        after: Config::new(
+            call("a", "y", "") + &root_resource("second", "'a'"),
+            stay.clone(),
+        ),
+        counts: Some([0, 1, 0, 2]),
+    });
+    cases.push(Case {
+        number: 20,
+        before: Config::new(
+            call("a", "x", "") + &root_resource("first", "'a'"),
+            stay.clone(),
+        ),
+        after: Config::new(call("a", "y", ""), second.clone() + &stay),
+        counts: Some([0, 2, 0, 1]),
+    });
+    let loop_call = |comment: &str| {
+        format!(
+            "let m = use {{ source = './mod' }}\nfor k in ['a', 'bbbbbbbbbbbb'] {{\n  m {{ n = k c = '{comment}' }}\n}}\n"
+        )
+    };
+    cases.push(Case {
+        number: 21,
+        before: Config::new(loop_call("x"), first.clone() + &stay),
+        after: Config::new(loop_call("y"), second.clone() + &stay),
+        counts: Some([0, 4, 0, 4]),
+    });
+    cases.push(Case {
+        number: 22,
+        before: Config::new(
+            call("a", "x", "") + &root_resource("outside", "'z'"),
+            first + &stay,
+        ),
+        after: Config::new(
+            call("a", "y", ""),
+            second + &resource("inside", "'z'") + &stay,
+        ),
+        counts: Some([0, 3, 0, 3]),
+    });
+    cases
+}
+
+fn prepare(case: &Case) -> Scenario {
+    let scenario = Scenario::new();
+    scenario.write("mod/arguments.crn", ARGUMENTS);
+    case.before.write(&scenario);
+    assert_success(
+        "seed possible-move case",
+        &scenario.carina(&["apply", ".", "--auto-approve"]),
+    );
+    case.after.write(&scenario);
+    scenario
+}
+
+fn warning(output: &Output) -> String {
+    assert_eq!(output.status.code(), Some(0), "{}", output_text(output));
+    String::from_utf8(output.stderr.clone()).expect("UTF-8 warnings")
+}
+
+fn paste_printed_blocks(scenario: &Scenario, text: &str) -> usize {
+    let mut pasted = String::new();
+    let mut lines = text.split_inclusive('\n');
+    let mut count = 0;
+    while let Some(line) = lines.next() {
+        if line != "  moved {\n" {
+            continue;
+        }
+        if count > 0 {
+            pasted.push('\n');
+        }
+        pasted.push_str(line.strip_prefix("  ").unwrap());
+        loop {
+            let line = lines.next().expect("complete printed moved block");
+            pasted.push_str(line.strip_prefix("  ").expect("indented moved block"));
+            if line.trim_end() == "  }" {
+                break;
+            }
+        }
+        count += 1;
+    }
+    assert!(count > 0, "no printed blocks:\n{text}");
+    scenario.write("moved.crn", &pasted);
+    count
+}
+
+fn pair_warning(from: &str, created: &str) -> String {
+    format!(
+        "Warning: this plan destroys mock.test.resource '{from}' and creates mock.test.resource '{created}', whose configured create-only values match. If they are the same resource, add this block to keep it instead of replacing it:\n\n  moved {{\n    from = mock.test.resource '{from}'\n    to   = mock.test.resource '{created}'\n  }}\n"
+    )
+}
+
+fn expected_warning(number: u8) -> Option<String> {
+    match number {
+        2 | 7 => Some(pair_warning(
+            &format!("{OLD}.first"),
+            &format!("{OLD}.second"),
+        )),
+        3 => Some(pair_warning("i.first", "i.second")),
+        5 => Some(format!(
+            "Warning: this plan destroys mock.test.resource '{OLD}.first' and creates mock.test.resource '{OLD}.second', whose configured create-only values match. If they are the same resource, add this block to keep it instead of replacing it:\n\n  moved {{\n    from = mock.test.resource '{OLD}.first'\n    to   = mock.test.resource '{NEW}.second'\n  }}\n\nWarning: the module call recorded in state as '{OLD}' now has the address '{NEW}' because its arguments changed. If you add a moved block suggested above for this module call, Carina no longer matches the call's other resources to state automatically. Add these blocks too, or those resources are destroyed and created again:\n\n  moved {{\n    from = mock.test.resource '{OLD}.stay'\n    to   = mock.test.resource '{NEW}.stay'\n  }}\n"
+        )),
+        10 => Some(format!(
+            "Warning: the following destroyed and created resources have matching create-only values, but Carina cannot tell which pairs belong together:\nDestroyed:\n  - mock.test.resource '{OLD}.f1'\n  - mock.test.resource '{OLD}.f2'\nCreated:\n  - mock.test.resource '{OLD}.s1'\n  - mock.test.resource '{OLD}.s2'\nAdd a moved block for each pair that is the same resource to keep those resources.\n"
+        )),
+        20 => Some(pair_warning("first", &format!("{OLD}.second"))),
+        _ => None,
+    }
+}
+
+fn round_trip(case: &Case) {
+    let scenario = prepare(case);
+    let state = fs::read(scenario.project.join("carina.state.json")).unwrap();
+    let printed = warning(&scenario.carina(&["plan", "."]));
+    if let Some(expected) = expected_warning(case.number) {
+        assert_eq!(printed, expected, "case {:02}", case.number);
+    }
+    assert_eq!(
+        warning(&scenario.carina(&["apply", "."])),
+        printed,
+        "case {:02}: live apply warning",
+        case.number
+    );
+    assert_eq!(
+        fs::read(scenario.project.join("carina.state.json")).unwrap(),
+        state,
+        "case {:02}: cancelled apply changed state",
+        case.number
+    );
+    let Some([add, change, destroy, moves]) = case.counts else {
+        assert!(
+            !printed.contains("  moved {"),
+            "case {:02}:\n{printed}",
+            case.number
+        );
+        return;
+    };
+    assert_eq!(
+        paste_printed_blocks(&scenario, &printed),
+        moves,
+        "case {:02}: printed block count",
+        case.number
+    );
+    let plan = assert_success("plan pasted warnings", &scenario.carina(&["plan", "."]));
+    let expected =
+        format!("Plan: {add} to add, {change} to change, {destroy} to destroy, {moves} to move.");
+    assert_eq!(
+        plan.lines().find(|line| line.starts_with("Plan:")),
+        Some(expected.as_str()),
+        "case {:02}:\n{plan}",
+        case.number
+    );
+    assert_success(
+        "apply pasted warnings",
+        &scenario.carina(&["apply", ".", "--auto-approve"]),
+    );
+    let next = assert_success("plan after pasted moves", &scenario.carina(&["plan", "."]));
+    assert!(
+        next.contains("No changes."),
+        "case {:02}:\n{next}",
+        case.number
+    );
+}
+
+fn run_pasteable_cases(shard: usize) {
+    let mut ran = 0;
+    for (index, case) in cases().into_iter().enumerate() {
+        if index % 4 != shard {
+            continue;
+        }
+        round_trip(&case);
+        ran += 1;
+    }
+    assert!(ran > 0, "shard {shard} ran no cases");
+}
+
+#[test]
+fn possible_move_warnings_are_pasteable_shard_0() {
+    run_pasteable_cases(0);
+}
+
+#[test]
+fn possible_move_warnings_are_pasteable_shard_1() {
+    run_pasteable_cases(1);
+}
+
+#[test]
+fn possible_move_warnings_are_pasteable_shard_2() {
+    run_pasteable_cases(2);
+}
+
+#[test]
+fn possible_move_warnings_are_pasteable_shard_3() {
+    run_pasteable_cases(3);
+}
+
+#[test]
+fn saved_plan_warns_without_guessing_an_anonymous_module_destination() {
+    let mut cases = cases()
+        .into_iter()
+        .filter(|case| [3, 5].contains(&case.number))
+        .collect::<Vec<_>>();
+    cases.push(Case {
+        number: 0,
+        before: Config::new(
+            "let first = mock.test.resource { name = 'a' }\n".into(),
+            String::new(),
+        ),
+        after: Config::new(
+            "let second = mock.test.resource { name = 'a' }\n".into(),
+            String::new(),
+        ),
+        counts: None,
+    });
+    for case in cases {
+        let scenario = prepare(&case);
+        let state = fs::read(scenario.project.join("carina.state.json")).unwrap();
+        assert_success(
+            "save possible-move plan",
+            &scenario.carina(&["plan", ".", "--out", "p.json"]),
+        );
+        let printed = warning(&scenario.carina(&["apply", "p.json"]));
+        let expected = if case.number == 5 {
+            assert!(!printed.contains("moved {"), "{printed}");
+            let plan = read_json(&scenario.project.join("p.json"));
+            let source_dir = std::path::Path::new(plan["source_path"].as_str().unwrap());
+            let command = carina_core::hint::ProjectCommand::new("plan", source_dir);
+            format!(
+                "Warning: this plan destroys mock.test.resource '{OLD}.first' and creates mock.test.resource '{OLD}.second', whose configured create-only values match. If they are the same resource, run `{command}` and add the moved blocks it prints to keep it instead of replacing it. A saved plan does not record the current address of a module called without `let`.\n"
+            )
+        } else if case.number == 3 {
+            pair_warning("i.first", "i.second")
+        } else {
+            pair_warning("first", "second")
+        };
+        assert_eq!(printed, expected, "saved case {:02}", case.number);
+        assert_eq!(
+            fs::read(scenario.project.join("carina.state.json")).unwrap(),
+            state
+        );
+    }
+}
+
+#[test]
+fn deferred_module_children_get_companion_blocks_from_state() {
+    let scenario = Scenario::new();
+    scenario.write(
+        "mod/arguments.crn",
+        "arguments {\n  c: String\n  l: list(String)\n}\n",
+    );
+    let configure = |comment: &str, binding: &str| {
+        scenario.write("main.crn", &format!("let m = use {{ source = './mod' }}\nm {{ c = '{comment}' l = producer.generated_strings }}\n"));
+        scenario.write(
+            "mod/main.crn",
+            &(resource(binding, "'n'")
+                + "let rs = for (_, x) in l { mock.test.resource { name = x comment = c } }\n"),
+        );
+    };
+    scenario.producer("p");
+    configure("x", "first");
+    assert_success(
+        "seed deferred module",
+        &scenario.carina(&["apply", ".", "--auto-approve"]),
+    );
+    scenario.producer("q");
+    configure("y", "second");
+    let state = fs::read(scenario.project.join("carina.state.json")).unwrap();
+    let printed = warning(&scenario.carina(&["plan", "."]));
+    assert_eq!(warning(&scenario.carina(&["apply", "."])), printed);
+    assert_eq!(
+        fs::read(scenario.project.join("carina.state.json")).unwrap(),
+        state
+    );
+    assert_eq!(paste_printed_blocks(&scenario, &printed), 3);
+    let plan = assert_success("plan deferred companions", &scenario.carina(&["plan", "."]));
+    let line = plan
+        .lines()
+        .find(|line| line.starts_with("Plan:"))
+        .expect("plan summary");
+    assert!(
+        line.contains("0 to destroy") && line.contains("3 to move"),
+        "{plan}"
+    );
+    assert_success(
+        "apply deferred companions",
+        &scenario.carina(&["apply", ".", "--auto-approve"]),
+    );
+}

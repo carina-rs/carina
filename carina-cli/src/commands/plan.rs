@@ -5968,6 +5968,12 @@ pub(crate) async fn run_plan_using(
         &ctx.managed_current,
         ctx_wiring.schemas(),
         &ctx.provider,
+        crate::moved_hint::HintAddressSource::LiveConfiguration {
+            plan: ctx.plan.as_plan(),
+            resources: &ctx.sorted_resources,
+            residual_deferred_for: &ctx.residual_deferred_for,
+            state_file: state_file.as_ref(),
+        },
     )?;
 
     let json_plan_file = if let PlanOutput::Saveable {

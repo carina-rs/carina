@@ -539,6 +539,14 @@ does not read state, so it accepts an address that differs from a declared one
 only in that hash. `carina plan` checks it, and if the address is not the
 current one, the error names the address to use.
 
+A `moved` block whose `from` is inside such a module turns that lookup off for
+the whole call. If an argument was edited as well, the call's other resources
+need a `moved` block each, or they are destroyed and created again. The
+possible-move warning prints all of them with the current address, so add every
+block it prints. `carina apply` of a saved plan cannot print these blocks,
+because the plan file does not record the current address; it asks you to run
+`carina plan` instead.
+
 ### Migrating index-addressed list loops
 
 Simple `let`-bound list loops now use each element's String value as identity. This breaks their old index addresses: `rs[0]` becomes `rs.a` for the original value `'a'`. There is no automatic move or legacy expansion mode. Anonymous loops are unaffected. To preserve positional addresses, opt into `for (i, x) in list` before planning.
