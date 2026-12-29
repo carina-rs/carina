@@ -915,6 +915,9 @@ fn find_duplicate_attrs_in_pair<'source>(
     source: &crate::parser::LintSource<'_>,
     results: &mut Vec<DuplicateAttr>,
 ) {
+    if pair.as_rule() == Rule::declared_name {
+        return;
+    }
     let children: Vec<_> = pair.into_inner().collect();
     let mut first_spans: HashMap<String, Span<'source>> = HashMap::new();
 

@@ -69,15 +69,13 @@ pub fn is_keyword(word: &str) -> bool {
 pub struct ReservedName(&'static str);
 
 impl ReservedName {
-    pub(crate) fn from_grammar(spelling: &str) -> Self {
-        Self(
-            KEYWORDS
-                .iter()
-                .map(|(name, _)| *name)
-                .chain(["true", "false"])
-                .find(|name| *name == spelling)
-                .expect("reserved_name grammar matches the reserved inventory"),
-        )
+    pub(crate) fn parse(spelling: &str) -> Option<Self> {
+        KEYWORDS
+            .iter()
+            .map(|(name, _)| *name)
+            .chain(["true", "false"])
+            .find(|name| *name == spelling)
+            .map(Self)
     }
 
     pub(crate) fn name_error_message(self) -> String {
@@ -119,43 +117,55 @@ mod tests {
     }
 
     #[test]
-    fn reserved_names_match_keywords_and_booleans() {
-        let grammar = include_str!("parser/names.pest");
-        let body = grammar
-            .split_once("reserved_word = _{")
-            .expect("silent reserved_word rule")
-            .1
-            .split_once('}')
-            .expect("reserved_word body")
-            .0;
-        let literals: Vec<_> = body.split('"').skip(1).step_by(2).collect();
-        let actual: std::collections::BTreeSet<_> = literals.iter().copied().collect();
-        let expected: std::collections::BTreeSet<_> = KEYWORDS
+    fn reserved_names_are_exactly_the_27_keywords_and_booleans() {
+        let names: Vec<_> = KEYWORDS
             .iter()
             .map(|(name, _)| *name)
             .chain(["true", "false"])
             .collect();
-        assert_eq!(literals.len(), actual.len(), "duplicate reserved literal");
-        assert_eq!(
-            actual, expected,
-            "reserved grammar and keyword inventory drifted"
-        );
-        for (index, &literal) in literals.iter().enumerate() {
-            for later in &literals[index + 1..] {
-                assert!(
-                    !later.starts_with(literal),
-                    "reserved literal `{literal}` is a prefix of later literal `{later}`"
-                );
+        let actual: std::collections::BTreeSet<_> = names.iter().copied().collect();
+        let expected: std::collections::BTreeSet<_> = [
+            "arguments",
+            "as",
+            "attributes",
+            "backend",
+            "depends_on",
+            "else",
+            "exports",
+            "false",
+            "fn",
+            "for",
+            "if",
+            "ignore_changes",
+            "import",
+            "in",
+            "let",
+            "moved",
+            "null",
+            "provider",
+            "read",
+            "removed",
+            "require",
+            "true",
+            "until",
+            "upstream_state",
+            "use",
+            "validation",
+            "wait",
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(names.len(), 27);
+        assert_eq!(actual, expected);
+        for name in actual {
+            assert_eq!(ReservedName::parse(name), Some(ReservedName(name)));
+            for suffix in ["x", "_x", "0"] {
+                assert_eq!(ReservedName::parse(&format!("{name}{suffix}")), None);
             }
         }
-        let name_body = grammar
-            .split_once("reserved_name = @{")
-            .expect("visible atomic reserved_name rule")
-            .1
-            .split_once('}')
-            .expect("reserved_name body")
-            .0;
-        assert_eq!(name_body.trim(), "reserved_word ~ !identifier_continue");
+        for name in ["", "zz", "Let", "struct", "list", "map", "id"] {
+            assert_eq!(ReservedName::parse(name), None);
+        }
     }
 
     #[test]

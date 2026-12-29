@@ -226,8 +226,6 @@ fn name_primitives_are_defined_only_in_the_shared_grammar() {
         "identifier_continue",
         "identifier",
         "discard_pattern",
-        "reserved_word",
-        "reserved_name",
         "declared_name",
     ];
     assert_eq!(

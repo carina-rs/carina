@@ -37,11 +37,13 @@ mod admission {
         let pairs = CarinaParser::parse(rule, source)?;
         for pair in pairs.clone().flatten() {
             match pair.as_rule() {
-                Rule::reserved_name => {
-                    return Err(Failure::ReservedName {
-                        keyword: ReservedName::from_grammar(pair.as_str()),
-                        range: pair.as_span().start()..pair.as_span().end(),
-                    });
+                Rule::declared_name => {
+                    if let Some(keyword) = ReservedName::parse(pair.as_str()) {
+                        return Err(Failure::ReservedName {
+                            keyword,
+                            range: pair.as_span().start()..pair.as_span().end(),
+                        });
+                    }
                 }
                 Rule::statement => {
                     let member = pair.into_inner().next().expect("statement member");
@@ -194,8 +196,8 @@ impl ParserBindingName {
 
     pub(super) fn from_let_binding_pair(pair: pest::iterators::Pair<'_, Rule>) -> Self {
         assert!(
-            matches!(pair.as_rule(), Rule::identifier | Rule::discard_pattern),
-            "let-binding grammar must yield an identifier or discard pattern"
+            matches!(pair.as_rule(), Rule::declared_name | Rule::discard_pattern),
+            "let-binding grammar must yield a declared name or discard pattern"
         );
         Self(pair.as_str().to_string())
     }
@@ -470,7 +472,6 @@ mod tests {
     #[test]
     fn syntax_admission_rejects_reserved_names_in_every_parsed_rule() {
         for (rule, source, offset) in [
-            (Rule::reserved_name, "let", 0),
             (Rule::declared_name, "let", 0),
             (Rule::let_binding, "let let = 'x'", 4),
             (Rule::fn_param, "let: String", 0),
@@ -481,7 +482,10 @@ mod tests {
             let admission::Failure::ReservedName { keyword, range, .. } = error else {
                 panic!("expected a reserved-name failure for {source:?}");
             };
-            assert_eq!(keyword, crate::keywords::ReservedName::from_grammar("let"));
+            assert_eq!(
+                keyword,
+                crate::keywords::ReservedName::parse("let").unwrap()
+            );
             assert_eq!(range, offset..offset + 3);
         }
     }
@@ -500,14 +504,16 @@ mod tests {
                     .unwrap()
                     .flatten()
                     .collect();
-                assert!(
-                    pairs.iter().any(|pair| {
-                        pair.as_rule() == Rule::identifier && pair.as_str() == name
-                    })
-                );
-                assert!(!pairs.iter().any(|pair| {
-                    matches!(pair.as_rule(), Rule::reserved_name | Rule::declared_name)
-                }));
+                let names: Vec<_> = pairs
+                    .iter()
+                    .filter(|pair| pair.as_rule() == Rule::declared_name)
+                    .collect();
+                assert_eq!(names.len(), 1);
+                assert_eq!(names[0].as_str(), name);
+                let children: Vec<_> = names[0].clone().into_inner().collect();
+                assert_eq!(children.len(), 1);
+                assert_eq!(children[0].as_rule(), Rule::identifier);
+                assert_eq!(children[0].as_span(), names[0].as_span());
             }
         }
         // Preserve the existing introducer matching, including its lack of a

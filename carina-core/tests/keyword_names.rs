@@ -163,7 +163,8 @@ fn reserved_words() -> impl Iterator<Item = &'static str> {
 }
 
 fn expected_rules(message: &str) -> BTreeSet<&str> {
-    assert!(!message.contains("reserved_"), "{message}");
+    assert!(!message.contains("declared_name"), "{message}");
+    assert!(!message.contains("reserved"), "{message}");
     message
         .strip_prefix("expected ")
         .expect("ordinary syntax error")
@@ -304,40 +305,94 @@ fn keyword_names_are_rejected_at_every_authored_name() {
 
 #[test]
 fn ordinary_syntax_errors_preserve_expected_rule_sets() {
-    let cases: &[(&str, &[&str], &[&str])] = &[
+    type SyntaxErrorCase<'a> = (&'a str, Option<&'a str>, (usize, usize), &'a [&'a str]);
+
+    // Canonical positions and rule sets are those on main. Formatter errors
+    // must match a non-keyword-prefixed control, allowing for name length.
+    // A missing parameter colon is accepted by the formatter's permissive
+    // fn_params_content, so that case exercises only the canonical parser.
+    let cases: &[SyntaxErrorCase<'_>] = &[
         (
             "let = 'x'",
+            Some("let = 'x'"),
+            (1, 5),
             &["discard_pattern", "identifier"],
-            &["trivia", "discard_pattern", "identifier", "open_brace"],
         ),
         (
             "exports {\n  = 'x'\n}",
+            Some("exports {\n  = 'x'\n}"),
+            (2, 3),
             &["identifier"],
-            &["trivia", "attribute", "identifier", "close_brace", "kw_let"],
         ),
         (
             "arguments {\n  : String\n}",
+            Some("arguments {\n  : String\n}"),
+            (2, 3),
             &["require_keyword", "identifier"],
-            &[
-                "trivia",
-                "attribute",
-                "identifier",
-                "close_brace",
-                "kw_let",
-                "kw_require",
-            ],
         ),
         (
             "fn (a) { a }",
+            Some("fn (a) { a }"),
+            (1, 4),
             &["identifier"],
-            &["trivia", "identifier", "open_brace"],
+        ),
+        (
+            "let index 'x'",
+            Some("let zz 'x'"),
+            (1, 5),
+            &["discard_pattern"],
+        ),
+        ("fn format a", Some("fn zz a"), (1, 1), &["file"]),
+        ("fn f(input String) { 'x' }", None, (1, 1), &["file"]),
+        (
+            "exports {\n  index 'x'\n}",
+            Some("exports {\n  zz 'x'\n}"),
+            (2, 3),
+            &["exports_param", "module_call_arg"],
+        ),
+        (
+            "attributes { input }",
+            Some("attributes { zz }"),
+            (1, 14),
+            &["attributes_param", "module_call_arg"],
+        ),
+        (
+            "arguments {\n input String\n}",
+            Some("arguments {\n zz String\n}"),
+            (2, 2),
+            &["require_keyword", "arguments_param", "module_call_arg"],
+        ),
+        (
+            "mock.test.resource {\n  let index 'x'\n}",
+            Some("mock.test.resource {\n  let zz 'x'\n}"),
+            (2, 3),
+            &["block_content"],
+        ),
+        (
+            "for item in [] {\n  let input 'x'\n}",
+            Some("for item in [] {\n  let zz 'x'\n}"),
+            (2, 3),
+            &["for_body"],
+        ),
+        (
+            "let in 'x'",
+            Some("let zz 'x'"),
+            (1, 5),
+            &["discard_pattern"],
         ),
     ];
 
-    for &(source, parser_rules, formatter_rules) in cases {
+    for &(source, formatter_control, parser_position, parser_rules) in cases {
         let error = parse(source).unwrap_err();
         let diagnostics = error.diagnostics(None, ParseDiagnosticStyle::Machine);
         assert_eq!(diagnostics.len(), 1, "{source}: {error}");
+        let range = error.diagnostic_range().expect("syntax error position");
+        assert_eq!(
+            (range.start_line, range.start_column),
+            parser_position,
+            "canonical parser: {source}"
+        );
+        assert_eq!(diagnostics[0].range(), Some(range), "{source}: {error}");
         let message = diagnostics[0]
             .message()
             .strip_prefix("Syntax error: ")
@@ -348,12 +403,19 @@ fn ordinary_syntax_errors_preserve_expected_rule_sets() {
             "canonical parser: {source}"
         );
 
-        let error = formatter::format(source, &FormatConfig::default()).unwrap_err();
-        assert_eq!(
-            expected_rules(&error.message),
-            formatter_rules.iter().copied().collect(),
-            "formatter: {source}"
-        );
+        if let Some(control) = formatter_control {
+            let error = formatter::format(source, &FormatConfig::default()).unwrap_err();
+            let control_error = formatter::format(control, &FormatConfig::default()).unwrap_err();
+            for message in [&error.message, &control_error.message] {
+                assert!(!message.contains("declared_name"), "{source}: {message}");
+                assert!(!message.contains("reserved"), "{source}: {message}");
+            }
+            assert_eq!(
+                (&error.message, error.line),
+                (&control_error.message, control_error.line),
+                "formatter: {source} versus {control}"
+            );
+        }
     }
 }
 
@@ -361,14 +423,28 @@ fn ordinary_syntax_errors_preserve_expected_rule_sets() {
 fn non_keyword_names_are_preserved_at_every_authored_name() {
     let mut failures = Vec::new();
     for word in [
-        "zz", "letter", "format", "index", "Let", "struct", "list", "id",
+        "zz", "letter", "format", "index", "input", "Let", "struct", "list", "map", "id",
     ] {
         for &(case, fragment) in NAMED_FRAGMENTS {
-            check_preserved(
-                &fragment.replace('@', word),
-                &format!("{case}/{word}"),
-                &mut failures,
-            );
+            let source = fragment.replace('@', word);
+            // Only `fn map(...)` collides with a builtin. All other control
+            // names must pass the canonical parser, including dead bodies.
+            let builtin_collision = case == "fn name" && word == "map";
+            match parse(&source) {
+                Ok(_) if builtin_collision => failures.push(format!(
+                    "{case}/{word}: canonical parser accepted a builtin function collision"
+                )),
+                Ok(_) => {}
+                Err(error)
+                    if builtin_collision
+                        && error
+                            .to_string()
+                            .contains("function 'map' shadows a built-in function") => {}
+                Err(error) => failures.push(format!(
+                    "{case}/{word}: canonical parser rejected a control name: {error}\n{source}"
+                )),
+            }
+            check_preserved(&source, &format!("{case}/{word}"), &mut failures);
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n\n"));

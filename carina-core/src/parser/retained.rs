@@ -1773,7 +1773,9 @@ impl Expressions {
                     .bound_for_sites
                     .insert(ParseNodeKey::of(&expression));
             }
-            authored.extend(pair.into_inner());
+            if pair.as_rule() != Rule::declared_name {
+                authored.extend(pair.into_inner());
+            }
         }
         for statement in pairs
             .flat_map(|pair| pair.into_inner())
@@ -3234,6 +3236,9 @@ fn compile_remaining_form(
             file,
             source,
         ),
+        // A name is the same declaration leaf as the former identifier pair;
+        // retaining its lexical child would duplicate nodes and provenance.
+        Rule::declared_name => node(&pair, ExprKind::Declaration, vec![], file, source),
         Rule::arguments_block
         | Rule::arguments_param
         | Rule::arguments_param_block
@@ -3338,9 +3343,6 @@ fn compile_remaining_form(
         | Rule::escape_start
         | Rule::for_head
         | Rule::identifier_continue
-        | Rule::declared_name
-        | Rule::reserved_name
-        | Rule::reserved_word
         | Rule::if_head
         | Rule::interpolation_close
         | Rule::interpolation_open

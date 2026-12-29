@@ -58,7 +58,7 @@ pub fn parse(source: &str) -> Result<pest::iterators::Pairs<'_, Rule>, FormatPar
 }
 
 // The private derived parser is used only here. Reserved names are rejected
-// by their grammar rule before the tree reaches the CST or comment writer.
+// from declared_name pairs before the tree reaches the CST or comment writer.
 fn parse_rule<'a>(
     rule: Rule,
     source: &'a str,
@@ -66,10 +66,13 @@ fn parse_rule<'a>(
 ) -> Result<pest::iterators::Pairs<'a, Rule>, FormatParseError> {
     let pairs = CarinaFmtParser::parse(rule, source)
         .map_err(|error| FormatParseError::from_syntax(error, source))?;
-    if let Some(name) = pairs
+    if let Some((name, keyword)) = pairs
         .clone()
         .flatten()
-        .find(|pair| pair.as_rule() == Rule::reserved_name)
+        .filter(|pair| pair.as_rule() == Rule::declared_name)
+        .find_map(|pair| {
+            crate::keywords::ReservedName::parse(pair.as_str()).map(|keyword| (pair, keyword))
+        })
     {
         let (line, column) = positions.map_or_else(
             || name.as_span().start_pos().line_col(),
@@ -79,8 +82,7 @@ fn parse_rule<'a>(
             },
         );
         return Err(FormatParseError {
-            message: crate::keywords::ReservedName::from_grammar(name.as_str())
-                .name_error_message(),
+            message: keyword.name_error_message(),
             line,
             column,
         });
@@ -142,7 +144,9 @@ mod tests {
                 let error = parse_rule_for_test(rule, &source).unwrap_err();
                 assert_eq!(
                     error.message,
-                    crate::keywords::ReservedName::from_grammar(word).name_error_message(),
+                    crate::keywords::ReservedName::parse(word)
+                        .unwrap()
+                        .name_error_message(),
                 );
                 assert_eq!((error.line, error.column), (1, column));
             }

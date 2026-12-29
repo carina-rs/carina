@@ -255,7 +255,7 @@ impl<'a> CstBuilder<'a> {
             Rule::namespaced_id | Rule::provider_call_name => {
                 Some(CstChild::Token(Token::from_pair(&pair)))
             }
-            Rule::identifier | Rule::discard_pattern => {
+            Rule::identifier | Rule::declared_name | Rule::discard_pattern => {
                 Some(CstChild::Token(Token::from_pair(&pair)))
             }
             Rule::string => Some(CstChild::Token(Token::from_pair(&pair))),
@@ -398,8 +398,7 @@ impl<'a> CstBuilder<'a> {
             // but suppresses its output, so this arm should be unreachable
             // in practice. Exists only so the exhaustive match compiles.
             Rule::numeric_tail => None,
-            Rule::identifier_continue | Rule::declared_name | Rule::reserved_word => None,
-            Rule::reserved_name => unreachable!("reserved names are rejected by syntax admission"),
+            Rule::identifier_continue => None,
             Rule::plus_op
             | Rule::minus_op
             | Rule::multiply_op

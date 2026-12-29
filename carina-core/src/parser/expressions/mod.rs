@@ -123,8 +123,6 @@ pub(super) fn evaluation_form(rule: super::Rule) -> EvaluationForm {
         | Rule::nested_block
         | Rule::identifier
         | Rule::declared_name
-        | Rule::reserved_name
-        | Rule::reserved_word
         | Rule::namespaced_id
         | Rule::reference_prefix
         | Rule::reference_field

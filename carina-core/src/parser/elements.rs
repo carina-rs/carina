@@ -503,6 +503,9 @@ fn collect_value_keys(
     source: &Path,
     out: &mut ElementLocations,
 ) {
+    if pair.as_rule() == Rule::declared_name {
+        return;
+    }
     if pair.as_rule() == Rule::map {
         collect_keys(
             BlockContents::ordinary(pair.into_inner()),
