@@ -1149,6 +1149,15 @@ mod tests {
 
     #[tokio::test]
     async fn formatting_block_comment_fixture_matches_core_formatter() {
+        assert_formatting_fixture("block-comments").await;
+    }
+
+    #[tokio::test]
+    async fn formatting_trailing_comment_fixture_matches_core_formatter() {
+        assert_formatting_fixture("trailing-comments").await;
+    }
+
+    async fn assert_formatting_fixture(name: &str) {
         let (service, socket) = tower_lsp::LspService::new(|client| {
             Backend::new(
                 client,
@@ -1159,7 +1168,8 @@ mod tests {
         drop(socket);
         let backend = service.inner();
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../carina-core/tests/fixtures/fmt_smoke/block-comments");
+            .join("../carina-core/tests/fixtures/fmt_smoke")
+            .join(name);
         for file in [
             "main.crn",
             "exports.crn",
@@ -1171,7 +1181,12 @@ mod tests {
             let canonical = std::fs::read_to_string(root.join(file)).unwrap();
             let messy = canonical
                 .lines()
-                .map(str::trim_start)
+                .map(|line| {
+                    line.trim_start()
+                        .replace(" = ", "=")
+                        .replace("  #", " #")
+                        .replace("  //", " //")
+                })
                 .collect::<Vec<_>>()
                 .join("\n");
             let uri = Url::from_file_path(root.join(file)).unwrap();

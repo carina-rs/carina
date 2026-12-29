@@ -1,0 +1,4 @@
+attributes {     # outputs
+  name  = name   # name
+  total = total  // total
+}                # end outputs

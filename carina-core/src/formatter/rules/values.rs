@@ -122,6 +122,7 @@ impl Formatter {
                     to,
                     item.comma_end,
                     next.is_some(),
+                    multiline,
                 );
                 if multiline {
                     self.writer.newline();

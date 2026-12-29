@@ -8,7 +8,7 @@ let instance = child {
 }  /* instance */
 
 let resource = mock.test.Resource {  # resource body
-  name = 'example'  /* name */  # name tail
+  name = 'example'  /* name */       # name tail
 
   // Keep the directive defaults explicit
 
@@ -34,7 +34,7 @@ let ready = wait resource {
 }  /* ready */
 
 for name in ['example'] {  # loop
-  let suffix = name  // binding
+  let suffix = name        // binding
   child {
     name = suffix
   }  # child call

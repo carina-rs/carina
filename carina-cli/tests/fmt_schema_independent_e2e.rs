@@ -564,8 +564,8 @@ id = # explanation
     Name = 'x'  # why
     statement {
       sid = 'Read'
-    }  # brace
-    id   = # explanation
+    }       # brace
+    id   =  # explanation
       'PolicyId'
   }
 }

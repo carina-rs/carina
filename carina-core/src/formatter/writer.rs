@@ -3,6 +3,7 @@
 use std::collections::VecDeque;
 
 use pest::iterators::{Pair, Pairs};
+use unicode_width::UnicodeWidthStr;
 
 use super::config::FormatConfig;
 use super::cst::{Span, Token};
@@ -15,7 +16,13 @@ use crate::parser::{encode_string_literal, unescape_string};
 struct Comment {
     span: Span,
     text: String,
-    line: bool,
+    kind: CommentKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CommentKind {
+    Line,
+    Block,
 }
 
 #[derive(Debug, Clone)]
@@ -62,6 +69,7 @@ struct Written {
     text: String,
     content_end: usize,
     line_comment: bool,
+    line_comments: Vec<usize>,
 }
 
 struct Items {
@@ -74,6 +82,7 @@ pub(super) struct Writer {
     // Whitespace belonging to comment text is content, not layout to trim.
     content_end: usize,
     line_comment: bool,
+    line_comments: Vec<usize>,
     source: String,
     comments: VecDeque<Comment>,
     indent: usize,
@@ -107,13 +116,18 @@ impl Writer {
             output: String::new(),
             content_end: 0,
             line_comment: false,
+            line_comments: Vec::new(),
             source: source.to_owned(),
             comments: spans
                 .into_iter()
                 .map(|span| {
                     let text = source[span.start..span.end].to_owned();
-                    let line = !text.starts_with("/*");
-                    Comment { span, text, line }
+                    let kind = if text.starts_with("/*") {
+                        CommentKind::Block
+                    } else {
+                        CommentKind::Line
+                    };
+                    Comment { span, text, kind }
                 })
                 .collect(),
             indent: 0,
@@ -145,12 +159,12 @@ impl Writer {
             gap.comments.push(CommentFacts {
                 start: comment.span.start,
                 end: comment.span.end,
-                line: comment.line,
+                line: comment.kind == CommentKind::Line,
                 same_line: !crossed_newline && !after_line_comment,
                 same_line_as_to: false,
                 blank_before: newlines > 1,
             });
-            after_line_comment |= comment.line;
+            after_line_comment |= comment.kind == CommentKind::Line;
             cursor = comment.span.end;
         }
         let newlines = newline_count(&self.source[cursor..to]);
@@ -247,13 +261,23 @@ impl Writer {
             text: std::mem::take(&mut self.output),
             content_end: std::mem::take(&mut self.content_end),
             line_comment: std::mem::take(&mut self.line_comment),
+            line_comments: std::mem::take(&mut self.line_comments),
         }
     }
 
     fn append_written(&mut self, written: Written) {
-        self.append(&written.text, written.line_comment);
-        if written.content_end > 0 {
-            self.content_end = self.output.len() - written.text.len() + written.content_end;
+        let Written {
+            text,
+            content_end,
+            line_comment,
+            line_comments,
+        } = written;
+        self.append(&text, line_comment);
+        let start = self.output.len() - text.len();
+        self.line_comments
+            .extend(line_comments.into_iter().map(|offset| start + offset));
+        if content_end > 0 {
+            self.content_end = start + content_end;
         }
     }
 
@@ -274,21 +298,35 @@ impl Writer {
         self.comments.front().is_some_and(|c| c.span.start < to)
     }
 
-    // Every queue removal appends the complete comment and protects its own
-    // whitespace. Layout helpers can choose spacing, but cannot take its text.
-    fn append_comment(&mut self) -> bool {
+    fn append_comment(&mut self, block_spaces: Option<usize>) -> bool {
         let comment = self.comments.pop_front().expect("unwritten comment");
-        self.append(&comment.text, comment.line);
+        match comment.kind {
+            CommentKind::Line => {
+                if self.line_has_content() {
+                    self.trim_inline_space();
+                }
+            }
+            CommentKind::Block => {
+                if let Some(spaces) = block_spaces
+                    && self.line_has_content()
+                {
+                    self.trim_inline_space();
+                    self.append(&" ".repeat(spaces), false);
+                }
+            }
+        }
+        let line = comment.kind == CommentKind::Line;
+        self.append(&comment.text, line);
+        if line {
+            self.line_comments
+                .push(self.output.len() - comment.text.len());
+        }
         self.content_end = self.output.len();
-        comment.line
+        line
     }
 
-    fn append_inline_comment(&mut self, spaces: usize, continuation: bool) {
-        if self.line_has_content() {
-            self.trim_inline_space();
-            self.append(&" ".repeat(spaces), false);
-        }
-        let line = self.append_comment();
+    fn append_inline_comment(&mut self, block_spaces: usize, continuation: bool) {
+        let line = self.append_comment(Some(block_spaces));
         if continuation {
             if line {
                 self.newline();
@@ -304,7 +342,7 @@ impl Writer {
             self.newline();
         }
         self.indent();
-        self.append_comment();
+        self.append_comment(None);
         self.newline();
     }
 
@@ -425,7 +463,7 @@ impl Writer {
             if multiline {
                 self.append_own_comment();
             } else {
-                self.append_comment();
+                self.append_comment(None);
                 self.append(" ", false);
             }
         }
@@ -437,6 +475,7 @@ impl Writer {
         to: usize,
         comma_end: Option<usize>,
         has_next: bool,
+        multiline: bool,
     ) {
         let gap = self.gap(from, to);
         for _ in gap
@@ -444,7 +483,7 @@ impl Writer {
             .iter()
             .take_while(|comment| trails_previous_item(comment, comma_end, has_next))
         {
-            self.append_inline_comment(1, false);
+            self.append_inline_comment(if multiline { 2 } else { 1 }, false);
         }
     }
 
@@ -457,7 +496,7 @@ impl Writer {
                 if !first {
                     self.append(" ", false);
                 }
-                self.append_comment();
+                self.append_comment(None);
             }
             first = false;
         }
@@ -518,8 +557,40 @@ impl Writer {
             self.output.pop();
         }
         self.append("\n", false);
-        self.output
+        align_line_comments(&self.output, self.line_comments)
     }
+}
+
+/// Align trailing comments on consecutive lines two columns past the widest code.
+fn align_line_comments(output: &str, line_comments: Vec<usize>) -> String {
+    let mut result = String::with_capacity(output.len());
+    let mut comments = line_comments.into_iter().peekable();
+    let mut group = Vec::new();
+    let mut max_width = 0;
+    let mut start = 0;
+    for line in output.split_inclusive('\n').chain(std::iter::once("")) {
+        let end = start + line.len();
+        let trailing = comments
+            .next_if(|offset| *offset < end)
+            .map(|offset| line.split_at(offset - start))
+            .filter(|(code, _)| !code.trim_end_matches([' ', '\t']).is_empty());
+        if let Some((code, comment)) = trailing {
+            // Widths: full-width characters and emoji 2, combining marks 0, tab 1.
+            let width = UnicodeWidthStr::width(code);
+            max_width = max_width.max(width);
+            group.push((code, comment, width));
+        } else {
+            for (code, comment, width) in group.drain(..) {
+                result.push_str(code);
+                result.push_str(&" ".repeat(max_width + 2 - width));
+                result.push_str(comment);
+            }
+            max_width = 0;
+            result.push_str(line);
+        }
+        start = end;
+    }
+    result
 }
 
 // Maps and lists have the same ownership rule. A post-comma block comment
@@ -610,10 +681,10 @@ mod tests {
     fn every_append_breaks_a_line_comment_before_writing_content() {
         let source = "1 # c\nx";
         for (action, expected) in [
-            (0, "1 # c\n  x\n"),
-            (1, "1 # c\n  ,x\n"),
-            (2, "1 # c\n   x\n"),
-            (3, "1 # c\n    x\n"),
+            (0, "1  # c\n  x\n"),
+            (1, "1  # c\n  ,x\n"),
+            (2, "1  # c\n   x\n"),
+            (3, "1  # c\n    x\n"),
         ] {
             let mut writer =
                 Writer::from_comment_spans(source, [Span::new(2, 5)], &FormatConfig::default());
@@ -632,6 +703,20 @@ mod tests {
     }
 
     #[test]
+    fn comment_offsets_follow_implicit_newlines() {
+        let source = "1 # first\n# second";
+        let mut writer = Writer::from_comment_spans(
+            source,
+            [Span::new(2, 9), Span::new(10, 18)],
+            &FormatConfig::default(),
+        );
+        writer.token(&token(source, Span::new(0, 1), Rule::number));
+        writer.append_inline_comment(99, false);
+        writer.append_inline_comment(99, false);
+        assert_eq!(writer.finish(), "1  # first\n  # second\n");
+    }
+
+    #[test]
     fn whole_items_keep_line_comment_state_when_joined() {
         let source = "b # c\na";
         let mut writer =
@@ -643,7 +728,7 @@ mod tests {
         writer.token(&token(source, Span::new(6, 7), Rule::identifier));
         writer.end_item(None);
         writer.finish_items(", ");
-        assert_eq!(writer.finish(), "b # c\n  , a\n");
+        assert_eq!(writer.finish(), "b  # c\n  , a\n");
     }
 
     #[test]

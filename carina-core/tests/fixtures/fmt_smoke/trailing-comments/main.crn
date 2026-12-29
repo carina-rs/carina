@@ -1,0 +1,20 @@
+let child = use {      # module
+  source = './module'  # source
+}                      # end module
+
+let instance = child {  # instance
+  name    = '日本語'    # full width
+  label   = 'abcdefgh'  // ASCII
+  total   = 1 +         # continuation
+    2                   # result
+  labels  = [
+    'a',       # short
+    'longer',  // long
+    'last',  /* block */
+  ]  # labels
+  records = [
+    {                 # record
+      name = 'entry'  # name
+    },                # end record
+  ]                   # records
+}                     # end instance

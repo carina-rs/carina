@@ -1,0 +1,7 @@
+arguments {                   # inputs
+  name   : String             # name
+  label  : String             // label
+  total  : Int                # total
+  labels : list(String)       // labels
+  records: list(map(String))  # records
+}                             # end inputs

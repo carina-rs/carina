@@ -22,7 +22,16 @@ fn fixture_dir(name: &str) -> PathBuf {
 
 #[test]
 fn fmt_block_comments_fixture_is_canonical() {
-    let root = fixture_dir("block-comments");
+    assert_canonical_fixture("block-comments");
+}
+
+#[test]
+fn fmt_trailing_comments_fixture_is_canonical() {
+    assert_canonical_fixture("trailing-comments");
+}
+
+fn assert_canonical_fixture(name: &str) {
+    let root = fixture_dir(name);
     for file in [
         "main.crn",
         "exports.crn",
@@ -33,7 +42,7 @@ fn fmt_block_comments_fixture_is_canonical() {
     ] {
         let source = fs::read_to_string(root.join(file)).unwrap();
         let first = format(&source, &FormatConfig::default()).unwrap();
-        assert_eq!(first, source, "canonical fixture: {file}");
+        assert_eq!(first, source, "canonical fixture: {name}/{file}");
         assert_eq!(format(&first, &FormatConfig::default()).unwrap(), first);
     }
 }
