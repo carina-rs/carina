@@ -468,6 +468,12 @@ impl SelectedStateAttributes {
         if !carina_core::value::contains_redacted_secret(&previous) {
             return base;
         }
+        #[derive(Clone, Copy)]
+        enum ConfiguredAttribute<'a> {
+            Unavailable,
+            Available(Option<&'a Value>),
+        }
+
         let (configured, grafted, evidence) = match authority {
             PreviousSecretHashAuthority::AcceptedWrite {
                 request,
@@ -482,16 +488,23 @@ impl SelectedStateAttributes {
                     }
                 };
                 let configured = if sent.is_some() {
-                    request_attributes.get(key)
+                    ConfiguredAttribute::Available(request_attributes.get(key))
                 } else {
-                    final_desired.and_then(|desired| desired.attributes().get(key))
+                    match final_desired {
+                        Some(desired) => {
+                            ConfiguredAttribute::Available(desired.attributes().get(key))
+                        }
+                        None => ConfiguredAttribute::Unavailable,
+                    }
                 };
                 (configured, sent.unwrap_or_default(), *final_desired)
             }
-            PreviousSecretHashAuthority::MatchingFinalDesiredValue { desired, .. } => {
-                (desired.attributes().get(key), &[][..], Some(*desired))
-            }
-            _ => (None, &[][..], None),
+            PreviousSecretHashAuthority::MatchingFinalDesiredValue { desired, .. } => (
+                ConfiguredAttribute::Available(desired.attributes().get(key)),
+                &[][..],
+                Some(*desired),
+            ),
+            _ => (ConfiguredAttribute::Unavailable, &[][..], None),
         };
         let provider = match input {
             PreviousSecretHashInput::ProviderValue(value)
@@ -504,7 +517,10 @@ impl SelectedStateAttributes {
         positions(
             &previous,
             provider.as_ref(),
-            configured,
+            match configured {
+                ConfiguredAttribute::Available(value) => value,
+                ConfiguredAttribute::Unavailable => None,
+            },
             &mut Vec::new(),
             &mut hashes,
             &mut lists,
@@ -513,21 +529,20 @@ impl SelectedStateAttributes {
             return base;
         }
         let (equal, unequal): (Vec<_>, Vec<_>) = lists.into_iter().partition(|position| {
+            let ConfiguredAttribute::Available(configured) = configured else {
+                return false;
+            };
             !grafted.iter().any(|graft| overlaps(graft, position))
-                && provider
-                    .as_ref()
-                    .zip(configured)
-                    .zip(comparison)
-                    .is_some_and(|((provider, configured), comparison)| {
-                        carina_core::differ::public_list_position_matches_provider(
-                            provider,
-                            configured,
-                            key,
-                            position,
-                            comparison.schema,
-                            evidence,
-                        )
-                    })
+                && comparison.is_some_and(|comparison| {
+                    carina_core::differ::public_list_position_matches_provider(
+                        provider.as_ref(),
+                        configured,
+                        key,
+                        position,
+                        comparison.schema,
+                        evidence,
+                    )
+                })
         });
         let mut protect = match base {
             PreviousSecretHashDecision::Release => unequal,

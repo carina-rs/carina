@@ -1002,3 +1002,134 @@ fn equal_public_list_returned_after_apply_releases_whole_list_hash() {
     let plan = succeeds(directory.path(), &["plan", "."]);
     assert!(String::from_utf8_lossy(&plan.stdout).contains("No changes"));
 }
+
+fn transition_list_release_configuration(transitions: Option<&str>) -> String {
+    let transitions = transitions
+        .map(|value| format!("transitions = {value}"))
+        .unwrap_or_default();
+    format!(
+        r#"let r = mock.test.resource {{
+  name = 'empty-transitions'
+  lifecycle_configuration = {{
+    {transitions}
+    transition = {{ storage_class = 'z' }}
+  }}
+}}
+"#
+    )
+}
+
+fn prepared_transition_list_release() -> &'static Path {
+    static PREPARED: OnceLock<TempDir> = OnceLock::new();
+    PREPARED
+        .get_or_init(|| {
+            let directory = tempfile::tempdir().unwrap();
+            copy_directory(prepared(), directory.path());
+            fs::write(
+                directory.path().join("resources.crn"),
+                transition_list_release_configuration(Some("[{ storage_class = 'public-seed' }]")),
+            )
+            .unwrap();
+            succeeds(directory.path(), &["apply", "--auto-approve", "."]);
+            directory
+        })
+        .path()
+}
+
+fn empty_transition_list_matches_missing_field(configured_list: bool) {
+    let directory = tempfile::tempdir().unwrap();
+    copy_directory(prepared_transition_list_release(), directory.path());
+    seed_protected_list_leaf(
+        directory.path(),
+        "lifecycle_configuration",
+        "/transitions/0/storage_class",
+    );
+    let state = read_json(&directory.path().join("carina.state.json"));
+    let row = state["resources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["binding"] == "r")
+        .unwrap();
+    let identifier = row["current"]["identifier"].as_str().unwrap();
+    let mut provider = read_json(&directory.path().join("mock-state.json"));
+    let lifecycle = provider["states"][identifier]["lifecycle_configuration"]
+        .as_object_mut()
+        .unwrap();
+    if configured_list {
+        lifecycle.remove("transitions");
+    } else {
+        lifecycle.insert("transitions".into(), json!([]));
+    }
+    write_json(&directory.path().join("mock-state.json"), &provider);
+    fs::write(
+        directory.path().join("resources.crn"),
+        transition_list_release_configuration(configured_list.then_some("[]")),
+    )
+    .unwrap();
+    succeeds(directory.path(), &["state", "refresh", "."]);
+    let refreshed = read_json(&directory.path().join("carina.state.json"));
+    let row = refreshed["resources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["binding"] == "r")
+        .unwrap();
+    let lifecycle = &row["current"]["attributes"]["lifecycle_configuration"];
+    assert!(!lifecycle.to_string().contains("\"$secret\""));
+    assert_eq!(lifecycle["transition"]["storage_class"], "z");
+    let plan = succeeds(directory.path(), &["plan", "--refresh=false", "."]);
+    assert!(String::from_utf8_lossy(&plan.stdout).contains("No changes"));
+}
+
+#[test]
+fn empty_transition_list_releases_when_provider_omits_field() {
+    empty_transition_list_matches_missing_field(true);
+}
+
+#[test]
+fn omitted_transition_list_releases_when_provider_returns_empty_list() {
+    empty_transition_list_matches_missing_field(false);
+}
+
+#[test]
+fn empty_lifecycle_struct_refresh_handles_canonical_absence_without_secrets() {
+    for (configured, provider, unchanged) in [
+        ("{}", json!({}), true),
+        ("{}", json!({"transitions": []}), false),
+        ("{ transitions = [] }", json!({}), false),
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        copy_directory(prepared_transition_list_release(), directory.path());
+        let state = read_json(&directory.path().join("carina.state.json"));
+        let row = state["resources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["binding"] == "r")
+            .unwrap();
+        let identifier = row["current"]["identifier"].as_str().unwrap();
+        let mut observed = read_json(&directory.path().join("mock-state.json"));
+        observed["states"][identifier]["lifecycle_configuration"] = provider;
+        write_json(&directory.path().join("mock-state.json"), &observed);
+        fs::write(
+            directory.path().join("resources.crn"),
+            format!(
+                "let r = mock.test.resource {{ name = 'empty-transitions' lifecycle_configuration = {configured} }}\n"
+            ),
+        )
+        .unwrap();
+        for _ in 0..2 {
+            succeeds(directory.path(), &["state", "refresh", "."]);
+        }
+        let plan = succeeds(directory.path(), &["plan", "--refresh=false", "."]);
+        if unchanged {
+            assert!(String::from_utf8_lossy(&plan.stdout).contains("No changes"));
+        }
+        assert!(
+            !fs::read_to_string(directory.path().join("carina.state.json"))
+                .unwrap()
+                .contains("\"$secret\"")
+        );
+    }
+}

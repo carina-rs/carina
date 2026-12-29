@@ -11740,6 +11740,73 @@ fn provider_default_write_only_plaintext_cannot_release_a_protected_list() {
 }
 
 #[test]
+fn protected_list_release_needs_configuration_evidence_for_provider_absence() {
+    let schema = PatternResourceSchema::new("test.resource")
+        .attribute(
+            PatternAttributeSchema::optional(
+                "actions",
+                PatternAttributeType::list(PatternAttributeType::struct_(
+                    "Action",
+                    vec![
+                        PatternStructField::optional("token", PatternAttributeType::string())
+                            .write_only()
+                            .build(),
+                    ],
+                )),
+            )
+            .build(),
+        )
+        .validate()
+        .unwrap();
+    let previous = PersistedAttributes::from_persisted_values([(
+        "actions".to_owned(),
+        PersistedValue::encode_desired_value(&list_release_secret(LIST_RELEASE_SECRET), None)
+            .unwrap(),
+    )])
+    .unwrap();
+    let desired = FinalDesiredAttributes::for_test(IndexMap::from([(
+        "actions".to_owned(),
+        Value::Concrete(ConcreteValue::List(vec![Value::Concrete(
+            ConcreteValue::Map(IndexMap::from([(
+                "token".to_owned(),
+                list_release_text("configured"),
+            )])),
+        )])),
+    )]));
+    let absent = FinalDesiredAttributes::for_test(IndexMap::new());
+    for (authority, expected) in [
+        (
+            PreviousSecretHashAuthority::MatchingFinalDesiredValue {
+                previous: &previous,
+                desired: &desired,
+            },
+            PreviousSecretHashDecision::Release,
+        ),
+        (
+            PreviousSecretHashAuthority::MatchingFinalDesiredValue {
+                previous: &previous,
+                desired: &absent,
+            },
+            PreviousSecretHashDecision::Protect,
+        ),
+        (
+            PreviousSecretHashAuthority::AllPreviouslyHashedKeys(&previous),
+            PreviousSecretHashDecision::Protect,
+        ),
+    ] {
+        assert_eq!(
+            SelectedStateAttributes::decide_previous_secret_hash(
+                &authority,
+                "actions",
+                PreviousSecretHashInput::ProviderValue(None),
+                Some(desired_value_comparison_for_test(Some(schema.as_schema()))),
+            ),
+            expected
+        );
+    }
+}
+
+#[test]
 fn protected_list_hash_survives_missing_provider_value() {
     let schema = list_release_actions_schema();
     let previous = list_release_legacy_row(

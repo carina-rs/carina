@@ -353,7 +353,8 @@ whole list is protected. The list becomes public again only when the provider
 returns exactly the configured list, write-only fields aside. To clear it:
 
 1. If the configuration still has `secret()` in the list outside a write-only
-   field, remove it.
+   field, remove it. Until then every command that validates the configuration
+   stops, `carina state refresh` and `carina destroy` included.
 2. Run `carina apply`, then `carina state refresh`. An apply that has nothing to
    change does not write the state, so the refresh is needed.
 3. If the list is still protected, the provider returns something that the

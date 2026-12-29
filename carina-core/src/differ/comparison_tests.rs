@@ -21,6 +21,568 @@ fn exact_comparison_context() -> ObservationComparison<'static> {
     ObservationComparison::for_test()
 }
 
+#[test]
+fn protected_list_positions_use_planning_equality_for_all_form_pairs() {
+    use crate::schema::{LeafPath, LeafPathSegment};
+
+    fn text(value: &str) -> Value {
+        Value::Concrete(ConcreteValue::String(value.into()))
+    }
+
+    fn list(values: Vec<Value>) -> Value {
+        Value::Concrete(ConcreteValue::List(values))
+    }
+
+    fn element(key: &str, field: Option<(&str, Value)>) -> Value {
+        let mut fields = IndexMap::from([("key".to_owned(), text(key))]);
+        if let Some((name, value)) = field {
+            fields.insert(name.to_owned(), value);
+        }
+        Value::Concrete(ConcreteValue::Map(fields))
+    }
+
+    fn wrap(parents: &[&str], mut value: Value) -> Value {
+        for parent in parents.iter().rev() {
+            value = Value::Concrete(ConcreteValue::Map(IndexMap::from([(
+                (*parent).to_owned(),
+                value,
+            )])));
+        }
+        value
+    }
+
+    fn planned(provider: &Value, configured: &Value, schema: &ResourceSchema) -> bool {
+        let provider = CanonicalComparisonAttributes::canonicalize(
+            [("config".to_owned(), provider.clone())],
+            schema,
+        );
+        let configured = CanonicalComparisonAttributes::canonicalize(
+            [("config".to_owned(), configured.clone())],
+            schema,
+        );
+        PlanningComparison::with_references(
+            &crate::references::prepare_empty_for_tests(),
+            &ResourceId::with_provider_identity("mock", "test.Position", "r", None),
+            |context| match configured.get("config") {
+                Some(configured) => !super::comparison::key_should_enter_patch(
+                    "config",
+                    Some(schema),
+                    LeafProvenance::DecidedByPlan { key_changed: false },
+                    AttrComparison {
+                        from: provider.get("config"),
+                        to: configured,
+                        saved: None,
+                        type_info: Some(TypedAttr {
+                            attr_type: &schema.attributes["config"].attr_type,
+                            defs: &schema.defs,
+                        }),
+                    },
+                    context,
+                ),
+                None => !provider.contains_key("config"),
+            },
+        )
+        .unwrap()
+    }
+
+    struct Form {
+        label: String,
+        attribute: Value,
+        list_at_position: bool,
+    }
+
+    let optional = vec![
+        (
+            "boolean",
+            PatternAttributeType::bool(),
+            Value::Concrete(ConcreteValue::Bool(false)),
+            Value::Concrete(ConcreteValue::Bool(true)),
+        ),
+        (
+            "integer",
+            PatternAttributeType::int(),
+            Value::Concrete(ConcreteValue::Int(0)),
+            Value::Concrete(ConcreteValue::Int(1)),
+        ),
+        (
+            "float",
+            PatternAttributeType::float(),
+            Value::Concrete(ConcreteValue::Float(0.0.try_into().unwrap())),
+            Value::Concrete(ConcreteValue::Float(1.0.try_into().unwrap())),
+        ),
+        (
+            "duration",
+            PatternAttributeType::duration(),
+            Value::Concrete(ConcreteValue::Duration(std::time::Duration::ZERO)),
+            Value::Concrete(ConcreteValue::Duration(std::time::Duration::from_secs(1))),
+        ),
+        (
+            "text",
+            PatternAttributeType::string(),
+            text(""),
+            text("non-default"),
+        ),
+        (
+            "list",
+            PatternAttributeType::list(PatternAttributeType::string()),
+            list(Vec::new()),
+            list(vec![text("non-default")]),
+        ),
+        (
+            "map",
+            PatternAttributeType::map(PatternAttributeType::string()),
+            Value::Concrete(ConcreteValue::Map(IndexMap::new())),
+            Value::Concrete(ConcreteValue::Map(IndexMap::from([(
+                "key".into(),
+                text("non-default"),
+            )]))),
+        ),
+    ];
+    let entry_type = PatternAttributeType::struct_(
+        "Entry",
+        std::iter::once(
+            PatternStructField::required("key", PatternAttributeType::string()).build(),
+        )
+        .chain(
+            optional
+                .iter()
+                .map(|(name, ty, _, _)| PatternStructField::optional(*name, ty.clone()).build()),
+        )
+        .collect(),
+    );
+    let mut fields = vec![
+        ("field-absent".to_owned(), None),
+        ("empty-list".to_owned(), Some(list(Vec::new()))),
+        ("element".to_owned(), Some(list(vec![element("a", None)]))),
+    ];
+    for (name, _, default, non_default) in &optional {
+        for (label, field) in [
+            ("absent", None),
+            ("default", Some(default.clone())),
+            ("non-default", Some(non_default.clone())),
+        ] {
+            fields.push((
+                format!("{name}-{label}"),
+                Some(list(vec![element("a", field.map(|value| (*name, value)))])),
+            ));
+        }
+    }
+    for (label, non_default) in [("all-defaults", false), ("all-non-defaults", true)] {
+        let mut values = IndexMap::from([("key".to_owned(), text("a"))]);
+        for (name, _, default, other) in &optional {
+            values.insert(
+                (*name).to_owned(),
+                if non_default {
+                    other.clone()
+                } else {
+                    default.clone()
+                },
+            );
+        }
+        fields.push((
+            label.into(),
+            Some(list(vec![Value::Concrete(ConcreteValue::Map(values))])),
+        ));
+    }
+    fields.extend([
+        (
+            "two-elements".into(),
+            Some(list(vec![element("a", None), element("b", None)])),
+        ),
+        (
+            "swapped-elements".into(),
+            Some(list(vec![element("b", None), element("a", None)])),
+        ),
+        (
+            "secret-element".into(),
+            Some(list(vec![element(
+                "a",
+                Some((
+                    "text",
+                    Value::Deferred(DeferredValue::Secret(
+                        crate::resource::SecretPayload::from_observation(text(
+                            "LIST_COMPARISON_SECRET_CANARY",
+                        )),
+                    )),
+                )),
+            )])),
+        ),
+    ]);
+    let shapes = [
+        ("struct", false, &[][..]),
+        ("map", true, &[][..]),
+        ("struct-map-parent", true, &["parent"][..]),
+        ("two-structs", false, &["parent"][..]),
+        ("three-structs", false, &["outer", "inner"][..]),
+    ];
+    let mut mismatches = Vec::new();
+    for (shape, map_parent, parents) in shapes {
+        for with_sibling in [true, false] {
+            for ordered in [true, false] {
+                let list_type = if ordered {
+                    PatternAttributeType::list(entry_type.clone())
+                } else {
+                    PatternAttributeType::unordered_list(entry_type.clone())
+                };
+                let mut attribute_type = if map_parent {
+                    PatternAttributeType::map(list_type)
+                } else {
+                    PatternAttributeType::struct_(
+                        "Parent",
+                        std::iter::once(PatternStructField::optional("items", list_type).build())
+                            .chain(with_sibling.then(|| {
+                                PatternStructField::optional(
+                                    "sibling",
+                                    PatternAttributeType::string(),
+                                )
+                                .build()
+                            }))
+                            .collect(),
+                    )
+                };
+                for parent in parents.iter().rev() {
+                    attribute_type = PatternAttributeType::struct_(
+                        format!("Parent_{parent}"),
+                        vec![PatternStructField::optional(*parent, attribute_type).build()],
+                    );
+                }
+                let schema = PatternResourceSchema::new("test.Position")
+                    .attribute(PatternAttributeSchema::optional("config", attribute_type).build())
+                    .validate()
+                    .unwrap();
+                let schema = schema.as_schema();
+                let position = LeafPath::from_segments(
+                    parents
+                        .iter()
+                        .map(|name| LeafPathSegment::StructField((*name).to_owned()))
+                        .chain(std::iter::once(if map_parent {
+                            LeafPathSegment::MapKey("items".into())
+                        } else {
+                            LeafPathSegment::StructField("items".into())
+                        })),
+                );
+                let mut forms = fields
+                    .iter()
+                    .map(|(label, field)| {
+                        let mut fields = field
+                            .iter()
+                            .map(|value| ("items".to_owned(), value.clone()))
+                            .collect::<IndexMap<_, _>>();
+                        if with_sibling {
+                            fields.insert(
+                                "sibling".into(),
+                                if map_parent {
+                                    list(Vec::new())
+                                } else {
+                                    text("")
+                                },
+                            );
+                        }
+                        Form {
+                            label: label.clone(),
+                            attribute: wrap(parents, Value::Concrete(ConcreteValue::Map(fields))),
+                            list_at_position: field.is_some(),
+                        }
+                    })
+                    .collect::<Vec<_>>();
+                for (index, parent) in parents.iter().enumerate() {
+                    for (label, depth) in [("absent", index), ("empty", index + 1)] {
+                        forms.push(Form {
+                            label: format!("{parent}-{label}"),
+                            attribute: wrap(
+                                &parents[..depth],
+                                Value::Concrete(ConcreteValue::Map(IndexMap::new())),
+                            ),
+                            list_at_position: false,
+                        });
+                    }
+                }
+                let form = |label: &str| {
+                    &forms
+                        .iter()
+                        .find(|form| form.label == label)
+                        .unwrap()
+                        .attribute
+                };
+                for (provider, configured) in [
+                    ("field-absent", "empty-list"),
+                    ("empty-list", "field-absent"),
+                ] {
+                    assert_eq!(
+                        planned(form(provider), form(configured), schema),
+                        !map_parent && with_sibling,
+                        "{shape}, sibling={with_sibling}: {provider}/{configured}"
+                    );
+                }
+                assert!(planned(form("field-absent"), form("field-absent"), schema));
+                assert!(public_list_position_matches_provider(
+                    Some(&form("field-absent").to_snapshot()),
+                    Some(form("field-absent")),
+                    "config",
+                    &position,
+                    Some(schema),
+                    None,
+                ));
+                for (provider, configured) in [
+                    ("secret-element", "field-absent"),
+                    ("field-absent", "secret-element"),
+                    ("secret-element", "empty-list"),
+                    ("empty-list", "secret-element"),
+                ] {
+                    assert!(
+                        !planned(form(provider), form(configured), schema),
+                        "{shape}: {provider}/{configured}"
+                    );
+                }
+                assert_eq!(
+                    planned(form("two-elements"), form("swapped-elements"), schema),
+                    !ordered
+                );
+                for provider in &forms {
+                    for configured in &forms {
+                        if !provider.list_at_position && !configured.list_at_position {
+                            continue;
+                        }
+                        let expected = if provider.label == "secret-element"
+                            || configured.label == "secret-element"
+                        {
+                            false
+                        } else {
+                            planned(&provider.attribute, &configured.attribute, schema)
+                        };
+                        let actual = public_list_position_matches_provider(
+                            Some(&provider.attribute.to_snapshot()),
+                            Some(&configured.attribute),
+                            "config",
+                            &position,
+                            Some(schema),
+                            None,
+                        );
+                        if actual != expected {
+                            mismatches.push(format!(
+                            "{shape}, sibling={with_sibling}, ordered={ordered}, provider={}, configured={}: helper={actual}, expected={expected}",
+                            provider.label, configured.label,
+                        ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+}
+
+#[test]
+fn top_level_list_absence_pins_planning_observable_verdicts() {
+    fn patch(
+        provider: Option<&Value>,
+        configured: Option<&Value>,
+        schema: &ResourceSchema,
+    ) -> bool {
+        let provider = CanonicalComparisonAttributes::canonicalize(
+            provider.map(|value| ("items".to_owned(), value.clone())),
+            schema,
+        );
+        let configured = CanonicalComparisonAttributes::canonicalize(
+            configured.map(|value| ("items".to_owned(), value.clone())),
+            schema,
+        );
+        PlanningComparison::with_references(
+            &crate::references::prepare_empty_for_tests(),
+            &ResourceId::with_provider_identity("mock", "test.Position", "r", None),
+            |context| match configured.get("items") {
+                Some(configured) => super::comparison::key_should_enter_patch(
+                    "items",
+                    Some(schema),
+                    LeafProvenance::DecidedByPlan { key_changed: false },
+                    AttrComparison {
+                        from: provider.get("items"),
+                        to: configured,
+                        saved: None,
+                        type_info: Some(TypedAttr {
+                            attr_type: &schema.attributes["items"].attr_type,
+                            defs: &schema.defs,
+                        }),
+                    },
+                    context,
+                ),
+                None => provider.contains_key("items"),
+            },
+        )
+        .unwrap()
+    }
+
+    let empty = Value::Concrete(ConcreteValue::List(Vec::new()));
+    let nonempty = Value::Concrete(ConcreteValue::List(vec![Value::Concrete(
+        ConcreteValue::String("public".into()),
+    )]));
+    let plain = PatternResourceSchema::new("test.Position")
+        .attribute(
+            PatternAttributeSchema::optional(
+                "items",
+                PatternAttributeType::list(PatternAttributeType::string()),
+            )
+            .build(),
+        )
+        .validate()
+        .unwrap();
+    let write_only = PatternResourceSchema::new("test.Position")
+        .attribute(
+            PatternAttributeSchema::optional(
+                "items",
+                PatternAttributeType::list(PatternAttributeType::struct_(
+                    "WriteOnlyEntry",
+                    vec![
+                        PatternStructField::optional("token", PatternAttributeType::string())
+                            .write_only()
+                            .build(),
+                    ],
+                )),
+            )
+            .build(),
+        )
+        .validate()
+        .unwrap();
+    let only_write_only = Value::Concrete(ConcreteValue::List(vec![Value::Concrete(
+        ConcreteValue::Map(IndexMap::from([(
+            "token".to_owned(),
+            Value::Concrete(ConcreteValue::String("configured".into())),
+        )])),
+    )]));
+    assert!(patch(None, Some(&empty), plain.as_schema()));
+    // Hold accepted write-only provenance equal to isolate the observable branch.
+    assert!(!patch(None, Some(&empty), write_only.as_schema()));
+    assert!(!patch(None, Some(&only_write_only), write_only.as_schema()));
+    for (schema, provider_forms, configured_forms) in [
+        (
+            plain.as_schema(),
+            vec![None, Some(&empty), Some(&nonempty)],
+            vec![None, Some(&empty), Some(&nonempty)],
+        ),
+        (
+            write_only.as_schema(),
+            vec![None, Some(&empty)],
+            vec![None, Some(&empty), Some(&only_write_only)],
+        ),
+    ] {
+        for provider in provider_forms {
+            for configured in &configured_forms {
+                let expected = !patch(provider, *configured, schema);
+                assert_eq!(
+                    public_list_position_matches_provider(
+                        provider.map(Value::to_snapshot).as_ref(),
+                        *configured,
+                        "items",
+                        &crate::schema::LeafPath::from_segments([]),
+                        Some(schema),
+                        None,
+                    ),
+                    expected,
+                    "provider present={}, configured present={}, write-only={}",
+                    provider.is_some(),
+                    configured.is_some(),
+                    schema.write_only_bearing("items"),
+                );
+            }
+        }
+    }
+    let empty_element = Value::Concrete(ConcreteValue::List(vec![Value::Concrete(
+        ConcreteValue::Map(IndexMap::new()),
+    )]));
+    for configured in [&empty_element, &only_write_only] {
+        assert!(!patch(
+            Some(&only_write_only),
+            Some(configured),
+            write_only.as_schema()
+        ));
+        assert!(!public_list_position_matches_provider(
+            Some(&only_write_only.to_snapshot()),
+            Some(configured),
+            "items",
+            &crate::schema::LeafPath::from_segments([]),
+            Some(write_only.as_schema()),
+            None,
+        ));
+    }
+    for schema in [plain.as_schema(), write_only.as_schema()] {
+        let previous = ExplicitFieldsViewNode::Struct {
+            children: HashMap::from([("items".to_owned(), ExplicitFieldsViewNode::Leaf)]),
+        };
+        assert_eq!(
+            find_changed_attributes(
+                &HashMap::new(),
+                &HashMap::from([("items".to_owned(), empty.clone())]),
+                None,
+                &NestedWriteOnlyRecord::new(),
+                Some(&previous),
+                Some(schema),
+            ),
+            ["items"]
+        );
+    }
+}
+
+#[test]
+fn public_final_desired_empty_structs_use_planning_absence() {
+    use crate::validation::admission::final_input::FinalDesiredAttributes;
+
+    let schema = PatternResourceSchema::new("test.Position")
+        .attribute(
+            PatternAttributeSchema::optional(
+                "config",
+                PatternAttributeType::struct_(
+                    "Config",
+                    vec![
+                        PatternStructField::optional(
+                            "items",
+                            PatternAttributeType::list(PatternAttributeType::string()),
+                        )
+                        .build(),
+                    ],
+                ),
+            )
+            .build(),
+        )
+        .validate()
+        .unwrap();
+    let forms = [
+        Value::Concrete(ConcreteValue::Map(IndexMap::new())),
+        Value::Concrete(ConcreteValue::Map(IndexMap::from([(
+            "items".to_owned(),
+            Value::Concrete(ConcreteValue::List(Vec::new())),
+        )]))),
+    ];
+    let previous = ExplicitFieldsViewNode::Struct {
+        children: HashMap::from([("config".to_owned(), ExplicitFieldsViewNode::Leaf)]),
+    };
+    for provider in &forms {
+        for configured in &forms {
+            let expected = find_changed_attributes(
+                &HashMap::from([("config".to_owned(), configured.clone())]),
+                &HashMap::from([("config".to_owned(), provider.clone())]),
+                None,
+                &NestedWriteOnlyRecord::new(),
+                Some(&previous),
+                Some(schema.as_schema()),
+            )
+            .is_empty();
+            let desired = FinalDesiredAttributes::for_test(IndexMap::from([(
+                "config".to_owned(),
+                configured.clone(),
+            )]));
+            assert_eq!(
+                public_final_desired_matches_provider(
+                    provider,
+                    &desired,
+                    "config",
+                    Some(schema.as_schema())
+                ),
+                expected
+            );
+        }
+    }
+}
+
 fn type_aware_equal<P: crate::resource::StateValueLeaf, Q: crate::resource::StateValueLeaf>(
     a: &crate::resource::Value<P>,
     b: &crate::resource::Value<Q>,
