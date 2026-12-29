@@ -11344,26 +11344,40 @@ impl AbsentState {
 
 /// A loaded managed resource that exists but has no valid provider identifier.
 ///
-/// The field is private so callers outside `carina-core` must classify raw
+/// The fields are private so callers outside `carina-core` must classify raw
 /// provider state through [`Current::from_state`].
 #[derive(Debug, Clone)]
-pub struct UnidentifiedState(SnapshotState);
+pub struct UnidentifiedState {
+    state: SnapshotState,
+    // Host-only diagnostic evidence; never part of persisted state or equality.
+    moved_from: Option<Box<ResourceId>>,
+}
 
 impl crate::resource::DifferEq for UnidentifiedState {
     fn differ_eq(&self, other: &Self) -> bool {
-        let Self(left_0) = self;
-        let Self(right_0) = other;
-        crate::resource::DifferEq::differ_eq(left_0, right_0)
+        let Self {
+            state: left_state,
+            moved_from: _,
+        } = self;
+        let Self {
+            state: right_state,
+            moved_from: _,
+        } = other;
+        crate::resource::DifferEq::differ_eq(left_state, right_state)
     }
 }
 
 impl UnidentifiedState {
     pub fn state(&self) -> &SnapshotState {
-        &self.0
+        &self.state
     }
 
     pub fn into_state(self) -> SnapshotState {
-        self.0
+        self.state
+    }
+
+    pub(crate) fn moved_from(&self) -> Option<&ResourceId> {
+        self.moved_from.as_deref()
     }
 }
 
@@ -11516,7 +11530,10 @@ impl Current {
             .as_deref()
             .and_then(|identifier| AppliedIdentifier::new(identifier).ok())
         else {
-            return Self::MissingIdentifier(UnidentifiedState(state));
+            return Self::MissingIdentifier(UnidentifiedState {
+                state,
+                moved_from: None,
+            });
         };
         Self::Present(PresentResourceState { state, identifier })
     }
@@ -11535,7 +11552,7 @@ impl Current {
             Self::Present(present) => &present.state.id,
             Self::CreateInFlight(pending) => pending.id(),
             Self::CreateOutcomeUnknown(unknown) => unknown.id(),
-            Self::MissingIdentifier(state) => &state.0.id,
+            Self::MissingIdentifier(state) => &state.state.id,
         }
     }
 
@@ -11559,7 +11576,7 @@ impl Current {
             Self::CreateInFlight(_pending) => None,
             Self::CreateOutcomeUnknown(_unknown) => None,
             Self::MissingIdentifier(state) => Some(StateBearingCurrentMut {
-                state: &mut state.0,
+                state: &mut state.state,
             }),
         }
     }
@@ -11586,9 +11603,23 @@ impl Current {
             Self::CreateOutcomeUnknown(unknown) => {
                 unknown.rebind_for_move(authority)?;
             }
-            Self::MissingIdentifier(state) => state.0.id = to.clone(),
+            Self::MissingIdentifier(state) => {
+                state.state.id = to.clone();
+                if let Some(from) = authority.authored_from() {
+                    state.moved_from = Some(Box::new(from.clone()));
+                }
+            }
         }
         Ok(())
+    }
+
+    pub(crate) fn clear_moved_from(&mut self) {
+        match self {
+            Self::MissingIdentifier(state) => state.moved_from = None,
+            Self::CreateInFlight(pending) => pending.clear_moved_from(),
+            Self::CreateOutcomeUnknown(unknown) => unknown.clear_moved_from(),
+            Self::Absent(_) | Self::Present(_) => {}
+        }
     }
 
     pub fn set_dependency_bindings(&mut self, dependency_bindings: StateDestroyDependencies) {
@@ -11602,7 +11633,7 @@ impl Current {
                 *unknown.dependency_bindings = dependency_bindings
             }
             Self::MissingIdentifier(state) => {
-                state.0.dependency_bindings = dependency_bindings.into();
+                state.state.dependency_bindings = dependency_bindings.into();
             }
         }
     }
@@ -11616,7 +11647,7 @@ impl Current {
             Self::Present(present) => present.state.materialize_partial_read_unknowns(),
             Self::CreateInFlight(_pending) => {}
             Self::CreateOutcomeUnknown(_unknown) => {}
-            Self::MissingIdentifier(state) => state.0.materialize_partial_read_unknowns(),
+            Self::MissingIdentifier(state) => state.state.materialize_partial_read_unknowns(),
         }
         let attributes = match &self {
             Self::Absent(state) => Some(state.state().attributes.clone()),

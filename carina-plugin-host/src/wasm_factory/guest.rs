@@ -1713,7 +1713,7 @@ enum PendingResume {
         id: ResourceId,
         wit_id: wit_types::ResourceId,
         wit_request: wit_types::CreateRequest,
-        resume: CoreResume,
+        resume: Box<CoreResume>,
         poll_after_secs: u32,
         phase: proto::PendingPhase,
     },
@@ -1731,7 +1731,7 @@ struct PendingResentCreate {
     id: ResourceId,
     wit_id: wit_types::ResourceId,
     wit_request: wit_types::CreateRequest,
-    pending: ResentPendingCreate,
+    pending: Box<ResentPendingCreate>,
 }
 
 impl PendingResume {
@@ -2567,7 +2567,7 @@ impl WasmProvider {
             id: starting.id,
             wit_id: starting.wit_id,
             wit_request: starting.wit_request,
-            pending,
+            pending: Box::new(pending),
         })
     }
 
@@ -2768,7 +2768,7 @@ impl WasmProvider {
                     id,
                     wit_id,
                     wit_request,
-                    resume,
+                    resume: Box::new(resume),
                     poll_after_secs,
                     phase,
                 }))
@@ -2885,7 +2885,7 @@ impl WasmProvider {
                             id,
                             wit_id,
                             wit_request,
-                            pending,
+                            pending: Box::new(pending),
                         },
                     ))),
                     Err(failure) => ResumeProgress::Verdict(Box::new(failure)),
@@ -3091,7 +3091,7 @@ impl WasmProvider {
                     id,
                     wit_id,
                     wit_request,
-                    resume,
+                    *resume,
                     ResumePoll {
                         poll_after_secs,
                         phase,
@@ -5916,7 +5916,7 @@ pub(super) mod tests {
                             } => WasmProvider::resumed_create_verdict(
                                 id,
                                 &wit_request,
-                                resume,
+                                *resume,
                                 phase,
                                 proto::ResumeVerdict::InFlight(proto::ResumeInFlight {
                                     pending: proto::ResumePending {

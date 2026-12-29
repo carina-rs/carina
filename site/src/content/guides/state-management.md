@@ -63,6 +63,10 @@ Carina does not refresh, destroy, or re-create it automatically.
 If the resource exists, add the import block shown by `carina plan` and run
 `carina apply`. If it does not exist, use
 `carina state forget <TYPE> <IDENTITY>` and plan again.
+If the source row of a `moved` block has no provider identifier, has an unknown
+create outcome, or cannot be resumed at the destination, `carina plan` names the
+address stored in state and prints the recovery steps, including when to delete
+the `moved` block.
 `prevent_destroy` distinguishes an unspecified directive from explicit `false`,
 so provider-schema defaults can protect an unspecified resource.
 

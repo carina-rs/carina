@@ -614,6 +614,10 @@ type each bullet names; read that type's rustdoc for the details.
   authenticate its bytes or backend origin. Maps match keys one to one:
   missing keys, including write-only secrets, and extra observed keys never
   widen protection, and unmatched observed keys stay ordinary.
+  `ObservedManagedBindings::from_current` applies the protection recorded in state
+  to provider-read values before apply, a no-op apply or `state refresh` computes
+  exports (carina#4914). Lists correspond by position, so a list reordered outside
+  carina can expose a secret element as an ordinary one (carina#4469).
   Dispatch rules consume the separate `RuleUpdatePatch` with the existing lenient
   kind and positional annotation. Diagnostics and `RedactionSet` consume
   `DiagnosticUpdatePatch` with output protection: enroll every string classified
@@ -625,6 +629,9 @@ type each bullet names; read that type's rustdoc for the details.
   `validation/secret_uses.rs` judges authored positions and forbidden reads;
   ordinary expressions, value bindings and module interfaces remain public.
   `PublicValue::admit` rejects protected values at ordinary expression boundaries.
+  A read of a `let`-bound `for` child (`rs[0].comment`, or through `let c = rs[0]`)
+  is judged like an ordinary resource; an `if`-bound resource is not, because its
+  branches can differ, and only the value check rejects it.
   `SecretPayload` has three mint authorities: `AllowedSecretPosition` for authored
   calls, `SecretPayload::from_observation` for persisted/observed protection, and
   `SecretPayload::from_provider_env` for provider config with selected-name provenance.

@@ -50,7 +50,7 @@ fn assert_diagnostics(fixture: Fixture, accepts: bool) {
                     && findings.iter().any(|finding| {
                         finding.code
                             == Some(NumberOrString::String(
-                                SecretUseCode::SecretPosition.code().into(),
+                                fixture.expected_code.expect("located finding code").into(),
                             ))
                             && finding.range.start.line as usize + 1 == line
                             && finding.range.start.character as usize + 1 == column
@@ -89,6 +89,35 @@ fn assert_diagnostics(fixture: Fixture, accepts: bool) {
             found_location,
             "LSP must report the shared finding location {location:?}: {rendered}"
         );
+    }
+    // Pin the existing LSP scope defect for sibling exports until it is fixed.
+    if let Some(name) = fixture.lsp_undefined_child {
+        assert!(accepts, "only accepting rows may pin an LSP scope defect");
+        let message = format!(
+            "Undefined resource: '{name}'. Define it with 'let {name} = <provider>.<service>.<Type> {{ ... }}'"
+        );
+        let errors = diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.severity == Some(DiagnosticSeverity::ERROR))
+            .collect::<Vec<_>>();
+        assert!(
+            !errors.is_empty()
+                && errors
+                    .iter()
+                    .all(|diagnostic| diagnostic.message == message),
+            "LSP must report only the existing undefined child error for {name}: {rendered}"
+        );
+        assert!(
+            !diagnostics.iter().any(|diagnostic| {
+                matches!(
+                    &diagnostic.code,
+                    Some(NumberOrString::String(code))
+                        if code == "secret-position" || code == "secret-reference"
+                )
+            }),
+            "public child reads must have no secret-use findings: {rendered}"
+        );
+        return;
     }
     if !accepts {
         assert!(

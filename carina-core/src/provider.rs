@@ -3387,6 +3387,7 @@ impl FreshPendingCreate {
             started_at: self.started_at.clone(),
             dependency_bindings: Default::default(),
             loaded_row: None,
+            moved_from: None,
         }
     }
 
@@ -3523,6 +3524,7 @@ impl PendingCreate {
             )),
             started_at: self.started_at.clone(),
             dependency_bindings: Default::default(),
+            moved_from: None,
             loaded_row: Some(Arc::new(crate::state_document::LoadedCreateRow::for_test(
                 crate::state_document::StateRowId::for_test(
                     crate::resource::ResolvedResourceId::new(self.id.clone()),
@@ -4114,6 +4116,8 @@ pub struct InFlightCreate<W = CreateResultWriteback> {
     started_at: Timestamp,
     // Host-only decode evidence; deliberately absent from the wire encoding.
     loaded_row: Option<Arc<crate::state_document::LoadedCreateRow>>,
+    // Host-only diagnostic evidence; never part of persisted state or equality.
+    moved_from: Option<Box<ResourceId>>,
     // Host-owned destroy metadata; the containing state row persists it.
     pub(crate) dependency_bindings: Box<crate::resource::StateDestroyDependencies>,
 }
@@ -4126,6 +4130,7 @@ impl<W: PartialEq> PartialEq for InFlightCreate<W> {
             pending: left_pending,
             started_at: left_started_at,
             loaded_row: _,
+            moved_from: _,
             dependency_bindings: left_dependency_bindings,
         } = self;
         let Self {
@@ -4134,6 +4139,7 @@ impl<W: PartialEq> PartialEq for InFlightCreate<W> {
             pending: right_pending,
             started_at: right_started_at,
             loaded_row: _,
+            moved_from: _,
             dependency_bindings: right_dependency_bindings,
         } = other;
         left_prefixes == right_prefixes
@@ -4208,6 +4214,7 @@ impl<W: crate::resource::DifferEq> crate::resource::DifferEq for InFlightCreate<
             started_at: left_started_at,
             dependency_bindings: left_dependency_bindings,
             loaded_row: _,
+            moved_from: _,
         } = self;
         let Self {
             prefixes: right_prefixes,
@@ -4216,6 +4223,7 @@ impl<W: crate::resource::DifferEq> crate::resource::DifferEq for InFlightCreate<
             started_at: right_started_at,
             dependency_bindings: right_dependency_bindings,
             loaded_row: _,
+            moved_from: _,
         } = other;
         left_id == right_id
             && left_prefixes == right_prefixes
@@ -4328,6 +4336,7 @@ impl<'de> Deserialize<'de> for StateRowInFlightCreate {
             started_at,
             dependency_bindings: Default::default(),
             loaded_row: None,
+            moved_from: None,
         }))
     }
 }
@@ -4343,6 +4352,7 @@ impl InFlightCreate<ProviderCreateRecord> {
             started_at,
             dependency_bindings: Default::default(),
             loaded_row: None,
+            moved_from: None,
         }
     }
 
@@ -4380,6 +4390,7 @@ impl<W> InFlightCreate<W> {
             started_at: self.started_at,
             dependency_bindings: self.dependency_bindings,
             loaded_row: self.loaded_row,
+            moved_from: self.moved_from,
         }
     }
 
@@ -4479,6 +4490,7 @@ impl<W> InFlightCreate<W> {
                 started_at: self.started_at,
                 dependency_bindings: self.dependency_bindings,
                 loaded_row: self.loaded_row,
+                moved_from: self.moved_from,
             })),
         }
     }
@@ -4514,6 +4526,7 @@ impl<W> InFlightCreate<W> {
             started_at: self.started_at,
             dependency_bindings: self.dependency_bindings,
             loaded_row: self.loaded_row,
+            moved_from: self.moved_from,
         }
     }
 
@@ -4555,6 +4568,7 @@ impl<W> InFlightCreate<W> {
             started_at: self.started_at,
             dependency_bindings: self.dependency_bindings,
             loaded_row: self.loaded_row,
+            moved_from: self.moved_from,
         }
     }
 
@@ -4596,7 +4610,18 @@ impl<W> InFlightCreate<W> {
             pending.id = to;
         }
         self.loaded_row = loaded_row;
+        if let Some(from) = authority.authored_from() {
+            self.moved_from = Some(Box::new(from.clone()));
+        }
         Ok(())
+    }
+
+    pub(crate) fn moved_from(&self) -> Option<&ResourceId> {
+        self.moved_from.as_deref()
+    }
+
+    pub(crate) fn clear_moved_from(&mut self) {
+        self.moved_from = None;
     }
 
     /// Normalize each owned address without introducing another identity.
@@ -4784,14 +4809,42 @@ impl Drop for PendingCallEgress {
 ///     unknown.rebind_for_move(other);
 /// }
 /// ```
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Eq)]
 pub struct UnknownCreateOutcome {
     prefixes: BTreeMap<String, String>,
     id: ResourceId,
     started_at: Timestamp,
     issued_names: IssuedNames,
+    // Host-only diagnostic evidence; never part of persisted state or equality.
+    moved_from: Option<Box<ResourceId>>,
     // Host-owned destroy metadata; the containing state row persists it.
     pub(crate) dependency_bindings: Box<crate::resource::StateDestroyDependencies>,
+}
+
+impl PartialEq for UnknownCreateOutcome {
+    fn eq(&self, other: &Self) -> bool {
+        let Self {
+            prefixes: left_prefixes,
+            id: left_id,
+            started_at: left_started_at,
+            issued_names: left_issued_names,
+            moved_from: _,
+            dependency_bindings: left_dependency_bindings,
+        } = self;
+        let Self {
+            prefixes: right_prefixes,
+            id: right_id,
+            started_at: right_started_at,
+            issued_names: right_issued_names,
+            moved_from: _,
+            dependency_bindings: right_dependency_bindings,
+        } = other;
+        left_prefixes == right_prefixes
+            && left_id == right_id
+            && left_started_at == right_started_at
+            && left_issued_names == right_issued_names
+            && left_dependency_bindings == right_dependency_bindings
+    }
 }
 
 impl Serialize for UnknownCreateOutcome {
@@ -4838,6 +4891,7 @@ impl UnknownCreateOutcome {
             id,
             started_at,
             issued_names,
+            moved_from: None,
             dependency_bindings: Default::default(),
         }
     }
@@ -4865,7 +4919,18 @@ impl UnknownCreateOutcome {
             ));
         }
         self.id = authority.to().clone();
+        if let Some(from) = authority.authored_from() {
+            self.moved_from = Some(Box::new(from.clone()));
+        }
         Ok(())
+    }
+
+    pub(crate) fn moved_from(&self) -> Option<&ResourceId> {
+        self.moved_from.as_deref()
+    }
+
+    pub(crate) fn clear_moved_from(&mut self) {
+        self.moved_from = None;
     }
 
     pub(crate) fn canonicalize_address(&mut self) {

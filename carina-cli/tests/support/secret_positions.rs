@@ -45,6 +45,8 @@ pub struct Fixture {
     pub finding_location: Option<(&'static str, usize, usize)>,
     #[allow(dead_code)] // Only the CLI consumer runs plans.
     pub reject_at_plan: bool,
+    #[allow(dead_code)] // Only the LSP consumer checks undefined child diagnostics.
+    pub lsp_undefined_child: Option<&'static str>,
 }
 
 impl Fixture {
@@ -57,6 +59,7 @@ impl Fixture {
             expected_code: None,
             finding_location: None,
             reject_at_plan: false,
+            lsp_undefined_child: None,
         }
         .file(
             "backend.crn",
@@ -68,6 +71,24 @@ impl Fixture {
 
     pub fn resource(body: &str) -> Self {
         Self::new(resource(body))
+    }
+
+    pub fn for_child(iterable: &str, attributes: &str, declarations: &str, export: &str) -> Self {
+        Self::new(format!(
+            "let src = mock.test.deferred_source {{ name = \"s1\" }}\n\
+             let rs = for (_, v) in {iterable} {{\n\
+               mock.test.resource {{\n\
+                 name = v\n\
+                 {attributes}\n\
+               }}\n\
+             }}\n{declarations}"
+        ))
+        .file("exports.crn", &format!("exports {{\n  {export}\n}}\n"))
+    }
+
+    pub fn lsp_undefined_child(mut self, name: &'static str) -> Self {
+        self.lsp_undefined_child = Some(name);
+        self
     }
 
     pub fn file(mut self, name: &str, text: &str) -> Self {
@@ -389,10 +410,9 @@ macro_rules! secret_position_cases {
                     + &resource(r#"  comment = src.tags["pub"]"#)
             )
         );
-        // carina#4617: bound module resource outputs pass validate but fail plan.
         $case!(
-            gap_4617_module_for_bound_secret_output,
-            true,
+            module_for_bound_secret_output,
+            false,
             Fixture::new(
                 "let m = use { source = \"./m\" }\nlet i = m { n = \"a\" }\n".to_string()
                     + &resource("comment = i.pw")
@@ -404,7 +424,7 @@ let children = for k in ["a"] { mock.test.resource { name = n password = secret(
 attributes { pw: String = children["a"].password }
 "#
             )
-            .rejected_at_plan()
+            .judgement(SecretUseCode::SecretReference)
         );
         // carina#4617: bound module resource outputs pass validate but fail plan.
         $case!(
@@ -711,6 +731,208 @@ mock.test.resource { name = "dst" comment = children["a"].password }
 "#
             )
             .type_layer()
+            .also_judged(SecretUseCode::SecretReference)
+        );
+        $case!(
+            for_child_secret_attr,
+            false,
+            Fixture::for_child(
+                "src.generated_strings",
+                r#"comment = secret("PXold9")"#,
+                "",
+                "x: String = rs[0].comment"
+            )
+            .judgement(SecretUseCode::SecretReference)
+            .at("exports.crn", 2, 15)
+        );
+        $case!(
+            for_child_interpolated_secret_attr,
+            false,
+            Fixture::for_child(
+                "src.generated_strings",
+                r#"comment = secret("PXold9")"#,
+                "",
+                r#"x: String = "p-${rs[0].comment}""#
+            )
+            .judgement(SecretUseCode::SecretReference)
+        );
+        $case!(
+            for_child_coalesced_secret_attr,
+            false,
+            Fixture::for_child(
+                "src.generated_strings",
+                r#"comment = secret("PXold9")"#,
+                "",
+                r#"x: String = rs[0].comment ?? "none""#
+            )
+            .judgement(SecretUseCode::SecretReference)
+        );
+        $case!(
+            for_child_builtin_secret_attr,
+            false,
+            Fixture::for_child(
+                "src.generated_strings",
+                r#"comment = secret("PXold9")"#,
+                "",
+                "x: String = upper(rs[0].comment)"
+            )
+            .judgement(SecretUseCode::SecretReference)
+        );
+        $case!(
+            for_child_secret_attr_in_list,
+            false,
+            Fixture::for_child(
+                "src.generated_strings",
+                r#"comment = secret("PXold9")"#,
+                "",
+                "x: list(String) = [rs[0].comment]"
+            )
+            .judgement(SecretUseCode::SecretReference)
+        );
+        $case!(
+            for_child_alias_secret_attr,
+            false,
+            Fixture::for_child(
+                "src.generated_strings",
+                r#"comment = secret("PXold9")"#,
+                "let c = rs[0]\n",
+                "x: String = c.comment"
+            )
+            .judgement(SecretUseCode::SecretReference)
+        );
+        $case!(
+            for_child_function_secret_attr,
+            false,
+            Fixture::for_child(
+                "src.generated_strings",
+                r#"comment = secret("PXold9")"#,
+                "fn f(r: mock.test.resource): String { r.comment }\n",
+                "x: String = f(rs[0])"
+            )
+            .judgement(SecretUseCode::SecretReference)
+        );
+        $case!(
+            for_child_unused_function,
+            false,
+            Fixture::for_child(
+                "src.generated_strings",
+                r#"comment = secret("PXold9")"#,
+                "fn unused(): String { rs[0].comment }\n",
+                r#"x: String = "x""#
+            )
+            .judgement(SecretUseCode::SecretReference)
+        );
+        $case!(
+            for_child_unused_let,
+            false,
+            Fixture::for_child(
+                "src.generated_strings",
+                r#"comment = secret("PXold9")"#,
+                "let q = rs[0].comment\n",
+                r#"x: String = "x""#
+            )
+            .judgement(SecretUseCode::SecretReference)
+        );
+        $case!(
+            for_child_unselected_if,
+            false,
+            Fixture::for_child(
+                "src.generated_strings",
+                r#"comment = secret("PXold9")"#,
+                "let q = if false { rs[0].comment } else { \"x\" }\n",
+                "x: String = q"
+            )
+            .judgement(SecretUseCode::SecretReference)
+        );
+        $case!(
+            for_child_unselected_coalesce,
+            false,
+            Fixture::for_child(
+                "src.generated_strings",
+                r#"comment = secret("PXold9")"#,
+                "",
+                r#"x: String = "x" ?? rs[0].comment"#
+            )
+            .judgement(SecretUseCode::SecretReference)
+        );
+        $case!(
+            for_child_secret_map_leaf,
+            false,
+            Fixture::for_child(
+                "src.generated_strings",
+                r#"tags = { k = secret("PXold9") p = "public" }"#,
+                "",
+                "x: String = rs[0].tags.k"
+            )
+            .judgement(SecretUseCode::SecretReference)
+        );
+        $case!(
+            for_child_public_entry_through_map_alias,
+            false,
+            Fixture::for_child(
+                "src.generated_strings",
+                r#"tags = { k = secret("PXold9") p = "public" }"#,
+                "let e = rs[0].tags\n",
+                "x: String = e.p"
+            )
+            .judgement(SecretUseCode::SecretReference)
+        );
+        $case!(
+            known_for_child_public_entry_through_map_alias,
+            false,
+            Fixture::for_child(
+                r#"["a", "b"]"#,
+                r#"tags = { k = secret("PXold9") p = "public" }"#,
+                "let e = rs[0].tags\n",
+                "x: String = e.p"
+            )
+            .judgement(SecretUseCode::SecretReference)
+        );
+        $case!(
+            known_for_child_public_entry_through_map_function,
+            false,
+            Fixture::for_child(
+                r#"["a", "b"]"#,
+                r#"tags = { k = secret("PXold9") p = "public" }"#,
+                // The LSP cannot resolve sibling-file functions with map arguments.
+                "fn f(m: map(String)): String { m.p }\nexports {\n  x: String = f(rs[0].tags)\n}\n",
+                ""
+            )
+            .file("exports.crn", "")
+            .judgement(SecretUseCode::SecretReference)
+        );
+        $case!(
+            for_child_public_attr,
+            true,
+            Fixture::for_child(
+                "src.generated_strings",
+                r#"comment = secret("PXold9")"#,
+                "",
+                "x: String = rs[0].name"
+            )
+            .lsp_undefined_child("rs[0]")
+        );
+        $case!(
+            for_child_public_map_leaf,
+            true,
+            Fixture::for_child(
+                "src.generated_strings",
+                r#"tags = { k = secret("PXold9") p = "public" }"#,
+                "",
+                "x: String = rs[0].tags.p"
+            )
+            .lsp_undefined_child("rs[0]")
+        );
+        $case!(
+            for_child_alias_public_attr,
+            true,
+            Fixture::for_child(
+                "src.generated_strings",
+                r#"comment = secret("PXold9")"#,
+                "let c = rs[0]\n",
+                "x: String = c.name"
+            )
+            .lsp_undefined_child("rs[0]")
         );
     };
 }

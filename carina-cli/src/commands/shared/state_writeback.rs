@@ -11456,6 +11456,18 @@ mod export_writeback_tests {
         export_params: &[ExpandedInferredExportParam],
         post_apply_states: &PostApplyStates,
     ) -> (HashMap<String, PersistedExportValue>, Vec<SkippedExport>) {
+        let values = resolve_export_values_with_states(export_params, post_apply_states)
+            .expect("post-apply export resolution should succeed");
+        materialize_exports(&values)
+            .expect("unresolved exports should be skipped, not abort writeback")
+            .into_parts()
+    }
+
+    fn resolve_export_values_with_states(
+        export_params: &[ExpandedInferredExportParam],
+        post_apply_states: &PostApplyStates,
+    ) -> Result<carina_core::validation::CheckedExportValues<ExpandedInferredExportParam>, AppError>
+    {
         let checked = carina_core::validation::deferred_types::with_session_for_test(
             &carina_core::parser::LoadedProviderContext::empty_for_test(),
             |session| {
@@ -11475,7 +11487,7 @@ mod export_writeback_tests {
             },
         )
         .expect("test exports must pass the secret boundary");
-        let values = resolve_export_values_post_apply(ResolveExportValuesPostApplyInput {
+        resolve_export_values_post_apply(ResolveExportValuesPostApplyInput {
             export_params: &checked,
             pre_resolve_compositions: &[],
             post_apply_states,
@@ -11484,10 +11496,6 @@ mod export_writeback_tests {
             wait_aliases: &[],
             provider_context: &carina_core::parser::LoadedProviderContext::empty_for_test(),
         })
-        .expect("post-apply export resolution should succeed");
-        materialize_exports(&values)
-            .expect("unresolved exports should be skipped, not abort writeback")
-            .into_parts()
     }
 
     fn dependent_resource(comment: &str) -> Resource {
@@ -11507,6 +11515,89 @@ mod export_writeback_tests {
         let (exports, skipped) = resolve_export_parts_with_states(&params, post);
         assert!(skipped.is_empty());
         assert_eq!(exports["dc"].as_json(), &serde_json::json!(expected));
+    }
+
+    const SECRET_TOKEN: &str = "PXold9";
+
+    fn saved_secret_export_fixture() -> (Resource, State<NoPlaceholder>, StateFile) {
+        let resource = dependent_resource("configured");
+        let observed = State::<NoPlaceholder>::existing(
+            resource.id.clone(),
+            HashMap::from([
+                (
+                    "comment".into(),
+                    Value::Concrete(ConcreteValue::String(SECRET_TOKEN.into())),
+                ),
+                (
+                    "name".into(),
+                    Value::Concrete(ConcreteValue::String("public".into())),
+                ),
+            ]),
+        )
+        .with_identifier("d-id");
+        let hash = format!("argon2-legacy:73616c74:{}", "ab".repeat(32));
+        let mut state = StateFile::new();
+        state
+            .upsert_resource(
+                ResourceState::try_applied("test.resource", "d", "mock", "d-id")
+                    .unwrap()
+                    .with_attribute("comment", serde_json::json!({ "$secret": hash }))
+                    .with_attribute("name", serde_json::json!("public")),
+            )
+            .unwrap();
+        (resource, observed, state)
+    }
+
+    fn assert_saved_secret_export_rejected(post: &PostApplyStates) {
+        let params = [export_param(
+            "comment",
+            Value::<NoPlaceholder, RelativeBindingName>::resource_ref("d", "comment", vec![]),
+        )];
+        let error = resolve_export_values_with_states(&params, post)
+            .expect_err("saved secret export must be rejected")
+            .to_string();
+        assert!(!error.contains(SECRET_TOKEN));
+
+        let params = [export_param(
+            "name",
+            Value::<NoPlaceholder, RelativeBindingName>::resource_ref("d", "name", vec![]),
+        )];
+        let (exports, skipped) = resolve_export_parts_with_states(&params, post);
+        assert!(skipped.is_empty());
+        assert_eq!(exports["name"].as_json(), &serde_json::json!("public"));
+    }
+
+    #[test]
+    fn without_mutations_rejects_saved_secret_exports_and_preserves_public_siblings() {
+        let (resource, observed, state) = saved_secret_export_fixture();
+        let current = HashMap::from([(
+            resource.id.clone(),
+            Current::from_snapshot(observed.to_snapshot()),
+        )]);
+        let post = PostApplyStates::without_mutations(
+            NoProviderWrites::for_test(),
+            &[resource.into_value_snapshot()],
+            &current,
+            &DataSourceValues::empty(),
+            &state,
+            &SchemaRegistry::new(),
+        );
+        assert_saved_secret_export_rejected(&post);
+    }
+
+    #[test]
+    fn from_execution_rejects_saved_secret_exports_and_preserves_public_siblings() {
+        let (resource, observed, state) = saved_secret_export_fixture();
+        let mut result = ExecutionResult::<ModuleSource>::empty();
+        result.applied_states.insert(
+            resource.id.clone(),
+            Applied::Imported(observed.to_snapshot()),
+        );
+        let post = PostApplyStates::from_execution(
+            &ExecutableDataSourceValues::empty(),
+            &post_writeback_fixture(state, &result, &[resource.into_value_snapshot()]),
+        );
+        assert_saved_secret_export_rejected(&post);
     }
 
     #[test]

@@ -2749,6 +2749,7 @@ pub struct LivePreApplyInputs<'a, D = crate::resource::UnexpandedDependencyField
 /// configured values when constructing the post-observation view.
 /// Persisted accepted nested write-only leaves complete present observations;
 /// their record never makes an absent resource present.
+/// Observed attributes preserve saved secret protection using persisted binding correspondence.
 pub struct ObservedManagedBindings {
     by_name: HashMap<String, ResolvedBinding>,
 }
@@ -2779,6 +2780,14 @@ impl ObservedManagedBindings {
             accepted
                 .nested_write_only(id)
                 .extend_observed_attributes(&mut attributes);
+            if let Some(saved) = accepted.get(id) {
+                for (key, value) in &mut attributes {
+                    if let Some(shape) = saved.get(key) {
+                        *value = crate::value::SecretProtection::for_persisted_binding(shape)
+                            .mask(value);
+                    }
+                }
+            }
             let definitive_attributes = attributes.keys().cloned().collect();
             by_name.insert(
                 binding.to_string(),
@@ -7193,6 +7202,55 @@ let item = mock.Widget { name = "local" comment = secret(value) }
                 string("old").to_snapshot(),
             );
         }
+    }
+
+    #[test]
+    fn post_observation_protects_saved_secret_attributes_and_preserves_public_siblings() {
+        let string = |text: &str| Value::Concrete(ConcreteValue::String(text.into()));
+        let resource = make_resource("r", Some("r"), vec![]);
+        let schemas = SchemaRegistry::new();
+        let current = crate::resource::into_plan_input_current_map_from_states(
+            HashMap::from([(
+                resource.id.clone(),
+                State::existing(
+                    resource.id.clone(),
+                    HashMap::from([
+                        ("comment".into(), string("PXold9")),
+                        ("name".into(), string("public")),
+                    ]),
+                )
+                .with_identifier("r-id"),
+            )]),
+            &schemas,
+            &[],
+        );
+        let hash = crate::resource::RedactedSecretHash::generate(br#""PXold9""#);
+        let saved = crate::provider::RawSavedAttrs::from_persisted(
+            HashMap::from([(
+                resource.id.clone(),
+                crate::provider::PersistedAttributes::from_encoded([
+                    ("comment".into(), serde_json::json!({ "$secret": hash })),
+                    ("name".into(), serde_json::json!("public")),
+                ])
+                .unwrap(),
+            )]),
+            HashMap::new(),
+        )
+        .lift(&schemas);
+        assert!(crate::value::contains_secret(
+            &saved.get(&resource.id).unwrap()["comment"]
+        ));
+        let observed = ObservedManagedBindings::from_current(
+            [(&resource.id, resource.binding.as_ref().unwrap())],
+            &current,
+            &saved,
+        );
+        let attributes = &observed.by_name["r"].attributes;
+        assert!(crate::value::contains_secret(&attributes["comment"]));
+        assert!(crate::resource::PublicValue::admit(attributes["comment"].clone()).is_err());
+        assert!(!crate::value::contains_secret(&attributes["name"]));
+        assert!(crate::resource::PublicValue::admit(attributes["name"].clone()).is_ok());
+        crate::assert_differ_eq!(attributes["name"], string("public").to_snapshot());
     }
 
     #[test]
