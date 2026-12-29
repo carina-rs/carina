@@ -954,11 +954,16 @@ fn assert_unusable_move_source_fails(
     let mut plan_error = None;
     for args in [
         ["plan", "."].as_slice(),
+        ["plan", ".", "--out", "p.json"].as_slice(),
         ["apply", ".", "--auto-approve"].as_slice(),
     ] {
         let output = scenario.carina(args);
         let text = output_text(&output);
         assert_eq!(output.status.code(), Some(1), "{args:?}: {text}");
+        assert!(
+            !scenario.project.join("p.json").exists(),
+            "{args:?}: {text}"
+        );
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
         let error = stdout
@@ -966,7 +971,7 @@ fn assert_unusable_move_source_fails(
             .chain(stderr.lines())
             .find(|line| *line == expected)
             .unwrap_or_else(|| panic!("{args:?}: expected exact error line {expected:?}:\n{text}"));
-        if args[0] == "plan" {
+        if args == ["plan", "."] {
             plan_error = Some(error.to_owned());
         }
         let state_after = fs::read(&state_path).unwrap();
