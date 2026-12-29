@@ -837,16 +837,44 @@ fn module_deferred_children_are_noop_on_second_plan() {
 const UNUSABLE_MOVE_SOURCES: [(&str, &str); 3] = [
     (
         "create_in_flight",
-        "saved state contains a create still in progress",
+        r#"Error: mock.test.resource.old: saved state contains a create still in progress, which cannot be resumed through the `moved` block to mock.test.resource "TO"; to resume it: restore the configuration from before the move, without the `moved` block, apply, then make the move again; to forget it (the cloud resource may remain): delete the `moved` block and add removed { from = mock.test.resource "old" }"#,
     ),
-    ("create_outcome_unknown", "its outcome is unknown"),
+    (
+        "create_outcome_unknown",
+        r#"Error: mock.test.resource.old: the create may have reached the cloud or been recorded but never sent; its outcome is unknown, so the `moved` block cannot move it to mock.test.resource "TO"; if it exists: delete the `moved` block and add removed { from = mock.test.resource "old" } and import { to = mock.test.resource "TO" id = "…" }; if it doesn't: carina state forget mock.test.resource old"#,
+    ),
     (
         "missing_identifier",
-        "saved state has no provider identifier",
+        r#"Error: mock.test.resource.old: saved state has no provider identifier, so the `moved` block cannot move it to mock.test.resource "TO"; delete the `moved` block and add removed { from = mock.test.resource "old" } and import { to = mock.test.resource "TO" id = "…" } with the provider identifier"#,
     ),
 ];
 
-fn move_with_unusable_source(kind: &str, known_list: bool) -> Scenario {
+#[derive(Clone, Copy)]
+enum Destination {
+    DeferredChild,
+    DeferredModuleChild,
+    KnownChild,
+    Named,
+}
+
+const DESTINATIONS: [Destination; 4] = [
+    Destination::DeferredChild,
+    Destination::DeferredModuleChild,
+    Destination::KnownChild,
+    Destination::Named,
+];
+
+impl Destination {
+    fn target(self) -> &'static str {
+        match self {
+            Self::DeferredChild | Self::KnownChild => "rs[0]",
+            Self::DeferredModuleChild => "r.rs[0]",
+            Self::Named => "nw",
+        }
+    }
+}
+
+fn move_with_unusable_source(kind: &str, destination: Destination) -> Scenario {
     let scenario = Scenario::new();
     let original_identifier = scenario.prepare_object(Operation::Move);
     let mut state = scenario.state();
@@ -892,34 +920,60 @@ fn move_with_unusable_source(kind: &str, known_list: bool) -> Scenario {
     )
     .unwrap();
     scenario.deferred_loop(LoopShape::Positional);
-    if known_list {
-        scenario.write(
+    match destination {
+        Destination::DeferredChild => {}
+        Destination::DeferredModuleChild => scenario.deferred_loop(LoopShape::Module),
+        Destination::KnownChild => scenario.write(
             "main.crn",
             "let rs = for (_, x) in ['a', 'b'] { mock.test.resource { name = x } }\n",
-        );
+        ),
+        Destination::Named => {
+            scenario.write("main.crn", "let nw = mock.test.resource { name = 'a' }\n")
+        }
     }
-    scenario.state_op(Operation::Move, "rs[0]", &original_identifier);
+    scenario.state_op(Operation::Move, destination.target(), &original_identifier);
     scenario.clear_operations();
     scenario
 }
 
-fn assert_unusable_move_source_fails(scenario: &Scenario, expected: &str) {
+fn assert_unusable_move_source_fails(
+    scenario: &Scenario,
+    kind: &str,
+    destination: Destination,
+) -> String {
+    let expected = UNUSABLE_MOVE_SOURCES
+        .iter()
+        .find(|(source, _)| *source == kind)
+        .expect("expected unusable move source error")
+        .1
+        .replace("TO", destination.target());
     let state_path = scenario.project.join("carina.state.json");
     let state_before = fs::read(&state_path).unwrap();
     let before: Value = serde_json::from_slice(&state_before).unwrap();
     let objects_before = scenario.objects();
+    let mut plan_error = None;
     for args in [
         ["plan", "."].as_slice(),
+        ["plan", ".", "--out", "p.json"].as_slice(),
         ["apply", ".", "--auto-approve"].as_slice(),
     ] {
         let output = scenario.carina(args);
         let text = output_text(&output);
         assert_eq!(output.status.code(), Some(1), "{args:?}: {text}");
         assert!(
-            text.lines()
-                .any(|line| line.contains(expected) && line.contains("rs[0]")),
-            "{args:?}: expected {expected:?} naming rs[0]:\n{text}"
+            !scenario.project.join("p.json").exists(),
+            "{args:?}: {text}"
         );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let error = stdout
+            .lines()
+            .chain(stderr.lines())
+            .find(|line| *line == expected)
+            .unwrap_or_else(|| panic!("{args:?}: expected exact error line {expected:?}:\n{text}"));
+        if args == ["plan", "."] {
+            plan_error = Some(error.to_owned());
+        }
         let state_after = fs::read(&state_path).unwrap();
         if state_after != state_before {
             let after: Value = serde_json::from_slice(&state_after).unwrap();
@@ -936,43 +990,190 @@ fn assert_unusable_move_source_fails(scenario: &Scenario, expected: &str) {
             "{args:?}: no objects may be created: {operations:?}\n{text}"
         );
     }
+    plan_error.expect("plan error line")
+}
+
+fn printed_block<'a>(error: &'a str, prefix: &str) -> &'a str {
+    let start = error.find(prefix).expect(error);
+    let end = start + error[start..].find('}').expect(error) + 1;
+    &error[start..end]
 }
 
 #[test]
 fn moved_to_deferred_child_rejects_unusable_source_rows_before_creating_objects() {
-    for (kind, expected) in UNUSABLE_MOVE_SOURCES {
-        assert_unusable_move_source_fails(&move_with_unusable_source(kind, false), expected);
+    for (kind, _) in UNUSABLE_MOVE_SOURCES {
+        for destination in [Destination::DeferredChild, Destination::DeferredModuleChild] {
+            assert_unusable_move_source_fails(
+                &move_with_unusable_source(kind, destination),
+                kind,
+                destination,
+            );
+        }
     }
 }
 
 #[test]
 fn moved_to_known_loop_child_rejects_unusable_sources_and_resumes_in_flight() {
-    for (kind, expected) in UNUSABLE_MOVE_SOURCES {
-        let scenario = move_with_unusable_source(kind, true);
-        if kind != "create_in_flight" {
-            assert_unusable_move_source_fails(&scenario, expected);
-            continue;
+    for destination in [Destination::KnownChild, Destination::Named] {
+        for (kind, _) in UNUSABLE_MOVE_SOURCES {
+            let scenario = move_with_unusable_source(kind, destination);
+            if kind != "create_in_flight" {
+                assert_unusable_move_source_fails(&scenario, kind, destination);
+                continue;
+            }
+            assert_success(
+                "plan known destination move with in-flight source",
+                &scenario.carina(&["plan", "."]),
+            );
+            assert_success(
+                "resume in-flight source at known destination",
+                &scenario.carina(&["apply", ".", "--auto-approve"]),
+            );
+            let state = scenario.state();
+            assert!(find_row(&state, "old").is_none(), "{state:#}");
+            let resumed = row(&state, destination.target());
+            assert_eq!(resumed["current"]["kind"], "applied", "{state:#}");
+            assert_eq!(identifier(resumed), "issued-id", "{state:#}");
+            assert!(scenario.objects().contains_key("issued-id"));
+            let operations = scenario.operations();
+            assert!(
+                operations
+                    .iter()
+                    .all(|line| line != &format!("create test.resource.{}", destination.target())),
+                "the in-flight source must resume: {operations:?}"
+            );
         }
+    }
+}
+
+#[test]
+fn unusable_move_source_printed_import_recovery_preserves_existing_object() {
+    for kind in ["create_outcome_unknown", "missing_identifier"] {
+        for destination in DESTINATIONS {
+            let scenario = move_with_unusable_source(kind, destination);
+            let objects_before = scenario.objects();
+            assert_eq!(objects_before.len(), 1);
+            let (original_identifier, original_object) = objects_before.iter().next().unwrap();
+            let error = assert_unusable_move_source_fails(&scenario, kind, destination);
+            let recovery = ["removed {", "import {"]
+                .map(|prefix| printed_block(&error, prefix).replace('…', original_identifier))
+                .join("\n");
+            fs::remove_file(scenario.project.join("moved.crn")).unwrap();
+            scenario.write("recovery.crn", &recovery);
+            scenario.clear_operations();
+
+            assert_success(
+                "plan printed import recovery",
+                &scenario.carina(&["plan", "."]),
+            );
+            assert_success(
+                "apply printed import recovery",
+                &scenario.carina(&["apply", ".", "--auto-approve"]),
+            );
+            let state = scenario.state();
+            assert!(find_row(&state, "old").is_none(), "{state:#}");
+            assert_eq!(
+                identifier(row(&state, destination.target())),
+                original_identifier.as_str()
+            );
+            let objects = scenario.objects();
+            assert_eq!(&objects[original_identifier], original_object);
+            assert_eq!(
+                objects
+                    .values()
+                    .filter(|object| object["name"] == "a")
+                    .count(),
+                1,
+                "recovery must not duplicate the original object: {objects:#?}"
+            );
+            let operations = scenario.operations();
+            assert!(
+                operations.iter().all(|line| {
+                    line != &format!("create test.resource.{}", destination.target())
+                        && !line.starts_with("delete ")
+                }),
+                "recovery must preserve the original object: {operations:?}"
+            );
+            assert_no_changes(&scenario);
+        }
+    }
+}
+
+#[test]
+fn unknown_move_source_printed_forget_command_works_with_moved_block_present() {
+    for destination in DESTINATIONS {
+        let scenario = move_with_unusable_source("create_outcome_unknown", destination);
+        let mut provider = read_json(&scenario.mock_state);
+        provider["states"] = serde_json::json!({});
+        fs::write(&scenario.mock_state, serde_json::to_vec(&provider).unwrap()).unwrap();
+        assert!(scenario.objects().is_empty());
+        let error =
+            assert_unusable_move_source_fails(&scenario, "create_outcome_unknown", destination);
+        let mut args = error
+            .split_once("carina ")
+            .expect(&error)
+            .1
+            .split_whitespace()
+            .collect::<Vec<_>>();
+        args.push("--auto-approve");
+
+        assert_success("run printed forget command", &scenario.carina(&args));
+        assert!(scenario.project.join("moved.crn").exists());
+        assert!(find_row(&scenario.state(), "old").is_none());
+        assert!(scenario.objects().is_empty());
         assert_success(
-            "plan known child move with in-flight source",
+            "plan after printed forget command",
             &scenario.carina(&["plan", "."]),
         );
-        assert_success(
-            "resume in-flight source at known child",
-            &scenario.carina(&["apply", ".", "--auto-approve"]),
-        );
-        let state = scenario.state();
-        assert!(find_row(&state, "old").is_none(), "{state:#}");
-        let resumed = row(&state, "rs[0]");
-        assert_eq!(resumed["current"]["kind"], "applied", "{state:#}");
-        assert_eq!(identifier(resumed), "issued-id", "{state:#}");
-        assert!(scenario.objects().contains_key("issued-id"));
-        let operations = scenario.operations();
-        assert!(
-            operations
-                .iter()
-                .all(|line| line != "create test.resource.rs[0]"),
-            "the in-flight source must resume: {operations:?}"
-        );
     }
+}
+
+#[test]
+fn in_flight_move_source_printed_removed_block_recovers() {
+    let destination = Destination::DeferredChild;
+    let scenario = move_with_unusable_source("create_in_flight", destination);
+    let error = assert_unusable_move_source_fails(&scenario, "create_in_flight", destination);
+    fs::remove_file(scenario.project.join("moved.crn")).unwrap();
+    scenario.write("recovery.crn", printed_block(&error, "removed {"));
+
+    assert_success(
+        "plan printed in-flight forget recovery",
+        &scenario.carina(&["plan", "."]),
+    );
+    assert_success(
+        "apply printed in-flight forget recovery",
+        &scenario.carina(&["apply", ".", "--auto-approve"]),
+    );
+    let state = scenario.state();
+    assert!(find_row(&state, "old").is_none(), "{state:#}");
+    assert_no_changes(&scenario);
+}
+
+#[test]
+fn in_flight_move_source_can_resume_before_moving_to_deferred_child() {
+    let destination = Destination::DeferredChild;
+    let scenario = move_with_unusable_source("create_in_flight", destination);
+    assert_unusable_move_source_fails(&scenario, "create_in_flight", destination);
+    let moved = fs::read_to_string(scenario.project.join("moved.crn")).unwrap();
+    fs::remove_file(scenario.project.join("moved.crn")).unwrap();
+    scenario.write("main.crn", "let old = mock.test.resource { name = 'a' }\n");
+    fs::remove_file(scenario.project.join("producer.crn")).unwrap();
+    assert_success(
+        "resume with configuration from before the move",
+        &scenario.carina(&["apply", ".", "--auto-approve"]),
+    );
+    scenario.deferred_loop(LoopShape::Positional);
+    scenario.write("moved.crn", &moved);
+    assert_success(
+        "plan deferred child move after resuming",
+        &scenario.carina(&["plan", "."]),
+    );
+    assert_success(
+        "apply deferred child move after resuming",
+        &scenario.carina(&["apply", ".", "--auto-approve"]),
+    );
+    let state = scenario.state();
+    assert!(find_row(&state, "old").is_none(), "{state:#}");
+    assert_eq!(identifier(row(&state, "rs[0]")), "issued-id");
+    assert_no_changes(&scenario);
 }

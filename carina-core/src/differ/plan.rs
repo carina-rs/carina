@@ -1313,10 +1313,7 @@ enum PlanningRow<'a, 'r> {
     },
     /// No declaration exists yet at plan; today only the source row of a move
     /// into a deferred loop child can reach this case.
-    NoDeclarationYet {
-        id: &'a ResourceId,
-        current: &'a PlanInputCurrent,
-    },
+    NoDeclarationYet { current: &'a PlanInputCurrent },
 }
 
 fn classify_plan_rows<'a, 'r>(
@@ -1370,7 +1367,7 @@ fn classify_plan_rows<'a, 'r>(
     rows.extend(
         ordered_current
             .into_iter()
-            .map(|(id, current)| PlanningRow::NoDeclarationYet { id, current }),
+            .map(|(_id, current)| PlanningRow::NoDeclarationYet { current }),
     );
     rows
 }
@@ -1383,7 +1380,6 @@ enum JudgedCurrent<'a> {
 
 fn judge_current<'a>(
     plan: &mut Plan,
-    id: &ResourceId,
     current: &'a Current,
     outcome_unknown_import_replacements: &HashSet<OutcomeUnknownImportReplacement>,
 ) -> Option<JudgedCurrent<'a>> {
@@ -1395,11 +1391,8 @@ fn judge_current<'a>(
             add_outcome_unknown_error(plan, unknown, outcome_unknown_import_replacements);
             None
         }
-        Current::MissingIdentifier(_) => {
-            plan.add_error(PlanError::new(
-                id.clone(),
-                PlanErrorKind::MissingProviderIdentifier,
-            ));
+        Current::MissingIdentifier(unidentified) => {
+            plan.add_error(PlanError::missing_provider_identifier(unidentified));
             None
         }
     }
@@ -1453,7 +1446,6 @@ fn create_plan_parts(
                 let prev_explicit_for_resource = prev_explicit.get(&resource.id);
                 let Some(judged) = judge_current(
                     &mut plan,
-                    &resource.id,
                     current.current(),
                     outcome_unknown_import_replacements,
                 ) else {
@@ -1603,7 +1595,6 @@ fn create_plan_parts(
             PlanningRow::Orphan { id, orphan } => {
                 let (state, identifier) = match judge_current(
                     &mut plan,
-                    id,
                     orphan.current(),
                     outcome_unknown_import_replacements,
                 ) {
@@ -1611,11 +1602,8 @@ fn create_plan_parts(
                     Some(JudgedCurrent::Present(present)) => {
                         (present.state(), present.identifier().clone())
                     }
-                    Some(JudgedCurrent::CreateInFlight(_)) => {
-                        plan.add_error(PlanError::new(
-                            id.clone(),
-                            PlanErrorKind::CreateInFlightOrphan,
-                        ));
+                    Some(JudgedCurrent::CreateInFlight(pending)) => {
+                        plan.add_error(PlanError::create_in_flight_orphan(pending));
                         continue;
                     }
                 };
@@ -1653,17 +1641,13 @@ fn create_plan_parts(
                     previous_attributes: state.attributes.clone(),
                 });
             }
-            PlanningRow::NoDeclarationYet { id, current } => {
-                if let Some(JudgedCurrent::CreateInFlight(_pending)) = judge_current(
+            PlanningRow::NoDeclarationYet { current } => {
+                if let Some(JudgedCurrent::CreateInFlight(pending)) = judge_current(
                     &mut plan,
-                    id,
                     current.current(),
                     outcome_unknown_import_replacements,
                 ) {
-                    plan.add_error(PlanError::new(
-                        id.clone(),
-                        PlanErrorKind::CreateInFlightOrphan,
-                    ));
+                    plan.add_error(PlanError::create_in_flight_orphan(pending));
                 }
             }
         }
@@ -2455,7 +2439,6 @@ fn promote_resource_to_pending_replace(
     } else {
         match judge_current(
             plan,
-            &resource.id,
             current_states.get(&resource.id)?.current(),
             outcome_unknown_import_replacements,
         )? {
@@ -2542,12 +2525,9 @@ fn ensure_consumer_update(
     let Some(current) = current_states.get(&resource.id) else {
         return false;
     };
-    let Some(JudgedCurrent::Present(present)) = judge_current(
-        plan,
-        &resource.id,
-        current.current(),
-        outcome_unknown_import_replacements,
-    ) else {
+    let Some(JudgedCurrent::Present(present)) =
+        judge_current(plan, current.current(), outcome_unknown_import_replacements)
+    else {
         return false;
     };
     let (from, identifier) = (present.state().clone(), present.identifier().clone());

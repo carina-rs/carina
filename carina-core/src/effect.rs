@@ -1188,6 +1188,7 @@ pub struct ResolvedMove {
     origin: ResolvedResourceId,
     /// Projected source and destination on the origin's provider instance.
     edge: MoveEdge,
+    cause: move_edge::MoveCause,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -1253,6 +1254,7 @@ impl ResolvedMove {
         Ok(Self {
             origin: edge.from().clone(),
             edge,
+            cause: move_edge::MoveCause::MovedBlock,
         })
     }
 
@@ -1268,6 +1270,7 @@ impl ResolvedMove {
                 identity,
                 None,
             ),
+            cause: move_edge::MoveCause::Other,
         }
     }
 
@@ -1283,6 +1286,7 @@ impl ResolvedMove {
         Self {
             origin: projection.from().clone(),
             edge,
+            cause: move_edge::MoveCause::Other,
         }
     }
 
@@ -1311,7 +1315,7 @@ impl ResolvedMove {
     }
 
     pub fn authority(&self) -> MoveAuthority<'_> {
-        self.edge.authority()
+        MoveAuthority::from_resolved(self)
     }
 
     /// Consume the move as the persisted origin-to-final-destination edge.
