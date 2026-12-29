@@ -783,6 +783,7 @@ fn assert_deposed_only_refresh_output(fixture: &str) {
                 "State refreshed: 0 resources updated, 0 resources unchanged, ",
                 "0 deposed generations reconciled (0 removed, 0 updated, 1 unchanged).\n",
                 "  ✓ State saved (serial: {})\n",
+                "  ✓ Lock released\n",
             ),
             s.state()["serial"],
         ),

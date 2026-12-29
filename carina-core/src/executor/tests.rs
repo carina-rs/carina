@@ -864,6 +864,7 @@ enum ResumeFixture {
     IdentifierReportedFound,
     IdentifierReportedNotFound,
     IdentifierReportedReadFailed,
+    Preserved,
     NoResource,
     ResentInFlight,
     ResentInFlightWithInvalidSent,
@@ -1248,6 +1249,12 @@ impl Provider for MockProvider {
                         )),
                         ProviderError::api_error("resumed create fixture failed"),
                     ))
+                }
+                ResumeFixture::Preserved => {
+                    let (resume, _create_request) = request.into_parts();
+                    Err(resume.preserve(ProviderError::api_error(
+                        "resume window has passed; later applies will not resume it",
+                    )))
                 }
                 ResumeFixture::NoResource => {
                     let (resume, _create_request) = request.into_parts();
@@ -4086,8 +4093,63 @@ async fn resume_identified_read_failed_reports_reason() {
 }
 
 #[tokio::test]
+async fn preserved_resume_failure_does_not_promise_that_the_next_apply_resumes() {
+    let provider = MockProvider::new();
+    let mut source = make_resource("source", &[]);
+    source.id.provider = "test".to_string();
+    let source_id = source.id.clone();
+    let pending = persisted_create_for_executor(&source_id);
+    let mut plan = Plan::new();
+    plan.add_resume_create(resolved(source), pending.started_at().clone());
+    let mut current = pending.clone();
+
+    for _ in 0..2 {
+        let observer = MockObserver::new();
+        provider.push_resume(ResumeFixture::Preserved);
+
+        let result = execute_lifecycle_fixture_with_observer(
+            &provider,
+            &plan,
+            HashMap::from([(source_id.clone(), Current::CreateInFlight(current))]),
+            &observer,
+        )
+        .await;
+
+        assert_eq!(
+            (
+                result.success_count,
+                result.failure_count(),
+                result.skip_count
+            ),
+            (0, 1, 0)
+        );
+        let events = observer.events();
+        assert_eq!(
+            effect_failure_event(&events, &source_id),
+            format!(
+                "failed:{source_id}:resume window has passed; later applies will not resume it\nunfinished create recorded in state; the next apply tries to resume it. If the error above says it cannot be resumed, follow the steps in that error"
+            )
+        );
+        let Some(Applied::CreateInFlight(preserved)) = result.applied_states.get(&source_id) else {
+            panic!("preserved resume failure did not retain its in-flight create")
+        };
+        assert!(matches!(
+            preserved.persistence(),
+            crate::provider::InFlightPersistence::Persisted
+        ));
+        assert_eq!(
+            serde_json::to_value(preserved).unwrap(),
+            serde_json::to_value(&pending).unwrap()
+        );
+        assert_eq!(preserved.prefixes(), pending.prefixes());
+        current = preserved.clone();
+    }
+}
+
+#[tokio::test]
 async fn in_flight_failure_records_pending() {
     let provider = MockProvider::new();
+    let observer = MockObserver::new();
     let source = make_resource("source", &[]);
     let dependent = make_resource("dependent", &["source"]);
     let source_id = source.id.clone();
@@ -4095,7 +4157,8 @@ async fn in_flight_failure_records_pending() {
     let plan = create_plan_from_fixture_resources(vec![source, dependent]);
     provider.push_classified_create(ClassifiedCreateFixture::InFlight);
 
-    let result = execute_lifecycle_fixture(&provider, &plan, HashMap::new()).await;
+    let result =
+        execute_lifecycle_fixture_with_observer(&provider, &plan, HashMap::new(), &observer).await;
 
     assert_eq!(
         (
@@ -4110,6 +4173,13 @@ async fn in_flight_failure_records_pending() {
         Some(Applied::CreateInFlight(_))
     ));
     assert!(!result.applied_states.contains_key(&dependent_id));
+    let events = observer.events();
+    assert_eq!(
+        effect_failure_event(&events, &source_id),
+        format!(
+            "failed:{source_id}:create fixture remains in flight\nunfinished create recorded in state; the next apply tries to resume it. If the error above says it cannot be resumed, follow the steps in that error"
+        )
+    );
 }
 
 #[tokio::test]

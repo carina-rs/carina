@@ -6,7 +6,7 @@ use carina_state::{PublishedBackend, SaveFailureKind};
 use std::future::Future;
 use std::path::Path;
 
-use super::lock_heartbeat::{StateLock, StateLockMode, StateLockRef};
+use super::lock_heartbeat::{StateLock, StateLockMode};
 
 /// Project identity carried through state flushing and lock release.
 #[derive(Clone, Copy)]
@@ -61,15 +61,12 @@ impl CleanupStageMode {
     }
 }
 
-pub(crate) async fn release_lock_after_execute(
+async fn release_lock_after_execute(
     context: FinalizationContext<'_>,
-    lock: StateLockRef<'_>,
+    lock: &carina_state::HeldLock,
 ) -> Result<(), AppError> {
     let backend = context.backend;
     let shutdown = backend.shutdown();
-    let StateLockMode::Held(lock) = lock.mode() else {
-        return Ok(());
-    };
     let release = async {
         match shutdown.phase() {
             ShutdownPhase::CleanupPriority | ShutdownPhase::Graceful => {
@@ -91,6 +88,8 @@ pub(crate) async fn release_lock_after_execute(
 }
 
 /// Finish a lock-owning command, releasing only when ownership survived.
+/// If the operation and release both fail, warn about the release failure and return
+/// the operation error unchanged, including `AppError::Interrupted`.
 pub(crate) async fn finish_lock_command<T>(
     color_mode: crate::output_style::ColorMode,
     context: FinalizationContext<'_>,
@@ -101,7 +100,12 @@ pub(crate) async fn finish_lock_command<T>(
         LockCommandOutcome::Lost(error) => return Err(error),
     };
 
-    let release_result = release_lock_after_execute(context, lock.as_ref()).await;
+    let release_result = match lock.as_ref().mode() {
+        StateLockMode::Held(held) => release_lock_after_execute(context, held)
+            .await
+            .map_err(|error| (error, held.id())),
+        StateLockMode::Disabled(_) => Ok(()),
+    };
     if lock.is_held()
         && release_result.is_ok()
         && (result.is_ok() || matches!(result, Err(AppError::Interrupted)))
@@ -109,9 +113,17 @@ pub(crate) async fn finish_lock_command<T>(
         println!("  {} Lock released", "✓".green(color_mode));
     }
 
-    let value = result?;
-    release_result?;
-    Ok(value)
+    match (result, release_result) {
+        (Err(error), Err((release_error, lock_id))) => {
+            eprintln!(
+                "{}",
+                lock_release_failure_warning(&release_error, lock_id, context.project_dir)
+            );
+            Err(error)
+        }
+        (Err(error), Ok(())) | (Ok(_), Err((error, _))) => Err(error),
+        (Ok(value), Ok(())) => Ok(value),
+    }
 }
 
 /// Handle state finalization after a mutating command has observed execution.
@@ -165,6 +177,29 @@ fn state_flush_timeout_message(budget: CleanupBudget, project_dir: &Path) -> Str
         "Cancellation cleanup: the state save could not be confirmed within {}; continuing to state lock release. Run `{refresh}` to reconcile state with the provider.",
         duration_for_log(budget.state_flush())
     )
+}
+
+fn lock_release_failure_warning(error: &AppError, lock_id: &str, project_dir: &Path) -> String {
+    let warning = format!(
+        "warning: failed to release the state lock: {}",
+        crate::error::format_error_with_source_chain(error)
+    );
+    // Only LockNotFound and LockMismatch prove our lock is absent. LockNotHeld does not:
+    // the GitHub backend can also return it while a lock file with our ID remains.
+    if matches!(
+        error,
+        AppError::Backend(
+            carina_state::BackendError::LockNotFound(_)
+                | carina_state::BackendError::LockMismatch { .. }
+        )
+    ) {
+        warning
+    } else {
+        format!(
+            "{warning}\nThe state lock may still be held. If no other run is using this state, run: `{}`",
+            ProjectCommand::new("force-unlock", project_dir).with_argument(lock_id)
+        )
+    }
 }
 
 async fn await_cleanup_stage<T, E, F>(
@@ -317,6 +352,49 @@ mod tests {
                 "carina state refresh 'infra/team project'"
             )
         );
+    }
+
+    #[test]
+    fn lock_release_warning_omits_advice_only_when_our_lock_is_absent() {
+        use carina_state::BackendError;
+
+        let project_dir = Path::new("infra/team project");
+        for (error, expected, expected_lines) in [
+            (
+                BackendError::LockNotFound("our-lock".into()),
+                "warning: failed to release the state lock: Lock not found: our-lock",
+                1,
+            ),
+            (
+                BackendError::LockMismatch {
+                    expected: "our-lock".into(),
+                    actual: "other-lock".into(),
+                },
+                "warning: failed to release the state lock: Lock ID mismatch: expected our-lock, got other-lock",
+                1,
+            ),
+            (
+                BackendError::LockNotHeld("our-lock".into()),
+                concat!(
+                    "warning: failed to release the state lock: Lock no longer held: our-lock\n",
+                    "The state lock may still be held. If no other run is using this state, run: `carina force-unlock our-lock 'infra/team project'`",
+                ),
+                2,
+            ),
+            (
+                BackendError::Io("release failed".into()),
+                concat!(
+                    "warning: failed to release the state lock: I/O error: release failed\n",
+                    "The state lock may still be held. If no other run is using this state, run: `carina force-unlock our-lock 'infra/team project'`",
+                ),
+                2,
+            ),
+        ] {
+            let warning =
+                lock_release_failure_warning(&AppError::Backend(error), "our-lock", project_dir);
+            assert_eq!(warning, expected);
+            assert_eq!(warning.lines().count(), expected_lines);
+        }
     }
 
     #[test]
@@ -590,12 +668,7 @@ mod tests {
                     backend.operations.lock().unwrap().last(),
                     Some(&"cleanup state PUT")
                 );
-                release_lock_after_execute(
-                    context,
-                    crate::commands::shared::lock_heartbeat::StateLock::Held(lock).as_ref(),
-                )
-                .await
-                .unwrap();
+                release_lock_after_execute(context, &lock).await.unwrap();
                 assert!(!backend.lock_held.load(Ordering::SeqCst));
             });
     }
@@ -624,12 +697,9 @@ mod tests {
             )
             .await;
             assert!(matches!(result, Err(AppError::Interrupted)));
-            release_lock_after_execute(
-                FinalizationContext::new(&published, Path::new(".")),
-                crate::commands::shared::lock_heartbeat::StateLock::Held(lock).as_ref(),
-            )
-            .await
-            .unwrap();
+            release_lock_after_execute(FinalizationContext::new(&published, Path::new(".")), &lock)
+                .await
+                .unwrap();
         })
         .await
         .expect("five slow-but-bounded cleanup operations must fit inside the 2s deadline");
@@ -675,12 +745,9 @@ mod tests {
             )
             .await;
             assert!(matches!(result, Err(AppError::Interrupted)));
-            release_lock_after_execute(
-                FinalizationContext::new(&published, Path::new(".")),
-                crate::commands::shared::lock_heartbeat::StateLock::Held(lock).as_ref(),
-            )
-            .await
-            .unwrap();
+            release_lock_after_execute(FinalizationContext::new(&published, Path::new(".")), &lock)
+                .await
+                .unwrap();
         })
         .await
         .expect("state flush must yield the reserved lock-release slice");
@@ -776,12 +843,9 @@ mod tests {
             )
             .await;
             assert!(matches!(result, Err(AppError::Interrupted)));
-            release_lock_after_execute(
-                FinalizationContext::new(&published, Path::new(".")),
-                crate::commands::shared::lock_heartbeat::StateLock::Held(lock).as_ref(),
-            )
-            .await
-            .unwrap();
+            release_lock_after_execute(FinalizationContext::new(&published, Path::new(".")), &lock)
+                .await
+                .unwrap();
             assert_eq!(start.elapsed(), elapsed);
             assert!(start.elapsed() < published.cleanup_budget().total());
             assert_eq!(backend.state_written.load(Ordering::SeqCst), saved);

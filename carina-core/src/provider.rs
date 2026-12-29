@@ -4417,6 +4417,11 @@ impl<W> InFlightCreate<W> {
         })
     }
 
+    pub(crate) fn post_error_note(&self) -> DiagnosticText {
+        // Core cannot tell whether the provider can still resume, so this note makes no promise.
+        "unfinished create recorded in state; the next apply tries to resume it. If the error above says it cannot be resumed, follow the steps in that error".into()
+    }
+
     pub fn id(&self) -> &ResourceId {
         &self.id
     }
