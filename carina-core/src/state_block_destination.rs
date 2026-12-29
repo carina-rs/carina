@@ -199,7 +199,8 @@ impl SuggestedMoveDestination {
     }
 }
 
-/// A move whose destination was derived from live declarations or a recorded pair.
+/// A move whose destination uses the declaration's configured instance when claimed,
+/// or the address in the plan otherwise. This does not prove state-block admission.
 ///
 /// ```compile_fail,E0616
 /// use carina_core::state_block_destination::SuggestedMove;
@@ -230,17 +231,31 @@ impl SuggestedMove {
         &self.to
     }
 
-    pub fn from_saved_pair(from: ResolvedResourceId, created: ResolvedResourceId) -> Option<Self> {
-        if split_instance_prefix(from.identity_str())
-            .and_then(|(prefix, _)| parse_synthetic_instance_prefix(prefix))
-            .is_some()
-        {
-            return None;
-        }
-        Some(Self {
-            from,
-            to: SuggestedMoveDestination(state_block_address(&created)),
-        })
+    pub fn from_saved_pairs(
+        pairs: &[(ResolvedResourceId, ResolvedResourceId)],
+    ) -> Vec<Option<Self>> {
+        let synthetic_sources = pairs
+            .iter()
+            .filter_map(|(from, _)| {
+                let (prefix, _) = split_instance_prefix(from.identity_str())?;
+                parse_synthetic_instance_prefix(prefix).map(|_| prefix)
+            })
+            .collect::<HashSet<_>>();
+        pairs
+            .iter()
+            .map(|(from, created)| {
+                let needs_configuration = [from, created]
+                    .into_iter()
+                    .filter_map(|id| {
+                        split_instance_prefix(id.identity_str()).map(|(prefix, _)| prefix)
+                    })
+                    .any(|prefix| synthetic_sources.contains(prefix));
+                (!needs_configuration).then(|| Self {
+                    from: from.clone(),
+                    to: SuggestedMoveDestination(state_block_address(created)),
+                })
+            })
+            .collect()
     }
 }
 
@@ -249,6 +264,7 @@ pub struct InstanceCompanionMoves {
     recorded_instance: String,
     current_instance: String,
     moves: Vec<SuggestedMove>,
+    omitted_replaced: Vec<ResolvedResourceId>,
 }
 
 impl InstanceCompanionMoves {
@@ -262,6 +278,10 @@ impl InstanceCompanionMoves {
 
     pub fn moves(&self) -> &[SuggestedMove] {
         &self.moves
+    }
+
+    pub fn omitted_replaced(&self) -> &[ResolvedResourceId] {
+        &self.omitted_replaced
     }
 }
 
@@ -295,6 +315,7 @@ pub fn suggest_live_moves<P: ValueKind, D>(
     resources: &[impl AsRef<Resource<ModuleSource, P, AbsoluteBindingAddress, D>>],
     deferred_for: &[DeferredDestinationTemplate<'_>],
     state_rows: impl IntoIterator<Item = ResolvedResourceId>,
+    replaced: &HashSet<ResolvedResourceId>,
 ) -> SuggestedMoves {
     let sources = pairs.iter().map(|(from, _)| from).collect::<HashSet<_>>();
     let source_instances = pairs
@@ -343,7 +364,7 @@ pub fn suggest_live_moves<P: ValueKind, D>(
             }
         })
         .collect();
-    let mut companions: BTreeMap<_, Vec<SuggestedMove>> = BTreeMap::new();
+    let mut companions: BTreeMap<_, InstanceCompanionMoves> = BTreeMap::new();
     for row in state_rows {
         if sources.contains(&row) {
             continue;
@@ -360,31 +381,39 @@ pub fn suggest_live_moves<P: ValueKind, D>(
             .admissible_id()
             .is_some_and(|id| id.provider_instance() == row.provider_instance())
         {
-            let to = address_under_instance(&address, current, rest);
-            companions
-                .entry(prefix.to_owned())
-                .or_default()
-                .push(SuggestedMove {
+            let group =
+                companions
+                    .entry(prefix.to_owned())
+                    .or_insert_with(|| InstanceCompanionMoves {
+                        recorded_instance: prefix.to_owned(),
+                        current_instance: current.to_owned(),
+                        moves: Vec::new(),
+                        omitted_replaced: Vec::new(),
+                    });
+            if replaced.contains(&row) {
+                group.omitted_replaced.push(row);
+            } else {
+                let to = address_under_instance(&address, current, rest);
+                group.moves.push(SuggestedMove {
                     from: row,
                     to: SuggestedMoveDestination(to),
                 });
+            }
         }
     }
     let companions = companions
-        .into_iter()
-        .map(|(recorded_instance, mut moves)| {
-            moves.sort_by_key(|suggestion| {
+        .into_values()
+        .map(|mut group| {
+            let key = |id: &ResolvedResourceId| {
                 (
-                    suggestion.from.display_type(),
-                    suggestion.from.identity_str().to_owned(),
-                    suggestion.from.provider_instance().map(str::to_owned),
+                    id.display_type(),
+                    id.identity_str().to_owned(),
+                    id.provider_instance().map(str::to_owned),
                 )
-            });
-            InstanceCompanionMoves {
-                current_instance: claimed[recorded_instance.as_str()].to_owned(),
-                recorded_instance,
-                moves,
-            }
+            };
+            group.moves.sort_by_key(|movement| key(movement.from()));
+            group.omitted_replaced.sort_by_key(key);
+            group
         })
         .collect();
     SuggestedMoves {
@@ -793,11 +822,7 @@ impl AdmittedStateBlockEffects {
             }
         }
         for edge in moved_pairs.iter() {
-            let address = StateBlockAddress::new(
-                edge.to().provider(),
-                edge.to().resource_type(),
-                edge.to().identity().clone(),
-            );
+            let address = state_block_address(edge.to());
             let (destination, location) = match authored_moves.remove(&address) {
                 Some(target) => target,
                 None => (

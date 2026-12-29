@@ -18,16 +18,28 @@ use carina_core::state_block_destination::{
     DeferredDestinationTemplate, InstanceCompanionMoves, SuggestedMove, suggest_live_moves,
 };
 
-pub enum HintAddressSource<'a, R = ResolvedResource> {
+pub enum HintAddressSource<'a, R = ResolvedResource, S = ModuleSource> {
     LiveConfiguration {
         plan: &'a Plan<ModuleSource>,
         resources: &'a [R],
         residual_deferred_for: &'a [DeferredForExpression],
         state_file: Option<&'a carina_state::StateFile>,
-    },
-    SavedPlan {
         source_dir: &'a Path,
     },
+    SavedPlan {
+        plan: &'a Plan<S>,
+        source_dir: &'a Path,
+    },
+}
+
+impl<R, S> HintAddressSource<'_, R, S> {
+    fn source_dir(&self) -> &Path {
+        match self {
+            Self::LiveConfiguration { source_dir, .. } | Self::SavedPlan { source_dir, .. } => {
+                source_dir
+            }
+        }
+    }
 }
 
 /// One plan-time suggestion. Rendering belongs to this typed value rather
@@ -38,7 +50,7 @@ pub enum MovedBlockHint {
     Suggest(MatchedPair),
     /// A connected group for which Carina cannot choose pairs safely.
     Ambiguous(AmbiguousGroup),
-    Companions(InstanceCompanionMoves),
+    Companions(InstanceCompanionMoves, String),
     Replan {
         from: ResolvedResourceId,
         created: ResolvedResourceId,
@@ -65,7 +77,7 @@ impl MatchedPair {
     }
 
     /// The created address in the plan, which may differ from the block's destination.
-    pub fn to(&self) -> &ResolvedResourceId {
+    pub fn created(&self) -> &ResolvedResourceId {
         &self.created
     }
 }
@@ -170,7 +182,7 @@ impl fmt::Display for MovedBlockHint {
         match self {
             Self::Suggest(pair) => {
                 let from = render_address(pair.from());
-                let created = render_address(pair.to());
+                let created = render_address(pair.created());
                 writeln!(
                     f,
                     "Warning: this plan destroys {from} and creates {created}, whose configured create-only values match. If they are the same resource, add this block to keep it instead of replacing it:"
@@ -196,19 +208,39 @@ impl fmt::Display for MovedBlockHint {
                     "Add a moved block for each pair that is the same resource to keep those resources."
                 )
             }
-            Self::Companions(group) => {
-                writeln!(
-                    f,
-                    "Warning: the module call recorded in state as '{}' now has the address '{}' because its arguments changed. If you add a moved block suggested above for this module call, Carina no longer matches the call's other resources to state automatically. Add these blocks too, or those resources are destroyed and created again:",
-                    group.recorded_instance(),
-                    group.current_instance()
-                )?;
-                for (index, movement) in group.moves().iter().enumerate() {
-                    writeln!(f)?;
-                    if index > 0 {
+            Self::Companions(group, command) => {
+                if !group.moves().is_empty() {
+                    writeln!(
+                        f,
+                        "Warning: the module call recorded in state as '{}' now has the address '{}' because its arguments changed. If you add a moved block suggested above for this module call, Carina no longer matches the call's other resources to state automatically. Add these blocks too, or those resources are destroyed and created again:",
+                        group.recorded_instance(),
+                        group.current_instance()
+                    )?;
+                    for (index, movement) in group.moves().iter().enumerate() {
+                        writeln!(f)?;
+                        if index > 0 {
+                            writeln!(f)?;
+                        }
+                        render_moved_block(f, movement)?;
+                    }
+                }
+                if !group.omitted_replaced().is_empty() {
+                    if !group.moves().is_empty() {
+                        writeln!(f)?;
                         writeln!(f)?;
                     }
-                    render_moved_block(f, movement)?;
+                    writeln!(
+                        f,
+                        "Warning: this plan already replaces other resources of the module call recorded in state as '{}', so no moved block is printed for them:",
+                        group.recorded_instance()
+                    )?;
+                    for id in group.omitted_replaced() {
+                        writeln!(f, "  - {}", render_address(id))?;
+                    }
+                    write!(
+                        f,
+                        "After adding the moved blocks above, run `{command}` again; it may suggest blocks for them."
+                    )?;
                 }
                 Ok(())
             }
@@ -264,16 +296,12 @@ impl fmt::Display for MovedBlockHints {
 /// `DeferredCreate` effects (including loops whose iterables remain unknown at
 /// plan time) are not candidates, and a resource with no configured
 /// create-only values never matches.
-pub fn detect_moved_block_hints<S, P: ValueKind, D>(
+fn match_moved_pairs<S>(
     plan: &Plan<S>,
     prior: &HashMap<ResourceId, Current>,
     schemas: &SchemaRegistry,
     comparison_provider: &ProviderRouter,
-    addresses: HintAddressSource<
-        '_,
-        impl AsRef<Resource<ModuleSource, P, AbsoluteBindingAddress, D>>,
-    >,
-) -> carina_core::provider::HostResult<MovedBlockHints> {
+) -> carina_core::provider::HostResult<MoveMatches> {
     let mut replacement_creates = HashSet::new();
     let mut replacement_deletes = HashSet::new();
     for replacement in plan.replace_display_info() {
@@ -281,21 +309,25 @@ pub fn detect_moved_block_hints<S, P: ValueKind, D>(
         replacement_deletes.insert(replacement.delete_idx);
     }
 
+    let mut replaced_rows = HashSet::new();
     let destroyed = plan
         .effects()
         .iter()
         .enumerate()
         .filter_map(|(index, effect)| match effect {
-            Effect::Delete { id, generation, .. }
-                if matches!(generation, EffectGeneration::Current)
-                    && !replacement_deletes.contains(&index) =>
-            {
-                prior
-                    .get(id.as_inner())
-                    .and_then(current_attributes)
-                    .filter(|attributes| !attributes.is_empty())
-                    .map(|attributes| DestroyCandidate { id, attributes })
+            Effect::Delete { id, .. } if replacement_deletes.contains(&index) => {
+                replaced_rows.insert(id.clone());
+                None
             }
+            Effect::Delete {
+                id,
+                generation: EffectGeneration::Current,
+                ..
+            } => prior
+                .get(id.as_inner())
+                .and_then(current_attributes)
+                .filter(|attributes| !attributes.is_empty())
+                .map(|attributes| DestroyCandidate { id, attributes }),
             Effect::Delete { .. }
             | Effect::Read { .. }
             | Effect::Create(_)
@@ -419,25 +451,51 @@ pub fn detect_moved_block_hints<S, P: ValueKind, D>(
             MatchComponent::Ambiguous(_) => None,
         })
         .collect::<Vec<_>>();
-    let (destinations, companions) = match addresses {
+    Ok(MoveMatches {
+        components: components
+            .into_iter()
+            .map(|(_, component)| component)
+            .collect(),
+        pairs,
+        replaced_rows,
+    })
+}
+
+/// Detect possible explicit state moves using the plan owned by its address source.
+pub fn detect_moved_block_hints<S, P: ValueKind, D>(
+    prior: &HashMap<ResourceId, Current>,
+    schemas: &SchemaRegistry,
+    comparison_provider: &ProviderRouter,
+    addresses: HintAddressSource<
+        '_,
+        impl AsRef<Resource<ModuleSource, P, AbsoluteBindingAddress, D>>,
+        S,
+    >,
+) -> carina_core::provider::HostResult<MovedBlockHints> {
+    let command = ProjectCommand::new("plan", addresses.source_dir()).to_string();
+    let (matches, destinations, companions) = match addresses {
         HintAddressSource::LiveConfiguration {
             plan,
             resources,
             residual_deferred_for,
             state_file,
+            source_dir: _,
         } => {
+            let matches = match_moved_pairs(plan, prior, schemas, comparison_provider)?;
             let deferred_for = live_deferred_for(plan, residual_deferred_for);
             let (moves, companions) = suggest_live_moves(
-                &pairs,
+                &matches.pairs,
                 resources,
                 &deferred_for,
                 state_file
                     .into_iter()
                     .flat_map(|state| state.resources())
                     .map(|row| row.id()),
+                &matches.replaced_rows,
             )
             .into_parts();
             (
+                matches,
                 moves
                     .into_iter()
                     .map(PairDestination::Block)
@@ -445,24 +503,26 @@ pub fn detect_moved_block_hints<S, P: ValueKind, D>(
                 companions,
             )
         }
-        HintAddressSource::SavedPlan { source_dir } => {
-            let command = ProjectCommand::new("plan", source_dir).to_string();
-            let moves = pairs
+        HintAddressSource::SavedPlan {
+            plan,
+            source_dir: _,
+        } => {
+            let matches = match_moved_pairs(plan, prior, schemas, comparison_provider)?;
+            let moves = SuggestedMove::from_saved_pairs(&matches.pairs)
                 .into_iter()
-                .map(
-                    |(from, created)| match SuggestedMove::from_saved_pair(from, created) {
-                        Some(movement) => PairDestination::Block(movement),
-                        None => PairDestination::Replan(command.clone()),
-                    },
-                )
+                .map(|suggestion| match suggestion {
+                    Some(movement) => PairDestination::Block(movement),
+                    None => PairDestination::Replan(command.clone()),
+                })
                 .collect();
-            (moves, Vec::new())
+            (matches, moves, Vec::new())
         }
     };
     let mut destinations = destinations.into_iter();
-    let mut hints = components
+    let mut hints = matches
+        .components
         .into_iter()
-        .map(|(_, component)| match component {
+        .map(|component| match component {
             MatchComponent::Pair { from, created } => {
                 match destinations
                     .next()
@@ -481,8 +541,18 @@ pub fn detect_moved_block_hints<S, P: ValueKind, D>(
             MatchComponent::Ambiguous(group) => MovedBlockHint::Ambiguous(group),
         })
         .collect::<Vec<_>>();
-    hints.extend(companions.into_iter().map(MovedBlockHint::Companions));
+    hints.extend(
+        companions
+            .into_iter()
+            .map(|group| MovedBlockHint::Companions(group, command.clone())),
+    );
     Ok(MovedBlockHints(hints))
+}
+
+struct MoveMatches {
+    components: Vec<MatchComponent>,
+    pairs: Vec<(ResolvedResourceId, ResolvedResourceId)>,
+    replaced_rows: HashSet<ResolvedResourceId>,
 }
 
 enum MatchComponent {
@@ -680,11 +750,11 @@ mod tests {
             }),
         );
         detect_moved_block_hints_with_provider(
-            plan,
             prior,
             schemas,
             &comparison_provider,
-            super::HintAddressSource::<ResolvedResource>::SavedPlan {
+            super::HintAddressSource::<ResolvedResource, _>::SavedPlan {
+                plan,
                 source_dir: Path::new("."),
             },
         )
@@ -775,6 +845,40 @@ mod tests {
     }
 
     #[test]
+    fn address_sources_preserve_project_paths_in_replan_commands() {
+        let plan = Plan::new();
+        for (directory, expected) in [
+            (".", "carina plan"),
+            ("infra/foo", "carina plan infra/foo"),
+            (
+                "./infra/team's project",
+                "carina plan './infra/team'\\''s project'",
+            ),
+            ("-project", "carina plan ./-project"),
+        ] {
+            let source_dir = Path::new(directory);
+            for source in [
+                super::HintAddressSource::<ResolvedResource>::LiveConfiguration {
+                    plan: &plan,
+                    resources: &[],
+                    residual_deferred_for: &[],
+                    state_file: None,
+                    source_dir,
+                },
+                super::HintAddressSource::<ResolvedResource>::SavedPlan {
+                    plan: &plan,
+                    source_dir,
+                },
+            ] {
+                assert_eq!(
+                    carina_core::hint::ProjectCommand::new("plan", source.source_dir()).to_string(),
+                    expected,
+                );
+            }
+        }
+    }
+
+    #[test]
     fn live_templates_include_residual_creates_and_replacements() {
         use carina_core::effect::{
             DeferredCreatePayload, DeferredReplaceDelete, DeferredReplacePayload, NonEmptyDeletes,
@@ -862,7 +966,7 @@ mod tests {
             panic!("expected one suggestion, got {hints:?}");
         };
         assert_eq!(pair.from().identity_str(), "old_vpc");
-        assert_eq!(pair.to().identity_str(), "vpcs[0]");
+        assert_eq!(pair.created().identity_str(), "vpcs[0]");
     }
 
     #[test]
@@ -1062,7 +1166,7 @@ mod tests {
             panic!("expected one suggestion, got {hints:?}");
         };
         assert_eq!(pair.from().identity_str(), "old_vpc");
-        assert_eq!(pair.to().identity_str(), "vpcs[0]");
+        assert_eq!(pair.created().identity_str(), "vpcs[0]");
     }
 
     #[test]
@@ -1278,10 +1382,12 @@ mod tests {
 
         for (from_name, to_name) in cases {
             let hint = MovedBlockHint::Suggest(super::MatchedPair::new(
-                carina_core::state_block_destination::SuggestedMove::from_saved_pair(
+                carina_core::state_block_destination::SuggestedMove::from_saved_pairs(&[(
                     id(from_name, None),
                     id(to_name, None),
-                )
+                )])
+                .pop()
+                .unwrap()
                 .expect("test source is not a synthetic module address"),
                 id(to_name, None),
             ));

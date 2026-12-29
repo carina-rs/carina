@@ -278,18 +278,14 @@ fn warning(output: &Output) -> String {
     String::from_utf8(output.stderr.clone()).expect("UTF-8 warnings")
 }
 
-fn paste_printed_blocks(scenario: &Scenario, text: &str) -> usize {
-    let mut pasted = String::new();
+fn printed_blocks(text: &str) -> Vec<String> {
+    let mut blocks = Vec::new();
     let mut lines = text.split_inclusive('\n');
-    let mut count = 0;
     while let Some(line) = lines.next() {
         if line != "  moved {\n" {
             continue;
         }
-        if count > 0 {
-            pasted.push('\n');
-        }
-        pasted.push_str(line.strip_prefix("  ").unwrap());
+        let mut pasted = line.strip_prefix("  ").unwrap().to_owned();
         loop {
             let line = lines.next().expect("complete printed moved block");
             pasted.push_str(line.strip_prefix("  ").expect("indented moved block"));
@@ -297,11 +293,16 @@ fn paste_printed_blocks(scenario: &Scenario, text: &str) -> usize {
                 break;
             }
         }
-        count += 1;
+        blocks.push(pasted);
     }
-    assert!(count > 0, "no printed blocks:\n{text}");
-    scenario.write("moved.crn", &pasted);
-    count
+    blocks
+}
+
+fn paste_printed_blocks(scenario: &Scenario, text: &str) -> usize {
+    let blocks = printed_blocks(text);
+    assert!(!blocks.is_empty(), "no printed blocks:\n{text}");
+    scenario.write("moved.crn", &blocks.join("\n"));
+    blocks.len()
 }
 
 fn pair_warning(from: &str, created: &str) -> String {
@@ -418,7 +419,7 @@ fn possible_move_warnings_are_pasteable_shard_3() {
 fn saved_plan_warns_without_guessing_an_anonymous_module_destination() {
     let mut cases = cases()
         .into_iter()
-        .filter(|case| [3, 5].contains(&case.number))
+        .filter(|case| [3, 5, 20, 22].contains(&case.number))
         .collect::<Vec<_>>();
     cases.push(Case {
         number: 0,
@@ -440,16 +441,22 @@ fn saved_plan_warns_without_guessing_an_anonymous_module_destination() {
             &scenario.carina(&["plan", ".", "--out", "p.json"]),
         );
         let printed = warning(&scenario.carina(&["apply", "p.json"]));
-        let expected = if case.number == 5 {
+        let expected = if [5, 22].contains(&case.number) {
             assert!(!printed.contains("moved {"), "{printed}");
             let plan = read_json(&scenario.project.join("p.json"));
             let source_dir = std::path::Path::new(plan["source_path"].as_str().unwrap());
             let command = carina_core::hint::ProjectCommand::new("plan", source_dir);
-            format!(
-                "Warning: this plan destroys mock.test.resource '{OLD}.first' and creates mock.test.resource '{OLD}.second', whose configured create-only values match. If they are the same resource, run `{command}` and add the moved blocks it prints to keep it instead of replacing it. A saved plan does not record the current address of a module called without `let`.\n"
-            )
+            let mut pairs = vec![(format!("{OLD}.first"), format!("{OLD}.second"))];
+            if case.number == 22 {
+                pairs.push(("outside".into(), format!("{OLD}.inside")));
+            }
+            pairs.into_iter().map(|(from, created)| format!(
+                "Warning: this plan destroys mock.test.resource '{from}' and creates mock.test.resource '{created}', whose configured create-only values match. If they are the same resource, run `{command}` and add the moved blocks it prints to keep it instead of replacing it. A saved plan does not record the current address of a module called without `let`.\n"
+            )).collect::<Vec<_>>().join("\n")
         } else if case.number == 3 {
             pair_warning("i.first", "i.second")
+        } else if case.number == 20 {
+            expected_warning(20).unwrap()
         } else {
             pair_warning("first", "second")
         };
@@ -458,6 +465,108 @@ fn saved_plan_warns_without_guessing_an_anonymous_module_destination() {
             fs::read(scenario.project.join("carina.state.json")).unwrap(),
             state
         );
+    }
+}
+
+#[test]
+fn wrongly_rematched_calls_converge_without_moving_replaced_companions() {
+    let two = |dev: &str, prod: &str| {
+        call("dev", dev, "") + &format!("m {{ n = 'prod' c = '{prod}' }}\n")
+    };
+    let stay = resource("stay", "\"${n}-stay\"");
+    for (form, body, extra, counts) in [
+        (
+            "A",
+            resource("second", "n") + &stay,
+            String::new(),
+            [0, 4, 0, 4],
+        ),
+        (
+            "B",
+            stay.clone(),
+            resource("second", "'prod'").replace("comment = c", "comment = 'v2'"),
+            [0, 2, 1, 3],
+        ),
+    ] {
+        let case = Case {
+            number: if form == "A" { 24 } else { 25 },
+            before: Config::new(two("v1", "v2"), resource("first", "n") + &stay),
+            after: Config::new(two("v2", "v3") + &extra, body),
+            counts: Some(counts),
+        };
+        let scenario = prepare(&case);
+        let mut pasted = Vec::new();
+        let mut finished = false;
+        for round in 0..5 {
+            let output = scenario.carina(&["plan", "."]);
+            let text = assert_success(&format!("form {form}, round {round}"), &output);
+            let printed = warning(&output);
+            let blocks = printed_blocks(&printed);
+            if round == 0 {
+                assert!(text.contains("must be replaced"), "form {form}:\n{text}");
+                assert!(
+                    !blocks.iter().any(|block| block
+                        .lines()
+                        .any(|line| line.starts_with("  from = ") && line.ends_with(".stay'"))),
+                    "form {form}:\n{printed}"
+                );
+                if form == "B" {
+                    let old = "m_de5cf619d9db89f8";
+                    let command =
+                        carina_core::hint::ProjectCommand::new("plan", std::path::Path::new("."));
+                    let expected = pair_warning(&format!("{old}.first"), "second")
+                        + &format!(
+                            "\nWarning: this plan already replaces other resources of the module call recorded in state as '{old}', so no moved block is printed for them:\n  - mock.test.resource '{old}.stay'\nAfter adding the moved blocks above, run `{command}` again; it may suggest blocks for them.\n"
+                        );
+                    assert_eq!(printed, expected, "form B: first warning");
+                    let explicit_dir = scenario.project.join(".");
+                    let argument = explicit_dir.to_str().unwrap();
+                    let explicit_command =
+                        carina_core::hint::ProjectCommand::new("plan", &explicit_dir);
+                    let explicit_warning = warning(&scenario.carina(&["plan", argument]));
+                    assert_eq!(
+                        explicit_warning,
+                        printed.replace(&format!("`{command}`"), &format!("`{explicit_command}`"))
+                    );
+                    assert_eq!(
+                        warning(&scenario.carina(&["apply", argument])),
+                        explicit_warning
+                    );
+                }
+            }
+            if blocks.is_empty() {
+                let [add, change, destroy, moves] = counts;
+                let expected = format!(
+                    "Plan: {add} to add, {change} to change, {destroy} to destroy, {moves} to move."
+                );
+                assert_eq!(
+                    text.lines().find(|line| line.starts_with("Plan:")),
+                    Some(expected.as_str()),
+                    "form {form}:\n{text}"
+                );
+                finished = true;
+                break;
+            }
+            assert!(
+                blocks.iter().all(|block| !pasted.contains(block)),
+                "form {form}: repeated block in round {round}"
+            );
+            pasted.extend(blocks);
+            scenario.write("moved.crn", &pasted.join("\n"));
+        }
+        assert!(
+            finished,
+            "form {form}: suggestions did not end within five rounds"
+        );
+        assert_success(
+            &format!("form {form}: apply accumulated blocks"),
+            &scenario.carina(&["apply", ".", "--auto-approve"]),
+        );
+        let next = assert_success(
+            &format!("form {form}: plan after moves"),
+            &scenario.carina(&["plan", "."]),
+        );
+        assert!(next.contains("No changes."), "form {form}:\n{next}");
     }
 }
 

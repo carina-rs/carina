@@ -5964,12 +5964,12 @@ pub(crate) async fn run_plan_using(
     // displayable work such as reads, waits, exports, or deferred loops.
     let has_changes = ctx.plan.mutation_count() > 0;
     let moved_hints = crate::moved_hint::detect_moved_block_hints(
-        ctx.plan.as_plan(),
         &ctx.managed_current,
         ctx_wiring.schemas(),
         &ctx.provider,
-        crate::moved_hint::HintAddressSource::LiveConfiguration {
+        crate::moved_hint::HintAddressSource::<_>::LiveConfiguration {
             plan: ctx.plan.as_plan(),
+            source_dir: path,
             resources: &ctx.sorted_resources,
             residual_deferred_for: &ctx.residual_deferred_for,
             state_file: state_file.as_ref(),

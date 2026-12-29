@@ -542,10 +542,14 @@ current one, the error names the address to use.
 A `moved` block whose `from` is inside such a module turns that lookup off for
 the whole call. If an argument was edited as well, the call's other resources
 need a `moved` block each, or they are destroyed and created again. The
-possible-move warning prints all of them with the current address, so add every
-block it prints. `carina apply` of a saved plan cannot print these blocks,
-because the plan file does not record the current address; it asks you to run
-`carina plan` instead.
+possible-move warning prints these blocks with the current address, so add every
+block it prints. It prints none for a resource that the plan already replaces,
+and lists that resource instead. Add the printed blocks, then run `carina plan`
+again, because it may suggest a block for the listed resources.
+
+`carina apply` of a saved plan cannot print blocks for such a call, because the
+plan file does not record the current address. It asks you to run `carina plan`
+instead.
 
 ### Migrating index-addressed list loops
 

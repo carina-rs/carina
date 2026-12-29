@@ -837,12 +837,12 @@ where
             } = artifacts;
 
             let moved_hints = detect_moved_block_hints(
-                &plan,
                 &managed_current,
                 &schemas,
                 &provider_router,
-                HintAddressSource::LiveConfiguration {
+                HintAddressSource::<_>::LiveConfiguration {
                     plan: &plan,
+                    source_dir: fixture_path,
                     resources: &validated_expansion.resources().parsed().resources,
                     residual_deferred_for: &residual_deferred_for,
                     state_file: state_file.as_ref(),
@@ -926,12 +926,12 @@ where
             };
             let plan = checked.plan().clone().into_unadmitted();
             let moved_hints = detect_moved_block_hints(
-                &plan,
                 &managed_current,
                 &schemas,
                 &provider_router,
-                HintAddressSource::LiveConfiguration {
+                HintAddressSource::<_>::LiveConfiguration {
                     plan: &plan,
+                    source_dir: fixture_path,
                     resources: &resolved_resources,
                     residual_deferred_for: &residual_deferred_for,
                     state_file: state_file.as_ref(),

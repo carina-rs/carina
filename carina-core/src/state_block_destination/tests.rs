@@ -1065,7 +1065,8 @@ fn suggested_moves_share_destination_classification_and_preserve_pair_order() {
             .iter()
             .map(DeferredDestinationTemplate::from)
             .collect::<Vec<_>>();
-        let suggestions = suggest_live_moves(&pairs, &resources, &template_views, rows);
+        let suggestions =
+            suggest_live_moves(&pairs, &resources, &template_views, rows, &HashSet::new());
         assert_eq!(
             suggestions
                 .pairs()
@@ -1093,22 +1094,29 @@ fn suggested_moves_share_destination_classification_and_preserve_pair_order() {
             suggestions.companions().len(),
             if claimed { instances.len() } else { 0 }
         );
-        let sorted = suggest_live_moves(&pairs, &resources, &template_views, {
-            let mut rows = pairs
-                .iter()
-                .map(|(from, _)| from.clone())
-                .collect::<Vec<_>>();
-            for (from, _) in &expected_companions {
-                rows.push(suggestion_id(from, "second"));
-            }
-            rows
-        });
+        let sorted = suggest_live_moves(
+            &pairs,
+            &resources,
+            &template_views,
+            {
+                let mut rows = pairs
+                    .iter()
+                    .map(|(from, _)| from.clone())
+                    .collect::<Vec<_>>();
+                for (from, _) in &expected_companions {
+                    rows.push(suggestion_id(from, "second"));
+                }
+                rows
+            },
+            &HashSet::new(),
+        );
         assert_eq!(suggestions, sorted, "{label}: deterministic row ordering");
         let only_pairs = suggest_live_moves(
             &pairs,
             &resources,
             &template_views,
             pairs.iter().map(|(from, _)| from.clone()),
+            &HashSet::new(),
         );
         assert!(only_pairs.companions().is_empty(), "{label}");
         assert_eq!(only_pairs.pairs(), suggestions.pairs());
@@ -1138,6 +1146,46 @@ fn suggested_moves_share_destination_classification_and_preserve_pair_order() {
 }
 
 #[test]
+fn replaced_declared_rows_are_reported_without_companion_moves() {
+    let row = |local| suggestion_id(&format!("{PREVIOUS_MODULE}.{local}"), "second");
+    for keep in [false, true] {
+        let resources = ["second", "stay", "stay2", "keep"]
+            .map(|local| rematched_resource(CURRENT_MODULE, PREVIOUS_MODULE, local, false));
+        let pairs = [(row("first"), row("second"))];
+        let wrong_route = suggestion_id(&format!("{PREVIOUS_MODULE}.stay"), "wrong");
+        let replaced = HashSet::from([
+            row("stay2"),
+            row("stay"),
+            row("removed"),
+            wrong_route.clone(),
+        ]);
+        let mut rows = vec![row("stay2"), row("removed"), row("first"), row("stay")];
+        rows.push(wrong_route);
+        if keep {
+            rows.push(row("keep"));
+        }
+        let suggestions = suggest_live_moves(&pairs, &resources, &[], rows.clone(), &replaced);
+        let [group] = suggestions.companions() else {
+            panic!("expected one instance group")
+        };
+        assert_eq!(group.omitted_replaced(), &[row("stay"), row("stay2")]);
+        assert_eq!(
+            group
+                .moves()
+                .iter()
+                .map(|movement| movement.from().clone())
+                .collect::<Vec<_>>(),
+            if keep { vec![row("keep")] } else { vec![] }
+        );
+        rows.reverse();
+        assert_eq!(
+            suggestions,
+            suggest_live_moves(&pairs, &resources, &[], rows, &replaced)
+        );
+    }
+}
+
+#[test]
 fn saved_move_suggestions_require_a_non_synthetic_source_prefix() {
     for (from, to, allowed) in [
         ("old", "new", true),
@@ -1151,13 +1199,37 @@ fn saved_move_suggestions_require_a_non_synthetic_source_prefix() {
         ),
         ("m_1111111111111111.child.first", "new", false),
     ] {
-        let suggestion = SuggestedMove::from_saved_pair(
+        let suggestion = SuggestedMove::from_saved_pairs(&[(
             suggestion_id(from, "second"),
             suggestion_id(to, "second"),
-        );
+        )])
+        .pop()
+        .unwrap();
         assert_eq!(suggestion.is_some(), allowed, "{from}");
         if let Some(suggestion) = suggestion {
             assert_eq!(suggestion.to().address(), &address(to));
         }
     }
+}
+
+#[test]
+fn saved_move_destinations_account_for_every_source_instance() {
+    let pair = |from: &str, to: &str| (suggestion_id(from, "second"), suggestion_id(to, "second"));
+    let outside = pair("outside", &format!("{PREVIOUS_MODULE}.child.inside"));
+    let pairs = [
+        outside.clone(),
+        pair(&format!("{PREVIOUS_MODULE}.first"), "second"),
+        pair("other", &format!("{CURRENT_MODULE}.inside")),
+    ];
+    let suggestions = SuggestedMove::from_saved_pairs(&pairs);
+    assert_eq!(
+        suggestions.iter().map(Option::is_some).collect::<Vec<_>>(),
+        [false, false, true]
+    );
+    assert_eq!(suggestions[2].as_ref().unwrap().from(), &pairs[2].0);
+    assert_eq!(
+        suggestions[2].as_ref().unwrap().to().address(),
+        &address(&format!("{CURRENT_MODULE}.inside"))
+    );
+    assert!(SuggestedMove::from_saved_pairs(&[outside])[0].is_some());
 }
