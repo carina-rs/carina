@@ -2346,14 +2346,6 @@ impl ManagedBindingKnowledge<'_> {
     }
 }
 
-#[derive(Default, Debug, Clone)]
-struct RecordedProtection {
-    // None before recording this run; Some(empty) means protection was released.
-    remaining: Option<BTreeMap<String, crate::value::SecretProtection>>,
-    // Paths whose provider values are not published, including replaced lists.
-    unpublished: Vec<Vec<String>>,
-}
-
 #[derive(Debug, Clone)]
 pub struct ResolvedBinding<
     P: PlaceholderKind = crate::resource::NoPlaceholder,
@@ -2378,7 +2370,8 @@ pub struct ResolvedBinding<
     /// which validate required pre-apply references must retain the taint so
     /// an unresolved reference cannot make a secret export appear public.
     removed_sensitive_attributes: HashSet<String>,
-    recorded: RecordedProtection,
+    // None before recording this run; Some(empty) means protection was released.
+    recorded: Option<BTreeMap<String, crate::value::SecretProtection>>,
     attribute_modes: ManagedAttributeModes,
 }
 
@@ -2479,48 +2472,34 @@ impl SecretPreservingAttributes {
 
 /// History and accepted-write provenance required to publish an observation.
 pub struct AppliedOrigin<'a> {
-    recorded: RecordedProtection,
-    written: AppliedWrite<'a>,
-}
-
-#[derive(Clone, Copy)]
-pub(crate) enum AppliedWrite<'a> {
-    Created,
-    Updated(&'a BTreeSet<String>),
-    Observed,
-}
-
-impl<'a> From<&'a crate::executor::AcceptedRequest> for AppliedWrite<'a> {
-    fn from(request: &'a crate::executor::AcceptedRequest) -> Self {
-        match request.kind() {
-            crate::executor::AcceptedRequestKind::Create(_) => Self::Created,
-            crate::executor::AcceptedRequestKind::Update { .. } => {
-                Self::Updated(request.ignored_attributes())
-            }
-        }
-    }
+    recorded: BTreeMap<String, crate::value::SecretProtection>,
+    ignored: Option<&'a BTreeSet<String>>,
 }
 
 impl<'a> AppliedOrigin<'a> {
+    pub(crate) fn created() -> Self {
+        Self::from_recorded(None, None)
+    }
+
     pub(crate) fn new<S>(
         plan: &crate::plan::Plan<S>,
         rows: Option<&(dyn crate::value::BindingState + Sync)>,
         id: &ResourceId,
-        written: AppliedWrite<'a>,
+        ignored: Option<&'a BTreeSet<String>>,
     ) -> Self {
         let row = crate::value::observation_history_for_plan(
             plan,
             rows.map(|rows| rows as &dyn crate::value::BindingState),
             id,
         );
-        Self::from_recorded(row, written)
+        Self::from_recorded(row, ignored)
     }
 
     fn from_recorded(
         row: Option<&crate::provider::PersistedAttributes>,
-        written: AppliedWrite<'a>,
+        ignored: Option<&'a BTreeSet<String>>,
     ) -> Self {
-        let remaining = row
+        let recorded = row
             .into_iter()
             .flat_map(|row| row.to_values())
             .filter_map(|(key, value)| {
@@ -2528,13 +2507,7 @@ impl<'a> AppliedOrigin<'a> {
                 protection.is_secret().then_some((key, protection))
             })
             .collect();
-        Self {
-            recorded: RecordedProtection {
-                remaining: Some(remaining),
-                ..Default::default()
-            },
-            written,
-        }
+        Self { recorded, ignored }
     }
 
     #[cfg(any(test, feature = "test-utils"))]
@@ -2542,12 +2515,7 @@ impl<'a> AppliedOrigin<'a> {
         recorded: Option<&crate::provider::PersistedAttributes>,
         ignored: Option<&'a BTreeSet<String>>,
     ) -> Self {
-        Self::from_recorded(
-            recorded,
-            ignored
-                .map(AppliedWrite::Updated)
-                .unwrap_or(AppliedWrite::Observed),
-        )
+        Self::from_recorded(recorded, ignored)
     }
 }
 
@@ -2658,7 +2626,7 @@ impl ResolvedBindings {
                     changed_attributes: HashSet::new(),
                     refreshable_attributes: HashSet::new(),
                     removed_sensitive_attributes: HashSet::new(),
-                    recorded: RecordedProtection::default(),
+                    recorded: None,
                     attribute_modes: ManagedAttributeModes::default(),
                 },
             )]),
@@ -2891,7 +2859,7 @@ impl ObservedManagedBindings {
                     changed_attributes: HashSet::new(),
                     refreshable_attributes: HashSet::new(),
                     removed_sensitive_attributes: HashSet::new(),
-                    recorded: RecordedProtection::default(),
+                    recorded: None,
                     attribute_modes: current.attribute_modes().clone(),
                 },
             );
@@ -3189,7 +3157,7 @@ impl ResolvedBindings<ParserPlaceholder> {
                     changed_attributes: HashSet::new(),
                     refreshable_attributes: HashSet::new(),
                     removed_sensitive_attributes: HashSet::new(),
-                    recorded: RecordedProtection::default(),
+                    recorded: None,
                     attribute_modes: ManagedAttributeModes::default(),
                 },
             );
@@ -3215,7 +3183,7 @@ impl ResolvedBindings<ParserPlaceholder> {
                     changed_attributes: HashSet::new(),
                     refreshable_attributes: HashSet::new(),
                     removed_sensitive_attributes: HashSet::new(),
-                    recorded: RecordedProtection::default(),
+                    recorded: None,
                     attribute_modes: ManagedAttributeModes::default(),
                 },
             );
@@ -3246,7 +3214,7 @@ impl ResolvedBindings<ParserPlaceholder> {
                     changed_attributes: HashSet::new(),
                     refreshable_attributes: HashSet::new(),
                     removed_sensitive_attributes: HashSet::new(),
-                    recorded: RecordedProtection::default(),
+                    recorded: None,
                     attribute_modes: ManagedAttributeModes::default(),
                 },
             );
@@ -3569,7 +3537,7 @@ impl ResolvedBindings {
                     changed_attributes,
                     refreshable_attributes,
                     removed_sensitive_attributes,
-                    recorded: RecordedProtection::default(),
+                    recorded: None,
                     attribute_modes,
                 },
             );
@@ -3598,7 +3566,7 @@ impl ResolvedBindings {
                     changed_attributes: HashSet::new(),
                     refreshable_attributes: HashSet::new(),
                     removed_sensitive_attributes: HashSet::new(),
-                    recorded: RecordedProtection::default(),
+                    recorded: None,
                     attribute_modes: ManagedAttributeModes::default(),
                 },
             );
@@ -3720,7 +3688,7 @@ impl ResolvedBindings {
                     changed_attributes: HashSet::new(),
                     refreshable_attributes: HashSet::new(),
                     removed_sensitive_attributes: HashSet::new(),
-                    recorded: RecordedProtection::default(),
+                    recorded: None,
                     attribute_modes: ManagedAttributeModes::default(),
                 },
             );
@@ -3815,7 +3783,7 @@ impl ResolvedBindings {
                     changed_attributes: HashSet::new(),
                     refreshable_attributes: HashSet::new(),
                     removed_sensitive_attributes: HashSet::new(),
-                    recorded: RecordedProtection::default(),
+                    recorded: None,
                     attribute_modes: ManagedAttributeModes::default(),
                 },
             );
@@ -3843,7 +3811,7 @@ impl ResolvedBindings {
                     changed_attributes: HashSet::new(),
                     refreshable_attributes: HashSet::new(),
                     removed_sensitive_attributes: HashSet::new(),
-                    recorded: RecordedProtection::default(),
+                    recorded: None,
                     attribute_modes: ManagedAttributeModes::default(),
                 },
             );
@@ -4011,9 +3979,10 @@ impl ResolvedBindings {
     /// `resource_attrs` is the resolved DSL attribute map. Provider values win
     /// for creates and configured, unignored update attributes without keyed
     /// partial updates, even when unsent. Other recorded secret paths use the
-    /// configured values or are withheld when absent. Protected map keys kept
-    /// only by the provider are always withheld. Desired secret markers still
-    /// mask published values; unprotected outputs retain provider authority.
+    /// configured values or are withheld when absent. Creates have no historical
+    /// protection; updates withhold protected map keys kept only by the provider.
+    /// Desired secret markers still mask published values; unprotected outputs
+    /// retain provider authority.
     ///
     /// Replaces the executor's `update_binding_map` helper (#2300).
     #[allow(clippy::too_many_arguments)] // Schema, history and write provenance are all mandatory.
@@ -4061,7 +4030,7 @@ impl ResolvedBindings {
             BindingCompleteness::Complete,
             BindingValueSource::DataSource,
             None,
-            AppliedOrigin::from_recorded(None, AppliedWrite::Observed),
+            AppliedOrigin::created(),
         );
     }
 
@@ -4080,20 +4049,17 @@ impl ResolvedBindings {
             return;
         };
         let AppliedOrigin {
-            mut recorded,
-            written,
+            recorded: protection,
+            ignored,
         } = origin;
-        let protection = recorded.remaining.take().unwrap_or_default();
-        let provider_value_stands = |key: &str| match written {
-            AppliedWrite::Created => true,
-            AppliedWrite::Updated(ignored) => {
+        let provider_value_stands = |key: &str| {
+            ignored.is_some_and(|ignored| {
                 resource_attrs.values().contains_key(key)
                     && !ignored.contains(key)
                     && !schema
                         .and_then(|schema| schema.effective_attribute(key))
                         .is_some_and(|attribute| attribute.keyed_partial_update().is_some())
-            }
-            AppliedWrite::Observed => false,
+            })
         };
         let mut remaining = protection.clone();
         remaining.retain(|key, _| !provider_value_stands(key));
@@ -4102,13 +4068,9 @@ impl ResolvedBindings {
             let value = crate::resource::state_value_snapshot(value);
             let desired = resource_attrs.values().get(key);
             let (value, retained) = match protection.get(key) {
-                Some(protection) => protection.project_applied(
-                    &value,
-                    desired,
-                    provider_value_stands(key),
-                    &mut vec![key.clone()],
-                    &mut recorded.unpublished,
-                ),
+                Some(protection) => {
+                    protection.project_applied(&value, desired, provider_value_stands(key))
+                }
                 None => (Some(value), None),
             };
             if let Some(retained) = retained {
@@ -4124,9 +4086,6 @@ impl ResolvedBindings {
             );
             merged.insert(key.clone(), value);
         }
-        recorded.remaining = Some(remaining);
-        recorded.unpublished.sort();
-        recorded.unpublished.dedup();
         self.by_name.insert(
             name.to_string(),
             ResolvedBinding {
@@ -4137,7 +4096,7 @@ impl ResolvedBindings {
                 changed_attributes: HashSet::new(),
                 refreshable_attributes: HashSet::new(),
                 removed_sensitive_attributes: HashSet::new(),
-                recorded,
+                recorded: Some(remaining),
                 attribute_modes: ManagedAttributeModes::from_schema(schema),
             },
         );
@@ -4154,8 +4113,8 @@ impl ResolvedBindings {
         let target = self.by_name.get(target_binding.as_str()).ok_or_else(|| {
             format!("wait target binding `{target_binding}` is unavailable after completion")
         })?;
-        if target.recorded.remaining.is_some() {
-            origin.recorded = target.recorded.clone();
+        if let Some(recorded) = &target.recorded {
+            origin.recorded = recorded.clone();
         }
         Ok((
             SecretPreservingAttributes::from_planned_values(&target.attributes),
@@ -4167,25 +4126,11 @@ impl ResolvedBindings {
     }
 
     pub(crate) fn reference_was_withheld(&self, path: &AccessPath) -> bool {
-        let Some(binding) = self.by_name.get(path.binding()) else {
-            return false;
-        };
-        let keys =
-            std::iter::once(Some(path.attribute())).chain(path.segments().iter().map(|segment| {
-                match segment {
-                    PathSegment::Field { name } => Some(name.as_str()),
-                    PathSegment::Subscript {
-                        index: Subscript::Str { key },
-                    } => Some(key.expose_plaintext()),
-                    _ => None,
-                }
-            }));
-        binding.recorded.unpublished.iter().any(|prefix| {
-            prefix
-                .iter()
-                .map(|key| Some(key.as_str()))
-                .eq(keys.clone().take(prefix.len()))
-        })
+        self.by_name
+            .get(path.binding())
+            .and_then(|binding| binding.recorded.as_ref())
+            .and_then(|protection| protection.get(path.attribute()))
+            .is_some_and(|protection| protection.protects_reference(path.segments()))
     }
 
     /// Set a binding directly to the given attribute map and source.
@@ -4279,7 +4224,7 @@ impl ResolvedBindings {
                 changed_attributes: HashSet::new(),
                 refreshable_attributes: HashSet::new(),
                 removed_sensitive_attributes: HashSet::new(),
-                recorded: RecordedProtection::default(),
+                recorded: None,
                 attribute_modes: ManagedAttributeModes::default(),
             },
         );
@@ -4431,7 +4376,7 @@ impl<'a> IterableBindings<'a> {
                                 changed_attributes: HashSet::new(),
                                 refreshable_attributes: HashSet::new(),
                                 removed_sensitive_attributes: HashSet::new(),
-                                recorded: RecordedProtection::default(),
+                                recorded: None,
                                 attribute_modes: ManagedAttributeModes::default(),
                             },
                         )
@@ -7932,8 +7877,7 @@ let item = mock.Widget { name = "local" comment = secret(value) }
         let bindings = record_binding_fixture(
             serde_json::json!({"config": {"nested": {"secret": "n", "sibling": "configured"}}}),
             serde_json::json!({"config": {"nested": {"secret": "EXAMPLEoldsecret", "sibling": "provider"}}}),
-            &history,
-            AppliedWrite::Updated(&ignored),
+            AppliedOrigin::for_test(Some(&history), Some(&ignored)),
             &SchemaRegistry::new(),
         );
         crate::assert_differ_eq!(
@@ -7954,8 +7898,7 @@ let item = mock.Widget { name = "local" comment = secret(value) }
         let bindings = record_binding_fixture(
             serde_json::json!({"tags": {"b": "configured", "desired_only": "not-returned"}}),
             serde_json::json!({"tags": {"a": "EXAMPLEoldsecret", "b": "provider"}}),
-            &history,
-            AppliedWrite::Updated(&ignored),
+            AppliedOrigin::for_test(Some(&history), Some(&ignored)),
             &SchemaRegistry::new(),
         );
         crate::assert_differ_eq!(
@@ -7968,6 +7911,23 @@ let item = mock.Widget { name = "local" comment = secret(value) }
                 "r",
                 "tags",
                 vec!["a".into()]
+            ))
+        );
+        assert!(bindings.reference_was_withheld(&AccessPath::root("r", "tags")));
+        assert!(
+            bindings.reference_was_withheld(&AccessPath::root_with_segments(
+                "r",
+                "tags",
+                vec![PathSegment::Subscript {
+                    index: Subscript::Str { key: "a".into() }
+                }],
+            ))
+        );
+        assert!(
+            !bindings.reference_was_withheld(&AccessPath::root_with_fields(
+                "r",
+                "tags",
+                vec!["b".into()],
             ))
         );
     }
@@ -7983,8 +7943,7 @@ let item = mock.Widget { name = "local" comment = secret(value) }
         let bindings = record_binding_fixture(
             desired.clone(),
             serde_json::json!({"rules": [{"action": "old-public"}, {"action": "EXAMPLEoldsecret"}]}),
-            &history,
-            AppliedWrite::Updated(&ignored),
+            AppliedOrigin::for_test(Some(&history), Some(&ignored)),
             &SchemaRegistry::new(),
         );
         crate::assert_differ_eq!(
@@ -8044,8 +8003,7 @@ let item = mock.Widget { name = "local" comment = secret(value) }
         let bindings = record_binding_fixture(
             desired.clone(),
             serde_json::json!({"items": [{"key": "a", "value": "EXAMPLEoldsecret"}, {"key": "b", "value": "pub"}]}),
-            &history,
-            AppliedWrite::Updated(&ignored),
+            AppliedOrigin::for_test(Some(&history), Some(&ignored)),
             &schemas,
         );
         crate::assert_differ_eq!(
@@ -8055,7 +8013,6 @@ let item = mock.Widget { name = "local" comment = secret(value) }
         assert!(
             bindings.by_name["r"]
                 .recorded
-                .remaining
                 .as_ref()
                 .unwrap()
                 .contains_key("items")
@@ -8123,8 +8080,7 @@ let item = mock.Widget { name = "local" comment = secret(value) }
         let bindings = record_binding_fixture(
             serde_json::json!({}),
             serde_json::json!({"comment": "EXAMPLEoldsecret", "identifier": "provider-id"}),
-            &history,
-            AppliedWrite::Updated(&ignored),
+            AppliedOrigin::for_test(Some(&history), Some(&ignored)),
             &SchemaRegistry::new(),
         );
         assert!(!bindings.get("r").unwrap().contains_key("comment"));
@@ -8139,26 +8095,56 @@ let item = mock.Widget { name = "local" comment = secret(value) }
     #[test]
     fn record_applied_create_releases_former_list_protection() {
         let history = binding_history(serde_json::json!({"items": [old_binding_secret()]}));
+        let schemas = SchemaRegistry::new();
+        let mut bindings = record_binding_fixture(
+            serde_json::json!({}),
+            serde_json::json!({}),
+            AppliedOrigin::for_test(Some(&history), None),
+            &schemas,
+        );
+        assert!(bindings.reference_was_withheld(&AccessPath::root("r", "items")));
         let observed = serde_json::json!({"items": ["provider-new", "provider-added"]});
-        let bindings = record_binding_fixture(
+        record_binding_fixture_into(
+            &mut bindings,
             serde_json::json!({"items": ["n"]}),
             observed.clone(),
-            &history,
-            AppliedWrite::Created,
-            &SchemaRegistry::new(),
+            AppliedOrigin::created(),
+            &schemas,
         );
         crate::assert_differ_eq!(
             bindings.get("r").unwrap()["items"],
             binding_fixture_attributes(observed)["items"].to_snapshot()
         );
-        assert!(
-            bindings.by_name["r"]
-                .recorded
-                .remaining
-                .as_ref()
-                .unwrap()
-                .is_empty()
+        assert!(bindings.by_name["r"].recorded.as_ref().unwrap().is_empty());
+    }
+
+    #[test]
+    fn record_applied_create_publishes_provider_default_for_former_secret_key() {
+        let history = binding_history(serde_json::json!({"config": {"x": old_binding_secret()}}));
+        let schemas = SchemaRegistry::new();
+        let mut bindings = record_binding_fixture(
+            serde_json::json!({}),
+            serde_json::json!({}),
+            AppliedOrigin::for_test(Some(&history), None),
+            &schemas,
         );
+        let reference = AccessPath::root_with_fields("r", "config", vec!["x".into()]);
+        assert!(bindings.reference_was_withheld(&reference));
+        let observed = serde_json::json!({
+            "config": {"x": "provider-default", "sibling": "provider-value"}
+        });
+        record_binding_fixture_into(
+            &mut bindings,
+            serde_json::json!({"config": {"sibling": "configured"}}),
+            observed.clone(),
+            AppliedOrigin::created(),
+            &schemas,
+        );
+        crate::assert_differ_eq!(
+            bindings.get("r").unwrap()["config"],
+            binding_fixture_attributes(observed)["config"].to_snapshot()
+        );
+        assert!(!bindings.reference_was_withheld(&reference));
     }
 
     #[test]
@@ -8169,8 +8155,7 @@ let item = mock.Widget { name = "local" comment = secret(value) }
         let mut bindings = record_binding_fixture(
             serde_json::json!({"comment": "n"}),
             serde_json::json!({"comment": "provider-new"}),
-            &history,
-            AppliedWrite::Updated(&ignored),
+            AppliedOrigin::for_test(Some(&history), Some(&ignored)),
             &schemas,
         );
         let state = State::existing(
@@ -8317,17 +8302,27 @@ let item = mock.Widget { name = "local" comment = secret(value) }
     fn record_binding_fixture(
         desired: serde_json::Value,
         observed: serde_json::Value,
-        history: &crate::provider::PersistedAttributes,
-        written: AppliedWrite<'_>,
+        origin: AppliedOrigin<'_>,
         schemas: &SchemaRegistry,
     ) -> ResolvedBindings {
+        let mut bindings = ResolvedBindings::default();
+        record_binding_fixture_into(&mut bindings, desired, observed, origin, schemas);
+        bindings
+    }
+
+    fn record_binding_fixture_into(
+        bindings: &mut ResolvedBindings,
+        desired: serde_json::Value,
+        observed: serde_json::Value,
+        origin: AppliedOrigin<'_>,
+        schemas: &SchemaRegistry,
+    ) {
         let desired =
             SecretPreservingAttributes::from_planned_values(&binding_fixture_attributes(desired));
         let state = State::existing(
             ResourceId::with_provider_identity("mock", "test.Item", "r", None),
             binding_fixture_attributes(observed),
         );
-        let mut bindings = ResolvedBindings::default();
         bindings.record_applied(
             Some("r"),
             &desired,
@@ -8335,9 +8330,8 @@ let item = mock.Widget { name = "local" comment = secret(value) }
             BindingCompleteness::Complete,
             BindingValueSource::Managed,
             schemas,
-            AppliedOrigin::from_recorded(Some(history), written),
+            origin,
         );
-        bindings
     }
 
     #[test]

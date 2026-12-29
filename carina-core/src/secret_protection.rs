@@ -1,6 +1,6 @@
 //! The one owner of authored-secret projection onto observations.
 use super::*;
-use crate::resource::SameContent;
+use crate::resource::{PathSegment, SameContent, Subscript};
 use std::collections::BTreeMap;
 
 #[derive(Clone, PartialEq)]
@@ -230,17 +230,15 @@ impl SecretProtection {
         }
     }
     /// Reconcile a post-operation value with protection from the last apply.
-    /// Provider values stand for creates and configured, unignored updates
-    /// without keyed partial updates, including unsent attributes. This releases
-    /// historical protection except for protected map keys absent from
-    /// configuration. The caller still masks the result with configured secrets.
+    /// Configured, unignored updates without keyed partial updates release
+    /// historical protection, including unsent attributes, except for protected
+    /// map keys absent from configuration. Creates supply no historical
+    /// protection. The caller still masks the result with configured secrets.
     pub(crate) fn project_applied<P: ValueKind>(
         &self,
         observed: &Value<P>,
         desired: Option<&Value<P>>,
         provider_value_stands: bool,
-        path: &mut Vec<String>,
-        unpublished: &mut Vec<Vec<String>>,
     ) -> (Option<Value<P>>, Option<Self>) {
         if !self.is_secret() {
             return (Some(observed.clone()), None);
@@ -260,15 +258,11 @@ impl SecretProtection {
                     projected.insert(key.clone(), value.clone());
                     continue;
                 };
-                path.push(key.clone());
                 let (value, protection) = shape.project_applied(
                     value,
                     desired.and_then(|values| values.get(key)),
                     provider_value_stands,
-                    path,
-                    unpublished,
                 );
-                path.pop();
                 if let Some(value) = value {
                     projected.insert(key.clone(), value);
                 }
@@ -287,20 +281,31 @@ impl SecretProtection {
                 remaining,
             );
         }
-        if provider_value_stands {
-            if desired.is_none() && path.len() > 1 {
-                unpublished.push(path.clone());
-                return (None, Some(self.clone()));
-            }
+        if provider_value_stands && desired.is_some() {
             return (Some(observed.clone()), None);
         }
         // Lists cannot be matched by position: services can reorder them or
         // retain omitted elements. Whole protection and shape mismatches have
         // the same configured-value fallback.
-        if desired.is_none() || matches!(self.shape, ProtectionShape::List(_)) {
-            unpublished.push(path.clone());
-        }
         (desired.cloned(), Some(self.clone()))
+    }
+
+    pub(crate) fn protects_reference(&self, path: &[PathSegment]) -> bool {
+        let (ProtectionShape::Map(shapes), Some((segment, rest))) =
+            (&self.shape, path.split_first())
+        else {
+            return self.is_secret();
+        };
+        let key = match segment {
+            PathSegment::Field { name } => name.as_str(),
+            PathSegment::Subscript {
+                index: Subscript::Str { key },
+            } => key.expose_plaintext(),
+            _ => return false,
+        };
+        shapes
+            .get(key)
+            .is_some_and(|shape| shape.protects_reference(rest))
     }
 
     pub(crate) fn mask<P: ValueKind>(&self, source: &Value<P>) -> Value<P> {

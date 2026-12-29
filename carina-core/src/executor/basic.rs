@@ -8,8 +8,8 @@ use std::collections::{HashMap, HashSet};
 
 use super::scheduler::PreparedResume;
 use crate::binding_index::{
-    AppliedOperation, AppliedOrigin, AppliedWrite, BindingCompleteness, PartialReadBack,
-    ResolvedBindings, SecretPreservingAttributes,
+    AppliedOperation, AppliedOrigin, BindingCompleteness, PartialReadBack, ResolvedBindings,
+    SecretPreservingAttributes,
 };
 use crate::differ::secret_grafted_comparison_view;
 use crate::effect::{DeletedInstanceKey, Effect};
@@ -678,16 +678,22 @@ fn unresolved_binding_message(
 
     if let Some(message) = referenced_path.as_ref().and_then(|path| path.render(
         |path| match path.as_ref() {
-            crate::resource::ReferencePathRef::Access(path) if bindings.reference_was_withheld(path) => Some(format!(
-                "`{}` was a secret in the last apply and the configuration of `{referenced_binding}` no longer gives it a value, \
-                 so the value the provider still holds is not passed on. Write the value in the configuration of `{referenced_binding}`, \
-                 or remove this reference.", path.to_dot_string(),
-            )),
+            crate::resource::ReferencePathRef::Access(path) if bindings.reference_was_withheld(path) => {
+                let target = match bindings.source(path.binding()) {
+                    Some(crate::binding_index::BindingValueSource::WaitAlias { target, .. }) => target.as_str(),
+                    _ => path.binding(),
+                };
+                Some(format!(
+                    "attribute `{attribute_key}` cannot use `{}`: `{target}.{}` held a secret in the last apply and the provider may still hold it, \
+                     and the configuration of `{target}` gives no value at this path. Write the value in the configuration of `{target}`, \
+                     or remove this reference.", path.to_dot_string(), path.attribute(),
+                ))
+            },
             _ => None,
         },
         || None,
     )) {
-        return ReportedError::message(format!("{opener} {message}"));
+        return ReportedError::message(message);
     }
 
     let partial = match bindings.completeness(&referenced_binding) {
@@ -901,7 +907,15 @@ pub(super) fn process_basic_result<S: Clone>(
                     BindingCompleteness::Complete,
                     crate::binding_index::BindingValueSource::Managed,
                     schemas,
-                    AppliedOrigin::new(plan, recorded_state, &state.id, (&request).into()),
+                    match request.kind() {
+                        super::AcceptedRequestKind::Create(_) => AppliedOrigin::created(),
+                        super::AcceptedRequestKind::Update { .. } => AppliedOrigin::new(
+                            plan,
+                            recorded_state,
+                            &state.id,
+                            Some(request.ignored_attributes()),
+                        ),
+                    },
                 );
             });
             let state = *state;
@@ -940,7 +954,7 @@ pub(super) fn process_basic_result<S: Clone>(
                     BindingCompleteness::Complete,
                     crate::binding_index::BindingValueSource::Managed,
                     schemas,
-                    AppliedOrigin::new(plan, recorded_state, &state.id, AppliedWrite::Created),
+                    AppliedOrigin::created(),
                 );
             });
             exec.accumulator.insert_published(
@@ -972,7 +986,7 @@ pub(super) fn process_basic_result<S: Clone>(
                     completeness,
                     crate::binding_index::BindingValueSource::Managed,
                     schemas,
-                    AppliedOrigin::new(plan, recorded_state, &state.id, AppliedWrite::Created),
+                    AppliedOrigin::created(),
                 );
                 accumulated
                     .partial_diagnostics
@@ -1020,7 +1034,15 @@ pub(super) fn process_basic_result<S: Clone>(
                     completeness,
                     crate::binding_index::BindingValueSource::Managed,
                     schemas,
-                    AppliedOrigin::new(plan, recorded_state, &state.id, (&request).into()),
+                    match request.kind() {
+                        super::AcceptedRequestKind::Create(_) => AppliedOrigin::created(),
+                        super::AcceptedRequestKind::Update { .. } => AppliedOrigin::new(
+                            plan,
+                            recorded_state,
+                            &state.id,
+                            Some(request.ignored_attributes()),
+                        ),
+                    },
                 );
                 accumulated
                     .partial_diagnostics
@@ -1988,41 +2010,86 @@ mod assert_known_attribute_tests {
         let value = |text: &str| -> Value { Value::Concrete(ConcreteValue::String(text.into())) };
         let encoded =
             crate::value::value_to_json(&value("EXAMPLEoldsecret").into_secret()).unwrap();
-        let history = crate::provider::PersistedAttributes::from_encoded([(
-            "tags".into(),
-            serde_json::json!({"a": encoded}),
-        )])
-        .unwrap();
-        let desired: HashMap<String, Value> = HashMap::from([(
-            "tags".into(),
-            Value::Concrete(ConcreteValue::Map(indexmap::indexmap! {})),
-        )]);
-        let state = crate::resource::State::existing(
-            ResourceId::with_identity("test.resource", "r"),
-            [(
-                "tags".into(),
-                Value::Concrete(ConcreteValue::Map(
-                    indexmap::indexmap! {"a".into() => value("EXAMPLEoldsecret")},
-                )),
-            )],
-        );
-        let mut bindings = ResolvedBindings::default();
-        bindings.record_applied(
-            Some("r"),
-            &SecretPreservingAttributes::from_planned_values(&desired),
-            &state,
-            BindingCompleteness::Complete,
-            BindingValueSource::Managed,
-            &crate::schema::SchemaRegistry::new(),
-            AppliedOrigin::for_test(Some(&history), None),
-        );
-        let reference = Value::root_resource_ref("r", "tags", vec!["a".into()]);
-        let error = assert_known_attribute(&reference, "comment", &bindings).unwrap_err();
-        let text = error.to_string();
-        assert!(text.contains("`r.tags.a` was a secret in the last apply and the configuration of `r` no longer gives it a value, \
-            so the value the provider still holds is not passed on. Write the value in the configuration of `r`, or remove this reference."), "{text}");
-        assert!(!text.contains("EXAMPLEoldsecret"));
-        assert!(!text.contains("add a `wait`"));
+        for (attribute, previous, configured, observed, segments) in [
+            (
+                "tags",
+                serde_json::json!({"a": encoded.clone()}),
+                serde_json::json!({}),
+                serde_json::json!({"a": "EXAMPLEoldsecret"}),
+                vec![PathSegment::Field { name: "a".into() }],
+            ),
+            (
+                "rules",
+                serde_json::json!([{"action": encoded}, {"action": "public"}]),
+                serde_json::json!([{}, {}]),
+                serde_json::json!([{"action": "EXAMPLEoldsecret"}, {"action": "public"}]),
+                // This index never held a secret; the containing list did.
+                vec![
+                    PathSegment::Subscript {
+                        index: Subscript::Int { index: 1 },
+                    },
+                    PathSegment::Field {
+                        name: "action".into(),
+                    },
+                ],
+            ),
+        ] {
+            let history =
+                crate::provider::PersistedAttributes::from_encoded([(attribute.into(), previous)])
+                    .unwrap();
+            let desired: HashMap<String, Value> = HashMap::from([(
+                attribute.into(),
+                crate::value::json_to_dsl_value(&configured)
+                    .unwrap()
+                    .unwrap(),
+            )]);
+            let state = crate::resource::State::existing(
+                ResourceId::with_identity("test.resource", "r"),
+                [(
+                    attribute.into(),
+                    crate::value::json_to_dsl_value(&observed).unwrap().unwrap(),
+                )],
+            );
+            let ignored = std::collections::BTreeSet::from([attribute.to_owned()]);
+            for (binding, source) in [
+                ("r", BindingValueSource::Managed),
+                (
+                    "w",
+                    BindingValueSource::WaitAlias {
+                        target: absolute_binding("r"),
+                        source: Box::new(BindingValueSource::Managed),
+                    },
+                ),
+            ] {
+                let mut bindings = ResolvedBindings::default();
+                bindings.record_applied(
+                    Some(binding),
+                    &SecretPreservingAttributes::from_planned_values(&desired),
+                    &state,
+                    BindingCompleteness::Complete,
+                    source,
+                    &crate::schema::SchemaRegistry::new(),
+                    AppliedOrigin::for_test(Some(&history), Some(&ignored)),
+                );
+                let path = AccessPath::root_with_segments(binding, attribute, segments.clone());
+                let reference = path.to_dot_string();
+                let error = assert_known_attribute(
+                    &Value::Deferred(DeferredValue::ResourceRef { path }),
+                    "comment",
+                    &bindings,
+                )
+                .unwrap_err();
+                let text = error.to_string();
+                let expected = format!(
+                    "attribute `comment` cannot use `{reference}`: `r.{attribute}` held a secret in the last apply and the provider may still hold it, \
+                     and the configuration of `r` gives no value at this path. Write the value in the configuration of `r`, or remove this reference."
+                );
+                assert_eq!(text, expected);
+                assert!(!text.contains("EXAMPLEoldsecret"));
+                assert!(!text.contains("add a `wait`"));
+                assert!(!text.contains("has not been published yet"));
+            }
+        }
     }
 
     #[test]

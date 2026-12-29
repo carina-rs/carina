@@ -1477,7 +1477,7 @@ pub(super) async fn execute_effects_sequential<
                                     input.plan,
                                     input.recorded_state,
                                     origin_id,
-                                    crate::binding_index::AppliedWrite::Observed,
+                                    None,
                                 ),
                             );
                             if let DeferredChildAction::Move { edge, .. } = action.as_ref() {
@@ -1593,7 +1593,7 @@ pub(super) async fn execute_effects_sequential<
                         input.plan,
                         input.recorded_state,
                         &state.id,
-                        crate::binding_index::AppliedWrite::Observed,
+                        None,
                     );
                     match accumulated
                         .result()

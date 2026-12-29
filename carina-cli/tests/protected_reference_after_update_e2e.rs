@@ -661,9 +661,10 @@ fn absent_configured_leaf(initial: &str, updated: &str, reference: &str, pointer
         !scenario.project.join("carina.state.lock").exists(),
         "failed consumer resolution must release the state lock",
     );
+    let attribute = pointer.trim_start_matches('/').split('/').next().unwrap();
     let diagnostic = format!(
-        "`{reference}` was a secret in the last apply and the configuration of `r` no longer gives it a value, \
-         so the value the provider still holds is not passed on. Write the value in the configuration of `r`, \
+        "attribute `comment` cannot use `{reference}`: `r.{attribute}` held a secret in the last apply and the provider may still hold it, \
+         and the configuration of `r` gives no value at this path. Write the value in the configuration of `r`, \
          or remove this reference."
     );
     assert!(
@@ -671,6 +672,7 @@ fn absent_configured_leaf(initial: &str, updated: &str, reference: &str, pointer
         "missing protected-reference diagnostic:\n{}",
         masked_output(&apply),
     );
+    assert!(!masked_output(&apply).contains("has not been published yet"));
     // A failed consumer must leave the source's saved update usable by a
     // subsequent invocation, including acquiring the same backend lock.
     let following_plan = scenario.run(&["plan", "."]);
@@ -691,16 +693,36 @@ fn absent_configured_map_key_rejects_consumer() {
 }
 
 #[test]
-fn absent_configured_list_field_rejects_consumer() {
+fn absent_configured_key_through_wait_names_target_resource() {
     absent_configured_leaf(
         "let r = mock.test.resource { name = 'r' computed = 'a'\n\
-         rules = [{ action = secret('EXAMPLEoldsecret') conditions = [{ value = 'one' }] }] }\n",
+         tags = { a = secret('EXAMPLEoldsecret') b = 'public' } }\n",
         "let r = mock.test.resource { name = 'r' computed = 'b'\n\
-         rules = [{ conditions = [{ value = 'one' }] }]\n\
-         directives { ignore_changes = [rules] } }\n",
-        "r.rules[0].action",
-        "/rules/0/action",
+         tags = { b = 'public' } directives { ignore_changes = [tags] } }\n\
+         let w = wait r { until = r.computed == 'b' timeout = 5s }\n",
+        "w.tags.a",
+        "/tags/a",
     );
+}
+
+#[test]
+fn absent_configured_list_field_rejects_consumer() {
+    // Index 1 was public: the diagnostic describes the containing list's
+    // protection without claiming this particular element held a secret.
+    for reference in ["r.rules[0].action", "r.rules[1].action"] {
+        absent_configured_leaf(
+            "let r = mock.test.resource { name = 'r' computed = 'a'\n\
+             rules = [\n\
+               { action = secret('EXAMPLEoldsecret') conditions = [{ value = 'one' }] },\n\
+               { action = 'public' conditions = [{ value = 'two' }] }\n\
+             ] }\n",
+            "let r = mock.test.resource { name = 'r' computed = 'b'\n\
+             rules = [{ conditions = [{ value = 'one' }] }, { conditions = [{ value = 'two' }] }]\n\
+             directives { ignore_changes = [rules] } }\n",
+            reference,
+            "/rules/0/action",
+        );
+    }
 }
 
 #[test]
@@ -727,6 +749,40 @@ fn chained_references_after_update() {
 }
 
 #[test]
+fn module_argument_reference_after_update_uses_configured_value() {
+    let scenario = Scenario::new(INITIAL_SCALAR);
+    scenario.assert_initial_protection("/comment");
+    scenario.write("main.crn", UPDATED_SCALAR);
+    fs::create_dir(scenario.project.join("module")).expect("create consumer module");
+    scenario.write(
+        "module/main.crn",
+        "arguments { value: String }\n\
+         let c = mock.test.resource { name = 'c' comment = value }\n",
+    );
+    scenario.write(
+        "consumers.crn",
+        "let consumer = use { source = './module' }\n\
+         let instance = consumer { value = r.comment }\n",
+    );
+    let plan = scenario.preview();
+    planned_resource(&plan, "Update", "r");
+    let consumer = plan["plan"]["effects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|effect| effect.get("Create"))
+        .find(|resource| resource["binding"] == "instance.c")
+        .expect("module's consumer resource");
+    assert_eq!(consumer["attributes"]["comment"], json!({"String": "n"}));
+    let apply = scenario.apply();
+    scenario.audit_after_apply(&apply);
+    assert_success("module argument consumer apply", &apply);
+    scenario.assert_updated("r");
+    assert_eq!(scenario.attributes("instance.c")["comment"], "n");
+    assert_eq!(scenario.mock_attributes("r")["comment"], SECRET);
+}
+
+#[test]
 fn existing_consumer_updated_after_source_update() {
     let scenario = Scenario::with_consumers(
         INITIAL_SCALAR,
@@ -739,6 +795,8 @@ fn existing_consumer_updated_after_source_update() {
     let plan = scenario.preview();
     planned_resource(&plan, "Update", "r");
     assert_planned_comment(&plan, "Update", "c", "n");
+    // Scenario::apply uses --parallelism=1, which is required for this bug to
+    // reproduce: r's post-update binding must be recorded before c resolves.
     let apply = scenario.apply();
     scenario.audit_after_apply(&apply);
     assert_success("existing consumer update", &apply);
@@ -906,8 +964,8 @@ fn partial_update_does_not_copy_plaintext_to_consumer() {
             ("CARINA_MOCK_PARTIAL_UPDATE_MISSING", "computed"),
         ],
     );
-    // Partial-update exit status is not the contract here. The hook must run,
-    // and c must never persist plaintext, whether it is created or blocked.
+    // Partial-update exit status is not the contract here. The readable comment
+    // still allows c to be created with the configured value.
     assert_eq!(
         scenario.row("r")["current"]["partial_read"]["missing_attributes"],
         json!(["computed"]),
@@ -921,20 +979,7 @@ fn partial_update_does_not_copy_plaintext_to_consumer() {
             .any(|line| line == "update test.resource.r")
     );
     scenario.audit_after_apply(&apply);
-    let state = scenario.state();
-    if let Some(consumer) = state["resources"]
-        .as_array()
-        .expect("state resources")
-        .iter()
-        .find(|row| row["binding"] == "c")
-    {
-        assert!(
-            !consumer["current"]["attributes"]
-                .to_string()
-                .contains(SECRET),
-            "partial update must not copy old plaintext into c",
-        );
-    }
+    assert_eq!(scenario.attributes("c")["comment"], "n");
 }
 
 #[test]
