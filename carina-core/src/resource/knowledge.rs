@@ -3895,6 +3895,6 @@ fn join_scalar<B: BindingAddress>(
             )
             .into()),
         },
-        |_| Err(crate::resource::SecretInPublicPosition.into()),
+        |_| Err(crate::resource::SecretInPublicPosition::ProtectedValue.into()),
     )
 }

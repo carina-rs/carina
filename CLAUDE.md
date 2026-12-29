@@ -618,8 +618,12 @@ type each bullet names; read that type's rustdoc for the details.
   to provider-read values before apply, a no-op apply or `state refresh` computes
   exports (carina#4914). Lists correspond by position, so no list may hold a
   secret at an element (carina#4469): validate rejects `secret()` inside a list
-  element unless the field is write-only, and decoding a state row turns a list
-  holding any other secret hash into one whole-list hash. Consumers add no guard.
+  element unless the field is write-only. `RowAttributes` pairs a row's attributes
+  with its `NestedWriteOnlyRecord`; both the writer and the decoder build it, and a
+  list holding a hash outside the recorded write-only fields becomes one whole-list
+  hash. Writers graft a hash the provider did not return into a list only through
+  `AcceptedListLeaves`, minted from that record, so an unaccepted write-only value
+  is absent from state. Consumers add no guard.
   Dispatch rules consume the separate `RuleUpdatePatch` with the existing lenient
   kind and positional annotation. Diagnostics and `RedactionSet` consume
   `DiagnosticUpdatePatch` with output protection: enroll every string classified

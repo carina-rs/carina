@@ -59,16 +59,10 @@ impl ObservationState {
         use crate::state_document::CurrentInstance;
         let row = &self.document.resources[*self.rows.get(id)?];
         match row.current() {
-            CurrentInstance::Applied {
-                attributes,
-                nested_write_only,
-                ..
+            CurrentInstance::Applied { attributes, .. }
+            | CurrentInstance::MissingIdentifier { attributes, .. } => {
+                Some((attributes.attributes(), attributes.nested_write_only()))
             }
-            | CurrentInstance::MissingIdentifier {
-                attributes,
-                nested_write_only,
-                ..
-            } => Some((attributes, nested_write_only)),
             CurrentInstance::None
             | CurrentInstance::CreateInFlight { .. }
             | CurrentInstance::CreateOutcomeUnknown { .. } => None,

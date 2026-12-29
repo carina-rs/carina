@@ -207,7 +207,7 @@ fn parse_provider_config(
         Some(
             crate::parser::ProviderConfigValue::Authored(_)
             | crate::parser::ProviderConfigValue::Saved(_),
-        ) => return Err(crate::resource::SecretInPublicPosition.into()),
+        ) => return Err(crate::resource::SecretInPublicPosition::ProtectedValue.into()),
         None => crate::parser::ConfigurationAttributes::new(),
     };
 

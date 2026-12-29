@@ -301,6 +301,29 @@ fn deposed_legacy_list_stays_protected_across_commands() {
 }
 
 #[test]
+fn legacy_list_export_explains_whole_list_protection_on_refresh() {
+    let directory = seeded("unchanged", false);
+    fs::write(
+        directory.path().join("resources.crn"),
+        configuration("ignored"),
+    )
+    .unwrap();
+    fs::write(
+        directory.path().join("exports.crn"),
+        "exports { x: String = legacy.rules[1].action }\n",
+    )
+    .unwrap();
+    let output = run(directory.path(), &["state", "refresh", "."], false, false);
+    assert_eq!(output.status.code(), Some(1));
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(error.contains("the whole list is protected"), "{error}");
+    assert!(error.contains("ignore_changes"), "{error}");
+    for bytes in [&output.stdout, &output.stderr] {
+        assert!(!String::from_utf8_lossy(bytes).contains("$argon2id$"));
+    }
+}
+
+#[test]
 fn cached_legacy_list_plan_can_refuse_until_state_refresh() {
     let directory = seeded("unchanged", false);
     fs::write(
@@ -467,7 +490,7 @@ fn failed_write_only_list_reorder_keeps_fields_readable_after_refresh() {
         String::from_utf8_lossy(&restored.stdout),
         String::from_utf8_lossy(&restored.stderr)
     );
-    assert!(rendered.contains("1 to change"), "{rendered}");
+    assert!(rendered.contains("No changes needed"), "{rendered}");
     assert_actions_keep_public_fields(directory.path());
     let plan = succeeds(directory.path(), &["plan", "."]);
     let rendered = format!(
@@ -477,4 +500,216 @@ fn failed_write_only_list_reorder_keeps_fields_readable_after_refresh() {
     );
     assert!(rendered.contains("No changes"), "{rendered}");
     assert_actions_keep_public_fields(directory.path());
+}
+
+fn pending_actions_configuration(secret: &str, directives: &str, comment: &str) -> String {
+    format!(
+        r#"let r = mock.test.resource {{
+  name = 'pending-list'
+  comment = '{comment}'
+  actions = [
+    {{ order = 1 type = 'oidc' oidc = {{ issuer = 'i' scope = 'openid' {secret} }} }},
+    {{ order = 2 type = 'forward' target = 'public' forward_config = {{ stickiness_enabled = false weight = 1 }} }},
+  ]
+  {directives}
+}}
+"#
+    )
+}
+
+fn prepared_pending_actions() -> &'static Path {
+    static PREPARED: OnceLock<TempDir> = OnceLock::new();
+    PREPARED
+        .get_or_init(|| {
+            let directory = tempfile::tempdir().unwrap();
+            copy_directory(prepared(), directory.path());
+            fs::write(
+                directory.path().join("resources.crn"),
+                pending_actions_configuration("", "", "before"),
+            )
+            .unwrap();
+            fs::write(
+                directory.path().join("exports.crn"),
+                "exports { x: String = r.actions[1].target }\n",
+            )
+            .unwrap();
+            succeeds(directory.path(), &["apply", "--auto-approve", "."]);
+            directory
+        })
+        .path()
+}
+
+fn assert_pending_actions(directory: &Path) {
+    let state = read_json(&directory.join("carina.state.json"));
+    let row = state["resources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["binding"] == "r")
+        .unwrap();
+    let actions = &row["current"]["attributes"]["actions"];
+    assert!(
+        actions.is_array(),
+        "unaccepted secrets must leave the observed list public"
+    );
+    assert_eq!(actions[1]["target"], "public");
+    assert!(!actions.to_string().contains("client_secret"));
+    assert!(
+        !row["current"]["nested_write_only"]["actions"]
+            .to_string()
+            .contains("client_secret")
+    );
+    assert_eq!(state["exports"]["x"], "public");
+}
+
+#[derive(Clone, Copy)]
+enum PendingListSetup {
+    Refresh,
+    FailedAdd,
+    Import,
+}
+
+fn unaccepted_list_secret_keeps_exports_readable(setup: PendingListSetup, directives: &str) {
+    let directory = tempfile::tempdir().unwrap();
+    copy_directory(prepared_pending_actions(), directory.path());
+    let comment = if matches!(setup, PendingListSetup::FailedAdd) {
+        "after"
+    } else {
+        "before"
+    };
+    fs::write(
+        directory.path().join("resources.crn"),
+        pending_actions_configuration(
+            "client_secret = secret(env('LIST_SECRET_REORDER_CANARY'))",
+            directives,
+            comment,
+        ),
+    )
+    .unwrap();
+    match setup {
+        PendingListSetup::Refresh => {
+            for _ in 0..2 {
+                succeeds(directory.path(), &["state", "refresh", "."]);
+                assert_pending_actions(directory.path());
+            }
+        }
+        PendingListSetup::FailedAdd => {
+            let failed = run_with_update_failure(
+                directory.path(),
+                &["apply", "--auto-approve", "."],
+                Some("*"),
+                false,
+            );
+            assert_eq!(failed.status.code(), Some(1));
+            let rendered = format!(
+                "{}{}",
+                String::from_utf8_lossy(&failed.stdout),
+                String::from_utf8_lossy(&failed.stderr)
+            );
+            assert!(
+                rendered.contains("CARINA_MOCK_UPDATE_FAIL_FOR"),
+                "{rendered}"
+            );
+            assert_pending_actions(directory.path());
+            succeeds(directory.path(), &["state", "refresh", "."]);
+            assert_pending_actions(directory.path());
+        }
+        PendingListSetup::Import => {
+            let state = read_json(&directory.path().join("carina.state.json"));
+            let row = &state["resources"][0];
+            let identity = row["identity"].as_str().unwrap();
+            let identifier = row["current"]["identifier"].as_str().unwrap();
+            fs::remove_file(directory.path().join("carina.state.json")).unwrap();
+            fs::write(
+                directory.path().join("import.crn"),
+                format!("import {{ to = mock.test.resource '{identity}' id = '{identifier}' }}\n"),
+            )
+            .unwrap();
+            succeeds(directory.path(), &["apply", "--auto-approve", "."]);
+            fs::remove_file(directory.path().join("import.crn")).unwrap();
+            assert_pending_actions(directory.path());
+        }
+    }
+    succeeds(directory.path(), &["plan", "--out", "plan.json", "."]);
+    assert_pending_actions(directory.path());
+    let apply = succeeds(directory.path(), &["apply", "--auto-approve", "."]);
+    if directives.is_empty() {
+        let rendered = String::from_utf8_lossy(&apply.stdout);
+        assert!(
+            rendered.contains("Plan: 0 to add, 1 to change, 0 to destroy."),
+            "{rendered}"
+        );
+    }
+    if directives.is_empty() || matches!(setup, PendingListSetup::FailedAdd) {
+        let state = read_json(&directory.path().join("carina.state.json"));
+        let row = &state["resources"][0]["current"];
+        assert!(row["attributes"]["actions"][0]["oidc"]["client_secret"]["$secret"].is_string());
+        let leaves = row["nested_write_only"]["actions"].as_array().unwrap();
+        assert_eq!(leaves.len(), 1);
+        assert_eq!(
+            leaves[0][0],
+            json!([
+                {"kind": "list_index", "value": 0},
+                {"kind": "struct_field", "value": "oidc"},
+                {"kind": "struct_field", "value": "client_secret"},
+            ])
+        );
+        assert!(leaves[0][1]["$secret"].is_string());
+    } else {
+        assert_pending_actions(directory.path());
+    }
+    let plan = succeeds(directory.path(), &["plan", "."]);
+    let rendered = String::from_utf8_lossy(&plan.stdout);
+    if directives.is_empty() {
+        assert!(rendered.contains("No changes"), "{rendered}");
+    } else {
+        assert!(
+            rendered.contains("1 ignored attribute(s) differ"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("Plan: 0 to add, 0 to change, 0 to destroy."),
+            "{rendered}"
+        );
+    }
+    succeeds(directory.path(), &["state", "refresh", "."]);
+}
+
+#[test]
+fn refresh_before_first_list_secret_apply_keeps_exports_readable() {
+    unaccepted_list_secret_keeps_exports_readable(PendingListSetup::Refresh, "");
+}
+
+#[test]
+fn ignored_list_refresh_before_first_secret_apply_keeps_exports_readable() {
+    unaccepted_list_secret_keeps_exports_readable(
+        PendingListSetup::Refresh,
+        "directives { ignore_changes = [actions] }",
+    );
+}
+
+#[test]
+fn failed_first_list_secret_add_then_refresh_keeps_exports_readable() {
+    unaccepted_list_secret_keeps_exports_readable(PendingListSetup::FailedAdd, "");
+}
+
+#[test]
+fn ignored_list_failed_first_secret_add_then_refresh_keeps_exports_readable() {
+    unaccepted_list_secret_keeps_exports_readable(
+        PendingListSetup::FailedAdd,
+        "directives { ignore_changes = [actions] }",
+    );
+}
+
+#[test]
+fn import_before_first_list_secret_apply_keeps_exports_readable() {
+    unaccepted_list_secret_keeps_exports_readable(PendingListSetup::Import, "");
+}
+
+#[test]
+fn ignored_list_import_before_first_secret_apply_keeps_exports_readable() {
+    unaccepted_list_secret_keeps_exports_readable(
+        PendingListSetup::Import,
+        "directives { ignore_changes = [actions] }",
+    );
 }

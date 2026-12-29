@@ -2017,8 +2017,8 @@ impl<'a> IntoIterator for &'a SavedAttrs {
 /// Attribute storage in the state-file JSON format.
 ///
 /// State-row attributes are decoded only by the crate-private `from_state_row`,
-/// using their recorded write-only fields. [`Self::from_persisted_values`] takes
-/// values the state writer already typed.
+/// using their recorded write-only fields. Writers construct [`RowAttributes`]
+/// with the same evidence; sent-value records use [`Self::from_sent_values`].
 /// An outermost list containing any other secret hash becomes an opaque hash;
 /// maps outside lists retain their public siblings. The first hash in list and
 /// persisted map order marks protection, not a digest of the list. Loading never
@@ -2182,14 +2182,21 @@ impl PersistedAttributes {
         Ok(Self { encoded })
     }
 
-    /// Construct a persisted attribute map from complete values produced by
-    /// the core persisted encoder.
-    pub fn from_persisted_values(
+    /// Construct sent-value records, not provider-observed row attributes.
+    pub fn from_sent_values(
         encoded: impl IntoIterator<Item = (String, PersistedValue)>,
     ) -> Result<Self, PersistedAttributesError> {
         Ok(Self {
             encoded: encoded.into_iter().collect(),
         })
+    }
+
+    #[cfg(any(test, feature = "test-utils"))]
+    #[doc(hidden)]
+    pub fn from_persisted_values(
+        encoded: impl IntoIterator<Item = (String, PersistedValue)>,
+    ) -> Result<Self, PersistedAttributesError> {
+        Self::from_sent_values(encoded)
     }
 
     /// Decode a row with the write-only evidence belonging to that generation.
@@ -2198,7 +2205,19 @@ impl PersistedAttributes {
         write_only_attributes: &[String],
         nested_write_only: &NestedWriteOnlyRecord,
     ) -> Result<Self, PersistedAttributesError> {
-        let mut encoded = Self::decode_encoded_values(encoded)?;
+        let encoded = Self::decode_encoded_values(encoded)?;
+        Ok(Self::protect_row_lists(
+            encoded,
+            write_only_attributes,
+            nested_write_only,
+        ))
+    }
+
+    fn protect_row_lists(
+        mut encoded: BTreeMap<String, PersistedValue>,
+        write_only_attributes: &[String],
+        nested_write_only: &NestedWriteOnlyRecord,
+    ) -> Self {
         for (key, value) in &mut encoded {
             if write_only_attributes.contains(key) || !contains_secret_hash_view(value.view()) {
                 continue;
@@ -2212,7 +2231,7 @@ impl PersistedAttributes {
                     .expect("list protection preserves validated persisted encoding");
             }
         }
-        Ok(Self { encoded })
+        Self { encoded }
     }
 
     /// Decode sent-value records only. These never project onto a read list.
@@ -2341,6 +2360,124 @@ impl PersistedAttributes {
     }
 }
 
+/// Attributes and write-only evidence belonging to one state generation.
+///
+/// ```compile_fail,E0061
+/// use carina_core::provider::RowAttributes;
+/// let _ = RowAttributes::from_persisted_values(std::collections::BTreeMap::new(), vec![]);
+/// ```
+///
+/// Sent-value records cannot stand in for a row:
+///
+/// ```compile_fail,E0308
+/// use carina_core::provider::{PersistedAttributes, PersistedAttributesError};
+/// use carina_core::state_document::CurrentInstance;
+/// fn without_record() -> Result<CurrentInstance, PersistedAttributesError> {
+///     Ok(CurrentInstance::MissingIdentifier {
+///         attributes: PersistedAttributes::from_sent_values(std::collections::BTreeMap::new())?,
+///         partial_read: None,
+///     })
+/// }
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RowAttributes {
+    attributes: PersistedAttributes,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    write_only_attributes: Vec<String>,
+    nested_write_only: NestedWriteOnlyRecord,
+}
+
+impl RowAttributes {
+    pub fn from_persisted_values(
+        encoded: impl IntoIterator<Item = (String, PersistedValue)>,
+        write_only_attributes: Vec<String>,
+        nested_write_only: NestedWriteOnlyRecord,
+    ) -> Result<Self, PersistedAttributesError> {
+        let attributes = PersistedAttributes::protect_row_lists(
+            encoded.into_iter().collect(),
+            &write_only_attributes,
+            &nested_write_only,
+        );
+        Ok(Self {
+            attributes,
+            write_only_attributes,
+            nested_write_only,
+        })
+    }
+
+    pub(crate) fn from_state_row(
+        encoded: impl IntoIterator<Item = (String, serde_json::Value)>,
+        write_only_attributes: Vec<String>,
+        nested_write_only: NestedWriteOnlyRecord,
+    ) -> Result<Self, PersistedAttributesError> {
+        let attributes = PersistedAttributes::from_state_row(
+            encoded,
+            &write_only_attributes,
+            &nested_write_only,
+        )?;
+        Ok(Self {
+            attributes,
+            write_only_attributes,
+            nested_write_only,
+        })
+    }
+
+    pub fn attributes(&self) -> &PersistedAttributes {
+        &self.attributes
+    }
+    pub fn write_only_attributes(&self) -> &[String] {
+        &self.write_only_attributes
+    }
+    pub fn nested_write_only(&self) -> &NestedWriteOnlyRecord {
+        &self.nested_write_only
+    }
+    pub fn into_attributes(self) -> PersistedAttributes {
+        self.attributes
+    }
+
+    #[cfg(any(test, feature = "test-utils"))]
+    #[doc(hidden)]
+    pub fn for_test(
+        attributes: PersistedAttributes,
+        write_only_attributes: Vec<String>,
+        nested_write_only: NestedWriteOnlyRecord,
+    ) -> Self {
+        Self {
+            attributes,
+            write_only_attributes,
+            nested_write_only,
+        }
+    }
+
+    #[cfg(any(test, feature = "test-utils"))]
+    #[doc(hidden)]
+    pub fn attributes_mut_for_test(&mut self) -> &mut PersistedAttributes {
+        &mut self.attributes
+    }
+
+    #[cfg(any(test, feature = "test-utils"))]
+    #[doc(hidden)]
+    pub fn set_write_only_attributes_for_test(&mut self, value: Vec<String>) {
+        self.write_only_attributes = value;
+    }
+}
+
+impl std::ops::Deref for RowAttributes {
+    type Target = PersistedAttributes;
+    fn deref(&self) -> &Self::Target {
+        &self.attributes
+    }
+}
+
+fn same_write_only_segment(actual: &LeafPathSegment, saved: &LeafPathSegment) -> bool {
+    match (actual, saved) {
+        (LeafPathSegment::MapKey(actual), LeafPathSegment::StructField(saved)) => {
+            actual.expose_plaintext() == saved.as_str()
+        }
+        _ => actual == saved,
+    }
+}
+
 /// Match a recorded write-only field regardless of list element indexes.
 fn recorded_write_only_field(
     path: &[LeafPathSegment],
@@ -2353,13 +2490,7 @@ fn recorded_write_only_field(
                 .zip(recorded.segments())
                 .all(|(actual, saved)| match (actual, saved) {
                     (LeafPathSegment::ListIndex(_), LeafPathSegment::ListIndex(_)) => true,
-                    (LeafPathSegment::MapKey(actual), LeafPathSegment::StructField(saved)) => {
-                        actual.expose_plaintext() == saved.as_str()
-                    }
-                    (LeafPathSegment::MapKey(actual), LeafPathSegment::MapKey(saved)) => {
-                        actual == saved
-                    }
-                    _ => false,
+                    _ => same_write_only_segment(actual, saved),
                 })
     })
 }
@@ -2425,9 +2556,96 @@ fn protect_legacy_lists(
 #[serde(transparent)]
 pub struct NestedWriteOnlyRecord(BTreeMap<String, Vec<(LeafPath, PersistedValue)>>);
 
+/// Evidence for accepted list leaves in one top-level attribute.
+///
+/// ```compile_fail,E0423
+/// use carina_core::provider::AcceptedListLeaves;
+/// let _ = AcceptedListLeaves(&[]);
+/// ```
+#[derive(Debug, Clone, Copy)]
+pub struct AcceptedListLeaves<'a>(&'a [(LeafPath, PersistedValue)]);
+
+impl AcceptedListLeaves<'_> {
+    fn contains(self, path: &[LeafPathSegment]) -> bool {
+        self.0.iter().any(|(saved, _)| {
+            path.len() >= saved.segments().len()
+                && path
+                    .iter()
+                    .zip(saved.segments())
+                    .all(|(actual, saved)| same_write_only_segment(actual, saved))
+        })
+    }
+
+    /// Select missing material without inventing unaccepted list secrets.
+    pub fn retain_missing_value(self, value: &PersistedValue) -> Option<PersistedValue> {
+        self.retain_missing(value.view(), &mut Vec::new())
+            .map(|encoded| {
+                PersistedValue::from_serialized_json(encoded)
+                    .expect("pruning hashes preserves persisted encoding")
+            })
+    }
+
+    pub(crate) fn retain_missing(
+        self,
+        value: PersistedView<'_>,
+        path: &mut Vec<LeafPathSegment>,
+    ) -> Option<serde_json::Value> {
+        if !contains_secret_hash_view(value) {
+            return Some(value.to_owned_json());
+        }
+        let (value, has_hash) = self.prune_missing(value, path);
+        has_hash.then(|| value.expect("a retained hash has a containing value"))
+    }
+
+    fn prune_missing(
+        self,
+        value: PersistedView<'_>,
+        path: &mut Vec<LeafPathSegment>,
+    ) -> (Option<serde_json::Value>, bool) {
+        if value.is_redacted_secret() {
+            let keep = !path
+                .iter()
+                .any(|step| matches!(step, LeafPathSegment::ListIndex(_)))
+                || matches!(path.last(), Some(LeafPathSegment::ListIndex(_)))
+                || self.contains(path);
+            return (keep.then(|| value.to_owned_json()), keep);
+        }
+        let mut has_hash = false;
+        let encoded = if let Some(map) = value.as_map() {
+            map.filter_map_children(|key, child| {
+                path.push(LeafPathSegment::MapKey(key.to_string().into()));
+                let (value, kept) = self.prune_missing(child, path);
+                path.pop();
+                has_hash |= kept;
+                value
+            })
+        } else if let Some(list) = value.as_list() {
+            serde_json::Value::Array(
+                list.iter()
+                    .enumerate()
+                    .map(|(index, child)| {
+                        path.push(LeafPathSegment::ListIndex(index));
+                        let (value, kept) = self.prune_missing(child, path);
+                        path.pop();
+                        has_hash |= kept;
+                        value.unwrap_or(serde_json::Value::Null)
+                    })
+                    .collect(),
+            )
+        } else {
+            value.to_owned_json()
+        };
+        (Some(encoded), has_hash)
+    }
+}
+
 impl NestedWriteOnlyRecord {
     pub const fn new() -> Self {
         Self(BTreeMap::new())
+    }
+
+    pub fn accepted(&self, key: &str) -> AcceptedListLeaves<'_> {
+        AcceptedListLeaves(self.get(key).unwrap_or_default())
     }
 
     pub fn is_empty(&self) -> bool {
@@ -2663,6 +2881,7 @@ pub fn restrict_previous_secret_hashes_to_leaves(
 pub fn merge_previous_secret_hashes_into_provider_value(
     previous_value: &PersistedValue,
     provider_value: Option<&PersistedValue>,
+    accepted: AcceptedListLeaves<'_>,
 ) -> Result<Option<PersistedValue>, SerializationError> {
     Ok(match (secret_hash_shape(previous_value), provider_value) {
         (SecretHashShape::None, _) => None,
@@ -2683,93 +2902,146 @@ pub fn merge_previous_secret_hashes_into_provider_value(
             )?)
         }
         (SecretHashShape::TopLevel, _) => Some(previous_value.clone()),
-        (SecretHashShape::Nested, provider_value) => Some(
-            merge_previous_secret_hashes_into_provider_json(previous_value, provider_value)?,
-        ),
+        (SecretHashShape::Nested, provider_value) => {
+            merge_previous_secret_hashes_into_provider_json(
+                previous_value,
+                provider_value,
+                accepted,
+            )?
+        }
     })
 }
 
 fn merge_previous_secret_hashes_into_provider_json(
     previous_value: &PersistedValue,
     provider_value: Option<&PersistedValue>,
-) -> Result<PersistedValue, SerializationError> {
+    accepted: AcceptedListLeaves<'_>,
+) -> Result<Option<PersistedValue>, SerializationError> {
     let merged = merge_previous_secret_hashes_into_provider_json_inner(
         previous_value.view(),
         provider_value.map(PersistedValue::view),
+        accepted,
+        &mut Vec::new(),
     )?;
-    Ok(PersistedValue::from_serialized_json(merged)
-        .expect("merging validated persisted trees preserves the host namespace"))
+    Ok(merged.map(|merged| {
+        PersistedValue::from_serialized_json(merged)
+            .expect("merging validated persisted trees preserves the host namespace")
+    }))
 }
 
 fn merge_previous_secret_hashes_into_provider_json_inner(
     previous_value: PersistedView<'_>,
     provider_value: Option<PersistedView<'_>>,
-) -> Result<serde_json::Value, SerializationError> {
+    accepted: AcceptedListLeaves<'_>,
+    path: &mut Vec<LeafPathSegment>,
+) -> Result<Option<serde_json::Value>, SerializationError> {
     if previous_value.is_redacted_secret() {
         let Some(provider_value) = provider_value.filter(|value| !value.is_null()) else {
-            return Ok(previous_value.to_owned_json());
+            return Ok(Some(previous_value.to_owned_json()));
         };
         match secret_hash_shape_view(provider_value) {
-            SecretHashShape::TopLevel => return Ok(provider_value.to_owned_json()),
-            SecretHashShape::Nested => return Ok(previous_value.to_owned_json()),
+            SecretHashShape::TopLevel => return Ok(Some(provider_value.to_owned_json())),
+            SecretHashShape::Nested => return Ok(Some(previous_value.to_owned_json())),
             SecretHashShape::None => {}
         }
-        return hash_provider_view_as_secret(provider_value, Some(previous_value));
+        return hash_provider_view_as_secret(provider_value, Some(previous_value)).map(Some);
     }
 
     if let Some(previous_map) = previous_value.as_map() {
         let Some(provider_map) = provider_value.and_then(PersistedView::as_map) else {
-            return Ok(previous_value.to_owned_json());
+            return protect_missing_previous_container(
+                previous_value,
+                provider_value,
+                accepted,
+                path,
+            );
         };
-        let replacements = previous_map
+        let mut replacements = Vec::new();
+        for (key, previous_child) in previous_map
             .iter()
             .filter(|(_, previous_child)| contains_secret_hash_view(*previous_child))
-            .map(|(key, previous_child)| {
+        {
+            path.push(LeafPathSegment::MapKey(key.to_string().into()));
+            let value = if let Some(provider_child) = provider_map.get(key) {
                 merge_previous_secret_hashes_into_provider_json_inner(
                     previous_child,
-                    provider_map.get(key),
-                )
-                .map(|value| (key.to_string(), value))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        return Ok(provider_map.replacing_children(replacements));
+                    Some(provider_child),
+                    accepted,
+                    path,
+                )?
+            } else {
+                accepted.retain_missing(previous_child, path)
+            };
+            path.pop();
+            if let Some(value) = value {
+                replacements.push((key.to_string(), value));
+            }
+        }
+        return Ok(Some(provider_map.replacing_children(replacements)));
     }
 
     if let Some(previous_items) = previous_value.as_list() {
-        let Some(provider_value) = provider_value else {
-            return Ok(previous_value.to_owned_json());
+        let Some(provider_items) = provider_value.and_then(PersistedView::as_list) else {
+            return protect_missing_previous_container(
+                previous_value,
+                provider_value,
+                accepted,
+                path,
+            );
         };
-        let Some(provider_items) = provider_value.as_list() else {
-            return Ok(previous_value.to_owned_json());
-        };
+        let provider_value = provider_value.expect("a provider list was selected");
         if !previous_secret_hash_array_alignment_is_trusted(previous_items, provider_items) {
             // With untrusted alignment, fall back to the masked provider value
             // as on main. Remaining leaf leaks inside reordered/resized lists
             // are tracked in carina-rs/carina#4592.
             if secret_hash_shape_view(provider_value) == SecretHashShape::Nested {
-                return Ok(provider_value.to_owned_json());
+                return Ok(Some(provider_value.to_owned_json()));
             }
-            return hash_provider_view_as_secret(provider_value, Some(previous_value));
+            return hash_provider_view_as_secret(provider_value, Some(previous_value)).map(Some);
         }
         let replacements = previous_items
             .iter()
             .enumerate()
             .filter(|(_, previous_child)| contains_secret_hash_view(*previous_child))
             .map(|(index, previous_child)| {
-                merge_previous_secret_hashes_into_provider_json_inner(
+                path.push(LeafPathSegment::ListIndex(index));
+                let value = merge_previous_secret_hashes_into_provider_json_inner(
                     previous_child,
                     provider_items.get(index),
-                )
-                .map(|value| (index, value))
+                    accepted,
+                    path,
+                );
+                path.pop();
+                value.map(|value| value.map(|value| (index, value)))
             })
             .collect::<Result<Vec<_>, _>>()?;
-        return Ok(provider_items.replacing_children(replacements));
+        return Ok(Some(
+            provider_items.replacing_children(replacements.into_iter().flatten()),
+        ));
     }
 
-    Ok(provider_value.map_or_else(
+    Ok(Some(provider_value.map_or_else(
         || previous_value.to_owned_json(),
         PersistedView::to_owned_json,
-    ))
+    )))
+}
+
+fn protect_missing_previous_container(
+    previous: PersistedView<'_>,
+    provider: Option<PersistedView<'_>>,
+    accepted: AcceptedListLeaves<'_>,
+    path: &mut Vec<LeafPathSegment>,
+) -> Result<Option<serde_json::Value>, SerializationError> {
+    if let Some(value) = accepted.retain_missing(previous, path) {
+        return Ok(Some(value));
+    }
+    match provider {
+        None => Ok(None),
+        Some(value) if value.is_null() || value.is_redacted_secret() => {
+            Ok(Some(value.to_owned_json()))
+        }
+        Some(value) => hash_provider_view_as_secret(value, Some(previous)).map(Some),
+    }
 }
 
 fn previous_secret_hash_array_alignment_is_trusted(
@@ -13852,6 +14124,151 @@ mod tests {
     }
 
     #[test]
+    fn list_grafts_require_exact_accepted_paths_in_both_merge_walkers() {
+        let secret = Value::Deferred(DeferredValue::Secret(
+            crate::resource::SecretPayload::from_observation(Value::Concrete(
+                ConcreteValue::String("missing-list-secret".into()),
+            )),
+        ));
+        let private_map = Value::Concrete(ConcreteValue::Map(IndexMap::from([(
+            "token".into(),
+            secret.clone(),
+        )])));
+        for private in [
+            private_map.clone(),
+            Value::Concrete(ConcreteValue::List(vec![private_map])),
+        ] {
+            let desired = Value::Concrete(ConcreteValue::List(
+                ["a", "b"]
+                    .into_iter()
+                    .map(|name| {
+                        Value::Concrete(ConcreteValue::Map(IndexMap::from([
+                            (
+                                "public".into(),
+                                Value::Concrete(ConcreteValue::String(name.into())),
+                            ),
+                            ("private".into(), private.clone()),
+                        ])))
+                    })
+                    .collect(),
+            ));
+            let previous = PersistedValue::encode_desired_value(&desired, None).unwrap();
+            let mut path = vec![
+                LeafPathSegment::ListIndex(0),
+                LeafPathSegment::StructField("private".into()),
+            ];
+            if matches!(private, Value::Concrete(ConcreteValue::List(_))) {
+                path.push(LeafPathSegment::ListIndex(0));
+            }
+            path.push(LeafPathSegment::StructField("token".into()));
+            let hash = PersistedValue::encode_desired_value(&secret, None).unwrap();
+            let record = NestedWriteOnlyRecord(BTreeMap::from([(
+                "value".into(),
+                vec![(LeafPath::from_segments(path), hash)],
+            )]));
+            let empty = NestedWriteOnlyRecord::new();
+            for provider_json in [
+                serde_json::json!([{"public": "a"}, {"public": "b"}]),
+                serde_json::json!([{"public": "a", "private": "provider"}, {"public": "b", "private": "provider"}]),
+                serde_json::json!([{"public": "a", "private": null}, {"public": "b", "private": null}]),
+            ] {
+                let provider = PersistedValue::from_serialized_json(provider_json.clone()).unwrap();
+                for evidence in [&record, &empty] {
+                    let merged = [
+                        crate::value::merge_secrets_into_provider_json(
+                            &desired,
+                            &provider,
+                            Some(&previous),
+                            evidence.accepted("value"),
+                        )
+                        .unwrap(),
+                        merge_previous_secret_hashes_into_provider_value(
+                            &previous,
+                            Some(&provider),
+                            evidence.accepted("value"),
+                        )
+                        .unwrap()
+                        .unwrap(),
+                    ];
+                    for value in merged {
+                        let mut expected = provider_json.clone();
+                        for index in 0..2 {
+                            if index == 0 && !evidence.is_empty() {
+                                expected[index]["private"] =
+                                    previous.as_json()[index]["private"].clone();
+                            } else if provider_json[index]["private"].is_string() {
+                                let marker = &value.as_json()[index]["private"];
+                                let hash = marker[crate::value::PERSISTED_SECRET_KEY]
+                                    .as_str()
+                                    .and_then(RedactedSecretHash::from_encoded_digest)
+                                    .expect("returned scalar must be hashed");
+                                assert!(hash.verify(br#""provider""#));
+                                expected[index]["private"] = marker.clone();
+                            }
+                        }
+                        assert_eq!(value.as_json(), &expected);
+                        assert!(!value.as_json().to_string().contains("\"provider\""));
+                    }
+                }
+            }
+            let provider =
+                PersistedValue::from_serialized_json(serde_json::json!("provider")).unwrap();
+            for value in [
+                crate::value::merge_secrets_into_provider_json(
+                    &desired,
+                    &provider,
+                    Some(&previous),
+                    empty.accepted("value"),
+                )
+                .unwrap(),
+                merge_previous_secret_hashes_into_provider_value(
+                    &previous,
+                    Some(&provider),
+                    empty.accepted("value"),
+                )
+                .unwrap()
+                .unwrap(),
+            ] {
+                let hash = value.as_json()[crate::value::PERSISTED_SECRET_KEY]
+                    .as_str()
+                    .and_then(RedactedSecretHash::from_encoded_digest)
+                    .expect("mismatched list must mask the scalar");
+                assert!(hash.verify(br#""provider""#));
+                assert!(!value.as_json().to_string().contains("\"provider\""));
+            }
+            let null = PersistedValue::from_serialized_json(serde_json::Value::Null).unwrap();
+            assert_eq!(
+                crate::value::merge_secrets_into_provider_json(
+                    &desired,
+                    &null,
+                    Some(&previous),
+                    empty.accepted("value")
+                )
+                .unwrap(),
+                null
+            );
+            assert_eq!(
+                merge_previous_secret_hashes_into_provider_value(
+                    &previous,
+                    Some(&null),
+                    empty.accepted("value")
+                )
+                .unwrap(),
+                Some(null)
+            );
+            assert!(
+                merge_previous_secret_hashes_into_provider_value(
+                    &previous,
+                    None,
+                    empty.accepted("value")
+                )
+                .unwrap()
+                .is_none()
+            );
+        }
+    }
+
+    #[test]
     fn merge_previous_secret_hashes_keeps_opaque_ancestors_above_masked_subtrees() {
         let secret = |text: &str| {
             PersistedValue::encode_desired_value(
@@ -13892,10 +14309,13 @@ mod tests {
                 ),
                 (list(&previous), list(&provider), list(&previous)),
             ] {
-                let merged =
-                    merge_previous_secret_hashes_into_provider_value(&previous, Some(&provider))
-                        .expect("masked descendants cannot prevent whole-hash protection")
-                        .expect("the previous value contains a secret hash");
+                let merged = merge_previous_secret_hashes_into_provider_value(
+                    &previous,
+                    Some(&provider),
+                    NestedWriteOnlyRecord::new().accepted("value"),
+                )
+                .expect("masked descendants cannot prevent whole-hash protection")
+                .expect("the previous value contains a secret hash");
                 assert!(
                     merged == expected,
                     "opaque ancestors must retain their whole hash while public siblings update"
@@ -13932,10 +14352,13 @@ mod tests {
             serde_json::json!([{"port": 80, "token": provider_token.as_json()}]),
         ] {
             let provider = PersistedValue::from_serialized_json(provider_json).unwrap();
-            let merged =
-                merge_previous_secret_hashes_into_provider_value(&previous, Some(&provider))
-                    .expect("an unaligned masked list must fall back to the provider value")
-                    .expect("the previous list contains secret hashes");
+            let merged = merge_previous_secret_hashes_into_provider_value(
+                &previous,
+                Some(&provider),
+                NestedWriteOnlyRecord::new().accepted("value"),
+            )
+            .expect("an unaligned masked list must fall back to the provider value")
+            .expect("the previous list contains secret hashes");
             assert!(merged == provider, "the masked provider list must be kept");
             assert!(
                 !merged.as_json().to_string().contains("fixture-secret-4570"),
@@ -13948,10 +14371,13 @@ mod tests {
             }
             let material = serde_json::to_vec(&plaintext_json).unwrap();
             let plaintext = PersistedValue::from_serialized_json(plaintext_json).unwrap();
-            let merged =
-                merge_previous_secret_hashes_into_provider_value(&previous, Some(&plaintext))
-                    .expect("an unaligned plaintext list can still be hashed whole")
-                    .unwrap();
+            let merged = merge_previous_secret_hashes_into_provider_value(
+                &previous,
+                Some(&plaintext),
+                NestedWriteOnlyRecord::new().accepted("value"),
+            )
+            .expect("an unaligned plaintext list can still be hashed whole")
+            .unwrap();
             let hash = merged.as_json()[crate::value::PERSISTED_SECRET_KEY]
                 .as_str()
                 .and_then(RedactedSecretHash::from_encoded_digest)
@@ -13991,9 +14417,13 @@ mod tests {
         ]))
         .unwrap();
 
-        let merged = merge_previous_secret_hashes_into_provider_value(&previous, Some(&provider))
-            .expect("a newly masked field must fall back to the provider list")
-            .expect("the previous list contains a secret hash");
+        let merged = merge_previous_secret_hashes_into_provider_value(
+            &previous,
+            Some(&provider),
+            NestedWriteOnlyRecord::new().accepted("value"),
+        )
+        .expect("a newly masked field must fall back to the provider list")
+        .expect("the previous list contains a secret hash");
         assert!(merged == provider, "the masked provider list must be kept");
         assert!(
             merged.as_json()[0]["note"][crate::value::PERSISTED_SECRET_KEY].is_string(),
@@ -14036,10 +14466,13 @@ mod tests {
                 (map(&previous), map(&provider), map(&expected)),
                 (list(&previous), list(&provider), list(&expected)),
             ] {
-                let merged =
-                    merge_previous_secret_hashes_into_provider_value(&previous, Some(&provider))
-                        .expect("available material can be merged")
-                        .unwrap();
+                let merged = merge_previous_secret_hashes_into_provider_value(
+                    &previous,
+                    Some(&provider),
+                    NestedWriteOnlyRecord::new().accepted("value"),
+                )
+                .expect("available material can be merged")
+                .unwrap();
                 if already_hashed {
                     assert!(merged == expected, "an existing provider hash must win");
                 }

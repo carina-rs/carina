@@ -2752,9 +2752,9 @@ pub(crate) fn apply_value_path_segment<P: PlaceholderKind, B: BindingAddress>(
     if let Some(root) = base.as_concrete() {
         return select_concrete_segment(root, &step, miss_policy);
     }
-    if matches!(&base, Value::Deferred(DeferredValue::Secret(_))) {
+    if let Value::Deferred(DeferredValue::Secret(payload)) = &base {
         return Err(ValueAccessError::Classification {
-            error: Box::new(SecretInPublicPosition.into()),
+            error: Box::new(SecretInPublicPosition::from_payload(payload).into()),
         });
     }
     // Syntax construction retains both coalesce operands. Resolution owns
@@ -2787,9 +2787,9 @@ fn select_classified_segment<P: PlaceholderKind, B: BindingAddress>(
     miss_policy: AccessMissPolicy,
 ) -> Result<ValuePathSegmentResult<P, B>, ValueAccessError> {
     use knowledge::ClassifiedRef;
-    if base.secret().is_some() {
+    if let Some(payload) = base.secret() {
         return Err(ValueAccessError::Classification {
-            error: Box::new(SecretInPublicPosition.into()),
+            error: Box::new(SecretInPublicPosition::from_payload(payload).into()),
         });
     }
     match base {
@@ -6232,12 +6232,12 @@ mod value_shape {
         fn admit_reference<B: super::BindingAddress>(
             _: &Self::ReferencePayload<B>,
         ) -> Result<(), super::SecretInPublicPosition> {
-            Err(super::SecretInPublicPosition)
+            Err(super::SecretInPublicPosition::ProtectedValue)
         }
         fn admit_conversion<B: super::BindingAddress>(
             _: &Self::ConversionPayload<B>,
         ) -> Result<(), super::SecretInPublicPosition> {
-            Err(super::SecretInPublicPosition)
+            Err(super::SecretInPublicPosition::ProtectedValue)
         }
     }
     #[derive(Clone, Debug)]

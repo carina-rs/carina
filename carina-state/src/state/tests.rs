@@ -3762,7 +3762,7 @@ fn carried_list_pending_removal_transfers_across_unique_reorder() {
 }
 
 #[test]
-fn carried_list_with_secret_field_still_pairs_by_ordinary_identity_fields() {
+fn carried_unrecorded_secret_list_stays_opaque_without_element_identity() {
     let authored_rule = |port: i64, description: Option<&str>, token: &str| {
         let Value::Concrete(ConcreteValue::Map(mut fields)) = list_rule(port, description) else {
             unreachable!("list_rule always returns a map");
@@ -3841,6 +3841,141 @@ fn carried_list_with_secret_field_still_pairs_by_ordinary_identity_fields() {
         &fresh,
         Some(&prior),
         None,
+        RowBasis::Carried,
+        None,
+    )
+    .expect("unrecorded list secrets remain protected");
+    let rules = carried
+        .persisted_attributes()
+        .unwrap()
+        .encoded_value("rules")
+        .unwrap()
+        .as_json();
+    assert_eq!(rules.as_object().unwrap().len(), 1);
+    assert!(rules[carina_core::value::PERSISTED_SECRET_KEY].is_string());
+    let serialized = serde_json::to_string(&carried).unwrap();
+    assert!(!serialized.contains("\"alpha\""));
+    assert!(!serialized.contains("\"beta\""));
+}
+
+#[test]
+fn carried_list_with_secret_field_still_pairs_by_ordinary_identity_fields() {
+    use carina_core::schema::{
+        PatternAttributeSchema as Attr, PatternAttributeType as Ty, PatternResourceSchema,
+        PatternStructField as Field,
+    };
+    let schema = PatternResourceSchema::new("listener.Listener")
+        .attribute(
+            Attr::optional(
+                "rules",
+                Ty::list(Ty::struct_(
+                    "Rule",
+                    vec![
+                        Field::required("port", Ty::int()).build(),
+                        Field::optional("description", Ty::string()).build(),
+                        Field::optional("token", Ty::string()).write_only().build(),
+                    ],
+                )),
+            )
+            .build(),
+        )
+        .validate()
+        .expect("write-only list field schema validates");
+    let mut schemas = SchemaRegistry::new();
+    schemas.insert("mock", schema.clone());
+    let authored_rule = |port: i64, description: Option<&str>, token: &str| {
+        let Value::Concrete(ConcreteValue::Map(mut fields)) = list_rule(port, description) else {
+            unreachable!("list_rule always returns a map");
+        };
+        fields.insert(
+            "token".to_string(),
+            Value::Deferred(DeferredValue::Secret(
+                carina_core::resource::SecretPayload::from_observation(Value::Concrete(
+                    ConcreteValue::String(token.to_string().into()),
+                )),
+            )),
+        );
+        Value::Concrete(ConcreteValue::Map(fields))
+    };
+    let applied = Resource::with_provider("mock", "listener.Listener", "listener", None)
+        .with_attribute(
+            "rules",
+            Value::Concrete(ConcreteValue::List(vec![
+                authored_rule(80, Some("web"), "alpha"),
+                authored_rule(443, None, "beta"),
+            ])),
+        );
+    let prior_provider = State::existing(
+        applied.id.clone(),
+        HashMap::from([(
+            "rules".to_string(),
+            Value::Concrete(ConcreteValue::List(vec![
+                list_rule(80, Some("web")),
+                list_rule(443, None),
+            ])),
+        )]),
+    )
+    .with_identifier("listener-id");
+    let accepted = AcceptedRequest::from_create_permit_for_test(
+        &prepared_write::create_permit_with_schemas(&applied, &schemas),
+    );
+    let prior = resource_state_from_provider_state_for_resource_and_schema_for_test(
+        &resolved(&applied),
+        &prior_provider,
+        None,
+        Some(schema.as_schema()),
+        RowBasis::Applied(&accepted),
+        None,
+    )
+    .expect("initial row with secret-bearing list elements");
+    let leaves = prior
+        .nested_write_only()
+        .get("rules")
+        .expect("accepted token leaves are recorded");
+    assert_eq!(leaves.len(), 2);
+    assert!(
+        leaves
+            .iter()
+            .all(|(_, value)| value.as_json()["$secret"].is_string())
+    );
+    let stored_rules = prior
+        .persisted_attributes()
+        .unwrap()
+        .encoded_value("rules")
+        .unwrap()
+        .as_json()
+        .as_array()
+        .expect("accepted secret leaves stay inside the list");
+    assert!(
+        stored_rules
+            .iter()
+            .all(|rule| rule["token"]["$secret"].is_string())
+    );
+
+    let desired = Resource::with_provider("mock", "listener.Listener", "listener", None)
+        .with_attribute(
+            "rules",
+            Value::Concrete(ConcreteValue::List(vec![
+                authored_rule(443, None, "beta"),
+                authored_rule(80, None, "alpha"),
+            ])),
+        );
+    let fresh = State::existing(
+        desired.id.clone(),
+        HashMap::from([(
+            "rules".to_string(),
+            Value::Concrete(ConcreteValue::List(vec![
+                list_rule(443, None),
+                list_rule(80, Some("web")),
+            ])),
+        )]),
+    )
+    .with_identifier("listener-id");
+    let carried = resource_state_from_provider_state_for_resource_and_schema_for_test(
+        &resolved(&desired),
+        &fresh,
+        Some(&prior),
+        Some(schema.as_schema()),
         RowBasis::Carried,
         None,
     )
@@ -7718,6 +7853,7 @@ fn applied_previous_secret_hash_authority_requires_known_public_desired() {
                 None,
                 true,
                 Some(desired_value_comparison_for_test(None)),
+                &NestedWriteOnlyRecord::new(),
             )
             .expect("protect provider material");
             let stored = selected
@@ -7844,7 +7980,7 @@ fn assert_retained_leaf_beside_desired_secret_is_protected(
     previous: &PersistedAttributes,
     observed_retained: &str,
 ) {
-    let (attributes, _) = selected.finish().unwrap();
+    let attributes = selected.finish(NestedWriteOnlyRecord::new()).unwrap();
     let tags = attributes.encoded_value("tags").unwrap().as_json();
     let previous_tags = previous.encoded_value("tags").unwrap().as_json();
     assert!(
@@ -7883,6 +8019,7 @@ fn assert_protect_observation_retained_leaf_beside_desired_secret(has_final_desi
                 has_final_desired.then_some(&final_desired),
                 None,
                 Some(desired_value_comparison_for_test(None)),
+                &NestedWriteOnlyRecord::new(),
             )
             .unwrap();
         assert_retained_leaf_beside_desired_secret_is_protected(
@@ -7935,6 +8072,7 @@ fn previous_secret_hash_unsent_update_beside_desired_secret_keeps_retained_leaf(
                     None,
                     true,
                     Some(desired_value_comparison_for_test(None)),
+                    &NestedWriteOnlyRecord::new(),
                 )
                 .unwrap();
             assert_retained_leaf_beside_desired_secret_is_protected(
@@ -8157,7 +8295,7 @@ fn previous_secret_hash_grafted_nested_dollar_key_is_leaf_precise() {
 }
 
 #[test]
-fn previous_secret_hash_grafted_subtree_reuses_list_alignment_policy() {
+fn previous_secret_hash_grafted_list_without_accepted_leaves_is_opaque() {
     use carina_core::schema::{LeafPath, LeafPathSegment};
     let text = |text: &str| Value::Concrete(ConcreteValue::String(text.into()));
     let secret = Value::Deferred(DeferredValue::Secret(
@@ -8186,24 +8324,17 @@ fn previous_secret_hash_grafted_subtree_reuses_list_alignment_policy() {
         item("first", text("fixture-secret-4570")),
         item("second", text("visible")),
     ];
-    for (label, previous, provider, whole) in [
-        (
-            "matching anchors",
-            anchored.clone(),
-            observed.clone(),
-            false,
-        ),
+    for (label, previous, provider) in [
+        ("matching anchors", anchored.clone(), observed.clone()),
         (
             "reordered anchors",
             anchored.clone(),
             observed.iter().rev().cloned().collect(),
-            true,
         ),
         (
             "different lengths",
             anchored.clone(),
             vec![observed[0].clone()],
-            true,
         ),
         (
             "changed anchor",
@@ -8212,13 +8343,11 @@ fn previous_secret_hash_grafted_subtree_reuses_list_alignment_policy() {
                 item("changed", text("fixture-secret-4570")),
                 observed[1].clone(),
             ],
-            true,
         ),
         (
             "scalar elements",
             vec![secret.clone(), text("visible")],
             vec![text("fixture-secret-4570"), text("visible")],
-            true,
         ),
         (
             "no public anchors",
@@ -8230,7 +8359,6 @@ fn previous_secret_hash_grafted_subtree_reuses_list_alignment_policy() {
                 "payload".into(),
                 text("fixture-secret-4570"),
             )])))],
-            true,
         ),
     ] {
         let row = previous_secret_hash_grafted_map_row(
@@ -8242,22 +8370,11 @@ fn previous_secret_hash_grafted_subtree_reuses_list_alignment_policy() {
         );
         let attributes = row.persisted_attributes().unwrap();
         let tags = attributes.encoded_value("tags").unwrap().as_json();
-        assert_eq!(
+        assert!(
             tags["retained"][carina_core::value::PERSISTED_SECRET_KEY].is_string(),
-            whole,
             "{label}"
         );
-        if !whole {
-            assert!(
-                tags["retained"][0]["payload"][carina_core::value::PERSISTED_SECRET_KEY]
-                    .is_string(),
-                "{label}"
-            );
-            assert!(
-                tags["retained"][1]["payload"] == "visible",
-                "aligned public members stay public"
-            );
-        }
+        assert!(!serde_json::to_string(&row).unwrap().contains("\"visible\""));
         assert!(
             tags["other"] == "public",
             "public leaf outside the grafted list is released: {label}"
@@ -8856,6 +8973,7 @@ fn observation_previous_secret_hashes_without_final_desired_always_protect() {
         None,
         None,
         Some(desired_value_comparison_for_test(None)),
+        &NestedWriteOnlyRecord::new(),
     )
     .unwrap();
     let stored = selected.encoded["computed"].decode().unwrap();
@@ -8953,6 +9071,7 @@ fn retained_write_only_previous_hash_cannot_prove_plaintext_equality() {
         None,
         true,
         Some(desired_value_comparison_for_test(None)),
+        &NestedWriteOnlyRecord::new(),
     )
     .unwrap();
     assert!(selected.encoded.get("computed") == Some(&previous_value));
@@ -9541,6 +9660,7 @@ fn observation_previous_secret_hashes_release_only_equal_public_values() {
         Option<&FinalDesiredAttributes>,
         Option<&PersistedAttributes>,
         Option<DesiredValueComparison<'_>>,
+        &NestedWriteOnlyRecord,
     ) -> Result<SelectedStateAttributes, SerializationError>;
     const _: ObservationProtection = SelectedStateAttributes::protect_observation::<()>;
 
@@ -9897,6 +10017,183 @@ fn nested_write_only_state_fixture(
         .build(),
     );
     (resource, schema)
+}
+
+fn accepted_list_state_fixture() -> (Resource, ResourceSchema, State) {
+    use carina_core::schema::{
+        CompiledAttributeSchema as Attr, CompiledAttributeType as Ty, CompiledStructField as Field,
+    };
+    let entry = |name: &str| {
+        Value::Concrete(ConcreteValue::Map(IndexMap::from([(
+            "public".into(),
+            Value::Concrete(ConcreteValue::String(name.into())),
+        )])))
+    };
+    let mut private = entry("a");
+    let Value::Concrete(ConcreteValue::Map(fields)) = &mut private else {
+        unreachable!()
+    };
+    fields.insert(
+        "client_secret".into(),
+        Value::Deferred(carina_core::resource::DeferredValue::Secret(
+            carina_core::resource::SecretPayload::from_observation(Value::Concrete(
+                ConcreteValue::String("LIST_ACCEPTANCE_CANARY".into()),
+            )),
+        )),
+    );
+    let resource = Resource::with_provider("mock", "test.Resource", "list", None).with_attribute(
+        "actions",
+        Value::Concrete(ConcreteValue::List(vec![private, entry("b")])),
+    );
+    let schema = ResourceSchema::new("test.Resource").attribute(
+        Attr::optional(
+            "actions",
+            Ty::list(Ty::struct_(
+                "Action",
+                vec![
+                    Field::optional("public", Ty::string()).build(),
+                    Field::optional("client_secret", Ty::string())
+                        .write_only()
+                        .build(),
+                ],
+            )),
+        )
+        .build(),
+    );
+    let observed = State::existing(
+        resource.id.clone(),
+        BTreeMap::from([(
+            "actions".into(),
+            Value::Concrete(ConcreteValue::List(vec![entry("a"), entry("b")])),
+        )]),
+    )
+    .with_identifier("list-id");
+    (resource, schema, observed)
+}
+
+fn accepted_list_row(
+    resource: &Resource,
+    schema: &ResourceSchema,
+    observed: &State,
+) -> ResourceState {
+    let accepted = AcceptedRequest::from_update_permit_for_test(&prepared_write::update_permit(
+        resource,
+        observed.to_snapshot(),
+        &["actions"],
+    ));
+    resource_state_from_provider_state_for_resource_and_schema_for_test(
+        &resolved(resource),
+        observed,
+        None,
+        Some(schema),
+        RowBasis::Applied(&accepted),
+        None,
+    )
+    .unwrap()
+}
+
+#[test]
+fn deposed_accepted_list_row_is_unchanged_by_save_and_load() {
+    let (resource, schema, observed) = accepted_list_state_fixture();
+    let mut row = accepted_list_row(&resource, &schema, &observed);
+    assert!(
+        row.persisted_attributes()
+            .unwrap()
+            .encoded_value("actions")
+            .unwrap()
+            .as_json()
+            .is_array()
+    );
+    let attributes = row
+        .deposed_attributes_from_current_generation(&resolved(&resource), Some(&schema))
+        .unwrap();
+    row.deposed.push(DeposedInstance::from_persisted_attributes(
+        DeposedKey::new_unique(),
+        "old-list-id".into(),
+        None,
+        attributes,
+        Default::default(),
+    ));
+    let mut state = StateFile::new();
+    state.upsert_resource(row).unwrap();
+    let before = serde_json::to_value(&state).unwrap();
+    let reloaded = load_state(&serde_json::to_string(&state).unwrap()).unwrap();
+    assert_eq!(serde_json::to_value(reloaded).unwrap(), before);
+    assert!(before["resources"][0]["deposed"][0]["attributes"]["actions"]["$secret"].is_string());
+}
+
+#[test]
+fn unaccepted_list_leaf_returned_by_provider_is_masked_before_storage() {
+    let (resource, schema, mut observed) = accepted_list_state_fixture();
+    let Value::Concrete(ConcreteValue::List(actions)) =
+        observed.attributes.get_mut("actions").unwrap()
+    else {
+        unreachable!()
+    };
+    let Value::Concrete(ConcreteValue::Map(fields)) = &mut actions[0] else {
+        unreachable!()
+    };
+    fields.insert(
+        "client_secret".into(),
+        Value::Concrete(ConcreteValue::String("LIST_ACCEPTANCE_CANARY".into())),
+    );
+    let row = resource_state_from_provider_state_for_resource_and_schema_for_test(
+        &resolved(&resource),
+        &observed,
+        None,
+        Some(&schema),
+        RowBasis::Imported,
+        None,
+    )
+    .unwrap();
+    assert!(row.nested_write_only().is_empty());
+    let encoded = serde_json::to_value(&row).unwrap();
+    assert!(encoded["current"]["attributes"]["actions"]["$secret"].is_string());
+    assert!(!encoded.to_string().contains("LIST_ACCEPTANCE_CANARY"));
+}
+
+#[test]
+fn accepted_list_leaf_still_grafts_at_its_desired_index_after_reversed_read() {
+    let (resource, schema, mut observed) = accepted_list_state_fixture();
+    let previous = accepted_list_row(&resource, &schema, &observed);
+    let hash = previous
+        .persisted_attributes()
+        .unwrap()
+        .encoded_value("actions")
+        .unwrap()
+        .as_json()[0]["client_secret"]
+        .clone();
+    let Value::Concrete(ConcreteValue::List(actions)) =
+        observed.attributes.get_mut("actions").unwrap()
+    else {
+        unreachable!()
+    };
+    actions.reverse();
+    let row = resource_state_from_provider_state_for_resource_and_schema_for_test(
+        &resolved(&resource),
+        &observed,
+        Some(&previous),
+        Some(&schema),
+        RowBasis::Carried,
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        row.persisted_attributes()
+            .unwrap()
+            .encoded_value("actions")
+            .unwrap()
+            .as_json(),
+        &serde_json::json!([
+            {"public": "b", "client_secret": hash}, {"public": "a"},
+        ])
+    );
+    assert_eq!(row.nested_write_only(), previous.nested_write_only());
+    assert!(
+        !serde_json::to_string(&row)
+            .unwrap()
+            .contains("LIST_ACCEPTANCE_CANARY")
+    );
 }
 
 #[test]
@@ -10454,13 +10751,11 @@ fn unobserved_read_failed_observation_records_identifier_and_provider_error_deta
 
 #[test]
 fn identified_create_records_nested_leaf_from_desired_under_ancestor_secret_wrappers() {
-    use carina_core::differ::Diff;
     use carina_core::provider::{
         AppliedIdentifier, AppliedState, HostCreateFailureKind as CreateFailureKind, Observation,
         PendingToken, PersistedAttributes, ProviderError, ReadOutcome, Sent,
     };
-    use carina_core::resource::{ConcreteValue, DeferredValue, Resource, State, Value};
-    use carina_core::schema::SchemaRegistry;
+    use carina_core::resource::{ConcreteValue, DeferredValue, Resource, Value};
 
     let issuer = || Value::Concrete(ConcreteValue::String("https://issuer.example.com".into()));
     let action = |config| {
@@ -10632,34 +10927,17 @@ fn identified_create_records_nested_leaf_from_desired_under_ancestor_secret_wrap
             "the projected client secret must be hashed"
         );
 
-        let current = State::existing(
-            resource.id.clone(),
-            row.persisted_attributes()
-                .expect("observed create has stored attributes")
-                .to_values(),
-        )
-        .with_identifier(identifier.as_str());
-        let mut state_file = StateFile::new();
-        state_file
-            .upsert_resource(row.clone())
-            .expect("observed row has a unique address");
-        let mut schemas = SchemaRegistry::new();
-        schemas.insert("mock", schema.clone());
-        let saved = state_file.build_saved_attrs().lift(&schemas);
-
-        assert!(
-            matches!(
-                diff(
-                    &resolved(&resource),
-                    &current,
-                    &saved,
-                    Some(&row_view(&row)),
-                    Some(schema.as_schema()),
-                ),
-                Diff::NoChange(_)
-            ),
-            "the next plan must converge instead of replacing the create-only bearing attribute"
-        );
+        let stored = row
+            .persisted_attributes()
+            .unwrap()
+            .encoded_value("default_actions")
+            .unwrap()
+            .as_json();
+        assert_eq!(stored.as_object().unwrap().len(), 1);
+        assert!(stored[carina_core::value::PERSISTED_SECRET_KEY].is_string());
+        let serialized = serde_json::to_string(&row).unwrap();
+        assert!(!serialized.contains("accepted-secret"));
+        assert!(!serialized.contains("https://issuer.example.com"));
     }
 }
 
@@ -11353,7 +11631,7 @@ fn test_from_provider_state_secret_in_map_preserves_provider_extra_keys() {
 }
 
 #[test]
-fn test_from_provider_state_secret_in_list_stored_as_hash() {
+fn unrecorded_secret_list_element_protects_the_whole_attribute() {
     use carina_core::resource::{
         ConcreteValue, DeferredValue, Resource, State as ProviderState, Value,
     };
@@ -11405,14 +11683,12 @@ fn test_from_provider_state_secret_in_list_stored_as_hash() {
         "values",
     )
     .unwrap();
-    let values_arr = values_json.as_array().unwrap();
-
-    // First item should be plain
-    assert_eq!(values_arr[0].as_str().unwrap(), "public");
-
-    // Second item should be stored as a hash
-    let secret_stored = structural_secret_digest(&values_arr[1]);
+    let secret_stored = structural_secret_digest(&values_json);
     assert!(secret_stored.starts_with("$argon2id$"));
+    assert_eq!(values_json.as_object().unwrap().len(), 1);
+    let serialized = serde_json::to_string(&rs).unwrap();
+    assert!(!serialized.contains("public"));
+    assert!(!serialized.contains("secret-item"));
 }
 
 #[test]
@@ -12915,13 +13191,13 @@ fn current_state_preserves_write_only_partial_and_deposed_fields() {
     let CurrentInstance::Applied {
         identifier,
         attributes,
-        write_only_attributes,
-        nested_write_only,
         partial_read,
     } = state.resources()[0].current()
     else {
         panic!("current row must be applied")
     };
+    let write_only_attributes = attributes.write_only_attributes();
+    let nested_write_only = attributes.nested_write_only();
     assert_eq!(identifier.as_str(), "cloud-id");
     assert!(attributes.contains_key("password"));
     assert_eq!(write_only_attributes, &["password"]);

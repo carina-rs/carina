@@ -105,8 +105,6 @@ impl StateShowResource {
             CurrentInstance::Applied {
                 identifier,
                 attributes,
-                write_only_attributes,
-                nested_write_only,
                 partial_read: _partial_read,
             } => StateShowCurrent {
                 kind: StateShowCurrentKind::Applied,
@@ -114,8 +112,8 @@ impl StateShowResource {
                 attributes: public_attributes(
                     resource,
                     attributes,
-                    write_only_attributes,
-                    nested_write_only,
+                    attributes.write_only_attributes(),
+                    attributes.nested_write_only(),
                 )?,
             },
             CurrentInstance::CreateInFlight { pending } => StateShowCurrent {
@@ -132,8 +130,6 @@ impl StateShowResource {
             },
             CurrentInstance::MissingIdentifier {
                 attributes,
-                write_only_attributes,
-                nested_write_only,
                 partial_read: _partial_read,
             } => StateShowCurrent {
                 kind: StateShowCurrentKind::MissingIdentifier,
@@ -141,8 +137,8 @@ impl StateShowResource {
                 attributes: public_attributes(
                     resource,
                     attributes,
-                    write_only_attributes,
-                    nested_write_only,
+                    attributes.write_only_attributes(),
+                    attributes.nested_write_only(),
                 )?,
             },
         };

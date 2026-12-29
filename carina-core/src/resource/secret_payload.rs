@@ -177,7 +177,7 @@ impl<P: ValueKind, B: BindingAddress> ProviderEnvSecret<P, B> {
     ) -> Result<Self, super::SecretInPublicPosition> {
         let selected_variable = payload
             .selected_provider_variable()
-            .ok_or(super::SecretInPublicPosition)?
+            .ok_or(super::SecretInPublicPosition::ProtectedValue)?
             .to_owned();
         Ok(Self::from_parts(selected_variable, payload))
     }
@@ -189,7 +189,7 @@ impl<P: ValueKind, B: BindingAddress> ProviderEnvSecret<P, B> {
             Value::Deferred(super::DeferredValue::Secret(payload)) => Ok(
                 ProviderEnvSecret::from_parts(self.selected_variable.clone(), payload),
             ),
-            _ => Err(super::SecretInPublicPosition.into()),
+            _ => Err(super::SecretInPublicPosition::ProtectedValue.into()),
         }
     }
     pub(crate) fn map_bindings<C: BindingAddress>(
@@ -702,7 +702,9 @@ impl<'v, P: ValueKind, B: BindingAddress> SecretValueRef<'v, P, B> {
     ) -> Result<R, E> {
         project(self.value).map_err(InsideSecret::inside_secret)
     }
+}
 
+impl<'v, P: ValueShape, B: BindingAddress> SecretValueRef<'v, P, B> {
     /// Read a scalar without exposing an error channel.
     ///
     /// ```compile_fail
@@ -714,7 +716,9 @@ impl<'v, P: ValueKind, B: BindingAddress> SecretValueRef<'v, P, B> {
     pub fn visit<R: SecretReadResult>(&self, visit: impl FnOnce(&'v Value<P, B>) -> R) -> R {
         visit(self.value)
     }
+}
 
+impl<'v, P: ValueKind, B: BindingAddress> SecretValueRef<'v, P, B> {
     /// Explicit escape hatch for transport and persistence.
     ///
     /// ```compile_fail

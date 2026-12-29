@@ -336,10 +336,8 @@ pub enum CurrentInstance {
     /// A completed resource instance.
     Applied {
         identifier: AppliedIdentifier,
-        attributes: PersistedAttributes,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        write_only_attributes: Vec<String>,
-        nested_write_only: NestedWriteOnlyRecord,
+        #[serde(flatten)]
+        attributes: crate::provider::RowAttributes,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         partial_read: Option<PartialReadMarker>,
     },
@@ -356,10 +354,8 @@ pub enum CurrentInstance {
     },
     /// A legacy current instance whose provider identifier is absent.
     MissingIdentifier {
-        attributes: PersistedAttributes,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        write_only_attributes: Vec<String>,
-        nested_write_only: NestedWriteOnlyRecord,
+        #[serde(flatten)]
+        attributes: crate::provider::RowAttributes,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         partial_read: Option<PartialReadMarker>,
     },
@@ -698,14 +694,12 @@ impl<'de> Deserialize<'de> for DecodedResourceState {
                 partial_read,
             } => CurrentInstance::Applied {
                 identifier,
-                attributes: PersistedAttributes::from_state_row(
+                attributes: crate::provider::RowAttributes::from_state_row(
                     attributes,
-                    &write_only_attributes,
-                    &nested_write_only,
+                    write_only_attributes,
+                    nested_write_only,
                 )
                 .map_err(|error| serde::de::Error::custom(ErrorSourceChain(&error)))?,
-                write_only_attributes,
-                nested_write_only,
                 partial_read,
             },
             EncodedCurrentInstance::CreateInFlight {
@@ -732,14 +726,12 @@ impl<'de> Deserialize<'de> for DecodedResourceState {
                 nested_write_only,
                 partial_read,
             } => CurrentInstance::MissingIdentifier {
-                attributes: PersistedAttributes::from_state_row(
+                attributes: crate::provider::RowAttributes::from_state_row(
                     attributes,
-                    &write_only_attributes,
-                    &nested_write_only,
+                    write_only_attributes,
+                    nested_write_only,
                 )
                 .map_err(|error| serde::de::Error::custom(ErrorSourceChain(&error)))?,
-                write_only_attributes,
-                nested_write_only,
                 partial_read,
             },
         };

@@ -2146,14 +2146,10 @@ impl DecodedPlanFile {
                     carina_state::CurrentInstance::Applied {
                         identifier: _identifier,
                         attributes: _attributes,
-                        write_only_attributes: _write_only_attributes,
-                        nested_write_only: _nested_write_only,
                         partial_read: _partial_read,
                     } => false,
                     carina_state::CurrentInstance::MissingIdentifier {
                         attributes: _attributes,
-                        write_only_attributes: _write_only_attributes,
-                        nested_write_only: _nested_write_only,
                         partial_read: _partial_read,
                     } => false,
                 };
@@ -10692,7 +10688,11 @@ mod export_diff_tests {
             },
         )
         .expect_err("resolved secret reference must be rejected before display");
-        assert!(error.contains(&carina_core::resource::SecretInPublicPosition.to_string()));
+        assert!(
+            error.contains(
+                &carina_core::resource::SecretInPublicPosition::ProtectedValue.to_string()
+            )
+        );
         assert!(!error.contains("topsecretXYZ"));
     }
 }

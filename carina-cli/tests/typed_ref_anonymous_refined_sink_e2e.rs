@@ -753,7 +753,9 @@ fn typed_ref_secret_constraint_error_does_not_leak_value() {
         );
         let error = result.failures()[0].to_string();
         assert!(
-            error.contains(&carina_core::resource::SecretInPublicPosition.to_string()),
+            error.contains(
+                &carina_core::resource::SecretInPublicPosition::ProtectedValue.to_string()
+            ),
             "{error}"
         );
 

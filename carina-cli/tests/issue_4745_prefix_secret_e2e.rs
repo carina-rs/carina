@@ -274,13 +274,11 @@ fn issue_4745_case_3_struct_field() {
     let scenario = Scenario::new(
         r#"mock.test.resource {
   name_prefix = "a-"
-  rule {
-    action = secret("issue-4745-secret-plaintext")
-  }
+  lifecycle_configuration = { transition = { storage_class = secret("issue-4745-secret-plaintext") } }
 }
 "#,
     );
-    round_trip(&scenario, &["a-"], "action: (secret)", &[], false).finish();
+    round_trip(&scenario, &["a-"], "storage_class: (secret)", &[], false).finish();
 }
 
 #[test]

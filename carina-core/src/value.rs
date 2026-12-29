@@ -764,6 +764,20 @@ impl<'a> PersistedView<'a> {
 }
 
 impl<'a> PersistedMapView<'a> {
+    pub(crate) fn filter_map_children(
+        self,
+        mut select: impl FnMut(&str, PersistedView<'a>) -> Option<serde_json::Value>,
+    ) -> serde_json::Value {
+        serde_json::Value::Object(
+            self.iter()
+                .filter_map(|(key, value)| {
+                    select(key, value)
+                        .map(|value| (escape_persisted_map_key(key).into_owned(), value))
+                })
+                .collect(),
+        )
+    }
+
     pub(crate) fn get(self, dsl_key: &str) -> Option<PersistedView<'a>> {
         let encoded_key = escape_persisted_map_key(dsl_key);
         self.values
@@ -2341,11 +2355,14 @@ pub fn merge_secrets_into_provider_json(
     desired: &Value,
     provider: &PersistedValue,
     previous: Option<&PersistedValue>,
+    accepted: crate::provider::AcceptedListLeaves<'_>,
 ) -> Result<PersistedValue, SerializationError> {
     let encoded = merge_secrets_into_provider_json_inner(
         desired,
         provider.view(),
         previous.map(PersistedValue::view),
+        accepted,
+        &mut Vec::new(),
     )?;
     Ok(PersistedValue { encoded })
 }
@@ -2463,6 +2480,8 @@ fn merge_secrets_into_provider_json_inner(
     desired: &Value,
     provider: PersistedView<'_>,
     previous: Option<PersistedView<'_>>,
+    accepted: crate::provider::AcceptedListLeaves<'_>,
+    path: &mut Vec<crate::schema::LeafPathSegment>,
 ) -> Result<serde_json::Value, SerializationError> {
     match desired {
         Value::Deferred(DeferredValue::Secret(inner)) => {
@@ -2487,6 +2506,7 @@ fn merge_secrets_into_provider_json_inner(
                 let mut replacements = Vec::new();
                 for (k, desired_val) in desired_map {
                     if contains_secret(desired_val) {
+                        path.push(crate::schema::LeafPathSegment::MapKey(k.clone().into()));
                         if let Some(provider_value) = provider_map.get(k) {
                             replacements.push((
                                 k.clone(),
@@ -2494,26 +2514,32 @@ fn merge_secrets_into_provider_json_inner(
                                     desired_val,
                                     provider_value,
                                     previous_map.and_then(|previous| previous.get(k)),
+                                    accepted,
+                                    path,
                                 )?,
                             ));
                         } else {
-                            // Key only in desired (not returned by provider); use desired hash
-                            replacements.push((
-                                k.clone(),
-                                PersistedValue::encode_desired_value_from_view(
-                                    desired_val,
-                                    previous_map.and_then(|previous| previous.get(k)),
-                                )?
-                                .encoded,
-                            ));
+                            let encoded = PersistedValue::encode_desired_value_from_view(
+                                desired_val,
+                                previous_map.and_then(|previous| previous.get(k)),
+                            )?;
+                            if let Some(value) = accepted.retain_missing(encoded.view(), path) {
+                                replacements.push((k.clone(), value));
+                            }
                         }
+                        path.pop();
                     }
                 }
                 Ok(provider_map.replacing_children(replacements))
             } else {
-                // Provider didn't return a map; fall back to desired
-                PersistedValue::encode_desired_value_from_view(desired, previous)
-                    .map(|value| value.encoded)
+                let encoded = PersistedValue::encode_desired_value_from_view(desired, previous)?;
+                match accepted.retain_missing(encoded.view(), path) {
+                    Some(value) => Ok(value),
+                    None if provider.is_null() || provider.is_redacted_secret() => {
+                        Ok(provider.to_owned_json())
+                    }
+                    None => mask_mismatched_observation_shape(desired, provider, previous),
+                }
             }
         }
         Value::Concrete(ConcreteValue::List(desired_items)) => {
@@ -2524,20 +2550,30 @@ fn merge_secrets_into_provider_json_inner(
                     if let Some(desired_elem) = desired_items.get(i)
                         && contains_secret(desired_elem)
                     {
+                        path.push(crate::schema::LeafPathSegment::ListIndex(i));
                         replacements.push((
                             i,
                             merge_secrets_into_provider_json_inner(
                                 desired_elem,
                                 provider_item,
                                 previous_items.and_then(|previous| previous.get(i)),
+                                accepted,
+                                path,
                             )?,
                         ));
+                        path.pop();
                     }
                 }
                 Ok(provider_items.replacing_children(replacements))
             } else {
-                PersistedValue::encode_desired_value_from_view(desired, previous)
-                    .map(|value| value.encoded)
+                let encoded = PersistedValue::encode_desired_value_from_view(desired, previous)?;
+                match accepted.retain_missing(encoded.view(), path) {
+                    Some(value) => Ok(value),
+                    None if provider.is_null() || provider.is_redacted_secret() => {
+                        Ok(provider.to_owned_json())
+                    }
+                    None => mask_mismatched_observation_shape(desired, provider, previous),
+                }
             }
         }
         // A coalesce, function call, or interpolation does not expose enough
@@ -10928,8 +10964,13 @@ mod tests {
         ));
 
         let provider = PersistedValue::from_serialized_json(serde_json::Value::Null).unwrap();
-        let error = merge_secrets_into_provider_json(&desired, &provider, None)
-            .expect_err("top-level null secret material must be rejected without panicking");
+        let error = merge_secrets_into_provider_json(
+            &desired,
+            &provider,
+            None,
+            crate::provider::NestedWriteOnlyRecord::new().accepted("value"),
+        )
+        .expect_err("top-level null secret material must be rejected without panicking");
         assert!(matches!(error, SerializationError::SecretNotAllowed { .. }));
     }
 
@@ -10951,8 +10992,13 @@ mod tests {
         .expect("provider plaintext is persistable");
 
         for masked in [
-            merge_secrets_into_provider_json(&desired, &provider, None)
-                .expect("provider writeback masks the whole deferred expression"),
+            merge_secrets_into_provider_json(
+                &desired,
+                &provider,
+                None,
+                crate::provider::NestedWriteOnlyRecord::new().accepted("value"),
+            )
+            .expect("provider writeback masks the whole deferred expression"),
             merge_secrets_into_observation_json(&desired, &provider, None)
                 .expect("observation writeback masks the whole deferred expression"),
         ] {
@@ -11000,8 +11046,13 @@ mod tests {
                 "refresh must reuse the desired-side hash for {inner:?}",
             );
 
-            let merged = merge_secrets_into_provider_json(&desired, &provider, Some(&previous))
-                .expect("resolved desired secret can be merged");
+            let merged = merge_secrets_into_provider_json(
+                &desired,
+                &provider,
+                Some(&previous),
+                crate::provider::NestedWriteOnlyRecord::new().accepted("value"),
+            )
+            .expect("resolved desired secret can be merged");
             assert_eq!(
                 merged.as_json(),
                 previous.as_json(),
@@ -11052,8 +11103,13 @@ mod tests {
                 Vec::new(),
             )),
         ));
-        let merged = merge_secrets_into_provider_json(&unresolved, &provider, Some(&previous))
-            .expect("provider material with a nested marker-shaped string can be hashed");
+        let merged = merge_secrets_into_provider_json(
+            &unresolved,
+            &provider,
+            Some(&previous),
+            crate::provider::NestedWriteOnlyRecord::new().accepted("value"),
+        )
+        .expect("provider material with a nested marker-shaped string can be hashed");
         assert_eq!(merged.as_json(), previous.as_json());
     }
 
@@ -15174,8 +15230,13 @@ mod unknown_secret_diagnostic_tests {
             )),
         ));
         assert_masked_unavailable(
-            merge_secrets_into_provider_json(&desired, &unavailable_provider_material(), None)
-                .unwrap_err(),
+            merge_secrets_into_provider_json(
+                &desired,
+                &unavailable_provider_material(),
+                None,
+                crate::provider::NestedWriteOnlyRecord::new().accepted("value"),
+            )
+            .unwrap_err(),
         );
     }
 

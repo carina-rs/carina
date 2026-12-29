@@ -342,15 +342,20 @@ mock.test.resource {
 }
 ```
 
-A list in state may still hold a secret hash, for example one written by an
-earlier Carina version. Carina then treats the whole list as secret: it shows
-`(secret)`, public fields included, and an `exports` value that reads the list
-is an error. Remove `secret()` from the list in the configuration and apply the
-change; once an apply has written the list, its public values are shown again.
-If nothing differs from the provider, `carina state refresh` does the same.
-If `ignore_changes` covers the list, no apply writes it: remove
-`ignore_changes` until an apply has written the list, or drop the `exports`
-value.
+State keeps a secret hash inside a list only for a write-only value that the
+provider has accepted. A value it has not accepted yet, for example after an
+import or a failed update, is left out until an apply sends it.
+
+State written by an earlier Carina version may hold other hashes in a list.
+Carina then treats the whole list as secret: it shows `(secret)`, public fields
+included, and an `exports` value that reads the list is an error that says the
+whole list is protected. To clear it:
+
+1. If the configuration still has `secret()` in the list outside a write-only
+   field, remove it.
+2. Run `carina state refresh`, then `carina apply` if the error remains.
+3. If `ignore_changes` covers the list, no apply writes it. Remove that entry,
+   apply, then restore it.
 
 Pipe positions are judged after expansion. The `password` pipe above expands to
 `secret(env("DOC_SECRET"))`; adding another stage makes it a function argument

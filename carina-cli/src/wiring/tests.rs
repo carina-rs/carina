@@ -15872,7 +15872,9 @@ mod resolved_value_constraint_gate {
             .join("\n");
 
         assert!(
-            rendered.contains(&carina_core::resource::SecretInPublicPosition.to_string()),
+            rendered.contains(
+                &carina_core::resource::SecretInPublicPosition::ProtectedValue.to_string()
+            ),
             "errors: {rendered}"
         );
         assert!(
@@ -16377,7 +16379,9 @@ exports { team_prefix: String = "x" }"#,
         let rendered = render_plan_error(&errors[0]);
 
         assert!(
-            rendered.contains(&carina_core::resource::SecretInPublicPosition.to_string()),
+            rendered.contains(
+                &carina_core::resource::SecretInPublicPosition::ProtectedValue.to_string()
+            ),
             "{rendered}"
         );
         assert!(!rendered.contains("\"bad\""), "{rendered}");

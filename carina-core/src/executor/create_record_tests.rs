@@ -1645,9 +1645,11 @@ async fn reject_mismatched_written_record(written: WrittenRecord) {
             id.clone(),
             crate::state_document::CurrentInstance::Applied {
                 identifier: AppliedIdentifier::new("already-created").unwrap(),
-                attributes: crate::provider::PersistedAttributes::default(),
-                write_only_attributes: Vec::new(),
-                nested_write_only: Default::default(),
+                attributes: crate::provider::RowAttributes::for_test(
+                    crate::provider::PersistedAttributes::default(),
+                    Vec::new(),
+                    Default::default(),
+                ),
                 partial_read: None,
             },
         )],

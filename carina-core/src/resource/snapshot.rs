@@ -637,9 +637,9 @@ pub(crate) fn apply_snapshot_path_segment<P: PlaceholderKind, B: BindingAddress>
     source_line: usize,
     miss_policy: AccessMissPolicy,
 ) -> Result<ValuePathSegmentResult<SnapshotLeaf<P>, B>, ValueAccessError> {
-    if matches!(&base, Value::Deferred(DeferredValue::Secret(_))) {
+    if let Value::Deferred(DeferredValue::Secret(payload)) = &base {
         return Err(ValueAccessError::Classification {
-            error: Box::new(SecretInPublicPosition.into()),
+            error: Box::new(SecretInPublicPosition::from_payload(payload).into()),
         });
     }
     let selected = match base {

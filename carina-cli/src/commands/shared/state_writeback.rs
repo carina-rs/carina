@@ -6064,12 +6064,12 @@ mod apply_state_save_tests {
     }
 
     fn assert_applied_current(row: &ResourceState, expected_identifier: &str) {
+        let write_only_attributes = row.write_only_attributes();
+        let nested_write_only = row.nested_write_only();
         match row.current() {
             CurrentInstance::Applied {
                 identifier,
                 attributes,
-                write_only_attributes,
-                nested_write_only,
                 partial_read,
             } => {
                 assert_eq!(identifier.as_str(), expected_identifier);
@@ -6089,8 +6089,6 @@ mod apply_state_save_tests {
             }
             CurrentInstance::MissingIdentifier {
                 attributes,
-                write_only_attributes,
-                nested_write_only,
                 partial_read,
             } => panic!(
                 "expected applied current, got identifierless state ({attributes:?}, {write_only_attributes:?}, {nested_write_only:?}, {partial_read:?})"
@@ -6099,6 +6097,8 @@ mod apply_state_save_tests {
     }
 
     fn assert_in_flight_current(row: &ResourceState) {
+        let write_only_attributes = row.write_only_attributes();
+        let nested_write_only = row.nested_write_only();
         match row.current() {
             CurrentInstance::CreateInFlight { pending } => {
                 assert_eq!(pending.token().expose_for_provider_call(), "new-token");
@@ -6112,8 +6112,6 @@ mod apply_state_save_tests {
             CurrentInstance::Applied {
                 identifier,
                 attributes,
-                write_only_attributes,
-                nested_write_only,
                 partial_read,
             } => panic!(
                 "expected in-flight current, got applied {} ({attributes:?}, {write_only_attributes:?}, {nested_write_only:?}, {partial_read:?})",
@@ -6124,8 +6122,6 @@ mod apply_state_save_tests {
             }
             CurrentInstance::MissingIdentifier {
                 attributes,
-                write_only_attributes,
-                nested_write_only,
                 partial_read,
             } => panic!(
                 "expected in-flight current, got identifierless state ({attributes:?}, {write_only_attributes:?}, {nested_write_only:?}, {partial_read:?})"
@@ -6134,13 +6130,13 @@ mod apply_state_save_tests {
     }
 
     fn assert_no_current(row: &ResourceState) {
+        let write_only_attributes = row.write_only_attributes();
+        let nested_write_only = row.nested_write_only();
         match row.current() {
             CurrentInstance::None => {}
             CurrentInstance::Applied {
                 identifier,
                 attributes,
-                write_only_attributes,
-                nested_write_only,
                 partial_read,
             } => panic!(
                 "expected no current instance, got applied {} ({attributes:?}, {write_only_attributes:?}, {nested_write_only:?}, {partial_read:?})",
@@ -6156,8 +6152,6 @@ mod apply_state_save_tests {
             }
             CurrentInstance::MissingIdentifier {
                 attributes,
-                write_only_attributes,
-                nested_write_only,
                 partial_read,
             } => panic!(
                 "expected no current instance, got identifierless state ({attributes:?}, {write_only_attributes:?}, {nested_write_only:?}, {partial_read:?})"

@@ -33,8 +33,31 @@ impl<P: ValueKind, B: BindingAddress> crate::resource::DifferEq for PublicValue<
 
 /// Contains neither the rejected value nor a rendering of it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-#[error("secret-reference: a protected value cannot be used in a public expression")]
-pub struct SecretInPublicPosition;
+pub enum SecretInPublicPosition {
+    #[error("secret-reference: a protected value cannot be used in a public expression")]
+    ProtectedValue,
+    #[error(
+        "secret-reference: a protected value cannot be used in a public expression; the whole list is protected because state records a secret inside it. Refresh state, then apply if this error remains. If ignore_changes covers the list, remove that entry, apply, then restore it"
+    )]
+    ProtectedList,
+}
+
+impl SecretInPublicPosition {
+    pub(crate) fn from_payload<P: ValueShape, B: BindingAddress>(
+        payload: &super::SecretPayload<P, B>,
+    ) -> Self {
+        if payload.value().visit(|value| {
+            matches!(
+                value,
+                Value::Concrete(ConcreteValue::List(_) | ConcreteValue::StringList(_))
+            )
+        }) {
+            Self::ProtectedList
+        } else {
+            Self::ProtectedValue
+        }
+    }
+}
 
 impl<P: ValueShape, B: BindingAddress> PublicValue<P, B> {
     pub fn admit(value: Value<P, B>) -> Result<Self, SecretInPublicPosition> {
@@ -63,8 +86,11 @@ fn inspect<P: ValueShape, B: BindingAddress>(
     value: &Value<P, B>,
 ) -> Result<(), SecretInPublicPosition> {
     match value {
-        Value::Deferred(DeferredValue::Secret(_) | DeferredValue::ProviderFunction(_)) => {
-            return Err(SecretInPublicPosition);
+        Value::Deferred(DeferredValue::Secret(payload)) => {
+            return Err(SecretInPublicPosition::from_payload(payload));
+        }
+        Value::Deferred(DeferredValue::ProviderFunction(_)) => {
+            return Err(SecretInPublicPosition::ProtectedValue);
         }
         Value::Concrete(ConcreteValue::List(values)) => {
             for value in values {
@@ -237,6 +263,63 @@ mod tests {
     }
 
     #[test]
+    fn protected_scalar_keeps_the_exact_public_error_text() {
+        let error = PublicValue::admit(protected()).unwrap_err();
+        assert_eq!(error, SecretInPublicPosition::ProtectedValue);
+        assert_eq!(
+            error.to_string(),
+            "secret-reference: a protected value cannot be used in a public expression"
+        );
+    }
+
+    #[test]
+    fn protected_list_selections_keep_the_list_reason() {
+        let value: Value = Value::Deferred(DeferredValue::Secret(SecretPayload::from_observation(
+            Value::Concrete(ConcreteValue::List(vec![Value::Concrete(
+                ConcreteValue::Bool(true),
+            )])),
+        )));
+        let error = PublicValue::admit(value.clone()).unwrap_err();
+        assert_eq!(error, SecretInPublicPosition::ProtectedList);
+        let step = PathSegment::Subscript {
+            index: super::super::Subscript::Int { index: 0 },
+        };
+        let access = super::super::deferred_access(value.clone(), step.clone(), 0);
+        assert_eq!(PublicValue::admit(access).unwrap_err(), error);
+        let projected = crate::resolver::project_public_binding_read(
+            &value,
+            std::slice::from_ref(&step),
+            AccessMissPolicy::Error,
+        )
+        .unwrap_err();
+        assert_eq!(projected.to_string(), error.to_string());
+        let snapshot = super::super::snapshot::apply_snapshot_path_segment(
+            value.to_snapshot(),
+            step.clone(),
+            0,
+            AccessMissPolicy::Error,
+        )
+        .unwrap_err();
+        assert_eq!(snapshot.to_string(), error.to_string());
+        let proof = value
+            .knowledge(&super::super::knowledge::KnowledgeContext::validation())
+            .unwrap()
+            .into_classification();
+        let classified = super::super::select_classified_segment(
+            (&proof).into(),
+            step,
+            0,
+            AccessMissPolicy::Error,
+        )
+        .unwrap_err();
+        assert_eq!(classified.to_string(), error.to_string());
+        assert_eq!(
+            error.to_string(),
+            "secret-reference: a protected value cannot be used in a public expression; the whole list is protected because state records a secret inside it. Refresh state, then apply if this error remains. If ignore_changes covers the list, remove that entry, apply, then restore it"
+        );
+    }
+
+    #[test]
     fn public_admission_checks_deferred_and_collection_subtrees() {
         let values = [
             protected(),
@@ -256,7 +339,7 @@ mod tests {
         for value in values {
             assert_eq!(
                 PublicValue::admit(value).unwrap_err(),
-                SecretInPublicPosition
+                SecretInPublicPosition::ProtectedValue
             );
         }
     }

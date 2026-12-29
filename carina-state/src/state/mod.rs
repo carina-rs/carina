@@ -21,8 +21,8 @@ use carina_core::plan::ReplacementPreviousAttributesForStateWriteback;
 use carina_core::provider::{
     AppliedIdentifier, EmptyAppliedIdentifier, HostCreateObservation, HostIdentifiedCreate,
     InFlightPersistence, NestedWriteOnlyRecord, PersistedAttributes, PersistedAttributesError,
-    RawSavedAttrs, Sent, SentAttributes, SentRecord, StateTransformMap, UnknownCreateOutcome,
-    merge_previous_secret_hashes_into_provider_value, previous_hash,
+    RawSavedAttrs, RowAttributes, Sent, SentAttributes, SentRecord, StateTransformMap,
+    UnknownCreateOutcome, merge_previous_secret_hashes_into_provider_value, previous_hash,
     restrict_previous_secret_hashes_to_leaves,
 };
 pub use carina_core::resource::DeposedKey;
@@ -380,6 +380,7 @@ impl SelectedStateAttributes {
         authority: &PreviousSecretHashAuthority<'_>,
         protected_secret_keys: &mut HashSet<String>,
         comparison: Option<DesiredValueComparison<'_>>,
+        nested_write_only: &NestedWriteOnlyRecord,
     ) -> Result<(), SerializationError> {
         let Some(previous) = Self::authority_attributes(authority) else {
             return Ok(());
@@ -408,6 +409,7 @@ impl SelectedStateAttributes {
             let Some(masked) = merge_previous_secret_hashes_into_provider_value(
                 &previous_value,
                 self.encoded.get(&key),
+                nested_write_only.accepted(&key),
             )?
             else {
                 continue;
@@ -425,6 +427,7 @@ impl SelectedStateAttributes {
         preferred_hashes: Option<&PersistedAttributes>,
         strict_desired: bool,
         comparison: Option<DesiredValueComparison<'_>>,
+        nested_write_only: &NestedWriteOnlyRecord,
     ) -> Result<Self, SerializationError> {
         let mut protected_secret_keys = HashSet::new();
         for (key, desired_value) in &resource.attributes {
@@ -444,18 +447,25 @@ impl SelectedStateAttributes {
             let masked = match self.encoded.get(key).cloned() {
                 Some(selected_value) if is_retained_write_only => {
                     merge_secrets_into_observation_json(desired_value, &selected_value, previous)
+                        .map(Some)
                 }
-                Some(provider_value) => {
-                    merge_secrets_into_provider_json(desired_value, &provider_value, previous)
-                }
+                Some(provider_value) => merge_secrets_into_provider_json(
+                    desired_value,
+                    &provider_value,
+                    previous,
+                    nested_write_only.accepted(key),
+                )
+                .map(Some),
                 None if is_write_only => continue,
-                None => PersistedValue::encode_desired_value(desired_value, previous),
+                None => PersistedValue::encode_desired_value(desired_value, previous)
+                    .map(|value| nested_write_only.accepted(key).retain_missing_value(&value)),
             };
             match masked {
-                Ok(masked) => {
+                Ok(Some(masked)) => {
                     self.encoded.insert(key.clone(), masked);
                     protected_secret_keys.insert(key.clone());
                 }
+                Ok(None) => {}
                 Err(error)
                     if strict_desired
                         || matches!(&error, SerializationError::UnavailableSecret(_)) =>
@@ -471,6 +481,7 @@ impl SelectedStateAttributes {
             &previous_hash_authority,
             &mut protected_secret_keys,
             comparison,
+            nested_write_only,
         )?;
         Ok(self)
     }
@@ -482,6 +493,7 @@ impl SelectedStateAttributes {
         final_desired: Option<&FinalDesiredAttributes>,
         preferred_hashes: Option<&PersistedAttributes>,
         comparison: Option<DesiredValueComparison<'_>>,
+        nested_write_only: &NestedWriteOnlyRecord,
     ) -> Result<Self, SerializationError> {
         let mut protected_secret_keys = HashSet::new();
         for (key, desired_value) in &resource.attributes {
@@ -514,6 +526,7 @@ impl SelectedStateAttributes {
             },
             &mut protected_secret_keys,
             comparison,
+            nested_write_only,
         )?;
         self.encoded.retain(|key, _| present_keys.contains(key));
         Ok(self)
@@ -522,22 +535,33 @@ impl SelectedStateAttributes {
     fn protect_orphan(
         mut self,
         previous: &PersistedAttributes,
+        nested_write_only: &NestedWriteOnlyRecord,
     ) -> Result<Self, SerializationError> {
         self.protect_previous_secret_hashes(
             &PreviousSecretHashAuthority::AllPreviouslyHashedKeys(previous),
             &mut HashSet::new(),
             None,
+            nested_write_only,
         )?;
         Ok(self)
     }
 
-    fn finish(mut self) -> Result<(PersistedAttributes, Vec<String>), PersistedAttributesError> {
+    fn finish(
+        mut self,
+        nested_write_only: NestedWriteOnlyRecord,
+    ) -> Result<RowAttributes, PersistedAttributesError> {
         self.retained_write_only
             .retain(|key| self.encoded.contains_key(key));
         let mut write_only_attributes = self.retained_write_only.into_iter().collect::<Vec<_>>();
         write_only_attributes.sort();
-        let attributes = PersistedAttributes::from_persisted_values(self.encoded)?;
-        Ok((attributes, write_only_attributes))
+        RowAttributes::from_persisted_values(self.encoded, write_only_attributes, nested_write_only)
+    }
+
+    fn finish_deposed(mut self) -> Result<DeposedAttributes, ResourceStateEncodingError> {
+        self.retained_write_only.clear();
+        Ok(DeposedAttributes(
+            self.finish(NestedWriteOnlyRecord::new())?.into_attributes(),
+        ))
     }
 }
 
@@ -1709,8 +1733,6 @@ impl StateFile {
             }
             CurrentInstance::MissingIdentifier {
                 attributes,
-                write_only_attributes: _write_only_attributes,
-                nested_write_only: _nested_write_only,
                 partial_read,
             } => Current::from_snapshot(SnapshotState {
                 id: id.clone(),
@@ -2287,9 +2309,9 @@ impl DeposedInstance {
             None,
             false,
             None,
+            &NestedWriteOnlyRecord::new(),
         )?;
-        let (selected, _write_only_attributes) = selected.finish()?;
-        Ok(DeposedAttributes(selected))
+        selected.finish_deposed()
     }
 
     pub fn with_refreshed_attributes(mut self, attributes: DeposedAttributes) -> Self {
@@ -2622,7 +2644,11 @@ impl WritableResourceState {
                     .map(|value| (key.clone(), value))
             })
             .collect();
-        let attributes = PersistedAttributes::from_persisted_values(encoded)?;
+        let attributes = RowAttributes::for_test(
+            PersistedAttributes::from_persisted_values(encoded)?,
+            Vec::new(),
+            NestedWriteOnlyRecord::new(),
+        );
         self.0.current = match state
             .identifier
             .as_deref()
@@ -2631,14 +2657,10 @@ impl WritableResourceState {
             Some(identifier) => CurrentInstance::Applied {
                 identifier,
                 attributes,
-                write_only_attributes: Vec::new(),
-                nested_write_only: NestedWriteOnlyRecord::default(),
                 partial_read: state.partial_read.clone(),
             },
             None => CurrentInstance::MissingIdentifier {
                 attributes,
-                write_only_attributes: Vec::new(),
-                nested_write_only: NestedWriteOnlyRecord::default(),
                 partial_read: state.partial_read.clone(),
             },
         };
@@ -2667,7 +2689,9 @@ impl RefreshableResourceState<'_> {
             Some(&previous),
         )?;
         selected.carry_write_only(&previous, write_only_keys);
-        let (attributes, write_only_attributes) = selected.protect_orphan(&previous)?.finish()?;
+        let attributes = selected
+            .protect_orphan(&previous, source.nested_write_only())?
+            .finish(source.nested_write_only().clone())?;
         refreshed.current = match state
             .identifier
             .as_deref()
@@ -2676,14 +2700,10 @@ impl RefreshableResourceState<'_> {
             Some(identifier) => CurrentInstance::Applied {
                 identifier,
                 attributes,
-                write_only_attributes,
-                nested_write_only: source.nested_write_only().clone(),
                 partial_read: state.partial_read.clone(),
             },
             None => CurrentInstance::MissingIdentifier {
                 attributes,
-                write_only_attributes,
-                nested_write_only: source.nested_write_only().clone(),
                 partial_read: state.partial_read.clone(),
             },
         };
@@ -2751,14 +2771,10 @@ impl ResourceState {
 
     pub fn write_only_attributes(&self) -> &[String] {
         match &self.current {
-            CurrentInstance::Applied {
-                write_only_attributes,
-                ..
+            CurrentInstance::Applied { attributes, .. }
+            | CurrentInstance::MissingIdentifier { attributes, .. } => {
+                attributes.write_only_attributes()
             }
-            | CurrentInstance::MissingIdentifier {
-                write_only_attributes,
-                ..
-            } => write_only_attributes,
             CurrentInstance::None
             | CurrentInstance::CreateInFlight { .. }
             | CurrentInstance::CreateOutcomeUnknown { .. } => &[],
@@ -2768,12 +2784,10 @@ impl ResourceState {
     /// Borrow accepted desired values for nested write-only leaves.
     pub fn nested_write_only(&self) -> &NestedWriteOnlyRecord {
         match &self.current {
-            CurrentInstance::Applied {
-                nested_write_only, ..
+            CurrentInstance::Applied { attributes, .. }
+            | CurrentInstance::MissingIdentifier { attributes, .. } => {
+                attributes.nested_write_only()
             }
-            | CurrentInstance::MissingIdentifier {
-                nested_write_only, ..
-            } => nested_write_only,
             CurrentInstance::None
             | CurrentInstance::CreateInFlight { .. }
             | CurrentInstance::CreateOutcomeUnknown { .. } => {
@@ -2830,12 +2844,16 @@ impl ResourceState {
         let upgraded = persisted_attributes_from_test_json(HashMap::from([(key.clone(), value)]));
         match &mut self.current {
             CurrentInstance::Applied { attributes, .. }
-            | CurrentInstance::MissingIdentifier { attributes, .. } => attributes.extend(upgraded),
+            | CurrentInstance::MissingIdentifier { attributes, .. } => {
+                attributes.attributes_mut_for_test().extend(upgraded)
+            }
             CurrentInstance::None => {
                 self.current = CurrentInstance::MissingIdentifier {
-                    attributes: upgraded,
-                    write_only_attributes: Vec::new(),
-                    nested_write_only: NestedWriteOnlyRecord::default(),
+                    attributes: RowAttributes::for_test(
+                        upgraded,
+                        Vec::new(),
+                        NestedWriteOnlyRecord::new(),
+                    ),
                     partial_read: None,
                 };
             }
@@ -2852,14 +2870,10 @@ impl ResourceState {
     #[cfg(test)]
     pub(crate) fn set_write_only_attributes_for_test(&mut self, value: Vec<String>) {
         match &mut self.current {
-            CurrentInstance::Applied {
-                write_only_attributes,
-                ..
+            CurrentInstance::Applied { attributes, .. }
+            | CurrentInstance::MissingIdentifier { attributes, .. } => {
+                attributes.set_write_only_attributes_for_test(value)
             }
-            | CurrentInstance::MissingIdentifier {
-                write_only_attributes,
-                ..
-            } => *write_only_attributes = value,
             CurrentInstance::None
             | CurrentInstance::CreateInFlight { .. }
             | CurrentInstance::CreateOutcomeUnknown { .. } => {
@@ -2944,8 +2958,6 @@ impl ResourceState {
             }),
             CurrentInstance::MissingIdentifier {
                 attributes,
-                write_only_attributes: _write_only_attributes,
-                nested_write_only: _nested_write_only,
                 partial_read: _partial_read,
             } => serde_json::json!({
                 "status": "missing_identifier",
@@ -3008,9 +3020,12 @@ impl ResourceState {
         let mut row = Self::new(resource_type, identity, provider);
         row.current = CurrentInstance::Applied {
             identifier,
-            attributes: PersistedAttributes::default(),
-            write_only_attributes: Vec::new(),
-            nested_write_only: NestedWriteOnlyRecord::default(),
+            attributes: RowAttributes::from_persisted_values(
+                BTreeMap::new(),
+                Vec::new(),
+                NestedWriteOnlyRecord::new(),
+            )
+            .expect("empty row attributes are valid"),
             partial_read: None,
         };
         row
@@ -3118,9 +3133,15 @@ impl ResourceState {
             .unwrap_or(PreviousSecretHashAuthority::None);
         let selected =
             SelectedStateAttributes::from_provider_values_lossy(attributes, schema, &[])?
-                .protect_for_resource(resource, previous_hash_authority, None, false, None)?;
-        let (selected, _write_only_attributes) = selected.finish()?;
-        Ok(DeposedAttributes(selected))
+                .protect_for_resource(
+                    resource,
+                    previous_hash_authority,
+                    None,
+                    false,
+                    None,
+                    &NestedWriteOnlyRecord::new(),
+                )?;
+        selected.finish_deposed()
     }
 
     /// Encode plan-time replacement history when no persisted generation
@@ -3139,9 +3160,15 @@ impl ResourceState {
             schema,
             &[],
         )?
-        .protect_for_resource(resource, previous_hash_authority, None, false, None)?;
-        let (selected, _write_only_attributes) = selected.finish()?;
-        Ok(DeposedAttributes(selected))
+        .protect_for_resource(
+            resource,
+            previous_hash_authority,
+            None,
+            false,
+            None,
+            &NestedWriteOnlyRecord::new(),
+        )?;
+        selected.finish_deposed()
     }
 
     /// Carry values from this persisted current generation into a deposed
@@ -3159,9 +3186,9 @@ impl ResourceState {
             None,
             false,
             None,
+            &NestedWriteOnlyRecord::new(),
         )?;
-        let (selected, _write_only_attributes) = selected.finish()?;
-        Ok(DeposedAttributes(selected))
+        selected.finish_deposed()
     }
 
     fn selected_sent_attributes<S>(
@@ -3197,7 +3224,7 @@ impl ResourceState {
                 PersistedValue::encode_desired_value(value, previous_value)?,
             );
         }
-        Ok(PersistedAttributes::from_persisted_values(encoded)?)
+        Ok(PersistedAttributes::from_sent_values(encoded)?)
     }
 
     fn sent_write_only_keys(
@@ -3369,6 +3396,15 @@ impl ResourceState {
             }
         };
         let sent_keys_for_nested_write_only = sent_values.keys().cloned().collect::<Vec<_>>();
+        let mut nested_write_only = NestedWriteOnlyRecord::default();
+        if let Some(schema) = schema {
+            nested_write_only.record_sent(
+                schema,
+                sent_keys_for_nested_write_only.iter().map(String::as_str),
+                &writeback_resource.attributes,
+                existing.map(ResourceState::nested_write_only),
+            )?;
+        }
         selected.overlay_sent(&sent_values, &sent_write_only);
         let selected = selected.protect_observation(
             writeback_resource,
@@ -3376,8 +3412,9 @@ impl ResourceState {
             final_desired.and_then(|values| values.get(&resource.id)),
             preferred_hashes,
             Some(DesiredValueComparison { schema }),
+            &nested_write_only,
         )?;
-        let (attributes, write_only_attributes) = selected.finish()?;
+        let attributes = selected.finish(nested_write_only)?;
         let partial_read = identified
             .partial_read_diagnostic()
             .and_then(|diagnostic| {
@@ -3407,15 +3444,6 @@ impl ResourceState {
                 })
             });
         let stored_attributes = attributes.to_values();
-        let mut nested_write_only = NestedWriteOnlyRecord::default();
-        if let Some(schema) = schema {
-            nested_write_only.record_sent(
-                schema,
-                sent_keys_for_nested_write_only.iter().map(String::as_str),
-                &writeback_resource.attributes,
-                existing.map(ResourceState::nested_write_only),
-            )?;
-        }
 
         let mut row = Self::new(
             &resource.id.resource_type,
@@ -3425,8 +3453,6 @@ impl ResourceState {
         row.current = CurrentInstance::Applied {
             identifier: identified.identifier().clone(),
             attributes,
-            write_only_attributes,
-            nested_write_only,
             partial_read,
         };
         let authoring_basis = sent_desired
@@ -3799,14 +3825,6 @@ impl ResourceState {
             }
             (None, _) => PreviousSecretHashAuthority::None,
         };
-        let selected = selected.protect_for_resource(
-            writeback_resource,
-            previous_hash_authority,
-            preferred_hashes,
-            true,
-            Some(DesiredValueComparison { schema }),
-        )?;
-        let (attributes, write_only_attributes) = selected.finish()?;
         let previous_nested_write_only = existing
             .map(ResourceState::nested_write_only)
             .cloned()
@@ -3841,6 +3859,15 @@ impl ResourceState {
                 Some(&previous_nested_write_only),
             )?;
         }
+        let selected = selected.protect_for_resource(
+            writeback_resource,
+            previous_hash_authority,
+            preferred_hashes,
+            true,
+            Some(DesiredValueComparison { schema }),
+            &nested_write_only,
+        )?;
+        let attributes = selected.finish(nested_write_only)?;
         rs.current = match state
             .identifier
             .as_deref()
@@ -3849,14 +3876,10 @@ impl ResourceState {
             Some(identifier) => CurrentInstance::Applied {
                 identifier,
                 attributes,
-                write_only_attributes,
-                nested_write_only,
                 partial_read: state.partial_read.clone(),
             },
             None => CurrentInstance::MissingIdentifier {
                 attributes,
-                write_only_attributes,
-                nested_write_only,
                 partial_read: state.partial_read.clone(),
             },
         };
