@@ -1,4 +1,4 @@
 provider /* configuration */ mock {  # provider body
-  region = 'local'  // region
+  region = 'local'                   // region
   /* end provider */
 }  # provider

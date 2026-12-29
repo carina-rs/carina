@@ -15,7 +15,7 @@ fn fmt_preserves_map_comments_in_a_multifile_directory() {
     let source = fs::read_to_string(&main).unwrap();
     let messy = source
         .replace("bucket_name /* key */ =", "bucket_name\n/* key */\n=")
-        .replace("version # policy version", "version\n# policy version")
+        .replace("version  # policy version", "version\n# policy version")
         .replace("  # bucket name", ", # bucket name")
         .replace("  # read access", " # read access")
         .replace("  // placeholder", " // placeholder");

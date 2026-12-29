@@ -1,5 +1,5 @@
-arguments {  # inputs
-  name: String {  // name options
+arguments {                        # inputs
+  name: String {                   // name options
     description = 'Resource name'  # description
 
     validation {  /* validation body */
