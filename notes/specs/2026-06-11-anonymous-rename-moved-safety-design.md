@@ -420,6 +420,46 @@ under its current address. Both are strictly safer than today's behavior,
 where the heuristic may rebind the entry to an arbitrary sibling before a
 destroy plan is computed.
 
+**`destroy` deletes each state row once (2026-12-29, carina#4901).** This
+replaces the description of `destroy` above. Its targets are the state rows,
+each under the address it is stored at, with the default refresh and with
+`--refresh=false` alike. A declaration never adds a target.
+
+Addresses that `moved` blocks connect, directly or through other addresses and
+in either direction, form a group. If the declaration of any address in the
+group has `prevent_destroy`, every state row at an address in the group is
+protected. Only a move that has a source row in state connects its addresses.
+Any other declaration protects the row at its own address. The protection
+recorded in state is replaced only by the declaration that stands for the row
+after the move: the one that a `moved` block with this `from` names as `to`, or
+the one at the row's own address if no block names that one as `to`. Every other
+declaration can add protection but not remove it. Protection recorded in state
+covers only its own row.
+
+A declaration is compared with a row including the provider instance, so a
+declaration that names another instance than the row does not protect it, with
+or without a `moved` block. A declaration inside a `for` whose list is not
+known yet does not protect a row either.
+
+For everything else one rule applies: where an address is the `from` or the `to`
+of a move that has a source row in state, the configuration is not used to
+describe the row at that address. Its delete order comes only from the
+dependencies recorded in state, and its other directives, such as
+`force_delete`, come from state. The name in the configuration and the row in
+state can mean different objects there, so an edge taken from the configuration
+can contradict the recorded one and form a cycle. The cost is a row whose
+dependencies are not recorded in state: it can be deleted in the wrong order
+when it, or a row it depends on, is part of a move. An apply that finds no
+changes does not write state, so a reference added without changing the value is
+not recorded until `carina state refresh` or a later change to that resource.
+
+`destroy` does not stop on a chain, on a `from` that is still declared, or on
+two blocks with one `from`, although `plan` rejects them (decided by the user).
+It stops, and deletes nothing, on a destination declared with another provider
+instance than the row (decided by the user), and on `moved` blocks that fail
+while the configuration is loaded, such as a change of resource type or a block
+inside a module. Removing or correcting the `moved` block lets `destroy` run.
+
 **The third heuristic pass is covered too.**
 `apply_anonymous_to_named_renames` (driven by
 `detect_anonymous_to_named_renames`) synthesizes anonymous→`let`-name
