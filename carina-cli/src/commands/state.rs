@@ -51,7 +51,9 @@ use super::{
     verify_for_mutation,
 };
 use crate::commands::plan::load_and_resolve_refresh_provider_configs;
-use crate::commands::shared::finalize::{FinalizationContext, release_lock_after_execute};
+use crate::commands::shared::finalize::{
+    FinalizationContext, LockCommandOutcome, finish_lock_command,
+};
 use crate::commands::shared::lock_heartbeat::{StateLock, StateLockMode, StateLockRef};
 use crate::commands::shared::managed_refresh::{
     ManagedRefreshRead, MissingStateRetirements, read_deposed_observation,
@@ -558,7 +560,7 @@ pub async fn run_state_forget(
         .map_err(|error| map_lock_error(error, path))?;
     println!("  {} Lock acquired", "✓".green(color_mode));
     let reader = tokio::io::BufReader::new(tokio::io::stdin());
-    let operation = run_state_forget_locked(
+    let result = run_state_forget_locked(
         runtime,
         backend.as_ref(),
         &lock,
@@ -569,17 +571,13 @@ pub async fn run_state_forget(
         cancel.clone(),
     )
     .await;
-    let state_lock = StateLock::Held(lock);
-    let release = release_lock_after_execute(
+    let lock = StateLock::Held(lock);
+    finish_lock_command(
+        color_mode,
         FinalizationContext::new(&backend, path),
-        state_lock.as_ref(),
+        LockCommandOutcome::Kept { result, lock },
     )
-    .await;
-    if release.is_ok() {
-        println!("  {} Lock released", "✓".green(color_mode));
-    }
-    operation?;
-    release
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1420,7 +1418,7 @@ pub async fn run_state_refresh(
     let section = cancel.enter_cleanup_section()?;
 
     // Acquire lock (unless --lock=false)
-    let state_lock = if lock {
+    let lock = if lock {
         println!("{}", "Acquiring state lock...".cyan(color_mode));
         let li = backend
             .acquire_lock("refresh", section)
@@ -1438,29 +1436,22 @@ pub async fn run_state_refresh(
         StateLock::disabled_by_cli_flag(section)
     };
 
-    let op_result = run_state_refresh_locked(
+    let result = run_state_refresh_locked(
         validated_config,
         backend.as_ref(),
-        state_lock.as_ref(),
+        lock.as_ref(),
         base_dir,
         provider_context,
         cancel.clone(),
     )
     .await;
 
-    let release_result = release_lock_after_execute(
+    finish_lock_command(
+        color_mode,
         FinalizationContext::new(&backend, path),
-        state_lock.as_ref(),
+        LockCommandOutcome::Kept { result, lock },
     )
-    .await;
-    if state_lock.is_held()
-        && release_result.is_ok()
-        && matches!(op_result, Err(AppError::Interrupted))
-    {
-        println!("  {} Lock released", "✓".green(color_mode));
-    }
-    op_result?;
-    release_result
+    .await
 }
 
 /// State available to exports only after the read-only refresh path completes.

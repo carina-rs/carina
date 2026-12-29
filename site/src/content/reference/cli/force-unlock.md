@@ -4,7 +4,9 @@ title: force-unlock
 
 Force-release a stuck state lock.
 
-Carina takes a lock on the state backend during `apply` and `destroy` to prevent concurrent writers. If a previous run was killed before it could release the lock, subsequent runs will refuse to proceed. `force-unlock` removes that lock manually.
+Carina takes a lock on the state backend during `apply`, `destroy`, `state forget` and `state refresh` to prevent concurrent writers. If a previous run was killed before it could release the lock, subsequent runs will refuse to proceed. `force-unlock` removes that lock manually.
+
+If a command (`apply`, `destroy`, `state forget` or `state refresh`) fails and releasing the lock fails too, it reports its own error and also prints a warning with the reason. When the lock may still be held, the warning includes the `carina force-unlock` command to run.
 
 Only use this when you are certain no other Carina process is currently writing to the same state. Releasing a lock while another process holds it can corrupt state.
 
