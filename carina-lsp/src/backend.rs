@@ -1148,6 +1148,71 @@ mod tests {
     use carina_core::schema::{AttributeSchema, AttributeType, ResourceSchema, StructField};
 
     #[tokio::test]
+    async fn formatting_block_comment_fixture_matches_core_formatter() {
+        let (service, socket) = tower_lsp::LspService::new(|client| {
+            Backend::new(
+                client,
+                ProviderContext::new(carina_core::EnvironmentSnapshot::empty()),
+                None,
+            )
+        });
+        drop(socket);
+        let backend = service.inner();
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../carina-core/tests/fixtures/fmt_smoke/block-comments");
+        for file in [
+            "main.crn",
+            "exports.crn",
+            "providers.crn",
+            "backend.crn",
+            "module/arguments.crn",
+            "module/attributes.crn",
+        ] {
+            let canonical = std::fs::read_to_string(root.join(file)).unwrap();
+            let messy = canonical
+                .lines()
+                .map(str::trim_start)
+                .collect::<Vec<_>>()
+                .join("\n");
+            let uri = Url::from_file_path(root.join(file)).unwrap();
+            backend.documents.insert(
+                uri.clone(),
+                crate::document::Document::new(
+                    messy.clone(),
+                    Arc::new(ProviderContext::new(
+                        carina_core::EnvironmentSnapshot::empty(),
+                    )),
+                ),
+            );
+            let params = || DocumentFormattingParams {
+                text_document: TextDocumentIdentifier::new(uri.clone()),
+                options: FormattingOptions::default(),
+                work_done_progress_params: WorkDoneProgressParams::default(),
+            };
+            let edits = backend.formatting(params()).await.unwrap().unwrap();
+            assert_eq!(edits.len(), 1);
+            assert_eq!(
+                edits[0].new_text,
+                formatter::format(&messy, &FormatConfig::default()).unwrap()
+            );
+            assert_eq!(edits[0].new_text, canonical, "fixture: {file}");
+            assert_eq!(edits[0].range.start, Position::new(0, 0));
+            let (line, character) = document_end_position(&messy);
+            assert_eq!(edits[0].range.end, Position::new(line, character));
+            backend.documents.insert(
+                uri.clone(),
+                crate::document::Document::new(
+                    canonical,
+                    Arc::new(ProviderContext::new(
+                        carina_core::EnvironmentSnapshot::empty(),
+                    )),
+                ),
+            );
+            assert!(backend.formatting(params()).await.unwrap().is_none());
+        }
+    }
+
+    #[tokio::test]
     async fn changes_reanalyse_only_the_directory_and_its_last_module_importers_including_close() {
         let fixture = tempfile::tempdir().unwrap();
         for directory in ["caller", "module", "unrelated"] {

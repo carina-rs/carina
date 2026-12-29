@@ -1,0 +1,7 @@
+exports {  # outputs
+  name = resource.name  /* output */
+
+  # Final output
+  ready = ready
+  // End outputs
+}  # exports

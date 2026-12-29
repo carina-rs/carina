@@ -2,13 +2,18 @@
 
 use pest::iterators::Pair;
 
-use super::cst::{Cst, CstChild, CstNode, NodeKind, Span, Token, Trivia};
+use super::cst::{Cst, CstChild, CstNode, NodeKind, Span, Token};
 use super::parser::Rule;
 
 /// Build a CST from pest parse result
-pub fn build_cst(source: &str, pairs: pest::iterators::Pairs<'_, Rule>) -> Cst {
-    let builder = CstBuilder::new(source);
-    builder.build(pairs)
+pub(super) fn build_cst(
+    source: &str,
+    pairs: pest::iterators::Pairs<'_, Rule>,
+    config: &super::FormatConfig,
+) -> Cst {
+    let writer = super::writer::Writer::new(source, pairs.clone(), config);
+    let root = CstBuilder { source }.build(pairs);
+    Cst { root, writer }
 }
 
 struct CstBuilder<'a> {
@@ -16,11 +21,7 @@ struct CstBuilder<'a> {
 }
 
 impl<'a> CstBuilder<'a> {
-    fn new(source: &'a str) -> Self {
-        Self { source }
-    }
-
-    fn build(self, pairs: pest::iterators::Pairs<'a, Rule>) -> Cst {
+    fn build(&self, pairs: pest::iterators::Pairs<'a, Rule>) -> CstNode {
         let mut children = Vec::new();
 
         for pair in pairs {
@@ -33,33 +34,20 @@ impl<'a> CstBuilder<'a> {
             }
         }
 
-        let root =
-            CstNode::with_children(NodeKind::File, Span::new(0, self.source.len()), children);
-
-        Cst::new(root, self.source.to_string())
+        CstNode::with_children(NodeKind::File, Span::new(0, self.source.len()), children)
     }
 
     fn build_child(&self, pair: Pair<'a, Rule>) -> Option<CstChild> {
         let span = self.pair_span(&pair);
 
         match pair.as_rule() {
-            Rule::EOI => None,
-
-            // Trivia
-            Rule::trivia => {
-                let inner = pair.into_inner().next()?;
-                self.build_child(inner)
-            }
-            Rule::ws => Some(CstChild::Trivia(Trivia::Whitespace(
-                pair.as_str().to_string(),
-            ))),
-            Rule::newline => Some(CstChild::Trivia(Trivia::Newline)),
-            Rule::line_comment => Some(CstChild::Trivia(Trivia::LineComment(
-                pair.as_str().to_string(),
-            ))),
-            Rule::block_comment => Some(CstChild::Trivia(Trivia::BlockComment(
-                pair.as_str().to_string(),
-            ))),
+            // The writer collected comments before any CST children were built.
+            Rule::EOI
+            | Rule::trivia
+            | Rule::ws
+            | Rule::newline
+            | Rule::line_comment
+            | Rule::block_comment => None,
 
             // Statements
             Rule::statement => {
@@ -405,7 +393,7 @@ impl<'a> CstBuilder<'a> {
             Rule::file => None,
 
             // `comment` is a silent alternation; the matching `line_comment`
-            // / `block_comment` branches above emit the actual trivia. This
+            // / `block_comment` branches above skip these syntax children. This
             // arm exists only so the exhaustive match compiles.
             Rule::comment => None,
 
@@ -456,12 +444,13 @@ impl<'a> CstBuilder<'a> {
 mod tests {
     use super::*;
     use crate::formatter::parser;
+    use pest::Parser;
 
     #[test]
     fn test_build_simple_cst() {
         let input = "provider aws {}\n";
         let pairs = parser::parse(input).unwrap();
-        let cst = build_cst(input, pairs);
+        let cst = build_cst(input, pairs, &super::super::FormatConfig::default());
 
         assert_eq!(cst.root.kind, NodeKind::File);
         assert!(!cst.root.children.is_empty());
@@ -471,15 +460,35 @@ mod tests {
     fn test_build_cst_with_comment() {
         let input = "# Comment\nprovider aws {}\n";
         let pairs = parser::parse(input).unwrap();
-        let cst = build_cst(input, pairs);
+        let cst = build_cst(input, pairs, &super::super::FormatConfig::default());
 
-        // First child should be the comment
-        let first_child = &cst.root.children[0];
-        match first_child {
-            CstChild::Trivia(Trivia::LineComment(s)) => {
-                assert_eq!(s, "# Comment");
-            }
-            _ => panic!("Expected comment trivia"),
-        }
+        // Comments cannot be passed to a formatting rule as CST children.
+        assert!(
+            matches!(&cst.root.children[0], CstChild::Node(node) if node.kind == NodeKind::ProviderBlock)
+        );
+        assert_eq!(cst.writer.finish(), "# Comment\n");
+    }
+
+    #[test]
+    fn writer_has_the_complete_comment_queue_before_syntax_is_formatted() {
+        let source = "let xs = [1 /* outer /* nested */ block */, f(2 # argument\n)] // tail\nlet s = \"${xs /* inside string */}\"";
+        let cst = build_cst(
+            source,
+            parser::parse(source).unwrap(),
+            &super::super::FormatConfig::default(),
+        );
+        assert_eq!(
+            cst.writer.finish(),
+            "/* outer /* nested */ block */\n# argument\n// tail\n",
+        );
+    }
+
+    #[test]
+    fn comments_survive_even_when_the_builder_ignores_the_parse_root() {
+        let source = "struct { a: String /* field */ }";
+        let pairs = parser::CarinaFmtParser::parse(Rule::type_expr, source).unwrap();
+        let cst = build_cst(source, pairs, &super::super::FormatConfig::default());
+        assert!(cst.root.children.is_empty());
+        assert_eq!(cst.writer.finish(), "/* field */\n");
     }
 }

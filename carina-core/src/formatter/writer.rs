@@ -1,0 +1,685 @@
+//! The only owner and emitter of comments and formatted text.
+
+use std::collections::VecDeque;
+
+use pest::iterators::{Pair, Pairs};
+
+use super::config::FormatConfig;
+use super::cst::{Span, Token};
+use super::parser::Rule;
+use crate::parser::{encode_string_literal, unescape_string};
+
+// Neither comments nor their text can be taken out of the writer. Each removal
+// from this queue is paired with an append to output in this module.
+#[derive(Debug)]
+struct Comment {
+    span: Span,
+    text: String,
+    line: bool,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct CommentFacts {
+    pub start: usize,
+    pub end: usize,
+    pub line: bool,
+    pub same_line: bool,
+    pub same_line_as_to: bool,
+    pub blank_before: bool,
+}
+
+#[derive(Debug, Default, Clone)]
+pub(super) struct Gap {
+    pub comments: Vec<CommentFacts>,
+    pub blank_before_to: bool,
+    pub has_newline: bool,
+}
+
+impl Gap {
+    pub fn has_blank_line(&self) -> bool {
+        self.blank_before_to || self.comments.iter().any(|c| c.blank_before)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum BlankLines {
+    Map,
+    AsWritten,
+}
+
+pub(super) struct BlockGap {
+    pub from: usize,
+    pub to: usize,
+    pub style: BlankLines,
+    pub first: bool,
+    pub tail: bool,
+    pub force_blank: bool,
+    pub comma_end: Option<usize>,
+}
+
+// Preserve lexical and whitespace state together with each fragment's bytes.
+struct Written {
+    text: String,
+    content_end: usize,
+    line_comment: bool,
+}
+
+struct Items {
+    prefix: Written,
+    written: Vec<(Option<String>, Written)>,
+}
+
+pub(super) struct Writer {
+    output: String,
+    // Whitespace belonging to comment text is content, not layout to trim.
+    content_end: usize,
+    line_comment: bool,
+    source: String,
+    comments: VecDeque<Comment>,
+    indent: usize,
+    indent_unit: String,
+    items: Vec<Items>,
+}
+
+impl std::fmt::Debug for Writer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Writer")
+            .field("unwritten_comments", &self.comments.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Writer {
+    pub fn new(source: &str, pairs: Pairs<'_, Rule>, config: &FormatConfig) -> Self {
+        let mut spans = Vec::new();
+        for pair in pairs {
+            collect_comment_spans(pair, &mut spans);
+        }
+        Self::from_comment_spans(source, spans, config)
+    }
+
+    fn from_comment_spans(
+        source: &str,
+        spans: impl IntoIterator<Item = Span>,
+        config: &FormatConfig,
+    ) -> Self {
+        Self {
+            output: String::new(),
+            content_end: 0,
+            line_comment: false,
+            source: source.to_owned(),
+            comments: spans
+                .into_iter()
+                .map(|span| {
+                    let text = source[span.start..span.end].to_owned();
+                    let line = !text.starts_with("/*");
+                    Comment { span, text, line }
+                })
+                .collect(),
+            indent: 0,
+            indent_unit: config.indent_string(),
+            items: Vec::new(),
+        }
+    }
+
+    pub fn indent_more(&mut self) {
+        self.indent += 1;
+    }
+
+    pub fn indent_less(&mut self) {
+        self.indent -= 1;
+    }
+
+    /// All geometry is computed outside comment bodies. In particular a newline
+    /// inside a block comment is not a pest `newline` trivia token.
+    pub fn gap(&self, from: usize, to: usize) -> Gap {
+        let mut gap = Gap::default();
+        let mut cursor = from;
+        let mut crossed_newline = false;
+        let mut after_line_comment = false;
+        let start = self.comments.partition_point(|c| c.span.start < from);
+        let end = self.comments.partition_point(|c| c.span.start < to);
+        for comment in self.comments.range(start..end) {
+            let newlines = newline_count(&self.source[cursor..comment.span.start]);
+            crossed_newline |= newlines > 0;
+            gap.comments.push(CommentFacts {
+                start: comment.span.start,
+                end: comment.span.end,
+                line: comment.line,
+                same_line: !crossed_newline && !after_line_comment,
+                same_line_as_to: false,
+                blank_before: newlines > 1,
+            });
+            after_line_comment |= comment.line;
+            cursor = comment.span.end;
+        }
+        let newlines = newline_count(&self.source[cursor..to]);
+        gap.blank_before_to = newlines > 1;
+        gap.has_newline = crossed_newline || newlines > 0;
+        let mut newline_after = newlines > 0;
+        for i in (0..gap.comments.len()).rev() {
+            gap.comments[i].same_line_as_to = !newline_after;
+            if i > 0 {
+                newline_after |=
+                    newline_count(&self.source[gap.comments[i - 1].end..gap.comments[i].start]) > 0;
+            }
+        }
+        gap
+    }
+
+    pub fn token(&mut self, token: &Token) {
+        self.inline_before(token.span.start);
+        self.append(&normalize_string_quotes(&token.text), false);
+        self.content_end = self.output.len();
+    }
+
+    /// Emit comments before an operator before deciding whether the operator is
+    /// at the start of a continuation line, matching expression formatting.
+    pub fn binary_operator(&mut self, token: &Token) {
+        self.inline_before(token.span.start);
+        if self.line_has_content() {
+            self.trim_inline_space();
+            self.append(" ", false);
+        }
+        self.token(token);
+        self.append(" ", false);
+    }
+
+    pub fn space(&mut self) {
+        if self.line_has_content() && !self.output.ends_with([' ', '\t']) {
+            self.append(" ", false);
+        }
+    }
+
+    pub fn padding(&mut self, count: usize) {
+        self.append(&" ".repeat(count), false);
+    }
+
+    pub fn indent(&mut self) {
+        if !self.line_has_content() {
+            self.trim_inline_space();
+            self.append(&self.indent_unit.repeat(self.indent), false);
+        }
+    }
+
+    pub fn newline(&mut self) {
+        self.trim_inline_space();
+        if !self.output.ends_with('\n') {
+            self.output.push('\n');
+        }
+        self.line_comment = false;
+    }
+
+    pub fn blank_line(&mut self) {
+        self.separate(1);
+    }
+
+    fn separate(&mut self, blank_lines: usize) {
+        self.newline();
+        let have = self
+            .output
+            .bytes()
+            .rev()
+            .take_while(|c| *c == b'\n')
+            .count();
+        for _ in have..=blank_lines {
+            self.append("\n", false);
+        }
+    }
+
+    /// The sole content append primitive. A line comment owns the rest of its
+    /// line, including when fragments are moved or joined after list sorting.
+    fn append(&mut self, text: &str, line_comment: bool) {
+        if text.is_empty() {
+            return;
+        }
+        if self.line_comment && !text.starts_with(['\n', '\r']) {
+            self.newline();
+            self.output
+                .push_str(&self.indent_unit.repeat(self.indent + 1));
+        }
+        self.output.push_str(text);
+        self.line_comment = line_comment;
+    }
+
+    fn take_output(&mut self) -> Written {
+        Written {
+            text: std::mem::take(&mut self.output),
+            content_end: std::mem::take(&mut self.content_end),
+            line_comment: std::mem::take(&mut self.line_comment),
+        }
+    }
+
+    fn append_written(&mut self, written: Written) {
+        self.append(&written.text, written.line_comment);
+        if written.content_end > 0 {
+            self.content_end = self.output.len() - written.text.len() + written.content_end;
+        }
+    }
+
+    fn line_has_content(&self) -> bool {
+        let start = self.output.rfind('\n').map_or(0, |i| i + 1);
+        self.output[start..]
+            .chars()
+            .any(|c| !matches!(c, ' ' | '\t'))
+    }
+
+    fn trim_inline_space(&mut self) {
+        while self.output.len() > self.content_end && self.output.ends_with([' ', '\t']) {
+            self.output.pop();
+        }
+    }
+
+    fn has_comment_before(&self, to: usize) -> bool {
+        self.comments.front().is_some_and(|c| c.span.start < to)
+    }
+
+    // Every queue removal appends the complete comment and protects its own
+    // whitespace. Layout helpers can choose spacing, but cannot take its text.
+    fn append_comment(&mut self) -> bool {
+        let comment = self.comments.pop_front().expect("unwritten comment");
+        self.append(&comment.text, comment.line);
+        self.content_end = self.output.len();
+        comment.line
+    }
+
+    fn append_inline_comment(&mut self, spaces: usize, continuation: bool) {
+        if self.line_has_content() {
+            self.trim_inline_space();
+            self.append(&" ".repeat(spaces), false);
+        }
+        let line = self.append_comment();
+        if continuation {
+            if line {
+                self.newline();
+                self.append(&self.indent_unit.repeat(self.indent + 1), false);
+            } else {
+                self.space();
+            }
+        }
+    }
+
+    fn append_own_comment(&mut self) {
+        if !self.output.is_empty() {
+            self.newline();
+        }
+        self.indent();
+        self.append_comment();
+        self.newline();
+    }
+
+    pub fn inline_before(&mut self, to: usize) {
+        while self.has_comment_before(to) {
+            self.append_inline_comment(1, true);
+        }
+    }
+
+    /// Write a gap once, before the next item. This includes trailing comments
+    /// on the previous item, so no item formatter owns indentation or newlines.
+    pub fn block_gap(&mut self, layout: BlockGap) {
+        let BlockGap {
+            from,
+            to,
+            style,
+            first,
+            tail,
+            force_blank,
+            comma_end,
+        } = layout;
+        let gap = self.gap(from, to);
+        let is_own = |c: &CommentFacts| {
+            if style == BlankLines::Map {
+                !trails_previous_item(c, comma_end, !tail)
+            } else {
+                !c.same_line
+            }
+        };
+        let has_own = gap.comments.iter().any(is_own);
+        let blank_above = !first
+            && match style {
+                BlankLines::Map => gap.has_blank_line() && (!tail || has_own),
+                BlankLines::AsWritten => !tail && force_blank && !gap.has_blank_line(),
+            };
+        let mut wrote_own = false;
+        for comment in &gap.comments {
+            if is_own(comment) {
+                self.newline();
+                if (!wrote_own && blank_above)
+                    || (style == BlankLines::AsWritten
+                        && comment.blank_before
+                        && (!first || wrote_own))
+                {
+                    self.blank_line();
+                }
+                self.append_own_comment();
+                wrote_own = true;
+            } else {
+                self.append_inline_comment(2, false);
+            }
+        }
+        self.newline();
+        if (!wrote_own && blank_above)
+            || (style == BlankLines::AsWritten
+                && !tail
+                && gap.blank_before_to
+                && (!first || wrote_own))
+        {
+            self.blank_line();
+        }
+    }
+
+    pub fn file_gap(
+        &mut self,
+        from: usize,
+        to: usize,
+        previous: bool,
+        next: bool,
+        blank_lines: usize,
+    ) {
+        let gap = self.gap(from, to);
+        let mut own = false;
+        for comment in &gap.comments {
+            if previous && comment.same_line {
+                self.append_inline_comment(2, false);
+            } else {
+                if previous && !own {
+                    self.separate(if next { blank_lines } else { 0 });
+                }
+                self.append_own_comment();
+                own = true;
+            }
+        }
+        if next {
+            if own {
+                if gap.blank_before_to {
+                    self.blank_line();
+                }
+            } else if previous {
+                self.separate(blank_lines);
+            }
+        }
+    }
+
+    /// Join a block head to `{`, or `}` to `else`. When comments need a new
+    /// line, the next boundary starts at the current block indent.
+    pub fn block_boundary_gap(&mut self, from: usize, to: usize) {
+        let gap = self.gap(from, to);
+        if gap.comments.iter().any(|c| c.line || !c.same_line) {
+            for comment in &gap.comments {
+                if comment.same_line {
+                    self.append_inline_comment(2, false);
+                } else {
+                    self.append_own_comment();
+                }
+            }
+            self.newline();
+            self.indent();
+        } else {
+            self.inline_before(to);
+            self.space();
+        }
+    }
+
+    pub fn list_leading_before(&mut self, to: usize, multiline: bool) {
+        while self.has_comment_before(to) {
+            if multiline {
+                self.append_own_comment();
+            } else {
+                self.append_comment();
+                self.append(" ", false);
+            }
+        }
+    }
+
+    pub fn list_trailing_comments(
+        &mut self,
+        from: usize,
+        to: usize,
+        comma_end: Option<usize>,
+        has_next: bool,
+    ) {
+        let gap = self.gap(from, to);
+        for _ in gap
+            .comments
+            .iter()
+            .take_while(|comment| trails_previous_item(comment, comma_end, has_next))
+        {
+            self.append_inline_comment(1, false);
+        }
+    }
+
+    pub fn empty_list_comments_before(&mut self, to: usize, multiline: bool) {
+        let mut first = true;
+        while self.has_comment_before(to) {
+            if multiline {
+                self.append_own_comment();
+            } else {
+                if !first {
+                    self.append(" ", false);
+                }
+                self.append_comment();
+            }
+            first = false;
+        }
+    }
+
+    // List commas are layout, so synthesizing one never flushes the queue.
+    pub fn comma(&mut self) {
+        self.append(",", false);
+    }
+
+    pub fn begin_items(&mut self) {
+        let prefix = self.take_output();
+        self.items.push(Items {
+            prefix,
+            written: Vec::new(),
+        });
+    }
+
+    /// Each boundary encloses leading comments, the element, its optional
+    /// layout comma, trailing comments, and its optional final newline.
+    pub fn end_item(&mut self, sort_key: Option<String>) {
+        let written = self.take_output();
+        self.items
+            .last_mut()
+            .expect("open items")
+            .written
+            .push((sort_key, written));
+    }
+
+    /// Stable sorting only permutes complete, contiguously written items.
+    pub fn finish_items(&mut self, separator: &str) {
+        assert!(
+            self.output.is_empty(),
+            "every item must have an end boundary"
+        );
+        let mut items = self.items.pop().expect("open items");
+        items.written.sort_by(|(a, _), (b, _)| a.cmp(b));
+        self.append_written(items.prefix);
+        for (index, (_, written)) in items.written.into_iter().enumerate() {
+            if index > 0 {
+                self.append(separator, false);
+            }
+            self.append_written(written);
+        }
+    }
+
+    pub fn finish(mut self) -> String {
+        assert!(
+            self.items.is_empty(),
+            "every item sequence must be finished"
+        );
+        self.indent = 0;
+        while !self.comments.is_empty() {
+            self.append_own_comment();
+        }
+        self.trim_inline_space();
+        while self.output.ends_with('\n') {
+            self.output.pop();
+        }
+        self.append("\n", false);
+        self.output
+    }
+}
+
+// Maps and lists have the same ownership rule. A post-comma block comment
+// beside the next element leads it; other comments on the item line trail it.
+fn trails_previous_item(comment: &CommentFacts, comma_end: Option<usize>, has_next: bool) -> bool {
+    comment.same_line
+        && !(has_next
+            && !comment.line
+            && comment.same_line_as_to
+            && comma_end.is_some_and(|end| comment.start >= end))
+}
+
+// This walk is independent of CST construction. String interpolation comments
+// stay in their opaque string token, and nested block comments stay in theirs.
+fn collect_comment_spans(pair: Pair<'_, Rule>, spans: &mut Vec<Span>) {
+    match pair.as_rule() {
+        Rule::line_comment | Rule::block_comment => {
+            let span = pair.as_span();
+            spans.push(Span::new(span.start(), span.end()));
+        }
+        Rule::string => {}
+        _ => {
+            for child in pair.into_inner() {
+                collect_comment_spans(child, spans);
+            }
+        }
+    }
+}
+
+fn newline_count(source: &str) -> usize {
+    let mut bytes = source.bytes().peekable();
+    let mut count = 0;
+    while let Some(byte) = bytes.next() {
+        if byte == b'\r' {
+            if bytes.peek() == Some(&b'\n') {
+                bytes.next();
+            }
+            count += 1;
+        } else if byte == b'\n' {
+            count += 1;
+        }
+    }
+    count
+}
+
+fn normalize_string_quotes(text: &str) -> String {
+    if !text.starts_with('"') {
+        return text.to_owned();
+    }
+    let inner = &text[1..text.len() - 1];
+    let mut chars = inner.chars().peekable();
+    let mut interpolation = false;
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\\' => {
+                chars.next();
+            }
+            '$' if chars.peek() == Some(&'{') => {
+                interpolation = true;
+                break;
+            }
+            _ => {}
+        }
+    }
+    if inner.contains(char::is_control) || interpolation {
+        text.to_owned()
+    } else {
+        encode_string_literal(&unescape_string(inner)).unwrap_or_else(|| text.to_owned())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::formatter::{FormatConfig, cst::Span};
+
+    #[test]
+    fn every_append_breaks_a_line_comment_before_writing_content() {
+        let source = "1 # c\nx";
+        for (action, expected) in [
+            (0, "1 # c\n  x\n"),
+            (1, "1 # c\n  ,x\n"),
+            (2, "1 # c\n   x\n"),
+            (3, "1 # c\n    x\n"),
+        ] {
+            let mut writer =
+                Writer::from_comment_spans(source, [Span::new(2, 5)], &FormatConfig::default());
+            writer.token(&Token::new("1".into(), Span::new(0, 1)));
+            writer.append_inline_comment(1, false);
+            match action {
+                0 => {}
+                1 => writer.comma(),
+                2 => writer.space(),
+                3 => writer.padding(2),
+                _ => unreachable!(),
+            }
+            writer.token(&Token::new("x".into(), Span::new(6, 7)));
+            assert_eq!(writer.finish(), expected, "append action {action}");
+        }
+    }
+
+    #[test]
+    fn whole_items_keep_line_comment_state_when_joined() {
+        let source = "b # c\na";
+        let mut writer =
+            Writer::from_comment_spans(source, [Span::new(2, 5)], &FormatConfig::default());
+        writer.begin_items();
+        writer.token(&Token::new("b".into(), Span::new(0, 1)));
+        writer.append_inline_comment(1, false);
+        writer.end_item(None);
+        writer.token(&Token::new("a".into(), Span::new(6, 7)));
+        writer.end_item(None);
+        writer.finish_items(", ");
+        assert_eq!(writer.finish(), "b # c\n  , a\n");
+    }
+
+    #[test]
+    fn whole_items_sort_stably_and_keep_leading_comments() {
+        let source = "/* b */ b, a, c";
+        let mut writer =
+            Writer::from_comment_spans(source, [Span::new(0, 7)], &FormatConfig::default());
+        writer.begin_items();
+        writer.inline_before(8);
+        writer.token(&Token::new("b".into(), Span::new(8, 9)));
+        writer.end_item(Some("second".into()));
+        writer.token(&Token::new("a".into(), Span::new(11, 12)));
+        writer.end_item(Some("first".into()));
+        writer.token(&Token::new("c".into(), Span::new(14, 15)));
+        writer.end_item(Some("second".into()));
+        writer.finish_items(", ");
+        assert_eq!(writer.finish(), "a, /* b */ b, c\n");
+    }
+
+    #[test]
+    fn finish_writes_comments_never_requested_by_a_rule() {
+        let writer = Writer::from_comment_spans(
+            "# first\n/* last */",
+            [Span::new(0, 7), Span::new(8, 18)],
+            &FormatConfig::default(),
+        );
+        assert_eq!(writer.finish(), "# first\n/* last */\n");
+    }
+
+    #[test]
+    fn gap_facts_count_pest_newlines_outside_comment_bodies() {
+        let source = "{ /* a\r\nb */ # c\r\n\r\n/* d */\r\n}";
+        let spans = ["/* a\r\nb */", "# c", "/* d */"].map(|text| {
+            let start = source.find(text).unwrap();
+            Span::new(start, start + text.len())
+        });
+        let writer = Writer::from_comment_spans(source, spans, &FormatConfig::default());
+        let facts = writer.gap(1, source.len() - 1);
+        assert_eq!(facts.comments.len(), 3);
+        assert!(facts.comments[0].same_line);
+        assert!(facts.comments[1].same_line);
+        assert!(facts.comments[1].line);
+        assert!(!facts.comments[2].same_line);
+        assert!(facts.comments[2].blank_before);
+        assert!(facts.has_newline);
+        assert!(!facts.blank_before_to);
+        assert_eq!(writer.finish(), "/* a\r\nb */\n# c\n/* d */\n");
+    }
+}
