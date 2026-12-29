@@ -898,6 +898,7 @@ fn parse_error_is_deferred_for_body_rejection(error: &ParseError) -> bool {
             | ParseErrorLeaf::ValueWalk(_)
             | ParseErrorLeaf::ProtectedFile(_)
             | ParseErrorLeaf::Syntax(_)
+            | ParseErrorLeaf::KeywordAsName { .. }
             | ParseErrorLeaf::RequireOutsideArguments { .. }
             | ParseErrorLeaf::InvalidExpression { .. }
             | ParseErrorLeaf::ForKey(_)

@@ -215,10 +215,10 @@ fn typed_entries_continue_every_head_line_at_the_same_indent() {
 }
 
 #[test]
-fn keyword_as_struct_field_name_keeps_its_existing_behavior() {
+fn keyword_as_struct_field_name_is_preserved() {
     assert_format(
         "attributes { x: struct { struct: String } = {} }",
-        "attributes {\n  x: struct {} = {}\n}\n",
+        "attributes {\n  x: struct { struct: String } = {}\n}\n",
     );
 }
 

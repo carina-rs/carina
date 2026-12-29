@@ -486,6 +486,7 @@ impl From<crate::parser::ParseError> for ResolutionError {
             | ParseErrorLeaf::ValueWalk(_)
             | ParseErrorLeaf::ProtectedFile(_)
             | ParseErrorLeaf::Syntax(_)
+            | ParseErrorLeaf::KeywordAsName { .. }
             | ParseErrorLeaf::RequireOutsideArguments { .. }
             | ParseErrorLeaf::InvalidExpression { .. }
             | ParseErrorLeaf::ForKey(_)

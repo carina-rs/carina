@@ -3338,6 +3338,9 @@ fn compile_remaining_form(
         | Rule::escape_start
         | Rule::for_head
         | Rule::identifier_continue
+        | Rule::declared_name
+        | Rule::reserved_name
+        | Rule::reserved_word
         | Rule::if_head
         | Rule::interpolation_close
         | Rule::interpolation_open

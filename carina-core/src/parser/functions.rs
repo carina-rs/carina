@@ -1358,6 +1358,7 @@ pub(crate) fn validate_pending_function_type_check(
                             | ParseErrorLeaf::ValueWalk(_)
                             | ParseErrorLeaf::ProtectedFile(_)
                             | ParseErrorLeaf::Syntax(_)
+                            | ParseErrorLeaf::KeywordAsName { .. }
                             | ParseErrorLeaf::RequireOutsideArguments { .. }
                             | ParseErrorLeaf::ForKey(_)
                             | ParseErrorLeaf::ValueKeyedSubscript { .. }
@@ -1457,6 +1458,7 @@ pub(crate) fn evaluate_user_function<Source: super::context::EvaluationSource>(
                 | ParseErrorLeaf::ValueWalk(_)
                 | ParseErrorLeaf::ProtectedFile(_)
                 | ParseErrorLeaf::Syntax(_)
+                | ParseErrorLeaf::KeywordAsName { .. }
                 | ParseErrorLeaf::RequireOutsideArguments { .. }
                 | ParseErrorLeaf::InvalidExpression { .. }
                 | ParseErrorLeaf::ForKey(_)

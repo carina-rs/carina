@@ -38,8 +38,6 @@ impl<'a> CstBuilder<'a> {
     }
 
     fn build_child(&self, pair: Pair<'a, Rule>) -> Option<CstChild> {
-        let span = self.pair_span(&pair);
-
         match pair.as_rule() {
             // The writer collected comments before any CST children were built.
             Rule::EOI
@@ -129,11 +127,11 @@ impl<'a> CstBuilder<'a> {
             // continue to see an unwrapped sequence of children.
             Rule::type_expr_atom => Some(CstChild::Node(self.build_node(NodeKind::TypeExpr, pair))),
             Rule::type_string_literal => {
-                Some(CstChild::Token(Token::new(pair.as_str().to_string(), span)))
+                Some(CstChild::Token(Token::from_pair(&pair)))
             }
-            Rule::pipe => Some(CstChild::Token(Token::new(pair.as_str().to_string(), span))),
+            Rule::pipe => Some(CstChild::Token(Token::from_pair(&pair))),
             Rule::type_primitive => {
-                Some(CstChild::Token(Token::new(pair.as_str().to_string(), span)))
+                Some(CstChild::Token(Token::from_pair(&pair)))
             }
             Rule::type_list => Some(CstChild::Node(self.build_node(NodeKind::TypeExpr, pair))),
             Rule::type_map => Some(CstChild::Node(self.build_node(NodeKind::TypeExpr, pair))),
@@ -142,7 +140,7 @@ impl<'a> CstBuilder<'a> {
             Rule::struct_field_list => {
                 Some(CstChild::Node(self.build_node(NodeKind::TypeExpr, pair)))
             }
-            Rule::struct_field => Some(CstChild::Node(self.build_node(NodeKind::TypeExpr, pair))),
+            Rule::struct_field => Some(CstChild::Node(self.build_node(NodeKind::StructField, pair))),
             Rule::let_binding => Some(CstChild::Node(self.build_node(NodeKind::LetBinding, pair))),
             Rule::local_binding => Some(CstChild::Node(
                 self.build_node(NodeKind::LocalBinding, pair),
@@ -255,24 +253,24 @@ impl<'a> CstBuilder<'a> {
 
             // Atoms - these become tokens
             Rule::namespaced_id | Rule::provider_call_name => {
-                Some(CstChild::Token(Token::new(pair.as_str().to_string(), span)))
+                Some(CstChild::Token(Token::from_pair(&pair)))
             }
             Rule::identifier | Rule::discard_pattern => {
-                Some(CstChild::Token(Token::new(pair.as_str().to_string(), span)))
+                Some(CstChild::Token(Token::from_pair(&pair)))
             }
-            Rule::string => Some(CstChild::Token(Token::new(pair.as_str().to_string(), span))),
-            Rule::float => Some(CstChild::Token(Token::new(pair.as_str().to_string(), span))),
-            Rule::number => Some(CstChild::Token(Token::new(pair.as_str().to_string(), span))),
+            Rule::string => Some(CstChild::Token(Token::from_pair(&pair))),
+            Rule::float => Some(CstChild::Token(Token::from_pair(&pair))),
+            Rule::number => Some(CstChild::Token(Token::from_pair(&pair))),
             // Round-trip the literal verbatim — `<integer><unit>` is a
             // single atomic token. The formatter does not normalise to
             // canonical form here; that lives in `value::render_duration`,
             // which is only reached by the value-tree formatter, not the
             // source-text formatter.
             Rule::duration_literal => {
-                Some(CstChild::Token(Token::new(pair.as_str().to_string(), span)))
+                Some(CstChild::Token(Token::from_pair(&pair)))
             }
             Rule::duration_unit => None,
-            Rule::boolean => Some(CstChild::Token(Token::new(pair.as_str().to_string(), span))),
+            Rule::boolean => Some(CstChild::Token(Token::from_pair(&pair))),
             Rule::string_part
             | Rule::interpolation
             | Rule::interpolation_expr
@@ -285,74 +283,68 @@ impl<'a> CstBuilder<'a> {
             | Rule::single_quoted_char => None,
 
             // Delimiters and operators
-            Rule::open_brace => Some(CstChild::Token(Token::new("{".to_string(), span))),
-            Rule::close_brace => Some(CstChild::Token(Token::new("}".to_string(), span))),
-            Rule::open_bracket => Some(CstChild::Token(Token::new("[".to_string(), span))),
-            Rule::close_bracket => Some(CstChild::Token(Token::new("]".to_string(), span))),
-            Rule::open_paren => Some(CstChild::Token(Token::new("(".to_string(), span))),
-            Rule::close_paren => Some(CstChild::Token(Token::new(")".to_string(), span))),
-            Rule::equals => Some(CstChild::Token(Token::new("=".to_string(), span))),
-            Rule::colon => Some(CstChild::Token(Token::new(":".to_string(), span))),
-            Rule::comma => Some(CstChild::Token(Token::new(",".to_string(), span))),
-            Rule::pipe_op => Some(CstChild::Token(Token::new("|>".to_string(), span))),
-            Rule::compose_op => Some(CstChild::Token(Token::new(">>".to_string(), span))),
-            Rule::coalesce_op => Some(CstChild::Token(Token::new("??".to_string(), span))),
+            Rule::open_brace => Some(CstChild::Token(Token::from_pair(&pair))),
+            Rule::close_brace => Some(CstChild::Token(Token::from_pair(&pair))),
+            Rule::open_bracket => Some(CstChild::Token(Token::from_pair(&pair))),
+            Rule::close_bracket => Some(CstChild::Token(Token::from_pair(&pair))),
+            Rule::open_paren => Some(CstChild::Token(Token::from_pair(&pair))),
+            Rule::close_paren => Some(CstChild::Token(Token::from_pair(&pair))),
+            Rule::equals => Some(CstChild::Token(Token::from_pair(&pair))),
+            Rule::colon => Some(CstChild::Token(Token::from_pair(&pair))),
+            Rule::comma => Some(CstChild::Token(Token::from_pair(&pair))),
+            Rule::pipe_op => Some(CstChild::Token(Token::from_pair(&pair))),
+            Rule::compose_op => Some(CstChild::Token(Token::from_pair(&pair))),
+            Rule::coalesce_op => Some(CstChild::Token(Token::from_pair(&pair))),
             Rule::add_op
             | Rule::multiplicative_op
             | Rule::as_keyword
             | Rule::conversion_type_path => {
-                Some(CstChild::Token(Token::from_rule(pair.as_str().to_string(), span, pair.as_rule())))
+                Some(CstChild::Token(Token::from_pair(&pair)))
             }
-            Rule::dot => Some(CstChild::Token(Token::new(".".to_string(), span))),
+            Rule::dot => Some(CstChild::Token(Token::from_pair(&pair))),
 
             // Keywords
-            Rule::kw_import => Some(CstChild::Token(Token::new("import".to_string(), span))),
-            Rule::kw_use => Some(CstChild::Token(Token::new("use".to_string(), span))),
-            Rule::kw_backend => Some(CstChild::Token(Token::new("backend".to_string(), span))),
-            Rule::kw_provider => Some(CstChild::Token(Token::new("provider".to_string(), span))),
-            Rule::kw_let => Some(CstChild::Token(Token::new("let".to_string(), span))),
-            Rule::kw_arguments => Some(CstChild::Token(Token::new("arguments".to_string(), span))),
+            Rule::kw_import => Some(CstChild::Token(Token::from_pair(&pair))),
+            Rule::kw_use => Some(CstChild::Token(Token::from_pair(&pair))),
+            Rule::kw_backend => Some(CstChild::Token(Token::from_pair(&pair))),
+            Rule::kw_provider => Some(CstChild::Token(Token::from_pair(&pair))),
+            Rule::kw_let => Some(CstChild::Token(Token::from_pair(&pair))),
+            Rule::kw_arguments => Some(CstChild::Token(Token::from_pair(&pair))),
             Rule::kw_attributes => {
-                Some(CstChild::Token(Token::new("attributes".to_string(), span)))
+                Some(CstChild::Token(Token::from_pair(&pair)))
             }
-            Rule::kw_exports => Some(CstChild::Token(Token::new("exports".to_string(), span))),
-            Rule::kw_list => Some(CstChild::Token(Token::new("list".to_string(), span))),
-            Rule::kw_map => Some(CstChild::Token(Token::new("map".to_string(), span))),
-            Rule::kw_struct => Some(CstChild::Token(Token::new("struct".to_string(), span))),
-            Rule::kw_for => Some(CstChild::Token(Token::new("for".to_string(), span))),
-            Rule::kw_in => Some(CstChild::Token(Token::new("in".to_string(), span))),
-            Rule::kw_if => Some(CstChild::Token(Token::new("if".to_string(), span))),
-            Rule::kw_else => Some(CstChild::Token(Token::new("else".to_string(), span))),
-            Rule::kw_read => Some(CstChild::Token(Token::new("read".to_string(), span))),
-            Rule::kw_fn => Some(CstChild::Token(Token::new("fn".to_string(), span))),
-            Rule::kw_removed => Some(CstChild::Token(Token::new("removed".to_string(), span))),
-            Rule::kw_moved => Some(CstChild::Token(Token::new("moved".to_string(), span))),
-            Rule::kw_to => Some(CstChild::Token(Token::new("to".to_string(), span))),
-            Rule::kw_from => Some(CstChild::Token(Token::new("from".to_string(), span))),
-            Rule::kw_id => Some(CstChild::Token(Token::new("id".to_string(), span))),
+            Rule::kw_exports => Some(CstChild::Token(Token::from_pair(&pair))),
+            Rule::kw_list => Some(CstChild::Token(Token::from_pair(&pair))),
+            Rule::kw_map => Some(CstChild::Token(Token::from_pair(&pair))),
+            Rule::kw_struct => Some(CstChild::Token(Token::from_pair(&pair))),
+            Rule::kw_for => Some(CstChild::Token(Token::from_pair(&pair))),
+            Rule::kw_in => Some(CstChild::Token(Token::from_pair(&pair))),
+            Rule::kw_if => Some(CstChild::Token(Token::from_pair(&pair))),
+            Rule::kw_else => Some(CstChild::Token(Token::from_pair(&pair))),
+            Rule::kw_read => Some(CstChild::Token(Token::from_pair(&pair))),
+            Rule::kw_fn => Some(CstChild::Token(Token::from_pair(&pair))),
+            Rule::kw_removed => Some(CstChild::Token(Token::from_pair(&pair))),
+            Rule::kw_moved => Some(CstChild::Token(Token::from_pair(&pair))),
+            Rule::kw_to => Some(CstChild::Token(Token::from_pair(&pair))),
+            Rule::kw_from => Some(CstChild::Token(Token::from_pair(&pair))),
+            Rule::kw_id => Some(CstChild::Token(Token::from_pair(&pair))),
             Rule::kw_description => {
-                Some(CstChild::Token(Token::new("description".to_string(), span)))
+                Some(CstChild::Token(Token::from_pair(&pair)))
             }
-            Rule::kw_default => Some(CstChild::Token(Token::new("default".to_string(), span))),
+            Rule::kw_default => Some(CstChild::Token(Token::from_pair(&pair))),
             Rule::kw_validation => {
-                Some(CstChild::Token(Token::new("validation".to_string(), span)))
+                Some(CstChild::Token(Token::from_pair(&pair)))
             }
-            Rule::kw_condition => Some(CstChild::Token(Token::new("condition".to_string(), span))),
-            Rule::kw_error_message => Some(CstChild::Token(Token::new(
-                "error_message".to_string(),
-                span,
-            ))),
+            Rule::kw_condition => Some(CstChild::Token(Token::from_pair(&pair))),
+            Rule::kw_error_message => Some(CstChild::Token(Token::from_pair(&pair))),
 
-            Rule::kw_require => Some(CstChild::Token(Token::new("require".to_string(), span))),
-            Rule::kw_upstream_state => Some(CstChild::Token(Token::new(
-                "upstream_state".to_string(),
-                span,
-            ))),
-            Rule::kw_wait => Some(CstChild::Token(Token::new("wait".to_string(), span))),
-            Rule::kw_until => Some(CstChild::Token(Token::new("until".to_string(), span))),
-            Rule::kw_timeout => Some(CstChild::Token(Token::new("timeout".to_string(), span))),
+            Rule::kw_require => Some(CstChild::Token(Token::from_pair(&pair))),
+            Rule::kw_upstream_state => Some(CstChild::Token(Token::from_pair(&pair))),
+            Rule::kw_wait => Some(CstChild::Token(Token::from_pair(&pair))),
+            Rule::kw_until => Some(CstChild::Token(Token::from_pair(&pair))),
+            Rule::kw_timeout => Some(CstChild::Token(Token::from_pair(&pair))),
             Rule::kw_depends_on => {
-                Some(CstChild::Token(Token::new("depends_on".to_string(), span)))
+                Some(CstChild::Token(Token::from_pair(&pair)))
             }
 
             // Validation expressions use the same structured arithmetic nodes as
@@ -376,10 +368,10 @@ impl<'a> CstBuilder<'a> {
                 Some(CstChild::Node(self.build_node(NodeKind::ComposeExpr, pair)))
             }
             Rule::null_literal => {
-                Some(CstChild::Token(Token::new(pair.as_str().to_string(), span)))
+                Some(CstChild::Token(Token::from_pair(&pair)))
             }
             Rule::compare_op | Rule::op_and | Rule::op_or | Rule::op_not => {
-                Some(CstChild::Token(Token::new(pair.as_str().to_string(), span)))
+                Some(CstChild::Token(Token::from_pair(&pair)))
             }
 
             // Skip file_content (it's a silent rule wrapper)
@@ -406,7 +398,8 @@ impl<'a> CstBuilder<'a> {
             // but suppresses its output, so this arm should be unreachable
             // in practice. Exists only so the exhaustive match compiles.
             Rule::numeric_tail => None,
-            Rule::identifier_continue => None,
+            Rule::identifier_continue | Rule::declared_name | Rule::reserved_word => None,
+            Rule::reserved_name => unreachable!("reserved names are rejected by syntax admission"),
             Rule::plus_op
             | Rule::minus_op
             | Rule::multiply_op
@@ -444,7 +437,6 @@ impl<'a> CstBuilder<'a> {
 mod tests {
     use super::*;
     use crate::formatter::parser;
-    use pest::Parser;
 
     #[test]
     fn test_build_simple_cst() {
@@ -486,7 +478,7 @@ mod tests {
     #[test]
     fn comments_survive_even_when_the_builder_ignores_the_parse_root() {
         let source = "struct { a: String /* field */ }";
-        let pairs = parser::CarinaFmtParser::parse(Rule::type_expr, source).unwrap();
+        let pairs = parser::parse_rule_for_test(Rule::type_expr, source).unwrap();
         let cst = build_cst(source, pairs, &super::super::FormatConfig::default());
         assert!(cst.root.children.is_empty());
         assert_eq!(cst.writer.finish(), "/* field */\n");

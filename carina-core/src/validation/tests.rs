@@ -10211,7 +10211,7 @@ fn ref_with_chained_subscript_then_field_narrows_through_list() {
     );
 
     let parsed = crate::parser::parse(
-        "let cert = aws.acm.Certificate {}\nlet validation = aws.route53.RecordSet { name = cert.domain_validation_options[0].resource_record_name }\n",
+        "let cert = aws.acm.Certificate {}\nlet validation_record = aws.route53.RecordSet { name = cert.domain_validation_options[0].resource_record_name }\n",
         &ProviderContext::new(crate::EnvironmentSnapshot::empty()),
     ).expect("reference fixture must parse");
 
@@ -10259,7 +10259,7 @@ fn ref_with_chained_subscript_then_field_rejects_real_mismatch() {
     );
 
     let parsed = crate::parser::parse(
-        "let cert = aws.acm.Certificate {}\nlet validation = aws.route53.RecordSet { name = cert.domain_validation_options[0].rotation_count }\n",
+        "let cert = aws.acm.Certificate {}\nlet validation_record = aws.route53.RecordSet { name = cert.domain_validation_options[0].rotation_count }\n",
         &ProviderContext::new(crate::EnvironmentSnapshot::empty()),
     ).expect("reference fixture must parse");
 
@@ -10336,7 +10336,7 @@ fn ref_with_chained_field_on_struct_flags_unknown_field() {
     );
 
     let parsed = crate::parser::parse(
-        "let cert = aws.acm.Certificate {}\nlet validation = aws.route53.RecordSet { name = cert.domain_validation_options[0].resource_record_name }\n",
+        "let cert = aws.acm.Certificate {}\nlet validation_record = aws.route53.RecordSet { name = cert.domain_validation_options[0].resource_record_name }\n",
         &ProviderContext::new(crate::EnvironmentSnapshot::empty()),
     ).expect("reference fixture must parse");
 

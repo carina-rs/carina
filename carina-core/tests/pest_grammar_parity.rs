@@ -22,12 +22,13 @@
 //! deliberately, with a comment justifying each — the default is to add
 //! the production to the formatter grammar.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::PathBuf;
 
 const MAIN_GRAMMAR: &str = "src/parser/carina.pest";
 const FMT_GRAMMAR: &str = "src/formatter/carina_fmt.pest";
+const NAMES_GRAMMAR: &str = "src/parser/names.pest";
 
 /// Main-grammar rule names that deliberately have no formatter
 /// counterpart. Keep this list short and justify each entry in a
@@ -134,8 +135,8 @@ fn collect_rule_names(pest_path: &str) -> BTreeSet<String> {
 
 #[test]
 fn every_main_rule_has_a_formatter_counterpart() {
-    let main_rules = collect_rule_names(MAIN_GRAMMAR);
-    let fmt_rules = collect_rule_names(FMT_GRAMMAR);
+    let mut main_rules = collect_rule_names(MAIN_GRAMMAR);
+    let mut fmt_rules = collect_rule_names(FMT_GRAMMAR);
     assert!(
         !main_rules.is_empty(),
         "parsed zero rules from {} — check the rule-extraction regex",
@@ -146,6 +147,9 @@ fn every_main_rule_has_a_formatter_counterpart() {
         "parsed zero rules from {} — check the rule-extraction regex",
         FMT_GRAMMAR
     );
+    let shared_rules = collect_rule_names(NAMES_GRAMMAR);
+    main_rules.extend(shared_rules.iter().cloned());
+    fmt_rules.extend(shared_rules);
     let allowed: BTreeSet<&str> = ALLOWED_MISSING.iter().copied().collect();
     let missing: Vec<&String> = main_rules
         .iter()
@@ -161,4 +165,94 @@ fn every_main_rule_has_a_formatter_counterpart() {
             .collect::<Vec<_>>()
             .join("\n  ")
     );
+}
+
+fn declared_name_uses(pest_path: &str) -> BTreeMap<String, usize> {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(pest_path);
+    let content = fs::read_to_string(path).unwrap();
+    let rules = collect_rule_names(pest_path);
+    let mut current_rule = None;
+    let mut uses = BTreeMap::new();
+    for raw_line in content.lines() {
+        let line = raw_line.split("//").next().unwrap_or("");
+        if let Some((name, _)) = line.split_once('=')
+            && rules.contains(name.trim())
+        {
+            current_rule = Some(name.trim().to_owned());
+        }
+        let count = line
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .filter(|word| *word == "declared_name")
+            .count();
+        if count != 0 {
+            *uses
+                .entry(current_rule.clone().expect("declared_name inside a rule"))
+                .or_default() += count;
+        }
+    }
+    uses
+}
+
+#[test]
+fn declared_name_positions_and_use_counts_match() {
+    let expected: BTreeMap<_, _> = [
+        ("let_head", 1),
+        ("fn_def", 1),
+        ("fn_param", 1),
+        ("fn_local_let", 1),
+        ("local_binding", 1),
+        ("for_local_binding", 1),
+        ("if_local_binding", 1),
+        ("for_simple_binding", 1),
+        ("for_indexed_binding", 2),
+        ("for_map_binding", 2),
+        ("arguments_param", 2),
+        ("attributes_param", 2),
+        ("exports_param", 2),
+    ]
+    .into_iter()
+    .map(|(name, count)| (name.to_owned(), count))
+    .collect();
+    let main = declared_name_uses(MAIN_GRAMMAR);
+    let formatter = declared_name_uses(FMT_GRAMMAR);
+    assert_eq!(main, formatter, "declaration positions or counts drifted");
+    assert_eq!(main, expected, "declarations must use the shared name rule");
+}
+
+#[test]
+fn name_primitives_are_defined_only_in_the_shared_grammar() {
+    let shared = collect_rule_names(NAMES_GRAMMAR);
+    let names = [
+        "identifier_continue",
+        "identifier",
+        "discard_pattern",
+        "reserved_word",
+        "reserved_name",
+        "declared_name",
+    ];
+    assert_eq!(
+        shared,
+        names
+            .map(str::to_owned)
+            .into_iter()
+            .collect::<BTreeSet<_>>()
+    );
+    for grammar in [MAIN_GRAMMAR, FMT_GRAMMAR, "src/parser/lexical.pest"] {
+        let rules = collect_rule_names(grammar);
+        for name in names {
+            assert!(
+                !rules.contains(name),
+                "{grammar} must use {name} from {NAMES_GRAMMAR}"
+            );
+        }
+    }
+    for parser in ["src/parser/grammar.rs", "src/formatter/parser.rs"] {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(parser);
+        assert!(
+            fs::read_to_string(path)
+                .unwrap()
+                .contains("#[grammar = \"parser/names.pest\"]"),
+            "{parser} must read the shared name grammar"
+        );
+    }
 }

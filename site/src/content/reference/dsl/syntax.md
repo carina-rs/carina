@@ -216,6 +216,20 @@ let _ = awscc.ec2.VpcGatewayAttachment {
 }
 ```
 
+### Keywords Cannot Be Names
+
+A name you choose cannot be a keyword. This applies to `let` bindings, `for` variables, `fn` names and parameters, and the item names in `arguments`, `attributes`, and `exports`. The rejected words are:
+
+`arguments`, `as`, `attributes`, `backend`, `depends_on`, `else`, `exports`, `false`, `fn`, `for`, `if`, `ignore_changes`, `import`, `in`, `let`, `moved`, `null`, `provider`, `read`, `removed`, `require`, `true`, `until`, `upstream_state`, `use`, `validation`, `wait`
+
+`carina validate`, `carina fmt`, and the editor report the same error at the name:
+
+```text
+`validation` is a keyword and cannot be used as a name
+```
+
+Resource attributes, blocks, map keys, and `struct` field names can still use these words, because a provider or an API often decides them. Names that only contain a keyword, such as `letter` or `validation_record`, are allowed.
+
 ### Data Sources (Read Resources)
 
 Use the `read` keyword to query existing cloud resources without managing them:

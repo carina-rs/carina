@@ -1,0 +1,23 @@
+// Name primitives shared by the semantic and formatting grammars.
+identifier_continue = _{ ASCII_ALPHANUMERIC | "_" }
+discard_pattern = @{ "_" }
+identifier = @{ ASCII_ALPHA ~ identifier_continue* }
+
+// A shorter spelling must not precede a longer spelling with the same prefix.
+reserved_word = _{
+    "fn" | "let" | "wait"
+  | "arguments" | "attributes" | "backend" | "exports" | "moved"
+  | "provider" | "removed" | "upstream_state" | "validation"
+  | "as" | "else" | "for" | "if" | "in"
+  | "depends_on" | "ignore_changes" | "import" | "read" | "require"
+  | "until" | "use" | "null" | "true" | "false"
+}
+
+// Keep the reserved branch visible so syntax admission can reject it without
+// knowing which production introduced the name. Ordinary identifiers retain
+// their existing pairs, including keyword prefixes such as `letter`.
+reserved_name = @{ reserved_word ~ !identifier_continue }
+
+// Pest does not list silent rules in expected sets. The lookahead avoids
+// attempting reserved_name on ordinary syntax errors, keeping only identifier.
+declared_name = _{ &reserved_word ~ reserved_name | identifier }
