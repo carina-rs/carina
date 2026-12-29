@@ -249,6 +249,28 @@ impl RefreshRows {
                 }),
         ))
     }
+
+    pub fn destroy_rows(
+        &self,
+    ) -> impl Iterator<
+        Item = (
+            carina_core::state_row_configuration::StateRowAddress,
+            RefreshableOrphan,
+        ),
+    > {
+        self.rows
+            .iter()
+            .filter(|(_, orphan)| !matches!(orphan.current(), Current::Absent(_)))
+            .map(|(id, orphan)| {
+                (
+                    carina_core::state_row_configuration::StateRowAddress::from_refresh_row(orphan),
+                    RefreshableOrphan {
+                        id: id.as_inner().clone(),
+                        orphan: orphan.clone(),
+                    },
+                )
+            })
+    }
 }
 
 /// State-only identities. There is deliberately no refresh-input conversion.
@@ -312,6 +334,9 @@ pub struct RefreshableOrphan {
 impl RefreshableOrphan {
     pub fn current(&self) -> &Current {
         self.orphan.current()
+    }
+    pub fn as_orphan(&self) -> &Orphan {
+        &self.orphan
     }
     pub fn into_orphan(self) -> Orphan {
         self.orphan
