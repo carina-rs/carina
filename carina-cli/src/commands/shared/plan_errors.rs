@@ -68,6 +68,7 @@ fn plan_error_summary(errors: &[PlanError]) -> String {
             | PlanErrorKind::CreateInFlightOrphan
             | PlanErrorKind::DestroyCreateInFlight
             | PlanErrorKind::CreateOutcomeUnknown(_)
+            | PlanErrorKind::UnusableMoveSource(_)
             | PlanErrorKind::ResumeCreateRoutingMismatch { .. }
             | PlanErrorKind::ModuleConstraint(_)
             | PlanErrorKind::UnavailableSecret(_)

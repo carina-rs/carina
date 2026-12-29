@@ -117,6 +117,7 @@ impl MoveEdge {
         MoveAuthority {
             from: &self.from,
             to: &self.to,
+            cause: MoveCause::Other,
         }
     }
 
@@ -166,15 +167,37 @@ impl MoveEdge {
 pub struct MoveAuthority<'a> {
     from: &'a ResolvedResourceId,
     to: &'a ResolvedResourceId,
+    cause: MoveCause,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum MoveCause {
+    MovedBlock,
+    Other,
 }
 
 impl<'a> MoveAuthority<'a> {
+    pub(super) fn from_resolved(resolved: &'a super::ResolvedMove) -> Self {
+        Self {
+            from: resolved.edge.from(),
+            to: resolved.edge.to(),
+            cause: resolved.cause,
+        }
+    }
+
     pub fn from(&self) -> &'a ResourceId {
         self.from.as_inner()
     }
 
     pub fn to(&self) -> &'a ResourceId {
         self.to.as_inner()
+    }
+
+    pub(crate) fn authored_from(&self) -> Option<&'a ResourceId> {
+        match self.cause {
+            MoveCause::MovedBlock => Some(self.from()),
+            MoveCause::Other => None,
+        }
     }
 }
 
@@ -188,8 +211,11 @@ impl Current {
         let restoring = MoveAuthority {
             from: authority.to,
             to: authority.from,
+            cause: MoveCause::Other,
         };
-        self.rebind_for_move(&restoring)
+        self.rebind_for_move(&restoring)?;
+        self.clear_moved_from();
+        Ok(())
     }
 }
 

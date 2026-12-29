@@ -21,7 +21,9 @@ use crate::effect::{
 use crate::hint::ProjectCommand;
 use crate::module_resolver::ModuleConstraintDiagnostic;
 use crate::non_empty::NonEmptyVec;
-use crate::provider::{AppliedIdentifier, IssuedNames, Timestamp, UnknownCreateOutcome};
+use crate::provider::{
+    AppliedIdentifier, InFlightCreate, IssuedNames, Timestamp, UnknownCreateOutcome,
+};
 use crate::replacement::{CheckedReplacement, ReplacementInputs, ReplacementScheduling};
 use crate::resolved_graph::WaitSchedulerId;
 #[cfg(test)]
@@ -29,7 +31,7 @@ use crate::resource::Directives;
 pub use crate::resource::PreventDestroySource;
 use crate::resource::{
     AbsoluteBindingAddress, DeposedKey, NoPlaceholder, PlanValueKind, ResolvedResource,
-    ResolvedResourceId, ResourceId, SnapshotLeaf, SnapshotValue, Value,
+    ResolvedResourceId, ResourceId, SnapshotLeaf, SnapshotValue, UnidentifiedState, Value,
 };
 pub use crate::resource::{ModuleSource, SavedModuleSource};
 
@@ -375,6 +377,9 @@ pub enum PlanErrorKind {
     /// The create may have reached the cloud or been recorded but never sent;
     /// its outcome is unknown.
     CreateOutcomeUnknown(UnknownCreateRecovery),
+    /// An authored `moved` block re-addressed an unusable stored row.
+    #[serde(skip)]
+    UnusableMoveSource(UnusableMoveSource),
     /// Desired provider routing no longer matches the route that issued the
     /// persisted create.
     ResumeCreateRoutingMismatch {
@@ -433,6 +438,35 @@ pub enum PlanErrorKind {
     /// A module argument constraint failed after its inputs became known.
     ModuleConstraint(ModuleConstraintDiagnostic),
     UnavailableSecret(crate::resource::UnavailableSecretError),
+}
+
+/// Read-only recovery evidence from a row re-addressed by a `moved` block.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UnusableMoveSource {
+    from: Box<ResourceId>,
+    to: Box<ResourceId>,
+    state: UnusableMoveSourceState,
+}
+
+impl UnusableMoveSource {
+    pub fn from(&self) -> &ResourceId {
+        &self.from
+    }
+
+    pub fn to(&self) -> &ResourceId {
+        &self.to
+    }
+
+    pub fn state(&self) -> &UnusableMoveSourceState {
+        &self.state
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum UnusableMoveSourceState {
+    MissingIdentifier,
+    CreateInFlight,
+    CreateOutcomeUnknown(UnknownCreateRecovery),
 }
 
 /// Read-only recovery details retained from an outcome-unknown create.
@@ -503,6 +537,33 @@ fn create_outcome_unknown_address(resource: &ResourceId) -> String {
     format!("{} \"{identity}\"", resource.display_type())
 }
 
+fn fmt_issued_names(
+    f: &mut std::fmt::Formatter<'_>,
+    issued_names: &IssuedNames,
+) -> std::fmt::Result {
+    if let IssuedNames::Recorded(names) = issued_names {
+        let names = names.attributes();
+        for key in names.keys() {
+            let Some(value) = names.get(key) else {
+                continue;
+            };
+            let rendered = match &value {
+                Value::Concrete(crate::resource::ConcreteValue::String(value)) => format!(
+                    "\"{}\"",
+                    crate::parser::display_double_quoted_literal_part(value.expose_plaintext()),
+                ),
+                _ => crate::value::render_value(&value).to_string(),
+            };
+            write!(
+                f,
+                "; sent {} = {rendered}",
+                crate::value::RenderedKey::from_raw(key)
+            )?;
+        }
+    }
+    Ok(())
+}
+
 impl PlanError {
     pub fn new(resource_id: ResourceId, kind: PlanErrorKind) -> Self {
         Self { resource_id, kind }
@@ -519,6 +580,22 @@ impl PlanError {
         )
     }
 
+    pub fn missing_provider_identifier(unidentified: &UnidentifiedState) -> Self {
+        Self::unusable_state(
+            &unidentified.state().id,
+            unidentified.moved_from(),
+            UnusableMoveSourceState::MissingIdentifier,
+        )
+    }
+
+    pub fn create_in_flight_orphan(pending: &InFlightCreate) -> Self {
+        Self::unusable_state(
+            pending.id(),
+            pending.moved_from(),
+            UnusableMoveSourceState::CreateInFlight,
+        )
+    }
+
     /// Recovery names must come from the outcome-unknown create itself.
     ///
     /// ```compile_fail,E0061
@@ -528,14 +605,39 @@ impl PlanError {
     /// }
     /// ```
     pub fn create_outcome_unknown(unknown: &UnknownCreateOutcome) -> Self {
-        let resource_id = unknown.id().clone();
-        Self::new(
-            resource_id.clone(),
-            PlanErrorKind::CreateOutcomeUnknown(UnknownCreateRecovery {
-                resource: resource_id,
+        Self::unusable_state(
+            unknown.id(),
+            unknown.moved_from(),
+            UnusableMoveSourceState::CreateOutcomeUnknown(UnknownCreateRecovery {
+                resource: unknown.id().clone(),
                 issued_names: unknown.issued_names().clone(),
             }),
         )
+    }
+
+    fn unusable_state(
+        resource_id: &ResourceId,
+        moved_from: Option<&ResourceId>,
+        state: UnusableMoveSourceState,
+    ) -> Self {
+        let kind = if let Some(from) = moved_from {
+            PlanErrorKind::UnusableMoveSource(UnusableMoveSource {
+                from: Box::new(from.clone()),
+                to: Box::new(resource_id.clone()),
+                state,
+            })
+        } else {
+            match state {
+                UnusableMoveSourceState::MissingIdentifier => {
+                    PlanErrorKind::MissingProviderIdentifier
+                }
+                UnusableMoveSourceState::CreateInFlight => PlanErrorKind::CreateInFlightOrphan,
+                UnusableMoveSourceState::CreateOutcomeUnknown(recovery) => {
+                    PlanErrorKind::CreateOutcomeUnknown(recovery)
+                }
+            }
+        };
+        Self::new(moved_from.unwrap_or(resource_id).clone(), kind)
     }
 
     /// Validate the provider identifier for one deposed generation.
@@ -720,21 +822,29 @@ impl PlanErrorKind {
                 let absent =
                     create_outcome_unknown_absent_resolution().hint(resource, project_dir);
                 f.write_str("the create may have reached the cloud or been recorded but never sent; its outcome is unknown")?;
-                if let IssuedNames::Recorded(names) = issued_names {
-                    let names = names.attributes();
-                    for key in names.keys() {
-                        let Some(value) = names.get(key) else { continue };
-                        let rendered = match &value {
-                            Value::Concrete(crate::resource::ConcreteValue::String(value)) => format!(
-                                "\"{}\"",
-                                crate::parser::display_double_quoted_literal_part(value.expose_plaintext()),
-                            ),
-                            _ => crate::value::render_value(&value).to_string(),
-                        };
-                        write!(f, "; sent {} = {rendered}", crate::value::RenderedKey::from_raw(key))?;
+                fmt_issued_names(f, issued_names)?;
+                write!(f, "; if it exists: import {{ to = {address} id = \"…\" }}; if it doesn't: {absent}")
+            }
+            Self::UnusableMoveSource(source) => {
+                let from = create_outcome_unknown_address(source.from());
+                let to = create_outcome_unknown_address(source.to());
+                match source.state() {
+                    UnusableMoveSourceState::MissingIdentifier => write!(
+                        f,
+                        "saved state has no provider identifier, so the `moved` block cannot move it to {to}; delete the `moved` block and add removed {{ from = {from} }} and import {{ to = {to} id = \"…\" }} with the provider identifier"
+                    ),
+                    UnusableMoveSourceState::CreateInFlight => write!(
+                        f,
+                        "saved state contains a create still in progress, which cannot be resumed through the `moved` block to {to}; to resume it: restore the configuration from before the move, without the `moved` block, apply, then make the move again; to forget it (the cloud resource may remain): delete the `moved` block and add removed {{ from = {from} }}"
+                    ),
+                    UnusableMoveSourceState::CreateOutcomeUnknown(recovery) => {
+                        let absent = create_outcome_unknown_absent_resolution()
+                            .hint(source.from(), project_dir);
+                        write!(f, "the create may have reached the cloud or been recorded but never sent; its outcome is unknown, so the `moved` block cannot move it to {to}")?;
+                        fmt_issued_names(f, recovery.issued_names())?;
+                        write!(f, "; if it exists: delete the `moved` block and add removed {{ from = {from} }} and import {{ to = {to} id = \"…\" }}; if it doesn't: {absent}")
                     }
                 }
-                write!(f, "; if it exists: import {{ to = {address} id = \"…\" }}; if it doesn't: {absent}")
             }
             Self::ResumeCreateRoutingMismatch { persisted } => {
                 let route = persisted.provider_instance.as_deref().unwrap_or("default");
@@ -864,6 +974,7 @@ impl PlanError {
             | PlanErrorKind::CreateInFlightOrphan
             | PlanErrorKind::DestroyCreateInFlight
             | PlanErrorKind::CreateOutcomeUnknown(_)
+            | PlanErrorKind::UnusableMoveSource(_)
             | PlanErrorKind::ResumeCreateRoutingMismatch { .. }
             | PlanErrorKind::InvalidImportProviderIdentifier
             | PlanErrorKind::MissingDeposedProviderIdentifier { .. }
@@ -3470,6 +3581,176 @@ mod tests {
         assert!(
             rendered.contains("import { to = mock.test.resource \"original\""),
             "{rendered}"
+        );
+    }
+
+    fn unusable_current(identity: &str, kind: &str) -> crate::resource::Current {
+        let current = match kind {
+            "missing_identifier" => serde_json::json!({
+                "kind": kind, "attributes": {}, "nested_write_only": {},
+            }),
+            "create_in_flight" => serde_json::json!({
+                "kind": kind, "started_at": "2026-10-23T08:00:00Z",
+                "envelope": {
+                    "token": "pending", "identifier": "issued-id",
+                    "write_only": {}, "secrets": {}, "issued_names": {},
+                },
+            }),
+            "create_outcome_unknown" => serde_json::json!({
+                "kind": kind, "started_at": "2026-10-23T08:00:00Z",
+                "issued_names": {"name": "a-issued12"},
+            }),
+            _ => panic!("fixture must be unusable"),
+        };
+        let row: crate::state_document::DecodedResourceState =
+            serde_json::from_value(serde_json::json!({
+                "provider": "mock", "resource_type": "test.resource", "identity": identity,
+                "current": current,
+            }))
+            .unwrap();
+        crate::state_document::current_from_state_row(
+            &row.id(),
+            row.current(),
+            &crate::resource::StateDestroyDependencies::default(),
+        )
+    }
+
+    fn unusable_error(current: &crate::resource::Current) -> PlanError {
+        match current {
+            crate::resource::Current::MissingIdentifier(row) => {
+                PlanError::missing_provider_identifier(row)
+            }
+            crate::resource::Current::CreateInFlight(row) => {
+                PlanError::create_in_flight_orphan(row)
+            }
+            crate::resource::Current::CreateOutcomeUnknown(row) => {
+                PlanError::create_outcome_unknown(row)
+            }
+            _ => panic!("fixture must be unusable"),
+        }
+    }
+
+    fn authored_move(from: &ResourceId, to: &str) -> crate::effect::ResolvedMove {
+        crate::effect::ResolvedMove::from_moved_block(
+            &crate::parser::MovedAddresses::new(
+                from.provider.clone(),
+                from.resource_type.clone(),
+                from.identity().unwrap().clone(),
+                crate::resource::ResourceIdentity::new(to),
+            ),
+            &crate::state_document::StateRowId::for_test(ResolvedResourceId::new(from.clone())),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn unusable_move_sources_retain_only_authored_diagnostic_evidence() {
+        use crate::effect::{MoveEdge, ResolvedMove};
+        use crate::resource::{Current, DifferEq};
+
+        for kind in [
+            "missing_identifier",
+            "create_in_flight",
+            "create_outcome_unknown",
+        ] {
+            let original = unusable_current("old", kind);
+            let authored = authored_move(original.id(), "new");
+            let plain = authored.clone().into_edge();
+            let replay: MoveEdge =
+                serde_json::from_value(serde_json::to_value(&plain).unwrap()).unwrap();
+            let detected = ResolvedMove::from_detected_rename(
+                MoveEdge::for_test(authored.from().clone(), authored.from().clone(), None),
+                "new".into(),
+            );
+            let expected = unusable_error(&unusable_current("new", kind));
+            assert!(matches!(
+                (kind, &expected.kind),
+                (
+                    "missing_identifier",
+                    PlanErrorKind::MissingProviderIdentifier
+                ) | ("create_in_flight", PlanErrorKind::CreateInFlightOrphan)
+                    | (
+                        "create_outcome_unknown",
+                        PlanErrorKind::CreateOutcomeUnknown(_)
+                    )
+            ));
+            for authority in [plain.authority(), replay.authority(), detected.authority()] {
+                let mut row = original.clone();
+                row.rebind_for_move(&authority).unwrap();
+                assert_eq!(unusable_error(&row), expected);
+            }
+
+            let mut live = original.clone();
+            live.rebind_for_move(&authored.authority()).unwrap();
+            let error = unusable_error(&live);
+            assert_eq!(&error.resource_id, original.id());
+            let PlanErrorKind::UnusableMoveSource(source) = &error.kind else {
+                panic!("authored moves must retain their stored source");
+            };
+            assert_eq!(source.from(), original.id());
+            assert_eq!(source.to(), live.id());
+            assert!(serde_json::to_value(&error.kind).is_err());
+
+            let mut replayed = original.clone();
+            replayed.rebind_for_move(&replay.authority()).unwrap();
+            assert!(live.differ_eq(&replayed));
+            match (&live, &replayed) {
+                (Current::CreateInFlight(left), Current::CreateInFlight(right)) => {
+                    assert_eq!(
+                        left.clone().into_provider_record_for_test(),
+                        right.clone().into_provider_record_for_test()
+                    );
+                    assert_eq!(
+                        serde_json::to_value(left).unwrap(),
+                        serde_json::to_value(right).unwrap()
+                    );
+                }
+                (Current::CreateOutcomeUnknown(left), Current::CreateOutcomeUnknown(right)) => {
+                    assert_eq!(left, right);
+                    assert_eq!(
+                        serde_json::to_value(left).unwrap(),
+                        serde_json::to_value(right).unwrap()
+                    );
+                }
+                (Current::MissingIdentifier(left), Current::MissingIdentifier(right)) => {
+                    assert_eq!(
+                        serde_json::to_value(left.state()).unwrap(),
+                        serde_json::to_value(right.state()).unwrap()
+                    );
+                }
+                _ => panic!("rebinding must preserve the current variant"),
+            }
+
+            let mut restored = live.clone();
+            restored.restore_move_source(&authored.authority()).unwrap();
+            assert_eq!(unusable_error(&restored), unusable_error(&original));
+
+            let detected = ResolvedMove::from_detected_rename(plain, "final".into());
+            live.rebind_for_move(&detected.authority()).unwrap();
+            let error = unusable_error(&live);
+            assert_eq!(&error.resource_id, original.id());
+            let PlanErrorKind::UnusableMoveSource(source) = &error.kind else {
+                panic!("detected renames must retain earlier authored evidence");
+            };
+            assert_eq!(source.from(), original.id());
+            assert_eq!(source.to(), live.id());
+
+            live.restore_move_source(&detected.authority()).unwrap();
+            assert_eq!(unusable_error(&live), expected);
+        }
+    }
+
+    #[test]
+    fn unusable_move_outcome_unknown_quotes_addresses_and_retains_sent_names() {
+        let mut current = unusable_current("old \"bucket\"", "create_outcome_unknown");
+        let authored = authored_move(current.id(), "new \"bucket\"");
+        current.rebind_for_move(&authored.authority()).unwrap();
+        let error = unusable_error(&current);
+        assert_eq!(
+            error
+                .display_with_project_dir(Path::new("infra/production project"))
+                .to_string(),
+            r#"mock.test.resource.old "bucket": the create may have reached the cloud or been recorded but never sent; its outcome is unknown, so the `moved` block cannot move it to mock.test.resource "new \"bucket\""; sent name = "a-issued12"; if it exists: delete the `moved` block and add removed { from = mock.test.resource "old \"bucket\"" } and import { to = mock.test.resource "new \"bucket\"" id = "…" }; if it doesn't: carina state forget mock.test.resource 'old "bucket"' 'infra/production project'"#,
         );
     }
 
