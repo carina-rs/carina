@@ -652,7 +652,10 @@ saying what was recorded:
   apply completes it";
 - for an unobserved identifier, report the provider, identifier and read-back
   reason, then say it was "recorded in state so the next plan re-checks it";
-- "create still in progress; the next apply resumes it".
+- "unfinished create recorded in state; the next apply tries to resume it. If
+  the error above says it cannot be resumed, follow the steps in that error"
+  (carina#4887: a provider can keep the row after deciding that the create can
+  no longer be resumed, so the note makes no promise).
 
 Bindings and `wait` targets are not published for either, because their
 dependents do not run.

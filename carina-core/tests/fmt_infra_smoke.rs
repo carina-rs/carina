@@ -163,6 +163,22 @@ fn fmt_idempotent_on_carina_state_fixture() {
     }
 }
 
+#[test]
+fn fmt_map_comments_fixture_is_canonical() {
+    let dir = fixture_dir("map-comments");
+    let config = FormatConfig::default();
+    let entries = fs::read_dir(&dir).expect("read_dir");
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().is_some_and(|e| e == "crn") {
+            let source = fs::read_to_string(&path).expect("read file");
+            let formatted = format(&source, &config)
+                .unwrap_or_else(|e| panic!("{}: format failed: {}", path.display(), e));
+            assert_eq!(source, formatted, "canonical fixture: {}", path.display());
+        }
+    }
+}
+
 // `wait-cert-issued/` mirrors the directory layout of an ACM-DNS-validation
 // stack (`carina-rs/infra` pattern): `main.crn` declares the cert + DNS
 // record, `wait.crn` declares a `let X = wait <target> { ... }` binding.

@@ -3,50 +3,119 @@
 
 use super::super::cst::{CstChild, CstNode, NodeKind, Trivia};
 use super::super::format::Formatter;
+use super::key_value::KeyValueParts;
 
-/// A map child paired with the trivia that immediately preceded it
-/// (leading comments and an optional blank line). Used by `format_map`
-/// so comments stay attached to the next item rather than being
-/// dropped on emit.
 struct MapItem<'a> {
     node: &'a CstNode,
     leading_comments: Vec<&'a Trivia>,
     leading_blank_line: bool,
+    trailing_comments: Vec<&'a Trivia>,
 }
 
-/// Return the trivia (`comments`, `Newline`s, `Whitespace`) that appears
-/// after the value-expression node inside a `MapEntry`. Pest's grammar
-/// (`map_entry = ... ~ expression ~ trivia* ~ comma?`) absorbs the
-/// trailing trivia into the entry, but visually those comments and blank
-/// lines belong to the *next* sibling — `format_map` reattaches them.
-///
-/// Trivia *between* key/`=`/value (the two intermediate `trivia*` slots in
-/// the rule) is intentionally not returned here: those positions belong
-/// inside the entry itself and are tracked separately under #2535. Adding
-/// them to the returned tail would re-emit them between siblings, which
-/// is the wrong attachment site.
-fn map_entry_trailing_trivia(entry: &CstNode) -> Vec<&Trivia> {
-    let mut seen_equals = false;
-    let mut past_value = false;
-    let mut tail: Vec<&Trivia> = Vec::new();
-    for child in &entry.children {
+struct MapItems<'a> {
+    items: Vec<MapItem<'a>>,
+    tail_comments: Vec<&'a Trivia>,
+    tail_blank_line: bool,
+}
+
+/// Same-line comments trail the previous item, except post-comma block comments leading a same-line item.
+/// Otherwise comments lead the next item or remain in the tail.
+fn collect_map_items(node: &CstNode) -> MapItems<'_> {
+    let mut items: Vec<MapItem<'_>> = Vec::new();
+    let mut pending_comments = Vec::new();
+    let mut pending_blank_line = false;
+    let mut inline_comments = Vec::new();
+    let mut newline_count = 0;
+    let mut crossed_newline = true;
+    let mut seen_comma = false;
+
+    fn flush_inline<'a>(
+        items: &mut [MapItem<'a>],
+        pending_comments: &mut Vec<&'a Trivia>,
+        inline_comments: &mut Vec<(&'a Trivia, bool)>,
+        next_item_on_same_line: bool,
+    ) {
+        for (comment, after_comma) in std::mem::take(inline_comments) {
+            if next_item_on_same_line && after_comma && matches!(comment, Trivia::BlockComment(_)) {
+                pending_comments.push(comment);
+            } else {
+                items.last_mut().unwrap().trailing_comments.push(comment);
+            }
+        }
+    }
+
+    // MapEntry absorbs post-value trivia and its optional comma.
+    let children = node.children.iter().flat_map(|child| {
+        let tail = match child {
+            CstChild::Node(entry) if entry.kind == NodeKind::MapEntry => {
+                KeyValueParts::new(entry).after_value
+            }
+            _ => &[],
+        };
+        std::iter::once(child).chain(tail)
+    });
+    for child in children {
         match child {
-            CstChild::Token(t) if t.text == "=" => {
-                seen_equals = true;
+            CstChild::Node(item)
+                if matches!(item.kind, NodeKind::MapEntry | NodeKind::NestedBlock) =>
+            {
+                flush_inline(
+                    &mut items,
+                    &mut pending_comments,
+                    &mut inline_comments,
+                    true,
+                );
+                let leading_blank_line = pending_blank_line && !items.is_empty();
+                items.push(MapItem {
+                    node: item,
+                    leading_comments: std::mem::take(&mut pending_comments),
+                    leading_blank_line,
+                    trailing_comments: Vec::new(),
+                });
+                pending_blank_line = false;
+                newline_count = 0;
+                crossed_newline = false;
+                seen_comma = false;
             }
-            CstChild::Node(_) if seen_equals && !past_value => {
-                past_value = true;
-            }
-            CstChild::Trivia(t) if past_value => {
-                tail.push(t);
-            }
-            // Optional trailing comma is consumed silently; trivia after
-            // it (e.g. `version = '...', # comment`) keeps flowing in.
-            CstChild::Token(t) if past_value && t.text == "," => {}
+            CstChild::Token(token) if token.text == "," => seen_comma = true,
+            CstChild::Trivia(trivia) => match trivia {
+                Trivia::LineComment(_) | Trivia::BlockComment(_) => {
+                    if !items.is_empty() && !crossed_newline {
+                        inline_comments.push((trivia, seen_comma));
+                    } else {
+                        pending_comments.push(trivia);
+                    }
+                    newline_count = 0;
+                }
+                Trivia::Newline => {
+                    flush_inline(
+                        &mut items,
+                        &mut pending_comments,
+                        &mut inline_comments,
+                        false,
+                    );
+                    crossed_newline = true;
+                    newline_count += 1;
+                    if newline_count > 1 {
+                        pending_blank_line = true;
+                    }
+                }
+                Trivia::Whitespace(_) => {}
+            },
             _ => {}
         }
     }
-    tail
+    flush_inline(
+        &mut items,
+        &mut pending_comments,
+        &mut inline_comments,
+        false,
+    );
+    MapItems {
+        items,
+        tail_comments: pending_comments,
+        tail_blank_line: pending_blank_line,
+    }
 }
 
 impl Formatter {
@@ -317,73 +386,11 @@ fn sort_depends_on_items<'a>(items: &mut [ListItem<'a>]) {
 impl Formatter {
     pub(in crate::formatter) fn format_map(&mut self, node: &CstNode) {
         self.write("{");
-
-        // Issue #2515: walk children in order and attach trivia (comments,
-        // blank lines) to the *next* item — earlier the printer dropped
-        // every comment between siblings. Pest's `map_entry` rule also
-        // greedily absorbs trailing trivia into the entry itself, so we
-        // additionally harvest each MapEntry's post-value tail.
-        let mut items: Vec<MapItem<'_>> = Vec::new();
-        let mut pending_comments: Vec<&Trivia> = Vec::new();
-        let mut pending_blank_line = false;
-        let mut newline_count: usize = 0;
-
-        fn classify<'a>(
-            t: &'a Trivia,
-            pending_comments: &mut Vec<&'a Trivia>,
-            pending_blank_line: &mut bool,
-            newline_count: &mut usize,
-        ) {
-            match t {
-                Trivia::LineComment(_) | Trivia::BlockComment(_) => {
-                    pending_comments.push(t);
-                    *newline_count = 0;
-                }
-                Trivia::Newline => {
-                    *newline_count += 1;
-                    if *newline_count > 1 {
-                        *pending_blank_line = true;
-                    }
-                }
-                Trivia::Whitespace(_) => {}
-            }
-        }
-
-        for child in &node.children {
-            match child {
-                CstChild::Node(n)
-                    if n.kind == NodeKind::MapEntry || n.kind == NodeKind::NestedBlock =>
-                {
-                    items.push(MapItem {
-                        node: n,
-                        leading_comments: std::mem::take(&mut pending_comments),
-                        leading_blank_line: pending_blank_line && !items.is_empty(),
-                    });
-                    pending_blank_line = false;
-                    newline_count = 0;
-
-                    if n.kind == NodeKind::MapEntry {
-                        for t in map_entry_trailing_trivia(n) {
-                            classify(
-                                t,
-                                &mut pending_comments,
-                                &mut pending_blank_line,
-                                &mut newline_count,
-                            );
-                        }
-                    }
-                }
-                CstChild::Trivia(t) => {
-                    classify(
-                        t,
-                        &mut pending_comments,
-                        &mut pending_blank_line,
-                        &mut newline_count,
-                    );
-                }
-                _ => {}
-            }
-        }
+        let MapItems {
+            items,
+            tail_comments: pending_comments,
+            tail_blank_line: pending_blank_line,
+        } = collect_map_items(node);
 
         if items.is_empty() && pending_comments.is_empty() {
             self.write("}");
@@ -417,10 +424,14 @@ impl Formatter {
                 self.write_newline();
             }
             if item.node.kind == NodeKind::NestedBlock {
-                self.format_nested_block(item.node);
+                self.format_nested_block_body(item.node);
             } else {
                 self.format_map_entry_aligned(item.node, max_key_len);
             }
+            for comment in &item.trailing_comments {
+                self.write_inline_comment(Some(comment));
+            }
+            self.write_newline();
         }
 
         // Trailing comments after the last item but before `}` — keep them,
@@ -452,6 +463,7 @@ impl Formatter {
 
     pub(in crate::formatter) fn format_map_entry(&mut self, node: &CstNode) {
         self.format_map_entry_aligned(node, 0);
+        self.write_newline();
     }
 
     pub(in crate::formatter) fn format_map_entry_aligned(
@@ -459,45 +471,7 @@ impl Formatter {
         node: &CstNode,
         align_to: usize,
     ) {
-        self.write_indent();
-
-        let mut key_len: usize;
-        let mut wrote_key = false;
-        let mut wrote_equals = false;
-
-        for child in &node.children {
-            match child {
-                CstChild::Token(token) => {
-                    if !wrote_key && self.is_key_token(&token.text) {
-                        key_len = token.text.len();
-                        self.write_token(&token.text);
-                        wrote_key = true;
-
-                        // Add padding for alignment
-                        if align_to > 0 && key_len < align_to {
-                            let padding = align_to - key_len;
-                            self.write(&" ".repeat(padding));
-                        }
-                    } else if token.text == "=" && !wrote_equals {
-                        self.write(" = ");
-                        wrote_equals = true;
-                    } else if token.text == "," {
-                        // Skip trailing comma - we'll handle it consistently
-                        continue;
-                    } else if wrote_equals {
-                        self.write_token(&token.text);
-                    }
-                }
-                CstChild::Node(n) => {
-                    if wrote_equals {
-                        self.format_node(n);
-                    }
-                }
-                CstChild::Trivia(_) => {}
-            }
-        }
-
-        self.write_newline();
+        self.format_key_value(KeyValueParts::new(node), align_to);
     }
 }
 
