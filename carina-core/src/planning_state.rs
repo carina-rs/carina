@@ -3,13 +3,15 @@ use crate::effect::deps::{DestroyWaitAlias, KeptDestroyTargets};
 use crate::effect::{Effect, EffectGeneration, MoveEdge};
 use crate::plan::{AdmittedPlan, Plan, PlanError};
 use crate::provider::AppliedIdentifier;
+#[cfg(test)]
+use crate::resource::Resource;
 use crate::resource::{
     AbsoluteBindingAddress, Current, DeposedKey, ModuleSource, PersistedDirectives,
-    ResolvedDependencies, ResolvedResource, ResolvedResourceId, Resource, ResourceId,
-    SnapshotValue, StateDestroyDependencies,
+    ResolvedDependencies, ResolvedResourceId, ResourceId, SnapshotValue, StateDestroyDependencies,
 };
 use crate::schema::SchemaRegistry;
-use crate::wait::ResolvedWaitBinding;
+use crate::state_row_configuration::{StateRowAddress, StateRowConfiguration};
+use indexmap::IndexSet;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// Immutable projection of a persisted resource row, including all old generations.
@@ -75,6 +77,26 @@ impl PlanningStateRows {
 }
 
 impl PlanningStateRow {
+    pub(crate) fn resolved_id(&self) -> &ResolvedResourceId {
+        &self.id
+    }
+
+    pub(crate) fn current_kind(&self) -> PlanningCurrentKind {
+        self.current_kind
+    }
+
+    pub(crate) fn binding(&self) -> Option<&AbsoluteBindingAddress> {
+        self.binding.as_ref()
+    }
+
+    pub(crate) fn directives(&self) -> &PersistedDirectives {
+        &self.directives
+    }
+
+    pub(crate) fn dependency_bindings(&self) -> &StateDestroyDependencies {
+        &self.dependency_bindings
+    }
+
     /// Project typed persisted fields. Source authenticity is the state owner's responsibility.
     pub fn from_persisted(
         id: ResolvedResourceId,
@@ -139,6 +161,22 @@ pub struct DestroyPlan<S = ModuleSource> {
     pub(crate) kept_targets: KeptDestroyTargets,
 }
 
+/// Unique state-row addresses in destroy selection order.
+///
+/// ```compile_fail,E0277
+/// use carina_core::{planning_state::DestroyTargets, resource::ResolvedResourceId};
+/// fn select(declared: ResolvedResourceId) -> DestroyTargets {
+///     [declared].into_iter().collect()
+/// }
+/// ```
+pub struct DestroyTargets(IndexSet<StateRowAddress>);
+
+impl FromIterator<StateRowAddress> for DestroyTargets {
+    fn from_iter<T: IntoIterator<Item = StateRowAddress>>(targets: T) -> Self {
+        Self(targets.into_iter().collect())
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum DestroyPlanError {
     #[error(transparent)]
@@ -152,110 +190,34 @@ pub enum DestroyPlanError {
 }
 
 impl DestroyPlan {
-    /// Select state-row addresses for deletion. Resource fields other than the
-    /// address are ignored: targets come from rows and ordering from rows and
-    /// the retained configuration graph. The CLI authenticates these sources.
-    /// Refreshed identifiers win only after an exact state-row observation join.
-    /// A requested address whose refreshed identifier differs from the joined row
-    /// is rejected as an identifier mismatch, including observations from another instance.
-    pub fn from_state<E, D>(
-        resources: &[&Resource],
+    /// Select exact persisted rows using configuration facts in the same address space.
+    /// Refreshed identifiers must agree with the authoritative row projection.
+    pub fn from_state(
+        targets: DestroyTargets,
         current: &HashMap<ResourceId, Current>,
         rows: &PlanningStateRows,
-        graph: &crate::resolved_graph::ResolvedExpandedGraph<E, D>,
+        configuration: &StateRowConfiguration,
         schemas: &SchemaRegistry,
     ) -> Result<Self, DestroyPlanError> {
-        let missing_rows = resources
-            .iter()
-            .filter(|resource| {
-                !rows.iter().any(|row| {
-                    row.id.provider == resource.id.provider
-                        && row.id.resource_type == resource.id.resource_type
-                        && Some(row.id.identity_str()) == resource.id.identity_str()
-                })
-            })
-            .map(|resource| {
-                PlanError::new(
-                    resource.id.clone(),
-                    crate::plan::PlanErrorKind::MissingProviderIdentifier,
-                )
-            })
-            .collect::<Vec<_>>();
-        if !missing_rows.is_empty() {
-            return Err(DestroyPlanError::State(missing_rows));
-        }
-        let mut resolved = Vec::with_capacity(resources.len());
-        for resource in resources {
-            let row = rows
-                .iter()
-                .find(|row| {
-                    row.id.provider == resource.id.provider
-                        && row.id.resource_type == resource.id.resource_type
-                        && Some(row.id.identity_str()) == resource.id.identity_str()
-                })
-                .expect("target rows were checked above");
-            if let Some(Current::Present(present)) = current.get(&resource.id)
+        for target in &targets.0 {
+            let Some(row) = rows.iter().find(|row| target.matches_row(row)) else {
+                continue;
+            };
+            if let Some(Current::Present(present)) = current.get(target.as_resolved().as_inner())
                 && row.identifier.as_ref() != Some(present.identifier())
             {
                 return Err(DestroyPlanError::IdentifierMismatch {
                     id: Box::new(row.id.clone()),
                 });
             }
-            let mut source = graph
-                .configuration()
-                .resources
-                .iter()
-                .find(|candidate| {
-                    candidate.id.provider == row.id.provider
-                        && candidate.id.resource_type == row.id.resource_type
-                        && candidate.id.identity_str() == Some(row.id.identity_str())
-                })
-                .cloned()
-                .unwrap_or_else(|| {
-                    let mut orphan = Resource::from_id(row.id.as_inner().clone());
-                    orphan.directives = (&row.directives).into();
-                    orphan.binding = row.binding.clone();
-                    orphan
-                });
-            source.id = row.id.as_inner().clone();
-            source.directives.provider_instance = row.id.provider_instance.clone();
-            resolved.push(graph.resolve_resource(source, schemas)?);
         }
-        let destroyed_ids = resolved
-            .iter()
-            .map(ResolvedResource::resolved_id)
-            .collect::<HashSet<_>>();
-        let kept_targets = graph
-            .configuration()
-            .resources
-            .iter()
-            .map(|resource| &resource.id)
-            .chain(
-                graph
-                    .configuration()
-                    .data_sources
-                    .iter()
-                    .map(|source| &source.id),
-            )
-            .filter_map(|id| ResolvedResourceId::try_new(id.clone()))
-            .chain(
-                rows.iter()
-                    .filter(|row| row.current_kind != PlanningCurrentKind::None)
-                    .map(|row| row.id.clone()),
-            )
-            .filter(|id| !destroyed_ids.contains(id))
-            .collect();
-        let (effects, errors) = build_destroy_delete_effects(&resolved, current, rows);
+        let destroyed_ids = targets.0.iter().cloned().collect::<HashSet<_>>();
+        let kept_targets = configuration.kept_targets(&destroyed_ids, rows);
+        let (effects, errors) = destroy_delete_effects(&targets, current, rows, configuration);
         if !errors.is_empty() {
             return Err(DestroyPlanError::State(errors));
         }
-        let waits = graph
-            .configuration()
-            .wait_bindings
-            .iter()
-            .map(|wait| graph.resolve_wait_binding(wait))
-            .collect::<Result<Vec<_>, _>>()?;
-        let aliases = build_destroy_wait_aliases(&waits, &effects);
+        let aliases = configuration.wait_aliases(&effects);
         let mut plan = Plan::new();
         for effect in effects {
             plan.add(effect);
@@ -267,88 +229,46 @@ impl DestroyPlan {
         })
     }
 }
+
 impl<S> DestroyPlan<S> {
     pub fn plan(&self) -> &AdmittedPlan<S> {
         &self.admitted
     }
 }
 
-pub fn build_destroy_wait_aliases(
-    wait_bindings: &[ResolvedWaitBinding],
-    delete_effects: &[Effect],
-) -> Vec<DestroyWaitAlias> {
-    let delete_dependencies: Vec<(ResolvedResourceId, ResolvedDependencies)> = delete_effects
-        .iter()
-        .filter_map(|effect| match effect {
-            Effect::Delete {
-                id, dependencies, ..
-            } => Some((id.clone(), dependencies.to_resolved_dependencies())),
-            Effect::Read { .. }
-            | Effect::Create(_)
-            | Effect::ResumeCreate { .. }
-            | Effect::Update { .. }
-            | Effect::Import { .. }
-            | Effect::Remove { .. }
-            | Effect::Move(_)
-            | Effect::ReleaseListKeys { .. }
-            | Effect::Wait { .. }
-            | Effect::DeferredCreate { .. }
-            | Effect::DeferredReplace(_) => None,
-        })
-        .collect();
-    let destroy_targets: HashSet<&ResolvedResourceId> =
-        delete_dependencies.iter().map(|(id, _)| id).collect();
-    let referenced_bindings: HashSet<&ResolvedResourceId> = delete_dependencies
-        .iter()
-        .flat_map(|(_, dependencies)| dependencies.iter())
-        .collect();
-
-    wait_bindings
-        .iter()
-        .filter(|wait| referenced_bindings.contains(wait.id.as_resolved()))
-        .filter_map(|wait| {
-            if !destroy_targets.contains(wait.target_id.id()) {
-                return None;
-            }
-            let mut consumers = delete_dependencies
-                .iter()
-                .filter(|(_, dependencies)| dependencies.contains(wait.id.as_resolved()))
-                .map(|(id, _)| id.clone())
-                .collect::<Vec<_>>();
-            consumers.sort();
-            consumers.dedup();
-
-            DestroyWaitAlias::new(
-                wait.id.as_resolved().clone(),
-                wait.target_id.id().clone(),
-                wait.explicit_dependencies.clone(),
-                consumers,
-            )
-        })
-        .collect()
+#[cfg(any(test, feature = "test-utils"))]
+pub fn build_destroy_delete_effects(
+    targets: &DestroyTargets,
+    managed_current: &HashMap<ResourceId, Current>,
+    rows: &PlanningStateRows,
+    configuration: &StateRowConfiguration,
+) -> (Vec<Effect>, Vec<PlanError>) {
+    destroy_delete_effects(targets, managed_current, rows, configuration)
 }
 
-pub fn build_destroy_delete_effects(
-    resources_to_destroy: &[ResolvedResource],
+fn destroy_delete_effects(
+    targets: &DestroyTargets,
     managed_current: &HashMap<ResourceId, Current>,
-    rows: &[PlanningStateRow],
+    rows: &PlanningStateRows,
+    configuration: &StateRowConfiguration,
 ) -> (Vec<Effect>, Vec<PlanError>) {
-    let mut delete_effects = Vec::with_capacity(resources_to_destroy.len());
+    let mut delete_effects = Vec::with_capacity(targets.0.len());
     let mut errors = Vec::new();
-    for resource in resources_to_destroy {
-        let Some(row) = rows.iter().find(|row| row.id == resource.resolved_id()) else {
+    for target in &targets.0 {
+        let id = target.as_resolved().as_inner();
+        let Some(row) = rows.iter().find(|row| target.matches_row(row)) else {
             errors.push(PlanError::new(
-                resource.id.clone(),
+                id.clone(),
                 crate::plan::PlanErrorKind::MissingProviderIdentifier,
             ));
             continue;
         };
-        let identifier = match managed_current.get(&resource.id) {
+        let identifier = match managed_current.get(id) {
             Some(Current::Present(_)) => match &row.identifier {
                 Some(identifier) => identifier.clone(),
                 None => {
                     errors.push(PlanError::new(
-                        resource.id.clone(),
+                        id.clone(),
                         crate::plan::PlanErrorKind::MissingProviderIdentifier,
                     ));
                     continue;
@@ -356,21 +276,21 @@ pub fn build_destroy_delete_effects(
             },
             Some(Current::Absent(_state)) => {
                 errors.push(PlanError::new(
-                    resource.id.clone(),
+                    id.clone(),
                     crate::plan::PlanErrorKind::MissingProviderIdentifier,
                 ));
                 continue;
             }
             Some(Current::MissingIdentifier(_state)) => {
                 errors.push(PlanError::new(
-                    resource.id.clone(),
+                    id.clone(),
                     crate::plan::PlanErrorKind::MissingProviderIdentifier,
                 ));
                 continue;
             }
             Some(Current::CreateInFlight(_pending)) => {
                 errors.push(PlanError::new(
-                    resource.id.clone(),
+                    id.clone(),
                     crate::plan::PlanErrorKind::DestroyCreateInFlight,
                 ));
                 continue;
@@ -381,34 +301,15 @@ pub fn build_destroy_delete_effects(
             }
             None => {
                 errors.push(PlanError::new(
-                    resource.id.clone(),
+                    id.clone(),
                     crate::plan::PlanErrorKind::MissingProviderIdentifier,
                 ));
                 continue;
             }
         };
-        let mut dependencies = resource.state_value_destroy_dependencies().clone();
-        dependencies.extend_projected(resource.state_explicit_destroy_dependencies());
-        let mut explicit_dependencies = resource.explicit_dependencies().clone();
-        dependencies.extend_projected(&row.dependency_bindings);
-        dependencies.extend_projected(
-            &crate::resource::StateDestroyDependencies::without_recorded_kinds(
-                row.directives.depends_on.clone(),
-            ),
-        );
-        explicit_dependencies.extend(row.directives.depends_on.iter().cloned());
-        delete_effects.push(Effect::Delete {
-            id: row.id.clone(),
-            identifier,
-            generation: EffectGeneration::Current,
-            directives: resource.directives.clone(),
-            binding: resource.binding.clone(),
-            dependencies: dependencies.into(),
-            explicit_dependencies,
-            blocked_by_updates: ResolvedDependencies::default(),
-        });
+        delete_effects.push(configuration.delete_effect(row, identifier));
     }
-    for row in rows {
+    for row in rows.iter() {
         let (effects, row_errors) = deposed_delete_effects_for_row(row, &[]);
         delete_effects.extend(effects.iter().map(|old| old.to_delete_effect()));
         errors.extend(row_errors);
@@ -584,6 +485,7 @@ impl StatePlanEdits for Plan {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeSet;
 
     fn applied_rows(resource: &Resource) -> PlanningStateRows {
         PlanningStateRows(vec![PlanningStateRow {
@@ -596,6 +498,47 @@ mod tests {
             dependency_bindings: Default::default(),
             deposed: Vec::new(),
         }])
+    }
+
+    #[test]
+    fn repeated_destroy_target_yields_one_delete() {
+        let resource = Resource::with_provider("mock", "test.Bucket", "stored", None);
+        let id = ResolvedResourceId::try_new(resource.id.clone()).unwrap();
+        let rows = applied_rows(&resource);
+        let graph = crate::resolved_graph::resolve_expanded_graph(
+            crate::parser::ExpandedInferredFile {
+                resources: vec![resource.clone()],
+                ..Default::default()
+            }
+            .into(),
+        )
+        .unwrap();
+        let state = crate::resource::SnapshotState::existing(resource.id.clone(), HashMap::new())
+            .with_identifier("persisted-id");
+        let plan = DestroyPlan::from_state(
+            [
+                StateRowAddress::from_row(&rows[0]),
+                StateRowAddress::from_row(&rows[0]),
+            ]
+            .into_iter()
+            .collect(),
+            &HashMap::from([(resource.id.clone(), Current::from_snapshot(state))]),
+            &rows,
+            &StateRowConfiguration::resolve(
+                &graph,
+                &crate::effect::ResolvedMovePairs::from_addressed_moves(
+                    crate::effect::AddressedMoves::preserve_addresses(&[]),
+                ),
+                &rows.iter().map(StateRowAddress::from_row).collect(),
+                &SchemaRegistry::new(),
+            )
+            .unwrap(),
+            &SchemaRegistry::new(),
+        )
+        .unwrap();
+        assert!(
+            matches!(plan.plan().effects(), [Effect::Delete { id: target, .. }] if target == &id)
+        );
     }
 
     #[test]
@@ -613,10 +556,18 @@ mod tests {
         let state = crate::resource::SnapshotState::existing(resource.id.clone(), HashMap::new())
             .with_identifier("other-physical-id");
         let result = DestroyPlan::from_state(
-            &[&resource],
+            rows.iter().map(StateRowAddress::from_row).collect(),
             &HashMap::from([(resource.id.clone(), Current::from_snapshot(state))]),
             &rows,
-            &graph,
+            &StateRowConfiguration::resolve(
+                &graph,
+                &crate::effect::ResolvedMovePairs::from_addressed_moves(
+                    crate::effect::AddressedMoves::preserve_addresses(&[]),
+                ),
+                &rows.iter().map(StateRowAddress::from_row).collect(),
+                &SchemaRegistry::new(),
+            )
+            .unwrap(),
             &SchemaRegistry::new(),
         );
         assert!(
@@ -643,10 +594,18 @@ mod tests {
         let state = crate::resource::SnapshotState::existing(resource.id.clone(), HashMap::new())
             .with_identifier("persisted-id");
         let plan = DestroyPlan::from_state(
-            &[&resource],
+            rows.iter().map(StateRowAddress::from_row).collect(),
             &HashMap::from([(resource.id.clone(), Current::from_snapshot(state))]),
             &rows,
-            &graph,
+            &StateRowConfiguration::resolve(
+                &graph,
+                &crate::effect::ResolvedMovePairs::from_addressed_moves(
+                    crate::effect::AddressedMoves::preserve_addresses(&[]),
+                ),
+                &rows.iter().map(StateRowAddress::from_row).collect(),
+                &SchemaRegistry::new(),
+            )
+            .unwrap(),
             &SchemaRegistry::new(),
         )
         .unwrap();
@@ -692,10 +651,21 @@ mod tests {
         state.identifier = Some("caller-chosen-id".into());
         let current = HashMap::from([(resource.id.clone(), Current::from_snapshot(state))]);
         let result = DestroyPlan::from_state(
-            &[&resource],
+            applied_rows(&resource)
+                .iter()
+                .map(StateRowAddress::from_row)
+                .collect(),
             &current,
             &Default::default(),
-            &graph,
+            &StateRowConfiguration::resolve(
+                &graph,
+                &crate::effect::ResolvedMovePairs::from_addressed_moves(
+                    crate::effect::AddressedMoves::preserve_addresses(&[]),
+                ),
+                &BTreeSet::new(),
+                &SchemaRegistry::new(),
+            )
+            .unwrap(),
             &schemas,
         );
         assert!(

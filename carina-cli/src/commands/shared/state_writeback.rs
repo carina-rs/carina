@@ -3215,24 +3215,6 @@ pub(crate) struct DestroyedInstance {
     pub generation: EffectGeneration,
 }
 
-/// Build an orphan's address and lifecycle resource for destroy planning.
-///
-/// Historical provider attributes stay in `Current`; the resource carries
-/// only the persisted row's routing and host-owned metadata.
-pub(crate) fn build_orphan_resource(
-    sf: &carina_state::StateFile,
-    id: &ResolvedResourceId,
-) -> Resource {
-    let rs = sf
-        .find_resource(&id.provider, &id.resource_type, id.identity_str())
-        .expect("orphan must exist in state file");
-    let mut resource = Resource::from_id(id.as_inner().clone());
-    resource.directives = rs.directives().clone().into();
-    resource.prefixes = rs.prefixes().clone();
-    resource.binding = rs.binding.clone();
-    resource
-}
-
 #[cfg(test)]
 mod post_apply_states_tests {
     use super::*;
