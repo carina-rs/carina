@@ -1457,10 +1457,13 @@ pub(super) async fn execute_effects_sequential<
                 match outcome {
                     Ok(Some(state)) => {
                         let attributes =
-                            crate::binding_index::SecretPreservingAttributes::from_provider_values(
+                            crate::binding_index::SecretPreservingAttributes::from_planned_values(
                                 &resource.attributes,
-                                &state.attributes,
                             );
+                        let origin_id = match action.as_ref() {
+                            DeferredChildAction::Move { edge, .. } => edge.from().as_inner(),
+                            _ => &resource.id,
+                        };
                         accumulated.mutate(|result| {
                             result.success_count += 1;
                             result.bindings.record_applied(
@@ -1470,6 +1473,12 @@ pub(super) async fn execute_effects_sequential<
                                 crate::binding_index::BindingCompleteness::Complete,
                                 crate::binding_index::BindingValueSource::Managed,
                                 input.schemas,
+                                crate::binding_index::AppliedOrigin::new(
+                                    input.plan,
+                                    input.recorded_state,
+                                    origin_id,
+                                    crate::binding_index::AppliedWrite::Observed,
+                                ),
                             );
                             if let DeferredChildAction::Move { edge, .. } = action.as_ref() {
                                 result.managed_current.remove(edge.from().as_inner());
@@ -1511,6 +1520,8 @@ pub(super) async fn execute_effects_sequential<
                 let completion = process_basic_result(
                     *basic,
                     &mut ExecutionState {
+                        plan: input.plan,
+                        recorded_state: input.recorded_state,
                         schemas: input.schemas,
                         idx: finished_idx,
                         accumulator: &mut accumulated,
@@ -1578,10 +1589,16 @@ pub(super) async fn execute_effects_sequential<
                     // (handled by `state_writeback_should_skip`).
                     let synthetic =
                         ResourceId::with_identity("__wait", ResourceIdentity::new(binding.clone()));
+                    let mut origin = crate::binding_index::AppliedOrigin::new(
+                        input.plan,
+                        input.recorded_state,
+                        &state.id,
+                        crate::binding_index::AppliedWrite::Observed,
+                    );
                     match accumulated
                         .result()
                         .bindings
-                        .secret_preserving_wait_snapshot(&target_binding, &state)
+                        .secret_preserving_wait_snapshot(&target_binding, &mut origin)
                     {
                         Ok((attrs, source)) => {
                             started.succeeded(Some(&state), duration);
@@ -1594,6 +1611,7 @@ pub(super) async fn execute_effects_sequential<
                                     crate::binding_index::BindingCompleteness::Complete,
                                     source,
                                     input.schemas,
+                                    origin,
                                 );
                             });
                             accumulated.insert_published(
@@ -2173,6 +2191,7 @@ mod tests {
                 let checked_plan = crate::executor::tests::checked_fixture_plan(&plan);
                 let provider_configs = crate::test_utils::resolved_provider_configs(&[]);
                 let mut input: RuntimeExecutionInput = ExecutionInput {
+                    recorded_state: None,
                     provider_context: crate::parser::ProviderContext::clone(
                         &crate::parser::LoadedProviderContext::empty_for_test(),
                     ),
@@ -2345,6 +2364,7 @@ mod tests {
                 let checked_plan = crate::executor::tests::checked_fixture_plan(&plan);
                 let provider_configs = crate::test_utils::resolved_provider_configs(&[]);
                 let mut input: RuntimeExecutionInput = ExecutionInput {
+                    recorded_state: None,
                     provider_context: crate::parser::ProviderContext::clone(
                         &crate::parser::LoadedProviderContext::empty_for_test(),
                     ),

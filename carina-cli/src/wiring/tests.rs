@@ -9916,6 +9916,7 @@ async fn anonymous_cascade_child_create_uses_unresolved_source_after_state_ident
         .map(|source| source.into_value_snapshot())
         .collect::<Vec<_>>();
     let input = LiveExecutionInput {
+        recorded_state: None,
         provider_context: carina_core::parser::ProviderContext::clone(
             &carina_core::parser::LoadedProviderContext::empty_for_test(),
         ),

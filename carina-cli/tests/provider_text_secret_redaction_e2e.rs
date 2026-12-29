@@ -201,6 +201,7 @@ async fn execute(
         .check_inputs(&schemas, &Default::default())
         .unwrap();
     let input = LiveExecutionInput {
+        recorded_state: None,
         plan: &checked,
         provider_check_inputs: ProviderCheckInputs::Authored,
         compositions: &[],

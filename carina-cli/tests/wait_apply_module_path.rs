@@ -717,6 +717,7 @@ async fn run_apply_chain(cert_publishes_arn: bool) -> (usize, usize, Vec<String>
         .map(|source| source.into_value_snapshot())
         .collect::<Vec<_>>();
     let input = LiveExecutionInput {
+        recorded_state: None,
         provider_context: carina_core::parser::ProviderContext::clone(
             &carina_core::parser::LoadedProviderContext::empty_for_test(),
         ),

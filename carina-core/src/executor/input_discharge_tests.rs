@@ -590,6 +590,7 @@ async fn run_checked(
     let outcome = execute_plan(
         provider,
         ExecutionInput {
+            recorded_state: None,
             plan: &checked,
             provider_context: crate::parser::ProviderContext::clone(
                 &crate::parser::LoadedProviderContext::empty_for_test(),
@@ -698,6 +699,7 @@ async fn input_discharge_consumes_admitted_rules_instead_of_replacing_them_from_
         execute_plan(
             &provider,
             ExecutionInput {
+                recorded_state: None,
                 plan: &checked,
                 provider_context: crate::parser::ProviderContext::clone(
                     &crate::parser::LoadedProviderContext::empty_for_test(),
@@ -1588,6 +1590,7 @@ async fn input_discharge_failed_cohort_preparation_advances_progress() {
             execute_plan(
                 &provider,
                 ExecutionInput {
+                    recorded_state: None,
                     plan: &checked,
                     provider_context: crate::parser::ProviderContext::clone(
                         &crate::parser::LoadedProviderContext::empty_for_test(),
@@ -1646,6 +1649,7 @@ async fn input_discharge_invalid_check_construction_aborts_all_dispatch() {
         |session| {
             let provider_configs = crate::test_utils::resolved_provider_configs(&[]);
             let mut input = ExecutionInput {
+                recorded_state: None,
                 plan: &checked,
                 provider_context: crate::parser::ProviderContext::clone(
                     &crate::parser::LoadedProviderContext::empty_for_test(),
@@ -1812,6 +1816,7 @@ async fn round1_unbound_rule_bearing_replacement_accepts_deleted_anonymous_child
     provider.push_delete(Ok(()));
     provider.push_create(Ok(ok_state(&child.id)));
     let input = ExecutionInput {
+        recorded_state: None,
         provider_context: crate::parser::LoadedProviderContext::empty_for_test()
             .as_provider_context()
             .clone(),
@@ -1944,6 +1949,7 @@ async fn input_discharge_conflicting_child_in_cbd_parent_window_keeps_old_on_rej
         }
         let observer = MockObserver::new();
         let input = ExecutionInput {
+            recorded_state: None,
             provider_context: crate::parser::LoadedProviderContext::empty_for_test()
                 .as_provider_context()
                 .clone(),

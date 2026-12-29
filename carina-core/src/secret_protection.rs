@@ -229,6 +229,80 @@ impl SecretProtection {
             }
         }
     }
+    /// Reconcile a post-operation value with protection from the last apply.
+    /// Provider values stand for creates and configured, unignored updates
+    /// without keyed partial updates, including unsent attributes. This releases
+    /// historical protection except for protected map keys absent from
+    /// configuration. The caller still masks the result with configured secrets.
+    pub(crate) fn project_applied<P: ValueKind>(
+        &self,
+        observed: &Value<P>,
+        desired: Option<&Value<P>>,
+        provider_value_stands: bool,
+        path: &mut Vec<String>,
+        unpublished: &mut Vec<Vec<String>>,
+    ) -> (Option<Value<P>>, Option<Self>) {
+        if !self.is_secret() {
+            return (Some(observed.clone()), None);
+        }
+        if let (ProtectionShape::Map(shapes), Value::Concrete(ConcreteValue::Map(values))) =
+            (&self.shape, observed)
+        {
+            let desired = match desired {
+                Some(Value::Concrete(ConcreteValue::Map(values))) => Some(values),
+                _ => None,
+            };
+            let mut projected = IndexMap::new();
+            let mut remaining = shapes.clone();
+            remaining.retain(|_, shape| !provider_value_stands && shape.is_secret());
+            for (key, value) in values {
+                let Some(shape) = shapes.get(key) else {
+                    projected.insert(key.clone(), value.clone());
+                    continue;
+                };
+                path.push(key.clone());
+                let (value, protection) = shape.project_applied(
+                    value,
+                    desired.and_then(|values| values.get(key)),
+                    provider_value_stands,
+                    path,
+                    unpublished,
+                );
+                path.pop();
+                if let Some(value) = value {
+                    projected.insert(key.clone(), value);
+                }
+                if let Some(protection) = protection {
+                    remaining.insert(key.clone(), protection);
+                } else {
+                    remaining.shift_remove(key);
+                }
+            }
+            let remaining = (!remaining.is_empty()).then_some(Self {
+                shape: ProtectionShape::Map(remaining),
+                source: self.source,
+            });
+            return (
+                Some(Value::Concrete(ConcreteValue::Map(projected))),
+                remaining,
+            );
+        }
+        if provider_value_stands {
+            if desired.is_none() && path.len() > 1 {
+                unpublished.push(path.clone());
+                return (None, Some(self.clone()));
+            }
+            return (Some(observed.clone()), None);
+        }
+        // Lists cannot be matched by position: services can reorder them or
+        // retain omitted elements. Whole protection and shape mismatches have
+        // the same configured-value fallback.
+        if desired.is_none() || matches!(self.shape, ProtectionShape::List(_)) {
+            unpublished.push(path.clone());
+        }
+        (desired.cloned(), Some(self.clone()))
+    }
+
     pub(crate) fn mask<P: ValueKind>(&self, source: &Value<P>) -> Value<P> {
         self.project(
             source,

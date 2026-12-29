@@ -8,8 +8,8 @@ use std::collections::{HashMap, HashSet};
 
 use super::scheduler::PreparedResume;
 use crate::binding_index::{
-    AppliedOperation, BindingCompleteness, PartialReadBack, ResolvedBindings,
-    SecretPreservingAttributes,
+    AppliedOperation, AppliedOrigin, AppliedWrite, BindingCompleteness, PartialReadBack,
+    ResolvedBindings, SecretPreservingAttributes,
 };
 use crate::differ::secret_grafted_comparison_view;
 use crate::effect::{DeletedInstanceKey, Effect};
@@ -155,6 +155,8 @@ impl<'a, S> StartedBasicEffectResult<'a, S> {
 /// through every call to `process_basic_result`, reducing parameter count.
 pub(super) struct ExecutionState<'a, S> {
     pub(super) schemas: &'a crate::schema::SchemaRegistry,
+    pub(super) plan: &'a crate::plan::Plan<S>,
+    pub(super) recorded_state: Option<&'a (dyn crate::value::BindingState + Sync)>,
     pub(super) idx: usize,
     pub(super) accumulator: &'a mut ExecutionAccumulator<S>,
     pub(super) failed_indices: &'a mut std::collections::HashSet<usize>,
@@ -674,6 +676,20 @@ fn unresolved_binding_message(
         .map(|path| path.render(|path| path.as_ref().binding().to_string(), String::new))
         .unwrap_or_default();
 
+    if let Some(message) = referenced_path.as_ref().and_then(|path| path.render(
+        |path| match path.as_ref() {
+            crate::resource::ReferencePathRef::Access(path) if bindings.reference_was_withheld(path) => Some(format!(
+                "`{}` was a secret in the last apply and the configuration of `{referenced_binding}` no longer gives it a value, \
+                 so the value the provider still holds is not passed on. Write the value in the configuration of `{referenced_binding}`, \
+                 or remove this reference.", path.to_dot_string(),
+            )),
+            _ => None,
+        },
+        || None,
+    )) {
+        return ReportedError::message(format!("{opener} {message}"));
+    }
+
     let partial = match bindings.completeness(&referenced_binding) {
         Some(BindingCompleteness::PartialReadBack(partial)) => {
             let mut references_missing_attribute = false;
@@ -864,6 +880,8 @@ pub(super) fn process_basic_result<S: Clone>(
     };
     let idx = exec.idx;
     let schemas = exec.schemas;
+    let plan = exec.plan;
+    let recorded_state = exec.recorded_state;
     let failed_indices = &mut *exec.failed_indices;
     let pending_refreshes = &mut *exec.pending_refreshes;
     match *outcome {
@@ -883,6 +901,7 @@ pub(super) fn process_basic_result<S: Clone>(
                     BindingCompleteness::Complete,
                     crate::binding_index::BindingValueSource::Managed,
                     schemas,
+                    AppliedOrigin::new(plan, recorded_state, &state.id, (&request).into()),
                 );
             });
             let state = *state;
@@ -921,6 +940,7 @@ pub(super) fn process_basic_result<S: Clone>(
                     BindingCompleteness::Complete,
                     crate::binding_index::BindingValueSource::Managed,
                     schemas,
+                    AppliedOrigin::new(plan, recorded_state, &state.id, AppliedWrite::Created),
                 );
             });
             exec.accumulator.insert_published(
@@ -952,6 +972,7 @@ pub(super) fn process_basic_result<S: Clone>(
                     completeness,
                     crate::binding_index::BindingValueSource::Managed,
                     schemas,
+                    AppliedOrigin::new(plan, recorded_state, &state.id, AppliedWrite::Created),
                 );
                 accumulated
                     .partial_diagnostics
@@ -999,6 +1020,7 @@ pub(super) fn process_basic_result<S: Clone>(
                     completeness,
                     crate::binding_index::BindingValueSource::Managed,
                     schemas,
+                    AppliedOrigin::new(plan, recorded_state, &state.id, (&request).into()),
                 );
                 accumulated
                     .partial_diagnostics
@@ -1645,6 +1667,8 @@ mod process_basic_result_tests {
         let mut failed_indices = HashSet::new();
         let mut pending_refreshes = HashMap::new();
         let mut exec = ExecutionState {
+            plan: &crate::plan::Plan::new(),
+            recorded_state: None,
             schemas: &crate::schema::SchemaRegistry::new(),
             idx: 7,
             accumulator: &mut accumulator,
@@ -1756,6 +1780,8 @@ mod process_basic_result_tests {
         let mut failed_indices = HashSet::new();
         let mut pending_refreshes = HashMap::new();
         let mut exec = ExecutionState {
+            plan: &crate::plan::Plan::new(),
+            recorded_state: None,
             schemas: &crate::schema::SchemaRegistry::new(),
             idx: 0,
             accumulator: &mut accumulator,
@@ -1815,6 +1841,8 @@ mod process_basic_result_tests {
         let mut failed_indices = HashSet::new();
         let mut pending_refreshes = HashMap::new();
         let mut exec = ExecutionState {
+            plan: &crate::plan::Plan::new(),
+            recorded_state: None,
             schemas: &crate::schema::SchemaRegistry::new(),
             idx: 0,
             accumulator: &mut accumulator,
@@ -1880,6 +1908,8 @@ mod process_basic_result_tests {
         let mut failed_indices = HashSet::new();
         let mut pending_refreshes = HashMap::new();
         let mut exec = ExecutionState {
+            plan: &crate::plan::Plan::new(),
+            recorded_state: None,
             schemas: &crate::schema::SchemaRegistry::new(),
             idx: 0,
             accumulator: &mut accumulator,
@@ -1951,6 +1981,48 @@ mod assert_known_attribute_tests {
 
     fn empty_bindings() -> ResolvedBindings {
         ResolvedBindings::default()
+    }
+
+    #[test]
+    fn withheld_reference_explains_missing_configuration_without_disclosing_values() {
+        let value = |text: &str| -> Value { Value::Concrete(ConcreteValue::String(text.into())) };
+        let encoded =
+            crate::value::value_to_json(&value("EXAMPLEoldsecret").into_secret()).unwrap();
+        let history = crate::provider::PersistedAttributes::from_encoded([(
+            "tags".into(),
+            serde_json::json!({"a": encoded}),
+        )])
+        .unwrap();
+        let desired: HashMap<String, Value> = HashMap::from([(
+            "tags".into(),
+            Value::Concrete(ConcreteValue::Map(indexmap::indexmap! {})),
+        )]);
+        let state = crate::resource::State::existing(
+            ResourceId::with_identity("test.resource", "r"),
+            [(
+                "tags".into(),
+                Value::Concrete(ConcreteValue::Map(
+                    indexmap::indexmap! {"a".into() => value("EXAMPLEoldsecret")},
+                )),
+            )],
+        );
+        let mut bindings = ResolvedBindings::default();
+        bindings.record_applied(
+            Some("r"),
+            &SecretPreservingAttributes::from_planned_values(&desired),
+            &state,
+            BindingCompleteness::Complete,
+            BindingValueSource::Managed,
+            &crate::schema::SchemaRegistry::new(),
+            AppliedOrigin::for_test(Some(&history), None),
+        );
+        let reference = Value::root_resource_ref("r", "tags", vec!["a".into()]);
+        let error = assert_known_attribute(&reference, "comment", &bindings).unwrap_err();
+        let text = error.to_string();
+        assert!(text.contains("`r.tags.a` was a secret in the last apply and the configuration of `r` no longer gives it a value, \
+            so the value the provider still holds is not passed on. Write the value in the configuration of `r`, or remove this reference."), "{text}");
+        assert!(!text.contains("EXAMPLEoldsecret"));
+        assert!(!text.contains("add a `wait`"));
     }
 
     #[test]

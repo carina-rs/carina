@@ -309,6 +309,8 @@ pub async fn dispatch_poll_create<P: HostProvider + ?Sized>(
 pub struct AcceptedRequest {
     kind: AcceptedRequestKind,
     sent_attributes: SentAttributes,
+    /// Attribute names covered by any whole or nested ignore_changes path.
+    ignored_attributes: BTreeSet<String>,
     /// Provider-ready desired attributes accepted for this operation. This is
     /// kept separate from the plan-time authored resource so state writeback
     /// masks secrets against the value shape actually sent to the provider.
@@ -396,6 +398,7 @@ impl AcceptedRequest {
         Self {
             kind: AcceptedRequestKind::Create(provenance),
             sent_attributes: writeback.sent_attributes().clone(),
+            ignored_attributes: BTreeSet::new(),
             resolved_desired_attributes: writeback.attributes().clone(),
         }
     }
@@ -426,6 +429,12 @@ impl AcceptedRequest {
         Self {
             kind: AcceptedRequestKind::Update { sent, removed },
             sent_attributes,
+            ignored_attributes: request
+                .protected_input()
+                .ignored()
+                .iter()
+                .map(|path| path.attribute().to_owned())
+                .collect(),
             resolved_desired_attributes: write.writeback().clone(),
         }
     }
@@ -453,6 +462,10 @@ impl AcceptedRequest {
 
     pub fn kind(&self) -> &AcceptedRequestKind {
         &self.kind
+    }
+
+    pub(crate) fn ignored_attributes(&self) -> &BTreeSet<String> {
+        &self.ignored_attributes
     }
 
     pub fn sent_attributes(&self) -> &SentAttributes {
@@ -542,6 +555,8 @@ pub struct LiveExecutionInput<'a> {
     pub compositions: &'a [crate::resource::LiveComposition],
     pub bindings: ResolvedBindings,
     pub managed_current: HashMap<ResourceId, Current>,
+    /// Immutable state loaded before this execution; None only without a state file.
+    pub recorded_state: Option<&'a (dyn crate::value::BindingState + Sync)>,
     /// One executor-safe outcome for every configured data source. This type
     /// cannot contain a plan-error-blocked read.
     pub data_source_values: crate::data_source_value::ExecutableDataSourceValues<ModuleSource>,
@@ -591,6 +606,8 @@ pub struct SavedExecutionInput<'a> {
     pub compositions: &'a [crate::resource::SavedComposition<crate::resource::NoPlaceholder>],
     pub bindings: ResolvedBindings,
     pub managed_current: HashMap<ResourceId, Current>,
+    /// Immutable state loaded before this execution; None only without a state file.
+    pub recorded_state: Option<&'a (dyn crate::value::BindingState + Sync)>,
     pub data_source_values: crate::data_source_value::ExecutableDataSourceValues<SavedModuleSource>,
     pub normalizer: &'a dyn HostNormalizer,
     pub provider_configs: &'a ResolvedProviderConfigs,
@@ -626,6 +643,7 @@ pub(super) struct RuntimeExecutionInput<'a, S = ModuleSource> {
     pub(super) compositions: RuntimeCompositions<'a>,
     pub(super) bindings: ResolvedBindings,
     pub(super) managed_current: HashMap<ResourceId, Current>,
+    pub(super) recorded_state: Option<&'a (dyn crate::value::BindingState + Sync)>,
     pub(super) data_source_values: crate::data_source_value::ExecutableDataSourceValues<S>,
     pub(super) normalizer: &'a dyn HostNormalizer,
     pub(super) provider_configs: &'a ResolvedProviderConfigs,
@@ -651,6 +669,7 @@ impl<'a> LiveExecutionInput<'a> {
             compositions,
             bindings,
             managed_current,
+            recorded_state,
             data_source_values,
             normalizer,
             provider_configs,
@@ -668,6 +687,7 @@ impl<'a> LiveExecutionInput<'a> {
             compositions: RuntimeCompositions::Live(compositions),
             bindings,
             managed_current,
+            recorded_state,
             data_source_values,
             normalizer,
             provider_configs,
@@ -695,6 +715,7 @@ impl<'a> SavedExecutionInput<'a> {
             compositions,
             bindings,
             managed_current,
+            recorded_state,
             data_source_values,
             normalizer,
             provider_configs,
@@ -712,6 +733,7 @@ impl<'a> SavedExecutionInput<'a> {
             compositions: RuntimeCompositions::Saved(compositions),
             bindings,
             managed_current,
+            recorded_state,
             data_source_values,
             normalizer,
             provider_configs,

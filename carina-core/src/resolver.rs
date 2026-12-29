@@ -3456,6 +3456,7 @@ mod tests {
             crate::binding_index::BindingCompleteness::Complete,
             crate::binding_index::BindingValueSource::Managed,
             &crate::schema::SchemaRegistry::new(),
+            crate::binding_index::AppliedOrigin::for_test(None, None),
         );
         let default = Value::Concrete(ConcreteValue::String("fallback".into()));
         let expression = coalesce(

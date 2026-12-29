@@ -881,6 +881,7 @@ fn input<'a>(
     checkpoint_sink: ExecutionCheckpointSink,
 ) -> ExecutionInput<'a> {
     ExecutionInput {
+        recorded_state: None,
         plan,
         provider_context: crate::parser::ProviderContext::clone(
             &crate::parser::LoadedProviderContext::empty_for_test(),

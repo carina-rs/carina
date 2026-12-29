@@ -392,6 +392,7 @@ async fn execute_mock_http_plan(
     let outcome = carina_core::executor::execute_live_plan(
         provider,
         carina_core::executor::LiveExecutionInput {
+            recorded_state: None,
             provider_context: carina_core::parser::ProviderContext::clone(
                 &carina_core::parser::LoadedProviderContext::empty_for_test(),
             ),

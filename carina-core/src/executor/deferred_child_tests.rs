@@ -469,6 +469,7 @@ async fn execute_takeover_case(operation: DeferredChildOperation, missing: bool)
         .check_inputs(&schemas, &HashMap::new())
         .expect("managed takeover fixture plan");
     let input = ExecutionInput {
+        recorded_state: None,
         provider_context: crate::parser::ProviderContext::clone(
             &crate::parser::LoadedProviderContext::empty_for_test(),
         ),
@@ -826,6 +827,7 @@ async fn deferred_takeover_import_shutdown_preserves_ownership_and_checkpoints()
     let checkpoints = Arc::new(Mutex::new(Vec::new()));
     let observer = MockObserver::new();
     let input = ExecutionInput {
+        recorded_state: None,
         provider_context: crate::parser::ProviderContext::clone(
             &crate::parser::LoadedProviderContext::empty_for_test(),
         ),

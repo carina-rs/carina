@@ -9102,6 +9102,7 @@ async fn dropped_key_create_rows(secret: bool, nested: bool) -> [ResourceState; 
         let outcome = execute_live_plan_for_test(
             &boundary,
             LiveExecutionInput {
+                recorded_state: None,
                 plan: &checked,
                 provider_check_inputs: ProviderCheckInputs::Authored,
                 compositions: &[],

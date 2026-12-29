@@ -402,9 +402,11 @@ fn managed_attribute_modes_follow_observations_and_wait_aliases() {
         BindingCompleteness::Complete,
         BindingValueSource::Managed,
         &schemas,
+        crate::binding_index::AppliedOrigin::for_test(None, None),
     );
+    let mut origin = crate::binding_index::AppliedOrigin::for_test(None, None);
     let (wait_attributes, wait_source) = applied
-        .secret_preserving_wait_snapshot(&absolute_binding("src"), &state)
+        .secret_preserving_wait_snapshot(&absolute_binding("src"), &mut origin)
         .unwrap();
     applied.record_applied(
         Some("ready"),
@@ -413,6 +415,7 @@ fn managed_attribute_modes_follow_observations_and_wait_aliases() {
         BindingCompleteness::Complete,
         wait_source,
         &schemas,
+        origin,
     );
     crate::validation::deferred_types::with_session_for_test(
         &crate::parser::LoadedProviderContext::empty_for_test(),

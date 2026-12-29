@@ -451,6 +451,7 @@ fn executor_timing_matrix(name: &str) {
             .block_on(execute_live_plan_for_test(
                 &carina_cli::test_support::boundary(Box::new(provider)),
                 LiveExecutionInput {
+                    recorded_state: None,
                     plan: fixture
                         .checked
                         .as_ref()

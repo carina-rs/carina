@@ -139,6 +139,7 @@ async fn guest_stderr_round5_deferred_ref_grows_during_and_after_create() {
         .check_inputs(&schemas, &Default::default())
         .unwrap();
     let input = LiveExecutionInput {
+        recorded_state: None,
         plan: &plan,
         provider_check_inputs: ProviderCheckInputs::Authored,
         compositions: &[],

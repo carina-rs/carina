@@ -507,6 +507,7 @@ async fn module_wait_binding_survives_expansion_and_synchronizes_downstream() {
         failures: Mutex::new(Vec::new()),
     };
     let input = LiveExecutionInput {
+        recorded_state: None,
         provider_context: carina_core::parser::ProviderContext::clone(
             provider_types.provider_context(),
         ),
@@ -718,6 +719,7 @@ async fn nested_module_wait_binding_survives_two_expansions() {
         failures: Mutex::new(Vec::new()),
     };
     let input = LiveExecutionInput {
+        recorded_state: None,
         provider_context: carina_core::parser::ProviderContext::clone(
             provider_types.provider_context(),
         ),

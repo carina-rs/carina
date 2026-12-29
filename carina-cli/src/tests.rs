@@ -583,6 +583,7 @@ async fn ignored_write_only_parent_is_not_in_sent_attributes_and_writeback_keeps
     let outcome = carina_core::executor::execute_live_plan_for_test(
         &crate::provider_text_fixtures::boundary(Box::new(std::sync::Arc::clone(&provider))),
         LiveExecutionInput {
+            recorded_state: None,
             provider_context: carina_core::parser::ProviderContext::clone(
                 &carina_core::parser::LoadedProviderContext::empty_for_test(),
             ),

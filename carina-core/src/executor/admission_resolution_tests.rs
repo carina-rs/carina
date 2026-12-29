@@ -129,6 +129,7 @@ async fn assert_dispatch_rejects_normalized_value(
         execute_plan(
             &provider,
             ExecutionInput {
+                recorded_state: None,
                 provider_context: crate::parser::ProviderContext::new(
                     crate::EnvironmentSnapshot::empty(),
                 ),
@@ -291,6 +292,7 @@ async fn apply_resolution_excludes_normalization_only_resource_attributes() {
         execute_plan(
             &provider,
             ExecutionInput {
+                recorded_state: None,
                 provider_context: crate::parser::ProviderContext::new(
                     crate::EnvironmentSnapshot::empty(),
                 ),
@@ -370,6 +372,7 @@ async fn apply_resolution_excludes_normalization_only_data_source_attributes() {
         execute_plan(
             &provider,
             ExecutionInput {
+                recorded_state: None,
                 provider_context: crate::parser::ProviderContext::new(
                     crate::EnvironmentSnapshot::empty(),
                 ),
@@ -499,6 +502,7 @@ async fn review1_deferred_final_admission(replace: bool) {
         execute_plan(
             &provider,
             ExecutionInput {
+                recorded_state: None,
                 provider_context: crate::parser::ProviderContext::new(
                     crate::EnvironmentSnapshot::empty(),
                 ),

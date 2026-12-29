@@ -506,6 +506,7 @@ struct ApplyExecutionState<
 > {
     bindings: &'a mut ResolvedBindings,
     managed_current: &'a mut HashMap<ResourceId, Current>,
+    recorded_state: Option<&'a (dyn carina_core::value::BindingState + Sync)>,
     data_source_values: ExecutableDataSourceValues<S>,
     unresolved_resources: &'a HashMap<ResolvedResourceId, UnresolvedResource<S>>,
     data_source_origins: &'a [DataSource<
@@ -538,6 +539,7 @@ async fn execute_effects_with_observer(
     let ApplyExecutionState {
         bindings,
         managed_current,
+        recorded_state,
         data_source_values,
         unresolved_resources,
         data_source_origins,
@@ -559,6 +561,7 @@ async fn execute_effects_with_observer(
         compositions,
         bindings: bindings.clone(),
         managed_current: std::mem::take(managed_current),
+        recorded_state,
         data_source_values,
         normalizer,
         provider_configs,
@@ -603,6 +606,7 @@ async fn execute_rehydrated_saved_plan(
     let ApplyExecutionState {
         bindings,
         managed_current,
+        recorded_state,
         data_source_values,
         unresolved_resources,
         data_source_origins,
@@ -619,6 +623,7 @@ async fn execute_rehydrated_saved_plan(
         compositions,
         bindings: bindings.clone(),
         managed_current: std::mem::take(managed_current),
+        recorded_state,
         data_source_values,
         normalizer,
         provider_configs,
@@ -2483,6 +2488,9 @@ async fn run_apply_locked_owned(
                 .with_final_desired(final_desired)
                 .with_name_override_cleanup(name_override_cleanup),
             );
+            // Keep the lock-loaded rows under their original identities for
+            // plan-level move history, independently of this run's saver.
+            let recorded_state = state_file.as_ref().cloned();
             let state_only_success_count = state_save_inputs
                 .execute_state_only_effects(
                     color_mode,
@@ -2514,6 +2522,9 @@ async fn run_apply_locked_owned(
                         ApplyExecutionState {
                             bindings: &mut bindings,
                             managed_current: &mut managed_current,
+                            recorded_state: recorded_state.as_ref().map(|state| {
+                                state as &(dyn carina_core::value::BindingState + Sync)
+                            }),
                             data_source_values: executable_data_source_values,
                             unresolved_resources: &unresolved_resources,
                             data_source_origins: &data_sources,
@@ -4032,6 +4043,7 @@ async fn run_apply_from_plan_locked_owned(
                 provider.as_ref(),
                 state_file.as_ref(),
             )?.with_invocation_hooks(hooks).with_name_override_cleanup(name_override_cleanup));
+            let recorded_state = state_file.as_ref().cloned();
             let state_only_success_count = state_save_inputs.execute_state_only_effects(
                 color_mode,
                 state_file.as_mut(),
@@ -4058,6 +4070,7 @@ async fn run_apply_from_plan_locked_owned(
                 ApplyExecutionState {
                     bindings: &mut bindings,
                     managed_current: &mut managed_current,
+                    recorded_state: recorded_state.as_ref().map(|state| state as &(dyn carina_core::value::BindingState + Sync)),
                     data_source_values: executable_data_source_values,
                     unresolved_resources: &unresolved_resources,
                     data_source_origins: plan_data_source_origins,
