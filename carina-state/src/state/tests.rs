@@ -12851,6 +12851,163 @@ fn previous_secret_hash_release_follows_fresh_plan_comparison() {
 }
 
 #[test]
+fn previous_secret_hash_release_empty_structs_follow_fresh_plan_comparison() {
+    use PreviousSecretHashDecision::{Protect, Release};
+    use carina_core::value::contains_redacted_secret;
+
+    let marker = "fixture-empty-struct-secret-4925";
+    let string = |text: &str| Value::Concrete(ConcreteValue::String(text.into()));
+    let object = |key: &str, value| {
+        Value::Concrete(ConcreteValue::Map(IndexMap::from([(key.into(), value)])))
+    };
+    let empty: Value = Value::Concrete(ConcreteValue::Map(IndexMap::new()));
+    let nested_empty = object("nested", empty.clone());
+    let empty_list = object("list", Value::Concrete(ConcreteValue::List(vec![])));
+    let non_empty = object("nested", object("value", string("public")));
+    let schema = PatternResourceSchema::new("test.resource")
+        .attribute(
+            PatternAttributeSchema::optional(
+                "computed",
+                PatternAttributeType::struct_(
+                    "Config",
+                    vec![
+                        PatternStructField::optional(
+                            "nested",
+                            PatternAttributeType::struct_(
+                                "Nested",
+                                vec![
+                                    PatternStructField::optional(
+                                        "value",
+                                        PatternAttributeType::string(),
+                                    )
+                                    .build(),
+                                ],
+                            ),
+                        )
+                        .build(),
+                        PatternStructField::optional(
+                            "list",
+                            PatternAttributeType::list(PatternAttributeType::string()),
+                        )
+                        .build(),
+                    ],
+                ),
+            )
+            .build(),
+        )
+        .validate()
+        .unwrap();
+    let previous = PersistedValue::encode_desired_value(
+        &object(
+            "nested",
+            object(
+                "value",
+                Value::Deferred(DeferredValue::Secret(
+                    carina_core::resource::SecretPayload::from_observation(string(marker)),
+                )),
+            ),
+        ),
+        None,
+    )
+    .unwrap();
+    let existing = ResourceState::try_applied("test.resource", "sink", "mock", "sink-id")
+        .unwrap()
+        .with_attribute("computed", previous.as_json().clone());
+    assert!(contains_redacted_secret(
+        &existing
+            .persisted_attributes()
+            .unwrap()
+            .get("computed")
+            .unwrap()
+    ));
+
+    // Each row lists the provider value before the final desired value.
+    let cases = [
+        ("empty structs", empty.clone(), empty.clone(), Release),
+        (
+            "nested empty provider",
+            nested_empty.clone(),
+            empty.clone(),
+            Release,
+        ),
+        ("nested empty desired", empty.clone(), nested_empty, Release),
+        (
+            "empty provider and desired empty list",
+            empty.clone(),
+            empty_list.clone(),
+            Protect,
+        ),
+        (
+            "provider empty list and empty desired",
+            empty_list,
+            empty.clone(),
+            Protect,
+        ),
+        (
+            "empty provider and non-empty desired",
+            empty.clone(),
+            non_empty.clone(),
+            Protect,
+        ),
+        (
+            "non-empty provider and empty desired",
+            non_empty,
+            empty,
+            Protect,
+        ),
+    ];
+    for (label, provider_value, desired_value, expected) in cases {
+        let resource = resolved(
+            &Resource::with_provider("mock", "test.resource", "sink", None)
+                .with_attribute("computed", desired_value),
+        );
+        let desired =
+            FinalDesiredValues::for_test([(resource.id.clone(), resource.attributes.clone())]);
+        let provider_encoded =
+            PersistedValue::encode_provider_value(&provider_value, None).unwrap();
+        let authority = PreviousSecretHashAuthority::MatchingFinalDesiredValue {
+            previous: existing.persisted_attributes().unwrap(),
+            desired: desired.get(&resource.id).unwrap(),
+        };
+        let decision = SelectedStateAttributes::decide_previous_secret_hash(
+            &authority,
+            "computed",
+            PreviousSecretHashInput::ProviderValue(Some(&provider_encoded)),
+            Some(desired_value_comparison_for_test(Some(schema.as_schema()))),
+        );
+        assert_eq!(decision, expected, "{label}: canonical comparison decision");
+        let provider: State = State::existing(
+            resource.id.clone(),
+            HashMap::from([("computed".into(), provider_value)]),
+        )
+        .with_identifier("sink-id");
+        for basis in [RowBasis::Carried, RowBasis::Imported] {
+            let row = ResourceState::from_provider_state_with_final_desired(
+                &resource,
+                &provider,
+                Some(&existing),
+                Some(schema.as_schema()),
+                basis,
+                Some(&desired),
+                None,
+                &exact_comparison_context(),
+            )
+            .unwrap();
+            let written = row.persisted_attributes().unwrap().get("computed");
+            assert_eq!(
+                written.as_ref().is_some_and(contains_redacted_secret),
+                expected == Protect,
+                "{label}, {basis:?}: only Protect retains a hash inside the attribute",
+            );
+            assert!(
+                !serde_json::to_string(&row).unwrap().contains(marker),
+                "{label}, {basis:?}: written row must not contain secret plaintext",
+            );
+        }
+    }
+}
+
+#[test]
 fn current_state_round_trips_instance_variants() {
     let json = serde_json::json!({
         "version": StateFile::CURRENT_VERSION,
