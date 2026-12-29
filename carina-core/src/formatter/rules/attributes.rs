@@ -472,6 +472,11 @@ impl Formatter {
     }
 
     pub(in crate::formatter) fn format_nested_block(&mut self, node: &CstNode) {
+        self.format_nested_block_body(node);
+        self.write_newline();
+    }
+
+    pub(super) fn format_nested_block_body(&mut self, node: &CstNode) {
         self.write_indent();
 
         // Find and write block name (identifier)
@@ -505,7 +510,6 @@ impl Formatter {
         if block_name.is_some() {
             self.block_stack.pop();
         }
-        self.write_newline();
     }
 
     pub(in crate::formatter) fn block_has_content(&self, node: &CstNode) -> bool {
@@ -783,54 +787,18 @@ impl Formatter {
         align_to: usize,
         inline_comment: Option<&Trivia>,
     ) {
-        self.write_indent();
-
-        let mut key_len: usize;
-        let mut wrote_key = false;
-        let mut wrote_equals = false;
-        let mut pushed_key = false;
-
-        for child in &node.children {
-            match child {
-                CstChild::Token(token) => {
-                    if !wrote_key && self.is_key_token(&token.text) {
-                        key_len = token.text.len();
-                        self.write_token(&token.text);
-                        wrote_key = true;
-                        self.attr_stack.push(token.text.clone());
-                        pushed_key = true;
-
-                        // Add padding for alignment
-                        if align_to > 0 && key_len < align_to {
-                            let padding = align_to - key_len;
-                            self.write(&" ".repeat(padding));
-                        }
-                    } else if token.text == "=" && !wrote_equals {
-                        self.write(" = ");
-                        wrote_equals = true;
-                    } else if wrote_equals {
-                        self.write_token(&token.text);
-                    }
-                }
-                CstChild::Node(n) => {
-                    if wrote_equals {
-                        self.format_node(n);
-                    }
-                }
-                CstChild::Trivia(_) => {}
-            }
-        }
-
-        if pushed_key {
-            self.attr_stack.pop();
-        }
+        let parts = super::key_value::KeyValueParts::new(node);
+        debug_assert!(parts.after_value.is_empty());
+        self.attr_stack.push(parts.key.to_string());
+        self.format_key_value(parts, align_to);
+        self.attr_stack.pop();
 
         self.write_inline_comment(inline_comment);
 
         self.write_newline();
     }
 
-    fn write_inline_comment(&mut self, inline_comment: Option<&Trivia>) {
+    pub(super) fn write_inline_comment(&mut self, inline_comment: Option<&Trivia>) {
         if let Some(comment) = inline_comment {
             self.write("  ");
             self.write_trivia(comment);

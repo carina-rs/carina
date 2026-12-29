@@ -510,6 +510,41 @@ async fn lsp_format_document_preserves_discard_bindings() {
 }
 
 #[tokio::test]
+async fn lsp_format_document_preserves_map_comments() {
+    let project = Project::new(CALLERS[0]);
+    let mut client = FormattingClient::new();
+    client.initialize(project.root()).await;
+    let actual = client
+        .format_document(
+            &project.root().join("envs/a/map-comments.crn"),
+            r#"mock.test.resource {
+policy = {
+Name = 'x' # why
+statement { sid = 'Read' } # brace
+id = # explanation
+'PolicyId'
+}
+}
+"#,
+        )
+        .await;
+    assert_eq!(
+        actual,
+        r#"mock.test.resource {
+  policy = {
+    Name = 'x'  # why
+    statement {
+      sid = 'Read'
+    }  # brace
+    id   = # explanation
+      'PolicyId'
+  }
+}
+"#
+    );
+}
+
+#[tokio::test]
 async fn lsp_format_document_keeps_plain_lists_with_schemas_loaded() {
     let project = Project::new(CALLERS[0]);
     let mut client = FormattingClient::new();

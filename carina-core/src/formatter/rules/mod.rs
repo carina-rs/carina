@@ -8,6 +8,7 @@
 mod attributes;
 mod expressions;
 mod functions;
+mod key_value;
 mod module;
 mod provider;
 mod resource;
