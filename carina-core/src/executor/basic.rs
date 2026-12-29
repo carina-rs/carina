@@ -1369,11 +1369,9 @@ pub(super) async fn execute_basic_effect<'observer, S: Clone>(
                         }
                     }
                     HostCreateFailureKind::InFlight { pending, error } => {
+                        let note = pending.post_error_note();
                         BasicEffectResult::ClassifiedFailure {
-                            failure: EffectFailureKind::provider_with_note(
-                                error,
-                                "create still in progress; the next apply resumes it",
-                            ),
+                            failure: EffectFailureKind::provider_with_note(error, note),
                             recovery: None,
                             resource_id: resource.id.clone(),
                             applied: Applied::CreateInFlight(pending),
@@ -1475,11 +1473,9 @@ pub(super) async fn execute_basic_effect<'observer, S: Clone>(
                         }
                     }
                     HostResumeFailureKind::InFlight { pending, error } => {
+                        let note = pending.post_error_note();
                         BasicEffectResult::ClassifiedFailure {
-                            failure: EffectFailureKind::provider_with_note(
-                                error,
-                                "create still in progress; the next apply resumes it",
-                            ),
+                            failure: EffectFailureKind::provider_with_note(error, note),
                             recovery: None,
                             resource_id: resource.id.clone(),
                             applied: Applied::CreateInFlight(pending),
