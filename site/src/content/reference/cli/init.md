@@ -56,7 +56,7 @@ Do not delete the old entries, or the lock file, to tidy up. The [`carina provid
 
 Require the lock file to match `providers.crn` exactly. Errors if any declared provider or current egress declaration is missing from the lock file. The command never writes the lock or prompts. Intended for CI, similar to `cargo --locked`.
 
-Carina reads and writes only provider lock format 6. Formats 1–5, GitHub entries without an exact release tag and asset ID or revision artifact ID, and legacy signer pins are rejected in every mode.
+Carina reads and writes only provider lock format 6. Formats 1–5, GitHub entries without an exact release tag and asset ID or revision artifact ID, and legacy signer pins are rejected in every mode. This also applies when no provider is declared: `init` still reads an existing lock file, without changing it, and fails with the same lock error as `validate`. If there is no lock file, it does not create one.
 
 For a format-5 lock, run `carina init [path]` with Carina v0.21.0, the last release that reads format 5, to rewrite it as format 6, then upgrade. It rewrites the lock when the project declares a provider that init resolves.
 

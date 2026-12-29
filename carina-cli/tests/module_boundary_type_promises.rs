@@ -391,6 +391,14 @@ fn recovery_boundaries_keep_main_streams_with_and_without_applied_state() {
                 let actual = serde_json::json!({"exit": output.status.code(), "stdout": String::from_utf8_lossy(&output.stdout), "stderr": String::from_utf8_lossy(&output.stderr)});
                 let mut normalized_actual = actual.clone();
                 let mut normalized_expected = goldens[id][&key].clone();
+                if args == ["state", "refresh"] {
+                    // Preserve the main recording; successful refresh now reports lock release.
+                    normalized_expected["stdout"] = format!(
+                        "{}  ✓ Lock released\n",
+                        normalized_expected["stdout"].as_str().unwrap()
+                    )
+                    .into();
+                }
                 for output in [&mut normalized_actual, &mut normalized_expected] {
                     for stream in ["stdout", "stderr"] {
                         output[stream] = normalize_stream(output[stream].as_str().unwrap()).into();
@@ -398,8 +406,7 @@ fn recovery_boundaries_keep_main_streams_with_and_without_applied_state() {
                 }
                 if normalized_actual != normalized_expected {
                     failures.push(format!(
-                        "{id} {key}: expected {}; actual {actual}",
-                        goldens[id][&key]
+                        "{id} {key}: expected {normalized_expected}; actual {normalized_actual}"
                     ));
                 }
             }

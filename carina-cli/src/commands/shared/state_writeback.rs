@@ -63,6 +63,12 @@ fn absolute_binding(name: impl Into<String>) -> AbsoluteBindingAddress {
 pub(crate) fn post_writeback_fixture(
     state: StateFile,
     result: &ExecutionResult<ModuleSource>,
+    resources: &[Resource<
+        ModuleSource,
+        carina_core::resource::NoPlaceholder,
+        AbsoluteBindingAddress,
+        (),
+    >],
 ) -> PostWritebackState {
     ApplyStateSaveInputs::<ModuleSource>::new_for_test(
         Vec::new(),
@@ -78,6 +84,7 @@ pub(crate) fn post_writeback_fixture(
         state,
         &carina_core::test_utils::execution_checkpoint(result.clone()),
     )
+    .with_resources_for_test(resources)
 }
 
 #[cfg(test)]
@@ -300,9 +307,10 @@ mod managed_observations {
 /// Managed values after execution come from the state rows produced by
 /// writeback, including recorded create/read outcomes. Missing rows classify
 /// known identities as Absent; the executor's pre-apply snapshots cannot enter
-/// this view. After execution, `PostWritebackState` pairs the writeback rows
-/// with identities captured from that same execution. Without provider writes,
-/// refreshed observations enter behind `NoProviderWrites` and supply all readable values.
+/// this view. After execution, `PostWritebackState` supplies the writeback rows,
+/// outcome identities and full resource list, including runtime children.
+/// Without provider writes, refreshed observations enter behind
+/// `NoProviderWrites` and supply all readable values.
 ///
 /// Saved rows supply accepted write-only values omitted by provider reads;
 /// values returned by the provider take precedence. Accepted nested write-only
@@ -310,30 +318,25 @@ mod managed_observations {
 /// Transient data-source values remain separate because they have no managed
 /// state rows (carina#3266, carina#3271).
 #[derive(Debug, Clone)]
-pub(crate) struct PostApplyStates {
-    managed_resources: Vec<
-        Resource<ModuleSource, carina_core::resource::NoPlaceholder, AbsoluteBindingAddress, ()>,
-    >,
+pub(crate) struct PostApplyStates<S = ModuleSource> {
+    managed_resources:
+        Vec<Resource<S, carina_core::resource::NoPlaceholder, AbsoluteBindingAddress, ()>>,
     managed_observations: managed_observations::ManagedObservations,
     accepted: carina_core::provider::RawSavedAttrs,
     data_source_values: DataSourceValues<ModuleSource, ()>,
 }
 
-impl PostApplyStates {
-    /// Combine resource identities with the rows and outcomes captured by writeback.
+impl<S: Clone> PostApplyStates<S> {
+    /// Use resources, rows and outcome identities captured by the same writeback.
     pub(crate) fn from_execution(
-        resources: &[Resource<
-            ModuleSource,
-            carina_core::resource::NoPlaceholder,
-            AbsoluteBindingAddress,
-            (),
-        >],
         data_source_values: &ExecutableDataSourceValues,
-        post_writeback: &PostWritebackState,
+        post_writeback: &PostWritebackState<S>,
     ) -> Self {
-        post_writeback.post_apply_states(resources, data_source_values)
+        post_writeback.post_apply_states(data_source_values)
     }
+}
 
+impl PostApplyStates {
     /// Combine refreshed observations when no mutation ran in this process.
     ///
     /// Refreshed observations are authoritative; saved rows supply only
@@ -364,10 +367,12 @@ impl PostApplyStates {
             state,
         )
     }
+}
 
+impl<S: Clone> PostApplyStates<S> {
     fn from_observations(
         resources: &[Resource<
-            ModuleSource,
+            S,
             carina_core::resource::NoPlaceholder,
             AbsoluteBindingAddress,
             (),
@@ -683,10 +688,6 @@ impl<S: Clone> ApplyStateSaveInputs<S> {
         self
     }
 
-    pub(crate) fn sorted_resources(&self) -> &[ResolvedResource<S>] {
-        &self.sorted_resources
-    }
-
     pub(crate) fn schemas(&self) -> &SchemaRegistry {
         &self.schemas
     }
@@ -734,12 +735,9 @@ impl<S: Clone> ApplyStateSaveInputs<S> {
     }
 }
 
-/// Source-driven inputs needed to resolve exports after apply.
+/// Source inputs for resolving exports against the resources owned by writeback.
 ///
-/// Keeping these values in one bundle makes it impossible to request export
-/// resolution without both the live data-source view and live resources.
-/// The default [`Resource`] parameter is [`ModuleSource`], so saved-plan
-/// resources cannot enter the live export-resolution path.
+/// Saved-plan apply supplies no inputs and preserves existing exports.
 pub(crate) struct ExportResolutionInputs<'a> {
     pub export_params: &'a carina_core::validation::ExportsCheckedPreApply<
         carina_core::parser::ExpandedInferredExportParam,
@@ -748,12 +746,6 @@ pub(crate) struct ExportResolutionInputs<'a> {
     /// entries before this reaches export resolution.
     pub data_source_values: &'a ExecutableDataSourceValues,
     pub remote_bindings: &'a LoadedUpstreamBindings,
-    pub resources: &'a [Resource<
-        ModuleSource,
-        carina_core::resource::NoPlaceholder,
-        carina_core::resource::AbsoluteBindingAddress,
-        (),
-    >],
     /// Loaded provider custom types used when post-apply bindings make a
     /// previously deferred export expression concrete.
     pub provider_context: &'a carina_core::parser::LoadedProviderContext,
@@ -955,9 +947,9 @@ pub(crate) struct SkippedExport {
 
 /// Resolve export expressions using bindings built from applied state.
 ///
-/// `post_apply_states` carries the in-memory resource graph including any
-/// composition resources synthesised by module-call expansion
-/// (`expand_module_call`). Virtual resources are not persisted to
+/// `post_apply_states` carries managed resources, including runtime children.
+/// `pre_resolve_compositions` supplies compositions synthesised by module-call
+/// expansion (`expand_module_call`). Virtual resources are not persisted to
 /// `state.resources` because they have no provider-side identity, so a
 /// writeback that consults `state.resources` alone misses module-call
 /// bindings — a downstream `exports { x = my_module_call.attr }` then
@@ -975,15 +967,14 @@ pub(crate) struct SkippedExport {
 /// `state.exports`, even though `state.resources[role].attributes.arn`
 /// already held the new ARN. Issue #3169.
 ///
-/// The fix splits the resources by kind and re-resolves composition
+/// The resolver keeps managed resources separate and re-resolves composition
 /// attributes against the post-apply view before exports use them:
 ///
-/// 1. Build `post_apply_states` from managed rows after writeback and execution
-///    identities, classifying missing rows as Absent. Preserve the transient
-///    data-source map separately (carina#3266).
-/// 2. Split the resources into a managed view (Managed +
-///    DataSource collapsed onto `Resource` by field projection)
-///    and a composition view ([`LiveComposition::try_from`]).
+/// 1. Build `post_apply_states` from writeback rows, outcome identities and the
+///    full execution resource list, including runtime children. Classify missing
+///    rows as Absent and keep transient data-source values separate (carina#3266).
+/// 2. Use those resources for managed binding identities and the authored
+///    `pre_resolve_compositions` snapshot for the composition view.
 /// 3. Build an observation-only managed view through
 ///    [`ResolvedBindings::post_observation_live`]. An unobserved resource has
 ///    no binding; configured attributes cannot stand in for a failed write.
@@ -1003,20 +994,20 @@ pub(crate) struct SkippedExport {
 /// and omitted from `state.exports` so the writeback still persists
 /// completed resources. Genuine serialization corruption remains an error
 /// and aborts writeback.
-pub(crate) struct ResolveExportValuesPostApplyInput<'a> {
+pub(crate) struct ResolveExportValuesPostApplyInput<'a, S = ModuleSource> {
     pub export_params: &'a carina_core::validation::ExportsCheckedPreApply<
         carina_core::parser::ExpandedInferredExportParam,
     >,
     pub pre_resolve_compositions: &'a [carina_core::resource::LiveComposition],
-    pub post_apply_states: &'a PostApplyStates,
+    pub post_apply_states: &'a PostApplyStates<S>,
     pub remote_bindings: &'a LoadedUpstreamBindings,
     pub schemas: &'a SchemaRegistry,
     pub wait_aliases: &'a [carina_core::binding_index::WaitAliasSpec],
     pub provider_context: &'a carina_core::parser::LoadedProviderContext,
 }
 
-pub(crate) fn resolve_export_values_post_apply(
-    input: ResolveExportValuesPostApplyInput<'_>,
+pub(crate) fn resolve_export_values_post_apply<S: Clone>(
+    input: ResolveExportValuesPostApplyInput<'_, S>,
 ) -> Result<
     carina_core::validation::CheckedExportValues<carina_core::parser::ExpandedInferredExportParam>,
     AppError,
@@ -2215,6 +2206,16 @@ fn explicit_removals_for_test<S>(plan: &Plan<S>) -> ApplyStateRemovals {
     )
 }
 
+fn execution_resources<'a, S>(
+    sorted_resources: &'a [ResolvedResource<S>],
+    result: &'a CheckpointResult<S>,
+) -> impl Iterator<Item = &'a ResolvedResource<S>> {
+    // Runtime children come last so their bindings take precedence.
+    sorted_resources
+        .iter()
+        .chain(result.runtime_synthesized_resources.iter())
+}
+
 #[cfg(test)]
 pub(crate) fn build_state_after_apply<S: Clone>(
     save: ApplyStateSave<'_, S>,
@@ -2227,11 +2228,7 @@ pub(crate) fn build_state_after_apply<S: Clone>(
         plan,
         schemas,
     } = save;
-    let runtime_synthesized_resources = &cumulative.runtime_synthesized_resources;
-    let resources = sorted_resources
-        .iter()
-        .chain(runtime_synthesized_resources.iter())
-        .collect::<Vec<_>>();
+    let resources = execution_resources(sorted_resources, cumulative).collect::<Vec<_>>();
     let (complete_schemas, provider) = carina_core::provider::comparison_fixture_for_test(
         schemas,
         resources.iter().map(|resource| &resource.id),
@@ -2795,11 +2792,8 @@ fn build_state_after_apply_with_comparisons<S: Clone>(
     for (id, error) in removal_failures {
         writeback.fail(id, error);
     }
-    let create_resources = carina_state::CreateRowResources::new(
-        sorted_resources
-            .iter()
-            .chain(runtime_synthesized_resources.iter()),
-    );
+    let create_resources =
+        carina_state::CreateRowResources::new(execution_resources(sorted_resources, cumulative));
     for (id, planned) in &writeback.upserts {
         if writeback.failed_rows.contains(id) {
             continue;
@@ -3276,11 +3270,8 @@ mod post_apply_states_tests {
         );
         drop(result);
 
-        let post = PostApplyStates::from_execution(
-            &[],
-            &ExecutableDataSourceValues::empty(),
-            &post_writeback,
-        );
+        let post =
+            PostApplyStates::from_execution(&ExecutableDataSourceValues::empty(), &post_writeback);
 
         for id in [&ended_id, &deleted_id] {
             assert!(
@@ -3318,9 +3309,12 @@ mod post_apply_states_tests {
             .insert(resource.id.clone(), Current::absent(resource.id.clone()));
 
         let post = PostApplyStates::from_execution(
-            &[resource.clone().into_value_snapshot()],
             &ExecutableDataSourceValues::empty(),
-            &post_writeback_fixture((state).clone(), &result),
+            &post_writeback_fixture(
+                (state).clone(),
+                &result,
+                &[resource.clone().into_value_snapshot()],
+            ),
         );
 
         let current = post.managed_current().get(&resource.id).unwrap();
@@ -3357,9 +3351,12 @@ mod post_apply_states_tests {
             .insert(DeletedInstanceKey::current(resource.id.clone(), "old-id"));
 
         let post = PostApplyStates::from_execution(
-            &[resource.clone().into_value_snapshot()],
             &ExecutableDataSourceValues::empty(),
-            &post_writeback_fixture((StateFile::new()).clone(), &result),
+            &post_writeback_fixture(
+                (StateFile::new()).clone(),
+                &result,
+                &[resource.clone().into_value_snapshot()],
+            ),
         );
 
         let current = post.managed_current().get(&resource.id).unwrap();
@@ -3407,9 +3404,12 @@ mod post_apply_states_tests {
             .insert(DeletedInstanceKey::current(resource.id.clone(), "old-id"));
 
         let post = PostApplyStates::from_execution(
-            &[resource.clone().into_value_snapshot()],
             &ExecutableDataSourceValues::empty(),
-            &post_writeback_fixture((state).clone(), &result),
+            &post_writeback_fixture(
+                (state).clone(),
+                &result,
+                &[resource.clone().into_value_snapshot()],
+            ),
         );
 
         let current = post.managed_current().get(&resource.id).unwrap();
@@ -3609,11 +3609,11 @@ mod post_apply_states_tests {
             .expect("deposed-only fixture must be valid");
 
         let post = PostApplyStates::from_execution(
-            &[],
             &ExecutableDataSourceValues::empty(),
             &crate::commands::shared::state_writeback::post_writeback_fixture(
                 (state).clone(),
                 &ExecutionResult::<carina_core::resource::ModuleSource>::empty(),
+                &[],
             ),
         );
         let current = post
@@ -3652,11 +3652,11 @@ mod post_apply_states_tests {
             .expect("identifierless fixture must be valid");
 
         let post = PostApplyStates::from_execution(
-            &[],
             &ExecutableDataSourceValues::empty(),
             &crate::commands::shared::state_writeback::post_writeback_fixture(
                 (state).clone(),
                 &ExecutionResult::<carina_core::resource::ModuleSource>::empty(),
+                &[],
             ),
         );
         let current = post
@@ -11565,9 +11565,12 @@ mod export_writeback_tests {
             let mut result = ExecutionResult::<ModuleSource>::empty();
             result.applied_states.insert(before.id.clone(), outcome);
             let post = PostApplyStates::from_execution(
-                &[before.clone().into_value_snapshot()],
                 &ExecutableDataSourceValues::empty(),
-                &post_writeback_fixture((state).clone(), &result),
+                &post_writeback_fixture(
+                    (state).clone(),
+                    &result,
+                    &[before.clone().into_value_snapshot()],
+                ),
             );
             assert_dependent_export(&post, "BETA-ID");
         }
@@ -11621,9 +11624,8 @@ mod export_writeback_tests {
                 result.applied_states.insert(before.id.clone(), outcome);
             }
             let post = PostApplyStates::from_execution(
-                &resources,
                 &ExecutableDataSourceValues::empty(),
-                &post_writeback_fixture((state).clone(), &result),
+                &post_writeback_fixture((state).clone(), &result, &resources),
             );
             assert_dependent_export(&post, "beta-id");
         }
@@ -11670,9 +11672,12 @@ mod export_writeback_tests {
             },
         );
         let post = PostApplyStates::from_execution(
-            &[before.into_value_snapshot()],
             &ExecutableDataSourceValues::empty(),
-            &post_writeback_fixture((StateFile::new()).clone(), &result),
+            &post_writeback_fixture(
+                (StateFile::new()).clone(),
+                &result,
+                &[before.into_value_snapshot()],
+            ),
         );
         let params = [export_param(
             "credentials",
@@ -11743,11 +11748,11 @@ mod export_writeback_tests {
         )
         .expect("test export must pass the secret boundary");
         let post_apply_states = PostApplyStates::from_execution(
-            &[resource.into_value_snapshot()],
             &ExecutableDataSourceValues::empty(),
             &crate::commands::shared::state_writeback::post_writeback_fixture(
                 (state).clone(),
                 &ExecutionResult::<carina_core::resource::ModuleSource>::empty(),
+                &[resource.into_value_snapshot()],
             ),
         );
         let current = post_apply_states

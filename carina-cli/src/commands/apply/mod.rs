@@ -1022,11 +1022,8 @@ pub(crate) async fn finalize_apply<S: Clone>(
     // no source-side view of which exports the user intends — see the
     // `FinalizeApplyInput::export_resolution_inputs` doc-comment.
     let export_resolution = if let Some(export_inputs) = input.export_resolution_inputs {
-        let post_apply_states = PostApplyStates::from_execution(
-            export_inputs.resources,
-            export_inputs.data_source_values,
-            &post_writeback,
-        );
+        let post_apply_states =
+            PostApplyStates::from_execution(export_inputs.data_source_values, &post_writeback);
         Some(
             resolve_export_values_post_apply(ResolveExportValuesPostApplyInput {
                 export_params: export_inputs.export_params,
@@ -2643,18 +2640,6 @@ async fn run_apply_locked_owned(
                     pre_resolve_compositions,
                     provider_context,
                 } = *context;
-                let export_resources: Vec<
-                    Resource<
-                        ModuleSource,
-                        carina_core::resource::NoPlaceholder,
-                        carina_core::resource::AbsoluteBindingAddress,
-                        (),
-                    >,
-                > = state_save_inputs
-                    .sorted_resources()
-                    .iter()
-                    .map(|resource| resource.as_resource().clone())
-                    .collect();
                 // Use normalized resources (post-default_tags merge, post-canonicalize)
                 // for state writeback so the per-resource `explicit` tree includes
                 // provider-level default tags. Otherwise the next plan projects the
@@ -2673,7 +2658,6 @@ async fn run_apply_locked_owned(
                                     export_params: &checked_exports,
                                     data_source_values: &result.result().data_source_values,
                                     remote_bindings: &remote_bindings,
-                                    resources: &export_resources,
                                     provider_context: &provider_context,
                                 }),
                                 backend: backend.as_ref(),

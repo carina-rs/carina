@@ -2526,7 +2526,6 @@ async fn lock_released_on_write_state_failure() {
                 ),
                 export_params: &checked_exports(&[]),
                 data_source_values: &result.data_source_values,
-                resources: &[],
                 provider_context: &loaded_provider_context(),
             }),
             backend: &backend,
@@ -2678,7 +2677,6 @@ async fn finalize_apply_uses_write_state_locked() {
                 ),
                 export_params: &checked_exports(&[]),
                 data_source_values: &result.data_source_values,
-                resources: &[],
                 provider_context: &loaded_provider_context(),
             }),
             backend: &backend,
@@ -3053,7 +3051,6 @@ async fn finalize_apply_without_lock_uses_write_state() {
                 ),
                 export_params: &checked_exports(&[]),
                 data_source_values: &result.data_source_values,
-                resources: &[],
                 provider_context: &loaded_provider_context(),
             }),
             backend: &backend,
@@ -3136,7 +3133,6 @@ async fn finalize_apply_resolves_exports_from_execution_result_data_sources() {
                 ),
                 export_params: &checked_exports(&export_params),
                 data_source_values: &result.data_source_values,
-                resources: &[],
                 provider_context: &loaded_provider_context(),
             }),
             backend: &backend,
@@ -3798,11 +3794,11 @@ fn write_only_canonical_enum_state_roundtrip_converges_without_diff() {
     )
     .unwrap();
     let reloaded = PostApplyStates::from_execution(
-        &[],
         &ExecutableDataSourceValues::empty(),
         &crate::commands::shared::state_writeback::post_writeback_fixture(
             (saved).clone(),
             &carina_core::executor::ExecutionResult::<carina_core::resource::ModuleSource>::empty(),
+            &[],
         ),
     );
 
@@ -5453,7 +5449,6 @@ async fn finalize_apply_clears_state_exports_when_params_empty() {
                 ),
                 export_params: &checked_exports(&[]),
                 data_source_values: &result.data_source_values,
-                resources: &[],
                 provider_context: &loaded_provider_context(),
             }),
             backend: &backend,
@@ -5549,10 +5544,6 @@ async fn finalize_apply_persists_successful_state_when_one_export_is_unresolved(
     let mut resource_b = Resource::with_provider("mock", "test.resource", "b", None);
     resource_b.binding = Some(absolute_binding("b"));
     let sorted_resources = vec![resolved(resource_a.clone()), resolved(resource_b)];
-    let export_resources = sorted_resources
-        .iter()
-        .map(|resource| resource.as_resource().clone())
-        .collect::<Vec<_>>();
 
     let a_id = resource_a.id.clone();
     let mut a_attrs = HashMap::new();
@@ -5618,11 +5609,6 @@ async fn finalize_apply_persists_successful_state_when_one_export_is_unresolved(
                 ),
                 export_params: &checked_exports(&export_params),
                 data_source_values: &result.data_source_values,
-                resources: &export_resources
-                    .iter()
-                    .cloned()
-                    .map(Resource::into_value_snapshot)
-                    .collect::<Vec<_>>(),
                 provider_context: &loaded_provider_context(),
             }),
             backend: &backend,
@@ -5688,7 +5674,6 @@ async fn finalize_apply_persists_resource_state_before_reporting_export_error() 
     let mut resource = Resource::with_provider("mock", "test.resource", "created", None);
     resource.binding = Some(absolute_binding("created"));
     let sorted_resources = vec![resolved(resource.clone())];
-    let export_resources = [resource.clone()];
     let resource_id = resource.id.clone();
     let state = State::<carina_core::resource::NoPlaceholder>::existing(
         resource_id.clone(),
@@ -5739,11 +5724,6 @@ async fn finalize_apply_persists_resource_state_before_reporting_export_error() 
                 ),
                 export_params: &checked_exports(&export_params),
                 data_source_values: &result.data_source_values,
-                resources: &export_resources
-                    .iter()
-                    .cloned()
-                    .map(Resource::into_value_snapshot)
-                    .collect::<Vec<_>>(),
                 provider_context: &loaded_provider_context(),
             }),
             backend: &backend,
