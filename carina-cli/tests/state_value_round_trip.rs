@@ -152,7 +152,7 @@ fn current_state_root_and_nested_hashes_round_trip_byte_for_byte() {
     attributes.insert(
         "nested_secret".into(),
         serde_json::json!({
-            "plain": "still selectable", "list": [{ "token": root }]
+            "plain": "still selectable", "map": { "token": root }
         }),
     );
     let state = load_state(&serde_json::to_string(&wire).unwrap())
@@ -185,7 +185,7 @@ fn current_state_root_and_nested_hashes_round_trip_byte_for_byte() {
             .to_value_at("state.nested_secret")
             .unwrap_err()
             .path(),
-        "state.nested_secret.list[0].token"
+        "state.nested_secret.map.token"
     );
     let Value::Concrete(ConcreteValue::Map(fields)) = nested else {
         unreachable!()

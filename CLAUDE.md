@@ -622,8 +622,12 @@ type each bullet names; read that type's rustdoc for the details.
   with its `NestedWriteOnlyRecord`; both the writer and the decoder build it, and a
   list holding a hash outside the recorded write-only fields becomes one whole-list
   hash. Writers graft a hash the provider did not return into a list only through
-  `AcceptedListLeaves`, minted from that record, so an unaccepted write-only value
-  is absent from state. Consumers add no guard.
+  `AcceptedListLeaves`, minted from that record, so a write-only field for which
+  the provider has accepted no value is absent from the list. The witness proves
+  the position, not the current value. Consumers add no guard. A list already protected
+  in state returns to public only when the provider's value equals the configured one
+  (write-only fields left out), on apply, refresh and import alike; sending a public
+  value is not enough. `decide_previous_secret_hash` is the only place that decides it.
   Dispatch rules consume the separate `RuleUpdatePatch` with the existing lenient
   kind and positional annotation. Diagnostics and `RedactionSet` consume
   `DiagnosticUpdatePatch` with output protection: enroll every string classified

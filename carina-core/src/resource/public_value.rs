@@ -37,7 +37,7 @@ pub enum SecretInPublicPosition {
     #[error("secret-reference: a protected value cannot be used in a public expression")]
     ProtectedValue,
     #[error(
-        "secret-reference: a protected value cannot be used in a public expression; the whole list is protected because state records a secret inside it. Refresh state, then apply if this error remains. If ignore_changes covers the list, remove that entry, apply, then restore it"
+        "secret-reference: a protected value cannot be used in a public expression; the whole list is protected because state records a secret inside it. It becomes public when the provider returns exactly the configured list: apply, then refresh state. If this error remains, write the fields or elements that the provider added into the configuration, then apply and refresh state again. If ignore_changes covers the list, remove that entry, apply, refresh state, then restore it"
     )]
     ProtectedList,
 }
@@ -315,7 +315,7 @@ mod tests {
         assert_eq!(classified.to_string(), error.to_string());
         assert_eq!(
             error.to_string(),
-            "secret-reference: a protected value cannot be used in a public expression; the whole list is protected because state records a secret inside it. Refresh state, then apply if this error remains. If ignore_changes covers the list, remove that entry, apply, then restore it"
+            "secret-reference: a protected value cannot be used in a public expression; the whole list is protected because state records a secret inside it. It becomes public when the provider returns exactly the configured list: apply, then refresh state. If this error remains, write the fields or elements that the provider added into the configuration, then apply and refresh state again. If ignore_changes covers the list, remove that entry, apply, refresh state, then restore it"
         );
     }
 

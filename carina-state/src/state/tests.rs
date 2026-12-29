@@ -7756,6 +7756,12 @@ fn applied_previous_secret_hash_authority_requires_known_public_desired() {
             .map(|(label, value)| (label, Some(value), true)),
     );
     for (label, desired, protected) in cases {
+        let configured_list = matches!(
+            desired.as_ref(),
+            Some(Value::Concrete(
+                ConcreteValue::List(_) | ConcreteValue::StringList(_)
+            ))
+        );
         let expected_desired_key = match desired.as_ref() {
             None => DesiredKey::Absent,
             Some(_) if protected => DesiredKey::NotKnownPublic,
@@ -7817,7 +7823,7 @@ fn applied_previous_secret_hash_authority_requires_known_public_desired() {
                     request_attributes: Cow::Borrowed(request_attributes.as_ref().unwrap()),
                     final_desired: None,
                 },
-                protected,
+                protected || configured_list,
             ));
         }
         let writeback_resource = if label == "resolved secret" {
@@ -10972,6 +10978,807 @@ fn lossy_state_json_preserves_hydrated_secret_hash_without_double_hashing() {
 
     let stored = state_json_from_persisted_attributes(stored.as_persisted());
     assert_eq!(stored.get("password"), Some(upgraded.as_json()));
+}
+
+const LIST_RELEASE_SECRET: &str = "LIST_RELEASE_SECRET_4469_CANARY";
+const LIST_RELEASE_SCALAR: &str = "LIST_RELEASE_SCALAR_4469_CANARY";
+
+fn list_release_text(value: &str) -> Value {
+    Value::Concrete(ConcreteValue::String(value.into()))
+}
+
+fn list_release_secret(value: &str) -> Value {
+    Value::Deferred(DeferredValue::Secret(
+        carina_core::resource::SecretPayload::from_observation(list_release_text(value)),
+    ))
+}
+
+fn list_release_hash(value: &str) -> serde_json::Value {
+    PersistedValue::encode_desired_value(&list_release_secret(value), None)
+        .unwrap()
+        .as_json()
+        .clone()
+}
+
+fn list_release_legacy_row(attribute: &str, value: serde_json::Value) -> ResourceState {
+    let mut row = serde_json::to_value(
+        ResourceState::try_applied("test.resource", "sink", "mock", "sink-id").unwrap(),
+    )
+    .unwrap();
+    row["current"]["attributes"][attribute] = value;
+    let mut document = serde_json::to_value(StateFile::new()).unwrap();
+    document["resources"] = serde_json::json!([row]);
+    load_state(&document.to_string()).unwrap().resources()[0].clone()
+}
+
+fn list_release_accepted_update(
+    resource: &Resource,
+    observed: &State,
+    schema: &carina_core::schema::ValidatedResourceSchema,
+    changed: &[&str],
+) -> AcceptedRequest {
+    let mut schemas = SchemaRegistry::new();
+    schemas.insert("mock", schema.clone());
+    AcceptedRequest::from_update_permit_for_test(&prepared_write::update_permit_with_schemas(
+        resource,
+        observed.to_snapshot(),
+        changed,
+        &schemas,
+    ))
+}
+
+fn list_release_writeback(
+    resource: &Resource,
+    observed: &State,
+    previous: &ResourceState,
+    schema: &carina_core::schema::ValidatedResourceSchema,
+    basis: RowBasis<'_>,
+) -> ResourceState {
+    let mut schemas = SchemaRegistry::new();
+    schemas.insert(&resource.id.provider, schema.clone());
+    let resolved = ResolvedResource::resolve_raw_fixture(resource.clone(), &schemas)
+        .expect("fixture graph resolves with schema");
+    resource_state_from_provider_state_for_resource_and_schema_for_test(
+        &resolved,
+        observed,
+        Some(previous),
+        Some(schema.as_schema()),
+        basis,
+        None,
+    )
+    .unwrap()
+}
+
+fn list_release_actions_schema() -> carina_core::schema::ValidatedResourceSchema {
+    PatternResourceSchema::new("test.resource")
+        .attribute(
+            PatternAttributeSchema::optional(
+                "actions",
+                PatternAttributeType::list(PatternAttributeType::struct_(
+                    "Action",
+                    vec![
+                        PatternStructField::required("order", PatternAttributeType::int()).build(),
+                        PatternStructField::required("type", PatternAttributeType::string())
+                            .build(),
+                        PatternStructField::optional("target", PatternAttributeType::string())
+                            .build(),
+                        PatternStructField::optional(
+                            "oidc",
+                            PatternAttributeType::struct_(
+                                "Oidc",
+                                vec![
+                                    PatternStructField::required(
+                                        "issuer",
+                                        PatternAttributeType::string(),
+                                    )
+                                    .build(),
+                                    PatternStructField::optional(
+                                        "scope",
+                                        PatternAttributeType::string(),
+                                    )
+                                    .build(),
+                                    PatternStructField::optional(
+                                        "client_secret",
+                                        PatternAttributeType::string(),
+                                    )
+                                    .write_only()
+                                    .build(),
+                                ],
+                            ),
+                        )
+                        .build(),
+                    ],
+                )),
+            )
+            .build(),
+        )
+        .validate()
+        .unwrap()
+}
+
+fn list_release_actions(oidc: IndexMap<String, Value>, target: &str) -> Value {
+    Value::Concrete(ConcreteValue::List(vec![Value::Concrete(
+        ConcreteValue::Map(IndexMap::from([
+            ("order".into(), Value::Concrete(ConcreteValue::Int(1))),
+            ("type".into(), list_release_text("oidc")),
+            ("target".into(), list_release_text(target)),
+            ("oidc".into(), Value::Concrete(ConcreteValue::Map(oidc))),
+        ])),
+    )]))
+}
+
+#[test]
+fn whole_list_hash_survives_accepted_update_returning_dropped_secret_field() {
+    let schema = list_release_actions_schema();
+    let previous = list_release_legacy_row(
+        "actions",
+        serde_json::json!([{
+            "order": 1, "type": "oidc", "target": "before",
+            "oidc": {"issuer": "public", "scope": list_release_hash(LIST_RELEASE_SECRET)},
+        }]),
+    );
+    assert!(
+        previous
+            .persisted_attributes()
+            .unwrap()
+            .get("actions")
+            .unwrap()
+            .secret_hash()
+            .is_some()
+    );
+    let desired = list_release_actions(
+        IndexMap::from([("issuer".into(), list_release_text("public"))]),
+        "after",
+    );
+    let resource = Resource::with_provider("mock", "test.resource", "sink", None)
+        .with_attribute("actions", desired);
+    let provider = list_release_actions(
+        IndexMap::from([
+            ("issuer".into(), list_release_text("public")),
+            ("scope".into(), list_release_text(LIST_RELEASE_SECRET)),
+        ]),
+        "after",
+    );
+    let observed = State::existing(
+        resource.id.clone(),
+        HashMap::from([("actions".into(), provider)]),
+    )
+    .with_identifier("sink-id");
+    let request = list_release_accepted_update(&resource, &observed, &schema, &["actions"]);
+    let row = list_release_writeback(
+        &resource,
+        &observed,
+        &previous,
+        &schema,
+        RowBasis::Applied(&request),
+    );
+    assert!(
+        !serde_json::to_string(&row)
+            .unwrap()
+            .contains(LIST_RELEASE_SECRET)
+    );
+    assert!(
+        row.persisted_attributes()
+            .unwrap()
+            .get("actions")
+            .unwrap()
+            .secret_hash()
+            .is_some()
+    );
+}
+
+fn list_release_config_schema(struct_root: bool) -> carina_core::schema::ValidatedResourceSchema {
+    let entries = PatternAttributeType::list(PatternAttributeType::struct_(
+        "Entry",
+        vec![PatternStructField::required("target", PatternAttributeType::string()).build()],
+    ));
+    let config = if struct_root {
+        PatternAttributeType::struct_(
+            "Config",
+            vec![
+                PatternStructField::required("scalar", PatternAttributeType::string()).build(),
+                PatternStructField::required("entries", entries).build(),
+            ],
+        )
+    } else {
+        PatternAttributeType::map(PatternAttributeType::union(vec![
+            PatternAttributeType::string(),
+            entries,
+        ]))
+    };
+    PatternResourceSchema::new("test.resource")
+        .attribute(PatternAttributeSchema::optional("config", config).build())
+        .attribute(
+            PatternAttributeSchema::optional("comment", PatternAttributeType::string()).build(),
+        )
+        .validate()
+        .unwrap()
+}
+
+fn list_release_config(scalar: Value, target: &str) -> Value {
+    Value::Concrete(ConcreteValue::Map(IndexMap::from([
+        ("scalar".into(), scalar),
+        (
+            "entries".into(),
+            Value::Concrete(ConcreteValue::List(vec![Value::Concrete(
+                ConcreteValue::Map(IndexMap::from([(
+                    "target".into(),
+                    list_release_text(target),
+                )])),
+            )])),
+        ),
+    ])))
+}
+
+#[test]
+fn different_list_stays_protected_while_accepted_scalar_is_released() {
+    for struct_root in [false, true] {
+        let schema = list_release_config_schema(struct_root);
+        let previous = list_release_legacy_row(
+            "config",
+            serde_json::json!({
+                "scalar": list_release_hash(LIST_RELEASE_SCALAR),
+                "entries": [{"target": list_release_hash(LIST_RELEASE_SECRET)}],
+            }),
+        );
+        let resource = Resource::with_provider("mock", "test.resource", "sink", None)
+            .with_attribute(
+                "config",
+                list_release_config(list_release_text("scalar-request"), "wanted"),
+            );
+        let observed = State::existing(
+            resource.id.clone(),
+            HashMap::from([(
+                "config".into(),
+                list_release_config(list_release_text("scalar-provider"), LIST_RELEASE_SECRET),
+            )]),
+        )
+        .with_identifier("sink-id");
+        let request = list_release_accepted_update(&resource, &observed, &schema, &["config"]);
+        let row = list_release_writeback(
+            &resource,
+            &observed,
+            &previous,
+            &schema,
+            RowBasis::Applied(&request),
+        );
+        let value = row
+            .persisted_attributes()
+            .unwrap()
+            .encoded_value("config")
+            .unwrap()
+            .as_json();
+        assert_eq!(value["scalar"], "scalar-provider");
+        assert!(
+            value["entries"]["$secret"].is_string(),
+            "struct={struct_root}"
+        );
+        assert!(
+            !serde_json::to_string(&row)
+                .unwrap()
+                .contains(LIST_RELEASE_SECRET)
+        );
+        assert!(
+            !serde_json::to_string(&row)
+                .unwrap()
+                .contains(LIST_RELEASE_SCALAR)
+        );
+    }
+}
+
+#[test]
+fn equal_list_releases_beside_desired_secret_scalar() {
+    for struct_root in [false, true] {
+        let schema = list_release_config_schema(struct_root);
+        let previous = list_release_legacy_row(
+            "config",
+            serde_json::json!({
+                "scalar": list_release_hash(LIST_RELEASE_SCALAR),
+                "entries": [{"target": list_release_hash(LIST_RELEASE_SECRET)}],
+            }),
+        );
+        let resource = Resource::with_provider("mock", "test.resource", "sink", None)
+            .with_attribute(
+                "config",
+                list_release_config(list_release_secret(LIST_RELEASE_SCALAR), "public"),
+            );
+        let observed = State::existing(
+            resource.id.clone(),
+            HashMap::from([(
+                "config".into(),
+                list_release_config(list_release_text(LIST_RELEASE_SCALAR), "public"),
+            )]),
+        )
+        .with_identifier("sink-id");
+        let request = list_release_accepted_update(&resource, &observed, &schema, &["config"]);
+        for (label, basis) in [
+            ("applied", RowBasis::Applied(&request)),
+            ("carried", RowBasis::Carried),
+        ] {
+            let row = list_release_writeback(&resource, &observed, &previous, &schema, basis);
+            let value = row
+                .persisted_attributes()
+                .unwrap()
+                .encoded_value("config")
+                .unwrap()
+                .as_json();
+            assert!(value["scalar"]["$secret"].is_string());
+            assert_eq!(
+                value["entries"],
+                serde_json::json!([{"target": "public"}]),
+                "{label}: struct={struct_root}"
+            );
+            assert!(
+                !serde_json::to_string(&row)
+                    .unwrap()
+                    .contains(LIST_RELEASE_SCALAR)
+            );
+            assert!(
+                !serde_json::to_string(&row)
+                    .unwrap()
+                    .contains(LIST_RELEASE_SECRET)
+            );
+        }
+    }
+}
+
+#[test]
+fn whole_list_hash_survives_provider_plaintext_in_unconfigured_write_only_field() {
+    let schema = list_release_actions_schema();
+    let previous = list_release_legacy_row(
+        "actions",
+        serde_json::json!([{
+            "order": 1, "type": "oidc", "target": "public",
+            "oidc": {"issuer": "public", "client_secret": list_release_hash(LIST_RELEASE_SECRET)},
+        }]),
+    );
+    assert!(previous.nested_write_only().is_empty());
+    let resource = Resource::with_provider("mock", "test.resource", "sink", None).with_attribute(
+        "actions",
+        list_release_actions(
+            IndexMap::from([("issuer".into(), list_release_text("public"))]),
+            "public",
+        ),
+    );
+    let provider = list_release_actions(
+        IndexMap::from([
+            ("issuer".into(), list_release_text("public")),
+            (
+                "client_secret".into(),
+                list_release_text(LIST_RELEASE_SECRET),
+            ),
+        ]),
+        "public",
+    );
+    let observed = State::existing(
+        resource.id.clone(),
+        HashMap::from([("actions".into(), provider)]),
+    )
+    .with_identifier("sink-id");
+    let request = list_release_accepted_update(&resource, &observed, &schema, &["actions"]);
+    let row = list_release_writeback(
+        &resource,
+        &observed,
+        &previous,
+        &schema,
+        RowBasis::Applied(&request),
+    );
+    assert!(
+        !serde_json::to_string(&row)
+            .unwrap()
+            .contains(LIST_RELEASE_SECRET)
+    );
+    assert!(
+        row.persisted_attributes()
+            .unwrap()
+            .get("actions")
+            .unwrap()
+            .secret_hash()
+            .is_some()
+    );
+    assert!(
+        row.nested_write_only()
+            .get("actions")
+            .is_none_or(|leaves| leaves.is_empty())
+    );
+}
+
+#[test]
+fn whole_list_hash_survives_unsent_ignored_attribute_update() {
+    let schema = list_release_config_schema(true);
+    let previous = list_release_legacy_row(
+        "config",
+        serde_json::json!({
+            "scalar": "before", "entries": [{"target": list_release_hash(LIST_RELEASE_SECRET)}],
+        }),
+    );
+    let mut resource = Resource::with_provider("mock", "test.resource", "sink", None)
+        .with_attribute(
+            "config",
+            list_release_config(list_release_text("wanted"), "wanted"),
+        )
+        .with_attribute("comment", list_release_text("after"));
+    resource.directives.ignore_changes = vec![
+        serde_json::from_value(serde_json::json!({
+            "segments": [{"kind": "attribute", "value": "config"}],
+        }))
+        .unwrap(),
+    ];
+    let observed = State::existing(
+        resource.id.clone(),
+        HashMap::from([
+            (
+                "config".into(),
+                list_release_config(list_release_text("before"), LIST_RELEASE_SECRET),
+            ),
+            ("comment".into(), list_release_text("after")),
+        ]),
+    )
+    .with_identifier("sink-id");
+    let request = list_release_accepted_update(&resource, &observed, &schema, &["comment"]);
+    let AcceptedRequestKind::Update { sent, .. } = request.kind() else {
+        panic!("expected accepted update");
+    };
+    assert_eq!(
+        sent.keys().map(String::as_str).collect::<Vec<_>>(),
+        ["comment"]
+    );
+    let row = list_release_writeback(
+        &resource,
+        &observed,
+        &previous,
+        &schema,
+        RowBasis::Applied(&request),
+    );
+    let value = row
+        .persisted_attributes()
+        .unwrap()
+        .encoded_value("config")
+        .unwrap()
+        .as_json();
+    assert!(value["entries"]["$secret"].is_string());
+    assert!(
+        !serde_json::to_string(&row)
+            .unwrap()
+            .contains(LIST_RELEASE_SECRET)
+    );
+}
+
+#[test]
+fn whole_list_hash_survives_update_with_grafted_list_content() {
+    let schema = list_release_config_schema(true);
+    let previous = list_release_legacy_row(
+        "config",
+        serde_json::json!({
+            "scalar": "before", "entries": [{"target": list_release_hash(LIST_RELEASE_SECRET)}],
+        }),
+    );
+    let mut resource = Resource::with_provider("mock", "test.resource", "sink", None)
+        .with_attribute(
+            "config",
+            list_release_config(list_release_text("after"), "wanted"),
+        );
+    resource.directives.ignore_changes = vec![
+        serde_json::from_value(serde_json::json!({
+            "segments": [
+                {"kind": "attribute", "value": "config"},
+                {"kind": "attribute", "value": "entries"},
+            ],
+        }))
+        .unwrap(),
+    ];
+    let observed = State::existing(
+        resource.id.clone(),
+        HashMap::from([(
+            "config".into(),
+            list_release_config(list_release_text("after"), LIST_RELEASE_SECRET),
+        )]),
+    )
+    .with_identifier("sink-id");
+    let request = list_release_accepted_update(&resource, &observed, &schema, &["config"]);
+    let AcceptedRequestKind::Update { sent, .. } = request.kind() else {
+        panic!("expected accepted update");
+    };
+    assert_eq!(
+        sent["config"].grafted_leaves(),
+        &[LeafPath::from_segments([
+            carina_core::schema::LeafPathSegment::StructField("entries".into()),
+        ])]
+    );
+    let row = list_release_writeback(
+        &resource,
+        &observed,
+        &previous,
+        &schema,
+        RowBasis::Applied(&request),
+    );
+    let value = row
+        .persisted_attributes()
+        .unwrap()
+        .encoded_value("config")
+        .unwrap()
+        .as_json();
+    assert_eq!(value["scalar"], "after");
+    assert!(value["entries"]["$secret"].is_string());
+    assert!(
+        !serde_json::to_string(&row)
+            .unwrap()
+            .contains(LIST_RELEASE_SECRET)
+    );
+}
+
+#[test]
+fn protected_list_uses_only_the_request_that_sent_it_or_the_final_witness() {
+    let schema = list_release_config_schema(true);
+    let previous = list_release_legacy_row(
+        "config",
+        serde_json::json!({
+            "scalar": "stable", "entries": [{"target": list_release_hash(LIST_RELEASE_SECRET)}],
+        }),
+    );
+    let planned = Resource::with_provider("mock", "test.resource", "sink", None)
+        .with_attribute(
+            "config",
+            list_release_config(list_release_text("stable"), "plan"),
+        )
+        .with_attribute("comment", list_release_text("after"));
+    let request_resource = Resource::with_provider("mock", "test.resource", "sink", None)
+        .with_attribute(
+            "config",
+            list_release_config(list_release_text("stable"), "apply"),
+        )
+        .with_attribute("comment", list_release_text("after"));
+    let observed = State::existing(
+        planned.id.clone(),
+        HashMap::from([
+            (
+                "config".into(),
+                list_release_config(list_release_text("stable"), "apply"),
+            ),
+            ("comment".into(), list_release_text("after")),
+        ]),
+    )
+    .with_identifier("sink-id");
+    let sent = list_release_accepted_update(&request_resource, &observed, &schema, &["config"]);
+    let unsent = list_release_accepted_update(&request_resource, &observed, &schema, &["comment"]);
+    let mut schemas = SchemaRegistry::new();
+    schemas.insert("mock", schema.clone());
+    let created = AcceptedRequest::from_create_permit_for_test(
+        &prepared_write::create_permit_with_schemas(&request_resource, &schemas),
+    );
+    let final_desired =
+        FinalDesiredValues::for_test([(planned.id.clone(), planned.attributes.clone())]);
+    for (label, basis, witness, released) in [
+        (
+            "sent update",
+            RowBasis::Applied(&sent),
+            Some(&final_desired),
+            true,
+        ),
+        (
+            "sent without final witness",
+            RowBasis::Applied(&sent),
+            None,
+            true,
+        ),
+        (
+            "create",
+            RowBasis::Applied(&created),
+            Some(&final_desired),
+            true,
+        ),
+        (
+            "unsent update",
+            RowBasis::Applied(&unsent),
+            Some(&final_desired),
+            false,
+        ),
+        ("carried", RowBasis::Carried, Some(&final_desired), false),
+        ("imported", RowBasis::Imported, Some(&final_desired), false),
+        ("no witness", RowBasis::Carried, None, false),
+    ] {
+        let row = ResourceState::from_provider_state_with_final_desired(
+            &resolved(&planned),
+            &observed,
+            Some(&previous),
+            Some(schema.as_schema()),
+            basis,
+            witness,
+            None,
+            &exact_comparison_context(),
+        )
+        .unwrap();
+        let value = row
+            .persisted_attributes()
+            .unwrap()
+            .encoded_value("config")
+            .unwrap()
+            .as_json();
+        assert_eq!(value["entries"].is_array(), released, "{label}");
+        assert_eq!(
+            value["entries"]["$secret"].is_string(),
+            !released,
+            "{label}"
+        );
+        assert_eq!(value["scalar"], "stable");
+        assert!(
+            !serde_json::to_string(&row)
+                .unwrap()
+                .contains(LIST_RELEASE_SECRET)
+        );
+    }
+}
+
+#[test]
+fn equal_protected_list_releases_beside_a_grafted_scalar_hash() {
+    let schema = list_release_config_schema(true);
+    let previous = list_release_legacy_row(
+        "config",
+        serde_json::json!({
+            "scalar": list_release_hash(LIST_RELEASE_SCALAR),
+            "entries": [{"target": list_release_hash(LIST_RELEASE_SECRET)}],
+        }),
+    );
+    let mut resource = Resource::with_provider("mock", "test.resource", "sink", None)
+        .with_attribute(
+            "config",
+            list_release_config(list_release_text("wanted"), "public"),
+        );
+    resource.directives.ignore_changes = vec![
+        serde_json::from_value(serde_json::json!({
+            "segments": [
+                {"kind": "attribute", "value": "config"},
+                {"kind": "attribute", "value": "scalar"},
+            ],
+        }))
+        .unwrap(),
+    ];
+    let observed = State::existing(
+        resource.id.clone(),
+        HashMap::from([(
+            "config".into(),
+            list_release_config(list_release_text(LIST_RELEASE_SCALAR), "public"),
+        )]),
+    )
+    .with_identifier("sink-id");
+    let request = list_release_accepted_update(&resource, &observed, &schema, &["config"]);
+    let AcceptedRequestKind::Update { sent, .. } = request.kind() else {
+        panic!("expected accepted update");
+    };
+    assert_eq!(
+        sent["config"].grafted_leaves(),
+        &[LeafPath::from_segments([
+            carina_core::schema::LeafPathSegment::StructField("scalar".into()),
+        ])]
+    );
+    let row = list_release_writeback(
+        &resource,
+        &observed,
+        &previous,
+        &schema,
+        RowBasis::Applied(&request),
+    );
+    let value = row
+        .persisted_attributes()
+        .unwrap()
+        .encoded_value("config")
+        .unwrap()
+        .as_json();
+    assert!(value["scalar"]["$secret"].is_string());
+    assert_eq!(value["entries"], serde_json::json!([{"target": "public"}]));
+    assert!(
+        !serde_json::to_string(&row)
+            .unwrap()
+            .contains(LIST_RELEASE_SCALAR)
+    );
+}
+
+#[test]
+fn provider_default_write_only_plaintext_cannot_release_a_protected_list() {
+    let schema = PatternResourceSchema::new("test.resource")
+        .attribute(
+            PatternAttributeSchema::optional(
+                "actions",
+                PatternAttributeType::list(PatternAttributeType::struct_(
+                    "Action",
+                    vec![
+                        PatternStructField::required("target", PatternAttributeType::string())
+                            .build(),
+                        PatternStructField::optional("token", PatternAttributeType::bool())
+                            .write_only()
+                            .build(),
+                    ],
+                )),
+            )
+            .build(),
+        )
+        .validate()
+        .unwrap();
+    let previous = list_release_legacy_row(
+        "actions",
+        serde_json::json!([
+            {"target": list_release_hash(LIST_RELEASE_SECRET)},
+        ]),
+    );
+    let action = |token| {
+        let mut fields = IndexMap::from([("target".into(), list_release_text("public"))]);
+        if token {
+            fields.insert("token".into(), Value::Concrete(ConcreteValue::Bool(false)));
+        }
+        Value::Concrete(ConcreteValue::List(vec![Value::Concrete(
+            ConcreteValue::Map(fields),
+        )]))
+    };
+    let resource = Resource::with_provider("mock", "test.resource", "sink", None)
+        .with_attribute("actions", action(false));
+    let observed = State::existing(
+        resource.id.clone(),
+        HashMap::from([("actions".into(), action(true))]),
+    )
+    .with_identifier("sink-id");
+    let request = list_release_accepted_update(&resource, &observed, &schema, &["actions"]);
+    let row = list_release_writeback(
+        &resource,
+        &observed,
+        &previous,
+        &schema,
+        RowBasis::Applied(&request),
+    );
+    assert!(
+        row.persisted_attributes()
+            .unwrap()
+            .get("actions")
+            .unwrap()
+            .secret_hash()
+            .is_some()
+    );
+    assert!(
+        !serde_json::to_string(&row)
+            .unwrap()
+            .contains(LIST_RELEASE_SECRET)
+    );
+}
+
+#[test]
+fn protected_list_hash_survives_missing_provider_value() {
+    let schema = list_release_actions_schema();
+    let previous = list_release_legacy_row(
+        "actions",
+        serde_json::json!([{
+            "order": 1, "type": "oidc", "target": "public",
+            "oidc": {"issuer": list_release_hash(LIST_RELEASE_SECRET)},
+        }]),
+    );
+    let resource = Resource::with_provider("mock", "test.resource", "sink", None).with_attribute(
+        "actions",
+        list_release_actions(
+            IndexMap::from([("issuer".into(), list_release_text("public"))]),
+            "public",
+        ),
+    );
+    let observed: State =
+        State::existing(resource.id.clone(), HashMap::new()).with_identifier("sink-id");
+    let request = list_release_accepted_update(&resource, &observed, &schema, &["actions"]);
+    let row = list_release_writeback(
+        &resource,
+        &observed,
+        &previous,
+        &schema,
+        RowBasis::Applied(&request),
+    );
+    assert!(
+        row.persisted_attributes()
+            .unwrap()
+            .get("actions")
+            .unwrap()
+            .secret_hash()
+            .is_some()
+    );
+    assert!(
+        !serde_json::to_string(&row)
+            .unwrap()
+            .contains(LIST_RELEASE_SECRET)
+    );
 }
 
 #[test]

@@ -342,20 +342,28 @@ mock.test.resource {
 }
 ```
 
-State keeps a secret hash inside a list only for a write-only value that the
-provider has accepted. A value it has not accepted yet, for example after an
-import or a failed update, is left out until an apply sends it.
+State keeps a secret hash inside a list only at a write-only field for which the
+provider has accepted a value. Until an apply sends the first value, for example
+after an import, the field is left out of the list.
 
 State written by an earlier Carina version may hold other hashes in a list.
 Carina then treats the whole list as secret: it shows `(secret)`, public fields
 included, and an `exports` value that reads the list is an error that says the
-whole list is protected. To clear it:
+whole list is protected. The list becomes public again only when the provider
+returns exactly the configured list, write-only fields aside. To clear it:
 
 1. If the configuration still has `secret()` in the list outside a write-only
    field, remove it.
-2. Run `carina state refresh`, then `carina apply` if the error remains.
-3. If `ignore_changes` covers the list, no apply writes it. Remove that entry,
-   apply, then restore it.
+2. Run `carina apply`, then `carina state refresh`. An apply that has nothing to
+   change does not write the state, so the refresh is needed.
+3. If the list is still protected, the provider returns something that the
+   configuration does not have. Write the fields it filled in and the elements
+   it added into the configuration, then run both commands again. If it still
+   returns a former secret that you removed, delete that at the provider instead
+   of writing it down. Until then the list stays secret, and when whole elements
+   differ, every plan shows an update.
+4. If `ignore_changes` covers the list, no apply writes it. Remove that entry,
+   apply, refresh the state, then restore it.
 
 Pipe positions are judged after expansion. The `password` pipe above expands to
 `secret(env("DOC_SECRET"))`; adding another stage makes it a function argument

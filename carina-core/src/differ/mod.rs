@@ -965,6 +965,7 @@ pub use comparison::{
     AuthoringComparison, AuthoringEquality, ComparisonContext, ComparisonError,
     ObservationComparison, ObservationEquality, PlanningComparison, PlanningEquality,
     ReferenceEquality, public_final_desired_matches_provider,
+    public_list_position_matches_provider,
 };
 
 #[cfg(any(test, feature = "test-utils"))]

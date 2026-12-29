@@ -19,7 +19,7 @@ use crate::resource::{
 };
 use crate::schema::{
     CompiledAttributeType as AttributeType, CompiledResourceSchema as ResourceSchema, DslTransform,
-    LeafPath, TypeIdentity, empty_defs_for_schema_walks,
+    LeafPath, LeafPathSegment, TypeIdentity, empty_defs_for_schema_walks,
 };
 use crate::value::{PersistedValue, SerializationError, contains_secret};
 
@@ -866,30 +866,141 @@ pub fn public_final_desired_matches_provider(
     if !is_known_public(provider) {
         return false;
     }
-    let canonical = |value: &crate::resource::Value| match schema {
+    let provider = canonical_public_attribute(provider, key, schema);
+    let desired_value = canonical_public_attribute(desired_value, key, schema);
+    public_attribute_values_equal(
+        provider
+            .get(key)
+            .expect("canonical projection retains the key"),
+        desired_value
+            .get(key)
+            .expect("canonical projection retains the key"),
+        key,
+        schema,
+        Some(desired),
+    )
+}
+
+/// Compare one map/struct position through the normal planning comparison.
+/// Other positions are excluded after canonicalization. Configured write-only
+/// fields and already-hashed provider write-only fields are excluded; plaintext
+/// provider write-only fields, unknowns and remaining hashes cannot match.
+pub fn public_list_position_matches_provider(
+    provider: &Value,
+    configured: &crate::resource::Value,
+    key: &str,
+    position: &LeafPath,
+    schema: Option<&ResourceSchema>,
+    evidence: Option<&crate::validation::admission::final_input::FinalDesiredAttributes>,
+) -> bool {
+    fn project(value: &Value, path: &[LeafPathSegment]) -> Option<Value> {
+        let Some((step, rest)) = path.split_first() else {
+            return Some(value.clone());
+        };
+        let name = match step {
+            LeafPathSegment::StructField(name) => name.as_str(),
+            LeafPathSegment::MapKey(name) => name.expose_plaintext(),
+            LeafPathSegment::ListIndex(_) => return None,
+        };
+        let Value::Concrete(ConcreteValue::Map(fields)) = value else {
+            return None;
+        };
+        Some(Value::Concrete(ConcreteValue::Map(IndexMap::from([(
+            name.to_owned(),
+            project(fields.get(name)?, rest)?,
+        )]))))
+    }
+
+    fn remove(value: &mut Value, path: &[LeafPathSegment]) {
+        let Some((step, rest)) = path.split_first() else {
+            return;
+        };
+        let name = match step {
+            LeafPathSegment::StructField(name) => name.as_str(),
+            LeafPathSegment::MapKey(name) => name.expose_plaintext(),
+            LeafPathSegment::ListIndex(index) => {
+                if let Value::Concrete(ConcreteValue::List(items)) = value
+                    && let Some(child) = items.get_mut(*index)
+                {
+                    remove(child, rest);
+                }
+                return;
+            }
+        };
+        if let Value::Concrete(ConcreteValue::Map(fields)) = value {
+            if rest.is_empty() {
+                fields.shift_remove(name);
+            } else if let Some(child) = fields.get_mut(name) {
+                remove(child, rest);
+            }
+        }
+    }
+
+    let provider = canonical_public_attribute(provider, key, schema);
+    let configured = schema.map_or_else(
+        || configured.clone(),
+        |schema| schema.strip_write_only_leaves(key, configured),
+    );
+    let configured = canonical_public_attribute(&configured, key, schema);
+    let Some(mut provider) = provider
+        .get(key)
+        .and_then(|value| project(value, position.segments()))
+    else {
+        return false;
+    };
+    let Some(configured) = configured
+        .get(key)
+        .and_then(|value| project(value, position.segments()))
+    else {
+        return false;
+    };
+    if let Some(schema) = schema {
+        for (path, value, _) in schema.write_only_leaf_projection(key, &provider) {
+            if value.secret_hash().is_none() {
+                return false;
+            }
+            remove(&mut provider, path.segments());
+        }
+    }
+    provider
+        .to_value_at(key)
+        .is_ok_and(|value| is_known_public(&value))
+        && configured
+            .to_value_at(key)
+            .is_ok_and(|value| is_known_public(&value))
+        && public_attribute_values_equal(&provider, &configured, key, schema, evidence)
+}
+
+fn canonical_public_attribute<P: crate::resource::StateValueLeaf>(
+    value: &crate::resource::Value<P>,
+    key: &str,
+    schema: Option<&ResourceSchema>,
+) -> CanonicalComparisonAttributes {
+    match schema {
         Some(schema) => crate::resource::CanonicalComparisonAttributes::canonicalize(
             [(key.to_owned(), value.clone())],
             schema,
         ),
         None => crate::resource::CanonicalComparisonAttributes::from_unschematized(
             crate::resource::UnschematizedComparisonAttributes::new::<crate::resource::SnapshotLeaf>(
-                [(key.to_owned(), value.to_snapshot())],
+                [(key.to_owned(), crate::resource::state_value_snapshot(value))],
             ),
         ),
-    };
-    let provider = canonical(provider);
-    let desired_value = canonical(desired_value);
-    let provider = provider
-        .get(key)
-        .expect("canonical projection retains the key");
-    let desired_value = desired_value
-        .get(key)
-        .expect("canonical projection retains the key");
+    }
+}
+
+fn public_attribute_values_equal(
+    provider: &Value,
+    desired_value: &Value,
+    key: &str,
+    schema: Option<&ResourceSchema>,
+    evidence: Option<&crate::validation::admission::final_input::FinalDesiredAttributes>,
+) -> bool {
     let attr_type = schema.and_then(|schema| schema.attributes.get(key).map(|a| &a.attr_type));
     let defs = schema
         .map(|schema| &schema.defs)
         .unwrap_or(empty_defs_for_schema_walks());
-    match desired.prepared_comparison() {
+    match evidence.and_then(|desired| desired.prepared_comparison()) {
         Some((resource, references)) => {
             crate::differ::PlanningComparison::with_references(references, resource, |context| {
                 planned_values_equal(
@@ -902,7 +1013,7 @@ pub fn public_final_desired_matches_provider(
             })
             .unwrap_or(false)
         }
-        // Only test-utils constructors omit the final preparation evidence.
+        // Accepted requests can carry fully resolved values without a final witness.
         None => crate::differ::ObservationComparison::with_observation(|context| {
             planned_values_equal(
                 provider,

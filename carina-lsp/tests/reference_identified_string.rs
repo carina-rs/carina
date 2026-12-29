@@ -116,6 +116,46 @@ fn issue_4384_reference_identityless_same_identity_and_reference_sinks_have_no_d
     }
 }
 
+#[test]
+fn issue_4384_secret_list_element_is_rejected() {
+    for (control, target, reference) in fixture::accepted_targets() {
+        let (_, record, _) = fixture::shapes_for(target.clone())
+            .into_iter()
+            .find(|(shape, _, _)| *shape == "struct")
+            .unwrap();
+        let schemas =
+            fixture::schemas_with_target(carina_core::schema::AttributeType::list(record), target);
+        let engine = engine_with_schemas(schemas);
+        let main = fixture::consumer(&format!("value {{ field = secret({reference}) }}"));
+        let directory = fixture::directory(&main, fixture::UNKNOWN_SOURCE);
+        let message =
+            carina_core::validation::secret_uses::SecretPositionKind::ListElement.message();
+        for source in [fixture::UNKNOWN_SOURCE, fixture::KNOWN_SOURCE] {
+            std::fs::write(directory.path().join("sources.crn"), source).unwrap();
+            let diagnostics = analyze(&engine, &directory, "main.crn");
+            assert_eq!(
+                diagnostics.len(),
+                1,
+                "{control}: {source}{main}: {diagnostics:?}"
+            );
+            assert!(
+                diagnostics[0].message.starts_with(message),
+                "{diagnostics:?}"
+            );
+            assert_eq!(diagnostics[0].severity, Some(DiagnosticSeverity::ERROR));
+            assert_eq!(
+                diagnostics[0].code,
+                Some(tower_lsp::lsp_types::NumberOrString::String(
+                    "secret-position".into()
+                ))
+            );
+            for file in ["sources.crn", "providers.crn", "backend.crn"] {
+                assert_eq!(analyze(&engine, &directory, file), [], "{file}");
+            }
+        }
+    }
+}
+
 async fn assert_reference_completions(
     target: carina_core::schema::AttributeType,
     module: Option<&str>,

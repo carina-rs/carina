@@ -145,6 +145,41 @@ fn issue_4384_same_identity_identityless_and_reference_sinks_stay_accepted() {
 }
 
 #[test]
+fn issue_4384_secret_list_element_is_rejected() {
+    for (control, target, reference) in fixture::accepted_targets() {
+        let (_, record, _) = fixture::shapes_for(target.clone())
+            .into_iter()
+            .find(|(shape, _, _)| *shape == "struct")
+            .unwrap();
+        let schemas = fixture::schemas_with_target(AttributeType::list(record), target);
+        let engine = engine_with_schemas(schemas.clone());
+        let main = fixture::consumer(&format!("value {{ field = secret({reference}) }}"));
+        let directory = fixture::directory(&main, fixture::UNKNOWN_SOURCE);
+        let message =
+            carina_core::validation::secret_uses::SecretPositionKind::ListElement.message();
+        for source in [fixture::UNKNOWN_SOURCE, fixture::KNOWN_SOURCE] {
+            std::fs::write(directory.path().join("sources.crn"), source).unwrap();
+            let cli = cli_diagnostics(factories_for(&schemas), &directory);
+            assert_eq!(cli.len(), 1, "{control}: {source}{main}: {cli:?}");
+            assert!(cli[0].contains(message), "{cli:?}");
+            let lsp = lsp_diagnostics(&engine, &directory, "main.crn");
+            assert_eq!(lsp.len(), 1, "{control}: {source}{main}: {lsp:?}");
+            assert!(lsp[0].message.starts_with(message), "{lsp:?}");
+            assert_eq!(lsp[0].severity, Some(DiagnosticSeverity::ERROR));
+            assert_eq!(
+                lsp[0].code,
+                Some(tower_lsp::lsp_types::NumberOrString::String(
+                    "secret-position".into()
+                ))
+            );
+            for file in ["sources.crn", "providers.crn", "backend.crn"] {
+                assert_eq!(lsp_diagnostics(&engine, &directory, file), [], "{file}");
+            }
+        }
+    }
+}
+
+#[test]
 fn issue_4384_differently_identified_string_and_reference_inputs_stay_accepted() {
     for (kind, source_type) in fixture::differently_identified_reference_input_sources() {
         let schemas = fixture::differently_identified_reference_input_schemas(source_type);

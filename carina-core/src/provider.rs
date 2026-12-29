@@ -2825,7 +2825,7 @@ fn contains_secret_hash_view(value: PersistedView<'_>) -> bool {
     secret_hash_shape_view(value) != SecretHashShape::None
 }
 
-/// Restrict previous hash protection to grafted subtrees. Public siblings remain
+/// Restrict previous hash protection to selected subtrees. Public siblings remain
 /// available as alignment evidence inside any selected list. Opaque ancestors
 /// keep their whole protection because their hashed leaves cannot be separated.
 pub fn restrict_previous_secret_hashes_to_leaves(

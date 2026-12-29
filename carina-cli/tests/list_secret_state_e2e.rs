@@ -713,3 +713,292 @@ fn ignored_list_import_before_first_secret_apply_keeps_exports_readable() {
         "directives { ignore_changes = [actions] }",
     );
 }
+
+const RELEASE_WRITE_ONLY_MARKER: &str = "LIST_RELEASE_WRITE_ONLY_4469_CANARY";
+
+fn seed_protected_list_leaf(directory: &Path, attribute: &str, pointer: &str) {
+    let mut state = read_json(&directory.join("carina.state.json"));
+    let row = state["resources"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|row| row["binding"] == "r")
+        .unwrap();
+    let identifier = row["current"]["identifier"].as_str().unwrap().to_owned();
+    *row["current"]["attributes"][attribute]
+        .pointer_mut(pointer)
+        .unwrap() = secret_hash().clone();
+    let mut provider = read_json(&directory.join("mock-state.json"));
+    *provider["states"][&identifier][attribute]
+        .pointer_mut(pointer)
+        .unwrap() = json!(MARKER);
+    write_json(&directory.join("carina.state.json"), &state);
+    write_json(&directory.join("mock-state.json"), &provider);
+}
+
+fn assert_list_is_one_hash(directory: &Path, binding: &str, attribute: &str) {
+    let state = read_json(&directory.join("carina.state.json"));
+    let row = state["resources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["binding"] == binding)
+        .unwrap();
+    let value = &row["current"]["attributes"][attribute];
+    assert_eq!(value.as_object().unwrap().len(), 1);
+    assert!(value["$secret"].is_string());
+}
+
+fn keyed_release_configuration(include_old: bool, sibling: &str, description: &str) -> String {
+    let old = if include_old {
+        "{ key = 'a' value = 'marker-free-seed' },"
+    } else {
+        ""
+    };
+    format!(
+        r#"let r = mock.test.keyed_partial_update_list {{
+  name = 'list-release'
+  description = '{description}'
+  target_group_attributes = [
+    {old}
+    {{ key = 'b' value = '{sibling}' }},
+    {{ key = 'stickiness.type' value = 'lb_cookie' }},
+    {{ key = 'load_balancing.algorithm.type' value = 'round_robin' }},
+  ]
+}}
+"#
+    )
+}
+
+fn prepared_keyed_release() -> &'static Path {
+    static PREPARED: OnceLock<TempDir> = OnceLock::new();
+    PREPARED
+        .get_or_init(|| {
+            let directory = tempfile::tempdir().unwrap();
+            copy_directory(prepared(), directory.path());
+            fs::write(
+                directory.path().join("resources.crn"),
+                keyed_release_configuration(true, "before", "before"),
+            )
+            .unwrap();
+            succeeds(directory.path(), &["apply", "--auto-approve", "."]);
+            directory
+        })
+        .path()
+}
+
+fn retained_key_keeps_whole_list_protected(sibling: &str) {
+    let directory = tempfile::tempdir().unwrap();
+    copy_directory(prepared_keyed_release(), directory.path());
+    seed_protected_list_leaf(directory.path(), "target_group_attributes", "/0/value");
+    fs::write(
+        directory.path().join("resources.crn"),
+        keyed_release_configuration(false, sibling, "after"),
+    )
+    .unwrap();
+    for args in [
+        &["apply", "--auto-approve", "."][..],
+        &["state", "show", "."],
+        &["plan", "."],
+        &["plan", "--json", "."],
+        &["state", "refresh", "."],
+    ] {
+        // Apply may refuse the key release; protection must still hold.
+        run(directory.path(), args, false, false);
+        assert_list_is_one_hash(directory.path(), "r", "target_group_attributes");
+    }
+    let state = read_json(&directory.path().join("carina.state.json"));
+    let row = state["resources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["binding"] == "r")
+        .unwrap();
+    let identifier = row["current"]["identifier"].as_str().unwrap();
+    let provider = read_json(&directory.path().join("mock-state.json"));
+    assert_eq!(provider["states"][identifier]["description"], "after");
+    let items = provider["states"][identifier]["target_group_attributes"]
+        .as_array()
+        .unwrap();
+    assert!(
+        items
+            .iter()
+            .any(|item| item["key"] == "a" && item["value"] == MARKER)
+    );
+    assert!(
+        items
+            .iter()
+            .any(|item| item["key"] == "b" && item["value"] == sibling)
+    );
+}
+
+#[test]
+fn retained_keyed_secret_element_keeps_whole_list_protected() {
+    retained_key_keeps_whole_list_protected("before");
+}
+
+#[test]
+fn retained_keyed_secret_element_keeps_whole_list_protected_when_sibling_changes() {
+    retained_key_keeps_whole_list_protected("after");
+}
+
+fn release_actions_configuration(issuer: &str, comment: &str) -> String {
+    pending_actions_configuration(
+        &format!("client_secret = secret('{RELEASE_WRITE_ONLY_MARKER}')"),
+        "",
+        comment,
+    )
+    .replace(
+        "issuer = 'i'",
+        &format!("issuer = {}", serde_json::to_string(issuer).unwrap()),
+    )
+}
+
+fn assert_write_only_release_marker_is_hidden(directory: &Path, output: &Output) {
+    for bytes in [&output.stdout, &output.stderr] {
+        assert!(!String::from_utf8_lossy(bytes).contains(RELEASE_WRITE_ONLY_MARKER));
+    }
+    assert!(
+        !fs::read_to_string(directory.join("carina.state.json"))
+            .unwrap()
+            .contains(RELEASE_WRITE_ONLY_MARKER)
+    );
+}
+
+fn prepared_release_actions() -> &'static Path {
+    static PREPARED: OnceLock<TempDir> = OnceLock::new();
+    PREPARED
+        .get_or_init(|| {
+            let directory = tempfile::tempdir().unwrap();
+            copy_directory(prepared_pending_actions(), directory.path());
+            fs::write(
+                directory.path().join("resources.crn"),
+                release_actions_configuration("i", "before"),
+            )
+            .unwrap();
+            let apply = succeeds(directory.path(), &["apply", "--auto-approve", "."]);
+            assert_write_only_release_marker_is_hidden(directory.path(), &apply);
+            directory
+        })
+        .path()
+}
+
+fn assert_released_actions(directory: &Path, issuer: &str) {
+    let state = read_json(&directory.join("carina.state.json"));
+    let row = state["resources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["binding"] == "r")
+        .unwrap();
+    let mut actions = row["current"]["attributes"]["actions"].clone();
+    let secret = actions[0]["oidc"]
+        .as_object_mut()
+        .unwrap()
+        .remove("client_secret")
+        .unwrap();
+    assert_eq!(secret.as_object().unwrap().len(), 1);
+    assert!(secret["$secret"].is_string());
+    assert_eq!(
+        actions,
+        json!([
+            {"order": 1, "type": "oidc", "oidc": {"issuer": issuer, "scope": "openid"}},
+            {"order": 2, "type": "forward", "target": "public",
+             "forward_config": {"stickiness_enabled": false, "weight": 1}},
+        ])
+    );
+    assert_eq!(
+        row["current"]["nested_write_only"]["actions"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(state["exports"]["x"], "public");
+}
+
+#[test]
+fn equal_actions_after_public_issuer_write_release_beside_write_only_secret() {
+    let directory = tempfile::tempdir().unwrap();
+    copy_directory(prepared_pending_actions(), directory.path());
+    seed_protected_list_leaf(directory.path(), "actions", "/0/oidc/issuer");
+    fs::write(
+        directory.path().join("resources.crn"),
+        release_actions_configuration("new-public-issuer", "after"),
+    )
+    .unwrap();
+    for args in [
+        &["apply", "--auto-approve", "."][..],
+        &["state", "refresh", "."],
+        &["plan", "."],
+    ] {
+        let output = succeeds(directory.path(), args);
+        assert_write_only_release_marker_is_hidden(directory.path(), &output);
+        assert_released_actions(directory.path(), "new-public-issuer");
+        if args[0] == "plan" {
+            assert!(String::from_utf8_lossy(&output.stdout).contains("No changes"));
+        }
+    }
+}
+
+#[test]
+fn equal_actions_refresh_releases_public_issuer_beside_write_only_secret() {
+    let directory = tempfile::tempdir().unwrap();
+    copy_directory(prepared_release_actions(), directory.path());
+    seed_protected_list_leaf(directory.path(), "actions", "/0/oidc/issuer");
+    fs::write(
+        directory.path().join("resources.crn"),
+        release_actions_configuration(MARKER, "before"),
+    )
+    .unwrap();
+    for args in [&["state", "refresh", "."][..], &["plan", "."]] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_carina"));
+        for (name, _) in std::env::vars_os() {
+            if name.to_string_lossy().starts_with("CARINA_MOCK_") {
+                command.env_remove(name);
+            }
+        }
+        // The issuer is explicitly public; the write-only canary stays protected.
+        let output = command
+            .current_dir(directory.path())
+            .args(args)
+            .env("NO_COLOR", "1")
+            .env_remove("CLICOLOR_FORCE")
+            .env(
+                "CARINA_MOCK_STATE_FILE",
+                directory.path().join("mock-state.json"),
+            )
+            .output()
+            .unwrap();
+        assert_write_only_release_marker_is_hidden(directory.path(), &output);
+        assert!(output.status.success(), "{args:?} failed");
+        assert_released_actions(directory.path(), MARKER);
+        if args[0] == "plan" {
+            assert!(String::from_utf8_lossy(&output.stdout).contains("No changes"));
+        }
+    }
+}
+
+#[test]
+fn equal_public_list_returned_after_apply_releases_whole_list_hash() {
+    let directory = seeded("unchanged", false);
+    fs::write(
+        directory.path().join("resources.crn"),
+        configuration("public"),
+    )
+    .unwrap();
+    succeeds(directory.path(), &["apply", "--auto-approve", "."]);
+    let state = read_json(&directory.path().join("carina.state.json"));
+    let row = state["resources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["binding"] == "legacy")
+        .unwrap();
+    assert_eq!(
+        row["current"]["attributes"]["rules"],
+        json!([{"action": "public"}])
+    );
+    let plan = succeeds(directory.path(), &["plan", "."]);
+    assert!(String::from_utf8_lossy(&plan.stdout).contains("No changes"));
+}

@@ -37,11 +37,7 @@ pub fn shapes_for(target: AttributeType) -> Vec<(&'static str, AttributeType, &'
         ),
         ("struct", record(), "{ field = r.key }"),
         ("secret", target.clone(), "secret(r.key)"),
-        (
-            "secret_list",
-            AttributeType::list(record()),
-            "value { field = secret(r.key) }",
-        ),
+        ("secret_struct", record(), "{ field = secret(r.key) }"),
         ("ref", AttributeType::ref_("Target"), "r.key"),
         (
             "recursive",
@@ -218,8 +214,8 @@ pub fn cli_messages(shape: &str, known: bool) -> Vec<String> {
     );
     let origin = match shape {
         "secret" => " (from (secret))",
-        "secret_list" if !known => "",
-        "secret_list" => " (from (secret))",
+        "secret_struct" if !known => "",
+        "secret_struct" => " (from (secret))",
         _ => " (from r.key)",
     };
     let mut messages = Vec::new();
@@ -251,7 +247,7 @@ pub fn lsp_message(shape: &str) -> &'static str {
             "Type mismatch: expected mock.RecoveryProbe, got mock.keys.Key.Reference (from r.key)"
         }
         "secret" => "Type mismatch: expected mock.RecoveryProbe, got mock.keys.Key.Reference",
-        "secret_list" => {
+        "secret_struct" => {
             "cannot assign mock.keys.Key.Reference to 'value': expected mock.RecoveryProbe, got mock.keys.Key.Reference"
         }
         _ => {

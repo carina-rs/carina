@@ -90,8 +90,11 @@ fn recorded_write_only_keys(
     keys
 }
 
-// Release authority is private to the row serialization seam. Public row
-// writers receive previous attributes and cannot choose a releasing policy.
+// Scalar/map hash authority is unchanged. A hash reached only through keys
+// protects a list when either operand there is a list. Only provider/configured
+// equality releases it, excluding configured write-only fields and masked
+// provider write-only hashes. Sent requests supply their resolved configuration;
+// otherwise the final witness does. Overlapping observed grafts forbid release.
 enum PreviousSecretHashAuthority<'a> {
     None,
     AllPreviouslyHashedKeys(&'a PersistedAttributes),
@@ -131,18 +134,18 @@ impl DesiredKey {
     }
 }
 
-/// Whether desired-secret masking has already protected the provider value.
+/// Provider material and whether desired-secret masking already ran.
 #[derive(Clone, Copy)]
 enum PreviousSecretHashInput<'a> {
     ProviderValue(Option<&'a PersistedValue>),
-    DesiredSecretsMasked,
+    DesiredSecretsMasked(Option<&'a PersistedValue>),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PreviousSecretHashDecision<'a> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PreviousSecretHashDecision {
     Release,
     Protect,
-    ProtectLeaves(&'a [LeafPath]),
+    ProtectLeaves(Vec<LeafPath>),
 }
 
 /// Provider values selected for a state row before secret protection.
@@ -296,82 +299,258 @@ impl SelectedStateAttributes {
         }
     }
 
-    fn decide_previous_secret_hash<'a>(
-        authority: &'a PreviousSecretHashAuthority<'_>,
+    fn decide_previous_secret_hash(
+        authority: &PreviousSecretHashAuthority<'_>,
         key: &str,
         input: PreviousSecretHashInput<'_>,
         comparison: Option<DesiredValueComparison<'_>>,
-    ) -> PreviousSecretHashDecision<'a> {
-        if let PreviousSecretHashAuthority::AcceptedWrite {
-            request,
-            request_attributes,
-            ..
-        } = authority
-            && (matches!(input, PreviousSecretHashInput::DesiredSecretsMasked)
-                || DesiredKey::from_attributes(request_attributes, key) == DesiredKey::KnownPublic)
-        {
-            match request.kind() {
-                AcceptedRequestKind::Create(_) => return PreviousSecretHashDecision::Release,
-                AcceptedRequestKind::Update { sent, removed: _ } => {
-                    if let Some(sent) = sent.get(key) {
-                        return if sent.grafted_leaves().is_empty() {
-                            PreviousSecretHashDecision::Release
-                        } else {
-                            PreviousSecretHashDecision::ProtectLeaves(sent.grafted_leaves())
-                        };
+    ) -> PreviousSecretHashDecision {
+        let base = (|| {
+            if let PreviousSecretHashAuthority::AcceptedWrite {
+                request,
+                request_attributes,
+                ..
+            } = authority
+                && (matches!(input, PreviousSecretHashInput::DesiredSecretsMasked(_))
+                    || DesiredKey::from_attributes(request_attributes, key)
+                        == DesiredKey::KnownPublic)
+            {
+                match request.kind() {
+                    AcceptedRequestKind::Create(_) => return PreviousSecretHashDecision::Release,
+                    AcceptedRequestKind::Update { sent, removed: _ } => {
+                        if let Some(sent) = sent.get(key) {
+                            return if sent.grafted_leaves().is_empty() {
+                                PreviousSecretHashDecision::Release
+                            } else {
+                                PreviousSecretHashDecision::ProtectLeaves(
+                                    sent.grafted_leaves().to_vec(),
+                                )
+                            };
+                        }
                     }
                 }
             }
-        }
-        let provider_value = match input {
-            PreviousSecretHashInput::ProviderValue(value) => value,
-            // Only accepted public writes above can release previous leaf
-            // hashes. Otherwise merge them into the already-masked value.
-            PreviousSecretHashInput::DesiredSecretsMasked => {
-                return if matches!(authority, PreviousSecretHashAuthority::None) {
-                    PreviousSecretHashDecision::Release
-                } else {
-                    PreviousSecretHashDecision::Protect
-                };
-            }
-        };
-        let final_desired = match authority {
-            PreviousSecretHashAuthority::None => return PreviousSecretHashDecision::Release,
-            PreviousSecretHashAuthority::AllPreviouslyHashedKeys(_) => {
+            let provider_value = match input {
+                PreviousSecretHashInput::ProviderValue(value) => value,
+                // Preserve the existing base policy after desired-secret masking.
+                PreviousSecretHashInput::DesiredSecretsMasked(_) => {
+                    return if matches!(authority, PreviousSecretHashAuthority::None) {
+                        PreviousSecretHashDecision::Release
+                    } else {
+                        PreviousSecretHashDecision::Protect
+                    };
+                }
+            };
+            let final_desired = match authority {
+                PreviousSecretHashAuthority::None => return PreviousSecretHashDecision::Release,
+                PreviousSecretHashAuthority::AllPreviouslyHashedKeys(_) => {
+                    return PreviousSecretHashDecision::Protect;
+                }
+                PreviousSecretHashAuthority::AcceptedWrite { final_desired, .. } => {
+                    match final_desired {
+                        Some(desired) => *desired,
+                        None => return PreviousSecretHashDecision::Protect,
+                    }
+                }
+                PreviousSecretHashAuthority::MatchingFinalDesiredValue { desired, .. } => *desired,
+            };
+            let desired_attributes = final_desired.attributes();
+            if DesiredKey::from_attributes(desired_attributes, key) != DesiredKey::KnownPublic {
                 return PreviousSecretHashDecision::Protect;
             }
-            PreviousSecretHashAuthority::AcceptedWrite { final_desired, .. } => match final_desired
+            // Decode through the existing state projection. A retained hash has no
+            // plaintext projection and cannot prove equality to a final public value.
+            // Neither comparison operand nor projection error leaves this seam.
+            let provider_plaintext = provider_value
+                .and_then(PersistedValue::decode)
+                .and_then(|value| value.to_value_at(key).ok());
+            if provider_plaintext
+                .as_ref()
+                .zip(comparison)
+                .is_some_and(|(provider, comparison)| {
+                    carina_core::differ::public_final_desired_matches_provider(
+                        provider,
+                        final_desired,
+                        key,
+                        comparison.schema,
+                    )
+                })
             {
-                Some(desired) => *desired,
-                None => return PreviousSecretHashDecision::Protect,
-            },
-            PreviousSecretHashAuthority::MatchingFinalDesiredValue { desired, .. } => *desired,
-        };
-        let desired_attributes = final_desired.attributes();
-        if DesiredKey::from_attributes(desired_attributes, key) != DesiredKey::KnownPublic {
-            return PreviousSecretHashDecision::Protect;
+                PreviousSecretHashDecision::Release
+            } else {
+                PreviousSecretHashDecision::Protect
+            }
+        })();
+
+        fn child<'a, P: StateValueLeaf>(
+            value: Option<&'a Value<P>>,
+            name: &str,
+        ) -> Option<&'a Value<P>> {
+            match value? {
+                Value::Concrete(ConcreteValue::Map(fields)) => fields.get(name),
+                _ => None,
+            }
         }
-        // Decode through the existing state projection. A retained hash has no
-        // plaintext projection and cannot prove equality to a final public value.
-        // Neither comparison operand nor projection error leaves this seam.
-        let provider_plaintext = provider_value
-            .and_then(PersistedValue::decode)
-            .and_then(|value| value.to_value_at(key).ok());
-        if provider_plaintext
-            .as_ref()
-            .zip(comparison)
-            .is_some_and(|(provider, comparison)| {
-                carina_core::differ::public_final_desired_matches_provider(
+
+        fn positions(
+            previous: &SnapshotValue,
+            provider: Option<&SnapshotValue>,
+            configured: Option<&Value>,
+            path: &mut Vec<carina_core::schema::LeafPathSegment>,
+            hashes: &mut Vec<LeafPath>,
+            lists: &mut Vec<LeafPath>,
+        ) {
+            use carina_core::schema::LeafPathSegment;
+            if previous.secret_hash().is_some() {
+                let position = LeafPath::from_segments(path.iter().cloned());
+                hashes.push(position.clone());
+                if matches!(
                     provider,
-                    final_desired,
-                    key,
-                    comparison.schema,
-                )
-            })
-        {
+                    Some(Value::Concrete(
+                        ConcreteValue::List(_) | ConcreteValue::StringList(_)
+                    ))
+                ) || matches!(
+                    configured,
+                    Some(Value::Concrete(
+                        ConcreteValue::List(_) | ConcreteValue::StringList(_)
+                    ))
+                ) {
+                    lists.push(position);
+                }
+            } else if let Value::Concrete(ConcreteValue::Map(fields)) = previous {
+                for (name, value) in fields {
+                    path.push(LeafPathSegment::MapKey(name.clone().into()));
+                    positions(
+                        value,
+                        child(provider, name),
+                        child(configured, name),
+                        path,
+                        hashes,
+                        lists,
+                    );
+                    path.pop();
+                }
+            } else if carina_core::value::contains_redacted_secret(previous) {
+                // Ordinary lists retain the base policy for all their recorded leaves.
+                hashes.push(LeafPath::from_segments(path.iter().cloned()));
+            }
+        }
+
+        fn overlaps(left: &LeafPath, right: &LeafPath) -> bool {
+            use carina_core::schema::LeafPathSegment;
+            left.segments()
+                .iter()
+                .zip(right.segments())
+                .all(|(left, right)| match (left, right) {
+                    (LeafPathSegment::ListIndex(left), LeafPathSegment::ListIndex(right)) => {
+                        left == right
+                    }
+                    (LeafPathSegment::StructField(left), LeafPathSegment::StructField(right)) => {
+                        left == right
+                    }
+                    (LeafPathSegment::MapKey(left), LeafPathSegment::MapKey(right)) => {
+                        left.expose_plaintext() == right.expose_plaintext()
+                    }
+                    (LeafPathSegment::MapKey(left), LeafPathSegment::StructField(right))
+                    | (LeafPathSegment::StructField(right), LeafPathSegment::MapKey(left)) => {
+                        left.expose_plaintext() == right.as_str()
+                    }
+                    _ => false,
+                })
+        }
+
+        let Some(previous) = Self::authority_attributes(authority)
+            .and_then(|attributes| attributes.encoded_value(key))
+            .and_then(PersistedValue::decode)
+        else {
+            return base;
+        };
+        if !carina_core::value::contains_redacted_secret(&previous) {
+            return base;
+        }
+        let (configured, grafted, evidence) = match authority {
+            PreviousSecretHashAuthority::AcceptedWrite {
+                request,
+                request_attributes,
+                final_desired,
+                ..
+            } => {
+                let sent = match request.kind() {
+                    AcceptedRequestKind::Create(_) => Some(&[][..]),
+                    AcceptedRequestKind::Update { sent, .. } => {
+                        sent.get(key).map(|sent| sent.grafted_leaves())
+                    }
+                };
+                let configured = if sent.is_some() {
+                    request_attributes.get(key)
+                } else {
+                    final_desired.and_then(|desired| desired.attributes().get(key))
+                };
+                (configured, sent.unwrap_or_default(), *final_desired)
+            }
+            PreviousSecretHashAuthority::MatchingFinalDesiredValue { desired, .. } => {
+                (desired.attributes().get(key), &[][..], Some(*desired))
+            }
+            _ => (None, &[][..], None),
+        };
+        let provider = match input {
+            PreviousSecretHashInput::ProviderValue(value)
+            | PreviousSecretHashInput::DesiredSecretsMasked(value) => {
+                value.and_then(PersistedValue::decode)
+            }
+        };
+        let mut hashes = Vec::new();
+        let mut lists = Vec::new();
+        positions(
+            &previous,
+            provider.as_ref(),
+            configured,
+            &mut Vec::new(),
+            &mut hashes,
+            &mut lists,
+        );
+        if lists.is_empty() {
+            return base;
+        }
+        let (equal, unequal): (Vec<_>, Vec<_>) = lists.into_iter().partition(|position| {
+            !grafted.iter().any(|graft| overlaps(graft, position))
+                && provider
+                    .as_ref()
+                    .zip(configured)
+                    .zip(comparison)
+                    .is_some_and(|((provider, configured), comparison)| {
+                        carina_core::differ::public_list_position_matches_provider(
+                            provider,
+                            configured,
+                            key,
+                            position,
+                            comparison.schema,
+                            evidence,
+                        )
+                    })
+        });
+        let mut protect = match base {
+            PreviousSecretHashDecision::Release => unequal,
+            PreviousSecretHashDecision::ProtectLeaves(mut leaves) => {
+                leaves.extend(unequal);
+                leaves
+            }
+            PreviousSecretHashDecision::Protect if equal.is_empty() => {
+                return PreviousSecretHashDecision::Protect;
+            }
+            PreviousSecretHashDecision::Protect => hashes
+                .into_iter()
+                .filter(|path| !equal.contains(path))
+                .collect(),
+        };
+        protect.sort();
+        protect.dedup();
+        if protect.is_empty() {
             PreviousSecretHashDecision::Release
-        } else {
+        } else if protect.iter().any(|path| path.segments().is_empty()) {
             PreviousSecretHashDecision::Protect
+        } else {
+            PreviousSecretHashDecision::ProtectLeaves(protect)
         }
     }
 
@@ -394,7 +573,7 @@ impl SelectedStateAttributes {
                 continue;
             };
             let input = if protected_secret_keys.contains(&key) {
-                PreviousSecretHashInput::DesiredSecretsMasked
+                PreviousSecretHashInput::DesiredSecretsMasked(self.encoded.get(&key))
             } else {
                 PreviousSecretHashInput::ProviderValue(self.encoded.get(&key))
             };
@@ -403,7 +582,7 @@ impl SelectedStateAttributes {
                     PreviousSecretHashDecision::Release => continue,
                     PreviousSecretHashDecision::Protect => Cow::Borrowed(previous_value),
                     PreviousSecretHashDecision::ProtectLeaves(leaves) => Cow::Owned(
-                        restrict_previous_secret_hashes_to_leaves(previous_value, leaves)?,
+                        restrict_previous_secret_hashes_to_leaves(previous_value, &leaves)?,
                     ),
                 };
             let Some(masked) = merge_previous_secret_hashes_into_provider_value(
@@ -3643,9 +3822,8 @@ impl ResourceState {
     /// state, optional previous row state, and optional schema.
     ///
     /// Provider attributes are serialized into state JSON, desired secret
-    /// values are masked before storage, and previously-stored secret hashes
-    /// protect any key not released by an accepted sent public value or by
-    /// known-public desired/provider equality. `row_basis` couples
+    /// values are masked before storage, and previous hash protection is
+    /// determined by the shared state attribute selector. `row_basis` couples
     /// write-only and authoring provenance so a successful request cannot
     /// retain a stale authoring record. When `existing` is provided,
     /// protected/name override metadata and existing deposed generations are
@@ -3677,9 +3855,8 @@ impl ResourceState {
         )
     }
 
-    /// A carried/imported row can release only against the final desired side
-    /// produced by plan preparation. Without that witness it protects every
-    /// previous hash. Applied rows retain their accepted-request authority.
+    /// Build provider state using accepted-request and final-plan evidence for
+    /// the shared attribute selector; observations never manufacture a witness.
     #[allow(clippy::too_many_arguments)]
     pub fn from_provider_state_with_final_desired<
         S: Clone,
