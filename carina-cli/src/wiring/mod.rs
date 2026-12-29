@@ -80,7 +80,7 @@ pub use desired_addresses::ResolvedDesiredAddresses;
 use plan_reads::PostExpansionPlanInput;
 pub(crate) use release_witness::{ReleaseWitness, write_resource_state};
 
-use carina_core::effect::{AddressedMoves, MoveEdge, ResolvedMovePairs, StateRowMoves};
+use carina_core::effect::{AddressedMoves, MoveEdge, ResolvedMovePairs};
 use carina_core::paths::ResolvedPath;
 use carina_core::provider::{MetadataComparisonResolver, ResourceComparisonResolver};
 use carina_core::resource::PersistedDirectives;
@@ -142,14 +142,14 @@ use carina_core::identifier::{
 };
 use carina_core::module_resolver;
 use carina_core::name_override::{NameOverride, NameOverrideSource};
-#[cfg(test)]
-use carina_core::parser::ParseWarning;
 use carina_core::parser::{
     ExpandedFile, ExpandedInferredExportParam, ExpandedInferredFile, ExpandedProviderConfig,
-    IntoExpandedExportParam, MovedAddresses, ProviderConfig, ProviderConfiguration,
-    ProviderConfigurations, ProviderContext, ProviderLoadingConfig, ReadOnlyProviderConfigs,
-    ResolvedProviderConfigs, StateBlock, StateBlockAddress, WarningKind,
+    IntoExpandedExportParam, ProviderConfig, ProviderConfiguration, ProviderConfigurations,
+    ProviderContext, ProviderLoadingConfig, ReadOnlyProviderConfigs, ResolvedProviderConfigs,
+    StateBlock, StateBlockAddress, WarningKind,
 };
+#[cfg(test)]
+use carina_core::parser::{MovedAddresses, ParseWarning};
 use carina_core::plan::{Plan, PlanError, PlanErrorKind};
 use carina_core::provider::{
     self as provider_mod, AppliedIdentifier, HostError, HostNormalizer, HostProvider,
@@ -6230,7 +6230,15 @@ fn updated_move_pairs(
         MoveOverlapPolicy::ComposeForward => updated.compose_forward(resolved_move.clone()),
         MoveOverlapPolicy::RejectOverlap => updated.append_rejecting_overlap(resolved_move.clone()),
     };
-    result.map_err(AppError::from)?;
+    result.map_err(|error| {
+        let (from, to, existing_from, existing_to) = error.into_parts();
+        AppError::DetectedMoveConflict {
+            from: Box::new(from),
+            to: Box::new(to),
+            existing_from: Box::new(existing_from),
+            existing_to: Box::new(existing_to),
+        }
+    })?;
     Ok(updated)
 }
 
@@ -6366,10 +6374,11 @@ pub(crate) struct DestroyRows {
     rows: IndexMap<StateRowAddress, DestroyRow>,
 }
 
-/// A refreshable row with policy supplied only by resolved claims.
+/// A refreshable row with resolved claims and added move protection.
 pub(crate) struct DestroyRow {
     refreshable: RefreshableOrphan,
     claims: Vec<StateRowClaim>,
+    move_protection: Option<PreventDestroySource>,
 }
 
 impl DestroyRows {
@@ -6395,6 +6404,13 @@ impl DestroyRow {
     }
 
     pub(crate) fn protection(&self, schemas: &SchemaRegistry) -> Option<PreventDestroySource> {
+        if let Some(source) = self
+            .protected_claim()
+            .and_then(StateRowClaim::protection)
+            .or(self.move_protection)
+        {
+            return Some(source);
+        }
         if self.claims.is_empty() {
             schemas
                 .resolve_directives(
@@ -6404,7 +6420,7 @@ impl DestroyRow {
                 )
                 .prevent_destroy_source()
         } else {
-            self.protected_claim().and_then(StateRowClaim::protection)
+            None
         }
     }
 
@@ -6772,11 +6788,13 @@ impl<'state> DetectedDeferredForExpansionPrelude<'state> {
             .refreshable
             .destroy_rows()
             .map(|(id, refreshable)| {
+                let move_protection = configuration.move_protection(&id);
                 (
                     id,
                     DestroyRow {
                         refreshable,
                         claims: Vec::new(),
+                        move_protection,
                     },
                 )
             })
@@ -9343,43 +9361,35 @@ fn resolve_explicit_moved_blocks(
     warn_missing: &mut dyn FnMut(String),
 ) -> Result<AddressedMoves, AppError> {
     AddressedMoves::resolve(state_blocks, destination, |addresses| {
-        moved_source_row(addresses, state_file, warn_missing)
-    })
-}
-
-fn moved_source_row<'a>(
-    addresses: &MovedAddresses,
-    state_file: &'a Option<StateFile>,
-    warn_missing: &mut dyn FnMut(String),
-) -> Result<Option<&'a carina_core::state_document::StateRowId>, AppError> {
-    let from = addresses.from();
-    let to = addresses.to();
-    let resolved_from = state_file
-        .as_ref()
-        .and_then(|state| {
-            state
-                .find_resource_by_state_block_address(&from)
-                .map(|row| state.loaded_row_id(row.id().as_inner()))
-        })
-        .transpose()?
-        .flatten();
-    let Some(resolved_from) = resolved_from else {
-        let to_exists = state_file
+        let from = addresses.from();
+        let to = addresses.to();
+        let resolved_from = state_file
             .as_ref()
-            .is_some_and(|state| state.find_resource_by_state_block_address(&to).is_some());
-        if !to_exists {
-            warn_missing(format!(
-                "warning: moved block from {} '{}' to {} '{}' was not applied: {} not found in state",
-                from.display_type(),
-                from.name_str(),
-                to.display_type(),
-                to.name_str(),
-                from.name_str()
-            ));
-        }
-        return Ok(None);
-    };
-    Ok(Some(resolved_from))
+            .and_then(|state| {
+                state
+                    .find_resource_by_state_block_address(&from)
+                    .map(|row| state.loaded_row_id(row.id().as_inner()))
+            })
+            .transpose()?
+            .flatten();
+        let Some(resolved_from) = resolved_from else {
+            let to_exists = state_file
+                .as_ref()
+                .is_some_and(|state| state.find_resource_by_state_block_address(&to).is_some());
+            if !to_exists {
+                warn_missing(format!(
+                    "warning: moved block from {} '{}' to {} '{}' was not applied: {} not found in state",
+                    from.display_type(),
+                    from.name_str(),
+                    to.display_type(),
+                    to.name_str(),
+                    from.name_str()
+                ));
+            }
+            return Ok(None);
+        };
+        Ok(Some(resolved_from))
+    })
 }
 
 /// Resolve every explicit and late anonymous move against one materialized
@@ -9404,43 +9414,7 @@ pub(crate) fn resolve_moved_pairs<E>(
         },
         &mut suppress_warning,
     )?;
-    let moved_pairs = ResolvedMovePairs::from_addressed_moves(explicit);
-    let automatic = detect_configuration_moves(
-        ctx,
-        parsed,
-        resources,
-        data_sources,
-        state_file,
-        &moved_pairs,
-    )?;
-    with_detected_moves(&moved_pairs, &automatic)
-}
-
-/// Destroy resolves row moves without checking configuration's provider instances.
-pub(crate) fn resolve_state_row_moves<E>(
-    ctx: &WiringContext,
-    parsed: &ExpandedFile<E>,
-    resources: &[Resource],
-    data_sources: &[DataSource],
-    state_file: &Option<StateFile>,
-) -> Result<StateRowMoves, AppError> {
-    let mut suppress_warning = |_: String| {};
-    let explicit = StateRowMoves::resolve(&parsed.state_blocks, |addresses| {
-        moved_source_row(addresses, state_file, &mut suppress_warning)
-    })?;
-    explicit.detect_automatic(|projection| {
-        detect_configuration_moves(ctx, parsed, resources, data_sources, state_file, projection)
-    })
-}
-
-fn detect_configuration_moves<E>(
-    ctx: &WiringContext,
-    parsed: &ExpandedFile<E>,
-    resources: &[Resource],
-    data_sources: &[DataSource],
-    state_file: &Option<StateFile>,
-    initial_moved_pairs: &ResolvedMovePairs,
-) -> Result<Vec<ResolvedMove>, AppError> {
+    let mut moved_pairs = ResolvedMovePairs::from_addressed_moves(explicit);
     let state_block_claims = resolve_state_block_claims(
         &parsed.state_blocks,
         state_file,
@@ -9448,7 +9422,7 @@ fn detect_configuration_moves<E>(
         parsed.deferred_for_expressions(),
     );
     let comparison = MetadataComparisonResolver::new(resources.iter().map(|resource| &resource.id));
-    detect_late_anonymous_moves(LateAnonymousMoveDetectionInputs {
+    let automatic = detect_late_anonymous_moves(LateAnonymousMoveDetectionInputs {
         ctx,
         comparison: &comparison,
         resources,
@@ -9456,8 +9430,16 @@ fn detect_configuration_moves<E>(
         state_file: state_file.as_ref(),
         state_block_claims: &state_block_claims,
         providers: &parsed.providers,
-        initial_moved_pairs,
-    })
+        initial_moved_pairs: &moved_pairs,
+    })?;
+    for resolved_move in automatic {
+        moved_pairs = updated_move_pairs(
+            &moved_pairs,
+            &resolved_move,
+            MoveOverlapPolicy::ComposeForward,
+        )?;
+    }
+    Ok(moved_pairs)
 }
 
 /// Pre-process moved blocks by transferring the typed orphan/current state,

@@ -3437,18 +3437,6 @@ mod backend_locate_chain_tests {
     }
 }
 
-impl From<carina_core::effect::ResolvedMovePairConflict> for AppError {
-    fn from(error: carina_core::effect::ResolvedMovePairConflict) -> Self {
-        let (from, to, existing_from, existing_to) = error.into_parts();
-        Self::DetectedMoveConflict {
-            from: Box::new(from),
-            to: Box::new(to),
-            existing_from: Box::new(existing_from),
-            existing_to: Box::new(existing_to),
-        }
-    }
-}
-
 impl From<carina_core::parser::ProviderConfigResolutionError> for AppError {
     fn from(error: carina_core::parser::ProviderConfigResolutionError) -> Self {
         match error {

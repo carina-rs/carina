@@ -11,7 +11,7 @@ use indexmap::IndexMap;
 
 use crate::deps::sort_resources_by_dependencies;
 use crate::effect::deps::{DestroyWaitAlias, KeptDestroyTargets};
-use crate::effect::{Effect, EffectGeneration, StateRowMoves};
+use crate::effect::{Effect, EffectGeneration, ResolvedMovePairs};
 use crate::planning_state::{PlanningCurrentKind, PlanningStateRow, PlanningStateRows};
 use crate::provider::AppliedIdentifier;
 use crate::resolved_graph::{ExpandedGraphResolutionError, ResolvedExpandedGraph};
@@ -65,15 +65,12 @@ fn same_address(a: &ResolvedResourceId, b: &ResolvedResourceId) -> bool {
         && a.identity_str() == b.identity_str()
 }
 
-/// A declaration named by an effective move claims that move's source row,
-/// ignoring provider instances. Match the destination first, so it wins in a
-/// chain or swap, then the source. An address no move names keeps its own exact id.
-fn declared_to_row(id: &ResolvedResourceId, moves: &StateRowMoves) -> StateRowAddress {
+/// The one row whose recorded directives the declaration replaces.
+fn declared_to_row(id: &ResolvedResourceId, moves: &ResolvedMovePairs) -> StateRowAddress {
     StateRowAddress(
         moves
             .iter()
-            .find(|edge| same_address(edge.to(), id))
-            .or_else(|| moves.iter().find(|edge| same_address(edge.from(), id)))
+            .find(|edge| edge.to() == id)
             .map(|edge| edge.from())
             .unwrap_or(id)
             .clone(),
@@ -85,7 +82,7 @@ fn declared_to_row(id: &ResolvedResourceId, moves: &StateRowMoves) -> StateRowAd
 /// instances. Otherwise delete ordering comes only from dependencies recorded in state.
 fn row_described_by_configuration(
     id: &ResolvedResourceId,
-    moves: &StateRowMoves,
+    moves: &ResolvedMovePairs,
 ) -> Option<StateRowAddress> {
     (!moves
         .iter()
@@ -135,6 +132,10 @@ struct StateRowWait {
 /// Configuration claims and ordering resolved once for destroy.
 pub struct StateRowConfiguration {
     claims: IndexMap<StateRowAddress, Vec<StateRowClaim>>,
+    /// Moves only add protection. Keep this separate from claims, which decide
+    /// whether recorded protection is replaced: an added claim could silently
+    /// remove protection recorded in state.
+    move_protection: HashMap<StateRowAddress, PreventDestroySource>,
     ordering: HashMap<StateRowAddress, StateRowOrdering>,
     waits: Vec<StateRowWait>,
     kept_targets: BTreeSet<ResolvedResourceId>,
@@ -143,7 +144,7 @@ pub struct StateRowConfiguration {
 impl StateRowConfiguration {
     pub fn resolve<E, D>(
         graph: &ResolvedExpandedGraph<E, D>,
-        moves: &StateRowMoves,
+        moves: &ResolvedMovePairs,
         persisted_rows: &BTreeSet<StateRowAddress>,
         schemas: &SchemaRegistry,
     ) -> Result<Self, ExpandedGraphResolutionError> {
@@ -166,6 +167,7 @@ impl StateRowConfiguration {
             });
         }
         let mut claims: IndexMap<StateRowAddress, Vec<StateRowClaim>> = IndexMap::new();
+        let mut move_protection = HashMap::new();
         let mut ordering = HashMap::new();
         let mut described_by_configuration = Vec::new();
         for resource in &sorted_resources {
@@ -173,16 +175,27 @@ impl StateRowConfiguration {
                 continue;
             };
             let address = declared_to_row(&declared, moves);
+            let protection = schemas
+                .resolve_directives(
+                    declared.as_inner(),
+                    SchemaKind::Resource,
+                    &resource.directives,
+                )
+                .prevent_destroy_source();
+            if let Some(source) = protection {
+                for edge in moves
+                    .iter()
+                    .filter(|edge| edge.from() == &declared || edge.to() == &declared)
+                {
+                    move_protection
+                        .entry(StateRowAddress(edge.from().clone()))
+                        .or_insert(source);
+                }
+            }
             claims.entry(address).or_default().push(StateRowClaim {
                 directives: resource.directives.clone(),
                 binding: resource.binding.clone(),
-                protection: schemas
-                    .resolve_directives(
-                        declared.as_inner(),
-                        SchemaKind::Resource,
-                        &resource.directives,
-                    )
-                    .prevent_destroy_source(),
+                protection,
             });
             if row_described_by_configuration(&declared, moves).is_some() {
                 described_by_configuration.push((declared, resource));
@@ -251,6 +264,7 @@ impl StateRowConfiguration {
             .collect();
         Ok(Self {
             claims,
+            move_protection,
             ordering,
             waits,
             kept_targets,
@@ -266,6 +280,10 @@ impl StateRowConfiguration {
             .get(address)
             .map(Vec::as_slice)
             .unwrap_or_default()
+    }
+
+    pub fn move_protection(&self, address: &StateRowAddress) -> Option<PreventDestroySource> {
+        self.move_protection.get(address).copied()
     }
 
     pub(crate) fn delete_effect(
@@ -370,7 +388,7 @@ impl StateRowConfiguration {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::effect::{MoveEdge, ResolvedMovePairs};
+    use crate::effect::MoveEdge;
     use crate::plan::Plan;
     use crate::resource::{PersistedDirectives, Resource, absolute_binding_address_for_test};
 
@@ -383,12 +401,12 @@ mod tests {
         )
     }
 
-    fn moves(pairs: &[(&str, &str)]) -> StateRowMoves {
+    fn moves(pairs: &[(&str, &str)]) -> ResolvedMovePairs {
         let mut plan: Plan = Plan::new();
         for &(from, to) in pairs {
             plan.add(Effect::Move(MoveEdge::for_test(id(from), id(to), None)));
         }
-        ResolvedMovePairs::from_saved_plan(plan.move_effects()).into()
+        ResolvedMovePairs::from_saved_plan(plan.move_effects())
     }
 
     fn applied_row(name: &str, dependencies: StateDestroyDependencies) -> PlanningStateRow {
@@ -437,52 +455,104 @@ mod tests {
 
     #[test]
     fn moved_claim_retains_the_persisted_provider_instance() {
-        for (source_instance, destination_instance) in
-            [(None, Some("second")), (Some("second"), None)]
-        {
+        for instance in [None, Some("second")] {
             let source = ResolvedResourceId::with_provider_identity(
                 "mock",
                 "test.Resource",
                 "old",
-                source_instance.map(str::to_owned),
+                instance.map(str::to_owned),
             );
             let destination = ResolvedResourceId::with_provider_identity(
                 "mock",
                 "test.Resource",
                 "new",
-                destination_instance.map(str::to_owned),
+                instance.map(str::to_owned),
             );
-            let row = crate::state_document::StateRowId::for_test(source.clone());
-            let moves = StateRowMoves::resolve(
-                &[crate::parser::StateBlock::Moved {
-                    addresses: crate::parser::MovedAddresses::new(
-                        "mock",
-                        "test.Resource",
-                        "old",
-                        "new",
-                    ),
-                }],
-                |_| Ok::<_, crate::effect::ResolvedMoveMismatch>(Some(&row)),
-            )
-            .unwrap();
+            let mut plan: Plan = Plan::new();
+            plan.add(Effect::Move(MoveEdge::for_test(
+                source.clone(),
+                destination.clone(),
+                None,
+            )));
+            let moves = ResolvedMovePairs::from_saved_plan(plan.move_effects());
             assert_eq!(declared_to_row(&destination, &moves).as_resolved(), &source);
+            let other_instance = if instance.is_some() {
+                None
+            } else {
+                Some("second")
+            };
+            let other_destination = ResolvedResourceId::with_provider_identity(
+                "mock",
+                "test.Resource",
+                "new",
+                other_instance.map(str::to_owned),
+            );
+            assert_eq!(
+                declared_to_row(&other_destination, &moves).as_resolved(),
+                &other_destination,
+            );
             let declared_source = ResolvedResourceId::with_provider_identity(
                 "mock",
                 "test.Resource",
                 "old",
-                destination_instance.map(str::to_owned),
+                other_instance.map(str::to_owned),
             );
             assert_eq!(
                 declared_to_row(&declared_source, &moves).as_resolved(),
-                &source,
+                &declared_source,
             );
             let unmoved = ResolvedResourceId::with_provider_identity(
                 "mock",
                 "test.Resource",
                 "unmoved",
-                destination_instance.map(str::to_owned),
+                instance.map(str::to_owned),
             );
             assert_eq!(declared_to_row(&unmoved, &moves).as_resolved(), &unmoved);
+        }
+    }
+
+    #[test]
+    fn move_protection_only_adds_protection_to_every_matching_source_row() {
+        for (pairs, sources) in [
+            (&[("old", "o2"), ("o2", "new")][..], ["old", "o2"]),
+            (&[("old", "o2"), ("o2", "old")][..], ["old", "o2"]),
+            (&[("old", "o2"), ("other", "o2")][..], ["old", "other"]),
+        ] {
+            for protected in [false, true] {
+                let mut resource = Resource::from_id(id("o2").into_inner());
+                resource.directives = resource.directives.with_prevent_destroy(protected);
+                let graph = crate::resolved_graph::resolve_expanded_graph(
+                    crate::parser::ExpandedInferredFile {
+                        resources: vec![resource],
+                        ..Default::default()
+                    }
+                    .into(),
+                )
+                .unwrap();
+                let configuration = StateRowConfiguration::resolve(
+                    &graph,
+                    &moves(pairs),
+                    &sources
+                        .map(|name| StateRowAddress(id(name)))
+                        .into_iter()
+                        .collect(),
+                    &SchemaRegistry::new(),
+                )
+                .unwrap();
+                for name in ["old", "o2", "new", "other", "unmoved"] {
+                    assert_eq!(
+                        configuration.move_protection(&StateRowAddress(id(name))),
+                        (protected && sources.contains(&name))
+                            .then_some(PreventDestroySource::ExplicitDirective),
+                        "{pairs:?}, protected={protected}, {name}",
+                    );
+                }
+                assert_eq!(
+                    configuration.claimed_addresses().collect::<Vec<_>>(),
+                    [&StateRowAddress(id("old"))],
+                    "added protection must not add claims",
+                );
+            }
         }
     }
 

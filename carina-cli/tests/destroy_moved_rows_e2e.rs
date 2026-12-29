@@ -220,6 +220,48 @@ impl Fixture {
         serde_json::from_slice(&self.read("mock-state.json")).expect(&self.label)
     }
 
+    fn record_protection(&self, name: &str) {
+        let mut state: Value =
+            serde_json::from_slice(&self.read("carina.state.json")).expect(&self.label);
+        let row = state["resources"]
+            .as_array_mut()
+            .expect(&self.label)
+            .iter_mut()
+            .find(|row| row["identity"] == name)
+            .expect(&self.label);
+        row["directives"]["prevent_destroy"] = json!({"kind": "explicit", "value": true});
+        self.write(
+            "carina.state.json",
+            serde_json::to_vec_pretty(&state).expect(&self.label),
+        );
+    }
+
+    fn remove_mock_object(&self, name: &str) {
+        let state = self.state();
+        let identifier = state
+            .resources()
+            .iter()
+            .find(|row| row.identity().as_str() == name)
+            .expect(&self.label)
+            .identifier()
+            .expect(&self.label)
+            .as_str();
+        let mut mock = self.mock_state();
+        assert!(
+            mock["states"]
+                .as_object_mut()
+                .expect(&self.label)
+                .remove(identifier)
+                .is_some(),
+            "{}: missing mock object {identifier}",
+            self.label,
+        );
+        self.write(
+            "mock-state.json",
+            serde_json::to_vec_pretty(&mock).expect(&self.label),
+        );
+    }
+
     fn deletes(&self) -> Vec<String> {
         String::from_utf8(self.read("operations.log"))
             .expect(&self.label)
@@ -640,23 +682,46 @@ fn retry_after_partial_chain_or_swap_uses_remaining_state_dependencies() {
 }
 
 #[test]
-fn destroy_uses_the_state_provider_instance_while_plan_and_refresh_still_reject_moves() {
-    for (source_second, destination_second) in [(false, true), (true, false)] {
+fn destroy_rejects_moves_between_provider_instances_until_moved_blocks_are_removed() {
+    for (case, rows, config, moves, source_second) in [
+        (
+            "default to second provider instance",
+            OLD,
+            &[("new", "a", None)][..],
+            SINGLE_MOVE,
+            false,
+        ),
+        (
+            "second to default provider instance",
+            OLD,
+            &[("new", "a", None)][..],
+            SINGLE_MOVE,
+            true,
+        ),
+        (
+            "chain destination on second provider instance",
+            &[("o2", "b", None), ("old", "a", Some("o2"))][..],
+            &[("new", "b", None), ("o2", "a", Some("new"))][..],
+            CHAIN_MOVES,
+            false,
+        ),
+    ] {
         for refresh in [true, false] {
             let fixture = Fixture::new_with_instances(
-                &format!("provider instance move, source_second={source_second}"),
+                case,
                 refresh,
-                OLD,
+                rows,
                 if source_second { &["old"] } else { &[] },
             );
             fixture.configure_with_instances(
-                &[("new", "a", None)],
-                SINGLE_MOVE,
+                config,
+                moves,
                 &[],
-                if destination_second { &["new"] } else { &[] },
+                if source_second { &[] } else { &["new"] },
             );
-            if !source_second {
-                let before = fixture.read("carina.state.json");
+            let before = fixture.read("carina.state.json");
+            let mock_before = fixture.mock_state();
+            if !source_second && moves.len() == 1 {
                 for args in [&["plan", "."][..], &["state", "refresh", "."][..]] {
                     let (code, text) = fixture.run(args);
                     let context = format!("{}: {args:?}\n{text}", fixture.label);
@@ -671,40 +736,34 @@ fn destroy_uses_the_state_provider_instance_while_plan_and_refresh_still_reject_
             }
             let (code, text) = fixture.destroy(false);
             let context = format!("{}:\n{text}", fixture.label);
+            assert_eq!(code, Some(1), "{context}");
+            assert!(
+                text.contains("cannot move a resource between provider instances"),
+                "{context}"
+            );
+            assert!(fixture.deletes().is_empty(), "{context}");
+            assert_eq!(fixture.read("carina.state.json"), before, "{context}");
+            assert_eq!(
+                fixture.mock_state()["states"],
+                mock_before["states"],
+                "{context}"
+            );
+            fixture.write("moved.crn", "");
+            let (code, retry) = fixture.destroy(false);
+            let context = format!("{}: without moved blocks\n{retry}", fixture.label);
             assert_eq!(code, Some(0), "{context}");
-            assert_eq!(fixture.deletes(), ["delete test.resource.old"], "{context}");
+            let expected_deletes = if rows.len() == 1 {
+                vec!["delete test.resource.old"]
+            } else {
+                vec!["delete test.resource.old", "delete test.resource.o2"]
+            };
+            assert_eq!(fixture.deletes(), expected_deletes, "{context}");
             fixture.assert_empty();
         }
     }
 }
 
-#[test]
-fn chain_destination_on_another_provider_instance_deletes_each_state_row_once() {
-    for refresh in [true, false] {
-        let fixture = Fixture::new(
-            "chain destination on second provider instance",
-            refresh,
-            &[("o2", "b", None), ("old", "a", Some("o2"))],
-        );
-        fixture.configure_with_instances(
-            &[("new", "b", None), ("o2", "a", Some("new"))],
-            CHAIN_MOVES,
-            &[],
-            &["new"],
-        );
-        let (code, text) = fixture.destroy(false);
-        let context = format!("{}:\n{text}", fixture.label);
-        assert_eq!(code, Some(0), "{context}");
-        assert_eq!(
-            fixture.deletes(),
-            ["delete test.resource.old", "delete test.resource.o2"],
-            "{context}",
-        );
-        fixture.assert_empty();
-    }
-}
-
-fn assert_source_row_protected(fixture: &Fixture) {
+fn assert_source_row_protected(fixture: &Fixture, protected_rows: &[&str]) {
     let before = fixture.read("carina.state.json");
     let mock_before = fixture.mock_state();
     let (code, text) = fixture.destroy(false);
@@ -714,7 +773,7 @@ fn assert_source_row_protected(fixture: &Fixture) {
         .lines()
         .filter_map(|line| line.trim().strip_prefix("✗ mock.test.resource."))
         .collect();
-    assert_eq!(listed, ["old"], "{context}");
+    assert_eq!(listed, protected_rows, "{context}");
     assert!(fixture.deletes().is_empty(), "{context}");
     assert_eq!(fixture.read("carina.state.json"), before, "{context}");
     assert_eq!(
@@ -725,44 +784,93 @@ fn assert_source_row_protected(fixture: &Fixture) {
 }
 
 #[test]
-fn destination_on_another_provider_instance_protects_the_source_row() {
+fn recorded_source_protection_survives_an_unprotected_declaration_on_another_instance() {
     for refresh in [true, false] {
-        let fixture = Fixture::new(
-            "protected destination on second provider instance",
+        let fixture = Fixture::new_with_instances(
+            "recorded source protection on second provider instance",
             refresh,
             OLD,
+            &["old"],
         );
-        fixture.configure_with_instances(&[("new", "a", None)], SINGLE_MOVE, &["new"], &["new"]);
-        assert_source_row_protected(&fixture);
+        fixture.record_protection("old");
+        fixture.configure(OLD, SINGLE_MOVE, &[]);
+        assert_source_row_protected(&fixture, &["old"]);
     }
 }
 
 #[test]
-fn source_on_another_provider_instance_protects_the_source_row() {
-    for destination_second in [false, true] {
+fn protected_swap_source_survives_when_the_other_object_is_missing() {
+    for refresh in [true, false] {
+        let fixture = Fixture::new(
+            "protected swap source with missing destination object",
+            refresh,
+            &[("old", "a", None), ("new", "b", None)],
+        );
+        fixture.configure(
+            &[("new", "a", None), ("old", "b", None)],
+            &[("old", "new"), ("new", "old")],
+            &["old"],
+        );
+        fixture.remove_mock_object("new");
+        assert_source_row_protected(&fixture, if refresh { &["old"] } else { &["old", "new"] });
+    }
+}
+
+#[test]
+fn protected_chain_source_survives_when_the_other_object_is_missing_or_removed() {
+    for removed in [false, true] {
         for refresh in [true, false] {
-            let fixture = Fixture::new_with_instances(
-                &format!("protected declared source, destination_second={destination_second}"),
+            let fixture = Fixture::new(
+                &format!("protected chain source with missing old object, removed={removed}"),
                 refresh,
-                OLD,
-                &["old"],
+                TWO_ROWS,
             );
-            fixture.configure_with_instances(
-                DECLARED_SOURCE,
-                SINGLE_MOVE,
-                &["old"],
-                if destination_second { &["new"] } else { &[] },
-            );
-            if destination_second {
-                let mut args = vec!["plan", "."];
-                if !refresh {
-                    args.push("--refresh=false");
-                }
-                let (code, text) = fixture.run(&args);
-                assert_eq!(code, Some(0), "{}: {args:?}\n{text}", fixture.label);
+            fixture.configure(CHAIN_CONFIG, CHAIN_MOVES, &["o2"]);
+            fixture.remove_mock_object("old");
+            if !removed {
+                assert_source_row_protected(
+                    &fixture,
+                    if refresh { &["o2"] } else { &["o2", "old"] },
+                );
+                continue;
             }
-            assert_source_row_protected(&fixture);
+            fixture.write(
+                "removed.crn",
+                "removed { from = mock.test.resource 'old' }\n",
+            );
+            let (code, text) = fixture.destroy(false);
+            let context = format!("{}:\n{text}", fixture.label);
+            assert_eq!(code, Some(1), "{context}");
+            let listed: Vec<_> = text
+                .lines()
+                .filter_map(|line| line.trim().strip_prefix("✗ mock.test.resource."))
+                .collect();
+            assert_eq!(listed, ["o2"], "{context}");
+            assert!(fixture.deletes().is_empty(), "{context}");
+            let state = fixture.state();
+            let row = state
+                .resources()
+                .iter()
+                .find(|row| row.identity().as_str() == "o2")
+                .expect(&context);
+            assert!(
+                fixture.mock_state()["states"]
+                    .as_object()
+                    .expect(&context)
+                    .contains_key(row.identifier().expect(&context).as_str()),
+                "{context}: protected o2 object must remain",
+            );
         }
+    }
+}
+
+#[test]
+fn recorded_chain_source_protection_survives_an_unprotected_intermediate_declaration() {
+    for refresh in [true, false] {
+        let fixture = Fixture::new("recorded chain source protection", refresh, TWO_ROWS);
+        fixture.record_protection("o2");
+        fixture.configure(&[("o2", "a", None)], CHAIN_MOVES, &[]);
+        assert_source_row_protected(&fixture, &["o2"]);
     }
 }
 
@@ -864,15 +972,15 @@ fn second_destroy_deletes_the_remaining_chain_row_once() {
 }
 
 #[test]
-fn chain_protection_uses_each_immediate_source_row() {
-    for (target, row) in [("new", "o2"), ("o2", "old")] {
+fn chain_protection_covers_every_source_row_named_by_the_declaration() {
+    for (target, rows) in [("new", &["o2"][..]), ("o2", &["o2", "old"][..])] {
         assert_protected(
             &format!("chain protection on {target}"),
             TWO_ROWS,
             CHAIN_CONFIG,
             CHAIN_MOVES,
             &[target],
-            &[row],
+            rows,
         );
     }
 }

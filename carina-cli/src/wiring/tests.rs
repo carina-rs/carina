@@ -16558,7 +16558,7 @@ fn destroy_refreshes_claimed_rows_in_dependency_order_before_unclaimed_rows() {
     let graph = carina_core::resolved_graph::resolve_expanded_graph(file.into()).unwrap();
     let configuration = StateRowConfiguration::resolve(
         &graph,
-        &resolved_move_pairs_for_test([(id("x"), id("d"))]).into(),
+        &resolved_move_pairs_for_test([(id("x"), id("d"))]),
         &detected.destroy_row_addresses(),
         &schemas,
     )
@@ -16643,7 +16643,7 @@ fn destroy_row_protection_combines_claims_and_overrides_persisted_directives() {
         let graph = carina_core::resolved_graph::resolve_expanded_graph(file.into()).unwrap();
         let configuration = StateRowConfiguration::resolve(
             &graph,
-            &pairs.into(),
+            &pairs,
             &detected.destroy_row_addresses(),
             &schemas,
         )
@@ -16666,6 +16666,62 @@ fn destroy_row_protection_combines_claims_and_overrides_persisted_directives() {
             "retirement protection must agree for {claims:?}",
         );
     }
+}
+
+#[test]
+fn destroy_row_move_protection_adds_to_unprotected_claims_and_preserves_unclaimed_protection() {
+    use carina_core::resource::PreventDestroySource::ExplicitDirective;
+
+    let schemas = SchemaRegistry::new();
+    let id = |name| ResolvedResourceId::with_provider_identity("mock", "test.resource", name, None);
+    let mut state = StateFile::new();
+    for name in ["old", "o2", "recorded"] {
+        let mut stored =
+            ResourceState::try_applied("test.resource", name, "mock", format!("{name}-id"))
+                .unwrap();
+        let mut directives = stored.directives().clone();
+        directives.set_prevent_destroy(name == "recorded");
+        stored.update_directives(directives);
+        state.upsert_resource(stored).unwrap();
+    }
+    let state = Some(state);
+    let mut file = ExpandedInferredFile::default();
+    file.resources = ["o2", "new"]
+        .map(|name| {
+            let mut resource = Resource::from_id(id(name).into_inner());
+            resource.directives = resource.directives.with_prevent_destroy(name == "o2");
+            resource
+        })
+        .into_iter()
+        .collect();
+    let detected = DetectedDeferredForExpansionPrelude {
+        prelude: DeferredForExpansionPrelude::new_for_test(&file, &state, &schemas).unwrap(),
+        automatic_moves: DetectedAutomaticMoves::from_moves(Vec::new()),
+    };
+    let graph = carina_core::resolved_graph::resolve_expanded_graph(file.into()).unwrap();
+    let configuration = StateRowConfiguration::resolve(
+        &graph,
+        &resolved_move_pairs_for_test([(id("old"), id("o2")), (id("o2"), id("new"))]),
+        &detected.destroy_row_addresses(),
+        &schemas,
+    )
+    .unwrap();
+    let (rows, _) = detected.into_destroy_rows(&configuration);
+    let (_, row) = rows
+        .iter()
+        .find(|(address, _)| address.as_resolved() == &id("o2"))
+        .unwrap();
+    assert_eq!(row.claims.len(), 1);
+    assert!(row.claims[0].protection().is_none());
+    assert_eq!(row.move_protection, Some(ExplicitDirective));
+    assert_eq!(row.protection(&schemas), Some(ExplicitDirective));
+    let (_, row) = rows
+        .iter()
+        .find(|(address, _)| address.as_resolved() == &id("recorded"))
+        .unwrap();
+    assert!(row.claims.is_empty());
+    assert!(row.move_protection.is_none());
+    assert_eq!(row.protection(&schemas), Some(ExplicitDirective));
 }
 
 #[test]

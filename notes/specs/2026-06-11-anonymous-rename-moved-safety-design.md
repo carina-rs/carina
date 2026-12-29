@@ -425,19 +425,19 @@ replaces the description of `destroy` above. Its targets are the state rows,
 each under the address it is stored at, with the default refresh and with
 `--refresh=false` alike. A declaration never adds a target.
 
-For protection, a declaration is matched to at most one row, in a single step:
-the `from` row of the `moved` block that names the declaration as `to`,
-otherwise the `from` row of the one that names it as `from`, otherwise the row
-at its own address. The first two ignore the provider instance the declaration
-names, because the row keeps the instance recorded in state. If two blocks name
-one declaration as `to`, only the first row is matched, and a declaration
-inside a `for` whose list is not known yet is not matched at all. Several
-declarations may match one row, and the row is protected if any of them has
-`prevent_destroy`; the protection recorded in state counts only for a row that
-no declaration matches. The match does not look at whether an object still
-exists: if state has rows for both `from` and `to` and the object of `from` is
-already gone, the `prevent_destroy` of the `to` declaration does not protect
-the `to` row.
+A declaration that a `moved` block names protects the `from` row of every such
+block, whether the block names it as `from` or as `to`; any other declaration
+protects the row at its own address. The row is protected if any of these
+declarations has `prevent_destroy`. The protection recorded in state is
+replaced only by the declaration that stands for the row after the move: the
+one that a `moved` block with this `from` names as `to`, or the one at the
+row's own address if no block names that one as `to`. Every other declaration
+can add protection but not remove it.
+
+A declaration is compared with a row including the provider instance, so a
+declaration that names another instance than the row does not protect it, with
+or without a `moved` block. A declaration inside a `for` whose list is not
+known yet does not protect a row either.
 
 For everything else one rule applies: where an address is the `from` or the `to`
 of a move that has a source row in state, the configuration is not used to
@@ -451,12 +451,12 @@ when it, or a row it depends on, is part of a move. An apply that finds no
 changes does not write state, so a reference added without changing the value is
 not recorded until `carina state refresh` or a later change to that resource.
 
-`destroy` does not stop on `moved` blocks that `plan` rejects, such as a chain,
-a `from` that is still declared, or two blocks with one `from` (decided by the
-user). This includes a destination declared with another provider instance: the
-row is deleted with the instance recorded in state. `moved` blocks that fail
+`destroy` does not stop on a chain, on a `from` that is still declared, or on
+two blocks with one `from`, although `plan` rejects them (decided by the user).
+It stops, and deletes nothing, on a destination declared with another provider
+instance than the row (decided by the user), and on `moved` blocks that fail
 while the configuration is loaded, such as a change of resource type or a block
-inside a module, still stop `destroy`.
+inside a module. Removing or correcting the `moved` block lets `destroy` run.
 
 **The third heuristic pass is covered too.**
 `apply_anonymous_to_named_renames` (driven by

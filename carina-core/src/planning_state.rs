@@ -528,8 +528,7 @@ mod tests {
                 &graph,
                 &crate::effect::ResolvedMovePairs::from_addressed_moves(
                     crate::effect::AddressedMoves::preserve_addresses(&[]),
-                )
-                .into(),
+                ),
                 &rows.iter().map(StateRowAddress::from_row).collect(),
                 &SchemaRegistry::new(),
             )
@@ -564,8 +563,7 @@ mod tests {
                 &graph,
                 &crate::effect::ResolvedMovePairs::from_addressed_moves(
                     crate::effect::AddressedMoves::preserve_addresses(&[]),
-                )
-                .into(),
+                ),
                 &rows.iter().map(StateRowAddress::from_row).collect(),
                 &SchemaRegistry::new(),
             )
@@ -603,8 +601,7 @@ mod tests {
                 &graph,
                 &crate::effect::ResolvedMovePairs::from_addressed_moves(
                     crate::effect::AddressedMoves::preserve_addresses(&[]),
-                )
-                .into(),
+                ),
                 &rows.iter().map(StateRowAddress::from_row).collect(),
                 &SchemaRegistry::new(),
             )
@@ -664,8 +661,7 @@ mod tests {
                 &graph,
                 &crate::effect::ResolvedMovePairs::from_addressed_moves(
                     crate::effect::AddressedMoves::preserve_addresses(&[]),
-                )
-                .into(),
+                ),
                 &BTreeSet::new(),
                 &SchemaRegistry::new(),
             )
