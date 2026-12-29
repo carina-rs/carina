@@ -63,6 +63,13 @@ pub fn is_keyword(word: &str) -> bool {
     KEYWORDS.iter().any(|(name, _)| *name == word)
 }
 
+/// Build a `let` declaration hint unless the name is a reserved keyword or boolean.
+pub fn let_declaration(name: &str, value: &str) -> Option<String> {
+    ReservedName::parse(name)
+        .is_none()
+        .then(|| format!("let {name} = {value}"))
+}
+
 /// A reserved spelling selected from the static keyword and boolean inventory.
 /// Diagnostics cannot retain arbitrary source text as a rejected name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -103,17 +110,38 @@ mod tests {
     fn pest_grammar_contains_every_keyword() {
         let pest_grammar = concat!(
             include_str!("parser/carina.pest"),
+            include_str!("parser/names.pest"),
             include_str!("parser/lexical.pest")
         );
         for (name, _) in KEYWORDS {
             let literal = format!("\"{}\"", name);
             assert!(
                 pest_grammar.contains(&literal),
-                "KEYWORDS entry `{}` is not referenced as a string literal in carina.pest. \
+                "KEYWORDS entry `{}` is not referenced as a string literal in the parser grammars. \
                  Either the pest grammar lost a keyword or KEYWORDS has a stale entry.",
                 name
             );
         }
+    }
+
+    #[test]
+    fn let_declaration_omits_reserved_names() {
+        for name in KEYWORDS
+            .iter()
+            .map(|(name, _)| *name)
+            .chain(["true", "false"])
+        {
+            assert_eq!(let_declaration(name, "..."), None, "{name}");
+            let ordinary = format!("{name}_value");
+            assert_eq!(
+                let_declaration(&ordinary, "..."),
+                Some(format!("let {ordinary} = ..."))
+            );
+        }
+        assert_eq!(
+            let_declaration("example", "provider <kind> { ... }"),
+            Some("let example = provider <kind> { ... }".to_string())
+        );
     }
 
     #[test]

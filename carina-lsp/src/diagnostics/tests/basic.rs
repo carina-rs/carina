@@ -38,6 +38,49 @@ fn provider_instance_routing_is_reported_once_for_multifile_directory() {
 }
 
 #[test]
+fn undefined_attribute_hints_only_suggest_declarable_names() {
+    for (name, expected) in [
+        (
+            "validation",
+            "Undefined resource 'validation' in attributes 'output'.",
+        ),
+        (
+            "missing",
+            "Undefined resource 'missing' in attributes 'output'. Define it with 'let missing = ...'",
+        ),
+    ] {
+        let source = format!("attributes {{ output = {name} }}\n");
+        let diagnostics = test_engine().analyze(&create_document(&source), None);
+        let findings: Vec<_> = diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.message.starts_with("Undefined resource '"))
+            .collect();
+        assert_eq!(findings.len(), 1, "{diagnostics:#?}");
+        assert_eq!(findings[0].message, expected);
+    }
+}
+
+#[test]
+fn undefined_reference_hints_only_suggest_declarable_names() {
+    for (name, expected) in [
+        ("validation", "Undefined resource: 'validation'."),
+        (
+            "missing",
+            "Undefined resource: 'missing'. Define it with 'let missing = <provider>.<service>.<Type> { ... }'",
+        ),
+    ] {
+        let source = format!("provider mock {{ region = {name}.name }}\n");
+        let diagnostics = test_engine().analyze(&create_document(&source), None);
+        let findings: Vec<_> = diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.message.starts_with("Undefined resource: '"))
+            .collect();
+        assert_eq!(findings.len(), 1, "{diagnostics:#?}");
+        assert_eq!(findings[0].message, expected);
+    }
+}
+
+#[test]
 fn provider_config_enum_accepts_identity_or_configured_provider_namespace_only() {
     for (provider_name, raw) in [
         ("awscc", "awscc.Region.ap_northeast_1"),

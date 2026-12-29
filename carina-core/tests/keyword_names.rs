@@ -189,6 +189,29 @@ fn parse(source: &str) -> Result<ParsedFile, ParseError> {
     )
 }
 
+#[test]
+fn unknown_provider_hints_only_suggest_declarable_names() {
+    for (name, expected) in [
+        (
+            "validation",
+            "directives.provider: `validation` is not a known provider instance.",
+        ),
+        (
+            "regional",
+            "directives.provider: `regional` is not a known provider instance. Declare it with `let regional = provider <kind> { ... }`.",
+        ),
+    ] {
+        let source = format!(
+            "provider mock {{}}\nmock.test.resource {{ name = 'r' directives {{ provider = {name} }} }}\n"
+        );
+        let parsed = parse(&source).unwrap();
+        let tree = carina_core::parser::AnalysisTree::try_from_file(&parsed).unwrap();
+        let findings = carina_core::parser::check_provider_instance_routing(&tree);
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert_eq!(findings[0].detail().to_string(), expected);
+    }
+}
+
 fn loop_binding_suggestion(source: &str, schemas: &SchemaRegistry) -> String {
     let root = tempfile::tempdir().unwrap();
     std::fs::write(root.path().join("main.crn"), source).unwrap();
@@ -230,14 +253,28 @@ fn loop_binding_suggestion(source: &str, schemas: &SchemaRegistry) -> String {
 
 fn check_loop_binding_suggestion(source: &str, schemas: &SchemaRegistry, expected: &str) {
     let rendered = loop_binding_suggestion(source, schemas);
-    let (_, rewrite) = rendered
+    let (_, suggestion) = rendered
         .split_once("state addresses:\n\n")
         .expect("loop error includes a suggested rewrite");
-    let rewrite = rewrite.split("\n\nmoved {").next().unwrap();
+    let (rewrite, moved) = suggestion
+        .split_once("\n\nmoved {")
+        .expect("loop rewrite includes state migrations");
     assert!(
         rewrite.starts_with(&format!("let {expected} = for (_, x)")),
         "{rendered}",
     );
+    let destinations: Vec<_> = moved
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("to = "))
+        .collect();
+    assert!(!destinations.is_empty(), "{rendered}");
+    for destination in destinations {
+        let (_, address) = destination.split_once(' ').expect("typed moved target");
+        assert!(
+            address.starts_with(&format!("'{expected}[")),
+            "moved targets must use the suggested binding: {rendered}",
+        );
+    }
     let loop_start = source.find("for x in").unwrap();
     let rewritten = format!("{}{rewrite}\n", &source[..loop_start]);
     parse(&rewritten)

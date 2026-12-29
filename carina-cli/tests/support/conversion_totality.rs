@@ -999,6 +999,14 @@ pub const NON_CONTEXT_RULES: &[(&str, &str)] = &[
         "lexical/type/address token or structural envelope; its expression children are classified separately",
     ),
     (
+        "declared_name",
+        "name token wrapping identifier; it has no independently admissible value child",
+    ),
+    (
+        "identifier_continue",
+        "lexical helper for identifier characters; it has no independently admissible value child",
+    ),
+    (
         "numeric_tail",
         "lexical/type/address token or structural envelope; its expression children are classified separately",
     ),

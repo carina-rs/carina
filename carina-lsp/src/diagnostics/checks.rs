@@ -13,6 +13,7 @@ use carina_core::binding_index::{
     BindingIndex, RefTargetKind, RefTypeError, ResolvedBindings as GenericResolvedBindings,
 };
 use carina_core::config_loader::{DirectoryParseResult, DuplicateDeclaration};
+use carina_core::keywords::let_declaration;
 use carina_core::parser::{
     AttributeParameter, ParsedExportParam, ParsedFile, ParserPlaceholderBoundary,
 };
@@ -1571,15 +1572,19 @@ impl DiagnosticRun<'_> {
                     _ => None,
                 };
                 if let Some(undefined) = undefined_binding {
+                    let mut message = format!(
+                        "Undefined resource '{}' in attributes '{}'.",
+                        undefined, attr_param.name
+                    );
+                    if let Some(declaration) = let_declaration(&undefined, "...") {
+                        message.push_str(&format!(" Define it with '{declaration}'"));
+                    }
                     let finding = carina_core::parser::Located::new(
                         record_for(attr_param)
                             .value_location()
                             .expect("module attribute value provenance")
                             .clone(),
-                        format!(
-                            "Undefined resource '{}' in attributes '{}'. Define it with 'let {} = ...'",
-                            undefined, attr_param.name, undefined
-                        ),
+                        message,
                     );
                     diagnostics.extend(render_merged(
                         doc,
@@ -2048,11 +2053,14 @@ impl DiagnosticRun<'_> {
                     .undefined_loop_child_reference(reference)
                     .unwrap_or_else(|| {
                         reference.render(|path| {
-                            format!(
-                                "Undefined resource: '{}'. Define it with 'let {} = <provider>.<service>.<Type> {{ ... }}'",
+                            let mut message = format!("Undefined resource: '{}'.", path.binding());
+                            if let Some(declaration) = let_declaration(
                                 path.binding(),
-                                path.binding()
-                            )
+                                "<provider>.<service>.<Type> { ... }",
+                            ) {
+                                message.push_str(&format!(" Define it with '{declaration}'"));
+                            }
+                            message
                         })
                     });
                 let finding =

@@ -1234,7 +1234,11 @@ mod tests {
 
     #[test]
     fn every_assignment_rule_has_an_explicit_duplicate_member_policy() {
-        let grammar = include_str!("parser/carina.pest");
+        let grammar = concat!(
+            include_str!("parser/carina.pest"),
+            include_str!("parser/names.pest"),
+            include_str!("parser/lexical.pest")
+        );
         let assignment_rule_names: HashSet<_> = grammar_rule_bodies(grammar)
             .into_iter()
             .filter_map(|(name, body)| contains_equals_token(&body).then_some(name))

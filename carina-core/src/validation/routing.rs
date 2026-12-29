@@ -6,7 +6,10 @@ use crate::resource::{BindingAddress, ParserPlaceholder};
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ProviderRoutingDiagnostic {
     #[error(
-        "directives.provider: `{binding}` is not a known provider instance. Declare it with `let {binding} = provider <kind> {{ ... }}`."
+        "directives.provider: `{binding}` is not a known provider instance.{}",
+        crate::keywords::let_declaration(binding, "provider <kind> { ... }")
+            .map(|declaration| format!(" Declare it with `{declaration}`."))
+            .unwrap_or_default()
     )]
     UnknownInstance { binding: String },
     #[error(
