@@ -704,6 +704,26 @@ fn chain_destination_on_another_provider_instance_deletes_each_state_row_once() 
     }
 }
 
+fn assert_source_row_protected(fixture: &Fixture) {
+    let before = fixture.read("carina.state.json");
+    let mock_before = fixture.mock_state();
+    let (code, text) = fixture.destroy(false);
+    let context = format!("{}:\n{text}", fixture.label);
+    assert_eq!(code, Some(1), "{context}");
+    let listed: Vec<_> = text
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("✗ mock.test.resource."))
+        .collect();
+    assert_eq!(listed, ["old"], "{context}");
+    assert!(fixture.deletes().is_empty(), "{context}");
+    assert_eq!(fixture.read("carina.state.json"), before, "{context}");
+    assert_eq!(
+        fixture.mock_state()["states"],
+        mock_before["states"],
+        "{context}"
+    );
+}
+
 #[test]
 fn destination_on_another_provider_instance_protects_the_source_row() {
     for refresh in [true, false] {
@@ -713,23 +733,36 @@ fn destination_on_another_provider_instance_protects_the_source_row() {
             OLD,
         );
         fixture.configure_with_instances(&[("new", "a", None)], SINGLE_MOVE, &["new"], &["new"]);
-        let before = fixture.read("carina.state.json");
-        let mock_before = fixture.mock_state();
-        let (code, text) = fixture.destroy(false);
-        let context = format!("{}:\n{text}", fixture.label);
-        assert_eq!(code, Some(1), "{context}");
-        let listed: Vec<_> = text
-            .lines()
-            .filter_map(|line| line.trim().strip_prefix("✗ mock.test.resource."))
-            .collect();
-        assert_eq!(listed, ["old"], "{context}");
-        assert!(fixture.deletes().is_empty(), "{context}");
-        assert_eq!(fixture.read("carina.state.json"), before, "{context}");
-        assert_eq!(
-            fixture.mock_state()["states"],
-            mock_before["states"],
-            "{context}"
-        );
+        assert_source_row_protected(&fixture);
+    }
+}
+
+#[test]
+fn source_on_another_provider_instance_protects_the_source_row() {
+    for destination_second in [false, true] {
+        for refresh in [true, false] {
+            let fixture = Fixture::new_with_instances(
+                &format!("protected declared source, destination_second={destination_second}"),
+                refresh,
+                OLD,
+                &["old"],
+            );
+            fixture.configure_with_instances(
+                DECLARED_SOURCE,
+                SINGLE_MOVE,
+                &["old"],
+                if destination_second { &["new"] } else { &[] },
+            );
+            if destination_second {
+                let mut args = vec!["plan", "."];
+                if !refresh {
+                    args.push("--refresh=false");
+                }
+                let (code, text) = fixture.run(&args);
+                assert_eq!(code, Some(0), "{}: {args:?}\n{text}", fixture.label);
+            }
+            assert_source_row_protected(&fixture);
+        }
     }
 }
 

@@ -4,7 +4,7 @@ title: destroy
 
 Destroy all resources defined in the configuration. Carina computes a destroy plan and, after confirmation, deletes every managed resource recorded in state for the given directory.
 
-The state decides what is deleted. Each recorded resource is listed under its address in state and deleted once, whatever `moved` blocks the configuration contains. Destroy does not stop on a chain of `moved` blocks (`a` to `b` and `b` to `c`) or on a `moved` block whose destination uses another provider instance, although `carina plan` rejects them; the recorded provider instance deletes the resource. A `moved` block that makes the configuration itself invalid, such as one that changes the resource type, still stops destroy. While the source of a `moved` block is in state, `prevent_destroy` on its source or destination declaration protects that source.
+The state decides what is deleted. Each recorded resource is listed under its address in state and deleted once, whatever `moved` blocks the configuration contains. Destroy does not stop on a chain of `moved` blocks (`a` to `b` and `b` to `c`) or on a `moved` block whose destination uses another provider instance, although `carina plan` rejects them; the recorded provider instance deletes the resource. A `moved` block that makes the configuration itself invalid, such as one that changes the resource type, still stops destroy. While the source of a `moved` block is in state, `prevent_destroy` on its source or destination declaration protects that source, with two exceptions: when several `moved` blocks share one destination, that destination protects only the first source, and a destination inside a `for` whose list is not known yet protects nothing.
 
 ## Usage
 

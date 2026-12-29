@@ -427,12 +427,17 @@ each under the address it is stored at, with the default refresh and with
 
 For protection, a declaration is matched to at most one row, in a single step:
 the `from` row of the `moved` block that names the declaration as `to`,
-otherwise the row at its own address. Several declarations may match one row,
-and the row is protected if any of them has `prevent_destroy`; the protection
-recorded in state counts only for a row that no declaration matches. The match
-does not look at whether an object still exists: if state has rows for both
-`from` and `to` and the object of `from` is already gone, the `prevent_destroy`
-of the `to` declaration does not protect the `to` row.
+otherwise the `from` row of the one that names it as `from`, otherwise the row
+at its own address. The first two ignore the provider instance the declaration
+names, because the row keeps the instance recorded in state. If two blocks name
+one declaration as `to`, only the first row is matched, and a declaration
+inside a `for` whose list is not known yet is not matched at all. Several
+declarations may match one row, and the row is protected if any of them has
+`prevent_destroy`; the protection recorded in state counts only for a row that
+no declaration matches. The match does not look at whether an object still
+exists: if state has rows for both `from` and `to` and the object of `from` is
+already gone, the `prevent_destroy` of the `to` declaration does not protect
+the `to` row.
 
 For everything else one rule applies: where an address is the `from` or the `to`
 of a move that has a source row in state, the configuration is not used to
@@ -440,10 +445,11 @@ describe the row at that address. Its delete order comes only from the
 dependencies recorded in state, and its other directives, such as
 `force_delete`, come from state. The name in the configuration and the row in
 state can mean different objects there, so an edge taken from the configuration
-can contradict the recorded one and form a cycle. A dependency that existed at
-the last apply is recorded in state. A row without recorded dependencies can
-therefore be deleted in the wrong order when it, or a row it depends on, is part
-of a move.
+can contradict the recorded one and form a cycle. The cost is a row whose
+dependencies are not recorded in state: it can be deleted in the wrong order
+when it, or a row it depends on, is part of a move. An apply that finds no
+changes does not write state, so a reference added without changing the value is
+not recorded until `carina state refresh` or a later change to that resource.
 
 `destroy` does not stop on `moved` blocks that `plan` rejects, such as a chain,
 a `from` that is still declared, or two blocks with one `from` (decided by the

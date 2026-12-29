@@ -65,11 +65,15 @@ fn same_address(a: &ResolvedResourceId, b: &ResolvedResourceId) -> bool {
         && a.identity_str() == b.identity_str()
 }
 
+/// A declaration named by an effective move claims that move's source row,
+/// ignoring provider instances. Match the destination first, so it wins in a
+/// chain or swap, then the source. An address no move names keeps its own exact id.
 fn declared_to_row(id: &ResolvedResourceId, moves: &StateRowMoves) -> StateRowAddress {
     StateRowAddress(
         moves
             .iter()
             .find(|edge| same_address(edge.to(), id))
+            .or_else(|| moves.iter().find(|edge| same_address(edge.from(), id)))
             .map(|edge| edge.from())
             .unwrap_or(id)
             .clone(),
@@ -462,6 +466,23 @@ mod tests {
             )
             .unwrap();
             assert_eq!(declared_to_row(&destination, &moves).as_resolved(), &source);
+            let declared_source = ResolvedResourceId::with_provider_identity(
+                "mock",
+                "test.Resource",
+                "old",
+                destination_instance.map(str::to_owned),
+            );
+            assert_eq!(
+                declared_to_row(&declared_source, &moves).as_resolved(),
+                &source,
+            );
+            let unmoved = ResolvedResourceId::with_provider_identity(
+                "mock",
+                "test.Resource",
+                "unmoved",
+                destination_instance.map(str::to_owned),
+            );
+            assert_eq!(declared_to_row(&unmoved, &moves).as_resolved(), &unmoved);
         }
     }
 
