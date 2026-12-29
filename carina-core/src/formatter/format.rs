@@ -2372,6 +2372,239 @@ require limit/2%3==1,"invalid" }
         assert_eq!(result, second, "must be idempotent");
     }
 
+    fn assert_comment_format(input: &str, expected: &str) {
+        let config = FormatConfig::default();
+        let result = format(input, &config).unwrap();
+        assert_eq!(result, expected, "input:\n{input}");
+        assert_eq!(format(&result, &config).unwrap(), result, "idempotency");
+        assert!(result.lines().all(|line| line.trim_end() == line));
+    }
+
+    #[test]
+    fn test_format_map_entry_trailing_comments() {
+        for comment in ["# entry", "// entry", "/* entry */"] {
+            for comma in ["", ","] {
+                for position in 0..3 {
+                    let mut input = String::from("let tags = {\n");
+                    let mut expected = input.clone();
+                    for (index, key) in ["a", "b", "c"].iter().enumerate() {
+                        if index == position {
+                            input.push_str(&format!("{key}='x'{comma} {comment}\n"));
+                            expected.push_str(&format!("  {key} = 'x'  {comment}\n"));
+                        } else {
+                            input.push_str(&format!("{key}='x'\n"));
+                            expected.push_str(&format!("  {key} = 'x'\n"));
+                        }
+                    }
+                    input.push_str("}\n");
+                    expected.push_str("}\n");
+                    assert_comment_format(&input, &expected);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_format_map_multiple_trailing_comments() {
+        for tail in [
+            "/* first */ /* second */",
+            "/* first */ # second",
+            "/* first */ // second",
+            ", /* first */ /* second */",
+            ", /* first */ # second",
+            ", /* first */ // second",
+            "/* first */ /* second */,",
+        ] {
+            let input = format!("let tags = {{ a = 1 {tail}\nb = 2 }}\n");
+            let second = if tail.contains('#') {
+                "# second"
+            } else if tail.contains("//") {
+                "// second"
+            } else {
+                "/* second */"
+            };
+            let expected = format!("let tags = {{\n  a = 1  /* first */  {second}\n  b = 2\n}}\n");
+            assert_comment_format(&input, &expected);
+        }
+    }
+
+    #[test]
+    fn test_format_map_trailing_and_leading_comment_separation() {
+        assert_comment_format(
+            "let tags = {\na = 1 # for a\n\n# for b\nb = 2 /* for b */\n\n# for c\n// also for c\nc = 3\n\n# map tail\n}\n",
+            "let tags = {\n  a = 1  # for a\n\n  # for b\n  b = 2  /* for b */\n\n  # for c\n  // also for c\n  c = 3\n\n  # map tail\n}\n",
+        );
+        for (entry, expected_entry) in [
+            ("a = 1, # a", "a = 1  # a"),
+            ("statement {} # c", "statement {}  # c"),
+        ] {
+            assert_comment_format(
+                &format!("let tags = {{\n{entry}\n\n}}\n"),
+                &format!("let tags = {{\n  {expected_entry}\n}}\n"),
+            );
+        }
+    }
+
+    #[test]
+    fn test_format_map_block_comment_after_comma_before_sibling() {
+        assert_comment_format(
+            "let tags = { a = 1, /* c */ b = 2 }\n",
+            "let tags = {\n  a = 1\n  /* c */\n  b = 2\n}\n",
+        );
+        assert_comment_format(
+            "let tags = { a = 1, /* for b\n*/ b = 2 }\n",
+            "let tags = {\n  a = 1\n  /* for b\n*/\n  b = 2\n}\n",
+        );
+        assert_comment_format(
+            "let tags = { a = 1 /* x\ny */ # z\nb = 2 }\n",
+            "let tags = {\n  a = 1  /* x\ny */  # z\n  b = 2\n}\n",
+        );
+        for ending in ["\n}", " }"] {
+            assert_comment_format(
+                &format!("let tags = {{ a = 1, /* c */{ending}\n"),
+                "let tags = {\n  a = 1  /* c */\n}\n",
+            );
+        }
+    }
+
+    #[test]
+    fn test_format_map_nested_block_trailing_comments() {
+        for (body, formatted_body) in [
+            ("{ sid = 'First' }", "{\n    sid = 'First'\n  }"),
+            ("{}", "{}"),
+        ] {
+            for sibling in [false, true] {
+                let input = format!(
+                    "let policy = {{ statement {body} # statement\n{} }}\n",
+                    if sibling { "statement {}" } else { "" }
+                );
+                let expected = format!(
+                    "let policy = {{\n  statement {formatted_body}  # statement\n{}}}\n",
+                    if sibling { "  statement {}\n" } else { "" }
+                );
+                assert_comment_format(&input, &expected);
+            }
+        }
+    }
+
+    #[test]
+    fn test_format_issue_2534_policy_comments() {
+        assert_comment_format(
+            "aws.s3.BucketPolicy {\nbucket = bucket.bucket_name\npolicy = {\nversion = '2012-10-17' # policy version\nstatement { sid = 'Read' } # read access\n\n# list access\nstatement { sid = 'List' } # list access\n}\n}\n",
+            "aws.s3.BucketPolicy {\n  bucket = bucket.bucket_name\n\n  policy = {\n    version = '2012-10-17'  # policy version\n    statement {\n      sid = 'Read'\n    }  # read access\n\n    # list access\n    statement {\n      sid = 'List'\n    }  # list access\n  }\n}\n",
+        );
+    }
+
+    #[test]
+    fn test_format_map_entry_comment_slots() {
+        for comment in ["# c", "// c", "/* c */"] {
+            for position in 0..3 {
+                let entry = match position {
+                    0 => format!("a\n{comment}\n= 'x'"),
+                    1 => format!("a =\n{comment}\n'x'"),
+                    _ => format!("a = 'x' {comment}"),
+                };
+                let expected_entry = match (position, comment.starts_with("/*")) {
+                    (0, true) => format!("a {comment} = 'x'"),
+                    (0, false) => format!("a {comment}\n    = 'x'"),
+                    (1, true) => format!("a = {comment} 'x'"),
+                    (1, false) => format!("a = {comment}\n    'x'"),
+                    _ => format!("a = 'x'  {comment}"),
+                };
+                assert_comment_format(
+                    &format!("let tags = {{\n{entry}\nb = 'y'\n}}\n"),
+                    &format!("let tags = {{\n  {expected_entry}\n  b = 'y'\n}}\n"),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_format_map_entry_all_comment_slots() {
+        for (entry, expected_entry) in [
+            (
+                "id /* key */ = /* value */ 'PolicyId' /* id */",
+                "id /* key */ = /* value */ 'PolicyId'  /* id */",
+            ),
+            (
+                "id # key\n= # value\n'PolicyId' # id",
+                "id # key\n    = # value\n    'PolicyId'  # id",
+            ),
+            (
+                "id // key\n= // value\n'PolicyId' // id",
+                "id // key\n    = // value\n    'PolicyId'  // id",
+            ),
+            (
+                "id # key\n/* equals */ = // value\n/* literal */ 'PolicyId' # id",
+                "id # key\n    /* equals */ = // value\n    /* literal */ 'PolicyId'  # id",
+            ),
+            (
+                "id # key\n// more key\n= # value\n// more value\n'PolicyId'",
+                "id # key\n    // more key\n    = # value\n    // more value\n    'PolicyId'",
+            ),
+        ] {
+            assert_comment_format(
+                &format!("let policy = {{\n{entry}\nnext = 'x'\n}}\n"),
+                &format!("let policy = {{\n  {expected_entry}\n  next = 'x'\n}}\n"),
+            );
+        }
+    }
+
+    #[test]
+    fn test_format_issue_2535_policy_comments() {
+        assert_comment_format(
+            "let policy = {\nversion\n# policy version\n= '2012-10-17'\nid = # explanation\n'PolicyId'\n}\n",
+            "let policy = {\n  version # policy version\n    = '2012-10-17'\n  id      = # explanation\n    'PolicyId'\n}\n",
+        );
+    }
+
+    #[test]
+    fn test_format_attribute_comment_slots_and_alignment() {
+        for (entry, expected_entry) in [
+            (
+                "name /* key */ = /* value */ 'x'\nid = /* id */ 'id'",
+                "name /* key */ = /* value */ 'x'\n  id     = /* id */ 'id'",
+            ),
+            (
+                "name # key\n= # value\n'x'\nid = # id\n'id'",
+                "name # key\n    = # value\n    'x'\n  id     = # id\n    'id'",
+            ),
+            (
+                "name // key\n= // value\n'x'\nid = // id\n'id'",
+                "name // key\n    = // value\n    'x'\n  id     = // id\n    'id'",
+            ),
+            (
+                "name\n# key\n= /* value */ 'x'\nid = 'id'",
+                "name # key\n    = /* value */ 'x'\n  id     = 'id'",
+            ),
+        ] {
+            assert_comment_format(
+                &format!("aws.s3.Bucket {{\n{entry}\nlonger = 'long'\n}}\n"),
+                &format!("aws.s3.Bucket {{\n  {expected_entry}\n  longer = 'long'\n}}\n"),
+            );
+        }
+    }
+
+    #[test]
+    fn test_format_entry_comment_continuation_for_collection_values() {
+        for (value, expected_value) in [
+            ("{ Name = 'x' }", "{\n      Name = 'x'\n    }"),
+            ("[\n'x',\n'y',\n]", "[\n      'x',\n      'y',\n    ]"),
+        ] {
+            for (key, expected_key) in [
+                ("tags = # value\n", "tags = # value\n"),
+                ("tags # key\n= // value\n", "tags # key\n    = // value\n"),
+            ] {
+                for head in ["let metadata =", "aws.s3.Bucket"] {
+                    assert_comment_format(
+                        &format!("{head} {{\n{key}{value}\n}}\n"),
+                        &format!("{head} {{\n  {expected_key}    {expected_value}\n}}\n"),
+                    );
+                }
+            }
+        }
+    }
+
     // carina-rs/carina#2586: fmt must preserve the user's list layout —
     // a multi-line list (with a newline between `[` and `]`) stays
     // multi-line, and a single-line list stays single-line. The
