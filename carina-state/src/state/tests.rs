@@ -534,7 +534,8 @@ fn destroy_keeps_an_undeleted_identifierless_orphan_as_an_ordering_target() {
             &graph,
             &carina_core::effect::ResolvedMovePairs::from_addressed_moves(
                 carina_core::effect::AddressedMoves::preserve_addresses(&[]),
-            ),
+            )
+            .into(),
             &rows
                 .iter()
                 .map(carina_core::state_row_configuration::StateRowAddress::from_row)
@@ -594,7 +595,8 @@ fn destroy_refresh_projection_uses_the_stored_route_observation() {
             &graph,
             &carina_core::effect::ResolvedMovePairs::from_addressed_moves(
                 carina_core::effect::AddressedMoves::preserve_addresses(&[]),
-            ),
+            )
+            .into(),
             &rows
                 .iter()
                 .map(carina_core::state_row_configuration::StateRowAddress::from_row)
@@ -652,7 +654,8 @@ fn destroy_refresh_projection_rejects_an_observation_from_another_instance() {
             &graph,
             &carina_core::effect::ResolvedMovePairs::from_addressed_moves(
                 carina_core::effect::AddressedMoves::preserve_addresses(&[]),
-            ),
+            )
+            .into(),
             &rows
                 .iter()
                 .map(carina_core::state_row_configuration::StateRowAddress::from_row)

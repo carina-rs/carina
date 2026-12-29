@@ -521,7 +521,7 @@ validated_config.provider_plan())
         &parsed.providers,
         state_block_claims,
     )?;
-    let moved_pairs = crate::wiring::resolve_moved_pairs(
+    let row_moves = crate::wiring::resolve_state_row_moves(
         ctx,
         parsed,
         detected_resources.sorted_resources(),
@@ -531,7 +531,7 @@ validated_config.provider_plan())
     let validated_config = validated_config.resolve_graph(state_file.as_ref())?;
     let (ctx, destroy_graph) = validated_config.context_and_resources();
     let row_configuration = StateRowConfiguration::resolve(
-        destroy_graph, &moved_pairs, &detected_resources.destroy_row_addresses(), ctx.schemas(),
+        destroy_graph, &row_moves, &detected_resources.destroy_row_addresses(), ctx.schemas(),
     )?;
     let (destroy_rows, removed_rows) = detected_resources.into_destroy_rows(&row_configuration);
 
@@ -1798,7 +1798,8 @@ fn build_destroy_delete_effects(
         &graph,
         &carina_core::effect::ResolvedMovePairs::from_addressed_moves(
             carina_core::effect::AddressedMoves::preserve_addresses(&[]),
-        ),
+        )
+        .into(),
         &rows.iter().map(StateRowAddress::from_row).collect(),
         &schemas,
     )

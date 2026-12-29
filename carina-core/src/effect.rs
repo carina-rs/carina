@@ -1216,6 +1216,28 @@ pub enum ResolvedMoveMismatch {
 }
 
 impl ResolvedMove {
+    fn resolve_rows<'a, E: From<ResolvedMoveMismatch>>(
+        blocks: &[StateBlock],
+        mut source_row: impl FnMut(
+            &MovedAddresses,
+        ) -> Result<Option<&'a crate::state_document::StateRowId>, E>,
+        mut check_destination: impl FnMut(&MovedAddresses, &Self) -> Result<(), E>,
+    ) -> Result<Vec<Self>, E> {
+        let mut moves = Vec::new();
+        for block in blocks {
+            let StateBlock::Moved { addresses } = block else {
+                continue;
+            };
+            if let Some(source) = source_row(addresses)? {
+                let resolved_move = Self::from_moved_block(addresses, source)?;
+                // Check before resolving the next row so block order decides errors.
+                check_destination(addresses, &resolved_move)?;
+                moves.push(resolved_move);
+            }
+        }
+        Ok(moves)
+    }
+
     /// Validate a decoded source row against one parsed `moved` block and
     /// derive its destination from the block with the source's provider instance.
     ///
@@ -1338,6 +1360,60 @@ impl ResolvedMove {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedMovePairs(Vec<MoveEdge>);
 
+/// Moves derived from persisted rows; destinations have not been checked against configuration.
+///
+/// These moves describe destroy's row namespace, not admission for plan/apply.
+///
+/// ```compile_fail,E0308
+/// use carina_core::effect::{ResolvedMovePairs, StateRowMoves};
+/// fn plan_moves(rows: &StateRowMoves) -> &ResolvedMovePairs {
+///     rows
+/// }
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StateRowMoves(ResolvedMovePairs);
+
+impl StateRowMoves {
+    /// Resolve moved blocks using only their persisted source rows.
+    pub fn resolve<'a, E: From<ResolvedMoveMismatch>>(
+        blocks: &[StateBlock],
+        source_row: impl FnMut(
+            &MovedAddresses,
+        ) -> Result<Option<&'a crate::state_document::StateRowId>, E>,
+    ) -> Result<Self, E> {
+        let moves = ResolvedMove::resolve_rows(blocks, source_row, |_, _| Ok(()))?;
+        Ok(Self(ResolvedMovePairs(
+            moves.into_iter().map(ResolvedMove::into_edge).collect(),
+        )))
+    }
+
+    /// Complete the row projection with automatic moves.
+    ///
+    /// Only the detector receives a borrowed pair projection, because rename
+    /// detection requires that existing input type. The projection is clonable,
+    /// but is not evidence that configuration destinations passed admission;
+    /// the result remains `StateRowMoves` and cannot be passed directly to plan/apply.
+    pub fn detect_automatic<E: From<ResolvedMovePairConflict>>(
+        mut self,
+        detect: impl FnOnce(&ResolvedMovePairs) -> Result<Vec<ResolvedMove>, E>,
+    ) -> Result<Self, E> {
+        for resolved_move in detect(&self.0)? {
+            self.0.compose_forward(resolved_move)?;
+        }
+        Ok(self)
+    }
+
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &MoveEdge> {
+        self.0.iter()
+    }
+}
+
+impl From<ResolvedMovePairs> for StateRowMoves {
+    fn from(moves: ResolvedMovePairs) -> Self {
+        Self(moves)
+    }
+}
+
 /// Address resolver output; a caller cannot substitute a literal collection.
 pub struct AddressedMoves(Vec<ResolvedMove>);
 
@@ -1345,6 +1421,8 @@ impl AddressedMoves {
     /// Resolve moves from decoded state rows. Core derives the destination
     /// address from each block and retains the source row's provider instance.
     /// A classified destination, when supplied, must select the source row's instance.
+    /// Source validation and destination checks run in block order. Destroy's
+    /// row-only resolution is available through [`StateRowMoves::resolve`].
     ///
     /// Loose source IDs cannot authorize a move:
     ///
@@ -1357,34 +1435,24 @@ impl AddressedMoves {
     pub fn resolve<'a, E: From<ResolvedMoveMismatch>>(
         blocks: &[StateBlock],
         mut destination: impl FnMut(&StateBlockAddress) -> Option<ResolvedResourceId>,
-        mut source_row: impl FnMut(
+        source_row: impl FnMut(
             &MovedAddresses,
         ) -> Result<Option<&'a crate::state_document::StateRowId>, E>,
     ) -> Result<Self, E> {
-        let mut moves = Vec::new();
-        for block in blocks {
-            let StateBlock::Moved {
-                addresses: declared,
-            } = block
-            else {
-                continue;
-            };
-            if let Some(source) = source_row(declared)? {
-                let resolved_move = ResolvedMove::from_moved_block(declared, source)?;
-                if let Some(desired) = destination(&declared.to())
-                    && desired.provider_instance() != source.id().provider_instance()
-                {
-                    return Err(ResolvedMoveMismatch::ProviderInstance {
-                        from: Box::new(source.id().clone()),
-                        to: Box::new(desired),
-                        location: declared.to_location().cloned(),
-                    }
-                    .into());
+        ResolvedMove::resolve_rows(blocks, source_row, |declared, resolved_move| {
+            if let Some(desired) = destination(&declared.to())
+                && desired.provider_instance() != resolved_move.from().provider_instance()
+            {
+                return Err(ResolvedMoveMismatch::ProviderInstance {
+                    from: Box::new(resolved_move.from().clone()),
+                    to: Box::new(desired),
+                    location: declared.to_location().cloned(),
                 }
-                moves.push(resolved_move);
+                .into());
             }
-        }
-        Ok(Self(moves))
+            Ok(())
+        })
+        .map(Self)
     }
 
     /// State refresh resolves the declarations under an address-preserving
@@ -3739,6 +3807,12 @@ mod tests {
             "new",
             Some("destination".into()),
         );
+        let row_moves =
+            StateRowMoves::resolve(&blocks, |_| Ok::<_, ResolvedMoveMismatch>(Some(&from)))
+                .unwrap();
+        let row_move = row_moves.iter().next().unwrap();
+        assert_eq!(row_move.from(), from.id());
+        assert_eq!(row_move.to().provider_instance(), Some("source"));
         let Err(mismatch) = AddressedMoves::resolve(
             &blocks,
             |_| Some(desired.clone()),
@@ -3787,6 +3861,52 @@ mod tests {
             ),
             Err(ResolvedMoveMismatch::Address { .. })
         ));
+    }
+
+    #[test]
+    fn checked_moves_report_the_first_bad_block_before_resolving_later_rows() {
+        let blocks = [
+            StateBlock::Moved {
+                addresses: MovedAddresses::new("mock", "test.resource", "old", "new"),
+            },
+            StateBlock::Moved {
+                addresses: MovedAddresses::new("mock", "test.resource", "other", "target"),
+            },
+        ];
+        let source = crate::state_document::StateRowId::for_test(
+            ResolvedResourceId::with_provider_identity("mock", "test.resource", "old", None),
+        );
+        let destination = ResolvedResourceId::with_provider_identity(
+            "mock",
+            "test.resource",
+            "new",
+            Some("second".into()),
+        );
+        for provider_error_first in [true, false] {
+            let mut ordered = blocks.clone();
+            if !provider_error_first {
+                ordered.reverse();
+            }
+            let mut resolved_rows = 0;
+            // The second block's lookup deliberately returns an invalid source.
+            let result = AddressedMoves::resolve(
+                &ordered,
+                |_| Some(destination.clone()),
+                |_| {
+                    resolved_rows += 1;
+                    Ok::<_, ResolvedMoveMismatch>(Some(&source))
+                },
+            );
+            assert_eq!(resolved_rows, 1);
+            if provider_error_first {
+                assert!(matches!(
+                    result,
+                    Err(ResolvedMoveMismatch::ProviderInstance { .. })
+                ));
+            } else {
+                assert!(matches!(result, Err(ResolvedMoveMismatch::Address { .. })));
+            }
+        }
     }
 
     #[test]

@@ -15,6 +15,7 @@ const DECLARED_SOURCE: &[(&str, &str, Option<&str>)] = &[("old", "a", None), ("n
 const SINGLE_MOVE: &[(&str, &str)] = &[("old", "new")];
 const TWO_TARGETS: &[(&str, &str, Option<&str>)] = &[("p", "a", None), ("q", "a", None)];
 const TWO_MOVES: &[(&str, &str)] = &[("old", "p"), ("old", "q")];
+const TWO_PROVIDERS: &str = "provider mock {}\nlet second = provider mock {}\n";
 
 struct Fixture {
     project: TempDir,
@@ -24,6 +25,15 @@ struct Fixture {
 
 impl Fixture {
     fn new(case: &str, refresh: bool, rows: &[(&str, &str, Option<&str>)]) -> Self {
+        Self::new_with_instances(case, refresh, rows, &[])
+    }
+
+    fn new_with_instances(
+        case: &str,
+        refresh: bool,
+        rows: &[(&str, &str, Option<&str>)],
+        second_rows: &[&str],
+    ) -> Self {
         let mode = if refresh {
             "default refresh"
         } else {
@@ -36,11 +46,14 @@ impl Fixture {
             refresh,
         };
         fixture.write("providers.crn", "provider mock {}\n");
+        if !second_rows.is_empty() {
+            fixture.write("providers.crn", TWO_PROVIDERS);
+        }
         fixture.write(
             "backend.crn",
             "backend local { path = 'carina.state.json' }\n",
         );
-        fixture.write("main.crn", Self::resources(rows, &[]));
+        fixture.write("main.crn", Self::resources(rows, &[], second_rows));
         let export_binding = rows
             .iter()
             .find_map(|(row, _, _)| (!row.is_empty()).then_some(*row))
@@ -89,7 +102,11 @@ impl Fixture {
             .unwrap_or_else(|error| panic!("{}: read {file}: {error}", self.label))
     }
 
-    fn resources(rows: &[(&str, &str, Option<&str>)], protected: &[&str]) -> String {
+    fn resources(
+        rows: &[(&str, &str, Option<&str>)],
+        protected: &[&str],
+        second_rows: &[&str],
+    ) -> String {
         rows.iter()
             .map(|(row, name, dependency)| {
                 // An empty binding emits an anonymous resource.
@@ -98,10 +115,17 @@ impl Fixture {
                 } else {
                     format!("let {row} = ")
                 };
-                let directive = if protected.contains(row) {
-                    " directives { prevent_destroy = true }"
+                let mut directives = Vec::new();
+                if protected.contains(row) {
+                    directives.push("prevent_destroy = true");
+                }
+                if second_rows.contains(row) {
+                    directives.push("provider = second");
+                }
+                let directive = if directives.is_empty() {
+                    String::new()
                 } else {
-                    ""
+                    format!(" directives {{ {} }}", directives.join(" "))
                 };
                 let comment = dependency
                     .map(|binding| format!(" comment = {binding}.identifier"))
@@ -117,7 +141,20 @@ impl Fixture {
         moves: &[(&str, &str)],
         protected: &[&str],
     ) {
-        self.write("main.crn", Self::resources(rows, protected));
+        self.configure_with_instances(rows, moves, protected, &[]);
+    }
+
+    fn configure_with_instances(
+        &self,
+        rows: &[(&str, &str, Option<&str>)],
+        moves: &[(&str, &str)],
+        protected: &[&str],
+        second_rows: &[&str],
+    ) {
+        if !second_rows.is_empty() {
+            self.write("providers.crn", TWO_PROVIDERS);
+        }
+        self.write("main.crn", Self::resources(rows, protected, second_rows));
         let source: String = moves.iter().map(|(from, to)| {
             format!("moved {{ from = mock.test.resource '{from}' to = mock.test.resource '{to}' }}\n")
         }).collect();
@@ -127,6 +164,10 @@ impl Fixture {
     }
 
     fn run(&self, args: &[&str]) -> (Option<i32>, String) {
+        self.run_with_env(args, &[])
+    }
+
+    fn run_with_env(&self, args: &[&str], env: &[(&str, &str)]) -> (Option<i32>, String) {
         let output = Command::new(env!("CARGO_BIN_EXE_carina"))
             .current_dir(self.project.path())
             .env("NO_COLOR", "1")
@@ -141,6 +182,7 @@ impl Fixture {
             )
             .env_remove("CARINA_MOCK_DELETE_FAIL_FOR")
             .env_remove("CARINA_MOCK_DELETE_FAIL_IDENTIFIER")
+            .envs(env.iter().copied())
             .args(args)
             .output()
             .unwrap_or_else(|error| panic!("{}: run {args:?}: {error}", self.label));
@@ -155,6 +197,10 @@ impl Fixture {
     }
 
     fn destroy(&self, force: bool) -> (Option<i32>, String) {
+        self.destroy_with_env(force, &[])
+    }
+
+    fn destroy_with_env(&self, force: bool, env: &[(&str, &str)]) -> (Option<i32>, String) {
         let mut args = vec!["destroy", ".", "--auto-approve"];
         if !self.refresh {
             args.push("--refresh=false");
@@ -162,7 +208,7 @@ impl Fixture {
         if force {
             args.push("--force");
         }
-        self.run(&args)
+        self.run_with_env(&args, env)
     }
 
     fn state(&self) -> StateFile {
@@ -181,6 +227,22 @@ impl Fixture {
             .filter(|line| line.starts_with("delete "))
             .map(str::to_owned)
             .collect()
+    }
+
+    fn assert_empty(&self) {
+        let state = self.state();
+        assert!(
+            state.resources().is_empty(),
+            "{}: state rows remain",
+            self.label
+        );
+        assert!(state.exports.is_empty(), "{}: exports remain", self.label);
+        let mock = self.mock_state();
+        assert!(
+            mock["states"].as_object().expect(&self.label).is_empty(),
+            "{}: mock objects remain: {mock}",
+            self.label,
+        );
     }
 
     fn assert_cycle(&self) {
@@ -268,14 +330,7 @@ fn assert_success(
             )),
             "{context}"
         );
-        let after = fixture.state();
-        assert!(after.resources().is_empty(), "{context}: state rows remain");
-        assert!(after.exports.is_empty(), "{context}: exports remain");
-        let mock = fixture.mock_state();
-        assert!(
-            mock["states"].as_object().expect(&context).is_empty(),
-            "{context}: mock objects remain: {mock}"
-        );
+        fixture.assert_empty();
         let deletes = fixture.deletes();
         assert_eq!(deletes.len(), rows.len(), "{context}: {deletes:?}");
         if let Some(order) = delete_order {
@@ -492,7 +547,7 @@ fn plain_move_ignores_reversed_configuration_dependency() {
 }
 
 #[test]
-fn declared_move_source_keeps_its_stationary_dependency() {
+fn declared_move_source_ignores_its_configuration_only_dependency() {
     assert_success(
         "source still declared with reversed dependency",
         &[("old", "a", None), ("u", "u", None)],
@@ -504,8 +559,178 @@ fn declared_move_source_keeps_its_stationary_dependency() {
         SINGLE_MOVE,
         &[],
         false,
-        Some(&["old", "u"]),
+        None,
     );
+}
+
+#[test]
+fn declared_move_source_ignores_a_new_reference_that_reverses_state_order() {
+    assert_success(
+        "source still declared with a new reference",
+        &[("old", "a", None), ("u", "u", Some("old"))],
+        &[
+            ("new", "a", None),
+            ("u", "u", Some("new")),
+            ("old", "a", Some("u")),
+        ],
+        SINGLE_MOVE,
+        &[],
+        false,
+        Some(&["u", "old"]),
+    );
+}
+
+#[test]
+fn retry_after_partial_chain_or_swap_uses_remaining_state_dependencies() {
+    for (case, destination) in [("chain", "new"), ("swap", "old")] {
+        for refresh in [true, false] {
+            let fixture = Fixture::new(
+                &format!("partial {case} retry"),
+                refresh,
+                &[
+                    ("o2", "b", None),
+                    ("y", "y", Some("o2")),
+                    ("old", "a", Some("y")),
+                ],
+            );
+            fixture.configure(
+                &[
+                    (destination, "b", None),
+                    ("y", "y", Some(destination)),
+                    ("o2", "a", Some("y")),
+                ],
+                &[("old", "o2"), ("o2", destination)],
+                &[],
+            );
+            let (code, text) = fixture
+                .destroy_with_env(false, &[("CARINA_MOCK_DELETE_FAIL_FOR", "test.resource.y")]);
+            let context = format!("{}:\n{text}", fixture.label);
+            assert_eq!(code, Some(1), "{context}");
+            assert!(text.contains("CARINA_MOCK_DELETE_FAIL_FOR"), "{context}");
+            assert_eq!(fixture.deletes(), ["delete test.resource.old"], "{context}");
+            let remaining = fixture.state();
+            let mut names: Vec<_> = remaining
+                .resources()
+                .iter()
+                .map(|row| row.identity().as_str())
+                .collect();
+            names.sort_unstable();
+            assert_eq!(names, ["o2", "y"], "{context}");
+            let mock = fixture.mock_state();
+            let objects = mock["states"].as_object().expect(&context);
+            assert_eq!(objects.len(), 2, "{context}");
+            for row in remaining.resources() {
+                assert!(
+                    objects.contains_key(row.identifier().expect(&context).as_str()),
+                    "{context}"
+                );
+            }
+            fixture.write("operations.log", "");
+            let (code, retry) = fixture.destroy(false);
+            let context = format!("{}: retry\n{retry}", fixture.label);
+            assert_eq!(code, Some(0), "{context}");
+            assert_eq!(
+                fixture.deletes(),
+                ["delete test.resource.y", "delete test.resource.o2"],
+                "{context}: each remaining row must be deleted once in state order",
+            );
+            fixture.assert_empty();
+        }
+    }
+}
+
+#[test]
+fn destroy_uses_the_state_provider_instance_while_plan_and_refresh_still_reject_moves() {
+    for (source_second, destination_second) in [(false, true), (true, false)] {
+        for refresh in [true, false] {
+            let fixture = Fixture::new_with_instances(
+                &format!("provider instance move, source_second={source_second}"),
+                refresh,
+                OLD,
+                if source_second { &["old"] } else { &[] },
+            );
+            fixture.configure_with_instances(
+                &[("new", "a", None)],
+                SINGLE_MOVE,
+                &[],
+                if destination_second { &["new"] } else { &[] },
+            );
+            if !source_second {
+                let before = fixture.read("carina.state.json");
+                for args in [&["plan", "."][..], &["state", "refresh", "."][..]] {
+                    let (code, text) = fixture.run(args);
+                    let context = format!("{}: {args:?}\n{text}", fixture.label);
+                    assert_eq!(code, Some(1), "{context}");
+                    assert!(
+                        text.contains("cannot move a resource between provider instances"),
+                        "{context}"
+                    );
+                    assert_eq!(fixture.read("carina.state.json"), before, "{context}");
+                    assert!(fixture.deletes().is_empty(), "{context}");
+                }
+            }
+            let (code, text) = fixture.destroy(false);
+            let context = format!("{}:\n{text}", fixture.label);
+            assert_eq!(code, Some(0), "{context}");
+            assert_eq!(fixture.deletes(), ["delete test.resource.old"], "{context}");
+            fixture.assert_empty();
+        }
+    }
+}
+
+#[test]
+fn chain_destination_on_another_provider_instance_deletes_each_state_row_once() {
+    for refresh in [true, false] {
+        let fixture = Fixture::new(
+            "chain destination on second provider instance",
+            refresh,
+            &[("o2", "b", None), ("old", "a", Some("o2"))],
+        );
+        fixture.configure_with_instances(
+            &[("new", "b", None), ("o2", "a", Some("new"))],
+            CHAIN_MOVES,
+            &[],
+            &["new"],
+        );
+        let (code, text) = fixture.destroy(false);
+        let context = format!("{}:\n{text}", fixture.label);
+        assert_eq!(code, Some(0), "{context}");
+        assert_eq!(
+            fixture.deletes(),
+            ["delete test.resource.old", "delete test.resource.o2"],
+            "{context}",
+        );
+        fixture.assert_empty();
+    }
+}
+
+#[test]
+fn destination_on_another_provider_instance_protects_the_source_row() {
+    for refresh in [true, false] {
+        let fixture = Fixture::new(
+            "protected destination on second provider instance",
+            refresh,
+            OLD,
+        );
+        fixture.configure_with_instances(&[("new", "a", None)], SINGLE_MOVE, &["new"], &["new"]);
+        let before = fixture.read("carina.state.json");
+        let mock_before = fixture.mock_state();
+        let (code, text) = fixture.destroy(false);
+        let context = format!("{}:\n{text}", fixture.label);
+        assert_eq!(code, Some(1), "{context}");
+        let listed: Vec<_> = text
+            .lines()
+            .filter_map(|line| line.trim().strip_prefix("✗ mock.test.resource."))
+            .collect();
+        assert_eq!(listed, ["old"], "{context}");
+        assert!(fixture.deletes().is_empty(), "{context}");
+        assert_eq!(fixture.read("carina.state.json"), before, "{context}");
+        assert_eq!(
+            fixture.mock_state()["states"],
+            mock_before["states"],
+            "{context}"
+        );
+    }
 }
 
 #[test]

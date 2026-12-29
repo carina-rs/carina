@@ -16558,7 +16558,7 @@ fn destroy_refreshes_claimed_rows_in_dependency_order_before_unclaimed_rows() {
     let graph = carina_core::resolved_graph::resolve_expanded_graph(file.into()).unwrap();
     let configuration = StateRowConfiguration::resolve(
         &graph,
-        &resolved_move_pairs_for_test([(id("x"), id("d"))]),
+        &resolved_move_pairs_for_test([(id("x"), id("d"))]).into(),
         &detected.destroy_row_addresses(),
         &schemas,
     )
@@ -16643,7 +16643,7 @@ fn destroy_row_protection_combines_claims_and_overrides_persisted_directives() {
         let graph = carina_core::resolved_graph::resolve_expanded_graph(file.into()).unwrap();
         let configuration = StateRowConfiguration::resolve(
             &graph,
-            &pairs,
+            &pairs.into(),
             &detected.destroy_row_addresses(),
             &schemas,
         )
