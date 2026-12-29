@@ -962,418 +962,252 @@ fn rematched_resource(current: &str, recorded: &str, local: &str, nested: bool) 
     resource
 }
 
-fn concrete_replacements(
-    rows: impl IntoIterator<Item = ResolvedResourceId>,
-) -> ConcreteReplacementRows {
-    let mut plan = crate::plan::Plan::new();
-    for id in rows {
-        let create_idx = plan.effects().len();
-        plan.add(Effect::Create(crate::resource::ResolvedResource::from_id(
-            id.clone(),
-        )));
-        let delete_idx = plan.effects().len();
-        plan.add(Effect::Delete {
-            id,
-            identifier: crate::effect::fixture_applied_identifier("old"),
-            generation: crate::effect::EffectGeneration::Current,
-            directives: Default::default(),
-            binding: None,
-            dependencies: Default::default(),
-            explicit_dependencies: Default::default(),
-            blocked_by_updates: Default::default(),
-        });
-        plan.replace_display_mut()
-            .push(crate::plan::ReplaceDisplayMetadata {
-                create_idx,
-                delete_idx,
-                create_before_destroy: false,
-                changed_create_only: crate::effect::ChangedCreateOnly::new(vec!["name".into()])
-                    .unwrap(),
-                cascade_ref_hints: Vec::new(),
-                previous_attributes: Default::default(),
-            });
-    }
-    ConcreteReplacementRows::from_plan(&plan)
+fn rematched_template(
+    current: &str,
+    recorded: &str,
+    local: &str,
+) -> DeferredForExpression<ModuleSource, NoPlaceholder, NoPlaceholder> {
+    DeferredForExpression::new(
+        Some("mod/main.crn".into()),
+        1,
+        "for x in producer.items".into(),
+        DeferredForTarget::bound(absolute_binding_address_for_test(format!(
+            "{recorded}.{local}"
+        )))
+        .unwrap(),
+        Value::Concrete(ConcreteValue::List(Vec::new())),
+        ForBinding::Indexed("_".into(), "x".into()),
+        rematched_resource(current, recorded, local, false),
+    )
 }
 
 #[test]
-fn destinations_follow_each_matching_declaration_in_a_shared_recorded_instance() {
-    let current2 = "m_3333333333333333";
-    for reversed in [false, true] {
-        let mut resources = Vec::new();
-        let mut originals = Vec::new();
-        let mut pairs = Vec::new();
-        let mut rows = Vec::new();
-        let mut expected = Vec::new();
-        for (current, suffix) in [(CURRENT_MODULE, "a"), (current2, "b")] {
-            let id = |prefix, local: &str| {
-                suggestion_id(&format!("{prefix}.{local}_{suffix}"), "second")
-            };
-            pairs.push((id(PREVIOUS_MODULE, "first"), id(PREVIOUS_MODULE, "second")));
-            rows.push(id(PREVIOUS_MODULE, "stay"));
-            for local in ["second", "stay"] {
-                let local = format!("{local}_{suffix}");
-                resources.push(rematched_resource(current, PREVIOUS_MODULE, &local, false));
-                originals.push(module_resource(current, &local, false, false));
-            }
-            expected.push(format!("{current}.second_{suffix}"));
-        }
-        if reversed {
-            resources.reverse();
-        }
-        let suggestions =
-            suggest_live_moves(&pairs, &resources, &[], rows, &concrete_replacements([]));
-        assert_eq!(
-            suggestions
-                .pairs
-                .iter()
-                .map(|movement| movement.as_ref().unwrap().to().address().name_str())
-                .collect::<Vec<_>>(),
-            expected,
-            "reversed={reversed}"
-        );
-        let [instance] = suggestions.instances.as_slice() else {
-            panic!("one recorded instance")
-        };
-        assert!(instance.omitted_replaced.is_empty());
-        assert_eq!(
-            instance
-                .companions
-                .iter()
-                .map(|group| group.current_instance())
-                .collect::<Vec<_>>(),
-            [CURRENT_MODULE, current2]
-        );
-        for (group, suffix) in instance.companions.iter().zip(["a", "b"]) {
-            let [movement] = group.moves() else {
-                panic!("one companion per configured call")
-            };
-            assert_eq!(
-                movement.to().address().name_str(),
-                format!("{}.stay_{suffix}", group.current_instance())
-            );
-        }
-        for movement in suggestions
-            .pairs
-            .iter()
-            .flatten()
-            .chain(instance.companions.iter().flat_map(|group| group.moves()))
-        {
-            assert!(
-                classify_destination(
-                    movement.to().address(),
-                    &originals,
-                    &[] as &[DeferredForExpression]
-                )
-                .admissible_id()
-                .is_some(),
-                "reversed={reversed}: {movement:?}"
-            );
-        }
-    }
-}
-
-#[test]
-fn deferred_destinations_require_matching_templates_to_agree() {
-    for (current2, ambiguous) in [(CURRENT_MODULE, false), ("m_3333333333333333", true)] {
+fn live_moves_require_one_missing_and_one_added_instance_per_module() {
+    let old2 = "m_3333333333333333";
+    let current2 = "m_4444444444444444";
+    for (label, other, nested, deferred_only, claimed, certain) in [
+        ("single", "", false, false, true, true),
+        ("nested", "", true, false, true, true),
+        ("deferred only", "", false, true, true, true),
+        ("unclaimed", "", false, false, false, true),
+        ("unchanged second", "unchanged", false, false, true, true),
+        ("two edited", "edited", false, false, true, false),
+        ("edited and added", "added", false, false, true, false),
+        (
+            "edited and deferred added",
+            "template",
+            false,
+            false,
+            true,
+            false,
+        ),
+        ("edited and removed", "removed", false, false, true, false),
+        ("different module", "different", false, false, true, true),
+    ] {
         for reversed in [false, true] {
-            let resources = [rematched_resource(
-                CURRENT_MODULE,
-                PREVIOUS_MODULE,
-                "second",
-                false,
-            )];
-            let mut templates: [DeferredForExpression<ModuleSource, NoPlaceholder, NoPlaceholder>;
-                2] = [CURRENT_MODULE, current2].map(|current| {
-                DeferredForExpression::new(
-                    Some("mod/main.crn".into()),
-                    1,
-                    "for x in producer.items".into(),
-                    DeferredForTarget::bound(absolute_binding_address_for_test(format!(
-                        "{PREVIOUS_MODULE}.rs"
-                    )))
-                    .unwrap(),
-                    Value::Concrete(ConcreteValue::List(Vec::new())),
-                    ForBinding::Indexed("_".into(), "x".into()),
-                    rematched_resource(current, PREVIOUS_MODULE, "rs", false),
-                )
-            });
+            let rest = if nested { "child.second" } else { "second" };
+            let stay = if nested { "child.stay" } else { "stay" };
+            let known = if nested { "child.known.p" } else { "known.p" };
+            let binding = if nested { "child.rs" } else { "rs" };
+            let child = format!("{binding}[0]");
+            let id = |prefix, local: &str| suggestion_id(&format!("{prefix}.{local}"), "second");
+            let from = if claimed {
+                id(PREVIOUS_MODULE, "first")
+            } else {
+                suggestion_id("root", "second")
+            };
+            let created = if deferred_only {
+                suggestion_id("outside", "second")
+            } else {
+                id(PREVIOUS_MODULE, rest)
+            };
+            let mut pairs = vec![(from.clone(), created.clone())];
+            let mut rows = vec![
+                from,
+                id(PREVIOUS_MODULE, stay),
+                id(PREVIOUS_MODULE, known),
+                id(PREVIOUS_MODULE, &child),
+                id(PREVIOUS_MODULE, "removed"),
+                suggestion_id(&format!("{PREVIOUS_MODULE}.{stay}"), "wrong"),
+                suggestion_id(&format!("{PREVIOUS_MODULE}.{binding}[2]"), "wrong"),
+            ];
+            let mut resources = Vec::new();
+            let mut originals = Vec::new();
+            if deferred_only {
+                let root = Resource::from_id(created.clone().into_inner());
+                resources.push(root.clone());
+                originals.push(root);
+            } else {
+                for local in [rest, stay, known, "new"] {
+                    resources.push(rematched_resource(
+                        CURRENT_MODULE,
+                        PREVIOUS_MODULE,
+                        local,
+                        nested,
+                    ));
+                    originals.push(module_resource(CURRENT_MODULE, local, false, nested));
+                }
+            }
+            let mut templates = vec![rematched_template(CURRENT_MODULE, PREVIOUS_MODULE, binding)];
+            let mut original_templates =
+                vec![rematched_template(CURRENT_MODULE, CURRENT_MODULE, binding)];
+            let mut expected_pairs = vec![if deferred_only || !claimed {
+                created.identity_str().to_owned()
+            } else {
+                format!("{CURRENT_MODULE}.{rest}")
+            }];
+            let mut uncertain = Vec::new();
+            if !certain {
+                uncertain.push(PREVIOUS_MODULE.to_owned());
+            }
+            match other {
+                "unchanged" | "edited" | "added" | "different" => {
+                    let (recorded, current) = match other {
+                        "unchanged" => (old2, old2),
+                        "edited" => (old2, current2),
+                        "added" => (current2, current2),
+                        "different" => ("other_1111111111111111", "other_2222222222222222"),
+                        _ => unreachable!(),
+                    };
+                    for local in ["second", "stay"] {
+                        resources.push(rematched_resource(current, recorded, local, false));
+                        originals.push(module_resource(current, local, false, false));
+                    }
+                    if other != "added" {
+                        rows.push(id(recorded, "stay"));
+                    }
+                    if matches!(other, "edited" | "unchanged") {
+                        pairs.push((id(recorded, "first"), id(recorded, "second")));
+                        rows.push(id(recorded, "first"));
+                        expected_pairs.push(format!("{current}.second"));
+                        if other == "edited" {
+                            uncertain.push(recorded.to_owned());
+                        }
+                    }
+                }
+                "removed" => rows.push(id(old2, "stay")),
+                "template" => templates.push(rematched_template(current2, current2, "extra")),
+                "" => {}
+                _ => unreachable!(),
+            }
             if reversed {
+                resources.reverse();
+                rows.reverse();
                 templates.reverse();
+                original_templates.reverse();
             }
             let views = templates
                 .iter()
                 .map(DeferredDestinationTemplate::from)
                 .collect::<Vec<_>>();
-            let id = |local| suggestion_id(&format!("{PREVIOUS_MODULE}.{local}"), "second");
-            let suggestions = suggest_live_moves(
-                &[(id("first"), id("second")), (id("old_loop"), id("rs[2]"))],
-                &resources,
-                &views,
-                [id("rs[1]"), id("rs[0]")],
-                &concrete_replacements([]),
-            );
-            let [instance] = suggestions.instances.as_slice() else {
-                panic!("one recorded instance")
-            };
+            let suggestions = suggest_live_moves(&pairs, &resources, &views, rows.clone());
             assert_eq!(
-                suggestions.pairs[1].is_none(),
-                ambiguous,
-                "reversed={reversed}"
-            );
-            if ambiguous {
-                assert!(instance.companions.is_empty(), "reversed={reversed}");
-                assert_eq!(instance.omitted_replaced, [id("rs[0]"), id("rs[1]")]);
-            } else {
-                assert!(instance.omitted_replaced.is_empty());
-                let [group] = instance.companions.as_slice() else {
-                    panic!("one configured instance")
-                };
-                assert_eq!(
-                    group
-                        .moves()
-                        .iter()
-                        .map(|movement| movement.to().address().name_str())
-                        .collect::<Vec<_>>(),
-                    [
-                        format!("{CURRENT_MODULE}.rs[0]"),
-                        format!("{CURRENT_MODULE}.rs[1]")
-                    ]
-                );
-            }
-        }
-    }
-}
-
-#[test]
-fn suggested_moves_share_destination_classification_and_preserve_pair_order() {
-    let old2 = "m_3333333333333333";
-    let current2 = "m_4444444444444444";
-    for (label, claimed, nested, two_instances, deferred_only) in [
-        ("claimed", true, false, false, false),
-        ("unclaimed", false, false, false, false),
-        ("nested", true, true, false, false),
-        ("two instances", true, false, true, false),
-        ("deferred template claims", true, false, false, true),
-    ] {
-        let rest = if nested { "child.second" } else { "second" };
-        let mut resources = Vec::new();
-        let mut originals = Vec::new();
-        let mut templates = Vec::new();
-        let mut original_templates = Vec::new();
-        let mut pairs = Vec::new();
-        let mut rows = Vec::new();
-        let mut expected_pairs = Vec::new();
-        let mut expected_companions = Vec::new();
-        let instances = if two_instances {
-            vec![(old2, current2), (PREVIOUS_MODULE, CURRENT_MODULE)]
-        } else {
-            vec![(PREVIOUS_MODULE, CURRENT_MODULE)]
-        };
-        for (old, current) in &instances {
-            let from = if claimed {
-                format!("{old}.first")
-            } else {
-                "root".into()
-            };
-            let to = if deferred_only {
-                format!("{old}.rs[1]")
-            } else {
-                format!("{old}.{rest}")
-            };
-            pairs.push((suggestion_id(&from, "second"), suggestion_id(&to, "second")));
-            rows.push(suggestion_id(&from, "second"));
-            expected_pairs.push(if claimed {
-                if deferred_only {
-                    format!("{current}.rs[1]")
-                } else {
-                    format!("{current}.{rest}")
-                }
-            } else {
-                to
-            });
-            for local in if deferred_only {
-                vec![]
-            } else {
-                vec![rest, "stay", "known.p", "new", "first"]
-            } {
-                let original = module_resource(current, local, false, nested);
-                originals.push(original);
-                resources.push(rematched_resource(current, old, local, nested));
-            }
-            for prefix in [*old, *current] {
-                let resource = rematched_resource(current, prefix, "rs", nested);
-                let template: DeferredForExpression<ModuleSource, NoPlaceholder, NoPlaceholder> =
-                    DeferredForExpression::new(
-                        Some("mod/main.crn".into()),
-                        1,
-                        "for (_, x) in producer.items".into(),
-                        DeferredForTarget::bound(absolute_binding_address_for_test(format!(
-                            "{prefix}.rs"
-                        )))
-                        .unwrap(),
-                        Value::Concrete(ConcreteValue::List(Vec::new())),
-                        ForBinding::Indexed("_".into(), "x".into()),
-                        resource,
-                    );
-                if prefix == *old {
-                    templates.push(template);
-                } else {
-                    original_templates.push(template);
-                }
-            }
-            let declared = if deferred_only {
-                vec!["rs[0]"]
-            } else {
-                vec!["stay", "known.p", "rs[0]"]
-            };
-            for local in declared {
-                rows.push(suggestion_id(&format!("{old}.{local}"), "second"));
-                if claimed {
-                    expected_companions
-                        .push((format!("{old}.{local}"), format!("{current}.{local}")));
-                }
-            }
-            for (local, instance) in [
-                ("gone", "second"),
-                ("stay", "wrong"),
-                ("rs[2]", "wrong"),
-                ("rs[0].typo", "second"),
-            ] {
-                rows.push(suggestion_id(&format!("{old}.{local}"), instance));
-            }
-        }
-        rows.reverse();
-        let template_views = templates
-            .iter()
-            .map(DeferredDestinationTemplate::from)
-            .collect::<Vec<_>>();
-        let suggestions = suggest_live_moves(
-            &pairs,
-            &resources,
-            &template_views,
-            rows,
-            &concrete_replacements([]),
-        );
-        assert_eq!(
-            suggestions
-                .pairs
-                .iter()
-                .flatten()
-                .map(|suggestion| suggestion.to().address().name_str())
-                .collect::<Vec<_>>(),
-            expected_pairs,
-            "{label}"
-        );
-        let mut actual_companions = suggestions
-            .instances
-            .iter()
-            .flat_map(|instance| &instance.companions)
-            .flat_map(|group| group.moves())
-            .map(|suggestion| {
-                (
-                    suggestion.from().identity_str().to_owned(),
-                    suggestion.to().address().name_str().to_owned(),
-                )
-            })
-            .collect::<Vec<_>>();
-        expected_companions.sort();
-        actual_companions.sort();
-        assert_eq!(actual_companions, expected_companions, "{label}");
-        assert_eq!(
-            suggestions.instances.len(),
-            if claimed { instances.len() } else { 0 }
-        );
-        let sorted = suggest_live_moves(
-            &pairs,
-            &resources,
-            &template_views,
-            {
-                let mut rows = pairs
-                    .iter()
-                    .map(|(from, _)| from.clone())
-                    .collect::<Vec<_>>();
-                for (from, _) in &expected_companions {
-                    rows.push(suggestion_id(from, "second"));
-                }
-                rows
-            },
-            &concrete_replacements([]),
-        );
-        assert_eq!(suggestions, sorted, "{label}: deterministic row ordering");
-        let only_pairs = suggest_live_moves(
-            &pairs,
-            &resources,
-            &template_views,
-            pairs.iter().map(|(from, _)| from.clone()),
-            &concrete_replacements([]),
-        );
-        assert!(only_pairs.instances.is_empty(), "{label}");
-        assert_eq!(only_pairs.pairs, suggestions.pairs);
-        if claimed {
-            for suggestion in suggestions.pairs.iter().flatten().chain(
                 suggestions
-                    .instances
+                    .pairs
                     .iter()
-                    .flat_map(|instance| &instance.companions)
-                    .flat_map(|group| group.moves()),
-            ) {
-                let declaration = classify_destination(
-                    suggestion.to().address(),
-                    &originals,
-                    &original_templates,
-                );
-                assert!(
-                    declaration.admissible_id().is_some(),
-                    "{label}: {suggestion:?}"
-                );
-                assert_eq!(
-                    declaration.admissible_id().unwrap().provider_instance(),
-                    suggestion.from().provider_instance()
-                );
-            }
-        }
-    }
-}
-
-#[test]
-fn replaced_declared_rows_are_reported_without_companion_moves() {
-    let row = |local| suggestion_id(&format!("{PREVIOUS_MODULE}.{local}"), "second");
-    for keep in [false, true] {
-        let resources = ["second", "stay", "stay2", "keep"]
-            .map(|local| rematched_resource(CURRENT_MODULE, PREVIOUS_MODULE, local, false));
-        let pairs = [(row("first"), row("second"))];
-        let wrong_route = suggestion_id(&format!("{PREVIOUS_MODULE}.stay"), "wrong");
-        let replaced = concrete_replacements([
-            row("stay2"),
-            row("stay"),
-            row("removed"),
-            wrong_route.clone(),
-        ]);
-        let mut rows = vec![row("stay2"), row("removed"), row("first"), row("stay")];
-        rows.push(wrong_route);
-        if keep {
-            rows.push(row("keep"));
-        }
-        let suggestions = suggest_live_moves(&pairs, &resources, &[], rows.clone(), &replaced);
-        let [group] = suggestions.instances.as_slice() else {
-            panic!("expected one instance group")
-        };
-        assert_eq!(group.omitted_replaced(), &[row("stay"), row("stay2")]);
-        assert_eq!(
-            group
+                    .map(|movement| movement.to().name_str())
+                    .collect::<Vec<_>>(),
+                expected_pairs,
+                "{label}, reversed={reversed}"
+            );
+            uncertain.sort();
+            assert_eq!(
+                suggestions.rematch_uncertain, uncertain,
+                "{label}, reversed={reversed}"
+            );
+            let expected_locals = if certain && claimed {
+                if deferred_only {
+                    vec![child.as_str()]
+                } else {
+                    vec![known, child.as_str(), stay]
+                }
+            } else {
+                vec![]
+            };
+            let actual = suggestions
                 .companions
                 .iter()
                 .flat_map(|group| group.moves())
-                .map(|movement| movement.from().clone())
+                .map(|movement| {
+                    (
+                        movement.from().identity_str().to_owned(),
+                        movement.to().name_str().to_owned(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            let expected = expected_locals
+                .iter()
+                .map(|local| {
+                    (
+                        format!("{PREVIOUS_MODULE}.{local}"),
+                        format!("{CURRENT_MODULE}.{local}"),
+                    )
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(actual, expected, "{label}, reversed={reversed}");
+            for movement in suggestions.pairs.iter().filter(|_| claimed).chain(
+                suggestions
+                    .companions
+                    .iter()
+                    .flat_map(|group| group.moves()),
+            ) {
+                assert!(
+                    classify_destination(movement.to(), &originals, &original_templates)
+                        .admissible_id()
+                        .is_some(),
+                    "{label}: {movement:?}"
+                );
+            }
+            rows.reverse();
+            assert_eq!(
+                suggestions,
+                suggest_live_moves(&pairs, &resources, &views, rows),
+                "{label}: deterministic rows"
+            );
+            let only_pairs = suggest_live_moves(
+                &pairs,
+                &resources,
+                &views,
+                pairs.iter().map(|(from, _)| from.clone()),
+            );
+            assert!(
+                only_pairs.companions.is_empty() && only_pairs.rematch_uncertain.is_empty(),
+                "{label}: no matched companion row"
+            );
+        }
+    }
+}
+
+#[test]
+fn pair_destinations_use_concrete_declarations_beside_deferred_templates() {
+    let current2 = "m_3333333333333333";
+    for reversed in [false, true] {
+        let mut wrong_route = rematched_resource(current2, PREVIOUS_MODULE, "rs[0]", false);
+        wrong_route.id.provider_instance = Some("wrong".into());
+        let mut resources = [
+            rematched_resource(CURRENT_MODULE, PREVIOUS_MODULE, "rs[0]", false),
+            wrong_route,
+        ];
+        let templates = [rematched_template(current2, PREVIOUS_MODULE, "rs")];
+        if reversed {
+            resources.reverse();
+        }
+        let id = |local| suggestion_id(&format!("{PREVIOUS_MODULE}.{local}"), "second");
+        let suggestions = suggest_live_moves(
+            &[(id("first"), id("rs[0]"))],
+            &resources,
+            &templates
+                .iter()
+                .map(DeferredDestinationTemplate::from)
                 .collect::<Vec<_>>(),
-            if keep { vec![row("keep")] } else { vec![] }
+            [id("first"), id("rs[1]")],
         );
-        rows.reverse();
         assert_eq!(
-            suggestions,
-            suggest_live_moves(&pairs, &resources, &[], rows, &replaced)
+            suggestions.pairs[0].to(),
+            &address(&format!("{CURRENT_MODULE}.rs[0]"))
         );
+        assert!(suggestions.companions.is_empty());
+        assert_eq!(suggestions.rematch_uncertain, [PREVIOUS_MODULE]);
     }
 }
 
@@ -1399,7 +1233,7 @@ fn saved_move_suggestions_require_a_non_synthetic_source_prefix() {
         .unwrap();
         assert_eq!(suggestion.is_some(), allowed, "{from}");
         if let Some(suggestion) = suggestion {
-            assert_eq!(suggestion.to().address(), &address(to));
+            assert_eq!(suggestion.to(), &address(to));
         }
     }
 }
@@ -1420,7 +1254,7 @@ fn saved_move_destinations_account_for_every_source_instance() {
     );
     assert_eq!(suggestions[2].as_ref().unwrap().from(), &pairs[2].0);
     assert_eq!(
-        suggestions[2].as_ref().unwrap().to().address(),
+        suggestions[2].as_ref().unwrap().to(),
         &address(&format!("{CURRENT_MODULE}.inside"))
     );
     assert!(SuggestedMove::from_saved_pairs(&[outside])[0].is_some());

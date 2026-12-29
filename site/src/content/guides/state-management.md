@@ -543,9 +543,16 @@ A `moved` block whose `from` is inside such a module turns that lookup off for
 the whole call. If an argument was edited as well, the call's other resources
 need a `moved` block each, or they are destroyed and created again. The
 possible-move warning prints these blocks with the current address, so add every
-block it prints. It prints none for a resource that the plan already replaces,
-and lists that resource instead. Add the printed blocks, then run `carina plan`
-again, because it may suggest a block for the listed resources.
+block it prints.
+
+If more than one call to the same module was changed, added or removed, Carina
+cannot tell which call the untouched resources belong to. The warning then
+prints blocks only for the renamed resources. Add them, run `carina plan` again
+before applying, and repeat until it prints no new block. The later plans find
+the untouched resources by their create-only attributes. A resource whose
+configuration sets no create-only attribute cannot be found this way, so no
+block is printed for it and it is destroyed and created again. To keep it, write
+its `moved` block by hand.
 
 `carina apply` of a saved plan cannot print blocks for such a call, because the
 plan file does not record the current address. It asks you to run `carina plan`

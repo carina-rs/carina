@@ -9,7 +9,6 @@ use crate::module_resolver::expander::{parse_synthetic_instance_prefix, split_in
 use crate::parser::{
     DeclarationLocation, DeferredForExpression, DeferredForTarget, StateBlock, StateBlockAddress,
 };
-use crate::plan::Plan;
 use crate::resource::{
     AbsoluteBindingAddress, LoopElementOrigin, ModuleSource, NoPlaceholder, PlaceholderKind,
     ResolvedResourceId, Resource, ResourceId, ResourceIdentity, Value, ValueKind,
@@ -201,36 +200,20 @@ fn address_under_instance(
     )
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SuggestedMoveDestination(StateBlockAddress);
-
-impl SuggestedMoveDestination {
-    pub fn address(&self) -> &StateBlockAddress {
-        &self.0
-    }
-}
-
 /// A move whose destination uses the declaration's configured instance when claimed,
 /// or the address in the plan otherwise. This does not prove state-block admission.
 ///
 /// ```compile_fail,E0616
 /// use carina_core::state_block_destination::SuggestedMove;
-/// fn replace_destination(suggestion: &mut SuggestedMove) {
-///     suggestion.to = unimplemented!();
-/// }
-/// ```
-///
-/// ```compile_fail,E0451
-/// use carina_core::state_block_destination::SuggestedMoveDestination;
 /// use carina_core::parser::StateBlockAddress;
-/// fn forge(address: StateBlockAddress) {
-///     let _ = SuggestedMoveDestination { 0: address };
+/// fn replace_destination(suggestion: &mut SuggestedMove, to: StateBlockAddress) {
+///     suggestion.to = to;
 /// }
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SuggestedMove {
     from: ResolvedResourceId,
-    to: SuggestedMoveDestination,
+    to: StateBlockAddress,
 }
 
 impl SuggestedMove {
@@ -238,7 +221,7 @@ impl SuggestedMove {
         &self.from
     }
 
-    pub fn to(&self) -> &SuggestedMoveDestination {
+    pub fn to(&self) -> &StateBlockAddress {
         &self.to
     }
 
@@ -263,7 +246,7 @@ impl SuggestedMove {
                     .any(|prefix| synthetic_sources.contains(prefix));
                 (!needs_configuration).then(|| Self {
                     from: from.clone(),
-                    to: SuggestedMoveDestination(state_block_address(created)),
+                    to: state_block_address(created),
                 })
             })
             .collect()
@@ -292,70 +275,15 @@ impl InstanceCompanionMoves {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RecordedInstanceMoves {
-    recorded_instance: String,
-    companions: Vec<InstanceCompanionMoves>,
-    omitted_replaced: Vec<ResolvedResourceId>,
-}
-
-impl RecordedInstanceMoves {
-    pub fn recorded_instance(&self) -> &str {
-        &self.recorded_instance
-    }
-
-    pub fn companions(&self) -> &[InstanceCompanionMoves] {
-        &self.companions
-    }
-
-    pub fn omitted_replaced(&self) -> &[ResolvedResourceId] {
-        &self.omitted_replaced
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SuggestedMoves {
-    pairs: Vec<Option<SuggestedMove>>,
-    instances: Vec<RecordedInstanceMoves>,
+    pairs: Vec<SuggestedMove>,
+    companions: Vec<InstanceCompanionMoves>,
+    rematch_uncertain: Vec<String>,
 }
 
 impl SuggestedMoves {
-    pub fn into_parts(self) -> (Vec<Option<SuggestedMove>>, Vec<RecordedInstanceMoves>) {
-        (self.pairs, self.instances)
-    }
-}
-
-/// State rows concretely replaced by this plan, excluding deferred replacements.
-#[derive(Debug)]
-pub struct ConcreteReplacementRows {
-    ids: HashSet<ResolvedResourceId>,
-}
-
-impl ConcreteReplacementRows {
-    pub fn from_plan<S>(plan: &Plan<S>) -> Self {
-        let ids = plan
-            .replace_display_info()
-            .filter_map(
-                |replacement| match &plan.effects()[replacement.delete_idx] {
-                    Effect::Delete { id, .. } => Some(id.clone()),
-                    Effect::Read { .. }
-                    | Effect::Create(_)
-                    | Effect::ResumeCreate { .. }
-                    | Effect::Update { .. }
-                    | Effect::Import { .. }
-                    | Effect::Remove { .. }
-                    | Effect::Move(_)
-                    | Effect::ReleaseListKeys { .. }
-                    | Effect::Wait { .. }
-                    | Effect::DeferredCreate(_)
-                    | Effect::DeferredReplace(_) => None,
-                },
-            )
-            .collect();
-        Self { ids }
-    }
-
-    fn contains(&self, id: &ResolvedResourceId) -> bool {
-        self.ids.contains(id)
+    pub fn into_parts(self) -> (Vec<SuggestedMove>, Vec<InstanceCompanionMoves>, Vec<String>) {
+        (self.pairs, self.companions, self.rematch_uncertain)
     }
 }
 
@@ -363,65 +291,49 @@ fn state_block_address(id: &ResolvedResourceId) -> StateBlockAddress {
     StateBlockAddress::new(id.provider(), id.resource_type(), id.identity().clone())
 }
 
-enum ConfiguredDestination {
-    Unchanged,
-    Unique {
-        recorded: String,
-        current: String,
-        address: StateBlockAddress,
-    },
-    Ambiguous {
-        recorded: String,
-    },
+fn configured_instance(source: &ModuleSource) -> Option<&str> {
+    source.module_call()?.configured_unbound_outer_instance()
 }
 
-fn configured_destination<P: ValueKind, D>(
-    id: &ResolvedResourceId,
-    source_instances: &HashSet<&str>,
-    resources: &[impl AsRef<Resource<ModuleSource, P, AbsoluteBindingAddress, D>>],
-    deferred_for: &[DeferredDestinationTemplate<'_>],
-) -> ConfiguredDestination {
-    let Some((recorded, rest)) = split_instance_prefix(id.identity_str()) else {
-        return ConfiguredDestination::Unchanged;
-    };
-    if !source_instances.contains(recorded) {
-        return ConfiguredDestination::Unchanged;
+fn certain_rematches<'a>(
+    configured_instances: impl Iterator<Item = &'a str>,
+    state_rows: &[ResolvedResourceId],
+) -> BTreeMap<String, InstanceCompanionMoves> {
+    let mut configured_by_module: BTreeMap<_, BTreeSet<_>> = BTreeMap::new();
+    for prefix in configured_instances {
+        if let Some((module, _)) = parse_synthetic_instance_prefix(prefix) {
+            configured_by_module
+                .entry(module)
+                .or_default()
+                .insert(prefix);
+        }
     }
-    let address = state_block_address(id);
-    let instances = matching_declarations(&address, resources, deferred_for)
-        .filter(|(declaration, _)| {
-            declaration
-                .admissible_id()
-                .is_some_and(|declared| declared.provider_instance() == id.provider_instance())
-        })
-        .map(|(_, source)| {
-            source
-                .and_then(ModuleSource::module_call)
-                .and_then(|call| call.configured_unbound_outer_instance())
-        })
-        .collect::<BTreeSet<_>>();
-    let changed = instances
-        .iter()
-        .flatten()
-        .any(|current| *current != recorded);
-    if !changed {
-        return ConfiguredDestination::Unchanged;
+    let mut recorded_by_module: BTreeMap<_, BTreeSet<_>> = BTreeMap::new();
+    for row in state_rows {
+        if let Some((prefix, _)) = split_instance_prefix(row.identity_str())
+            && let Some((module, _)) = parse_synthetic_instance_prefix(prefix)
+        {
+            recorded_by_module.entry(module).or_default().insert(prefix);
+        }
     }
-    if instances.len() != 1 {
-        return ConfiguredDestination::Ambiguous {
-            recorded: recorded.to_owned(),
-        };
+    let mut certain = BTreeMap::new();
+    let empty = BTreeSet::new();
+    for (module, recorded) in recorded_by_module {
+        let configured = configured_by_module.get(module).unwrap_or(&empty);
+        let missing = recorded.difference(configured).collect::<Vec<_>>();
+        let added = configured.difference(&recorded).collect::<Vec<_>>();
+        if let ([recorded], [current]) = (missing.as_slice(), added.as_slice()) {
+            certain.insert(
+                (**recorded).to_owned(),
+                InstanceCompanionMoves {
+                    recorded_instance: (**recorded).to_owned(),
+                    current_instance: (**current).to_owned(),
+                    moves: Vec::new(),
+                },
+            );
+        }
     }
-    let current = instances
-        .into_iter()
-        .flatten()
-        .next()
-        .expect("one configured instance");
-    ConfiguredDestination::Unique {
-        recorded: recorded.to_owned(),
-        current: current.to_owned(),
-        address: address_under_instance(&address, current, rest),
-    }
+    certain
 }
 
 /// Resolve all pairs together: claiming one old instance disables its entire rematch.
@@ -430,7 +342,6 @@ pub fn suggest_live_moves<P: ValueKind, D>(
     resources: &[impl AsRef<Resource<ModuleSource, P, AbsoluteBindingAddress, D>>],
     deferred_for: &[DeferredDestinationTemplate<'_>],
     state_rows: impl IntoIterator<Item = ResolvedResourceId>,
-    replaced: &ConcreteReplacementRows,
 ) -> SuggestedMoves {
     let sources = pairs.iter().map(|(from, _)| from).collect::<HashSet<_>>();
     let source_instances = pairs
@@ -442,86 +353,93 @@ pub fn suggest_live_moves<P: ValueKind, D>(
     let pair_moves = pairs
         .iter()
         .map(|(from, created)| {
-            let to =
-                match configured_destination(created, &source_instances, resources, deferred_for) {
-                    ConfiguredDestination::Unique { address, .. } => address,
-                    ConfiguredDestination::Unchanged => state_block_address(created),
-                    ConfiguredDestination::Ambiguous { .. } => return None,
-                };
-            Some(SuggestedMove {
+            let address = state_block_address(created);
+            let to = split_instance_prefix(created.identity_str())
+                .and_then(|(prefix, rest)| {
+                    if !source_instances.contains(prefix) {
+                        return None;
+                    }
+                    let resource = resources
+                        .iter()
+                        .map(AsRef::as_ref)
+                        .find(|resource| &resource.id == created.as_inner())?;
+                    let current = resource
+                        .module_source
+                        .as_ref()
+                        .and_then(configured_instance)?;
+                    (current != prefix).then(|| address_under_instance(&address, current, rest))
+                })
+                .unwrap_or(address);
+            SuggestedMove {
                 from: from.clone(),
-                to: SuggestedMoveDestination(to),
-            })
+                to,
+            }
         })
         .collect();
-    let mut companions: BTreeMap<(String, String), Vec<SuggestedMove>> = BTreeMap::new();
-    let mut omitted: BTreeMap<String, Vec<ResolvedResourceId>> = BTreeMap::new();
+    let state_rows = state_rows.into_iter().collect::<Vec<_>>();
+    let mut companions = certain_rematches(
+        resources
+            .iter()
+            .map(AsRef::as_ref)
+            .filter_map(|resource| resource.module_source.as_ref())
+            .chain(
+                deferred_for
+                    .iter()
+                    .filter_map(|template| template.module_source),
+            )
+            .filter_map(configured_instance),
+        &state_rows,
+    );
+    let mut rematch_uncertain = BTreeSet::new();
     for row in state_rows {
         if sources.contains(&row) {
             continue;
         }
-        match configured_destination(&row, &source_instances, resources, deferred_for) {
-            ConfiguredDestination::Unique {
-                recorded,
-                current,
-                address,
-            } => {
-                if replaced.contains(&row) {
-                    omitted.entry(recorded).or_default().push(row);
-                } else {
-                    companions
-                        .entry((recorded, current))
-                        .or_default()
-                        .push(SuggestedMove {
-                            from: row,
-                            to: SuggestedMoveDestination(address),
-                        });
-                }
+        let Some((recorded, rest)) = split_instance_prefix(row.identity_str()) else {
+            continue;
+        };
+        if !source_instances.contains(recorded) {
+            continue;
+        }
+        let address = state_block_address(&row);
+        let mut declared = false;
+        let mut changed_instance = false;
+        for (declaration, source) in matching_declarations(&address, resources, deferred_for) {
+            if declaration
+                .admissible_id()
+                .is_some_and(|id| id.provider_instance() == row.provider_instance())
+            {
+                declared = true;
+                changed_instance |= source
+                    .and_then(configured_instance)
+                    .is_some_and(|current| current != recorded);
             }
-            ConfiguredDestination::Ambiguous { recorded } => {
-                omitted.entry(recorded).or_default().push(row);
-            }
-            ConfiguredDestination::Unchanged => {}
+        }
+        if !declared {
+            continue;
+        }
+        if let Some(group) = companions.get_mut(recorded) {
+            let to = address_under_instance(&address, &group.current_instance, rest);
+            group.moves.push(SuggestedMove { from: row, to });
+        } else if changed_instance {
+            rematch_uncertain.insert(recorded.to_owned());
         }
     }
-    let key = |id: &ResolvedResourceId| {
-        (
-            id.display_type(),
-            id.identity_str().to_owned(),
-            id.provider_instance().map(str::to_owned),
-        )
-    };
-    let mut instances: BTreeMap<String, RecordedInstanceMoves> = BTreeMap::new();
-    for ((recorded, current), mut moves) in companions {
-        moves.sort_by_key(|movement| key(movement.from()));
-        instances
-            .entry(recorded.clone())
-            .or_insert_with(|| RecordedInstanceMoves {
-                recorded_instance: recorded.clone(),
-                companions: Vec::new(),
-                omitted_replaced: Vec::new(),
-            })
-            .companions
-            .push(InstanceCompanionMoves {
-                recorded_instance: recorded,
-                current_instance: current,
-                moves,
-            });
-    }
-    for (recorded, mut rows) in omitted {
-        rows.sort_by_key(key);
-        instances
-            .entry(recorded.clone())
-            .or_insert_with(|| RecordedInstanceMoves {
-                recorded_instance: recorded,
-                companions: Vec::new(),
-                omitted_replaced: Vec::new(),
-            })
-            .omitted_replaced = rows;
+    companions.retain(|_, group| !group.moves.is_empty());
+    for group in companions.values_mut() {
+        group.moves.sort_by_key(|movement| {
+            let id = movement.from();
+            (
+                id.display_type(),
+                id.identity_str().to_owned(),
+                id.provider_instance().map(str::to_owned),
+            )
+        });
     }
     SuggestedMoves {
         pairs: pair_moves,
-        instances: instances.into_values().collect(),
+        companions: companions.into_values().collect(),
+        rematch_uncertain: rematch_uncertain.into_iter().collect(),
     }
 }
 

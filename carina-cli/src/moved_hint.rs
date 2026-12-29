@@ -15,8 +15,7 @@ use carina_core::resource::{
 };
 use carina_core::schema::{SchemaRegistry, ValidatedResourceSchema};
 use carina_core::state_block_destination::{
-    ConcreteReplacementRows, DeferredDestinationTemplate, RecordedInstanceMoves, SuggestedMove,
-    suggest_live_moves,
+    DeferredDestinationTemplate, InstanceCompanionMoves, SuggestedMove, suggest_live_moves,
 };
 
 pub enum HintAddressSource<'a, R = ResolvedResource, S = ModuleSource> {
@@ -51,7 +50,11 @@ pub enum MovedBlockHint {
     Suggest(MatchedPair),
     /// A connected group for which Carina cannot choose pairs safely.
     Ambiguous(AmbiguousGroup),
-    Companions(RecordedInstanceMoves, String),
+    Companions(InstanceCompanionMoves),
+    RematchUncertain {
+        recorded: Vec<String>,
+        command: String,
+    },
     Replan {
         from: ResolvedResourceId,
         created: ResolvedResourceId,
@@ -209,45 +212,34 @@ impl fmt::Display for MovedBlockHint {
                     "Add a moved block for each pair that is the same resource to keep those resources."
                 )
             }
-            Self::Companions(instance, command) => {
-                for (group_index, group) in instance.companions().iter().enumerate() {
-                    if group_index > 0 {
-                        writeln!(f)?;
-                        writeln!(f)?;
-                    }
-                    writeln!(
-                        f,
-                        "Warning: the module call recorded in state as '{}' now has the address '{}' because its arguments changed. If you add a moved block suggested above for this module call, Carina no longer matches the call's other resources to state automatically. Add these blocks too, or those resources are destroyed and created again:",
-                        group.recorded_instance(),
-                        group.current_instance()
-                    )?;
-                    for (index, movement) in group.moves().iter().enumerate() {
-                        writeln!(f)?;
-                        if index > 0 {
-                            writeln!(f)?;
-                        }
-                        render_moved_block(f, movement)?;
-                    }
-                }
-                if !instance.omitted_replaced().is_empty() {
-                    if !instance.companions().is_empty() {
-                        writeln!(f)?;
+            Self::Companions(group) => {
+                writeln!(
+                    f,
+                    "Warning: the module call recorded in state as '{}' now has the address '{}' because its arguments changed. If you add a moved block suggested above for this module call, Carina no longer matches the call's other resources to state automatically. Add these blocks too to keep that match; without them, those resources are destroyed and created again:",
+                    group.recorded_instance(),
+                    group.current_instance()
+                )?;
+                for (index, movement) in group.moves().iter().enumerate() {
+                    writeln!(f)?;
+                    if index > 0 {
                         writeln!(f)?;
                     }
-                    writeln!(
-                        f,
-                        "Warning: this plan already replaces other resources of the module call recorded in state as '{}', so no moved block is printed for them:",
-                        instance.recorded_instance()
-                    )?;
-                    for id in instance.omitted_replaced() {
-                        writeln!(f, "  - {}", render_address(id))?;
-                    }
-                    write!(
-                        f,
-                        "After adding the moved blocks above, run `{command}` again; it may suggest blocks for them."
-                    )?;
+                    render_moved_block(f, movement)?;
                 }
                 Ok(())
+            }
+            Self::RematchUncertain { recorded, command } => {
+                writeln!(
+                    f,
+                    "Warning: more than one call to the same module was changed, added or removed, so Carina cannot tell which call the other resources of these recorded module calls belong to:"
+                )?;
+                for prefix in recorded {
+                    writeln!(f, "  - '{prefix}'")?;
+                }
+                write!(
+                    f,
+                    "If you add the moved blocks above, Carina no longer matches those resources to state automatically. Before applying, run `{command}` again and add the blocks it prints, until it prints no new block. Resources that still have no block are destroyed and created again."
+                )
             }
             Self::Replan {
                 from,
@@ -266,7 +258,7 @@ impl fmt::Display for MovedBlockHint {
 }
 
 fn render_moved_block(f: &mut fmt::Formatter<'_>, movement: &SuggestedMove) -> fmt::Result {
-    let to = movement.to().address();
+    let to = movement.to();
     writeln!(f, "  moved {{")?;
     writeln!(f, "    from = {}", render_address(movement.from()))?;
     writeln!(
@@ -314,7 +306,6 @@ fn match_moved_pairs<S>(
         replacement_deletes.insert(replacement.delete_idx);
     }
 
-    let replaced_rows = ConcreteReplacementRows::from_plan(plan);
     let destroyed = plan
         .effects()
         .iter()
@@ -459,7 +450,6 @@ fn match_moved_pairs<S>(
             .map(|(_, component)| component)
             .collect(),
         pairs,
-        replaced_rows,
     })
 }
 
@@ -475,7 +465,7 @@ pub fn detect_moved_block_hints<S, P: ValueKind, D>(
     >,
 ) -> carina_core::provider::HostResult<MovedBlockHints> {
     let command = ProjectCommand::new("plan", addresses.source_dir()).to_string();
-    let (matches, destinations, companions) = match addresses {
+    let (matches, destinations, companions, rematch_uncertain) = match addresses {
         HintAddressSource::LiveConfiguration {
             plan,
             resources,
@@ -485,7 +475,7 @@ pub fn detect_moved_block_hints<S, P: ValueKind, D>(
         } => {
             let matches = match_moved_pairs(plan, prior, schemas, comparison_provider)?;
             let deferred_for = live_deferred_for(plan, residual_deferred_for);
-            let (moves, companions) = suggest_live_moves(
+            let (moves, companions, rematch_uncertain) = suggest_live_moves(
                 &matches.pairs,
                 resources,
                 &deferred_for,
@@ -493,19 +483,16 @@ pub fn detect_moved_block_hints<S, P: ValueKind, D>(
                     .into_iter()
                     .flat_map(|state| state.resources())
                     .map(|row| row.id()),
-                &matches.replaced_rows,
             )
             .into_parts();
             (
                 matches,
                 moves
                     .into_iter()
-                    .map(|movement| match movement {
-                        Some(movement) => PairDestination::Block(movement),
-                        None => PairDestination::Omitted,
-                    })
+                    .map(PairDestination::Block)
                     .collect::<Vec<_>>(),
                 companions,
+                rematch_uncertain,
             )
         }
         HintAddressSource::SavedPlan {
@@ -520,45 +507,45 @@ pub fn detect_moved_block_hints<S, P: ValueKind, D>(
                     None => PairDestination::Replan(command.clone()),
                 })
                 .collect();
-            (matches, moves, Vec::new())
+            (matches, moves, Vec::new(), Vec::new())
         }
     };
     let mut destinations = destinations.into_iter();
     let mut hints = matches
         .components
         .into_iter()
-        .filter_map(|component| match component {
+        .map(|component| match component {
             MatchComponent::Pair { from, created } => {
                 match destinations
                     .next()
                     .expect("one resolved destination per pair")
                 {
                     PairDestination::Block(movement) => {
-                        Some(MovedBlockHint::Suggest(MatchedPair::new(movement, created)))
+                        MovedBlockHint::Suggest(MatchedPair::new(movement, created))
                     }
-                    PairDestination::Replan(command) => Some(MovedBlockHint::Replan {
+                    PairDestination::Replan(command) => MovedBlockHint::Replan {
                         from,
                         created,
                         command,
-                    }),
-                    PairDestination::Omitted => None,
+                    },
                 }
             }
-            MatchComponent::Ambiguous(group) => Some(MovedBlockHint::Ambiguous(group)),
+            MatchComponent::Ambiguous(group) => MovedBlockHint::Ambiguous(group),
         })
         .collect::<Vec<_>>();
-    hints.extend(
-        companions
-            .into_iter()
-            .map(|group| MovedBlockHint::Companions(group, command.clone())),
-    );
+    hints.extend(companions.into_iter().map(MovedBlockHint::Companions));
+    if !rematch_uncertain.is_empty() {
+        hints.push(MovedBlockHint::RematchUncertain {
+            recorded: rematch_uncertain,
+            command,
+        });
+    }
     Ok(MovedBlockHints(hints))
 }
 
 struct MoveMatches {
     components: Vec<MatchComponent>,
     pairs: Vec<(ResolvedResourceId, ResolvedResourceId)>,
-    replaced_rows: ConcreteReplacementRows,
 }
 
 enum MatchComponent {
@@ -572,7 +559,6 @@ enum MatchComponent {
 enum PairDestination {
     Block(SuggestedMove),
     Replan(String),
-    Omitted,
 }
 
 fn live_deferred_for<'a>(

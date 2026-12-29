@@ -311,6 +311,54 @@ fn pair_warning(from: &str, created: &str) -> String {
     )
 }
 
+fn pair_warning_to(from: &str, created: &str, to: &str) -> String {
+    pair_warning(from, created).replace(
+        &format!("    to   = mock.test.resource '{created}'"),
+        &format!("    to   = mock.test.resource '{to}'"),
+    )
+}
+
+fn uncertain_warning(recorded: &[&str], dir: &std::path::Path) -> String {
+    let command = carina_core::hint::ProjectCommand::new("plan", dir);
+    let calls = recorded
+        .iter()
+        .map(|prefix| format!("  - '{prefix}'\n"))
+        .collect::<String>();
+    format!(
+        "Warning: more than one call to the same module was changed, added or removed, so Carina cannot tell which call the other resources of these recorded module calls belong to:\n{calls}If you add the moved blocks above, Carina no longer matches those resources to state automatically. Before applying, run `{command}` again and add the blocks it prints, until it prints no new block. Resources that still have no block are destroyed and created again.\n"
+    )
+}
+
+fn assert_identifiers_kept<'a>(
+    before: impl IntoIterator<Item = &'a serde_json::Value>,
+    after: &serde_json::Value,
+    label: &str,
+) {
+    for old in before {
+        assert!(
+            rows(after)
+                .iter()
+                .any(|new| identifier(new) == identifier(old)),
+            "{label}: lost identifier {} from {}",
+            identifier(old),
+            old["identity"]
+        );
+    }
+}
+
+fn apply_moves(scenario: &Scenario, label: &str) -> serde_json::Value {
+    assert_success(
+        &format!("{label}: apply moves"),
+        &scenario.carina(&["apply", ".", "--auto-approve"]),
+    );
+    let next = assert_success(
+        &format!("{label}: plan after moves"),
+        &scenario.carina(&["plan", "."]),
+    );
+    assert!(next.contains("No changes."), "{label}:\n{next}");
+    scenario.state()
+}
+
 fn expected_warning(number: u8) -> Option<String> {
     match number {
         2 | 7 => Some(pair_warning(
@@ -319,11 +367,25 @@ fn expected_warning(number: u8) -> Option<String> {
         )),
         3 => Some(pair_warning("i.first", "i.second")),
         5 => Some(format!(
-            "Warning: this plan destroys mock.test.resource '{OLD}.first' and creates mock.test.resource '{OLD}.second', whose configured create-only values match. If they are the same resource, add this block to keep it instead of replacing it:\n\n  moved {{\n    from = mock.test.resource '{OLD}.first'\n    to   = mock.test.resource '{NEW}.second'\n  }}\n\nWarning: the module call recorded in state as '{OLD}' now has the address '{NEW}' because its arguments changed. If you add a moved block suggested above for this module call, Carina no longer matches the call's other resources to state automatically. Add these blocks too, or those resources are destroyed and created again:\n\n  moved {{\n    from = mock.test.resource '{OLD}.stay'\n    to   = mock.test.resource '{NEW}.stay'\n  }}\n"
+            "Warning: this plan destroys mock.test.resource '{OLD}.first' and creates mock.test.resource '{OLD}.second', whose configured create-only values match. If they are the same resource, add this block to keep it instead of replacing it:\n\n  moved {{\n    from = mock.test.resource '{OLD}.first'\n    to   = mock.test.resource '{NEW}.second'\n  }}\n\nWarning: the module call recorded in state as '{OLD}' now has the address '{NEW}' because its arguments changed. If you add a moved block suggested above for this module call, Carina no longer matches the call's other resources to state automatically. Add these blocks too to keep that match; without them, those resources are destroyed and created again:\n\n  moved {{\n    from = mock.test.resource '{OLD}.stay'\n    to   = mock.test.resource '{NEW}.stay'\n  }}\n"
         )),
         10 => Some(format!(
             "Warning: the following destroyed and created resources have matching create-only values, but Carina cannot tell which pairs belong together:\nDestroyed:\n  - mock.test.resource '{OLD}.f1'\n  - mock.test.resource '{OLD}.f2'\nCreated:\n  - mock.test.resource '{OLD}.s1'\n  - mock.test.resource '{OLD}.s2'\nAdd a moved block for each pair that is the same resource to keep those resources.\n"
         )),
+        18 => Some(
+            pair_warning_to(
+                "m_be586f3144fb4314.first",
+                "m_be586f3144fb4314.second",
+                "m_7640ce3740791111.second",
+            ) + "\n"
+                + &pair_warning_to(
+                    &format!("{OLD}.first"),
+                    &format!("{OLD}.second"),
+                    &format!("{NEW}.second"),
+                )
+                + "\n"
+                + &uncertain_warning(&["m_be586f3144fb4314", OLD], std::path::Path::new(".")),
+        ),
         20 => Some(pair_warning("first", &format!("{OLD}.second"))),
         _ => None,
     }
@@ -331,6 +393,7 @@ fn expected_warning(number: u8) -> Option<String> {
 
 fn round_trip(case: &Case) {
     let scenario = prepare(case);
+    let before = scenario.state();
     let state = fs::read(scenario.project.join("carina.state.json")).unwrap();
     let printed = warning(&scenario.carina(&["plan", "."]));
     if let Some(expected) = expected_warning(case.number) {
@@ -356,13 +419,36 @@ fn round_trip(case: &Case) {
         );
         return;
     };
-    assert_eq!(
-        paste_printed_blocks(&scenario, &printed),
-        moves,
-        "case {:02}: printed block count",
-        case.number
-    );
-    let plan = assert_success("plan pasted warnings", &scenario.carina(&["plan", "."]));
+    let plan = if matches!(case.number, 18 | 21) {
+        assert_eq!(
+            printed_blocks(&printed).len(),
+            2,
+            "case {:02}: only renamed resources",
+            case.number
+        );
+        assert!(
+            printed.contains("more than one call to the same module was changed, added or removed"),
+            "case {:02}:\n{printed}",
+            case.number
+        );
+        iterate_printed_moves(
+            &scenario,
+            &format!("case {:02}", case.number),
+            |round, _, warning, _| {
+                if round == 0 {
+                    assert_eq!(warning, printed);
+                }
+            },
+        )
+    } else {
+        assert_eq!(
+            paste_printed_blocks(&scenario, &printed),
+            moves,
+            "case {:02}: printed block count",
+            case.number
+        );
+        assert_success("plan pasted warnings", &scenario.carina(&["plan", "."]))
+    };
     let expected =
         format!("Plan: {add} to add, {change} to change, {destroy} to destroy, {moves} to move.");
     assert_eq!(
@@ -371,16 +457,10 @@ fn round_trip(case: &Case) {
         "case {:02}:\n{plan}",
         case.number
     );
-    assert_success(
-        "apply pasted warnings",
-        &scenario.carina(&["apply", ".", "--auto-approve"]),
-    );
-    let next = assert_success("plan after pasted moves", &scenario.carina(&["plan", "."]));
-    assert!(
-        next.contains("No changes."),
-        "case {:02}:\n{next}",
-        case.number
-    );
+    let after = apply_moves(&scenario, &format!("case {:02}", case.number));
+    if matches!(case.number, 18 | 21) {
+        assert_identifiers_kept(rows(&before), &after, &format!("case {:02}", case.number));
+    }
 }
 
 fn run_pasteable_cases(shard: usize) {
@@ -524,37 +604,40 @@ fn declarations_sharing_a_recorded_instance_keep_their_own_destinations() {
                 counts: None,
             });
             let before = scenario.state();
-            let final_plan = iterate_printed_moves(&scenario, &label, |_, _, _, _| {});
+            let final_plan = iterate_printed_moves(
+                &scenario,
+                &label,
+                |round, _, printed, blocks| {
+                    if round == 0 {
+                        assert!(
+                            !printed.contains("because its arguments changed"),
+                            "{label}:\n{printed}"
+                        );
+                        if form.starts_with("t14") {
+                            assert_eq!(blocks.len(), 1, "{label}: only the renamed resource");
+                            assert!(printed.contains("more than one call to the same module was changed, added or removed"), "{label}:\n{printed}");
+                        } else {
+                            assert_eq!(blocks.len(), 1, "{label}: the renamed loop child");
+                            assert!(
+                                !printed.contains("more than one call"),
+                                "{label}: no untouched row needs guidance:\n{printed}"
+                            );
+                        }
+                    }
+                },
+            );
             assert!(
                 final_plan.contains("0 to destroy"),
                 "{label}:\n{final_plan}"
             );
-            assert_success(
-                &format!("{label}: apply moves"),
-                &scenario.carina(&["apply", ".", "--auto-approve"]),
-            );
-            let after = scenario.state();
-            for old in rows(&before) {
-                assert!(
-                    rows(&after)
-                        .iter()
-                        .any(|new| identifier(new) == identifier(old)),
-                    "{label}: lost identifier {} from {}",
-                    identifier(old),
-                    old["identity"]
-                );
-            }
-            let next = assert_success(
-                &format!("{label}: plan after moves"),
-                &scenario.carina(&["plan", "."]),
-            );
-            assert!(next.contains("No changes."), "{label}:\n{next}");
+            let after = apply_moves(&scenario, &label);
+            assert_identifiers_kept(rows(&before), &after, &label);
         }
     }
 }
 
 #[test]
-fn wrongly_rematched_calls_converge_without_moving_replaced_companions() {
+fn wrongly_rematched_calls_converge_after_replanning() {
     let two = |dev: &str, prod: &str| {
         call("dev", dev, "") + &format!("m {{ n = 'prod' c = '{prod}' }}\n")
     };
@@ -592,6 +675,16 @@ fn wrongly_rematched_calls_converge_without_moving_replaced_companions() {
                             .any(|line| line.starts_with("  from = ") && line.ends_with(".stay'"))),
                         "form {form}:\n{printed}"
                     );
+                    assert!(
+                        printed.contains(
+                            "more than one call to the same module was changed, added or removed"
+                        ),
+                        "form {form}:\n{printed}"
+                    );
+                    assert!(
+                        !printed.contains("already replaces"),
+                        "form {form}:\n{printed}"
+                    );
                     if form == "B" {
                         let old = "m_de5cf619d9db89f8";
                         let command = carina_core::hint::ProjectCommand::new(
@@ -599,9 +692,8 @@ fn wrongly_rematched_calls_converge_without_moving_replaced_companions() {
                             std::path::Path::new("."),
                         );
                         let expected = pair_warning(&format!("{old}.first"), "second")
-                            + &format!(
-                                "\nWarning: this plan already replaces other resources of the module call recorded in state as '{old}', so no moved block is printed for them:\n  - mock.test.resource '{old}.stay'\nAfter adding the moved blocks above, run `{command}` again; it may suggest blocks for them.\n"
-                            );
+                            + "\n"
+                            + &uncertain_warning(&[old], std::path::Path::new("."));
                         assert_eq!(printed, expected, "form B: first warning");
                         let explicit_dir = scenario.project.join(".");
                         let argument = explicit_dir.to_str().unwrap();
@@ -640,6 +732,175 @@ fn wrongly_rematched_calls_converge_without_moving_replaced_companions() {
         );
         assert!(next.contains("No changes."), "form {form}:\n{next}");
     }
+}
+
+fn module_prefix(source: &str) -> String {
+    let context =
+        carina_core::parser::ProviderContext::new(carina_core::EnvironmentSnapshot::empty());
+    let parsed =
+        carina_core::parser::parse_file(source, std::path::Path::new("main.crn"), &context)
+            .unwrap();
+    carina_core::module_resolver::instance_prefix_for_call(&parsed.module_calls[0])
+}
+
+#[test]
+fn concrete_renames_and_updates_survive_overlapping_unknown_templates() {
+    let dev = |comment| format!("m {{ n = 'dev' c = '{comment}' l = ['g1', 'g2'] }}\n");
+    let main = |calls: String| "let m = use { source = './mod' }\n".to_owned() + &calls;
+    let body = |binding, first| {
+        let loop_body = format!(
+            "let {binding} = for (_, x) in l {{ mock.test.resource {{ name = \"${{n}}-${{x}}\" comment = c }} }}\n"
+        );
+        let stay = resource("stay", "\"${n}-stay\"").replace("let stay = ", "");
+        (if first {
+            resource("first", "n")
+        } else {
+            String::new()
+        }) + &loop_body
+            + &stay
+    };
+    for (label, rename_loop) in [("F2 rename", true), ("F3 update", false)] {
+        let scenario = Scenario::new();
+        scenario.write(
+            "mod/arguments.crn",
+            "arguments { n: String c: String l: list(String) }\n",
+        );
+        scenario.producer("p");
+        let initial = main(dev("v2"));
+        let old = module_prefix(&initial);
+        scenario.write("main.crn", &initial);
+        scenario.write("mod/main.crn", &body("rs", !rename_loop));
+        assert_success(label, &scenario.carina(&["apply", ".", "--auto-approve"]));
+        let before = scenario.state();
+        scenario.producer("q");
+        let current = module_prefix(&main(dev("v1")));
+        let mut after =
+            main(dev("v1") + "m { n = 'prod' c = 'v4' l = producer.generated_strings }\n");
+        if !rename_loop {
+            after += "let second = mock.test.resource { name = 'dev' comment = 'v2' }\n";
+        }
+        scenario.write("main.crn", &after);
+        scenario.write(
+            "mod/main.crn",
+            &body(if rename_loop { "ts" } else { "rs" }, false),
+        );
+        iterate_printed_moves(&scenario, label, |round, plan, printed, blocks| {
+            if round != 0 {
+                return;
+            }
+            assert!(
+                printed.contains(
+                    "more than one call to the same module was changed, added or removed"
+                ),
+                "{label}:\n{printed}"
+            );
+            assert!(!printed.contains("already replaces"), "{label}:\n{printed}");
+            assert_eq!(
+                warning(&scenario.carina(&["apply", "."])),
+                printed,
+                "{label}: live apply warning"
+            );
+            assert_eq!(
+                scenario.state(),
+                before,
+                "{label}: cancelled apply changed state"
+            );
+            if rename_loop {
+                assert_eq!(blocks.len(), 2, "{label}: concrete rename blocks");
+                for index in 0..2 {
+                    assert!(
+                        blocks.iter().any(|block| block
+                            .contains(&format!("from = mock.test.resource '{old}.rs[{index}]'"))
+                            && block.contains(&format!(
+                                "to   = mock.test.resource '{current}.ts[{index}]'"
+                            ))),
+                        "{label}: missing rename {index}:\n{printed}"
+                    );
+                }
+            } else {
+                for index in 0..2 {
+                    assert!(
+                        plan.contains(&format!("~ mock.test.resource {old}.rs[{index}]")),
+                        "{label}: loop child must be updated:\n{plan}"
+                    );
+                }
+                assert!(
+                    !blocks.iter().any(|block| block.contains(".rs[")),
+                    "{label}: no loop companions in the first round:\n{printed}"
+                );
+            }
+        });
+        let after = apply_moves(&scenario, label);
+        assert_identifiers_kept(
+            rows(&before).iter().filter(|row| {
+                row["identity"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with(&format!("{old}."))
+            }),
+            &after,
+            label,
+        );
+    }
+}
+
+#[test]
+fn uncertain_unmatched_resources_without_create_only_values_are_recreated() {
+    let mut case = cases().into_iter().find(|case| case.number == 18).unwrap();
+    let free = "let free = mock.example.thing { name = c }\n";
+    case.before.files = vec![("mod/main.crn", resource("first", "n") + free)];
+    case.after.files = vec![("mod/main.crn", resource("second", "n") + free)];
+    let scenario = prepare(&case);
+    let plan = iterate_printed_moves(
+        &scenario,
+        "unmatched free resources",
+        |round, plan, _, _| {
+            if round == 0 {
+                assert_eq!(
+                    plan.lines()
+                        .filter(
+                            |line| line.contains("~ mock.example.thing") && line.contains(".free")
+                        )
+                        .count(),
+                    2,
+                    "{plan}"
+                );
+            }
+        },
+    );
+    assert_eq!(
+        plan.lines().find(|line| line.starts_with("Plan:")),
+        Some("Plan: 2 to add, 2 to change, 2 to destroy, 2 to move."),
+        "{plan}"
+    );
+}
+
+#[test]
+fn certain_companions_preserve_replacements_as_replacements() {
+    let stay = resource("stay", "\"${n}-${c}\"");
+    let scenario = prepare(&Case {
+        number: 28,
+        before: Config::new(call("a", "x", ""), resource("first", "n") + &stay),
+        after: Config::new(call("a", "y", ""), resource("second", "n") + &stay),
+        counts: None,
+    });
+    let printed = warning(&scenario.carina(&["plan", "."]));
+    assert_eq!(paste_printed_blocks(&scenario, &printed), 2, "{printed}");
+    let plan = assert_success(
+        "plan certain replacement companion",
+        &scenario.carina(&["plan", "."]),
+    );
+    assert!(
+        plan.lines()
+            .any(|line| line.contains(&format!("{NEW}.stay")) && line.contains("must be replaced")),
+        "{plan}"
+    );
+    assert_eq!(
+        plan.lines().find(|line| line.starts_with("Plan:")),
+        Some("Plan: 0 to add, 1 to change, 1 to replace, 0 to destroy, 2 to move."),
+        "{plan}"
+    );
+    apply_moves(&scenario, "certain replacement companion");
 }
 
 #[test]
