@@ -1,6 +1,6 @@
 let up = upstream_state { source = "../up" }
 // Inferred collection kinds admit compatible struct and list(struct) values.
-let attributes = mock.example.consumer {
+let attribute_consumer = mock.example.consumer {
   name = "attributes"
 }
 let shapes = mock.test.resource {

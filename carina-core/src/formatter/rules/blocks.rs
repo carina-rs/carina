@@ -2,6 +2,7 @@
 
 use super::super::cst::{CstChild, CstNode, NodeKind, Token};
 use super::super::format::Formatter;
+use super::super::parser::Rule;
 use super::super::writer::{BlankLines, BlockGap};
 
 impl Formatter {
@@ -78,22 +79,6 @@ impl Formatter {
         for (i, child) in children.iter().enumerate() {
             match child {
                 CstChild::Token(token) => {
-                    // Retain the existing keyword-as-name handling (#4915).
-                    if i == 1
-                        && matches!(
-                            kind,
-                            NodeKind::ProviderBlock
-                                | NodeKind::ProviderExpr
-                                | NodeKind::BackendBlock
-                                | NodeKind::WaitExpr
-                                | NodeKind::FnDef
-                        )
-                        && children[0]
-                            .first_token()
-                            .is_some_and(|first| first.text == token.text)
-                    {
-                        continue;
-                    }
                     // The old fn formatter omits a trailing parameter comma.
                     if kind == NodeKind::FnDef
                         && token.text == ","
@@ -101,7 +86,7 @@ impl Formatter {
                     {
                         continue;
                     }
-                    let in_keyword = kind == NodeKind::ForExpr && token.text == "in";
+                    let in_keyword = token.rule == Rule::kw_in;
                     if in_keyword {
                         self.writer.space();
                     }

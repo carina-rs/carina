@@ -134,12 +134,7 @@ impl<'a> DiagnosticFileText<'a> {
             .ok()
             .map(super::PreprocessedFile::from_preprocessed)
             .and_then(|file| {
-                let pairs = file.syntax_for_secret_classification()?;
-                let mut protected = SecretOwnedRanges(
-                    pairs
-                        .flat_map(|pair| SecretOwnedRanges::from_pair(pair).0)
-                        .collect(),
-                );
+                let mut protected = file.syntax_for_secret_classification()?;
                 for region in &mut protected.0 {
                     region.owned = file.original_byte(region.owned.start)
                         ..file.original_byte(region.owned.end);
@@ -317,6 +312,30 @@ impl<'a> LintSource<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reserved_name_failures_still_classify_secret_owned_text() {
+        let source = "let text = <<EOF\nfirst\nsecond\nEOF\nlet let = secret('CANARY')\n";
+        let file = crate::parser::preprocess_file(source).unwrap();
+        let error = file.parse().unwrap_err();
+        assert!(matches!(
+            error,
+            crate::parser::ParseError::Leaf(crate::parser::ParseErrorLeaf::KeywordAsName { .. })
+        ));
+        for text in [error.to_string(), format!("{error:?}")] {
+            assert!(!text.contains("CANARY"), "{text}");
+        }
+        let text = DiagnosticFileText::new(source);
+        assert!(!text.is_protected_failure());
+        let lint = LintSource::new(&text).unwrap();
+        assert!(!lint.text().contains("CANARY"));
+        assert!(lint.text().contains("let let"));
+        assert_eq!(lint.protected.iter().count(), 1);
+        let region = lint.protected.iter().next().unwrap();
+        assert_eq!(&source[region.owned()], "secret('CANARY')");
+        assert_eq!(&source[region.anchor()], "secret");
+    }
+
     #[test]
     fn round7_indexed_positions_and_secret_intervals_match_reference() {
         let source = "let Bad = '😀é'\nlet hidden = secret('CANARY')\nlet next = secret('OTHER')\n";

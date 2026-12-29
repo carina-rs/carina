@@ -174,6 +174,7 @@ impl DuplicateDeclaration {
             | parser::ParseErrorLeaf::ValueWalk(_)
             | parser::ParseErrorLeaf::ProtectedFile(_)
             | parser::ParseErrorLeaf::Syntax(_)
+            | parser::ParseErrorLeaf::KeywordAsName { .. }
             | parser::ParseErrorLeaf::RequireOutsideArguments { .. }
             | parser::ParseErrorLeaf::InvalidExpression { .. }
             | parser::ParseErrorLeaf::ForKey(_)

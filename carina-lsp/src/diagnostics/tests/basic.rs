@@ -38,6 +38,49 @@ fn provider_instance_routing_is_reported_once_for_multifile_directory() {
 }
 
 #[test]
+fn undefined_attribute_hints_only_suggest_declarable_names() {
+    for (name, expected) in [
+        (
+            "validation",
+            "Undefined resource 'validation' in attributes 'output'.",
+        ),
+        (
+            "missing",
+            "Undefined resource 'missing' in attributes 'output'. Define it with 'let missing = ...'",
+        ),
+    ] {
+        let source = format!("attributes {{ output = {name} }}\n");
+        let diagnostics = test_engine().analyze(&create_document(&source), None);
+        let findings: Vec<_> = diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.message.starts_with("Undefined resource '"))
+            .collect();
+        assert_eq!(findings.len(), 1, "{diagnostics:#?}");
+        assert_eq!(findings[0].message, expected);
+    }
+}
+
+#[test]
+fn undefined_reference_hints_only_suggest_declarable_names() {
+    for (name, expected) in [
+        ("validation", "Undefined resource: 'validation'."),
+        (
+            "missing",
+            "Undefined resource: 'missing'. Define it with 'let missing = <provider>.<service>.<Type> { ... }'",
+        ),
+    ] {
+        let source = format!("provider mock {{ region = {name}.name }}\n");
+        let diagnostics = test_engine().analyze(&create_document(&source), None);
+        let findings: Vec<_> = diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.message.starts_with("Undefined resource: '"))
+            .collect();
+        assert_eq!(findings.len(), 1, "{diagnostics:#?}");
+        assert_eq!(findings[0].message, expected);
+    }
+}
+
+#[test]
 fn provider_config_enum_accepts_identity_or_configured_provider_namespace_only() {
     for (provider_name, raw) in [
         ("awscc", "awscc.Region.ap_northeast_1"),
@@ -98,6 +141,64 @@ fn provider_placeholder_attribute_does_not_hide_invalid_region() {
         }),
         "the placeholder in profile must not suppress validation of region: {diagnostics:#?}",
     );
+}
+
+#[test]
+fn keyword_name_diagnostics_match_parser_messages_and_name_ranges() {
+    let mut failures = Vec::new();
+    for (case, fragment, word) in [
+        ("let", "let @ = 'x'\n", "let"),
+        (
+            "for",
+            "for @ in [] { mock.test.resource { name = 'r' } }\n",
+            "for",
+        ),
+        ("fn name", "fn @(a: String) { 'x' }\n", "fn"),
+        ("fn parameter", "fn f(@: String) { 'x' }\n", "true"),
+        ("arguments", "arguments {\n  @: String\n}\n", "require"),
+        ("attributes", "attributes {\n  @ = 'x'\n}\n", "attributes"),
+        ("exports", "exports {\n  @ = 'x'\n}\n", "false"),
+    ] {
+        let offset = fragment.find('@').unwrap();
+        let source = fragment.replace('@', word);
+        let prefix = &source[..offset];
+        let line = prefix.bytes().filter(|byte| *byte == b'\n').count() as u32;
+        let column = prefix.rsplit('\n').next().unwrap().chars().count() as u32;
+        let expected = (
+            format!("`{word}` is a keyword and cannot be used as a name"),
+            Range::new(
+                Position::new(line, column),
+                Position::new(line, column + word.len() as u32),
+            ),
+        );
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(directory.path().join("providers.crn"), "provider mock {}\n").unwrap();
+        std::fs::write(
+            directory.path().join("exports.crn"),
+            "exports { result = 'x' }\n",
+        )
+        .unwrap();
+        let path = directory.path().join("main.crn");
+        std::fs::write(&path, &source).unwrap();
+        for directory_aware in [false, true] {
+            let diagnostics = if directory_aware {
+                test_engine().analyze(&create_document_at(&source, path.clone()), Some(&path))
+            } else {
+                test_engine().analyze(&create_document(&source), None)
+            };
+            let actual: Vec<_> = diagnostics
+                .iter()
+                .filter(|d| d.severity == Some(DiagnosticSeverity::ERROR))
+                .map(|d| (d.message.clone(), d.range))
+                .collect();
+            if actual.as_slice() != [expected.clone()] {
+                failures.push(format!(
+                    "{case}, directory_aware={directory_aware}: expected {expected:?}, got {diagnostics:?}"
+                ));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n\n"));
 }
 
 #[test]

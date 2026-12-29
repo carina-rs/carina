@@ -110,6 +110,7 @@ impl Formatter {
             | NodeKind::ExportsParam
             | NodeKind::ValidationBlockAttr
             | NodeKind::FnParam
+            | NodeKind::StructField
             | NodeKind::ImportToAttr
             | NodeKind::ImportIdAttr
             | NodeKind::RemovedFromAttr
@@ -1512,7 +1513,7 @@ mod tests {
             crate::assert_differ_eq!(a.condition, b.condition);
             assert_eq!(a.error_message, b.error_message);
         }
-        let names = "arguments { require:Int required:Int requirements:Int }";
+        let names = "arguments { requirement:Int required:Int requirements:Int }";
         let formatted = format(names, &config).unwrap();
         assert_eq!(
             crate::parser::parse(&formatted, &context)
@@ -1521,6 +1522,12 @@ mod tests {
                 .len(),
             3
         );
+        let error = format("arguments { require: Int }", &config).unwrap_err();
+        assert_eq!(
+            error.message,
+            "`require` is a keyword and cannot be used as a name"
+        );
+        assert_eq!((error.line, error.column), (1, 13));
     }
 
     #[test]
@@ -1549,9 +1556,16 @@ mod tests {
     fn misplaced_require_with_other_syntax_error_keeps_formatter_position() {
         let error = format("require true, 'a'\nlet x = \n", &FormatConfig::default()).unwrap_err();
         assert_eq!((error.line, error.column), (3, 1));
+        let expected: std::collections::BTreeSet<_> = error
+            .message
+            .strip_prefix("expected ")
+            .expect("ordinary formatter syntax error")
+            .split([',', ' '])
+            .filter(|rule| !rule.is_empty() && *rule != "or")
+            .collect();
         assert_eq!(
-            error.message,
-            "expected trivia, identifier, primary, or kw_use"
+            expected,
+            std::collections::BTreeSet::from(["trivia", "identifier", "primary", "kw_use"])
         );
     }
 

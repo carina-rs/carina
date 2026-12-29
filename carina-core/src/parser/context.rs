@@ -1420,8 +1420,8 @@ pub(crate) fn next_pair<'a>(
     })
 }
 
-/// Extract a key string from either an identifier or a quoted string pair.
-/// For identifiers, returns the raw text. For strings, extracts the content
+/// Extract a key string from an identifier, declared name, or quoted string pair.
+/// For names, returns the raw text. For strings, extracts the content
 /// without quotes (supports both single-quoted and double-quoted strings).
 /// This legacy value-model projection accepts only literal keys. Authored
 /// configuration keys and diagnostic consumers retain `AttributeKey` instead.
@@ -1429,7 +1429,7 @@ pub(crate) fn extract_key_string(
     pair: pest::iterators::Pair<'_, Rule>,
 ) -> Result<String, ParseError> {
     match pair.as_rule() {
-        Rule::identifier => Ok(pair.as_str().to_string()),
+        Rule::identifier | Rule::declared_name => Ok(pair.as_str().to_string()),
         Rule::string => super::expressions::validate_expr::parse_literal_string_pair(pair)
             .map(|literal| literal.as_str().to_owned())
             .map_err(|_| {

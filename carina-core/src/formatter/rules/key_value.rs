@@ -6,7 +6,6 @@ use super::super::format::Formatter;
 struct KeyValueParts<'a> {
     prefix: Option<&'a Token>,
     key: &'a Token,
-    write_key: bool,
     head: &'a [CstChild],
     value: Option<&'a CstChild>,
 }
@@ -46,13 +45,6 @@ impl<'a> KeyValueParts<'a> {
         Self {
             prefix,
             key,
-            // Preserve the existing keyword-as-name filters (#4915).
-            write_key: !((binding && key.text == "let")
-                || (node.kind == NodeKind::ArgumentsParam && key.text == "arguments")
-                || (matches!(
-                    node.kind,
-                    NodeKind::AttributesParam | NodeKind::ExportsParam
-                ) && key.text == "attributes")),
             head: &node.children[key_index + 1..value_index.unwrap_or(end)],
             value: value_index.map(|i| &node.children[i]),
         }
@@ -92,6 +84,7 @@ impl Formatter {
                 | NodeKind::WaitTimeoutAttr
                 | NodeKind::WaitDependsOnAttr
                 | NodeKind::ArgumentsParamAttr
+                | NodeKind::StructField
         ) && !Self::has_braces(Self::entry_node(node))
     }
 
@@ -113,9 +106,7 @@ impl Formatter {
             self.token(prefix);
             self.writer.space();
         }
-        if parts.write_key {
-            self.token(parts.key);
-        }
+        self.token(parts.key);
         let symbol = parts.head.iter().find_map(|child| match child {
             CstChild::Token(token) if matches!(token.text.as_str(), ":" | "=") => Some(token),
             _ => None,
@@ -128,11 +119,7 @@ impl Formatter {
                 .is_empty()
         {
             self.writer.padding(
-                align_to.saturating_sub(if parts.write_key {
-                    parts.key.text.len()
-                } else {
-                    0
-                }) + usize::from(symbol.text == "="),
+                align_to.saturating_sub(parts.key.text.len()) + usize::from(symbol.text == "="),
             );
         }
         for child in parts.head {

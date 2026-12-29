@@ -36,7 +36,7 @@ fn issue4398_arguments_members_parse() {
         crate::assert_differ_eq!(file.requires[0].condition, file.requires[1].condition);
     }
     let file = parse(
-        "arguments { require: Int required: Int requirements: Int }",
+        "arguments { requirement: Int required: Int requirements: Int }",
         &config,
     )
     .unwrap();
@@ -45,9 +45,16 @@ fn issue4398_arguments_members_parse() {
             .iter()
             .map(|a| a.name.as_str())
             .collect::<Vec<_>>(),
-        ["require", "required", "requirements"]
+        ["requirement", "required", "requirements"]
     );
     assert!(file.requires.is_empty());
+    let error = parse("arguments { require: Int }", &config).unwrap_err();
+    let diagnostics = error.diagnostics(None, ParseDiagnosticStyle::Machine);
+    assert_eq!(diagnostics.len(), 1);
+    assert_eq!(
+        diagnostics[0].message(),
+        "`require` is a keyword and cannot be used as a name"
+    );
 }
 
 #[test]

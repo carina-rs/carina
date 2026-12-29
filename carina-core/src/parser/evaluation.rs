@@ -252,7 +252,7 @@ mod tests {
         let public = pairs
             .clone()
             .flatten()
-            .find(|pair| pair.as_rule() == Rule::identifier && pair.as_str() == "public")
+            .find(|pair| pair.as_rule() == Rule::declared_name && pair.as_str() == "public")
             .unwrap();
         let secret = pairs
             .flatten()

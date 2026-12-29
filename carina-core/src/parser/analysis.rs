@@ -155,6 +155,7 @@ impl DeclarationLocation {
                 | Rule::wait_expr
                 | Rule::module_call
                 | Rule::identifier
+                | Rule::declared_name
                 | Rule::discard_pattern
                 | Rule::string
                 | Rule::expression

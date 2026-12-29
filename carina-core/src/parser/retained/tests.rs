@@ -12,6 +12,39 @@ fn config() -> ProviderContext {
 }
 
 #[test]
+fn declared_names_keep_one_retained_leaf_and_the_identifier_location() {
+    let source = "arguments { input: String index: Int }\n";
+    let file = crate::parser::preprocess_file(source).unwrap();
+    let pairs = file.parse().unwrap();
+    let path = Path::new("names.crn");
+    let expressions = Expressions::from_pairs(pairs.clone(), &file, path);
+    let names: Vec<_> = pairs
+        .flatten()
+        .filter(|pair| pair.as_rule() == Rule::declared_name)
+        .collect();
+    assert_eq!(names.len(), 2);
+    for name in names {
+        let identifier = name.clone().into_inner().next().unwrap();
+        let location = DeclarationLocation::from_pair(&identifier, &file, path);
+        assert_eq!(DeclarationLocation::from_pair(&name, &file, path), location);
+        let mut pending: Vec<_> = expressions.roots.iter().collect();
+        let mut occurrences = Vec::new();
+        while let Some(expression) = pending.pop() {
+            if expression.location() == &location {
+                occurrences.push(expression);
+            }
+            pending.extend(expression.authored_children());
+        }
+        assert_eq!(occurrences.len(), 1, "{}", name.as_str());
+        assert!(matches!(
+            occurrences[0].authored_kind(),
+            ExprKind::Declaration
+        ));
+        assert!(occurrences[0].authored_children().is_empty());
+    }
+}
+
+#[test]
 fn heterogeneous_record_keeps_its_field_constraint_checks() {
     let parsed =
         crate::parser::parse_and_resolve("let value = { label = 'x' inner = { leaf = 'bad' } }")

@@ -1,0 +1,8 @@
+// Name primitives shared by the semantic and formatting grammars.
+identifier_continue = _{ ASCII_ALPHANUMERIC | "_" }
+discard_pattern = @{ "_" }
+identifier = @{ ASCII_ALPHA ~ identifier_continue* }
+
+// Keep names visible for syntax admission. A single tracked child preserves
+// identifier's ordinary syntax errors, including keyword-prefixed names.
+declared_name = { identifier }

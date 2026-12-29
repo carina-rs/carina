@@ -19,23 +19,15 @@ impl Span {
 pub struct Token {
     pub text: String,
     pub span: Span,
-    pub rule: Option<super::parser::Rule>,
+    pub rule: super::parser::Rule,
 }
 
 impl Token {
-    pub fn new(text: String, span: Span) -> Self {
+    pub fn from_pair(pair: &pest::iterators::Pair<'_, super::parser::Rule>) -> Self {
         Self {
-            text,
-            span,
-            rule: None,
-        }
-    }
-
-    pub fn from_rule(text: String, span: Span, rule: super::parser::Rule) -> Self {
-        Self {
-            text,
-            span,
-            rule: Some(rule),
+            text: pair.as_str().to_owned(),
+            span: Span::new(pair.as_span().start(), pair.as_span().end()),
+            rule: pair.as_rule(),
         }
     }
 }
@@ -57,6 +49,7 @@ pub enum NodeKind {
     AttributesParam,
     ExportsParam,
     TypeExpr,
+    StructField,
     LetBinding,
     LocalBinding,
     ModuleCall,

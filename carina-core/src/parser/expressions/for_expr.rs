@@ -875,8 +875,8 @@ pub(crate) fn parse_for_expr(
 
 /// Parse a for binding pattern.
 ///
-/// Each position accepts either an `identifier` or a `discard_pattern`
-/// (`_`). The text of the matched pair — either the identifier name or
+/// Each position accepts either a `declared_name` or a `discard_pattern`
+/// (`_`). The text of the matched pair — either the declared name or
 /// the literal `_` — is stored as the binding name. A `_` marker is not
 /// added to the parse-time scope and is exempt from the unused-binding
 /// warning; downstream code checks for `name == "_"` to enforce that.

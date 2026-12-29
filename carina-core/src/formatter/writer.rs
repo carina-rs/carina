@@ -596,6 +596,16 @@ mod tests {
     use super::*;
     use crate::formatter::{FormatConfig, cst::Span};
 
+    fn token(source: &str, span: Span, rule: Rule) -> Token {
+        let pair = super::super::parser::parse_rule_for_test(rule, &source[span.start..span.end])
+            .unwrap()
+            .next()
+            .unwrap();
+        let mut token = Token::from_pair(&pair);
+        token.span = span;
+        token
+    }
+
     #[test]
     fn every_append_breaks_a_line_comment_before_writing_content() {
         let source = "1 # c\nx";
@@ -607,7 +617,7 @@ mod tests {
         ] {
             let mut writer =
                 Writer::from_comment_spans(source, [Span::new(2, 5)], &FormatConfig::default());
-            writer.token(&Token::new("1".into(), Span::new(0, 1)));
+            writer.token(&token(source, Span::new(0, 1), Rule::number));
             writer.append_inline_comment(1, false);
             match action {
                 0 => {}
@@ -616,7 +626,7 @@ mod tests {
                 3 => writer.padding(2),
                 _ => unreachable!(),
             }
-            writer.token(&Token::new("x".into(), Span::new(6, 7)));
+            writer.token(&token(source, Span::new(6, 7), Rule::identifier));
             assert_eq!(writer.finish(), expected, "append action {action}");
         }
     }
@@ -627,10 +637,10 @@ mod tests {
         let mut writer =
             Writer::from_comment_spans(source, [Span::new(2, 5)], &FormatConfig::default());
         writer.begin_items();
-        writer.token(&Token::new("b".into(), Span::new(0, 1)));
+        writer.token(&token(source, Span::new(0, 1), Rule::identifier));
         writer.append_inline_comment(1, false);
         writer.end_item(None);
-        writer.token(&Token::new("a".into(), Span::new(6, 7)));
+        writer.token(&token(source, Span::new(6, 7), Rule::identifier));
         writer.end_item(None);
         writer.finish_items(", ");
         assert_eq!(writer.finish(), "b # c\n  , a\n");
@@ -643,11 +653,11 @@ mod tests {
             Writer::from_comment_spans(source, [Span::new(0, 7)], &FormatConfig::default());
         writer.begin_items();
         writer.inline_before(8);
-        writer.token(&Token::new("b".into(), Span::new(8, 9)));
+        writer.token(&token(source, Span::new(8, 9), Rule::identifier));
         writer.end_item(Some("second".into()));
-        writer.token(&Token::new("a".into(), Span::new(11, 12)));
+        writer.token(&token(source, Span::new(11, 12), Rule::identifier));
         writer.end_item(Some("first".into()));
-        writer.token(&Token::new("c".into(), Span::new(14, 15)));
+        writer.token(&token(source, Span::new(14, 15), Rule::identifier));
         writer.end_item(Some("second".into()));
         writer.finish_items(", ");
         assert_eq!(writer.finish(), "a, /* b */ b, c\n");

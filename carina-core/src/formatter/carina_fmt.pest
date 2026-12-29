@@ -58,8 +58,8 @@ arguments_block_content = _{ trivia | require_statement | arguments_param }
 
 // Arguments parameter: name: type or name: type = default, or block form
 arguments_param = {
-    identifier ~ trivia* ~ colon ~ trivia* ~ type_expr ~ trivia* ~ arguments_param_block
-  | identifier ~ trivia* ~ colon ~ trivia* ~ type_expr ~ (trivia* ~ equals ~ trivia* ~ expression)?
+    declared_name ~ trivia* ~ colon ~ trivia* ~ type_expr ~ trivia* ~ arguments_param_block
+  | declared_name ~ trivia* ~ colon ~ trivia* ~ type_expr ~ (trivia* ~ equals ~ trivia* ~ expression)?
 }
 
 arguments_param_block = {
@@ -123,8 +123,8 @@ attributes_block_content = _{ trivia | attributes_param }
 
 // Attributes parameter: name: type = value, or name = value (type optional)
 attributes_param = {
-    identifier ~ trivia* ~ colon ~ trivia* ~ type_expr ~ trivia* ~ equals ~ trivia* ~ expression
-  | identifier ~ trivia* ~ equals ~ trivia* ~ expression
+    declared_name ~ trivia* ~ colon ~ trivia* ~ type_expr ~ trivia* ~ equals ~ trivia* ~ expression
+  | declared_name ~ trivia* ~ equals ~ trivia* ~ expression
 }
 
 // Exports block: exports { name: type = value }
@@ -136,8 +136,8 @@ exports_block_content = _{ trivia | exports_param }
 
 // Exports parameter: name: type = value, or name = value (type optional)
 exports_param = {
-    identifier ~ trivia* ~ colon ~ trivia* ~ type_expr ~ trivia* ~ equals ~ trivia* ~ expression
-  | identifier ~ trivia* ~ equals ~ trivia* ~ expression
+    declared_name ~ trivia* ~ colon ~ trivia* ~ type_expr ~ trivia* ~ equals ~ trivia* ~ expression
+  | declared_name ~ trivia* ~ equals ~ trivia* ~ expression
 }
 
 // Type expression: string, bool, int, cidr, arn, etc., list(type), map(type), aws.resource (resource ref), struct { field: type, ... }
@@ -200,23 +200,22 @@ moved_to_attr = { kw_to ~ trivia* ~ equals ~ trivia* ~ resource_address }
 
 // User-defined function: fn name(params) { body }
 fn_def = {
-    kw_fn ~ trivia+ ~ identifier ~ trivia* ~ open_paren ~ fn_params_content* ~ close_paren ~ (trivia* ~ colon ~ trivia* ~ type_expr)? ~ trivia* ~ open_brace ~ fn_body_content* ~ close_brace
+    kw_fn ~ trivia+ ~ declared_name ~ trivia* ~ open_paren ~ fn_params_content* ~ close_paren ~ (trivia* ~ colon ~ trivia* ~ type_expr)? ~ trivia* ~ open_brace ~ fn_body_content* ~ close_brace
 }
 fn_params_content = _{ trivia | comma | fn_param }
-fn_param = { identifier ~ (trivia* ~ colon ~ trivia* ~ type_expr)? ~ (trivia* ~ equals ~ trivia* ~ expression)? }
+fn_param = { declared_name ~ (trivia* ~ colon ~ trivia* ~ type_expr)? ~ (trivia* ~ equals ~ trivia* ~ expression)? }
 fn_body_content = _{ trivia | fn_local_let | expression }
-fn_local_let = { kw_let ~ trivia+ ~ identifier ~ trivia* ~ equals ~ trivia* ~ expression }
+fn_local_let = { kw_let ~ trivia+ ~ declared_name ~ trivia* ~ equals ~ trivia* ~ expression }
 
 // Variable/resource definition: let name = value
 // discard_pattern allows `let _ = expr` to suppress unused binding warnings
-discard_pattern = @{ "_" }
 // `module_call` is admitted explicitly as a let-binding RHS (issue #2504)
 // for the same reason `use_expr` is — it is not a regular expression in
 // `primary` (see comment on `primary`), but it is a valid RHS surface.
 // `module_call` must be tried before `expression` so the more specific
 // `name { ... }` shape commits before `expression` reaches `variable_ref`
 // and leaves `{ ... }` unconsumed.
-let_head = _{ kw_let ~ trivia+ ~ (discard_pattern | identifier) }
+let_head = _{ kw_let ~ trivia+ ~ (discard_pattern | declared_name) }
 let_binding = { let_head ~ trivia* ~ equals ~ trivia* ~ (use_expr | module_call | expression) }
 
 // Block content: local let bindings, attributes, trivia, nested blocks, or nested elements
@@ -224,7 +223,7 @@ block_content = _{ trivia | local_binding | nested_block | attribute }
 
 // Local let binding inside a block: let name = expression
 local_binding = {
-    kw_let ~ trivia+ ~ identifier ~ trivia* ~ equals ~ trivia* ~ expression
+    kw_let ~ trivia+ ~ declared_name ~ trivia* ~ equals ~ trivia* ~ expression
 }
 
 // Nested block: identifier { ... } (e.g., directives { ... }, security_group_ingress { ... })
@@ -234,9 +233,6 @@ nested_block = {
 
 // Attribute: key = value (key can be identifier or quoted string)
 attribute = { (identifier | string) ~ trivia* ~ equals ~ trivia* ~ expression }
-
-identifier_continue = _{ ASCII_ALPHANUMERIC | "_" }
-identifier = @{ ASCII_ALPHA ~ identifier_continue* }
 
 // Namespaced identifier: aws.s3_bucket, aws.Region.ap_northeast_1, Type.ipsec.1
 // Trailing segments accept `identifier`, or `numeric_tail` (digit-led with
@@ -380,12 +376,12 @@ for_head = _{ kw_for ~ trivia+ ~ for_binding ~ trivia+ ~ kw_in ~ trivia+ ~ for_i
 
 // For binding: simple (x), indexed ((i, x)), or map (k, v)
 for_binding = { for_indexed_binding | for_map_binding | for_simple_binding }
-for_simple_binding = { discard_pattern | identifier }
+for_simple_binding = { discard_pattern | declared_name }
 for_indexed_binding = {
-    open_paren ~ trivia* ~ (discard_pattern | identifier) ~ trivia* ~ comma ~ trivia* ~ (discard_pattern | identifier) ~ trivia* ~ close_paren
+    open_paren ~ trivia* ~ (discard_pattern | declared_name) ~ trivia* ~ comma ~ trivia* ~ (discard_pattern | declared_name) ~ trivia* ~ close_paren
 }
 for_map_binding = {
-    (discard_pattern | identifier) ~ trivia* ~ comma ~ trivia+ ~ (discard_pattern | identifier)
+    (discard_pattern | declared_name) ~ trivia* ~ comma ~ trivia+ ~ (discard_pattern | declared_name)
 }
 
 // For iterable: restricted to simple expressions, with the same postfix
@@ -397,7 +393,7 @@ for_iterable_primary = _{ function_call | list | variable_ref | open_paren ~ tri
 for_body_content = _{ trivia | for_local_binding | read_resource_expr | resource_expr | module_call }
 
 // For local binding: let name = expression
-for_local_binding = { kw_let ~ trivia+ ~ identifier ~ trivia* ~ equals ~ trivia* ~ expression }
+for_local_binding = { kw_let ~ trivia+ ~ declared_name ~ trivia* ~ equals ~ trivia* ~ expression }
 
 // If expression: if condition { body } else { body }
 if_expr = {
@@ -410,7 +406,7 @@ else_clause = { kw_else ~ trivia* ~ open_brace ~ if_body_content* ~ close_brace 
 if_body_content = _{ trivia | if_local_binding | read_resource_expr | resource_expr | module_call | expression }
 
 // If local binding: let name = expression
-if_local_binding = { kw_let ~ trivia+ ~ identifier ~ trivia* ~ equals ~ trivia* ~ expression }
+if_local_binding = { kw_let ~ trivia+ ~ declared_name ~ trivia* ~ equals ~ trivia* ~ expression }
 
 // Resource expression: aws.s3_bucket { ... }
 resource_expr = {

@@ -3234,6 +3234,9 @@ fn compile_remaining_form(
             file,
             source,
         ),
+        // A name is the same declaration leaf as the former identifier pair;
+        // retaining its lexical child would duplicate nodes and provenance.
+        Rule::declared_name => node(&pair, ExprKind::Declaration, vec![], file, source),
         Rule::arguments_block
         | Rule::arguments_param
         | Rule::arguments_param_block
