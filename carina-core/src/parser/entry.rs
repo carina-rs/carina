@@ -154,10 +154,15 @@ impl SourceSpanNode {
             rule,
             span: super::SourceSpan::from_pest(&pair, file),
             name,
-            children: pair
-                .into_inner()
-                .map(|child| Self::from_pair(child, file))
-                .collect(),
+            // A declared name replaces the identifier leaf. Its lexical child
+            // must not add another source-span entry for the same occurrence.
+            children: if rule == Rule::declared_name {
+                Vec::new()
+            } else {
+                pair.into_inner()
+                    .map(|child| Self::from_pair(child, file))
+                    .collect()
+            },
         }
     }
 }
@@ -683,7 +688,7 @@ fn collect_top_level_let_binding_spans(
             let Some(name) = binding.clone().into_inner().next() else {
                 continue;
             };
-            if name.as_rule() == Rule::identifier {
+            if name.as_rule() == Rule::declared_name {
                 spans.insert(
                     name.as_str().to_string(),
                     LetBindingSourceSpans {
@@ -1973,6 +1978,24 @@ pub(crate) fn parse_and_resolve(input: &str) -> Result<ParsedFile, ParseError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn source_span_index_keeps_declared_names_as_single_leaves() {
+        let source = "mock.test.Resource {\n  let input = 'x'\n  name = input\n}\n";
+        let index = SourceSpanIndex::parse(source).unwrap();
+        let start = source.find("input").unwrap();
+        let mut pending: Vec<_> = index.resource_members.iter().collect();
+        let mut occurrences = Vec::new();
+        while let Some(node) = pending.pop() {
+            if node.span.start_byte() == start && node.span.end_byte() == start + 5 {
+                occurrences.push(node);
+            }
+            pending.extend(&node.children);
+        }
+        assert_eq!(occurrences.len(), 1);
+        assert_eq!(occurrences[0].rule, Rule::declared_name);
+        assert!(occurrences[0].children.is_empty());
+    }
 
     #[test]
     fn top_level_let_binding_spans_exclude_locals_and_restore_heredoc_positions() {

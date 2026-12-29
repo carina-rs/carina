@@ -8134,6 +8134,7 @@ impl<'a> TypeResolutionParserError<'a> {
                             | ParseErrorLeaf::ValueWalk(_)
                             | ParseErrorLeaf::ProtectedFile(_)
                             | ParseErrorLeaf::Syntax(_)
+                            | ParseErrorLeaf::KeywordAsName { .. }
                             | ParseErrorLeaf::RequireOutsideArguments { .. }
                             | ParseErrorLeaf::InvalidExpression { .. }
                             | ParseErrorLeaf::ForKey(_)

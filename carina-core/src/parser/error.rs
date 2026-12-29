@@ -352,6 +352,12 @@ pub enum ParseErrorLeaf {
     #[error("Syntax error at {}:{}: {REQUIRE_OUTSIDE_ARGUMENTS_MESSAGE}", span.start_line(), span.start_column())]
     RequireOutsideArguments { span: SourceSpan },
 
+    #[error("Syntax error at {}:{}: {}", span.start_line(), span.start_column(), keyword.name_error_message())]
+    KeywordAsName {
+        keyword: crate::keywords::ReservedName,
+        span: SourceSpan,
+    },
+
     #[error("Invalid expression at line {line}: {message}")]
     InvalidExpression { line: usize, message: String },
 
@@ -750,6 +756,7 @@ impl ParseError {
                 | ParseErrorLeaf::UnavailableSecret(_)
                 | ParseErrorLeaf::ValueWalk(_)
                 | ParseErrorLeaf::Syntax(_)
+                | ParseErrorLeaf::KeywordAsName { .. }
                 | ParseErrorLeaf::RequireOutsideArguments { .. }
                 | ParseErrorLeaf::InvalidExpression { .. }
                 | ParseErrorLeaf::ForKey(_)
@@ -800,6 +807,7 @@ impl ParseError {
                 | ParseErrorLeaf::UnavailableSecret(_)
                 | ParseErrorLeaf::ValueWalk(_)
                 | ParseErrorLeaf::Syntax(_)
+                | ParseErrorLeaf::KeywordAsName { .. }
                 | ParseErrorLeaf::RequireOutsideArguments { .. }
                 | ParseErrorLeaf::InvalidExpression { .. }
                 | ParseErrorLeaf::ForKey(_)
@@ -846,6 +854,7 @@ impl ParseError {
                 | ParseErrorLeaf::UnavailableSecret(_)
                 | ParseErrorLeaf::ValueWalk(_)
                 | ParseErrorLeaf::Syntax(_)
+                | ParseErrorLeaf::KeywordAsName { .. }
                 | ParseErrorLeaf::RequireOutsideArguments { .. }
                 | ParseErrorLeaf::InvalidExpression { .. }
                 | ParseErrorLeaf::ForKey(_)
@@ -901,6 +910,7 @@ impl ParseError {
             }),
             ParseErrorLeaf::InvalidAuthoredExpression { diagnostic, .. } => diagnostic.range(),
             ParseErrorLeaf::InterpolationInConstraintString { span, .. }
+            | ParseErrorLeaf::KeywordAsName { span, .. }
             | ParseErrorLeaf::RequireOutsideArguments { span } => Some(from_span(*span)),
             ParseErrorLeaf::ProviderSecret(finding) => Some(from_span(finding.location().span())),
             ParseErrorLeaf::ProtectedFile(failure) => Some(failure.range().clone()),
@@ -1080,6 +1090,7 @@ impl ParseError {
                 | ParseErrorLeaf::InterpolationInConstraintString { .. }
                 | ParseErrorLeaf::ProtectedFile(_)
                 | ParseErrorLeaf::Syntax(_)
+                | ParseErrorLeaf::KeywordAsName { .. }
                 | ParseErrorLeaf::RequireOutsideArguments { .. }
                 | ParseErrorLeaf::ForKey(_)
                 | ParseErrorLeaf::ValueKeyedSubscript { .. }
@@ -1207,6 +1218,7 @@ impl ParseError {
                 | ParseErrorLeaf::UnavailableSecret(_)
                 | ParseErrorLeaf::ValueWalk(_)
                 | ParseErrorLeaf::Syntax(_)
+                | ParseErrorLeaf::KeywordAsName { .. }
                 | ParseErrorLeaf::RequireOutsideArguments { .. }
                 | ParseErrorLeaf::InvalidExpression { .. }
                 | ParseErrorLeaf::ForKey(_)

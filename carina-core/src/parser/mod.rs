@@ -227,6 +227,8 @@ pub(crate) use util::eval_type_name;
 pub use util::{pascal_to_snake, snake_to_pascal};
 
 pub use grammar::Rule;
+#[cfg(test)]
+pub(crate) use grammar::parse_rule_for_test;
 pub(crate) use grammar::{PreprocessedFile, indexed_bound_loop_rewrite, preprocess_file};
 
 pub(crate) use blocks::module_call::parse_module_call;

@@ -510,6 +510,35 @@ async fn lsp_format_document_preserves_discard_bindings() {
 }
 
 #[tokio::test]
+async fn lsp_format_document_preserves_keyword_names_without_changing_edits() {
+    let project = Project::new(CALLERS[0]);
+    let mut client = FormattingClient::new();
+    client.initialize(project.root()).await;
+    let mut failures = Vec::new();
+    for (case, source) in [
+        ("let", "let let = 'x'\n"),
+        (
+            "for",
+            "for for in [] { mock.test.resource { name = 'r' } }\n",
+        ),
+        ("fn-name", "fn fn(a: String) { 'x' }\n"),
+        ("fn-parameter", "fn f(true: String) { 'x' }\n"),
+        ("arguments", "arguments {\n  require: String\n}\n"),
+        ("attributes", "attributes {\n  attributes = 'x'\n}\n"),
+        ("exports", "exports {\n  false = 'x'\n}\n"),
+    ] {
+        let path = project.root().join(format!("envs/a/keyword-{case}.crn"));
+        let actual = client.format_document(&path, source).await;
+        if actual != source {
+            failures.push(format!(
+                "{case}: invalid keyword name must not receive a changing edit\nbefore: {source:?}\nafter: {actual:?}"
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n\n"));
+}
+
+#[tokio::test]
 async fn lsp_format_document_preserves_map_comments() {
     let project = Project::new(CALLERS[0]);
     let mut client = FormattingClient::new();

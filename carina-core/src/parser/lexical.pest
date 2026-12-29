@@ -1,5 +1,4 @@
 // Canonical lexical primitives shared by parser productions.
-identifier_continue = _{ ASCII_ALPHANUMERIC | "_" }
 binding_keyword = _{ "let" }
 iteration_keyword = _{ "for" }
 require_keyword = @{ "require" ~ !identifier_continue }

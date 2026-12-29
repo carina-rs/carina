@@ -1,0 +1,4 @@
+backend local {  # backend body
+  path = 'carina.state.json'  /* state path */
+  // End backend
+}  # backend

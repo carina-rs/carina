@@ -21,6 +21,10 @@ mod cst_builder;
 mod format;
 mod parser;
 mod rules;
+mod writer;
+
+#[cfg(test)]
+mod comment_tests;
 
 pub use config::FormatConfig;
 pub use format::{format, needs_format};

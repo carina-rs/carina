@@ -1,113 +1,158 @@
-//! Shared formatting for attributes and map entries.
+//! The single inline entry writer, including typed and defaulted entries.
 
-use super::super::cst::{CstChild, CstNode, NodeKind, Trivia};
+use super::super::cst::{CstChild, CstNode, NodeKind, Token};
 use super::super::format::Formatter;
 
-pub(super) struct KeyValueParts<'a> {
-    pub(super) key: &'a str,
-    before_equals: Vec<&'a Trivia>,
-    after_equals: Vec<&'a Trivia>,
-    value: &'a CstChild,
-    pub(super) after_value: &'a [CstChild],
+struct KeyValueParts<'a> {
+    prefix: Option<&'a Token>,
+    key: &'a Token,
+    head: &'a [CstChild],
+    value: Option<&'a CstChild>,
 }
 
 impl<'a> KeyValueParts<'a> {
-    pub(super) fn new(node: &'a CstNode) -> Self {
-        debug_assert!(matches!(
-            node.kind,
-            NodeKind::Attribute | NodeKind::MapEntry
-        ));
-        let mut children = node.children.iter();
-        let Some(CstChild::Token(key)) = children.next() else {
-            unreachable!("key-value entry has a key token");
+    fn new(node: &'a CstNode) -> Self {
+        let binding = matches!(node.kind, NodeKind::LetBinding | NodeKind::LocalBinding);
+        let key_index = usize::from(binding);
+        let CstChild::Token(key) = &node.children[key_index] else {
+            unreachable!("entry has a key")
         };
-        let mut before_equals = Vec::new();
-        for child in children.by_ref() {
-            match child {
-                CstChild::Trivia(trivia) => before_equals.push(trivia),
-                CstChild::Token(token) if token.text == "=" => break,
-                _ => unreachable!("key is followed by trivia and equals"),
+        let end = node.children.len()
+            - usize::from(
+                node.kind == NodeKind::MapEntry
+                    && matches!(node.children.last(), Some(CstChild::Token(token)) if token.text == ","),
+            );
+        let equals = node
+            .children
+            .iter()
+            .position(|child| matches!(child, CstChild::Token(token) if token.text == "="));
+        let value_index = if let Some(equals) = equals {
+            Some(equals + 1)
+        } else {
+            node.children.iter().position(|child| match child {
+                CstChild::Node(block) => block.kind == NodeKind::ArgumentsParamBlock,
+                _ => false,
+            })
+        };
+        let prefix = if binding {
+            match &node.children[0] {
+                CstChild::Token(token) => Some(token),
+                _ => unreachable!(),
             }
-        }
-        let mut after_equals = Vec::new();
-        let value = loop {
-            match children.next().expect("key-value entry has a value") {
-                CstChild::Trivia(trivia) => after_equals.push(trivia),
-                child => break child,
-            }
+        } else {
+            None
         };
         Self {
-            key: &key.text,
-            before_equals,
-            after_equals,
-            value,
-            after_value: children.as_slice(),
+            prefix,
+            key,
+            head: &node.children[key_index + 1..value_index.unwrap_or(end)],
+            value: value_index.map(|i| &node.children[i]),
         }
     }
 }
 
 impl Formatter {
-    pub(super) fn format_key_value(&mut self, parts: KeyValueParts<'_>, align_to: usize) {
-        let KeyValueParts {
-            key,
-            before_equals,
-            after_equals,
-            value,
-            after_value,
-        } = parts;
-        // Map tails, including commas, are handled by collect_map_items.
-        debug_assert!(after_value.iter().all(|child| match child {
-            CstChild::Trivia(_) => true,
-            CstChild::Token(token) => token.text == ",",
-            CstChild::Node(_) => false,
-        }));
-
-        let entry_indent = self.current_indent;
-        self.write_indent();
-        self.write_token(key);
-        let has_key_comment = before_equals
-            .iter()
-            .any(|trivia| matches!(trivia, Trivia::LineComment(_) | Trivia::BlockComment(_)));
-        if !has_key_comment && key.len() < align_to {
-            self.write(&" ".repeat(align_to - key.len()));
+    pub(super) fn entry_node(node: &CstNode) -> &CstNode {
+        if node.kind == NodeKind::WaitAttr {
+            let Some(CstChild::Node(inner)) = node.children.first() else {
+                unreachable!("wait attribute wrapper")
+            };
+            inner
+        } else {
+            node
         }
-        if self.format_key_value_comments(&before_equals, entry_indent) {
-            self.write(" ");
-        }
-        self.write("=");
-        if self.format_key_value_comments(&after_equals, entry_indent) {
-            self.write(" ");
-        }
-        match value {
-            CstChild::Node(node) => self.format_node(node),
-            CstChild::Token(token) => self.write_token(&token.text),
-            CstChild::Trivia(_) => unreachable!("value is an expression"),
-        }
-        self.current_indent = entry_indent;
     }
 
-    // Return whether the next token needs a separating space.
-    fn format_key_value_comments(&mut self, trivia: &[&Trivia], entry_indent: usize) -> bool {
-        let mut needs_space = true;
-        for comment in trivia {
-            match comment {
-                Trivia::LineComment(_) | Trivia::BlockComment(_) => {
-                    if needs_space {
-                        self.write(" ");
-                    }
-                    self.write_trivia(comment);
-                    if matches!(comment, Trivia::LineComment(_)) {
-                        self.write_newline();
-                        self.current_indent = entry_indent + 1;
-                        self.write_indent();
-                        needs_space = false;
-                    } else {
-                        needs_space = true;
-                    }
+    pub(super) fn is_entry(node: &CstNode) -> bool {
+        matches!(
+            Self::entry_node(node).kind,
+            NodeKind::LetBinding
+                | NodeKind::LocalBinding
+                | NodeKind::Attribute
+                | NodeKind::MapEntry
+                | NodeKind::ArgumentsParam
+                | NodeKind::AttributesParam
+                | NodeKind::ExportsParam
+                | NodeKind::ValidationBlockAttr
+                | NodeKind::FnParam
+                | NodeKind::ImportToAttr
+                | NodeKind::ImportIdAttr
+                | NodeKind::RemovedFromAttr
+                | NodeKind::MovedFromAttr
+                | NodeKind::MovedToAttr
+                | NodeKind::WaitUntilAttr
+                | NodeKind::WaitTimeoutAttr
+                | NodeKind::WaitDependsOnAttr
+                | NodeKind::ArgumentsParamAttr
+                | NodeKind::StructField
+        ) && !Self::has_braces(Self::entry_node(node))
+    }
+
+    pub(in crate::formatter) fn format_entry(&mut self, node: &CstNode, align_to: usize) {
+        let node = Self::entry_node(node);
+        let parts = KeyValueParts::new(node);
+        let has_head_line_comment = self
+            .writer
+            .gap(
+                parts
+                    .prefix
+                    .map_or(parts.key.span.start, |token| token.span.start),
+                parts.value.map_or_else(|| node.end(), CstChild::start),
+            )
+            .comments
+            .iter()
+            .any(|c| c.line);
+        if let Some(prefix) = parts.prefix {
+            self.token(prefix);
+            self.writer.space();
+        }
+        self.token(parts.key);
+        let symbol = parts.head.iter().find_map(|child| match child {
+            CstChild::Token(token) if matches!(token.text.as_str(), ":" | "=") => Some(token),
+            _ => None,
+        });
+        if let Some(symbol) = symbol
+            && self
+                .writer
+                .gap(parts.key.span.end, symbol.span.start)
+                .comments
+                .is_empty()
+        {
+            self.writer.padding(
+                align_to.saturating_sub(parts.key.text.len()) + usize::from(symbol.text == "="),
+            );
+        }
+        for child in parts.head {
+            match child {
+                CstChild::Token(token) if token.text == "=" => {
+                    self.writer.space();
+                    self.token(token);
+                    self.writer.space();
                 }
-                Trivia::Whitespace(_) | Trivia::Newline => {}
+                CstChild::Token(token) if token.text == ":" => {
+                    self.token(token);
+                    self.writer.space();
+                }
+                _ => self.format_child(child),
             }
         }
-        needs_space
+        if let Some(value) = parts.value {
+            if node.kind == NodeKind::Attribute {
+                self.attr_stack.push(parts.key.text.clone());
+            }
+            // Flush at the entry's base indent before switching to the value
+            // indent, so every head continuation uses entry + 1, never + 2.
+            self.writer.inline_before(value.start());
+            if has_head_line_comment {
+                self.writer.indent_more();
+            }
+            self.format_child(value);
+            if has_head_line_comment {
+                self.writer.indent_less();
+            }
+            if node.kind == NodeKind::Attribute {
+                self.attr_stack.pop();
+            }
+        }
     }
 }

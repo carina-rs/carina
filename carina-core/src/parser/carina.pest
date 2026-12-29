@@ -36,11 +36,11 @@ wait_timeout_attr = { "timeout" ~ "=" ~ duration_literal }
 wait_depends_on_attr = { "depends_on" ~ "=" ~ list }
 
 // User-defined function: fn name(params) { body }
-fn_def = { "fn" ~ identifier ~ "(" ~ fn_params? ~ ")" ~ (":" ~ type_expr)? ~ "{" ~ fn_body ~ "}" }
+fn_def = { "fn" ~ declared_name ~ "(" ~ fn_params? ~ ")" ~ (":" ~ type_expr)? ~ "{" ~ fn_body ~ "}" }
 fn_params = { fn_param ~ ("," ~ fn_param)* }
-fn_param = { identifier ~ (":" ~ type_expr)? ~ ("=" ~ expression)? }
+fn_param = { declared_name ~ (":" ~ type_expr)? ~ ("=" ~ expression)? }
 fn_body = { fn_local_let* ~ expression }
-fn_local_let = { "let" ~ identifier ~ "=" ~ expression }
+fn_local_let = { "let" ~ declared_name ~ "=" ~ expression }
 
 // Arguments block: arguments { vpc_id: string, ... }
 arguments_block = {
@@ -49,8 +49,8 @@ arguments_block = {
 
 // Arguments parameter: name: type or name: type = default, or block form with description/default
 arguments_param = {
-    identifier ~ ":" ~ type_expr ~ arguments_param_block
-  | identifier ~ ":" ~ type_expr ~ ("=" ~ expression)?
+    declared_name ~ ":" ~ type_expr ~ arguments_param_block
+  | declared_name ~ ":" ~ type_expr ~ ("=" ~ expression)?
 }
 
 arguments_param_block = {
@@ -102,8 +102,8 @@ attributes_block = {
 
 // Attributes parameter: name: type = expr, or name = expr (type optional)
 attributes_param = {
-    identifier ~ ":" ~ type_expr ~ "=" ~ expression
-  | identifier ~ "=" ~ expression
+    declared_name ~ ":" ~ type_expr ~ "=" ~ expression
+  | declared_name ~ "=" ~ expression
 }
 
 exports_block = {
@@ -112,8 +112,8 @@ exports_block = {
 
 // Exports parameter: name: type = expr, or name = expr (type optional)
 exports_param = {
-    identifier ~ ":" ~ type_expr ~ "=" ~ expression
-  | identifier ~ "=" ~ expression
+    declared_name ~ ":" ~ type_expr ~ "=" ~ expression
+  | declared_name ~ "=" ~ expression
 }
 
 // Type expression: string, bool, int, float, cidr, arn, etc., list(type), map(type), aws.vpc (resource ref), struct { field: type, ... }
@@ -205,16 +205,15 @@ provider_expr = {
 // `use_expr` is allowed only here (not in `expression`/`primary`) because it is
 // not a value: it is a meta-statement handled specially by the let-binding
 // evaluator. See issue #2233.
-let_head = _{ binding_keyword ~ (discard_pattern | identifier) }
+let_head = _{ binding_keyword ~ (discard_pattern | declared_name) }
 let_binding = { let_head ~ "=" ~ (use_expr | expression) }
-discard_pattern = @{ "_" }
 
 // Block content: a local let binding, an attribute (key = value), or a nested block (key { ... })
 block_content = { local_binding | attribute | nested_block }
 
 // Local let binding inside a block: let name = expression
 // These are block-scoped variables, NOT sent to the provider
-local_binding = { "let" ~ identifier ~ "=" ~ expression }
+local_binding = { "let" ~ declared_name ~ "=" ~ expression }
 
 // Attribute: key = value
 // Keys can be identifiers or quoted strings (for keys with dots, colons, etc.)
@@ -223,8 +222,6 @@ attribute = { (identifier | string) ~ "=" ~ expression }
 // Nested block: key { ... } (like Terraform's ingress { ... })
 // Supports arbitrary nesting depth (block_content allows nested_block recursively)
 nested_block = { identifier ~ "{" ~ block_content* ~ "}" }
-
-identifier = @{ ASCII_ALPHA ~ identifier_continue* }
 
 // Namespaced identifier: aws.s3_bucket, aws.Region.ap_northeast_1
 //
@@ -338,9 +335,9 @@ for_head = _{ iteration_keyword ~ for_binding ~ iterable_keyword ~ for_iterable 
 // `let _ = ...`): the binding is not registered and is exempt from the
 // unused-binding warning.
 for_binding = { for_indexed_binding | for_map_binding | for_simple_binding }
-for_simple_binding = { discard_pattern | identifier }
-for_indexed_binding = { "(" ~ (discard_pattern | identifier) ~ "," ~ (discard_pattern | identifier) ~ ")" }
-for_map_binding = { (discard_pattern | identifier) ~ "," ~ (discard_pattern | identifier) }
+for_simple_binding = { discard_pattern | declared_name }
+for_indexed_binding = { "(" ~ (discard_pattern | declared_name) ~ "," ~ (discard_pattern | declared_name) ~ ")" }
+for_map_binding = { (discard_pattern | declared_name) ~ "," ~ (discard_pattern | declared_name) }
 
 // For iterable: restricted to simple expressions to avoid ambiguity with body block.
 // The restricted base still accepts postfix access without admitting resource/module
@@ -350,14 +347,14 @@ for_iterable_primary = _{ function_call | list | variable_ref | "(" ~ expression
 
 // For body: local let bindings followed by a resource expression or module call
 for_body = { for_local_binding* ~ (read_resource_expr | resource_expr | module_call) }
-for_local_binding = { "let" ~ identifier ~ "=" ~ expression }
+for_local_binding = { "let" ~ declared_name ~ "=" ~ expression }
 
 // If expression: if condition { body } else { body }
 if_head = _{ conditional_keyword ~ expression ~ &"{" }
 if_expr = { if_head ~ "{" ~ if_body ~ "}" ~ else_clause? }
 else_clause = { "else" ~ "{" ~ if_body ~ "}" }
 if_body = { if_local_binding* ~ (read_resource_expr | resource_expr | module_call | expression) }
-if_local_binding = { "let" ~ identifier ~ "=" ~ expression }
+if_local_binding = { "let" ~ declared_name ~ "=" ~ expression }
 
 // List: [item1, item2, ...]
 list = { "[" ~ (expression ~ ("," ~ expression)*)? ~ ","? ~ "]" }

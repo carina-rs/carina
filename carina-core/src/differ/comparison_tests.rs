@@ -522,67 +522,6 @@ fn top_level_list_absence_pins_planning_observable_verdicts() {
     }
 }
 
-#[test]
-fn public_final_desired_empty_structs_use_planning_absence() {
-    use crate::validation::admission::final_input::FinalDesiredAttributes;
-
-    let schema = PatternResourceSchema::new("test.Position")
-        .attribute(
-            PatternAttributeSchema::optional(
-                "config",
-                PatternAttributeType::struct_(
-                    "Config",
-                    vec![
-                        PatternStructField::optional(
-                            "items",
-                            PatternAttributeType::list(PatternAttributeType::string()),
-                        )
-                        .build(),
-                    ],
-                ),
-            )
-            .build(),
-        )
-        .validate()
-        .unwrap();
-    let forms = [
-        Value::Concrete(ConcreteValue::Map(IndexMap::new())),
-        Value::Concrete(ConcreteValue::Map(IndexMap::from([(
-            "items".to_owned(),
-            Value::Concrete(ConcreteValue::List(Vec::new())),
-        )]))),
-    ];
-    let previous = ExplicitFieldsViewNode::Struct {
-        children: HashMap::from([("config".to_owned(), ExplicitFieldsViewNode::Leaf)]),
-    };
-    for provider in &forms {
-        for configured in &forms {
-            let expected = find_changed_attributes(
-                &HashMap::from([("config".to_owned(), configured.clone())]),
-                &HashMap::from([("config".to_owned(), provider.clone())]),
-                None,
-                &NestedWriteOnlyRecord::new(),
-                Some(&previous),
-                Some(schema.as_schema()),
-            )
-            .is_empty();
-            let desired = FinalDesiredAttributes::for_test(IndexMap::from([(
-                "config".to_owned(),
-                configured.clone(),
-            )]));
-            assert_eq!(
-                public_final_desired_matches_provider(
-                    provider,
-                    &desired,
-                    "config",
-                    Some(schema.as_schema())
-                ),
-                expected
-            );
-        }
-    }
-}
-
 fn type_aware_equal<P: crate::resource::StateValueLeaf, Q: crate::resource::StateValueLeaf>(
     a: &crate::resource::Value<P>,
     b: &crate::resource::Value<Q>,

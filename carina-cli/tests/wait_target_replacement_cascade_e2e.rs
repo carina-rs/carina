@@ -7,7 +7,7 @@ use std::process::{Command, Output};
 use serde_json::Value;
 use tempfile::TempDir;
 
-const INITIAL_MAIN: &str = r#"let validation = mock.test.resource {
+const INITIAL_MAIN: &str = r#"let validation_record = mock.test.resource {
   name = "validation"
 }
 
@@ -19,7 +19,7 @@ let cert = mock.test.resource {
 
 let cert_issued = wait cert {
   until      = cert.comment == "ready"
-  depends_on = [validation]
+  depends_on = [validation_record]
   timeout    = 75min
 }
 "#;

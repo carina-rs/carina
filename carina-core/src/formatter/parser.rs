@@ -5,8 +5,9 @@ use pest::Parser;
 use pest_derive::Parser;
 
 #[derive(Parser)]
+#[grammar = "parser/names.pest"]
 #[grammar = "formatter/carina_fmt.pest"]
-pub struct CarinaFmtParser;
+struct CarinaFmtParser;
 
 /// Error type for format parsing
 #[derive(Debug)]
@@ -51,9 +52,50 @@ impl FormatParseError {
 }
 
 /// Parse source code for formatting
+#[cfg(test)]
 pub fn parse(source: &str) -> Result<pest::iterators::Pairs<'_, Rule>, FormatParseError> {
-    CarinaFmtParser::parse(Rule::file, source)
-        .map_err(|error| FormatParseError::from_syntax(error, source))
+    parse_rule(Rule::file, source, None)
+}
+
+// The private derived parser is used only here. Reserved names are rejected
+// from declared_name pairs before the tree reaches the CST or comment writer.
+fn parse_rule<'a>(
+    rule: Rule,
+    source: &'a str,
+    positions: Option<&crate::heredoc::PreprocessResult>,
+) -> Result<pest::iterators::Pairs<'a, Rule>, FormatParseError> {
+    let pairs = CarinaFmtParser::parse(rule, source)
+        .map_err(|error| FormatParseError::from_syntax(error, source))?;
+    if let Some((name, keyword)) = pairs
+        .clone()
+        .flatten()
+        .filter(|pair| pair.as_rule() == Rule::declared_name)
+        .find_map(|pair| {
+            crate::keywords::ReservedName::parse(pair.as_str()).map(|keyword| (pair, keyword))
+        })
+    {
+        let (line, column) = positions.map_or_else(
+            || name.as_span().start_pos().line_col(),
+            |positions| {
+                let position = positions.original_position(name.as_span().start());
+                (position.line(), position.column())
+            },
+        );
+        return Err(FormatParseError {
+            message: keyword.name_error_message(),
+            line,
+            column,
+        });
+    }
+    Ok(pairs)
+}
+
+#[cfg(test)]
+pub(super) fn parse_rule_for_test(
+    rule: Rule,
+    source: &str,
+) -> Result<pest::iterators::Pairs<'_, Rule>, FormatParseError> {
+    parse_rule(rule, source, None)
 }
 
 /// Reuse the main parser's dedicated syntax diagnostic before formatting.
@@ -80,12 +122,36 @@ pub(super) fn parse_preprocessed(
             column: range.start_column,
         });
     }
-    parse(source.transformed_source())
+    parse_rule(Rule::file, source.transformed_source(), Some(source))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn formatter_admission_rejects_reserved_names_without_the_semantic_parser() {
+        for word in crate::keywords::KEYWORDS
+            .iter()
+            .map(|(word, _)| *word)
+            .chain(["true", "false"])
+        {
+            for (rule, source, column) in [
+                (Rule::declared_name, word.to_owned(), 1),
+                (Rule::fn_param, format!("{word}: String"), 1),
+                (Rule::file, format!("let {word} = 'x'\n"), 5),
+            ] {
+                let error = parse_rule_for_test(rule, &source).unwrap_err();
+                assert_eq!(
+                    error.message,
+                    crate::keywords::ReservedName::parse(word)
+                        .unwrap()
+                        .name_error_message(),
+                );
+                assert_eq!((error.line, error.column), (1, column));
+            }
+        }
+    }
 
     #[test]
     fn formatter_pest_errors_have_no_source_free_conversion() {

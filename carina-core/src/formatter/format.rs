@@ -1,339 +1,170 @@
-//! Main formatting logic
-//!
-//! This module owns the public API (`format`, `needs_format`), the
-//! [`Formatter`] state struct, the top-level
-//! [`Formatter::format_file`] / [`Formatter::format_node`] dispatch, and
-//! shared low-level helpers (`write*`, `is_*`, `format_default`,
-//! `normalize_string_quotes`).
-//!
-//! Per-rule methods live in `formatter::rules::*`. Each submodule there
-//! contributes additional `impl Formatter` blocks for one DSL topic
-//! (resources, providers, attributes, expressions, values, functions,
-//! modules). Rust supports multiple `impl` blocks for the same type
-//! across files, so the public API is bit-identical to the pre-split
-//! layout.
+//! Public formatting API and syntax dispatch. Layout and comment emission are
+//! owned by the shared block writer and Writer respectively.
 
 use super::config::FormatConfig;
-use super::cst::{Cst, CstChild, CstNode, NodeKind, Trivia};
+use super::cst::{Cst, CstChild, CstNode, NodeKind, Token};
 use super::cst_builder::build_cst;
 use super::parser::{self, FormatParseError};
-use crate::parser::{encode_string_literal, unescape_string};
+use super::writer::Writer;
 
 /// Format a .crn file using only its source text and formatting options.
 pub fn format(source: &str, config: &FormatConfig) -> Result<String, FormatParseError> {
-    let preprocess_result =
+    let preprocessed =
         crate::heredoc::preprocess_heredocs(source).map_err(|e| FormatParseError {
             message: e.to_string(),
             line: 0,
             column: 0,
         })?;
-    let pairs = parser::parse_preprocessed(&preprocess_result)?;
-    let cst = build_cst(preprocess_result.transformed_source(), pairs);
-    let formatter = Formatter::new(config.clone());
-    let formatted = formatter.format(&cst);
+    let pairs = parser::parse_preprocessed(&preprocessed)?;
+    let Cst { root, writer } = build_cst(preprocessed.transformed_source(), pairs, config);
+    let mut formatter = Formatter {
+        config: config.clone(),
+        writer,
+        block_stack: Vec::new(),
+        attr_stack: Vec::new(),
+    };
+    formatter.format_file(&root);
     Ok(crate::heredoc::restore_heredocs(
-        &formatted,
-        preprocess_result.original_heredocs(),
+        &formatter.writer.finish(),
+        preprocessed.original_heredocs(),
     ))
 }
 
-/// Check if a file needs formatting
+/// Check if a file needs formatting.
 pub fn needs_format(source: &str, config: &FormatConfig) -> Result<bool, FormatParseError> {
-    let formatted = format(source, config)?;
-    Ok(formatted != source)
+    Ok(format(source, config)? != source)
 }
 
-pub(in crate::formatter) struct Formatter {
-    pub(in crate::formatter) config: FormatConfig,
-    pub(in crate::formatter) output: String,
-    pub(in crate::formatter) current_indent: usize,
-    /// Stack of currently-open nested-block names. Top-of-stack is the
-    /// immediate enclosing block (e.g. `"directives"`). Pushed in
-    /// `format_nested_block`, popped after the body is emitted. Drives
-    /// context-sensitive normalisation like alphabetical sort of
-    /// `directives.depends_on` (#2872).
-    pub(in crate::formatter) block_stack: Vec<String>,
-    /// Stack of currently-open attribute keys. Top-of-stack is the
-    /// attribute whose value is currently being formatted. Used by
-    /// `format_list` to detect "this list is the value of `depends_on`
-    /// inside `directives`" without parent pointers in the CST.
-    pub(in crate::formatter) attr_stack: Vec<String>,
+pub(super) struct Formatter {
+    pub(super) config: FormatConfig,
+    pub(super) writer: Writer,
+    /// Enclosing nested-block names identify context such as `directives`.
+    pub(super) block_stack: Vec<String>,
+    /// The current attribute key, together with block_stack, limits sorting to
+    /// directives.depends_on; ordinary list values keep their source order.
+    pub(super) attr_stack: Vec<String>,
 }
 
 impl Formatter {
-    fn new(config: FormatConfig) -> Self {
-        Self {
-            config,
-            output: String::new(),
-            current_indent: 0,
-            block_stack: Vec::new(),
-            attr_stack: Vec::new(),
-        }
-    }
-
-    fn format(mut self, cst: &Cst) -> String {
-        self.format_file(&cst.root);
-        self.output
-    }
-
     fn format_file(&mut self, node: &CstNode) {
-        let mut prev_was_block = false;
-        let mut pending_comments: Vec<&Trivia> = Vec::new();
-        let mut blank_line_count = 0;
-
+        let mut from = 0;
+        let mut previous = false;
         for child in &node.children {
-            match child {
-                CstChild::Trivia(trivia) => match trivia {
-                    Trivia::LineComment(_) | Trivia::BlockComment(_) => {
-                        pending_comments.push(trivia);
-                        blank_line_count = 0;
-                    }
-                    Trivia::Newline => {
-                        blank_line_count += 1;
-                    }
-                    Trivia::Whitespace(_) => {
-                        // Normalize whitespace
-                    }
-                },
-                CstChild::Node(child_node) => {
-                    // Add blank lines between blocks
-                    if prev_was_block {
-                        self.write_newlines(self.config.blank_lines_between_blocks);
-                    }
-
-                    // Write pending comments before the block
-                    if !pending_comments.is_empty() {
-                        for comment in pending_comments.drain(..) {
-                            self.write_trivia(comment);
-                            self.write_newline();
-                        }
-                        // Add blank line after comments if there was one in the original
-                        if blank_line_count > 1 {
-                            self.write_newline();
-                        }
-                    }
-
-                    self.format_node(child_node);
-                    prev_was_block = true;
-                    blank_line_count = 0;
-                }
-                CstChild::Token(_) => {}
-            }
+            self.writer.file_gap(
+                from,
+                child.start(),
+                previous,
+                true,
+                self.config.blank_lines_between_blocks,
+            );
+            self.format_child(child);
+            from = child.end();
+            previous = true;
         }
-
-        // Write any remaining comments at end of file
-        for comment in pending_comments {
-            self.write_trivia(comment);
-            self.write_newline();
-        }
-
-        // Ensure file ends with exactly one newline (trim extra trailing newlines)
-        let trimmed = self.output.trim_end();
-        self.output = format!("{}\n", trimmed);
+        self.writer
+            .file_gap(from, node.span.end, previous, false, 0);
     }
 
-    pub(in crate::formatter) fn format_node(&mut self, node: &CstNode) {
+    pub(super) fn token(&mut self, token: &Token) {
+        self.writer.token(token);
+    }
+
+    pub(super) fn format_child(&mut self, child: &CstChild) {
+        match child {
+            CstChild::Node(node) => self.format_node(node),
+            CstChild::Token(token) => self.token(token),
+        }
+    }
+
+    pub(super) fn format_node(&mut self, node: &CstNode) {
         match node.kind {
-            NodeKind::UseExpr => self.format_use_expr(node),
-            NodeKind::BackendBlock => self.format_backend_block(node),
-            NodeKind::ProviderBlock => self.format_provider_block(node),
-            NodeKind::ArgumentsBlock => self.format_arguments_block(node),
-            NodeKind::AttributesBlock => self.format_attributes_block(node),
-            NodeKind::ExportsBlock => self.format_attributes_block(node), // same format as attributes
-            NodeKind::LetBinding => self.format_let_binding(node),
-            NodeKind::LocalBinding => self.format_let_binding(node),
-            NodeKind::ModuleCall => self.format_module_call(node),
-            NodeKind::ImportStateBlock => self.format_state_block(node, "import"),
-            NodeKind::RemovedBlock => self.format_state_block(node, "removed"),
-            NodeKind::MovedBlock => self.format_state_block(node, "moved"),
-            NodeKind::RequireStatement => self.format_require_statement(node),
-            NodeKind::ImportToAttr
+            NodeKind::UseExpr
+            | NodeKind::BackendBlock
+            | NodeKind::ProviderBlock
+            | NodeKind::ArgumentsBlock
+            | NodeKind::AttributesBlock
+            | NodeKind::ExportsBlock
+            | NodeKind::ArgumentsParamBlock
+            | NodeKind::ModuleCall
+            | NodeKind::AnonymousResource
+            | NodeKind::ResourceExpr
+            | NodeKind::ReadResourceExpr
+            | NodeKind::UpstreamStateExpr
+            | NodeKind::ProviderExpr
+            | NodeKind::WaitExpr
+            | NodeKind::ImportStateBlock
+            | NodeKind::RemovedBlock
+            | NodeKind::MovedBlock
+            | NodeKind::FnDef
+            | NodeKind::ForExpr
+            | NodeKind::IfExpr
+            | NodeKind::ElseClause
+            | NodeKind::NestedBlock
+            | NodeKind::Map => self.format_block_node(node),
+            NodeKind::LetBinding
+            | NodeKind::LocalBinding
+            | NodeKind::Attribute
+            | NodeKind::MapEntry
+            | NodeKind::ArgumentsParam
+            | NodeKind::AttributesParam
+            | NodeKind::ExportsParam
+            | NodeKind::ValidationBlockAttr
+            | NodeKind::FnParam
+            | NodeKind::StructField
+            | NodeKind::ImportToAttr
             | NodeKind::ImportIdAttr
             | NodeKind::RemovedFromAttr
             | NodeKind::MovedFromAttr
-            | NodeKind::MovedToAttr => self.format_state_block_attr(node),
-            NodeKind::ResourceAddress => self.format_resource_address(node),
-            NodeKind::AnonymousResource => self.format_anonymous_resource(node),
-            NodeKind::ResourceExpr => self.format_resource_expr(node),
-            NodeKind::ReadResourceExpr => self.format_read_resource_expr(node),
-            NodeKind::UpstreamStateExpr => self.format_upstream_state_expr(node),
-            NodeKind::ProviderExpr => self.format_provider_expr(node),
-            NodeKind::FnDef => self.format_fn_def(node),
-            NodeKind::FnParam => self.format_default(node),
-            NodeKind::ForExpr => self.format_for_expr(node),
-            NodeKind::IfExpr => self.format_if_expr(node),
-            NodeKind::ElseClause => self.format_else_clause(node),
-            NodeKind::Attribute => self.format_attribute(node, 0),
-            NodeKind::NestedBlock => self.format_nested_block(node),
-            NodeKind::ArgumentsParam => self.format_arguments_param(node, 0),
-            NodeKind::ArgumentsParamBlock => self.format_arguments_param_block(node),
-            NodeKind::ArgumentsParamAttr => self.format_arguments_param_attr(node, 0),
-            NodeKind::AttributesParam => self.format_attributes_param(node, 0),
-            NodeKind::ExportsParam => self.format_attributes_param(node, 0), // same format as attributes
-            NodeKind::PipeExpr => self.format_pipe_expr(node),
-            NodeKind::ComposeExpr => self.format_compose_expr(node),
-            NodeKind::ValidateExpr => self.format_validate_expr(node),
-            NodeKind::PostfixExpr | NodeKind::Primary => self.format_default(node),
-            NodeKind::FunctionCall => self.format_function_call(node),
-            NodeKind::VariableRef => self.format_variable_ref(node),
-            NodeKind::SubscriptedId => self.format_subscripted_id(node),
-            NodeKind::WaitExpr => self.format_wait_expr(node),
-            NodeKind::List => self.format_list(node),
-            NodeKind::Map => self.format_map(node),
-            NodeKind::MapEntry => self.format_map_entry(node),
+            | NodeKind::MovedToAttr
+            | NodeKind::WaitUntilAttr
+            | NodeKind::WaitTimeoutAttr
+            | NodeKind::WaitDependsOnAttr => self.format_entry(node, 0),
+            NodeKind::ArgumentsParamAttr if Self::has_braces(node) => self.format_block_node(node),
+            NodeKind::ArgumentsParamAttr => self.format_entry(node, 0),
             NodeKind::TypeExpr => self.format_type_expr(node),
+            NodeKind::List => self.format_list(node),
+            NodeKind::PipeExpr | NodeKind::ComposeExpr | NodeKind::ValidateExpr => {
+                self.format_operators(node)
+            }
+            NodeKind::RequireStatement => self.format_require(node),
+            NodeKind::ResourceAddress => {
+                for (i, child) in node.children.iter().enumerate() {
+                    if i > 0 {
+                        self.writer.space();
+                    }
+                    self.format_child(child);
+                }
+            }
+            NodeKind::FunctionCall | NodeKind::ForBinding => self.format_separated(&node.children),
             _ => self.format_default(node),
         }
     }
 
-    fn normalize_string_quotes(s: &str) -> String {
-        if !s.starts_with('"') {
-            return s.to_string();
-        }
-        let inner = &s[1..s.len() - 1];
-        // Preserve authored layout for raw newlines, tabs, and other controls.
-        // `encode_string_literal` remains the independent source-safety gate.
-        if inner.contains(char::is_control) || Self::contains_interpolation(inner) {
-            return s.to_string();
-        }
-
-        encode_string_literal(&unescape_string(inner)).unwrap_or_else(|| s.to_string())
-    }
-
-    fn contains_interpolation(s: &str) -> bool {
-        let mut chars = s.chars().peekable();
-        while let Some(ch) = chars.next() {
-            match ch {
-                '\\' => {
-                    chars.next();
-                }
-                '$' if chars.peek() == Some(&'{') => return true,
-                _ => {}
-            }
-        }
-        false
-    }
-
-    pub(in crate::formatter) fn write_token(&mut self, text: &str) {
-        if text.starts_with('"') {
-            self.write(&Self::normalize_string_quotes(text));
-        } else {
-            self.write(text);
-        }
-    }
-
-    pub(in crate::formatter) fn format_default(&mut self, node: &CstNode) {
+    pub(super) fn format_default(&mut self, node: &CstNode) {
         for child in &node.children {
-            match child {
-                CstChild::Token(token) => {
-                    self.write_token(&token.text);
-                }
-                CstChild::Node(n) => {
-                    self.format_node(n);
-                }
-                CstChild::Trivia(trivia) => self.format_expression_trivia(trivia),
+            self.format_child(child);
+        }
+    }
+
+    pub(super) fn format_separated(&mut self, children: &[CstChild]) {
+        for child in children {
+            self.format_child(child);
+            if matches!(child, CstChild::Token(token) if token.text == ",") {
+                self.writer.space();
             }
         }
     }
 
-    // Helper methods
-
-    pub(in crate::formatter) fn write(&mut self, s: &str) {
-        self.output.push_str(s);
+    pub(super) fn has_braces(node: &CstNode) -> bool {
+        node.children
+            .iter()
+            .any(|child| matches!(child, CstChild::Token(token) if token.text == "{"))
     }
 
-    pub(in crate::formatter) fn write_indent(&mut self) {
-        let indent = self.config.indent_string().repeat(self.current_indent);
-        self.output.push_str(&indent);
-    }
-
-    pub(in crate::formatter) fn write_newline(&mut self) {
-        self.output.push('\n');
-    }
-
-    pub(in crate::formatter) fn write_newlines(&mut self, count: usize) {
-        for _ in 0..count {
-            self.write_newline();
-        }
-    }
-
-    pub(in crate::formatter) fn write_trivia(&mut self, trivia: &Trivia) {
-        match trivia {
-            Trivia::LineComment(s) | Trivia::BlockComment(s) => self.write(s),
-            Trivia::Newline => self.write_newline(),
-            Trivia::Whitespace(s) => self.write(s),
-        }
-    }
-
-    /// Preserve comments embedded in an expression while leaving whitespace
-    /// normalization to the surrounding expression formatter.
-    pub(in crate::formatter) fn format_expression_trivia(&mut self, trivia: &Trivia) {
-        match trivia {
-            Trivia::Whitespace(_) | Trivia::Newline => {}
-            Trivia::BlockComment(comment) => {
-                self.ensure_inline_space();
-                self.write(comment);
-                self.ensure_inline_space();
-            }
-            Trivia::LineComment(comment) => {
-                self.ensure_inline_space();
-                self.write(comment);
-                if !self.output.ends_with('\n') {
-                    self.write_newline();
-                }
-                self.write_continuation_indent();
-            }
-        }
-    }
-
-    fn write_continuation_indent(&mut self) {
-        let indent = self
-            .config
-            .indent_string()
-            .repeat(self.current_indent.saturating_add(1));
-        self.output.push_str(&indent);
-    }
-
-    pub(in crate::formatter) fn write_binary_operator(&mut self, operator: &str) {
-        let line_start = self.output.rfind('\n').map_or(0, |index| index + 1);
-        let line_has_content = self.output[line_start..]
-            .chars()
-            .any(|ch| !matches!(ch, ' ' | '\t'));
-
-        if line_has_content {
-            while matches!(self.output.as_bytes().last(), Some(b' ' | b'\t')) {
-                self.output.pop();
-            }
-            self.write(" ");
-        }
-        self.write(operator);
-        self.write(" ");
-    }
-
-    fn ensure_inline_space(&mut self) {
-        let line_start = self.output.rfind('\n').map_or(0, |index| index + 1);
-        let line_has_content = self.output[line_start..]
-            .chars()
-            .any(|ch| !matches!(ch, ' ' | '\t'));
-        if line_has_content && !matches!(self.output.as_bytes().last(), Some(b' ' | b'\t')) {
-            self.write(" ");
-        }
-    }
-
-    pub(in crate::formatter) fn is_identifier(&self, s: &str) -> bool {
-        let mut chars = s.chars();
+    pub(super) fn is_identifier(text: &str) -> bool {
+        let mut chars = text.chars();
         chars.next().is_some_and(|c| c.is_ascii_alphabetic())
             && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
-    }
-
-    /// Check if a token is a valid key (identifier or quoted string).
-    pub(in crate::formatter) fn is_key_token(&self, s: &str) -> bool {
-        self.is_identifier(s) || self.is_quoted_string(s)
-    }
-
-    fn is_quoted_string(&self, s: &str) -> bool {
-        (s.starts_with('\'') && s.ends_with('\'') && s.len() >= 2)
-            || (s.starts_with('"') && s.ends_with('"') && s.len() >= 2)
     }
 }
 
@@ -1682,7 +1513,7 @@ mod tests {
             crate::assert_differ_eq!(a.condition, b.condition);
             assert_eq!(a.error_message, b.error_message);
         }
-        let names = "arguments { require:Int required:Int requirements:Int }";
+        let names = "arguments { requirement:Int required:Int requirements:Int }";
         let formatted = format(names, &config).unwrap();
         assert_eq!(
             crate::parser::parse(&formatted, &context)
@@ -1691,6 +1522,12 @@ mod tests {
                 .len(),
             3
         );
+        let error = format("arguments { require: Int }", &config).unwrap_err();
+        assert_eq!(
+            error.message,
+            "`require` is a keyword and cannot be used as a name"
+        );
+        assert_eq!((error.line, error.column), (1, 13));
     }
 
     #[test]
@@ -1719,9 +1556,16 @@ mod tests {
     fn misplaced_require_with_other_syntax_error_keeps_formatter_position() {
         let error = format("require true, 'a'\nlet x = \n", &FormatConfig::default()).unwrap_err();
         assert_eq!((error.line, error.column), (3, 1));
+        let expected: std::collections::BTreeSet<_> = error
+            .message
+            .strip_prefix("expected ")
+            .expect("ordinary formatter syntax error")
+            .split([',', ' '])
+            .filter(|rule| !rule.is_empty() && *rule != "or")
+            .collect();
         assert_eq!(
-            error.message,
-            "expected trivia, identifier, primary, or kw_use"
+            expected,
+            std::collections::BTreeSet::from(["trivia", "identifier", "primary", "kw_use"])
         );
     }
 

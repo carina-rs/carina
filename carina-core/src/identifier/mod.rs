@@ -967,11 +967,14 @@ impl std::fmt::Display for LoopAnonymousIdentityConflict {
         let Some(source) = crate::parser::indexed_bound_loop_rewrite(source) else {
             return Ok(());
         };
+        let Some(declaration) = crate::keywords::let_declaration(&self.suggested_binding, &source)
+        else {
+            return Ok(());
+        };
         write!(
             formatter,
             "\nRewrite the loop with a binding and migrate its existing state addresses:\n\n\
-             let {} = {}",
-            self.suggested_binding, source,
+             {declaration}",
         )?;
         for migration in &self.moves {
             let display_type = if migration.provider.is_empty() {
@@ -2719,7 +2722,9 @@ impl LoopBindingReservations {
             .or_insert_with(|| origin.source().binding_scope().cloned().unwrap_or_default());
         let mut suggested = base.to_string();
         let mut suffix = 2usize;
-        while occupied.contains(&suggested) {
+        while occupied.contains(&suggested)
+            || crate::keywords::ReservedName::parse(&suggested).is_some()
+        {
             suggested = format!("{base}_{suffix}");
             suffix += 1;
         }
