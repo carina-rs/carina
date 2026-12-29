@@ -85,6 +85,7 @@ pub mod provider_source;
 pub mod provider_text;
 pub mod provider_wire;
 pub mod references;
+pub mod state_row_configuration;
 pub use plan::replacement;
 pub mod resolved_graph;
 pub mod resolver;

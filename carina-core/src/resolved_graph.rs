@@ -52,6 +52,8 @@ pub enum ExpandedGraphResolutionError {
     HandleCycle { cycle: String },
     #[error("composition dependency cycle: {cycle}")]
     CompositionCycle { cycle: String },
+    #[error("{cycle}")]
+    ResourceDependencyCycle { cycle: String },
     #[error("destroy-dependency projection cycle: {cycle}")]
     DestroyProjectionCycle { cycle: String },
     #[error(

@@ -420,6 +420,25 @@ under its current address. Both are strictly safer than today's behavior,
 where the heuristic may rebind the entry to an arbitrary sibling before a
 destroy plan is computed.
 
+**`destroy` deletes each state row once (2026-12-29, carina#4901).** This
+replaces the description of `destroy` above. Its targets are the state rows,
+each under the address it is stored at, with the default refresh and with
+`--refresh=false` alike. A declaration never adds a target. It is matched to at
+most one row, in a single step: the `from` row of the `moved` block that names
+the declaration as `to`, otherwise the row at its own address. Several
+declarations may match one row, and the row is protected if any of them has
+`prevent_destroy`; the protection recorded in state counts only for a row that
+no declaration matches. The other directives, such as `force_delete`, come from
+the declaration at the row's own address if it has not moved, otherwise from
+state. The delete order comes from the dependencies recorded in
+state, plus those between declarations matched to the row at their own address.
+A dependency from or to a moved declaration is not used: if it existed at the
+last apply, state records it, and if it is new, it can contradict the recorded
+one and form a cycle. A row without recorded dependencies can therefore be
+deleted in the wrong order when a declaration it refers to has moved. `destroy`
+does not stop on `moved` blocks that `plan` rejects, such as a chain, a `from`
+that is still declared, or two blocks with one `from` (decided by the user).
+
 **The third heuristic pass is covered too.**
 `apply_anonymous_to_named_renames` (driven by
 `detect_anonymous_to_named_renames`) synthesizes anonymous→`let`-name

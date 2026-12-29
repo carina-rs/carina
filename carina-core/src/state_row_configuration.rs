@@ -1,0 +1,852 @@
+//! Configuration claims and stationary ordering for persisted state rows.
+
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::fmt;
+
+use indexmap::IndexMap;
+
+use crate::deps::sort_resources_by_dependencies;
+use crate::effect::deps::{DestroyWaitAlias, KeptDestroyTargets};
+use crate::effect::{Effect, EffectGeneration, ResolvedMovePairs};
+use crate::planning_state::{PlanningCurrentKind, PlanningStateRow, PlanningStateRows};
+use crate::provider::AppliedIdentifier;
+use crate::resolved_graph::{ExpandedGraphResolutionError, ResolvedExpandedGraph};
+use crate::resource::{
+    AbsoluteBindingAddress, Directives, PreventDestroySource, ResolvedDependencies,
+    ResolvedResourceId, StateDependencyKind, StateDestroyDependencies,
+};
+use crate::schema::{SchemaKind, SchemaRegistry};
+
+/// An address in the persisted row namespace, never a declared address.
+///
+/// ```compile_fail,E0308
+/// use carina_core::{resource::ResolvedResourceId, state_row_configuration::StateRowAddress};
+/// fn compare(row: StateRowAddress, declared: ResolvedResourceId) -> bool {
+///     row == declared
+/// }
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct StateRowAddress(ResolvedResourceId);
+
+impl StateRowAddress {
+    pub fn from_row(row: &PlanningStateRow) -> Self {
+        Self(row.resolved_id().clone())
+    }
+
+    pub fn from_refresh_row(row: &crate::differ::Orphan) -> Self {
+        Self(
+            ResolvedResourceId::try_new(row.current().id().clone())
+                .expect("refresh rows have resolved addresses"),
+        )
+    }
+
+    pub fn as_resolved(&self) -> &ResolvedResourceId {
+        &self.0
+    }
+
+    pub(crate) fn matches_row(&self, row: &PlanningStateRow) -> bool {
+        &self.0 == row.resolved_id()
+    }
+}
+
+impl fmt::Display for StateRowAddress {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&self.0, formatter)
+    }
+}
+
+fn declared_to_row(id: &ResolvedResourceId, moves: &ResolvedMovePairs) -> StateRowAddress {
+    StateRowAddress(
+        moves
+            .iter()
+            .find(|edge| edge.to() == id)
+            .map(|edge| edge.from())
+            .unwrap_or(id)
+            .clone(),
+    )
+}
+
+fn stationary_row(id: &ResolvedResourceId, moves: &ResolvedMovePairs) -> Option<StateRowAddress> {
+    // An old row may carry the opposite recorded edge; mapping configuration edges
+    // onto it could create a cycle present in neither state nor configuration.
+    let address = declared_to_row(id, moves);
+    (address.as_resolved() == id).then_some(address)
+}
+
+/// A declaration's policy and binding after its row claim has been resolved.
+#[derive(Debug, Clone)]
+pub struct StateRowClaim {
+    directives: Directives,
+    binding: Option<AbsoluteBindingAddress>,
+    protection: Option<PreventDestroySource>,
+}
+
+impl StateRowClaim {
+    pub fn directives(&self) -> &Directives {
+        &self.directives
+    }
+
+    pub fn binding(&self) -> Option<&AbsoluteBindingAddress> {
+        self.binding.as_ref()
+    }
+
+    pub fn protection(&self) -> Option<PreventDestroySource> {
+        self.protection
+    }
+}
+
+/// Ordering metadata belongs only to a declaration that maps to its own row.
+struct StateRowOrdering {
+    directives: Directives,
+    binding: Option<AbsoluteBindingAddress>,
+    dependencies: Vec<(StateRowAddress, StateDependencyKind)>,
+    explicit_dependencies: BTreeSet<StateRowAddress>,
+}
+
+/// A wait's target and explicit edges use persisted row addresses.
+struct StateRowWait {
+    id: ResolvedResourceId,
+    target: StateRowAddress,
+    explicit_dependencies: BTreeSet<StateRowAddress>,
+}
+
+/// Configuration claims and ordering resolved once for destroy.
+pub struct StateRowConfiguration {
+    claims: IndexMap<StateRowAddress, Vec<StateRowClaim>>,
+    ordering: HashMap<StateRowAddress, StateRowOrdering>,
+    waits: Vec<StateRowWait>,
+    kept_targets: BTreeSet<ResolvedResourceId>,
+}
+
+impl StateRowConfiguration {
+    pub fn resolve<E, D>(
+        graph: &ResolvedExpandedGraph<E, D>,
+        moves: &ResolvedMovePairs,
+        persisted_rows: &BTreeSet<StateRowAddress>,
+        schemas: &SchemaRegistry,
+    ) -> Result<Self, ExpandedGraphResolutionError> {
+        let sorted_resources = sort_resources_by_dependencies(&graph.configuration().resources)
+            .map_err(|cycle| ExpandedGraphResolutionError::ResourceDependencyCycle { cycle })?;
+        let mut waits = Vec::new();
+        for wait in &graph.configuration().wait_bindings {
+            let wait = graph.resolve_wait_binding(wait)?;
+            let Some(target) = stationary_row(wait.target_id.id(), moves) else {
+                continue;
+            };
+            waits.push(StateRowWait {
+                id: wait.id.as_resolved().clone(),
+                target,
+                explicit_dependencies: wait
+                    .explicit_dependencies
+                    .iter()
+                    .filter_map(|id| stationary_row(id, moves))
+                    .collect(),
+            });
+        }
+        let mut claims: IndexMap<StateRowAddress, Vec<StateRowClaim>> = IndexMap::new();
+        let mut ordering = HashMap::new();
+        let mut stationary = Vec::new();
+        for resource in &sorted_resources {
+            let Some(declared) = ResolvedResourceId::try_new(resource.id.clone()) else {
+                continue;
+            };
+            let address = declared_to_row(&declared, moves);
+            claims.entry(address).or_default().push(StateRowClaim {
+                directives: resource.directives.clone(),
+                binding: resource.binding.clone(),
+                protection: schemas
+                    .resolve_directives(
+                        declared.as_inner(),
+                        SchemaKind::Resource,
+                        &resource.directives,
+                    )
+                    .prevent_destroy_source(),
+            });
+            if stationary_row(&declared, moves).is_some() {
+                stationary.push((declared, resource));
+            }
+        }
+        // Ordering ignores provider instances, as on main; protection claims stay
+        // exact, and each delete retains the persisted row's provider instance.
+        for address in persisted_rows {
+            let row_id = address.as_resolved();
+            let Some((_, resource)) = stationary.iter().find(|(declared, _)| {
+                declared.provider == row_id.provider
+                    && declared.resource_type == row_id.resource_type
+                    && declared.identity_str() == row_id.identity_str()
+            }) else {
+                continue;
+            };
+            let mut resource = (*resource).clone();
+            resource.id = row_id.as_inner().clone();
+            resource.directives.provider_instance = row_id.provider_instance.clone();
+            let resource = graph.resolve_resource(resource, schemas)?;
+            let dependencies = [
+                resource.state_value_destroy_dependencies(),
+                resource.state_explicit_destroy_dependencies(),
+            ]
+            .into_iter()
+            .flat_map(|dependencies| {
+                dependencies.iter().filter_map(move |id| {
+                    stationary_row(id, moves).map(|dependency| {
+                        (
+                            dependency,
+                            dependencies
+                                .kind(id)
+                                .expect("projected dependency has a kind"),
+                        )
+                    })
+                })
+            })
+            .collect();
+            let explicit_dependencies = resource
+                .explicit_dependencies()
+                .iter()
+                .filter_map(|id| stationary_row(id, moves))
+                .collect();
+            ordering.insert(
+                address.clone(),
+                StateRowOrdering {
+                    directives: resource.directives.clone(),
+                    binding: resource.binding.clone(),
+                    dependencies,
+                    explicit_dependencies,
+                },
+            );
+        }
+        let kept_targets = graph
+            .configuration()
+            .resources
+            .iter()
+            .map(|resource| &resource.id)
+            .chain(
+                graph
+                    .configuration()
+                    .data_sources
+                    .iter()
+                    .map(|source| &source.id),
+            )
+            .filter_map(|id| ResolvedResourceId::try_new(id.clone()))
+            .collect();
+        Ok(Self {
+            claims,
+            ordering,
+            waits,
+            kept_targets,
+        })
+    }
+
+    pub fn claimed_addresses(&self) -> impl Iterator<Item = &StateRowAddress> {
+        self.claims.keys()
+    }
+
+    pub fn claims(&self, address: &StateRowAddress) -> &[StateRowClaim] {
+        self.claims
+            .get(address)
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn delete_effect(
+        &self,
+        row: &PlanningStateRow,
+        identifier: AppliedIdentifier,
+    ) -> Effect {
+        let address = StateRowAddress::from_row(row);
+        let mut dependencies = row.dependency_bindings().clone();
+        dependencies.extend_projected(&StateDestroyDependencies::without_recorded_kinds(
+            row.directives().depends_on.clone(),
+        ));
+        let mut explicit_dependencies: ResolvedDependencies =
+            row.directives().depends_on.iter().cloned().collect();
+        let (mut directives, binding) = match self.ordering.get(&address) {
+            Some(metadata) => {
+                for (dependency, kind) in &metadata.dependencies {
+                    dependencies.extend_projected(
+                        &StateDestroyDependencies::from_graph_projection(
+                            std::iter::once(dependency.as_resolved().clone()),
+                            *kind,
+                        ),
+                    );
+                }
+                explicit_dependencies.extend(
+                    metadata
+                        .explicit_dependencies
+                        .iter()
+                        .map(|id| id.as_resolved().clone()),
+                );
+                (metadata.directives.clone(), metadata.binding.clone())
+            }
+            None => (row.directives().into(), row.binding().cloned()),
+        };
+        directives.provider_instance = address.as_resolved().provider_instance.clone();
+        Effect::Delete {
+            id: address.as_resolved().clone(),
+            identifier,
+            generation: EffectGeneration::Current,
+            directives,
+            binding,
+            dependencies: dependencies.into(),
+            explicit_dependencies,
+            blocked_by_updates: ResolvedDependencies::default(),
+        }
+    }
+
+    pub(crate) fn kept_targets(
+        &self,
+        destroyed: &HashSet<StateRowAddress>,
+        rows: &PlanningStateRows,
+    ) -> KeptDestroyTargets {
+        let destroyed: HashSet<_> = destroyed.iter().map(StateRowAddress::as_resolved).collect();
+        self.kept_targets
+            .iter()
+            .cloned()
+            .chain(
+                rows.iter()
+                    .filter(|row| row.current_kind() != PlanningCurrentKind::None)
+                    .map(|row| row.resolved_id().clone()),
+            )
+            .filter(|id| !destroyed.contains(id))
+            .collect()
+    }
+
+    pub(crate) fn wait_aliases(&self, delete_effects: &[Effect]) -> Vec<DestroyWaitAlias> {
+        let delete_dependencies: Vec<_> = delete_effects
+            .iter()
+            .filter_map(|effect| match effect {
+                Effect::Delete {
+                    id, dependencies, ..
+                } => Some((id.clone(), dependencies.to_resolved_dependencies())),
+                _ => None,
+            })
+            .collect();
+        let destroyed: HashSet<_> = delete_dependencies.iter().map(|(id, _)| id).collect();
+        self.waits
+            .iter()
+            .filter(|wait| destroyed.contains(wait.target.as_resolved()))
+            .filter_map(|wait| {
+                let consumers: BTreeSet<_> = delete_dependencies
+                    .iter()
+                    .filter(|(id, dependencies)| {
+                        id != wait.target.as_resolved() && dependencies.contains(&wait.id)
+                    })
+                    .map(|(id, _)| id.clone())
+                    .collect();
+                DestroyWaitAlias::new(
+                    wait.id.clone(),
+                    wait.target.as_resolved().clone(),
+                    wait.explicit_dependencies
+                        .iter()
+                        .map(|id| id.as_resolved().clone())
+                        .collect(),
+                    consumers.into_iter().collect(),
+                )
+            })
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::effect::MoveEdge;
+    use crate::plan::Plan;
+    use crate::resource::{PersistedDirectives, Resource, absolute_binding_address_for_test};
+
+    fn id(name: &str) -> ResolvedResourceId {
+        ResolvedResourceId::with_provider_identity(
+            "mock",
+            "test.Resource",
+            crate::resource::ResourceIdentity::try_from(name.to_owned()).unwrap(),
+            None,
+        )
+    }
+
+    fn moves(pairs: &[(&str, &str)]) -> ResolvedMovePairs {
+        let mut plan: Plan = Plan::new();
+        for &(from, to) in pairs {
+            plan.add(Effect::Move(MoveEdge::for_test(id(from), id(to), None)));
+        }
+        ResolvedMovePairs::from_saved_plan(plan.move_effects())
+    }
+
+    fn applied_row(name: &str, dependencies: StateDestroyDependencies) -> PlanningStateRow {
+        PlanningStateRow::from_persisted(
+            id(name),
+            Some(AppliedIdentifier::new("stored-id").unwrap()),
+            PlanningCurrentKind::Applied,
+            Some(absolute_binding_address_for_test(name)),
+            PersistedDirectives::default(),
+            dependencies,
+            Vec::new(),
+        )
+    }
+
+    #[test]
+    fn a_chain_is_projected_one_hop() {
+        let moves = moves(&[("old", "o2"), ("o2", "new")]);
+        assert_eq!(declared_to_row(&id("new"), &moves).as_resolved(), &id("o2"));
+        assert_eq!(declared_to_row(&id("o2"), &moves).as_resolved(), &id("old"));
+        assert_eq!(
+            declared_to_row(&id("old"), &moves).as_resolved(),
+            &id("old")
+        );
+        assert!(stationary_row(&id("new"), &moves).is_none());
+        assert!(stationary_row(&id("o2"), &moves).is_none());
+        assert_eq!(
+            stationary_row(&id("old"), &moves),
+            Some(StateRowAddress(id("old")))
+        );
+    }
+
+    #[test]
+    fn claims_use_rows_while_kept_targets_keep_declared_addresses() {
+        let query_id =
+            ResolvedResourceId::with_provider_identity("mock", "test.Data", "query", None);
+        let graph = crate::resolved_graph::resolve_expanded_graph(
+            crate::parser::ExpandedInferredFile {
+                resources: vec![
+                    Resource::from_id(id("new").as_inner().clone()).with_root_binding("new"),
+                    Resource::from_id(id("o2").as_inner().clone()).with_root_binding("o2"),
+                ],
+                data_sources: vec![crate::resource::DataSource::with_provider(
+                    "mock",
+                    "test.Data",
+                    "query",
+                    None,
+                )],
+                ..Default::default()
+            }
+            .into(),
+        )
+        .unwrap();
+        let configuration = StateRowConfiguration::resolve(
+            &graph,
+            &moves(&[("old", "o2"), ("o2", "new")]),
+            &["old", "o2"]
+                .map(|name| StateRowAddress(id(name)))
+                .into_iter()
+                .collect(),
+            &SchemaRegistry::new(),
+        )
+        .unwrap();
+        assert_eq!(
+            configuration
+                .claimed_addresses()
+                .map(StateRowAddress::as_resolved)
+                .collect::<Vec<_>>(),
+            [&id("o2"), &id("old")],
+        );
+        assert!(configuration.ordering.is_empty());
+        assert_eq!(
+            configuration.kept_targets(&HashSet::new(), &PlanningStateRows::default()),
+            [id("new"), id("o2"), query_id.clone()]
+                .into_iter()
+                .collect(),
+        );
+        let mut directives = PersistedDirectives::default();
+        directives.force_delete = true;
+        directives.depends_on =
+            crate::resource::PersistedDestroyDependencies::from_test_dependencies([id("old")]);
+        let row = PlanningStateRow::from_persisted(
+            id("o2"),
+            Some(AppliedIdentifier::new("stored-id").unwrap()),
+            PlanningCurrentKind::Applied,
+            Some(absolute_binding_address_for_test("stored")),
+            directives,
+            StateDestroyDependencies::from_test_dependencies([id("new")]),
+            Vec::new(),
+        );
+        let rows = [
+            row.clone(),
+            applied_row("old", StateDestroyDependencies::default()),
+            applied_row("orphan", StateDestroyDependencies::default()),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(
+            configuration.kept_targets(
+                &[StateRowAddress(id("old")), StateRowAddress(id("o2"))]
+                    .into_iter()
+                    .collect(),
+                &rows,
+            ),
+            [id("new"), id("orphan"), query_id].into_iter().collect(),
+        );
+        let effect =
+            configuration.delete_effect(&row, AppliedIdentifier::new("stored-id").unwrap());
+        assert!(matches!(effect, Effect::Delete {
+            directives, binding, dependencies, explicit_dependencies, ..
+        } if directives.force_delete
+            && binding == Some(absolute_binding_address_for_test("stored"))
+            && dependencies.contains(&id("new"))
+            && dependencies.contains(&id("old"))
+            && dependencies.len() == 2
+            && explicit_dependencies == [id("old")].into_iter().collect()));
+
+        let current =
+            crate::resource::SnapshotState::existing(id("o2").into_inner(), HashMap::new())
+                .with_identifier("stored-id");
+        let plan = crate::planning_state::DestroyPlan::from_state(
+            [StateRowAddress(id("o2"))].into_iter().collect(),
+            &HashMap::from([(
+                id("o2").into_inner(),
+                crate::resource::Current::from_snapshot(current),
+            )]),
+            &rows,
+            &configuration,
+            &SchemaRegistry::new(),
+        )
+        .unwrap();
+        let scheduler = crate::executor::DeleteScheduler::for_destroy(&plan).unwrap();
+        assert!(
+            scheduler.analysis().unresolved_delete_ordering().is_empty(),
+            "recorded dependencies on moved declaration IDs must remain known targets",
+        );
+    }
+
+    #[test]
+    fn stationary_metadata_drops_moved_value_and_explicit_dependencies() {
+        let mut consumer = Resource::from_id(id("x").as_inner().clone()).with_root_binding("x");
+        for target in ["new", "o2", "steady"] {
+            consumer
+                .dependencies
+                .value_bindings
+                .insert(absolute_binding_address_for_test(target));
+        }
+        consumer.dependencies.depends_on = ["new", "o2", "steady"]
+            .map(absolute_binding_address_for_test)
+            .into_iter()
+            .collect();
+        let graph = crate::resolved_graph::resolve_expanded_graph(
+            crate::parser::ExpandedInferredFile {
+                resources: vec![
+                    Resource::from_id(id("new").as_inner().clone()).with_root_binding("new"),
+                    Resource::from_id(id("o2").as_inner().clone()).with_root_binding("o2"),
+                    Resource::from_id(id("steady").as_inner().clone()).with_root_binding("steady"),
+                    consumer,
+                ],
+                ..Default::default()
+            }
+            .into(),
+        )
+        .unwrap();
+        let moves = moves(&[("old", "o2"), ("o2", "new")]);
+        let configuration = StateRowConfiguration::resolve(
+            &graph,
+            &moves,
+            &[StateRowAddress(id("x"))].into_iter().collect(),
+            &SchemaRegistry::new(),
+        )
+        .unwrap();
+        let metadata = &configuration.ordering[&StateRowAddress(id("x"))];
+        assert_eq!(metadata.dependencies.len(), 2);
+        assert!(
+            metadata
+                .dependencies
+                .iter()
+                .all(|(dependency, _)| dependency.as_resolved() == &id("steady"))
+        );
+        assert_eq!(
+            metadata
+                .explicit_dependencies
+                .iter()
+                .map(StateRowAddress::as_resolved)
+                .collect::<Vec<_>>(),
+            [&id("steady")],
+        );
+        let row = applied_row(
+            "x",
+            StateDestroyDependencies::from_test_dependencies([id("o2")]),
+        );
+        let Effect::Delete {
+            dependencies,
+            explicit_dependencies,
+            ..
+        } = configuration.delete_effect(&row, AppliedIdentifier::new("stored-id").unwrap())
+        else {
+            panic!("expected one delete");
+        };
+        assert_eq!(
+            dependencies.to_resolved_dependencies(),
+            [id("o2"), id("steady")].into_iter().collect(),
+            "recorded dependencies survive even when their declaration moved",
+        );
+        assert_eq!(explicit_dependencies, [id("steady")].into_iter().collect());
+    }
+
+    #[test]
+    fn waits_only_use_stationary_targets_and_explicit_dependencies() {
+        for (target, pairs, row) in [
+            ("new", &[("old", "new")][..], "old"),
+            ("new", &[("old", "o2"), ("o2", "new")][..], "o2"),
+            ("o2", &[("old", "o2"), ("o2", "new")][..], "old"),
+            ("steady", &[("old", "o2"), ("o2", "new")][..], "steady"),
+        ] {
+            let binding = absolute_binding_address_for_test;
+            let consumer = Resource::from_id(id("x").as_inner().clone())
+                .with_root_binding("x")
+                .with_attribute(
+                    "comment",
+                    crate::resource::Value::root_resource_ref("ready", "identifier", vec![]),
+                );
+            let graph = crate::resolved_graph::resolve_expanded_graph(
+                crate::parser::ExpandedInferredFile {
+                    resources: vec![
+                        Resource::from_id(id("new").as_inner().clone()).with_root_binding("new"),
+                        Resource::from_id(id("o2").as_inner().clone()).with_root_binding("o2"),
+                        Resource::from_id(id("steady").as_inner().clone())
+                            .with_root_binding("steady"),
+                        Resource::from_id(id("explicit").as_inner().clone())
+                            .with_root_binding("explicit"),
+                        consumer,
+                    ],
+                    wait_bindings: vec![crate::parser::WaitBinding {
+                        binding: binding("ready"),
+                        target: binding(target),
+                        until_raw: format!("{target}.ready == true"),
+                        until_predicate: crate::parser::UntilPredicateAst {
+                            root: binding(target),
+                            attribute_segments: vec!["ready".into()],
+                            rhs: crate::resource::Value::Concrete(
+                                crate::resource::ConcreteValue::Bool(true),
+                            )
+                            .try_into()
+                            .unwrap(),
+                        },
+                        timeout_secs: None,
+                        depends_on: [binding("new"), binding("o2"), binding("explicit")]
+                            .into_iter()
+                            .collect(),
+                        line: 1,
+                        declaration: Default::default(),
+                    }],
+                    ..Default::default()
+                }
+                .into(),
+            )
+            .unwrap();
+            let moves = moves(pairs);
+            let configuration = StateRowConfiguration::resolve(
+                &graph,
+                &moves,
+                &["x", row, "orphan"]
+                    .map(|name| StateRowAddress(id(name)))
+                    .into_iter()
+                    .collect(),
+                &SchemaRegistry::new(),
+            )
+            .unwrap();
+            let wait_id = graph
+                .resolve_wait_binding(&graph.configuration().wait_bindings[0])
+                .unwrap()
+                .id;
+            let recorded_dependencies =
+                StateDestroyDependencies::from_test_dependencies([wait_id.as_resolved().clone()]);
+            let delete = |row: &PlanningStateRow| {
+                configuration.delete_effect(row, AppliedIdentifier::new("stored-id").unwrap())
+            };
+            let target_row = applied_row(row, recorded_dependencies.clone());
+            assert!(
+                configuration
+                    .wait_aliases(&[
+                        delete(&applied_row("x", StateDestroyDependencies::default())),
+                        delete(&target_row),
+                    ])
+                    .is_empty(),
+                "raw wait references and the wait's own target must not add consumers"
+            );
+            let aliases = configuration.wait_aliases(&[
+                delete(&applied_row("x", recorded_dependencies.clone())),
+                delete(&applied_row("orphan", recorded_dependencies)),
+                delete(&target_row),
+            ]);
+            if target != "steady" {
+                assert!(
+                    aliases.is_empty(),
+                    "moved wait target {target} must not have an alias"
+                );
+                continue;
+            }
+            let [alias] = aliases.as_slice() else {
+                panic!("expected one wait alias")
+            };
+            assert_eq!(alias.target_id, id("steady"));
+            assert_eq!(
+                alias.explicit_dependencies,
+                [id("explicit")].into_iter().collect()
+            );
+            assert_eq!(
+                alias.consumers.iter().collect::<Vec<_>>(),
+                [&id("orphan"), &id("x")]
+            );
+        }
+    }
+
+    #[test]
+    fn declarations_without_rows_are_not_resolved() {
+        use crate::resource::{ParsedIgnorePath, ParsedIgnorePathSegment};
+
+        let mut unresolvable = Resource::from_id(id("unapplied").into_inner());
+        unresolvable.directives.ignore_changes = vec![ParsedIgnorePath::new(vec![
+            ParsedIgnorePathSegment::Attribute("missing".into()),
+        ])];
+        let graph = crate::resolved_graph::resolve_expanded_graph(
+            crate::parser::ExpandedInferredFile {
+                resources: vec![
+                    Resource::from_id(id("stored").into_inner()),
+                    unresolvable.clone(),
+                ],
+                ..Default::default()
+            }
+            .into(),
+        )
+        .unwrap();
+        let schemas = SchemaRegistry::new();
+        assert!(graph.resolve_resource(unresolvable, &schemas).is_err());
+        let row = applied_row("stored", StateDestroyDependencies::default());
+        let configuration = StateRowConfiguration::resolve(
+            &graph,
+            &moves(&[]),
+            &[StateRowAddress::from_row(&row)].into_iter().collect(),
+            &schemas,
+        )
+        .unwrap();
+        assert_eq!(configuration.ordering.len(), 1);
+        assert!(
+            configuration
+                .ordering
+                .contains_key(&StateRowAddress::from_row(&row))
+        );
+        assert_eq!(
+            configuration
+                .claims(&StateRowAddress(id("unapplied")))
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn ordering_ignores_provider_instance_while_claims_match_it_exactly() {
+        let stored_id = ResolvedResourceId::with_provider_identity(
+            "mock",
+            "test.Resource",
+            "stored",
+            Some("old".into()),
+        );
+        let declared_id = ResolvedResourceId::with_provider_identity(
+            "mock",
+            "test.Resource",
+            "stored",
+            Some("new".into()),
+        );
+        let mut declared =
+            Resource::from_id(declared_id.as_inner().clone()).with_root_binding("configured");
+        declared.directives.force_delete = true;
+        declared.directives = declared.directives.with_prevent_destroy(true);
+        declared.directives.provider_instance = Some("new".into());
+        declared
+            .dependencies
+            .value_bindings
+            .insert(absolute_binding_address_for_test("value"));
+        declared.dependencies.depends_on = [absolute_binding_address_for_test("explicit")]
+            .into_iter()
+            .collect();
+        let graph = crate::resolved_graph::resolve_expanded_graph(
+            crate::parser::ExpandedInferredFile {
+                resources: vec![
+                    declared,
+                    Resource::from_id(id("value").into_inner()).with_root_binding("value"),
+                    Resource::from_id(id("explicit").into_inner()).with_root_binding("explicit"),
+                ],
+                ..Default::default()
+            }
+            .into(),
+        )
+        .unwrap();
+        let row = PlanningStateRow::from_persisted(
+            stored_id.clone(),
+            Some(AppliedIdentifier::new("stored-id").unwrap()),
+            PlanningCurrentKind::Applied,
+            Some(absolute_binding_address_for_test("persisted")),
+            PersistedDirectives::default(),
+            StateDestroyDependencies::from_test_dependencies([id("persisted-dependency")]),
+            Vec::new(),
+        );
+        let configuration = StateRowConfiguration::resolve(
+            &graph,
+            &moves(&[]),
+            &[StateRowAddress::from_row(&row)].into_iter().collect(),
+            &SchemaRegistry::new(),
+        )
+        .unwrap();
+        assert!(
+            configuration
+                .claims(&StateRowAddress::from_row(&row))
+                .is_empty()
+        );
+        assert_eq!(
+            configuration.claims(&StateRowAddress(declared_id))[0].protection(),
+            Some(PreventDestroySource::ExplicitDirective)
+        );
+        let Effect::Delete {
+            id: effect_id,
+            directives,
+            binding,
+            dependencies,
+            explicit_dependencies,
+            ..
+        } = configuration.delete_effect(&row, AppliedIdentifier::new("stored-id").unwrap())
+        else {
+            panic!("expected one delete");
+        };
+        assert_eq!(effect_id, stored_id);
+        assert!(directives.force_delete);
+        assert_eq!(directives.provider_instance.as_deref(), Some("old"));
+        assert_eq!(
+            binding,
+            Some(absolute_binding_address_for_test("configured"))
+        );
+        assert_eq!(
+            dependencies.to_resolved_dependencies(),
+            [id("value"), id("explicit"), id("persisted-dependency")]
+                .into_iter()
+                .collect()
+        );
+        assert_eq!(
+            explicit_dependencies,
+            [id("explicit")].into_iter().collect()
+        );
+    }
+
+    #[test]
+    fn stationary_self_dependencies_still_fail_dependency_sorting() {
+        let mut resource = Resource::from_id(id("x").into_inner()).with_root_binding("x");
+        resource
+            .dependencies
+            .value_bindings
+            .insert(absolute_binding_address_for_test("x"));
+        resource.dependencies.depends_on = [absolute_binding_address_for_test("x")]
+            .into_iter()
+            .collect();
+        let graph = crate::resolved_graph::resolve_expanded_graph(
+            crate::parser::ExpandedInferredFile {
+                resources: vec![resource],
+                ..Default::default()
+            }
+            .into(),
+        )
+        .unwrap();
+        let row = applied_row("x", StateDestroyDependencies::default());
+        let result = StateRowConfiguration::resolve(
+            &graph,
+            &moves(&[]),
+            &[StateRowAddress::from_row(&row)].into_iter().collect(),
+            &SchemaRegistry::new(),
+        );
+        assert!(matches!(result,
+            Err(ExpandedGraphResolutionError::ResourceDependencyCycle { cycle })
+            if cycle == "Circular dependency detected: x -> x"
+        ));
+    }
+}

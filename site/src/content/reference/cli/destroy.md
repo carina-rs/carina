@@ -4,6 +4,8 @@ title: destroy
 
 Destroy all resources defined in the configuration. Carina computes a destroy plan and, after confirmation, deletes every managed resource recorded in state for the given directory.
 
+The state decides what is deleted. Each recorded resource is listed under its address in state and deleted once, whatever `moved` blocks the configuration contains. Destroy does not stop on `moved` blocks that `carina plan` rejects, such as a chain (`a` to `b` and `b` to `c`). A resource is protected when the configuration sets `prevent_destroy` on the source or on the destination of its `moved` block.
+
 ## Usage
 
 ```bash

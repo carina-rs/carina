@@ -159,26 +159,28 @@ use carina_core::provider::{
 use carina_core::provider_source::ProviderSource;
 use carina_core::resolved_graph::DataSourceReadGraphMetadata;
 use carina_core::resource::{
-    AbsoluteBindingAddress, BindingAddress, Current, DataSource, LiveComposition, ModuleSource,
-    NoPlaceholder, ParserPlaceholder, PartialReadMarker, PlaceholderKind, ResolvedResource,
-    ResolvedResourceId, Resource, ResourceId, SnapshotState as State, Value,
+    AbsoluteBindingAddress, BindingAddress, Current, DataSource, Directives, LiveComposition,
+    ModuleSource, NoPlaceholder, ParserPlaceholder, PartialReadMarker, PlaceholderKind,
+    PreventDestroySource, ResolvedResource, ResolvedResourceId, Resource, ResourceId,
+    SnapshotState as State, Value,
 };
 #[cfg(test)]
 use carina_core::resource::{ConcreteValue, DeferredValue};
 #[cfg(any(test, feature = "test-utils"))]
 use carina_core::schema::ValidatedResourceSchema;
 use carina_core::schema::{
-    CompiledResourceSchema as ResourceSchema, OwnerBoundResourceSchema, SchemaRegistry, TypeError,
-    resolve_file_block_names_with_schemas,
+    CompiledResourceSchema as ResourceSchema, OwnerBoundResourceSchema, SchemaKind, SchemaRegistry,
+    TypeError, resolve_file_block_names_with_schemas,
 };
 use carina_core::shutdown::{ShutdownPhase, ShutdownToken};
+use carina_core::state_row_configuration::{StateRowAddress, StateRowClaim, StateRowConfiguration};
 use carina_core::validation;
 use carina_provider_mock::{BUILTIN_PROVIDER_NAME, ConfiguredBuiltinMock};
 #[cfg(test)]
 use carina_state::ResourceState;
 use carina_state::{
     LoadedOrphans, PreparedRows, RefreshRows, RefreshTarget, RefreshableCurrent, RefreshableOrphan,
-    RefreshableOrphans, ResolvedRemovedClaims, StateFile,
+    RefreshableOrphans, RemovedRows, ResolvedRemovedClaims, StateFile,
 };
 
 #[cfg(test)]
@@ -3077,24 +3079,6 @@ impl<E: Clone> ValidatedConfig<ExpandedFile<E>> {
         )
         .await
     }
-}
-
-pub(crate) fn resources_at_destroy_addresses(
-    resources: Vec<Resource>,
-    moved_pairs: &ResolvedMovePairs,
-) -> Vec<Resource> {
-    resources
-        .into_iter()
-        .map(|mut resource| {
-            if let Some(edge) = moved_pairs
-                .iter()
-                .find(|edge| edge.to().as_inner() == &resource.id)
-            {
-                resource.id = edge.from().as_inner().clone();
-            }
-            resource
-        })
-        .collect()
 }
 
 impl<E> ValidatedConfig<ExpandedCanonicalResources<E>> {
@@ -6385,6 +6369,75 @@ pub(crate) struct DetectedDeferredForExpansionPrelude<'state> {
     automatic_moves: DetectedAutomaticMoves,
 }
 
+/// Unique persisted rows with claims in configuration order.
+pub(crate) struct DestroyRows {
+    rows: IndexMap<StateRowAddress, DestroyRow>,
+}
+
+/// A refreshable row with policy supplied only by resolved claims.
+pub(crate) struct DestroyRow {
+    refreshable: RefreshableOrphan,
+    claims: Vec<StateRowClaim>,
+}
+
+impl DestroyRows {
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (&StateRowAddress, &DestroyRow)> {
+        self.rows.iter()
+    }
+}
+
+impl DestroyRow {
+    pub(crate) fn refreshable(&self) -> &RefreshableOrphan {
+        &self.refreshable
+    }
+
+    fn protected_claim(&self) -> Option<&StateRowClaim> {
+        self.claims
+            .iter()
+            .filter(|claim| claim.protection().is_some())
+            .min_by_key(|claim| match claim.protection() {
+                Some(PreventDestroySource::ExplicitDirective) => 0,
+                Some(PreventDestroySource::SchemaDefault) => 1,
+                None => 2,
+            })
+    }
+
+    pub(crate) fn protection(&self, schemas: &SchemaRegistry) -> Option<PreventDestroySource> {
+        if self.claims.is_empty() {
+            schemas
+                .resolve_directives(
+                    self.refreshable.current().id(),
+                    SchemaKind::Resource,
+                    &self.refreshable.as_orphan().directives().into(),
+                )
+                .prevent_destroy_source()
+        } else {
+            self.protected_claim().and_then(StateRowClaim::protection)
+        }
+    }
+
+    pub(crate) fn configured_directives(&self) -> Option<&Directives> {
+        self.protected_claim()
+            .or_else(|| self.claims.first())
+            .map(StateRowClaim::directives)
+    }
+
+    pub(crate) fn sort_name(&self) -> String {
+        self.claims
+            .first()
+            .and_then(StateRowClaim::binding)
+            .or_else(|| self.refreshable.as_orphan().binding_address())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| {
+                self.refreshable
+                    .current()
+                    .id()
+                    .identity_display()
+                    .to_string()
+            })
+    }
+}
+
 /// Saved-plan move origins that this pre-expansion pipeline will replay.
 ///
 /// A saved Move absent from this set was detected only after plan preparation;
@@ -6708,17 +6761,43 @@ impl<'state> DetectedDeferredForExpansionPrelude<'state> {
             .build_orphans(&desired_ids)
     }
 
-    pub(crate) fn into_destroy_prelude(
+    pub(crate) fn destroy_row_addresses(&self) -> BTreeSet<StateRowAddress> {
+        self.prelude
+            .prepared_rows
+            .refreshable
+            .destroy_rows()
+            .map(|(id, _)| id)
+            .collect()
+    }
+
+    pub(crate) fn into_destroy_rows(
         self,
-        moved_pairs: &ResolvedMovePairs,
-    ) -> DeferredForExpansionPrelude<'state> {
-        let Self {
-            mut prelude,
-            automatic_moves: _,
-        } = self;
-        prelude.sorted_resources =
-            resources_at_destroy_addresses(prelude.sorted_resources, moved_pairs);
-        prelude
+        configuration: &StateRowConfiguration,
+    ) -> (DestroyRows, RemovedRows) {
+        let mut unclaimed: IndexMap<_, _> = self
+            .prelude
+            .prepared_rows
+            .refreshable
+            .destroy_rows()
+            .map(|(id, refreshable)| {
+                (
+                    id,
+                    DestroyRow {
+                        refreshable,
+                        claims: Vec::new(),
+                    },
+                )
+            })
+            .collect();
+        let mut rows: IndexMap<StateRowAddress, DestroyRow> = IndexMap::new();
+        for id in configuration.claimed_addresses() {
+            if let Some((id, mut row)) = unclaimed.shift_remove_entry(id) {
+                row.claims = configuration.claims(&id).to_vec();
+                rows.insert(id, row);
+            }
+        }
+        rows.extend(unclaimed);
+        (DestroyRows { rows }, self.prelude.prepared_rows.removed)
     }
 
     pub(crate) fn saved_plan_replay_moves<E>(

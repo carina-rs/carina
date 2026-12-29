@@ -1,7 +1,7 @@
 #[cfg(test)]
 use carina_core::config_loader::get_base_dir;
 #[cfg(test)]
-use carina_core::resource::ResolvedResource;
+use carina_core::resource::Resource;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::future::Future;
 use std::num::NonZeroUsize;
@@ -17,7 +17,6 @@ use futures::stream::{FuturesUnordered, StreamExt};
 
 #[cfg(test)]
 use carina_core::config_loader::load_configuration_with_config;
-use carina_core::data_source_value::DataSourceValues;
 use carina_core::effect::Effect;
 #[cfg(test)]
 use carina_core::effect::EffectGeneration;
@@ -29,19 +28,18 @@ use carina_core::executor::{
 use carina_core::plan::Plan;
 #[cfg(test)]
 use carina_core::plan::PlanError;
+use carina_core::planning_state::DestroyTargets;
 use carina_core::provider::{HostError, HostProvider};
 use carina_core::provider_call_time::{ProviderCallTime, measure};
 #[cfg(test)]
-use carina_core::resource::{ConcreteValue, State, Value};
-use carina_core::resource::{
-    Current, PreventDestroySource, ResolvedResourceId, Resource, ResourceId,
-};
-use carina_core::schema::SchemaKind;
+use carina_core::resource::{ConcreteValue, ResolvedResourceId, State, Value};
+use carina_core::resource::{Current, PreventDestroySource, ResourceId};
 #[cfg(test)]
 use carina_core::shutdown::testing::TestShutdownTrigger;
 use carina_core::shutdown::{
     CleanupInterrupted, LoopShutdownPhase, LoopStep, ShutdownPhase, ShutdownToken,
 };
+use carina_core::state_row_configuration::{StateRowAddress, StateRowConfiguration};
 use carina_state::StateBackend;
 #[cfg(test)]
 use carina_state::StateFile;
@@ -74,8 +72,7 @@ use crate::commands::shared::progress::{
 };
 use crate::commands::shared::retry::is_retryable_delete_error;
 use crate::commands::shared::state_writeback::{
-    DestroyCompletion, DestroyStateWrite, DestroyedInstance, PlannedDeletes,
-    apply_destroy_to_state, build_orphan_resource,
+    DestroyCompletion, DestroyStateWrite, DestroyedInstance, PlannedDeletes, apply_destroy_to_state,
 };
 use crate::commands::state::map_lock_error;
 use crate::cursor::CursorReveal;
@@ -83,7 +80,7 @@ use crate::display::{format_destroy_plan_with_delete_instances, format_effect};
 use crate::error::{AppError, DestroyDependencyAnalysisError};
 use crate::wiring::{
     ProviderLoad, ValidatedConfig, get_read_only_provider_with_ctx,
-    observe_loaded_orphan_with_retry, observe_loaded_resource_with_retry,
+    observe_loaded_orphan_with_retry,
 };
 
 struct DestroyInFlight<'a, F> {
@@ -510,8 +507,6 @@ ProgressSink::Human,
 validated_config.provider_plan())
     .await?;
 
-    // Collect all resources (managed + orphans) before sorting.
-    // We use the unsorted list for state reads, then sort once at the end.
     let detected_resources = crate::wiring::DeferredForExpansionPrelude::new_for_state_refresh(
         parsed,
         &state_blocks.targets.removed_from,
@@ -533,13 +528,12 @@ validated_config.provider_plan())
         &parsed.data_sources,
         &state_file,
     )?;
-    let expansion_prelude = detected_resources.into_destroy_prelude(&moved_pairs);
-    let prepared_rows = expansion_prelude.prepared_rows().clone();
-    let mut all_resources = expansion_prelude.sorted_resources().to_vec();
-    let configured_directives: HashMap<_, _> = all_resources
-        .iter()
-        .map(|resource| (resource.id.clone(), resource.directives.clone()))
-        .collect();
+    let validated_config = validated_config.resolve_graph(state_file.as_ref())?;
+    let (ctx, destroy_graph) = validated_config.context_and_resources();
+    let row_configuration = StateRowConfiguration::resolve(
+        destroy_graph, &moved_pairs, &detected_resources.destroy_row_addresses(), ctx.schemas(),
+    )?;
+    let (destroy_rows, removed_rows) = detected_resources.into_destroy_rows(&row_configuration);
 
     if !refresh {
         eprintln!(
@@ -550,23 +544,17 @@ validated_config.provider_plan())
 
     // Build managed current state -- either from the provider or the state file.
     let mut managed_current: HashMap<ResourceId, Current> = HashMap::new();
-    let mut orphans = carina_core::differ::Orphans::new();
     let mut missing_retirements = MissingStateRetirements::default();
 
     if refresh {
         let progress_backend = ProgressBackend::new(color_mode, ProgressSink::Human);
         let refresh_phase = RefreshPhase::start(&progress_backend);
 
-        // Read states for managed resources concurrently using identifier
-        // from state. carina#3181: `all_resources` is sourced from
-        // `parsed.resources`, which is managed-only — data sources and
-        // composition resources are not destroyed and never enter this list.
-        let resources: Vec<&Resource> = all_resources.iter().collect();
         let provider_ref = &provider;
         let persisted_state = state_file.as_ref();
         let schemas = ctx.schemas();
         let mut refresh_cancelled = false;
-        let mut resource_iter = resources.into_iter();
+        let mut row_iter = destroy_rows.iter();
         let mut refresh_in_flight = FuturesUnordered::new();
         let cleanup_loop = cancel.cleanup_aware_loop();
         loop {
@@ -583,16 +571,13 @@ validated_config.provider_plan())
             }
 
             while !refresh_cancelled && refresh_in_flight.len() < 5 {
-                let Some(resource) = resource_iter.next() else {
+                let Some((id, row)) = row_iter.next() else {
                     break;
                 };
-                let Some(loaded) = prepared_rows.refreshable.current(&resource.id) else {
-                    managed_current.insert(resource.id.clone(), Current::absent(resource.id.clone()));
-                    continue;
-                };
-                let progress = refresh_phase.begin(&resource.id);
+                let loaded = row.refreshable().clone();
+                let progress = refresh_phase.begin(id.as_resolved().as_inner());
                 refresh_in_flight.push(async move {
-                    let current = observe_loaded_resource_with_retry(
+                    let current = observe_loaded_orphan_with_retry(
                         provider_ref,
                         loaded,
                         persisted_state,
@@ -601,7 +586,7 @@ validated_config.provider_plan())
                     .await
                     .map_err(AppError::Provider)?;
                     progress.finish(current.duration);
-                    Ok((resource.id.clone(), current))
+                    Ok((id.clone(), current))
                 });
             }
 
@@ -639,7 +624,7 @@ validated_config.provider_plan())
                     }
                 }
             };
-            let result: Result<(ResourceId, ManagedRefreshRead<Current>), AppError> = match next {
+            let result: Result<(StateRowAddress, ManagedRefreshRead<carina_core::differ::Orphan>), AppError> = match next {
                 CleanupInterrupted::Completed(Some(result)) => result,
                 CleanupInterrupted::Completed(None) => break,
                 CleanupInterrupted::Abandoned => {
@@ -653,225 +638,55 @@ validated_config.provider_plan())
             }
             let (id, observed) = result?;
             missing_retirements.record(observed.not_found);
-            managed_current.insert(id, observed.value);
+            managed_current.insert(id.as_resolved().as_inner().clone(), observed.value.into_current());
         }
         drop(refresh_in_flight);
-        drop(resource_iter);
-        if refresh_cancelled {
+        if refresh_cancelled || cancel.phase() != ShutdownPhase::Running {
             return Err(AppError::Interrupted);
         }
-
-        // Include orphaned resources (in state but not in .crn).
-        // Refresh each orphan concurrently via provider.read() to verify it still exists.
-        if let Some(sf) = persisted_state {
-            let desired_ids: HashSet<ResourceId> =
-                all_resources.iter().map(|r| r.id.clone()).collect();
-            let loaded_orphans = prepared_rows.refreshable.build_orphans(&desired_ids);
-            let orphan_entries: Vec<_> = loaded_orphans.into_iter().collect();
-            let mut refresh_cancelled = false;
-            let mut orphan_iter = orphan_entries.into_iter();
-            let mut orphan_in_flight = FuturesUnordered::new();
-            let cleanup_loop = cancel.cleanup_aware_loop();
-            loop {
-                let cleanup_wait = match cleanup_loop.step() {
-                    LoopStep::Continue(wait) => wait,
-                    LoopStep::Abandon => {
-                        refresh_cancelled = true;
-                        break;
-                    }
-                };
-                match cleanup_wait.phase() {
-                    LoopShutdownPhase::Running => {}
-                    LoopShutdownPhase::Graceful => refresh_cancelled = true,
-                }
-
-                while !refresh_cancelled && orphan_in_flight.len() < 5 {
-                    let Some((id, orphan)) = orphan_iter.next() else {
-                        break;
-                    };
-                    let progress = refresh_phase.begin(&id);
-                    orphan_in_flight.push(async move {
-                        let refreshed = observe_loaded_orphan_with_retry(
-                            provider_ref,
-                            orphan,
-                            persisted_state,
-                            schemas,
-                        )
-                        .await
-                        .map_err(AppError::Provider)?;
-                        progress.finish(refreshed.duration);
-                        Ok((id, refreshed))
-                    });
-                }
-
-                if orphan_in_flight.is_empty() {
-                    break;
-                }
-
-                let draining = refresh_cancelled;
-                #[cfg(test)]
-                let next_in_flight = async {
-                    if draining {
-                        crate::commands::shared::cancellation_test_support::observe_refresh_drain_wait(
-                        &runtime,
-                            &cancel,
-                        )
-                        .await;
-                    }
-                    orphan_in_flight.next().await
-                };
-                #[cfg(not(test))]
-                let next_in_flight = orphan_in_flight.next();
-                // A ready provider result is harvested before cleanup priority. If
-                // refresh is already cancelled, the short-circuit below discards it.
-                let next = cleanup_wait.until_cleanup_priority(next_in_flight);
-                tokio::pin!(next);
-                let next = if draining {
-                    next.await
-                } else {
-                    tokio::select! {
-                        biased;
-                        next = &mut next => next,
-                        _ = cancel.cancelled() => {
-                            refresh_cancelled = true;
-                            continue;
-                        }
-                    }
-                };
-                let result: Result<(ResolvedResourceId, ManagedRefreshRead<carina_core::differ::Orphan>), AppError> = match next {
-                    CleanupInterrupted::Completed(Some(result)) => result,
-                    CleanupInterrupted::Completed(None) => break,
-                    CleanupInterrupted::Abandoned => {
-                        refresh_cancelled = true;
-                        break;
-                    }
-                };
-
-                if refresh_cancelled {
-                    continue;
-                }
-                let (id, observed) = result?;
-                missing_retirements.record(observed.not_found);
-                let loaded = observed.value;
-                orphans.insert(id.clone(), loaded.clone());
-                let current = loaded.into_current();
-                let exists = match &current {
-                    Current::Absent(_state) => false,
-                    Current::Present(_present) => true,
-                    Current::CreateInFlight(_pending) => true,
-                    Current::CreateOutcomeUnknown(_unknown) => true,
-                    Current::MissingIdentifier(_state) => true,
-                };
-                if exists {
-                    let orphan_resource = build_orphan_resource(sf, &id);
-                    all_resources.push(orphan_resource);
-                }
-                managed_current.insert(id.into_inner(), current);
-            }
-            if refresh_cancelled {
-                return Err(AppError::Interrupted);
-            }
-        }
-
-        let already_refreshed = managed_current.keys().cloned().collect();
-        for id in orphans.keys() {
-            managed_current.remove(id);
-        }
-        if cancel.phase() != carina_core::shutdown::ShutdownPhase::Running {
-            return Err(AppError::Interrupted);
-        }
-        let sorted_resources = expansion_prelude.sorted_resources().to_vec();
-        let parts = expansion_prelude.preserve_addresses(
-            crate::wiring::PreserveDeferredForExpansionInputs {
-                managed_current, orphans, already_refreshed,
-            }
-        ).seal(DataSourceValues::empty()).into_parts();
-        all_resources = crate::wiring::resources_at_destroy_addresses(sorted_resources, &moved_pairs);
-        let crate::wiring::AddressedStateParts { managed_current: expanded_current, orphans, .. } = parts.addressed.into_parts();
-        if let Some(state) = state_file.as_ref() {
-            all_resources.extend(orphans.resolved_keys().map(|id| build_orphan_resource(state, id)));
-        }
-        managed_current = carina_core::differ::into_all_prior_states(orphans, expanded_current);
-    } else if let Some(sf) = state_file.as_ref() {
-        // --refresh=false: build states from state file without AWS calls.
-        // carina#3181: `all_resources` is managed-only.
-        for resource in &all_resources {
-            let current = prepared_rows.refreshable.current(&resource.id).map(|row| row.into_current()).unwrap_or_else(|| Current::absent(resource.id.clone()));
-            managed_current.insert(resource.id.clone(), current);
-        }
-
-        // Include orphaned resources (in state but not in .crn)
-        let desired_ids: HashSet<ResourceId> = all_resources.iter().map(|r| r.id.clone()).collect();
-        for (id, loaded) in prepared_rows.refreshable.build_orphans(&desired_ids) {
-            let current = loaded.into_orphan().into_current();
-            let orphan_resource = build_orphan_resource(sf, &id);
-            all_resources.push(orphan_resource);
-            managed_current.insert(id.into_inner(), current);
+    } else {
+        for (id, row) in destroy_rows.iter() {
+            managed_current.insert(id.as_resolved().as_inner().clone(), row.refreshable().current().clone());
         }
     }
 
-    let validated_config = validated_config.resolve_graph(state_file.as_ref())?;
-    let (ctx, destroy_graph) = validated_config.context_and_resources();
-    let parsed = destroy_graph.configuration();
-    for wait in &parsed.wait_bindings {
-        destroy_graph.resolve_wait_binding(wait)?;
+    let mut configured_directives = HashMap::new();
+    let mut prevent_destroy_resources = Vec::new();
+    let mut rows_to_destroy = Vec::new();
+    for (id, row) in destroy_rows.iter() {
+        if let Some(directives) = row.configured_directives() {
+            configured_directives.insert(id.as_resolved().as_inner().clone(), directives.clone());
+        }
+        let current = managed_current
+            .get(id.as_resolved().as_inner())
+            .expect("every destroy row has a current observation");
+        match (current, row.protection(ctx.schemas()).filter(|_| !force)) {
+            (Current::Absent(_), _) => {}
+            (
+                Current::Present(_)
+                | Current::CreateInFlight(_)
+                | Current::CreateOutcomeUnknown(_)
+                | Current::MissingIdentifier(_),
+                Some(source),
+            ) => prevent_destroy_resources.push((id, source)),
+            (
+                Current::Present(_)
+                | Current::CreateInFlight(_)
+                | Current::CreateOutcomeUnknown(_)
+                | Current::MissingIdentifier(_),
+                None,
+            ) => rows_to_destroy.push((id, row)),
+        }
     }
-
-    // Collect resources that exist and will be destroyed.
-    let mut prevent_destroy_resources: Vec<(&Resource, PreventDestroySource)> = Vec::new();
-    let mut resources_to_destroy: Vec<&Resource> = all_resources
-        .iter()
-        .filter(|r| {
-            // carina#3181: `all_resources` is managed-only — data
-            // sources and compositions never enter the destroy set.
-            let exists = managed_current
-                .get(&r.id)
-                .is_some_and(|current| match current {
-                    Current::Absent(_state) => false,
-                    Current::Present(_present) => true,
-                    Current::CreateInFlight(_pending) => true,
-                    Current::CreateOutcomeUnknown(_unknown) => true,
-                    Current::MissingIdentifier(_state) => true,
-                });
-            if !exists {
-                return false;
-            }
-
-            // Resolve authored and schema-default protection unless --force.
-            if !force {
-                let resolved_directives = ctx
-                    .schemas()
-                    .resolve_directives(&r.id, SchemaKind::Resource, &r.directives);
-                let prevent_destroy_source = resolved_directives.prevent_destroy_source();
-                if let Some(source) = prevent_destroy_source {
-                    prevent_destroy_resources.push((r, source));
-                    return false;
-                }
-            }
-
-            true
-        })
-        .collect();
-    resources_to_destroy.sort_by(|left, right| {
-        let left_key = left
-            .binding
-            .as_ref()
-            .map(ToString::to_string)
-            .unwrap_or_else(|| left.id.identity_display().to_string());
-        let right_key = right
-            .binding
-            .as_ref()
-            .map(ToString::to_string)
-            .unwrap_or_else(|| right.id.identity_display().to_string());
-        left_key.cmp(&right_key)
-    });
+    rows_to_destroy.sort_by_cached_key(|(_, row)| row.sort_name());
+    let targets: DestroyTargets = rows_to_destroy.into_iter().map(|(id, _)| id.clone()).collect();
 
     // A read keyed by the exact persisted row address may canonicalize its
     // identifier. The planning copy preserves the persisted routing instance;
     // observations under other keys cannot retarget the row.
     let rows = state_file.as_ref().map(|state| state.planning_rows_after_refresh(&managed_current)).unwrap_or_default();
     let execution_plan = match carina_core::planning_state::DestroyPlan::from_state(
-        &resources_to_destroy, &managed_current, &rows, destroy_graph,
+        targets, &managed_current, &rows, &row_configuration,
         ctx.schemas(),
     ) {
         Ok(plan) => plan,
@@ -910,7 +725,7 @@ validated_config.provider_plan())
     .map_err(AppError::Config)?;
 
     if delete_effects.is_empty()
-        && prepared_rows.removed.is_empty()
+        && removed_rows.is_empty()
         && missing_retirements.is_empty()
         && prevent_destroy_resources.is_empty()
     {
@@ -957,7 +772,7 @@ validated_config.provider_plan())
     for id in missing_retirements.ids() {
         destroy_plan.add(Effect::Remove { id });
     }
-    for id in prepared_rows.removed.ids() {
+    for id in removed_rows.ids() {
         destroy_plan.add(Effect::Remove { id: id.clone() });
     }
     for idx in &display_order {
@@ -994,8 +809,8 @@ validated_config.provider_plan())
                 .bold(color_mode)
         );
         let failure_progress = ProgressBackend::<()>::new(color_mode, ProgressSink::Human);
-        for (resource, _source) in &prevent_destroy_resources {
-            failure_progress.failed_line(FailedOutcome::summary(resource.id.to_string()));
+        for (id, _source) in &prevent_destroy_resources {
+            failure_progress.failed_line(FailedOutcome::summary(id.to_string()));
         }
         println!();
         if prevent_destroy_resources
@@ -1049,7 +864,7 @@ validated_config.provider_plan())
         )));
     }
 
-    if should_skip_destroy_execution(delete_effects.len() + prepared_rows.removed.ids().count() + missing_retirements.ids().count()) {
+    if should_skip_destroy_execution(delete_effects.len() + removed_rows.ids().count() + missing_retirements.ids().count()) {
         println!(
             "{}",
             "All resources are protected. Nothing to destroy.".yellow(color_mode)
@@ -1095,13 +910,13 @@ validated_config.provider_plan())
         carina_core::shutdown::ShutdownPhase::Running => {}
         _ => return Err(AppError::Interrupted),
     }
-    if !prepared_rows.removed.is_empty() {
+    if !removed_rows.is_empty() {
         mid_run_writer.write_removals(
             state_file.as_mut().expect("removed rows came from persisted state"),
-            &prepared_rows.removed,
+            &removed_rows,
         ).await?;
         if delete_effects.is_empty() {
-            println!("Removed {} resource(s) from state.", prepared_rows.removed.ids().count());
+            println!("Removed {} resource(s) from state.", removed_rows.ids().count());
         }
     }
 
@@ -1934,7 +1749,7 @@ fn observe_destroy_success_for_tests(
 
 #[cfg(test)]
 fn build_destroy_delete_effects(
-    resources: &[ResolvedResource],
+    resources: &[Resource],
     current: &HashMap<ResourceId, Current>,
     state: Option<&StateFile>,
 ) -> (Vec<Effect>, Vec<PlanError>) {
@@ -1946,14 +1761,22 @@ fn build_destroy_delete_effects(
         let mut row = match current.get(&resource.id) {
             Some(Current::Present(present)) => carina_state::ResourceState::try_applied(
                 resource.id.resource_type.clone(),
-                resource.identity().clone(),
+                resource
+                    .id
+                    .identity()
+                    .expect("fixture identity is resolved")
+                    .clone(),
                 resource.id.provider.clone(),
                 present.identifier().as_str(),
             )
             .unwrap(),
             _ => carina_state::ResourceState::new(
                 resource.id.resource_type.clone(),
-                resource.identity().clone(),
+                resource
+                    .id
+                    .identity()
+                    .expect("fixture identity is resolved")
+                    .clone(),
                 resource.id.provider.clone(),
             ),
         };
@@ -1967,7 +1790,34 @@ fn build_destroy_delete_effects(
         source.upsert_resource(row).unwrap();
     }
     let rows = source.planning_rows();
-    carina_core::planning_state::build_destroy_delete_effects(resources, current, &rows)
+    let mut file = carina_core::parser::ExpandedInferredFile::default();
+    file.resources = resources.to_vec();
+    let graph = carina_core::resolved_graph::resolve_expanded_graph(file.into()).unwrap();
+    let schemas = carina_core::schema::SchemaRegistry::new();
+    let configuration = StateRowConfiguration::resolve(
+        &graph,
+        &carina_core::effect::ResolvedMovePairs::from_addressed_moves(
+            carina_core::effect::AddressedMoves::preserve_addresses(&[]),
+        ),
+        &rows.iter().map(StateRowAddress::from_row).collect(),
+        &schemas,
+    )
+    .unwrap();
+    let targets = rows
+        .iter()
+        .map(StateRowAddress::from_row)
+        .filter(|id| {
+            resources
+                .iter()
+                .any(|resource| &resource.id == id.as_resolved().as_inner())
+        })
+        .collect();
+    carina_core::planning_state::build_destroy_delete_effects(
+        &targets,
+        current,
+        &rows,
+        &configuration,
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2280,7 +2130,6 @@ mod tests {
         ProviderConfigCaptureFactory, provider_default_tags_local_resource_fixture,
         provider_default_tags_missing_upstream_fixture, provider_upstream_fixture,
     };
-    use crate::test_support::resolved;
     use std::sync::{Arc, Mutex};
 
     fn absolute_binding(name: &str) -> carina_core::resource::AbsoluteBindingAddress {
@@ -3857,9 +3706,9 @@ mod tests {
             .upsert_resource(row)
             .expect("test state setup must be valid");
 
-        let resolved_resource = resolved(resource.clone());
+        let target = resource.clone();
         let effects = expect_valid_destroy_effects(build_destroy_delete_effects(
-            &[resolved_resource],
+            &[target],
             &current_states,
             Some(&state_file),
         ));
@@ -3901,9 +3750,9 @@ mod tests {
             carina_core::resource::fixture_present_current(state, identifier),
         )]);
 
-        let resolved_resource = resolved(resource.clone());
+        let target = resource.clone();
         let effects = expect_valid_destroy_effects(build_destroy_delete_effects(
-            &[resolved_resource],
+            &[target],
             &current_states,
             None,
         ));
@@ -3962,9 +3811,8 @@ mod tests {
         assert!(matches!(&loaded, Current::MissingIdentifier(_state)));
         let current_states = HashMap::from([(resource.id.clone(), loaded)]);
 
-        let resolved_resource = resolved(resource.clone());
-        let (effects, errors) =
-            build_destroy_delete_effects(&[resolved_resource], &current_states, None);
+        let target = resource.clone();
+        let (effects, errors) = build_destroy_delete_effects(&[target], &current_states, None);
         assert!(effects.is_empty());
         let error = errors
             .first()
@@ -4005,9 +3853,8 @@ mod tests {
             (second.id.clone(), Current::create_in_flight(second_pending)),
         ]);
 
-        let resolved_resources = [resolved(first.clone()), resolved(second.clone())];
-        let (effects, errors) =
-            build_destroy_delete_effects(&resolved_resources, &current_states, None);
+        let targets = [first.clone(), second.clone()];
+        let (effects, errors) = build_destroy_delete_effects(&targets, &current_states, None);
 
         assert!(effects.is_empty());
         assert_eq!(errors.len(), 2);
@@ -4027,12 +3874,7 @@ mod tests {
 
     #[test]
     fn destroy_rejects_create_outcome_unknown_with_resolution_hint() {
-        let resource = resolved(Resource::with_provider(
-            "mock",
-            "test.Widget",
-            "unknown",
-            None,
-        ));
+        let resource = Resource::with_provider("mock", "test.Widget", "unknown", None);
         let unknown = crate::fixture_unknown_create_outcome(
             &resource.id,
             carina_core::provider::ProviderError::api_error("guest trapped"),
@@ -4084,12 +3926,11 @@ mod tests {
         let orphan_entries = state_file.build_orphans(&HashSet::new());
         let mut resources = orphan_entries
             .iter()
-            .map(|(id, _loaded)| {
-                resolved(build_orphan_resource(
-                    &state_file,
-                    &ResolvedResourceId::try_new(id.clone())
-                        .expect("test orphan id must be resolved"),
-                ))
+            .map(|(id, loaded)| {
+                let mut resource = Resource::from_id(id.clone());
+                resource.directives = loaded.directives().into();
+                resource.binding = loaded.binding_address().cloned();
+                resource
             })
             .collect::<Vec<_>>();
         resources.sort_by_key(|resource| resource.binding.clone());
