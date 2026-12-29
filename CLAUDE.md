@@ -618,6 +618,11 @@ type each bullet names; read that type's rustdoc for the details.
   to provider-read values before apply, a no-op apply or `state refresh` computes
   exports (carina#4914). Lists correspond by position, so a list reordered outside
   carina can expose a secret element as an ordinary one (carina#4469).
+  During apply, `ResolvedBindings::record_applied` takes a mandatory `AppliedOrigin`
+  (the state row before this run plus what was written). Where a former secret can
+  still be present (an attribute under `ignore_changes`, a keyed partial-update list,
+  a protected value missing from the configuration), later references and `wait`
+  read the configured value, or fail when there is none (carina#4928).
   Dispatch rules consume the separate `RuleUpdatePatch` with the existing lenient
   kind and positional annotation. Diagnostics and `RedactionSet` consume
   `DiagnosticUpdatePatch` with output protection: enroll every string classified
