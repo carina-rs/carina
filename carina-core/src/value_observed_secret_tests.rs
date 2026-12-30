@@ -626,21 +626,21 @@ fn for_value_keys_observed_secret_knowledge_plan_apply() {
     let provider_values = HashMap::from([("payload".into(), observed.clone())]);
     let protected_attributes =
         SecretPreservingAttributes::from_provider_values(&resource.attributes, &provider_values);
-    let mut applied = ResolvedBindings::default();
+    let mut applied =
+        crate::binding_index::ExecutionBindings::for_test(ResolvedBindings::default());
     applied.record_applied(
         Some("item"),
         &protected_attributes,
         &current,
         BindingCompleteness::Complete,
-        crate::binding_index::BindingValueSource::Managed,
         &crate::schema::SchemaRegistry::new(),
-        crate::binding_index::AppliedOrigin::for_test(None, None),
+        crate::binding_index::BindingOperation::Created,
     );
     let context = crate::parser::ProviderContext::new(crate::EnvironmentSnapshot::empty());
-    for bindings in [planned, applied] {
+    for bindings in [&planned, &*applied] {
         let reference = Value::root_resource_ref("item", "payload", vec![]);
         let error = crate::validation::deferred_types::with_session_for_test(&context, |session| {
-            crate::resolver::resolve_required_ref_value_status(&reference, &bindings, session)
+            crate::resolver::resolve_required_ref_value_status(&reference, bindings, session)
         })
         .unwrap_err();
         assert!(matches!(

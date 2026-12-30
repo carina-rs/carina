@@ -377,7 +377,7 @@ pub(super) async fn execute_effects_sequential<
         recovery_reads: HashMap::new(),
         managed_current: std::mem::take(&mut input.managed_current),
         data_source_values: input.data_source_values.clone(),
-        bindings: std::mem::take(&mut input.bindings),
+        bindings: input.bindings.clone(),
         failed_refreshes: HashSet::new(),
     };
     let (mut accumulated, wait_identifiers) = ExecutionAccumulator::new(result);
@@ -1460,9 +1460,9 @@ pub(super) async fn execute_effects_sequential<
                             crate::binding_index::SecretPreservingAttributes::from_planned_values(
                                 &resource.attributes,
                             );
-                        let origin_id = match action.as_ref() {
-                            DeferredChildAction::Move { edge, .. } => edge.from().as_inner(),
-                            _ => &resource.id,
+                        let from = match action.as_ref() {
+                            DeferredChildAction::Move { edge, .. } => Some(edge.from().as_inner()),
+                            _ => None,
                         };
                         accumulated.mutate(|result| {
                             result.success_count += 1;
@@ -1471,14 +1471,8 @@ pub(super) async fn execute_effects_sequential<
                                 &attributes,
                                 &state,
                                 crate::binding_index::BindingCompleteness::Complete,
-                                crate::binding_index::BindingValueSource::Managed,
                                 input.schemas,
-                                crate::binding_index::AppliedOrigin::new(
-                                    input.plan,
-                                    input.recorded_state,
-                                    origin_id,
-                                    None,
-                                ),
+                                crate::binding_index::BindingOperation::TakenOver { from },
                             );
                             if let DeferredChildAction::Move { edge, .. } = action.as_ref() {
                                 result.managed_current.remove(edge.from().as_inner());
@@ -1520,8 +1514,6 @@ pub(super) async fn execute_effects_sequential<
                 let completion = process_basic_result(
                     *basic,
                     &mut ExecutionState {
-                        plan: input.plan,
-                        recorded_state: input.recorded_state,
                         schemas: input.schemas,
                         idx: finished_idx,
                         accumulator: &mut accumulated,
@@ -1556,9 +1548,11 @@ pub(super) async fn execute_effects_sequential<
                     started.succeeded(Some(&state), duration);
                     accumulated.mutate(|result| {
                         result.success_count += 1;
-                        result
-                            .bindings
-                            .record_data_source_read(&resource, &resolved_attrs, &state);
+                        result.bindings.record_data_source_read(
+                            resource.binding.as_ref().map(|binding| binding.as_str()),
+                            &resolved_attrs,
+                            &state,
+                        );
                         result.data_source_values.record_read(slot, state.clone());
                     });
                     accumulated.insert_published(
@@ -1589,30 +1583,19 @@ pub(super) async fn execute_effects_sequential<
                     // (handled by `state_writeback_should_skip`).
                     let synthetic =
                         ResourceId::with_identity("__wait", ResourceIdentity::new(binding.clone()));
-                    let mut origin = crate::binding_index::AppliedOrigin::new(
-                        input.plan,
-                        input.recorded_state,
-                        &state.id,
-                        None,
-                    );
-                    match accumulated
-                        .result()
-                        .bindings
-                        .secret_preserving_wait_snapshot(&target_binding, &mut origin)
-                    {
-                        Ok((attrs, source)) => {
+                    let recorded = accumulated.mutate(|result| {
+                        result.bindings.record_wait(
+                            &binding,
+                            &target_binding,
+                            &state,
+                            input.schemas,
+                        )
+                    });
+                    match recorded {
+                        Ok(()) => {
                             started.succeeded(Some(&state), duration);
                             accumulated.mutate(|result| {
                                 result.success_count += 1;
-                                result.bindings.record_applied(
-                                    Some(&binding),
-                                    &attrs,
-                                    &state,
-                                    crate::binding_index::BindingCompleteness::Complete,
-                                    source,
-                                    input.schemas,
-                                    origin,
-                                );
                             });
                             accumulated.insert_published(
                                 synthetic,
@@ -2191,7 +2174,6 @@ mod tests {
                 let checked_plan = crate::executor::tests::checked_fixture_plan(&plan);
                 let provider_configs = crate::test_utils::resolved_provider_configs(&[]);
                 let mut input: RuntimeExecutionInput = ExecutionInput {
-                    recorded_state: None,
                     provider_context: crate::parser::ProviderContext::clone(
                         &crate::parser::LoadedProviderContext::empty_for_test(),
                     ),
@@ -2201,7 +2183,7 @@ mod tests {
                         data_source_origins: &[],
                     },
                     compositions: &[],
-                    bindings: Default::default(),
+                    bindings: crate::binding_index::ExecutionBindings::for_test(Default::default()),
                     managed_current: HashMap::new(),
                     data_source_values: crate::data_source_value::ExecutableDataSourceValues::empty(
                     ),
@@ -2364,7 +2346,6 @@ mod tests {
                 let checked_plan = crate::executor::tests::checked_fixture_plan(&plan);
                 let provider_configs = crate::test_utils::resolved_provider_configs(&[]);
                 let mut input: RuntimeExecutionInput = ExecutionInput {
-                    recorded_state: None,
                     provider_context: crate::parser::ProviderContext::clone(
                         &crate::parser::LoadedProviderContext::empty_for_test(),
                     ),
@@ -2374,7 +2355,7 @@ mod tests {
                         data_source_origins: &[],
                     },
                     compositions: &[],
-                    bindings: Default::default(),
+                    bindings: crate::binding_index::ExecutionBindings::for_test(Default::default()),
                     managed_current: HashMap::new(),
                     data_source_values: crate::data_source_value::ExecutableDataSourceValues::empty(
                     ),

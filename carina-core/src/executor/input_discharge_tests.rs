@@ -590,7 +590,6 @@ async fn run_checked(
     let outcome = execute_plan(
         provider,
         ExecutionInput {
-            recorded_state: None,
             plan: &checked,
             provider_context: crate::parser::ProviderContext::clone(
                 &crate::parser::LoadedProviderContext::empty_for_test(),
@@ -600,7 +599,7 @@ async fn run_checked(
                 data_source_origins: &[],
             },
             compositions: &[],
-            bindings,
+            bindings: crate::binding_index::ExecutionBindings::for_test(bindings),
             managed_current: current,
             data_source_values: ExecutableDataSourceValues::empty(),
             normalizer: &crate::provider::ConfiguredNormalizer::fixture(normalizer),
@@ -699,7 +698,6 @@ async fn input_discharge_consumes_admitted_rules_instead_of_replacing_them_from_
         execute_plan(
             &provider,
             ExecutionInput {
-                recorded_state: None,
                 plan: &checked,
                 provider_context: crate::parser::ProviderContext::clone(
                     &crate::parser::LoadedProviderContext::empty_for_test(),
@@ -709,7 +707,7 @@ async fn input_discharge_consumes_admitted_rules_instead_of_replacing_them_from_
                     data_source_origins: &[],
                 },
                 compositions: &[],
-                bindings,
+                bindings: crate::binding_index::ExecutionBindings::for_test(bindings),
                 managed_current: HashMap::new(),
                 data_source_values: ExecutableDataSourceValues::empty(),
                 normalizer: &NoopNormalizer,
@@ -1590,7 +1588,6 @@ async fn input_discharge_failed_cohort_preparation_advances_progress() {
             execute_plan(
                 &provider,
                 ExecutionInput {
-                    recorded_state: None,
                     plan: &checked,
                     provider_context: crate::parser::ProviderContext::clone(
                         &crate::parser::LoadedProviderContext::empty_for_test(),
@@ -1600,7 +1597,7 @@ async fn input_discharge_failed_cohort_preparation_advances_progress() {
                         data_source_origins: &[],
                     },
                     compositions: &[],
-                    bindings,
+                    bindings: crate::binding_index::ExecutionBindings::for_test(bindings),
                     managed_current: HashMap::new(),
                     data_source_values: ExecutableDataSourceValues::empty(),
                     normalizer: &NoopNormalizer,
@@ -1649,14 +1646,13 @@ async fn input_discharge_invalid_check_construction_aborts_all_dispatch() {
         |session| {
             let provider_configs = crate::test_utils::resolved_provider_configs(&[]);
             let mut input = ExecutionInput {
-                recorded_state: None,
                 plan: &checked,
                 provider_context: crate::parser::ProviderContext::clone(
                     &crate::parser::LoadedProviderContext::empty_for_test(),
                 ),
                 provider_check_inputs: ProviderCheckInputs::Authored,
                 compositions: &[],
-                bindings: Default::default(),
+                bindings: crate::binding_index::ExecutionBindings::for_test(Default::default()),
                 managed_current: HashMap::new(),
                 data_source_values: ExecutableDataSourceValues::empty(),
                 normalizer: &NoopNormalizer,
@@ -1816,14 +1812,13 @@ async fn round1_unbound_rule_bearing_replacement_accepts_deleted_anonymous_child
     provider.push_delete(Ok(()));
     provider.push_create(Ok(ok_state(&child.id)));
     let input = ExecutionInput {
-        recorded_state: None,
         provider_context: crate::parser::LoadedProviderContext::empty_for_test()
             .as_provider_context()
             .clone(),
         plan: &checked,
         provider_check_inputs: ProviderCheckInputs::Authored,
         compositions: &[],
-        bindings,
+        bindings: crate::binding_index::ExecutionBindings::for_test(bindings),
         managed_current: current,
         data_source_values: ExecutableDataSourceValues::empty(),
         normalizer: &NoopNormalizer,
@@ -1949,14 +1944,13 @@ async fn input_discharge_conflicting_child_in_cbd_parent_window_keeps_old_on_rej
         }
         let observer = MockObserver::new();
         let input = ExecutionInput {
-            recorded_state: None,
             provider_context: crate::parser::LoadedProviderContext::empty_for_test()
                 .as_provider_context()
                 .clone(),
             plan: &checked,
             provider_check_inputs: ProviderCheckInputs::Authored,
             compositions: &[],
-            bindings: ResolvedBindings::default(),
+            bindings: crate::binding_index::ExecutionBindings::for_test(ResolvedBindings::default()),
             managed_current: current,
             data_source_values: ExecutableDataSourceValues::empty(),
             normalizer: &NoopNormalizer,

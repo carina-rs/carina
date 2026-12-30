@@ -344,8 +344,7 @@ fn known_plan_stability_refines_prior_and_new_resource_absence() {
 #[test]
 fn managed_attribute_modes_follow_observations_and_wait_aliases() {
     use crate::binding_index::{
-        BindingCompleteness, BindingValueSource, ManagedAttributeInputMode,
-        SecretPreservingAttributes, WaitAliasSpec,
+        BindingCompleteness, ManagedAttributeInputMode, SecretPreservingAttributes, WaitAliasSpec,
     };
     use crate::schema::{
         PatternAttributeSchema, PatternAttributeType, PatternResourceSchema, SchemaRegistry,
@@ -392,7 +391,8 @@ fn managed_attribute_modes_follow_observations_and_wait_aliases() {
             target: absolute_binding("src"),
         }],
     });
-    let mut applied = ResolvedBindings::default();
+    let mut applied =
+        crate::binding_index::ExecutionBindings::for_test(ResolvedBindings::default());
     let empty = HashMap::<String, Value>::new();
     let attributes = SecretPreservingAttributes::from_provider_values(&empty, &empty);
     applied.record_applied(
@@ -400,29 +400,18 @@ fn managed_attribute_modes_follow_observations_and_wait_aliases() {
         &attributes,
         &state,
         BindingCompleteness::Complete,
-        BindingValueSource::Managed,
         &schemas,
-        crate::binding_index::AppliedOrigin::for_test(None, None),
+        crate::binding_index::BindingOperation::Created,
     );
-    let mut origin = crate::binding_index::AppliedOrigin::for_test(None, None);
-    let (wait_attributes, wait_source) = applied
-        .secret_preserving_wait_snapshot(&absolute_binding("src"), &mut origin)
+    applied
+        .record_wait("ready", &absolute_binding("src"), &state, &schemas)
         .unwrap();
-    applied.record_applied(
-        Some("ready"),
-        &wait_attributes,
-        &state,
-        BindingCompleteness::Complete,
-        wait_source,
-        &schemas,
-        origin,
-    );
     crate::validation::deferred_types::with_session_for_test(
         &crate::parser::LoadedProviderContext::empty_for_test(),
         |session| {
             for (bindings, names) in [
                 (&observed, &["src", "ready"][..]),
-                (&applied, &["src", "ready"][..]),
+                (&*applied, &["src", "ready"][..]),
             ] {
                 for name in names {
                     for (attribute, expected) in [

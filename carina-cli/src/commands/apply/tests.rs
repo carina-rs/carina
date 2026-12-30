@@ -392,14 +392,13 @@ async fn execute_mock_http_plan(
     let outcome = carina_core::executor::execute_live_plan(
         provider,
         carina_core::executor::LiveExecutionInput {
-            recorded_state: None,
             provider_context: carina_core::parser::ProviderContext::clone(
                 &carina_core::parser::LoadedProviderContext::empty_for_test(),
             ),
             plan: &crate::test_support::creation_fixture::checked(plan.clone(), schemas),
             provider_check_inputs: carina_core::executor::ProviderCheckInputs::Authored,
             compositions: &[],
-            bindings: Default::default(),
+            bindings: carina_core::binding_index::ExecutionBindings::for_test(Default::default()),
             managed_current,
             data_source_values: carina_core::data_source_value::ExecutableDataSourceValues::empty(),
             normalizer: &NoopNormalizer,

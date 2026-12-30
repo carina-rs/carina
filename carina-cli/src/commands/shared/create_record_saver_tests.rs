@@ -66,14 +66,13 @@ async fn exercise_real_record_write(case: RecordWriteCase) {
     let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
     let configs = carina_core::test_utils::resolved_provider_configs(&[]);
     let input = LiveExecutionInput {
-        recorded_state: None,
         plan: &checked,
         provider_context: carina_core::parser::ProviderContext::new(
             carina_core::EnvironmentSnapshot::empty(),
         ),
         provider_check_inputs: ProviderCheckInputs::Authored,
         compositions: &[],
-        bindings: Default::default(),
+        bindings: carina_core::binding_index::ExecutionBindings::for_test(Default::default()),
         managed_current: Default::default(),
         data_source_values: carina_core::data_source_value::ExecutableDataSourceValues::empty(),
         normalizer: &NoopNormalizer,

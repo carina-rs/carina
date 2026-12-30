@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet};
 
 use super::scheduler::PreparedResume;
 use crate::binding_index::{
-    AppliedOperation, AppliedOrigin, BindingCompleteness, PartialReadBack, ResolvedBindings,
+    AppliedOperation, BindingCompleteness, BindingOperation, PartialReadBack, ResolvedBindings,
     SecretPreservingAttributes,
 };
 use crate::differ::secret_grafted_comparison_view;
@@ -155,8 +155,6 @@ impl<'a, S> StartedBasicEffectResult<'a, S> {
 /// through every call to `process_basic_result`, reducing parameter count.
 pub(super) struct ExecutionState<'a, S> {
     pub(super) schemas: &'a crate::schema::SchemaRegistry,
-    pub(super) plan: &'a crate::plan::Plan<S>,
-    pub(super) recorded_state: Option<&'a (dyn crate::value::BindingState + Sync)>,
     pub(super) idx: usize,
     pub(super) accumulator: &'a mut ExecutionAccumulator<S>,
     pub(super) failed_indices: &'a mut std::collections::HashSet<usize>,
@@ -825,11 +823,24 @@ fn pick_unresolved_binding_for_diagnostic(
     collect_unresolved_bindings(value, DiagnosticScope::Public, &mut names);
     names
         .iter()
-        .find(|(name, _)| {
-            matches!(
-                bindings.source(name),
-                Some(crate::binding_index::BindingValueSource::Upstream)
+        .find(|(_, path)| {
+            path.render(
+                |path| match path.as_ref() {
+                    crate::resource::ReferencePathRef::Access(path) => {
+                        bindings.reference_was_withheld(path)
+                    }
+                    _ => false,
+                },
+                || false,
             )
+        })
+        .or_else(|| {
+            names.iter().find(|(name, _)| {
+                matches!(
+                    bindings.source(name),
+                    Some(crate::binding_index::BindingValueSource::Upstream)
+                )
+            })
         })
         .or_else(|| names.first())
         .map(|(_, path)| path.clone())
@@ -886,8 +897,6 @@ pub(super) fn process_basic_result<S: Clone>(
     };
     let idx = exec.idx;
     let schemas = exec.schemas;
-    let plan = exec.plan;
-    let recorded_state = exec.recorded_state;
     let failed_indices = &mut *exec.failed_indices;
     let pending_refreshes = &mut *exec.pending_refreshes;
     match *outcome {
@@ -905,17 +914,8 @@ pub(super) fn process_basic_result<S: Clone>(
                     request.resolved_desired_attributes(),
                     &state,
                     BindingCompleteness::Complete,
-                    crate::binding_index::BindingValueSource::Managed,
                     schemas,
-                    match request.kind() {
-                        super::AcceptedRequestKind::Create(_) => AppliedOrigin::created(),
-                        super::AcceptedRequestKind::Update { .. } => AppliedOrigin::new(
-                            plan,
-                            recorded_state,
-                            &state.id,
-                            Some(request.ignored_attributes()),
-                        ),
-                    },
+                    request.binding_operation(),
                 );
             });
             let state = *state;
@@ -952,9 +952,8 @@ pub(super) fn process_basic_result<S: Clone>(
                     created.resolved_desired_attributes(),
                     &state,
                     BindingCompleteness::Complete,
-                    crate::binding_index::BindingValueSource::Managed,
                     schemas,
-                    AppliedOrigin::created(),
+                    BindingOperation::Created,
                 );
             });
             exec.accumulator.insert_published(
@@ -984,9 +983,8 @@ pub(super) fn process_basic_result<S: Clone>(
                     created.resolved_desired_attributes(),
                     &state,
                     completeness,
-                    crate::binding_index::BindingValueSource::Managed,
                     schemas,
-                    AppliedOrigin::created(),
+                    BindingOperation::Created,
                 );
                 accumulated
                     .partial_diagnostics
@@ -1032,17 +1030,8 @@ pub(super) fn process_basic_result<S: Clone>(
                     request.resolved_desired_attributes(),
                     &state,
                     completeness,
-                    crate::binding_index::BindingValueSource::Managed,
                     schemas,
-                    match request.kind() {
-                        super::AcceptedRequestKind::Create(_) => AppliedOrigin::created(),
-                        super::AcceptedRequestKind::Update { .. } => AppliedOrigin::new(
-                            plan,
-                            recorded_state,
-                            &state.id,
-                            Some(request.ignored_attributes()),
-                        ),
-                    },
+                    request.binding_operation(),
                 );
                 accumulated
                     .partial_diagnostics
@@ -1670,6 +1659,149 @@ mod process_basic_result_tests {
         );
     }
 
+    fn assert_created_result_releases_protection(case: &str) {
+        let text = |value: &str| -> Value { Value::Concrete(ConcreteValue::String(value.into())) };
+        let mut resource: Resource = Resource::with_provider("mock", "test.resource", "r", None);
+        resource.set_attr(
+            "config",
+            Value::Concrete(ConcreteValue::Map(
+                indexmap::indexmap! {"sibling".into() => text("configured")},
+            )),
+        );
+        let id = resource.id.clone();
+        let desired = SecretPreservingAttributes::from_planned_values(&resource.attributes);
+        let history = crate::provider::PersistedAttributes::from_encoded([("config".into(),
+            serde_json::json!({"x": crate::value::value_to_json(&text("EXAMPLEoldsecret").into_secret()).unwrap()}),
+        )]).unwrap();
+        let returned = HashMap::from([(
+            "config".into(),
+            Value::Concrete(ConcreteValue::Map(
+                indexmap::indexmap! {"x".into() => text("provider-default"), "sibling".into() => text("provider-sibling")},
+            )),
+        )]);
+        let state = crate::resource::SnapshotState::existing(
+            id.clone(),
+            crate::test_support::snapshot_attributes(returned.clone()),
+        )
+        .with_identifier("new-object");
+        let permit = crate::test_utils::prepared_write::create_permit(&resource);
+        let binding = Some(crate::resource::absolute_binding_address_for_test("r"));
+        let outcome = if case == "fresh" {
+            BasicEffectResult::Success {
+                completed: CompletedEffect {
+                    state: Box::new(state.clone()),
+                    request: AcceptedRequest::from_create_permit_for_test(&permit),
+                },
+                resource_id: id.clone(),
+                binding,
+            }
+        } else {
+            // This new object's accepted create already omitted x. Its pending
+            // payload never held the former object's secret.
+            let pending = crate::provider::CreateAttempt::new(id.clone())
+                .0
+                .issued(
+                    AppliedIdentifier::new("new-object").unwrap(),
+                    crate::provider::Sent::AllRequestAttributes,
+                )
+                .pending(crate::provider::PendingToken::new("new-object-pending"), 1)
+                .persist(Default::default(), Default::default());
+            let request = crate::provider::ResumeCreateRequest::new(
+                crate::provider::ResumableCreate::for_test(pending),
+                permit,
+            )
+            .unwrap();
+            let writeback = request.writeback().clone();
+            let (crate::provider::Resume::Issued(resume), _) = request.into_parts() else {
+                panic!("issued continuation")
+            };
+            let outcome = if case == "resumed" {
+                resume.completed(crate::provider::AppliedState::from_identifier(
+                    id.clone(),
+                    AppliedIdentifier::new("new-object").unwrap(),
+                    returned,
+                ))
+            } else {
+                resume.partial(
+                    returned,
+                    crate::provider::PartialReadDiagnostic::new(
+                        crate::provider_text::ProviderDiagnostic::message(
+                            "computed is pending".into(),
+                        ),
+                        vec!["computed".into()].try_into().unwrap(),
+                    ),
+                )
+            }
+            .into_host_for_test()
+            .into_writeback(crate::executor::CreateResultWriteback::resumed(writeback));
+            match outcome.into_kind() {
+                HostResumeOutcomeKind::Resumed(completed) => BasicEffectResult::ResumeSuccess {
+                    completed: *completed,
+                    resource_id: id.clone(),
+                    binding,
+                },
+                HostResumeOutcomeKind::PartialSuccess(partial) => {
+                    BasicEffectResult::ResumePartialSuccess {
+                        partial: *partial,
+                        resource_id: id.clone(),
+                        binding,
+                    }
+                }
+                HostResumeOutcomeKind::Resent(_) => panic!("must resume without resending"),
+            }
+        };
+        let mut initial = empty_execution_result();
+        initial
+            .bindings
+            .protect_for_test(&id, &history, &desired, Default::default());
+        let (mut accumulator, _) = ExecutionAccumulator::new(initial);
+        let schemas = crate::schema::SchemaRegistry::new();
+        let mut failed = HashSet::new();
+        let mut refreshes = HashMap::new();
+        process_created_outcome(
+            resource,
+            outcome,
+            &mut ExecutionState {
+                schemas: &schemas,
+                idx: 0,
+                accumulator: &mut accumulator,
+                failed_indices: &mut failed,
+                pending_refreshes: &mut refreshes,
+            },
+        );
+        let published = accumulator.result().bindings.get("r").unwrap().clone();
+        crate::assert_differ_eq!(published["config"], state.attributes["config"]);
+        assert!(!accumulator.result().bindings.reference_was_withheld(
+            &crate::resource::AccessPath::root_with_fields("r", "config", vec!["x".into()])
+        ));
+        accumulator
+            .mutate(|result| {
+                result.bindings.record_wait(
+                    "w",
+                    &crate::resource::absolute_binding_address_for_test("r"),
+                    &state,
+                    &schemas,
+                )
+            })
+            .unwrap();
+        crate::assert_differ_eq!(accumulator.result().bindings.get("w").unwrap(), &published);
+    }
+
+    #[test]
+    fn fresh_create_releases_former_map_key_protection_and_wait_agrees() {
+        assert_created_result_releases_protection("fresh");
+    }
+
+    #[test]
+    fn resumed_create_releases_former_map_key_protection_and_wait_agrees() {
+        assert_created_result_releases_protection("resumed");
+    }
+
+    #[test]
+    fn resumed_partial_create_releases_former_map_key_protection_and_wait_agrees() {
+        assert_created_result_releases_protection("resumed-partial");
+    }
+
     #[test]
     fn partial_success_records_state_and_diagnostic() {
         let resource: Resource = Resource::with_provider("mock", "test.resource", "r1", None);
@@ -1689,8 +1821,6 @@ mod process_basic_result_tests {
         let mut failed_indices = HashSet::new();
         let mut pending_refreshes = HashMap::new();
         let mut exec = ExecutionState {
-            plan: &crate::plan::Plan::new(),
-            recorded_state: None,
             schemas: &crate::schema::SchemaRegistry::new(),
             idx: 7,
             accumulator: &mut accumulator,
@@ -1802,8 +1932,6 @@ mod process_basic_result_tests {
         let mut failed_indices = HashSet::new();
         let mut pending_refreshes = HashMap::new();
         let mut exec = ExecutionState {
-            plan: &crate::plan::Plan::new(),
-            recorded_state: None,
             schemas: &crate::schema::SchemaRegistry::new(),
             idx: 0,
             accumulator: &mut accumulator,
@@ -1863,8 +1991,6 @@ mod process_basic_result_tests {
         let mut failed_indices = HashSet::new();
         let mut pending_refreshes = HashMap::new();
         let mut exec = ExecutionState {
-            plan: &crate::plan::Plan::new(),
-            recorded_state: None,
             schemas: &crate::schema::SchemaRegistry::new(),
             idx: 0,
             accumulator: &mut accumulator,
@@ -1930,8 +2056,6 @@ mod process_basic_result_tests {
         let mut failed_indices = HashSet::new();
         let mut pending_refreshes = HashMap::new();
         let mut exec = ExecutionState {
-            plan: &crate::plan::Plan::new(),
-            recorded_state: None,
             schemas: &crate::schema::SchemaRegistry::new(),
             idx: 0,
             accumulator: &mut accumulator,
@@ -2051,26 +2175,29 @@ mod assert_known_attribute_tests {
                 )],
             );
             let ignored = std::collections::BTreeSet::from([attribute.to_owned()]);
-            for (binding, source) in [
-                ("r", BindingValueSource::Managed),
-                (
-                    "w",
-                    BindingValueSource::WaitAlias {
-                        target: absolute_binding("r"),
-                        source: Box::new(BindingValueSource::Managed),
-                    },
-                ),
-            ] {
-                let mut bindings = ResolvedBindings::default();
+            for binding in ["r", "w"] {
+                let mut bindings =
+                    crate::binding_index::ExecutionBindings::for_test(ResolvedBindings::default());
+                let attributes = SecretPreservingAttributes::from_planned_values(&desired);
+                bindings.protect_for_test(&state.id, &history, &attributes, ignored.clone());
                 bindings.record_applied(
-                    Some(binding),
+                    Some("r"),
                     &SecretPreservingAttributes::from_planned_values(&desired),
                     &state,
                     BindingCompleteness::Complete,
-                    source,
                     &crate::schema::SchemaRegistry::new(),
-                    AppliedOrigin::for_test(Some(&history), Some(&ignored)),
+                    BindingOperation::Updated,
                 );
+                if binding == "w" {
+                    bindings
+                        .record_wait(
+                            "w",
+                            &absolute_binding("r"),
+                            &state,
+                            &crate::schema::SchemaRegistry::new(),
+                        )
+                        .unwrap();
+                }
                 let path = AccessPath::root_with_segments(binding, attribute, segments.clone());
                 let reference = path.to_dot_string();
                 let error = assert_known_attribute(
@@ -2085,6 +2212,18 @@ mod assert_known_attribute_tests {
                      and the configuration of `r` gives no value at this path. Write the value in the configuration of `r`, or remove this reference."
                 );
                 assert_eq!(text, expected);
+                let interpolation = Value::Deferred(DeferredValue::Interpolation(vec![
+                    InterpolationPart::Expr(Value::root_resource_ref("other", "missing", vec![])),
+                    InterpolationPart::Expr(Value::Deferred(DeferredValue::ResourceRef {
+                        path: AccessPath::root_with_segments(binding, attribute, segments.clone()),
+                    })),
+                ]));
+                assert_eq!(
+                    assert_known_attribute(&interpolation, "comment", &bindings)
+                        .unwrap_err()
+                        .to_string(),
+                    expected
+                );
                 assert!(!text.contains("EXAMPLEoldsecret"));
                 assert!(!text.contains("add a `wait`"));
                 assert!(!text.contains("has not been published yet"));

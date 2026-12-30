@@ -881,14 +881,13 @@ fn input<'a>(
     checkpoint_sink: ExecutionCheckpointSink,
 ) -> ExecutionInput<'a> {
     ExecutionInput {
-        recorded_state: None,
         plan,
         provider_context: crate::parser::ProviderContext::clone(
             &crate::parser::LoadedProviderContext::empty_for_test(),
         ),
         provider_check_inputs: ProviderCheckInputs::Authored,
         compositions: &[],
-        bindings: ResolvedBindings::default(),
+        bindings: crate::binding_index::ExecutionBindings::for_test(ResolvedBindings::default()),
         managed_current: HashMap::new(),
         data_source_values: ExecutableDataSourceValues::empty(),
         normalizer: &NoopNormalizer,
@@ -1496,7 +1495,7 @@ async fn runtime_delete_first_record_keeps_child_definition_replacement_and_all_
     let (sink, mut receiver) = checkpoint_channel();
     let configs = crate::test_utils::resolved_provider_configs(&[]);
     let mut execution_input = input(&checked, &schemas, &configs, sink);
-    execution_input.bindings = bindings;
+    execution_input.bindings = crate::binding_index::ExecutionBindings::for_test(bindings);
     execution_input
         .managed_current
         .insert(id.clone(), Current::from_snapshot(old));

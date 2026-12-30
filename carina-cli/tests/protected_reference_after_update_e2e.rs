@@ -5,12 +5,15 @@
 //! the made-up secret; Carina's state, plans, and output must stay protected.
 
 use std::fs;
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Child, Command, Output, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use carina_core::value::PERSISTED_SECRET_KEY;
 use serde_json::{Value, json};
-use tempfile::TempDir;
+use tempfile::{NamedTempFile, TempDir};
 
 const SECRET: &str = "EXAMPLEoldsecret";
 const INITIAL_SCALAR: &str = r#"let r = mock.test.resource {
@@ -33,6 +36,17 @@ struct Scenario {
     home: PathBuf,
     mock_state: PathBuf,
     operation_log: PathBuf,
+}
+
+struct ApplyChild(Option<Child>);
+
+impl Drop for ApplyChild {
+    fn drop(&mut self) {
+        if let Some(child) = &mut self.0 {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
 }
 
 impl Scenario {
@@ -86,6 +100,12 @@ impl Scenario {
     }
 
     fn run_with_env(&self, args: &[&str], environment: &[(&str, &str)]) -> Output {
+        self.command(args, environment)
+            .output()
+            .expect("run carina")
+    }
+
+    fn command(&self, args: &[&str], environment: &[(&str, &str)]) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_carina"));
         // Remove inherited test hooks only on this child, never on the test
         // process: these subprocess tests may run concurrently under nextest.
@@ -109,13 +129,131 @@ impl Scenario {
             .env("CARINA_MOCK_STATE_FILE", &self.mock_state)
             .env("CARINA_MOCK_OP_LOG", &self.operation_log)
             .envs(environment.iter().copied())
-            .args(args)
-            .output()
-            .expect("run carina")
+            .args(args);
+        command
     }
 
     fn apply(&self) -> Output {
         self.run(&["apply", ".", "--auto-approve", "--parallelism=1"])
+    }
+
+    fn apply_with_description_change(&self, updated: bool, saved: bool) -> Output {
+        let identifier = self.row("r")["current"]["identifier"]
+            .as_str()
+            .expect("provider object identifier")
+            .to_owned();
+        let mock_state = self.mock_state.clone();
+        let trigger = if updated {
+            "✓ Update mock.test.server_added_list r "
+        } else {
+            "Applying changes..."
+        };
+        let mut command = self.command(
+            &[
+                "apply",
+                if saved { "p.json" } else { "." },
+                "--auto-approve",
+                "--parallelism=1",
+            ],
+            &[],
+        );
+        let child = ApplyChild(Some(
+            command
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("spawn apply"),
+        ));
+        // Follow lock_release_failure_e2e's piped-output handshake. Keep the
+        // child guard inside the scope so a panic reaps it before readers join.
+        thread::scope(move |scope| {
+            let mut child = child;
+            let stdout = child
+                .0
+                .as_mut()
+                .unwrap()
+                .stdout
+                .take()
+                .expect("child stdout");
+            let mut stderr = child
+                .0
+                .as_mut()
+                .unwrap()
+                .stderr
+                .take()
+                .expect("child stderr");
+            let stdout_reader = scope.spawn(move || -> io::Result<(Vec<u8>, Option<Value>)> {
+                let mut reader = BufReader::new(stdout);
+                let mut captured = Vec::new();
+                let mut line = String::new();
+                let mut changed_from = None;
+                loop {
+                    line.clear();
+                    if reader.read_line(&mut line)? == 0 {
+                        break;
+                    }
+                    captured.extend_from_slice(line.as_bytes());
+                    if changed_from.is_none() && line.contains(trigger) {
+                        // Refresh/drift verification has finished. For an
+                        // update, its response is also complete, so it cannot
+                        // overwrite this outside change with description=b.
+                        let mut document: Value = serde_json::from_slice(&fs::read(&mock_state)?)
+                            .map_err(io::Error::other)?;
+                        let attributes = document["states"]
+                            .get_mut(&identifier)
+                            .ok_or_else(|| io::Error::other("mock source object missing"))?;
+                        changed_from = Some(attributes["description"].clone());
+                        attributes["description"] = json!("go");
+                        let mut temporary = NamedTempFile::new_in(mock_state.parent().unwrap())?;
+                        serde_json::to_writer_pretty(&mut temporary, &document)
+                            .map_err(io::Error::other)?;
+                        temporary.flush()?;
+                        fs::rename(temporary.path(), &mock_state)?;
+                    }
+                }
+                Ok((captured, changed_from))
+            });
+            let stderr_reader = scope.spawn(move || -> io::Result<Vec<u8>> {
+                let mut captured = Vec::new();
+                stderr.read_to_end(&mut captured)?;
+                Ok(captured)
+            });
+            let deadline = Instant::now() + Duration::from_secs(60);
+            let (status, timed_out) = loop {
+                let process = child.0.as_mut().unwrap();
+                if let Some(status) = process.try_wait().expect("poll apply") {
+                    break (status, false);
+                }
+                // wall-clock-ok: hang guard only; stdout triggers the mock edit.
+                if Instant::now() >= deadline {
+                    let _ = process.kill();
+                    break (process.wait().expect("reap timed-out apply"), true);
+                }
+                thread::sleep(Duration::from_millis(10));
+            };
+            drop(child.0.take());
+            let stdout = stdout_reader.join();
+            let stderr = stderr_reader.join();
+            let (stdout, changed_from) = stdout
+                .expect("join stdout writer")
+                .expect("read stdout and edit mock");
+            let stderr = stderr.expect("join stderr reader").expect("read stderr");
+            let output = Output {
+                status,
+                stdout,
+                stderr,
+            };
+            // wall-clock-ok: bounds a real apply subprocess hang, not execution speed.
+            assert!(!timed_out, "apply timed out:\n{}", masked_output(&output));
+            assert_eq!(
+                changed_from,
+                Some(json!(if updated { "b" } else { "a" })),
+                "apply did not reach {trigger:?} after refresh/update:\n{}",
+                masked_output(&output)
+            );
+            output
+        })
     }
 
     fn preview(&self) -> Value {
@@ -673,8 +811,8 @@ fn absent_configured_leaf(initial: &str, updated: &str, reference: &str, pointer
         masked_output(&apply),
     );
     assert!(!masked_output(&apply).contains("has not been published yet"));
-    // A failed consumer must leave the source's saved update usable by a
-    // subsequent invocation, including acquiring the same backend lock.
+    // This plan checks that the source's saved update remains usable. Plan
+    // takes no lock; lock release is checked by the lock-file assertion above.
     let following_plan = scenario.run(&["plan", "."]);
     scenario.assert_no_plaintext(&[("plan after failed consumer", &following_plan)]);
     assert_success("plan after failed consumer", &following_plan);
@@ -947,6 +1085,98 @@ fn wait_alias_after_update_uses_configured_protected_value() {
 #[test]
 fn wait_alias_without_secrets_keeps_provider_value() {
     wait_alias(false);
+}
+
+fn wait_alias_keeps_provider_added_list_element(updated: bool, saved: bool) {
+    let initial = "let r = mock.test.server_added_list { name = 'r' description = 'a'\n\
+                   target_group_attributes = [{ key = 'a' value = secret('EXAMPLEoldsecret') }] }\n";
+    let scenario = Scenario::new(initial);
+    scenario.assert_initial_protection("/target_group_attributes/0/value");
+    let provider = scenario.mock_attributes("r");
+    assert_eq!(
+        provider["target_group_attributes"][1]["key"],
+        "stickiness.type"
+    );
+    let expected = provider["target_group_attributes"][1]["value"].clone();
+    assert_eq!(expected, "lb_cookie");
+    let source = if updated {
+        initial.replace("description = 'a'", "description = 'b'")
+    } else {
+        initial.to_owned()
+    };
+    scenario.write(
+        "main.crn",
+        // The condition is false during planning. The DSL has no interval
+        // override, so allow time for the default five-second poll interval.
+        &format!("{source}\nlet w = wait r {{ until = r.description == 'go' timeout = 15s }}\n"),
+    );
+    scenario.consumer("w.target_group_attributes[1].value");
+    let plan = scenario.preview();
+    planned_resource(&plan, "Create", "c");
+    planned_resource(&plan, "Wait", "w");
+    planned_resource(&read_json(&scenario.project.join("p.json")), "Wait", "w");
+    let update = plan["plan"]["effects"]
+        .as_array()
+        .expect("plan effects")
+        .iter()
+        .filter_map(|effect| effect.get("Update"))
+        .find(|update| update["to"]["id"]["identity"] == "r");
+    if updated {
+        assert_eq!(
+            update.expect("source update")["changed_attributes"],
+            json!(["description"]),
+            "the secret-bearing list must remain unsent",
+        );
+    } else {
+        assert!(update.is_none(), "the source must remain unchanged");
+    }
+    let apply = scenario.apply_with_description_change(updated, saved);
+    scenario.audit_after_apply(&apply);
+    assert_success("provider-added list element through wait", &apply);
+    assert!(
+        String::from_utf8_lossy(&apply.stdout).contains("✓ Wait w "),
+        "apply must execute the Wait effect:\n{}",
+        masked_output(&apply),
+    );
+    let consumer = scenario.row("c");
+    assert_eq!(consumer["current"]["attributes"]["comment"], expected);
+    assert!(
+        !consumer.to_string().contains(SECRET),
+        "the consumer's entire state row must stay free of secret plaintext",
+    );
+    let operations = fs::read_to_string(&scenario.operation_log).expect("read operation log");
+    assert_eq!(
+        operations
+            .lines()
+            .any(|line| line == "update test.server_added_list.r"),
+        updated,
+        "the source must only be updated in the description-change case",
+    );
+    assert_eq!(scenario.mock_attributes("r")["description"], "go");
+    assert_eq!(
+        scenario.mock_attributes("r")["target_group_attributes"][0]["value"],
+        SECRET,
+    );
+}
+
+#[test]
+fn unchanged_secret_list_wait_keeps_provider_added_element() {
+    wait_alias_keeps_provider_added_list_element(false, false);
+}
+
+#[test]
+fn saved_plan_unchanged_secret_list_wait_keeps_provider_added_element() {
+    wait_alias_keeps_provider_added_list_element(false, true);
+}
+
+#[test]
+fn updated_secret_list_wait_keeps_provider_added_element() {
+    wait_alias_keeps_provider_added_list_element(true, false);
+}
+
+#[test]
+fn saved_plan_updated_secret_list_wait_keeps_provider_added_element() {
+    wait_alias_keeps_provider_added_list_element(true, true);
 }
 
 #[test]

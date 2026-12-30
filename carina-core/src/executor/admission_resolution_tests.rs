@@ -129,14 +129,15 @@ async fn assert_dispatch_rejects_normalized_value(
         execute_plan(
             &provider,
             ExecutionInput {
-                recorded_state: None,
                 provider_context: crate::parser::ProviderContext::new(
                     crate::EnvironmentSnapshot::empty(),
                 ),
                 plan: &checked,
                 provider_check_inputs: ProviderCheckInputs::Authored,
                 compositions: &[],
-                bindings: ResolvedBindings::default(),
+                bindings: crate::binding_index::ExecutionBindings::for_test(
+                    ResolvedBindings::default(),
+                ),
                 managed_current: current,
                 data_source_values: ExecutableDataSourceValues::empty(),
                 normalizer: &normalizer,
@@ -292,7 +293,6 @@ async fn apply_resolution_excludes_normalization_only_resource_attributes() {
         execute_plan(
             &provider,
             ExecutionInput {
-                recorded_state: None,
                 provider_context: crate::parser::ProviderContext::new(
                     crate::EnvironmentSnapshot::empty(),
                 ),
@@ -302,7 +302,9 @@ async fn apply_resolution_excludes_normalization_only_resource_attributes() {
                     data_source_origins: &[],
                 },
                 compositions: &[],
-                bindings: ResolvedBindings::default(),
+                bindings: crate::binding_index::ExecutionBindings::for_test(
+                    ResolvedBindings::default(),
+                ),
                 managed_current: HashMap::new(),
                 data_source_values: ExecutableDataSourceValues::empty(),
                 normalizer: &NoopNormalizer,
@@ -372,7 +374,6 @@ async fn apply_resolution_excludes_normalization_only_data_source_attributes() {
         execute_plan(
             &provider,
             ExecutionInput {
-                recorded_state: None,
                 provider_context: crate::parser::ProviderContext::new(
                     crate::EnvironmentSnapshot::empty(),
                 ),
@@ -382,7 +383,9 @@ async fn apply_resolution_excludes_normalization_only_data_source_attributes() {
                     data_source_origins: &data_source_origins,
                 },
                 compositions: &[],
-                bindings: ResolvedBindings::default(),
+                bindings: crate::binding_index::ExecutionBindings::for_test(
+                    ResolvedBindings::default(),
+                ),
                 managed_current: HashMap::new(),
                 data_source_values: values,
                 normalizer: &NoopNormalizer,
@@ -502,14 +505,15 @@ async fn review1_deferred_final_admission(replace: bool) {
         execute_plan(
             &provider,
             ExecutionInput {
-                recorded_state: None,
                 provider_context: crate::parser::ProviderContext::new(
                     crate::EnvironmentSnapshot::empty(),
                 ),
                 plan: &checked,
                 provider_check_inputs: ProviderCheckInputs::Authored,
                 compositions: &[],
-                bindings: ResolvedBindings::default(),
+                bindings: crate::binding_index::ExecutionBindings::for_test(
+                    ResolvedBindings::default(),
+                ),
                 managed_current: current.clone(),
                 data_source_values: ExecutableDataSourceValues::empty(),
                 normalizer: &normalizer,

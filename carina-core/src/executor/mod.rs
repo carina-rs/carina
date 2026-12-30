@@ -147,7 +147,9 @@ use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::binding_index::{ResolvedBindings, SecretPreservingAttributes};
+#[cfg(any(test, feature = "test-utils"))]
+use crate::binding_index::ResolvedBindings;
+use crate::binding_index::{BindingOperation, ExecutionBindings, SecretPreservingAttributes};
 use crate::effect::{DeletedInstanceKey, Effect};
 use crate::parser::ResolvedProviderConfigs;
 use crate::provider::{
@@ -309,8 +311,6 @@ pub async fn dispatch_poll_create<P: HostProvider + ?Sized>(
 pub struct AcceptedRequest {
     kind: AcceptedRequestKind,
     sent_attributes: SentAttributes,
-    /// Attribute names covered by any whole or nested ignore_changes path.
-    ignored_attributes: BTreeSet<String>,
     /// Provider-ready desired attributes accepted for this operation. This is
     /// kept separate from the plan-time authored resource so state writeback
     /// masks secrets against the value shape actually sent to the provider.
@@ -398,7 +398,6 @@ impl AcceptedRequest {
         Self {
             kind: AcceptedRequestKind::Create(provenance),
             sent_attributes: writeback.sent_attributes().clone(),
-            ignored_attributes: BTreeSet::new(),
             resolved_desired_attributes: writeback.attributes().clone(),
         }
     }
@@ -429,12 +428,6 @@ impl AcceptedRequest {
         Self {
             kind: AcceptedRequestKind::Update { sent, removed },
             sent_attributes,
-            ignored_attributes: request
-                .protected_input()
-                .ignored()
-                .iter()
-                .map(|path| path.attribute().to_owned())
-                .collect(),
             resolved_desired_attributes: write.writeback().clone(),
         }
     }
@@ -464,8 +457,11 @@ impl AcceptedRequest {
         &self.kind
     }
 
-    pub(crate) fn ignored_attributes(&self) -> &BTreeSet<String> {
-        &self.ignored_attributes
+    pub(crate) fn binding_operation(&self) -> BindingOperation<'_> {
+        match self.kind() {
+            AcceptedRequestKind::Create(_) => BindingOperation::Created,
+            AcceptedRequestKind::Update { .. } => BindingOperation::Updated,
+        }
     }
 
     pub fn sent_attributes(&self) -> &SentAttributes {
@@ -553,10 +549,8 @@ pub struct LiveExecutionInput<'a> {
     /// where the module-instance binding is a composition — has that edge
     /// followed through the composition's own attribute refs (#2543).
     pub compositions: &'a [crate::resource::LiveComposition],
-    pub bindings: ResolvedBindings,
+    pub bindings: ExecutionBindings,
     pub managed_current: HashMap<ResourceId, Current>,
-    /// Immutable state loaded before this execution; None only without a state file.
-    pub recorded_state: Option<&'a (dyn crate::value::BindingState + Sync)>,
     /// One executor-safe outcome for every configured data source. This type
     /// cannot contain a plan-error-blocked read.
     pub data_source_values: crate::data_source_value::ExecutableDataSourceValues<ModuleSource>,
@@ -604,10 +598,8 @@ pub struct SavedExecutionInput<'a> {
     pub plan: &'a crate::input_rules::InputCheckedPlan<SavedModuleSource>,
     pub provider_check_inputs: ProviderCheckInputs<'a, SavedModuleSource>,
     pub compositions: &'a [crate::resource::SavedComposition<crate::resource::NoPlaceholder>],
-    pub bindings: ResolvedBindings,
+    pub bindings: ExecutionBindings,
     pub managed_current: HashMap<ResourceId, Current>,
-    /// Immutable state loaded before this execution; None only without a state file.
-    pub recorded_state: Option<&'a (dyn crate::value::BindingState + Sync)>,
     pub data_source_values: crate::data_source_value::ExecutableDataSourceValues<SavedModuleSource>,
     pub normalizer: &'a dyn HostNormalizer,
     pub provider_configs: &'a ResolvedProviderConfigs,
@@ -641,9 +633,8 @@ pub(super) struct RuntimeExecutionInput<'a, S = ModuleSource> {
     pub(super) plan: &'a crate::plan::AdmittedPlan<S>,
     pub(super) provider_check_inputs: ProviderCheckInputs<'a, S>,
     pub(super) compositions: RuntimeCompositions<'a>,
-    pub(super) bindings: ResolvedBindings,
+    pub(super) bindings: ExecutionBindings,
     pub(super) managed_current: HashMap<ResourceId, Current>,
-    pub(super) recorded_state: Option<&'a (dyn crate::value::BindingState + Sync)>,
     pub(super) data_source_values: crate::data_source_value::ExecutableDataSourceValues<S>,
     pub(super) normalizer: &'a dyn HostNormalizer,
     pub(super) provider_configs: &'a ResolvedProviderConfigs,
@@ -669,7 +660,6 @@ impl<'a> LiveExecutionInput<'a> {
             compositions,
             bindings,
             managed_current,
-            recorded_state,
             data_source_values,
             normalizer,
             provider_configs,
@@ -687,7 +677,6 @@ impl<'a> LiveExecutionInput<'a> {
             compositions: RuntimeCompositions::Live(compositions),
             bindings,
             managed_current,
-            recorded_state,
             data_source_values,
             normalizer,
             provider_configs,
@@ -715,7 +704,6 @@ impl<'a> SavedExecutionInput<'a> {
             compositions,
             bindings,
             managed_current,
-            recorded_state,
             data_source_values,
             normalizer,
             provider_configs,
@@ -733,7 +721,6 @@ impl<'a> SavedExecutionInput<'a> {
             compositions: RuntimeCompositions::Saved(compositions),
             bindings,
             managed_current,
-            recorded_state,
             data_source_values,
             normalizer,
             provider_configs,
@@ -1568,11 +1555,12 @@ pub struct ExecutionResult<S = ModuleSource> {
     pub recovery_reads: HashMap<ResourceId, crate::managed_read::ManagedObservation>,
     pub managed_current: HashMap<ResourceId, Current>,
     pub data_source_values: crate::data_source_value::ExecutableDataSourceValues<S>,
-    pub bindings: ResolvedBindings,
+    pub bindings: ExecutionBindings,
     pub failed_refreshes: HashSet<ResourceId>,
 }
 
 impl<S> ExecutionResult<S> {
+    #[cfg(any(test, feature = "test-utils"))]
     pub fn empty() -> Self {
         Self {
             success_count: 0,
@@ -1588,7 +1576,7 @@ impl<S> ExecutionResult<S> {
             recovery_reads: HashMap::new(),
             managed_current: HashMap::new(),
             data_source_values: crate::data_source_value::ExecutableDataSourceValues::empty(),
-            bindings: ResolvedBindings::default(),
+            bindings: ExecutionBindings::for_test(ResolvedBindings::default()),
             failed_refreshes: HashSet::new(),
         }
     }
@@ -1625,7 +1613,7 @@ pub(super) struct ExecutionResultFields<S = ModuleSource> {
     pub(super) recovery_reads: HashMap<ResourceId, crate::managed_read::ManagedObservation>,
     pub(super) managed_current: HashMap<ResourceId, Current>,
     pub(super) data_source_values: crate::data_source_value::ExecutableDataSourceValues<S>,
-    pub(super) bindings: ResolvedBindings,
+    pub(super) bindings: ExecutionBindings,
     pub(super) failed_refreshes: HashSet<ResourceId>,
 }
 

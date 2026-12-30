@@ -7,6 +7,9 @@ use crate::resource::{Current, ResourceId, SnapshotState};
 
 /// Binding annotation uses a separate lookup and never mints output products.
 pub trait BindingState {
+    fn observation_rows(
+        &self,
+    ) -> Box<dyn Iterator<Item = (ResourceId, &crate::provider::PersistedAttributes)> + '_>;
     fn observation_attributes(
         &self,
         id: &ResourceId,

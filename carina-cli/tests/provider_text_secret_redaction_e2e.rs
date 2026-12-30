@@ -201,11 +201,12 @@ async fn execute(
         .check_inputs(&schemas, &Default::default())
         .unwrap();
     let input = LiveExecutionInput {
-        recorded_state: None,
         plan: &checked,
         provider_check_inputs: ProviderCheckInputs::Authored,
         compositions: &[],
-        bindings: ResolvedBindings::default(),
+        bindings: carina_core::binding_index::ExecutionBindings::for_test(
+            ResolvedBindings::default(),
+        ),
         managed_current: current,
         data_source_values: ExecutableDataSourceValues::empty(),
         normalizer: &NoopNormalizer,

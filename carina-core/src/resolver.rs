@@ -3446,7 +3446,8 @@ mod tests {
         let resource = make_resource("producer", Some("producer"), vec![]);
         let state: crate::resource::State =
             State::existing(resource.id.clone(), HashMap::new()).with_identifier("provider-id");
-        let mut bindings = ResolvedBindings::default();
+        let mut bindings =
+            crate::binding_index::ExecutionBindings::for_test(ResolvedBindings::default());
         let empty: HashMap<String, Value> = HashMap::new();
         let resolved = SecretPreservingAttributes::from_provider_values(&empty, &empty);
         bindings.record_applied(
@@ -3454,9 +3455,8 @@ mod tests {
             &resolved,
             &state,
             crate::binding_index::BindingCompleteness::Complete,
-            crate::binding_index::BindingValueSource::Managed,
             &crate::schema::SchemaRegistry::new(),
-            crate::binding_index::AppliedOrigin::for_test(None, None),
+            crate::binding_index::BindingOperation::Created,
         );
         let default = Value::Concrete(ConcreteValue::String("fallback".into()));
         let expression = coalesce(

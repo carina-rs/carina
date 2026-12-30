@@ -469,14 +469,13 @@ async fn execute_takeover_case(operation: DeferredChildOperation, missing: bool)
         .check_inputs(&schemas, &HashMap::new())
         .expect("managed takeover fixture plan");
     let input = ExecutionInput {
-        recorded_state: None,
         provider_context: crate::parser::ProviderContext::clone(
             &crate::parser::LoadedProviderContext::empty_for_test(),
         ),
         plan: &checked,
         provider_check_inputs: ProviderCheckInputs::Authored,
         compositions: &[],
-        bindings: ResolvedBindings::default(),
+        bindings: crate::binding_index::ExecutionBindings::for_test(ResolvedBindings::default()),
         managed_current: current,
         data_source_values: ExecutableDataSourceValues::empty(),
         normalizer: &NoopNormalizer,
@@ -827,14 +826,13 @@ async fn deferred_takeover_import_shutdown_preserves_ownership_and_checkpoints()
     let checkpoints = Arc::new(Mutex::new(Vec::new()));
     let observer = MockObserver::new();
     let input = ExecutionInput {
-        recorded_state: None,
         provider_context: crate::parser::ProviderContext::clone(
             &crate::parser::LoadedProviderContext::empty_for_test(),
         ),
         plan: &checked,
         provider_check_inputs: ProviderCheckInputs::Authored,
         compositions: &[],
-        bindings,
+        bindings: crate::binding_index::ExecutionBindings::for_test(bindings),
         managed_current: current.clone(),
         data_source_values: ExecutableDataSourceValues::empty(),
         normalizer: &NoopNormalizer,

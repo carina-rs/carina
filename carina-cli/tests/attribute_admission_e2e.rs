@@ -451,7 +451,6 @@ fn executor_timing_matrix(name: &str) {
             .block_on(execute_live_plan_for_test(
                 &carina_cli::test_support::boundary(Box::new(provider)),
                 LiveExecutionInput {
-                    recorded_state: None,
                     plan: fixture
                         .checked
                         .as_ref()
@@ -461,7 +460,9 @@ fn executor_timing_matrix(name: &str) {
                         data_source_origins: &[],
                     },
                     compositions: &fixture.compositions,
-                    bindings: ResolvedBindings::default(),
+                    bindings: carina_core::binding_index::ExecutionBindings::for_test(
+                        ResolvedBindings::default(),
+                    ),
                     managed_current: fixture.managed_current,
                     data_source_values: ExecutableDataSourceValues::empty(),
                     normalizer: &carina_core::provider::NoopNormalizer,

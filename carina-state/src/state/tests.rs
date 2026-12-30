@@ -9102,11 +9102,12 @@ async fn dropped_key_create_rows(secret: bool, nested: bool) -> [ResourceState; 
         let outcome = execute_live_plan_for_test(
             &boundary,
             LiveExecutionInput {
-                recorded_state: None,
                 plan: &checked,
                 provider_check_inputs: ProviderCheckInputs::Authored,
                 compositions: &[],
-                bindings: Default::default(),
+                bindings: carina_core::binding_index::ExecutionBindings::for_test(
+                    Default::default(),
+                ),
                 managed_current: HashMap::new(),
                 data_source_values:
                     carina_core::data_source_value::ExecutableDataSourceValues::empty(),

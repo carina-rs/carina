@@ -585,14 +585,15 @@ fn apply_unknown_outputs(attributes: &str, output: Value, port: i64) -> Executio
     };
     let provider = std::sync::Arc::new(provider);
     let input = LiveExecutionInput {
-        recorded_state: None,
         plan: &creation_fixture::checked(fixture.plan.clone(), &fixture.schemas),
         provider_check_inputs: ProviderCheckInputs::PlanNormalized {
             resource_origins: &origins,
             data_source_origins: &[],
         },
         compositions: &fixture.compositions,
-        bindings: ResolvedBindings::default(),
+        bindings: carina_core::binding_index::ExecutionBindings::for_test(
+            ResolvedBindings::default(),
+        ),
         managed_current: fixture.managed_current,
         data_source_values: ExecutableDataSourceValues::empty(),
         normalizer: &NoopNormalizer,

@@ -139,11 +139,10 @@ async fn guest_stderr_round5_deferred_ref_grows_during_and_after_create() {
         .check_inputs(&schemas, &Default::default())
         .unwrap();
     let input = LiveExecutionInput {
-        recorded_state: None,
         plan: &plan,
         provider_check_inputs: ProviderCheckInputs::Authored,
         compositions: &[],
-        bindings,
+        bindings: carina_core::binding_index::ExecutionBindings::for_test(bindings),
         managed_current: Default::default(),
         data_source_values: carina_core::data_source_value::ExecutableDataSourceValues::empty(),
         normalizer: &NoopNormalizer,

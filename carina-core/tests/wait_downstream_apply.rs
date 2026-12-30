@@ -507,7 +507,6 @@ async fn module_wait_binding_survives_expansion_and_synchronizes_downstream() {
         failures: Mutex::new(Vec::new()),
     };
     let input = LiveExecutionInput {
-        recorded_state: None,
         provider_context: carina_core::parser::ProviderContext::clone(
             provider_types.provider_context(),
         ),
@@ -517,7 +516,9 @@ async fn module_wait_binding_survives_expansion_and_synchronizes_downstream() {
             data_source_origins: &[],
         },
         compositions: &[],
-        bindings: carina_core::binding_index::ResolvedBindings::default(),
+        bindings: carina_core::binding_index::ExecutionBindings::for_test(
+            carina_core::binding_index::ResolvedBindings::default(),
+        ),
         managed_current: managed_current(current_states),
         data_source_values: ExecutableDataSourceValues::empty(),
         normalizer: &NoopNormalizer,
@@ -719,7 +720,6 @@ async fn nested_module_wait_binding_survives_two_expansions() {
         failures: Mutex::new(Vec::new()),
     };
     let input = LiveExecutionInput {
-        recorded_state: None,
         provider_context: carina_core::parser::ProviderContext::clone(
             provider_types.provider_context(),
         ),
@@ -729,7 +729,9 @@ async fn nested_module_wait_binding_survives_two_expansions() {
             data_source_origins: &[],
         },
         compositions: &[],
-        bindings: carina_core::binding_index::ResolvedBindings::default(),
+        bindings: carina_core::binding_index::ExecutionBindings::for_test(
+            carina_core::binding_index::ResolvedBindings::default(),
+        ),
         managed_current: managed_current(current_states),
         data_source_values: ExecutableDataSourceValues::empty(),
         normalizer: &NoopNormalizer,

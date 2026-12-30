@@ -2321,7 +2321,6 @@ async fn apply_concrete_plan_reference_reresolves_without_widening_equivalent_pa
         let outcome = crate::executor::execute_live_plan(
             &fixture.router,
             LiveExecutionInput {
-                recorded_state: None,
                 provider_context: crate::parser::ProviderContext::clone(
                     &crate::parser::LoadedProviderContext::empty_for_test(),
                 ),
@@ -2333,7 +2332,7 @@ async fn apply_concrete_plan_reference_reresolves_without_widening_equivalent_pa
                     data_source_origins: &[],
                 },
                 compositions: &[],
-                bindings,
+                bindings: crate::binding_index::ExecutionBindings::for_test(bindings),
                 managed_current: HashMap::new(),
                 data_source_values: crate::data_source_value::ExecutableDataSourceValues::empty(),
                 normalizer: &NoopNormalizer,

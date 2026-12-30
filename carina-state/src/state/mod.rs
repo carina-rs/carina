@@ -706,6 +706,15 @@ impl StateRowNotLoaded {
 }
 
 impl carina_core::value::BindingState for StateFile {
+    fn observation_rows(
+        &self,
+    ) -> Box<dyn Iterator<Item = (ResourceId, &PersistedAttributes)> + '_> {
+        Box::new(self.resources.iter().filter_map(|row| {
+            row.persisted_attributes()
+                .map(|attributes| (row.id().into_inner(), attributes))
+        }))
+    }
+
     fn observation_attributes(&self, id: &ResourceId) -> Option<&PersistedAttributes> {
         self.find_resource_for_id(id)
             .and_then(ResourceState::persisted_attributes)
