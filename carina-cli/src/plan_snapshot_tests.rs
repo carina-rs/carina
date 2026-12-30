@@ -1840,7 +1840,7 @@ fn assert_suggested_move_snapshot(
         );
     };
     assert_eq!(pair.from().identity_str(), expected_from);
-    assert_eq!(pair.to().identity_str(), expected_to);
+    assert_eq!(pair.created().identity_str(), expected_to);
 
     insta::assert_snapshot!(
         format!("snapshot_{fixture}"),

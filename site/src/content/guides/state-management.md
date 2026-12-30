@@ -539,6 +539,31 @@ does not read state, so it accepts an address that differs from a declared one
 only in that hash. `carina plan` checks it, and if the address is not the
 current one, the error names the address to use.
 
+A `moved` block whose `from` is inside such a module usually turns that lookup
+off for the whole call. If an argument was edited as well, the call's other
+resources then need a `moved` block each, or they are destroyed and created
+again. The possible-move warning prints the blocks that are needed, with the
+addresses `carina plan` accepts, so add every block it prints.
+
+If more than one call to the same module was changed, added or removed, Carina
+cannot tell which call the untouched resources belong to. The warning then
+prints blocks only for the renamed resources. Add them, run `carina plan` again
+before applying, and repeat until it prints no new block. The later plans find
+the untouched resources by their create-only attributes. A resource whose
+configuration sets no create-only attribute cannot be found this way, so no
+block is printed for it and it is destroyed and created again. To keep it, write
+its `moved` block by hand. Check the last plan before applying: when several calls
+changed, Carina can also match a call to the recorded address of another one, and
+the plan then shows its resources as replaced.
+
+Delete these blocks once they are applied in every environment. If a later edit
+gives the call its old arguments and address back, a block that is still there
+can move the resource the wrong way, and `carina plan` then stops with an error.
+
+`carina apply` of a saved plan cannot print blocks for such a call, because the
+plan file does not record the current address. It asks you to run `carina plan`
+instead.
+
 ### Migrating index-addressed list loops
 
 Simple `let`-bound list loops now use each element's String value as identity. This breaks their old index addresses: `rs[0]` becomes `rs.a` for the original value `'a'`. There is no automatic move or legacy expansion mode. Anonymous loops are unaffected. To preserve positional addresses, opt into `for (i, x) in list` before planning.

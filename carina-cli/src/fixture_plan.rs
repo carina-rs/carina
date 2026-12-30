@@ -24,7 +24,7 @@ use carina_state::{StateFile, load_state};
 use crate::commands::plan::compute_export_diffs;
 use crate::commands::shared::state_writeback::persisted_directive_changes;
 use crate::error::AppError;
-use crate::moved_hint::{MovedBlockHints, detect_moved_block_hints};
+use crate::moved_hint::{HintAddressSource, MovedBlockHints, detect_moved_block_hints};
 use crate::plan_summary::PlanChangeSummary;
 use crate::runtime::CommandRuntime;
 use crate::wiring::{LoadedProviderFactory, ProviderLoad, ValidatedConfig};
@@ -508,10 +508,13 @@ where
             .unwrap();
         assert!(errors.is_empty(), "{errors:?}");
     }
-    let crate::wiring::StateBlockResolution {
-        claims: state_block_claims,
-        targets: resolved_state_block_targets,
-    } = validated_config.reconcile_identities_with_state(&state_file)?;
+    let (
+        crate::wiring::StateBlockResolution {
+            claims: state_block_claims,
+            targets: resolved_state_block_targets,
+        },
+        rematch_scope,
+    ) = validated_config.reconcile_identities_with_state(&state_file)?;
     let (wiring, canonical_resources) = validated_config.context_and_resources();
     let parsed = canonical_resources.parsed();
 
@@ -836,9 +839,20 @@ where
                 resolved_wait_bindings: _,
             } = artifacts;
 
-            let moved_hints =
-                detect_moved_block_hints(&plan, &managed_current, &schemas, &provider_router)
-                    .expect("fixture moved-hint comparisons must resolve");
+            let moved_hints = detect_moved_block_hints(
+                &managed_current,
+                &schemas,
+                &provider_router,
+                HintAddressSource::<_>::LiveConfiguration {
+                    plan: &plan,
+                    source_dir: fixture_path,
+                    resources: &validated_expansion.resources().parsed().resources,
+                    residual_deferred_for: &residual_deferred_for,
+                    rematch_scope: &rematch_scope,
+                    state_file: state_file.as_ref(),
+                },
+            )
+            .expect("fixture moved-hint comparisons must resolve");
             let references = FixtureReferences(carina_core::references::prepare_empty_for_tests());
             FixturePlan {
                 classified: None,
@@ -915,9 +929,20 @@ where
                 } => (plan.into_checked(), FixtureReferences(references)),
             };
             let plan = checked.plan().clone().into_unadmitted();
-            let moved_hints =
-                detect_moved_block_hints(&plan, &managed_current, &schemas, &provider_router)
-                    .expect("fixture moved-hint comparisons must resolve");
+            let moved_hints = detect_moved_block_hints(
+                &managed_current,
+                &schemas,
+                &provider_router,
+                HintAddressSource::<_>::LiveConfiguration {
+                    plan: &plan,
+                    source_dir: fixture_path,
+                    resources: &resolved_resources,
+                    residual_deferred_for: &residual_deferred_for,
+                    rematch_scope: &rematch_scope,
+                    state_file: state_file.as_ref(),
+                },
+            )
+            .expect("fixture moved-hint comparisons must resolve");
             let resolved_export_params = crate::commands::plan::check_exports_pre_apply(
                 crate::commands::plan::CheckExportsPreApplyInput {
                     export_params: &export_params,
