@@ -27,9 +27,9 @@ use crate::provider::{ReadOutcome, fixture_read_outcome_for_identifier};
 use crate::provider_call_time::ProviderCallTime;
 use crate::resource::{Current, ResolvedResourceId, ResourceId, SnapshotState as State};
 use crate::shutdown::{CleanupAwareLoop, CleanupInterrupted, LoopStep};
-use crate::value::format_attribute_user_facing;
+use crate::value::{ObservationState, ProtectedObservation};
 use crate::wait::predicate::WaitPredicate;
-use crate::wait::{ManagedWaitTarget, WaitObservation};
+use crate::wait::{ManagedWaitTarget, WaitObservation, format_wait_protected_attributes};
 
 pub(crate) type WaitIdentifierResolver<'a> =
     dyn Fn(&ResourceId) -> Option<AppliedIdentifier> + Send + Sync + 'a;
@@ -137,7 +137,7 @@ pub(crate) fn resolve_wait_identifier(
 /// - `Abandoned`: cleanup priority interrupted the wait; abort without failure.
 /// - `Unsatisfiable`: the wait can never be satisfied, such as when no
 ///   remaining mutator can change the target.
-/// - `Timeout`: wait window elapsed without satisfying the condition.
+/// - `Timeout`: wait window elapsed; carries only the protected last read.
 /// - `NotFound`: provider reported the resource missing during polling.
 /// - `ReadFailed`: provider read failed mid-poll.
 #[derive(Debug)]
@@ -149,7 +149,7 @@ pub enum WaitOutcome {
     Abandoned,
     Unsatisfiable(UnsatisfiableReason),
     Timeout {
-        last_attrs: BTreeMap<String, crate::resource::SnapshotValue>,
+        last_protected_observation: ProtectedObservation,
         elapsed: Duration,
     },
     NotFound(HostError),
@@ -209,10 +209,10 @@ pub(super) fn wait_failure(
 ) -> super::EffectFailureKind {
     match outcome {
         WaitOutcome::Timeout {
-            last_attrs,
+            last_protected_observation,
             elapsed,
         } => {
-            let observed = format_wait_last_attrs(&last_attrs);
+            let observed = format_wait_protected_attributes(&last_protected_observation);
             super::EffectFailureKind::message(format!(
                 "wait on {} timed out after {:?} (last observed attributes: {})",
                 target_id, elapsed, observed
@@ -229,18 +229,6 @@ pub(super) fn wait_failure(
             "satisfied, cancelled, abandoned, and unsatisfiable waits are not failures"
         ),
     }
-}
-
-fn format_wait_last_attrs(last_attrs: &BTreeMap<String, crate::resource::SnapshotValue>) -> String {
-    let mut keys: Vec<_> = last_attrs.keys().collect();
-    keys.sort();
-    if keys.is_empty() {
-        return "no observed attributes".to_string();
-    }
-    keys.into_iter()
-        .map(|key| format_attribute_user_facing(key, &last_attrs[key]))
-        .collect::<Vec<_>>()
-        .join(", ")
 }
 
 /// Skip reason emitted on `EffectSkipped` when an effect is dropped or
@@ -697,6 +685,8 @@ pub(super) async fn execute_wait_effect<S>(
     cleanup_loop: &CleanupAwareLoop<'_>,
     provider: &dyn HostProvider,
     wait: WaitEffectRef<'_, S>,
+    plan: &crate::plan::Plan<S>,
+    observation_state: &ObservationState,
     identifier_resolver: &WaitIdentifierResolver<'_>,
     cancel: tokio::sync::watch::Receiver<WaitSignal>,
     observer: &dyn ExecutionObserver<S>,
@@ -706,6 +696,8 @@ pub(super) async fn execute_wait_effect<S>(
         cleanup_loop,
         provider,
         wait,
+        plan,
+        observation_state,
         identifier_resolver,
         cancel,
         observer,
@@ -719,6 +711,8 @@ pub(super) async fn execute_wait_effect_with_heartbeat_cadence<S>(
     cleanup_loop: &CleanupAwareLoop<'_>,
     provider: &dyn HostProvider,
     wait: WaitEffectRef<'_, S>,
+    plan: &crate::plan::Plan<S>,
+    observation_state: &ObservationState,
     identifier_resolver: &WaitIdentifierResolver<'_>,
     mut cancel: tokio::sync::watch::Receiver<WaitSignal>,
     observer: &dyn ExecutionObserver<S>,
@@ -782,9 +776,10 @@ pub(super) async fn execute_wait_effect_with_heartbeat_cadence<S>(
             let should_emit_heartbeat = last_heartbeat_at
                 .map(|last| now.duration_since(last) >= heartbeat_cadence)
                 .unwrap_or(true);
-            if should_emit_heartbeat {
-                let observation =
-                    WaitObservation::new(binding, target_id, until, &state.attributes);
+            let protect_observation = || observation_state.protect_managed_read(plan, &state);
+            let protected_observation = should_emit_heartbeat.then(protect_observation);
+            if let Some(protected_observation) = &protected_observation {
+                let observation = WaitObservation::new(binding, until, protected_observation);
                 observer.on_event(&ExecutionEvent::WaitPolling {
                     effect,
                     observation,
@@ -803,7 +798,8 @@ pub(super) async fn execute_wait_effect_with_heartbeat_cadence<S>(
             let elapsed = start.elapsed();
             if elapsed >= timeout {
                 return Some(WaitOutcome::Timeout {
-                    last_attrs: state.attributes,
+                    last_protected_observation: protected_observation
+                        .unwrap_or_else(protect_observation),
                     elapsed,
                 });
             }
@@ -854,7 +850,7 @@ mod tests {
     const CLEANUP_TEST_BOUND: Duration = Duration::from_secs(1);
 
     #[test]
-    fn provider_text_wait_last_attrs_escapes_keys_after_raw_sorting_and_lookup() {
+    fn provider_text_wait_protected_attributes_escape_keys_after_raw_sorting_and_lookup() {
         let raw = "\x1b]52;c;ZXZpbA==\x07\x1b[2J";
         let attrs = std::collections::BTreeMap::from([
             (
@@ -866,7 +862,7 @@ mod tests {
                 Value::Concrete(ConcreteValue::String("second".into())),
             ),
         ]);
-        let rendered = format_wait_last_attrs(&attrs);
+        let rendered = format_wait_protected_attributes(&protect_wait_attributes(attrs.clone()));
         assert_eq!(
             rendered,
             "\\u{1b}]52;c;ZXZpbA==\\u{7}\\u{1b}[2J=observed, A=second"
@@ -890,6 +886,25 @@ mod tests {
             interval,
             explicit_dependencies: Default::default(),
         }
+    }
+
+    fn wait_observation_plan() -> crate::plan::Plan {
+        let mut plan = crate::plan::Plan::new();
+        let target = managed_wait_target();
+        plan.retain_observation_desired([(
+            target.id().as_inner(),
+            &indexmap::IndexMap::<String, Value>::new(),
+        )]);
+        plan
+    }
+
+    fn protect_wait_attributes(
+        attributes: BTreeMap<String, crate::resource::SnapshotValue>,
+    ) -> ProtectedObservation {
+        ObservationState::empty_for_test().protect_managed_read(
+            &wait_observation_plan(),
+            &State::existing(managed_wait_target().id().as_inner().clone(), attributes),
+        )
     }
 
     fn provider_identifier(_: &ResourceId) -> Option<AppliedIdentifier> {
@@ -1131,6 +1146,297 @@ mod tests {
         }
     }
 
+    #[derive(Default)]
+    struct WaitOutputObserver {
+        polling: Mutex<Vec<String>>,
+        failures: Mutex<Vec<String>>,
+    }
+
+    impl ExecutionObserver for WaitOutputObserver {
+        fn on_event(&self, event: &ExecutionEvent) {
+            match event {
+                ExecutionEvent::WaitPolling { observation, .. } => self
+                    .polling
+                    .lock()
+                    .unwrap()
+                    .push(observation.format_progress_attribute()),
+                ExecutionEvent::EffectFailed { failure, .. } => {
+                    self.failures.lock().unwrap().push(failure.to_string());
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn string(value: &str) -> Value {
+        Value::Concrete(ConcreteValue::String(value.to_string().into()))
+    }
+
+    fn secret(value: Value) -> Value {
+        Value::Deferred(DeferredValue::Secret(
+            crate::resource::SecretPayload::from_observation(value),
+        ))
+    }
+
+    fn recorded_secret(attribute: &str, value: Value) -> ObservationState {
+        let persisted =
+            crate::value::PersistedValue::encode_provider_value(&secret(value), None).unwrap();
+        ObservationState::read_state_file(
+            &serde_json::to_vec(&serde_json::json!({
+                "version": crate::state_document::CURRENT_STATE_VERSION,
+                "exports_version": crate::state_document::CURRENT_EXPORTS_VERSION,
+                "serial": 0,
+                "lineage": "test",
+                "carina_version": "test",
+                "exports": {},
+                "resources": [{
+                    "provider": "mock-wait",
+                    "resource_type": "Certificate",
+                    "identity": "cert",
+                    "current": {
+                        "kind": "applied",
+                        "identifier": "cert-id",
+                        "attributes": {(attribute): persisted},
+                        "nested_write_only": {},
+                    },
+                }],
+            }))
+            .unwrap(),
+        )
+        .unwrap()
+    }
+
+    async fn execute_observed_wait(
+        desired: Option<&crate::resource::Resource>,
+        observed: BTreeMap<String, crate::resource::SnapshotValue>,
+        until: WaitPredicate,
+        observation_state: ObservationState,
+    ) -> (super::super::ExecutionResult, WaitOutputObserver) {
+        use crate::executor::{
+            ExecutionCheckpointSink, ExecutionInput, ProviderCheckInputs, UnresolvedResource,
+        };
+        use crate::schema::{
+            PatternAttributeSchema, PatternAttributeType, PatternResourceSchema, SchemaRegistry,
+        };
+        let id = ResourceId::with_provider_identity("mock-wait", "Certificate", "cert", None);
+        let provider = ReadSequenceProvider::new(vec![State::existing(id.clone(), observed)]);
+        let target = ResolvedResource::from_id(ResolvedResourceId::new(id.clone()));
+        // The unchanged target needs an origin in the scheduler graph.
+        let resource_origins = HashMap::from([(
+            ResolvedResourceId::new(id.clone()),
+            UnresolvedResource::from_resolved_for_test(target.as_resource().clone()),
+        )]);
+        let mut plan = crate::plan::Plan::new();
+        if let Some(desired) = desired {
+            plan.retain_observation_desired([(&desired.id, &desired.attributes)]);
+        }
+        plan.add(Effect::Wait {
+            id: ResolvedResourceId::with_identity("__wait", "cert_issued"),
+            target_id: ManagedWaitTarget::new(&target),
+            until,
+            until_surface: "cert attribute equals expected".into(),
+            timeout: Duration::ZERO,
+            interval: Duration::from_millis(1),
+            explicit_dependencies: Default::default(),
+        });
+        let mut schemas = SchemaRegistry::new();
+        schemas.insert(
+            "mock-wait",
+            PatternResourceSchema::new("Certificate")
+                .attribute(
+                    PatternAttributeSchema::optional("name", PatternAttributeType::string())
+                        .build(),
+                )
+                .attribute(
+                    PatternAttributeSchema::optional("status", PatternAttributeType::string())
+                        .write_only()
+                        .build(),
+                )
+                .attribute(
+                    PatternAttributeSchema::optional(
+                        "tags",
+                        PatternAttributeType::map(PatternAttributeType::string()),
+                    )
+                    .build(),
+                )
+                .validate()
+                .unwrap(),
+        );
+        let managed_current = HashMap::from([(
+            id.clone(),
+            Current::from_snapshot(State::existing(id, BTreeMap::new()).with_identifier("cert-id")),
+        )]);
+        let checked = crate::input_rules::finalize_plan_for_test(plan)
+            .check_inputs(&schemas, &managed_current)
+            .unwrap();
+        let mut bindings = crate::binding_index::ResolvedBindings::default();
+        bindings.set(
+            "cert",
+            [],
+            crate::binding_index::BindingValueSource::Managed,
+        );
+        let observer = WaitOutputObserver::default();
+        let outcome = super::super::execute_plan(
+            &provider,
+            ExecutionInput {
+                observation_state: Arc::new(observation_state),
+                plan: &checked,
+                provider_check_inputs: ProviderCheckInputs::PlanNormalized {
+                    resource_origins: &resource_origins,
+                    data_source_origins: &[],
+                },
+                compositions: &[],
+                bindings,
+                managed_current,
+                data_source_values: crate::data_source_value::ExecutableDataSourceValues::empty(),
+                normalizer: &crate::provider::NoopNormalizer,
+                provider_configs: &crate::test_utils::resolved_provider_configs(&[]),
+                provider_context: crate::parser::ProviderContext::new(
+                    crate::EnvironmentSnapshot::empty(),
+                ),
+                factories: &[],
+                schemas: &schemas,
+                parallelism: std::num::NonZeroUsize::new(1).unwrap(),
+                precompleted_success_count: 0,
+                checkpoint_sink: ExecutionCheckpointSink::noop(),
+            },
+            &observer,
+            crate::shutdown::ShutdownToken::running(),
+        )
+        .await;
+        let super::super::ExecutionOutcome::Completed(result) = outcome else {
+            panic!("uncancelled wait must complete");
+        };
+        assert_eq!(
+            provider.read_count(),
+            1,
+            "wait must read exactly once; recorded failures: {:?}",
+            observer.failures.lock().unwrap()
+        );
+        (crate::test_utils::execution_result(result), observer)
+    }
+
+    #[tokio::test]
+    async fn executor_wait_protects_returned_write_only_secret() {
+        let desired =
+            crate::resource::Resource::with_provider("mock-wait", "Certificate", "cert", None)
+                .with_attribute("status", secret(string("authored-secret")));
+        let (result, observer) = execute_observed_wait(
+            Some(&desired),
+            BTreeMap::from([
+                ("name".into(), string("visible").to_snapshot()),
+                ("status".into(), string("provider-secret").to_snapshot()),
+            ]),
+            equals_status("ISSUED"),
+            ObservationState::empty_for_test(),
+        )
+        .await;
+        assert_eq!(result.failure_count(), 1);
+        assert_eq!(*observer.polling.lock().unwrap(), ["status=(secret)"]);
+        let failures = observer.failures.lock().unwrap();
+        assert_eq!(failures.len(), 1);
+        assert!(failures[0].contains("last observed attributes: name=visible, status=(secret)"));
+        assert!(!failures[0].contains("provider-secret"));
+    }
+
+    #[tokio::test]
+    async fn executor_wait_formats_watched_path_through_wholly_protected_map() {
+        let tags = Value::Concrete(ConcreteValue::Map(indexmap::IndexMap::from([(
+            "p".into(),
+            string("visible"),
+        )])));
+        let desired =
+            crate::resource::Resource::with_provider("mock-wait", "Certificate", "cert", None)
+                .with_attribute("tags", tags.clone());
+        let until = WaitPredicate::equals(
+            AttrPath::try_new(vec!["tags".into(), "p".into()]).unwrap(),
+            serde_json::from_value::<crate::wait::WaitRhs>(
+                serde_json::json!({"String": "'never'"}),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let (result, observer) = execute_observed_wait(
+            Some(&desired),
+            BTreeMap::from([
+                ("name".into(), string("public-name").to_snapshot()),
+                ("tags".into(), tags.to_snapshot()),
+            ]),
+            until,
+            recorded_secret("tags", tags),
+        )
+        .await;
+        assert_eq!(result.failure_count(), 1);
+        assert_eq!(*observer.polling.lock().unwrap(), ["tags.p=(secret)"]);
+        assert!(
+            observer.failures.lock().unwrap()[0]
+                .contains("last observed attributes: name=public-name, tags=(secret)")
+        );
+    }
+
+    #[tokio::test]
+    async fn executor_wait_without_desired_authority_preserves_outcomes_and_masks_values() {
+        for (expected, succeeds) in [("ISSUED", true), ("never", false)] {
+            let (result, observer) = execute_observed_wait(
+                None,
+                BTreeMap::from([
+                    ("name".into(), string("visible").to_snapshot()),
+                    ("status".into(), string("ISSUED").to_snapshot()),
+                    (
+                        "tags".into(),
+                        Value::Concrete(ConcreteValue::Map(indexmap::IndexMap::from([(
+                            "p".into(),
+                            string("visible"),
+                        )])))
+                        .to_snapshot(),
+                    ),
+                ]),
+                equals_status(expected),
+                ObservationState::empty_for_test(),
+            )
+            .await;
+            assert_eq!(result.success_count, usize::from(succeeds));
+            assert_eq!(result.failure_count(), usize::from(!succeeds));
+            assert_eq!(*observer.polling.lock().unwrap(), ["status=(secret)"]);
+            let failures = observer.failures.lock().unwrap();
+            if succeeds {
+                assert!(failures.is_empty());
+            } else {
+                assert!(failures[0].contains(
+                    "last observed attributes: name=(secret), status=(secret), tags=(secret)"
+                ));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn executor_wait_evaluates_and_binds_raw_read_despite_recorded_secret() {
+        let desired =
+            crate::resource::Resource::with_provider("mock-wait", "Certificate", "cert", None)
+                .with_attribute("status", string("ISSUED"));
+        let (result, observer) = execute_observed_wait(
+            Some(&desired),
+            BTreeMap::from([("status".into(), string("ISSUED").to_snapshot())]),
+            equals_status("ISSUED"),
+            recorded_secret("status", string("previous-secret")),
+        )
+        .await;
+        assert_eq!(result.success_count, 1);
+        assert_eq!(result.failure_count(), 0);
+        assert_eq!(*observer.polling.lock().unwrap(), ["status=(secret)"]);
+        assert!(observer.failures.lock().unwrap().is_empty());
+        let wait_id = ResourceId::with_identity("__wait", "cert_issued");
+        let Some(super::super::Applied::WaitSnapshot(state)) = result.applied_states.get(&wait_id)
+        else {
+            panic!("satisfied wait must retain its raw snapshot");
+        };
+        crate::assert_differ_eq!(state.attributes["status"], string("ISSUED").to_snapshot());
+        crate::assert_differ_eq!(
+            result.bindings.get("cert_issued").unwrap()["status"],
+            string("ISSUED").to_snapshot()
+        );
+    }
+
     #[test]
     fn fail_safe_interruption_is_included_in_abandon_count() {
         let observer = NoopWaitObserver;
@@ -1255,6 +1561,8 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn wait_abandons_in_flight_provider_read_when_cleanup_is_prioritized() {
+        let observation_plan = wait_observation_plan();
+        let observation_state = ObservationState::empty_for_test();
         tokio::time::timeout(CLEANUP_TEST_BOUND, async {
             let provider = ReadSequenceProvider::pending();
             let effect = wait_effect(Duration::from_secs(60), Duration::from_secs(60));
@@ -1268,6 +1576,8 @@ mod tests {
                 &cleanup_loop,
                 &provider_boundary,
                 WaitEffectRef::from_effect(&effect).unwrap(),
+                &observation_plan,
+                &observation_state,
                 &provider_identifier,
                 cancel_rx,
                 &observer,
@@ -1307,6 +1617,8 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn wait_abandons_while_parked_in_sleep_interval() {
+        let observation_plan = wait_observation_plan();
+        let observation_state = ObservationState::empty_for_test();
         tokio::time::timeout(CLEANUP_TEST_BOUND, async {
             let provider = ReadSequenceProvider::new(vec![state_with_status("PENDING")]);
             let effect = wait_effect(Duration::from_secs(600), Duration::from_secs(30));
@@ -1320,6 +1632,8 @@ mod tests {
                 &cleanup_loop,
                 &provider_boundary,
                 WaitEffectRef::from_effect(&effect).unwrap(),
+                &observation_plan,
+                &observation_state,
                 &provider_identifier,
                 cancel_rx,
                 &observer,
@@ -1359,6 +1673,8 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn wait_abandons_before_read_when_cleanup_is_already_prioritized() {
+        let observation_plan = wait_observation_plan();
+        let observation_state = ObservationState::empty_for_test();
         let provider = Arc::new(ReadSequenceProvider::new(vec![state_with_status("ISSUED")]));
         let (trigger, shutdown) = crate::shutdown::testing::shutdown_channel();
         trigger.prioritize_cleanup();
@@ -1378,6 +1694,8 @@ mod tests {
                 &cleanup_loop,
                 &crate::provider::ProviderBoundary::fixture(provider.as_ref()),
                 WaitEffectRef::from_effect(&effect).unwrap(),
+                &observation_plan,
+                &observation_state,
                 &provider_identifier,
                 cancel_rx,
                 &observer,
@@ -1399,6 +1717,8 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn wait_reaches_satisfied_during_graceful_shutdown() {
+        let observation_plan = wait_observation_plan();
+        let observation_state = ObservationState::empty_for_test();
         tokio::time::timeout(CLEANUP_TEST_BOUND, async {
             let provider = ReadSequenceProvider::new(vec![state_with_status("ISSUED")]);
             let effect = wait_effect(Duration::from_secs(60), Duration::from_secs(30));
@@ -1417,6 +1737,8 @@ mod tests {
                 &cleanup_loop,
                 &crate::provider::ProviderBoundary::fixture(&provider),
                 WaitEffectRef::from_effect(&effect).unwrap(),
+                &observation_plan,
+                &observation_state,
                 &provider_identifier,
                 cancel_rx,
                 &observer,
@@ -1439,6 +1761,8 @@ mod tests {
 
     #[tokio::test]
     async fn wait_returns_immediately_when_until_already_true() {
+        let observation_plan = wait_observation_plan();
+        let observation_state = ObservationState::empty_for_test();
         let provider = ReadSequenceProvider::new(vec![state_with_status("ISSUED")]);
         let effect = wait_effect(Duration::from_secs(60), Duration::from_millis(10));
         let (_cancel_tx, cancel_rx) = watch::channel(WaitSignal::Continue);
@@ -1449,6 +1773,8 @@ mod tests {
             &cleanup_loop,
             &crate::provider::ProviderBoundary::fixture(&provider),
             WaitEffectRef::from_effect(&effect).unwrap(),
+            &observation_plan,
+            &observation_state,
             &provider_identifier,
             cancel_rx,
             &observer,
@@ -1466,6 +1792,8 @@ mod tests {
 
     #[tokio::test]
     async fn wait_polls_until_predicate_becomes_true() {
+        let observation_plan = wait_observation_plan();
+        let observation_state = ObservationState::empty_for_test();
         let provider = ReadSequenceProvider::new(vec![
             state_with_status("PENDING_VALIDATION"),
             state_with_status("PENDING_VALIDATION"),
@@ -1480,6 +1808,8 @@ mod tests {
             &cleanup_loop,
             &crate::provider::ProviderBoundary::fixture(&provider),
             WaitEffectRef::from_effect(&effect).unwrap(),
+            &observation_plan,
+            &observation_state,
             &provider_identifier,
             cancel_rx,
             &observer,
@@ -1494,6 +1824,8 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn wait_returns_timeout_when_predicate_stays_false() {
+        let observation_plan = wait_observation_plan();
+        let observation_state = ObservationState::empty_for_test();
         let provider = ReadSequenceProvider::new(vec![state_with_status("PENDING_VALIDATION")]);
         let effect = wait_effect(Duration::from_millis(10), Duration::from_millis(2));
         let (_cancel_tx, cancel_rx) = watch::channel(WaitSignal::Continue);
@@ -1504,13 +1836,15 @@ mod tests {
             &cleanup_loop,
             &crate::provider::ProviderBoundary::fixture(&provider),
             WaitEffectRef::from_effect(&effect).unwrap(),
+            &observation_plan,
+            &observation_state,
             &provider_identifier,
             cancel_rx,
             &observer,
         )
         .await;
         let WaitOutcome::Timeout {
-            last_attrs,
+            last_protected_observation,
             elapsed,
         } = result
         else {
@@ -1518,30 +1852,30 @@ mod tests {
         };
         assert_eq!(elapsed, Duration::from_millis(10));
         assert_eq!(provider.read_count(), 6);
-        crate::assert_differ_eq!(
-            last_attrs.get("status"),
-            Some(&Value::Concrete(ConcreteValue::String(
-                "PENDING_VALIDATION".into()
-            )))
+        assert_eq!(
+            format_wait_protected_attributes(&last_protected_observation),
+            "status=PENDING_VALIDATION"
         );
     }
 
     #[test]
-    fn wait_timeout_failure_message_uses_display_formatting_for_last_attrs() {
+    fn wait_timeout_failure_message_uses_display_formatting_for_protected_attributes() {
         let target = ResolvedResourceId::new(ResourceId::with_identity("acm.Certificate", "cert"));
         let outcome = WaitOutcome::Timeout {
-            last_attrs: std::collections::BTreeMap::from([
-                (
-                    "status".to_string(),
-                    Value::Concrete(ConcreteValue::String("pending".into())),
-                ),
-                (
-                    "arn".to_string(),
-                    Value::Concrete(ConcreteValue::String(
-                        "arn:aws:acm:1:certificate/abc".into(),
-                    )),
-                ),
-            ]),
+            last_protected_observation: protect_wait_attributes(std::collections::BTreeMap::from(
+                [
+                    (
+                        "status".to_string(),
+                        Value::Concrete(ConcreteValue::String("pending".into())),
+                    ),
+                    (
+                        "arn".to_string(),
+                        Value::Concrete(ConcreteValue::String(
+                            "arn:aws:acm:1:certificate/abc".into(),
+                        )),
+                    ),
+                ],
+            )),
             elapsed: Duration::from_secs(1),
         };
 
@@ -1555,10 +1889,10 @@ mod tests {
     }
 
     #[test]
-    fn wait_timeout_failure_message_handles_empty_last_attrs() {
+    fn wait_timeout_failure_message_handles_empty_protected_attributes() {
         let target = ResolvedResourceId::new(ResourceId::with_identity("acm.Certificate", "cert"));
         let outcome = WaitOutcome::Timeout {
-            last_attrs: std::collections::BTreeMap::new(),
+            last_protected_observation: protect_wait_attributes(std::collections::BTreeMap::new()),
             elapsed: Duration::from_secs(1),
         };
 
@@ -1571,18 +1905,20 @@ mod tests {
     fn wait_timeout_failure_message_handles_unknown_and_deferred_attrs() {
         let target = ResolvedResourceId::new(ResourceId::with_identity("acm.Certificate", "cert"));
         let outcome = WaitOutcome::Timeout {
-            last_attrs: crate::test_support::snapshot_attributes(HashMap::from([
-                (
-                    "status".to_string(),
-                    Value::Deferred(DeferredValue::Unknown(ApplyTimeUnknown::PendingReRead(
-                        crate::resource::PendingReRead::not_found(),
-                    ))),
-                ),
-                (
-                    "target".to_string(),
-                    Value::root_resource_ref("vpc", "id", vec![]),
-                ),
-            ])),
+            last_protected_observation: protect_wait_attributes(
+                crate::test_support::snapshot_attributes(HashMap::from([
+                    (
+                        "status".to_string(),
+                        Value::Deferred(DeferredValue::Unknown(ApplyTimeUnknown::PendingReRead(
+                            crate::resource::PendingReRead::not_found(),
+                        ))),
+                    ),
+                    (
+                        "target".to_string(),
+                        Value::root_resource_ref("vpc", "id", vec![]),
+                    ),
+                ])),
+            ),
             elapsed: Duration::from_secs(1),
         };
 
@@ -1601,6 +1937,8 @@ mod tests {
 
     #[tokio::test]
     async fn wait_returns_not_found_when_target_disappears() {
+        let observation_plan = wait_observation_plan();
+        let observation_state = ObservationState::empty_for_test();
         let provider = ReadSequenceProvider::new(vec![
             state_with_status("PENDING_VALIDATION"),
             State::not_found(ResourceId::with_identity("acm.Certificate", "cert")),
@@ -1614,6 +1952,8 @@ mod tests {
             &cleanup_loop,
             &crate::provider::ProviderBoundary::fixture(&provider),
             WaitEffectRef::from_effect(&effect).unwrap(),
+            &observation_plan,
+            &observation_state,
             &provider_identifier,
             cancel_rx,
             &observer,
@@ -1627,6 +1967,8 @@ mod tests {
 
     #[tokio::test]
     async fn wait_not_found_error_uses_shared_absence_and_preserves_diagnostic() {
+        let observation_plan = wait_observation_plan();
+        let observation_state = ObservationState::empty_for_test();
         let mut provider = ReadSequenceProvider::new(vec![]);
         provider.not_found_error = true;
         let effect = wait_effect(Duration::from_secs(60), Duration::from_millis(1));
@@ -1636,6 +1978,8 @@ mod tests {
             &shutdown.cleanup_aware_loop(),
             &crate::provider::ProviderBoundary::fixture(&provider),
             WaitEffectRef::from_effect(&effect).unwrap(),
+            &observation_plan,
+            &observation_state,
             &provider_identifier,
             cancel_rx,
             &NoopWaitObserver,
@@ -1650,6 +1994,8 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn wait_transient_read_error_has_no_inner_retries_or_backoff() {
+        let observation_plan = wait_observation_plan();
+        let observation_state = ObservationState::empty_for_test();
         let mut provider = ReadSequenceProvider::new(vec![]);
         provider.transient_error = true;
         let effect = wait_effect(Duration::from_millis(10), Duration::from_millis(1));
@@ -1660,6 +2006,8 @@ mod tests {
             &shutdown.cleanup_aware_loop(),
             &crate::provider::ProviderBoundary::fixture(&provider),
             WaitEffectRef::from_effect(&effect).unwrap(),
+            &observation_plan,
+            &observation_state,
             &provider_identifier,
             cancel_rx,
             &NoopWaitObserver,
@@ -1675,6 +2023,8 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn wait_returns_unsatisfiable_when_cancelled() {
+        let observation_plan = wait_observation_plan();
+        let observation_state = ObservationState::empty_for_test();
         let provider = ReadSequenceProvider::new(vec![state_with_status("PENDING_VALIDATION")]);
         let effect = wait_effect(Duration::from_secs(60), Duration::from_millis(1));
         let (cancel_tx, cancel_rx) = watch::channel(WaitSignal::Continue);
@@ -1699,6 +2049,8 @@ mod tests {
                 &cleanup_loop,
                 &provider_boundary,
                 WaitEffectRef::from_effect(&effect).unwrap(),
+                &observation_plan,
+                &observation_state,
                 &provider_identifier,
                 cancel_rx,
                 &observer,
@@ -1721,6 +2073,8 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn wait_emits_exact_heartbeat_count_for_cadence() {
+        let observation_plan = wait_observation_plan();
+        let observation_state = ObservationState::empty_for_test();
         let provider = ReadSequenceProvider::new(vec![state_with_status("PENDING_VALIDATION")]);
         let (_cancel_tx, cancel_rx) = watch::channel(WaitSignal::Continue);
         let observer = HeartbeatObserver::new();
@@ -1740,6 +2094,8 @@ mod tests {
             &cleanup_loop,
             &crate::provider::ProviderBoundary::fixture(&provider),
             WaitEffectRef::from_effect(&effect).unwrap(),
+            &observation_plan,
+            &observation_state,
             &provider_identifier,
             cancel_rx,
             &observer,

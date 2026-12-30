@@ -66,6 +66,9 @@ async fn exercise_real_record_write(case: RecordWriteCase) {
     let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
     let configs = carina_core::test_utils::resolved_provider_configs(&[]);
     let input = LiveExecutionInput {
+        observation_state: std::sync::Arc::new(
+            carina_core::value::ObservationState::empty_for_test(),
+        ),
         plan: &checked,
         provider_context: carina_core::parser::ProviderContext::new(
             carina_core::EnvironmentSnapshot::empty(),

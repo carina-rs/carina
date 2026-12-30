@@ -6,7 +6,7 @@ pub mod augment;
 mod observation;
 pub mod predicate;
 pub use observation::WaitObservation;
-pub(crate) use observation::evaluation_inputs;
+pub(crate) use observation::{evaluation_inputs, format_wait_protected_attributes};
 pub use predicate::{AttrPath, AttrPathError, WaitPredicate, WaitRhs};
 
 use serde::{Deserialize, Serialize};

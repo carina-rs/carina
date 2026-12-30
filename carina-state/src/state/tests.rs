@@ -9102,6 +9102,9 @@ async fn dropped_key_create_rows(secret: bool, nested: bool) -> [ResourceState; 
         let outcome = execute_live_plan_for_test(
             &boundary,
             LiveExecutionInput {
+                observation_state: std::sync::Arc::new(
+                    carina_core::value::ObservationState::empty_for_test(),
+                ),
                 plan: &checked,
                 provider_check_inputs: ProviderCheckInputs::Authored,
                 compositions: &[],

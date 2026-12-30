@@ -30,6 +30,12 @@ impl std::fmt::Debug for SecretProtection {
     }
 }
 impl SecretProtection {
+    pub(crate) fn whole() -> Self {
+        Self {
+            shape: ProtectionShape::Whole(None),
+            source: ProjectionSource::Observation,
+        }
+    }
     pub(crate) fn attributes<P: ValueKind>(
         attributes: &IndexMap<String, Value<P>>,
     ) -> IndexMap<String, Self> {
@@ -274,7 +280,7 @@ impl SecretProtection {
 /// Output boundaries accept this product; raw observations stay with comparison
 /// and provider execution. No raw state accessor or serialization is provided.
 ///
-/// Only the core batch builder selects per-row desired and persisted authority.
+/// Only core observation builders select per-row desired and persisted authority.
 ///
 /// ```compile_fail,E0624
 /// use carina_core::{resource::SnapshotState, value::ProtectedObservation};

@@ -610,6 +610,7 @@ type each bullet names; read that type's rustdoc for the details.
 - **Observed secret protection** (carina#4479): `value::SecretProtection`,
   `ObservationStateAuthority` and `ProtectedObservations` hold the projection
   and authority rules (private constructors, value_observed_secret_tests).
+  Wait output consumes only a `ProtectedObservation` built at the provider read.
   Any crate may decode a state document into an authority; this does not
   authenticate its bytes or backend origin. Maps match keys one to one:
   missing keys, including write-only secrets, and extra observed keys never

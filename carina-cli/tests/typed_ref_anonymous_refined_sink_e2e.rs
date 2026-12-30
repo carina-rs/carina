@@ -585,6 +585,9 @@ fn apply_unknown_outputs(attributes: &str, output: Value, port: i64) -> Executio
     };
     let provider = std::sync::Arc::new(provider);
     let input = LiveExecutionInput {
+        observation_state: std::sync::Arc::new(
+            carina_core::value::ObservationState::empty_for_test(),
+        ),
         plan: &creation_fixture::checked(fixture.plan.clone(), &fixture.schemas),
         provider_check_inputs: ProviderCheckInputs::PlanNormalized {
             resource_origins: &origins,

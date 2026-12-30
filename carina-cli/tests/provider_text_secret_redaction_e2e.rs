@@ -201,6 +201,9 @@ async fn execute(
         .check_inputs(&schemas, &Default::default())
         .unwrap();
     let input = LiveExecutionInput {
+        observation_state: std::sync::Arc::new(
+            carina_core::value::ObservationState::empty_for_test(),
+        ),
         plan: &checked,
         provider_check_inputs: ProviderCheckInputs::Authored,
         compositions: &[],
