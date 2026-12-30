@@ -508,10 +508,13 @@ where
             .unwrap();
         assert!(errors.is_empty(), "{errors:?}");
     }
-    let crate::wiring::StateBlockResolution {
-        claims: state_block_claims,
-        targets: resolved_state_block_targets,
-    } = validated_config.reconcile_identities_with_state(&state_file)?;
+    let (
+        crate::wiring::StateBlockResolution {
+            claims: state_block_claims,
+            targets: resolved_state_block_targets,
+        },
+        rematch_scope,
+    ) = validated_config.reconcile_identities_with_state(&state_file)?;
     let (wiring, canonical_resources) = validated_config.context_and_resources();
     let parsed = canonical_resources.parsed();
 
@@ -845,6 +848,7 @@ where
                     source_dir: fixture_path,
                     resources: &validated_expansion.resources().parsed().resources,
                     residual_deferred_for: &residual_deferred_for,
+                    rematch_scope: &rematch_scope,
                     state_file: state_file.as_ref(),
                 },
             )
@@ -934,6 +938,7 @@ where
                     source_dir: fixture_path,
                     resources: &resolved_resources,
                     residual_deferred_for: &residual_deferred_for,
+                    rematch_scope: &rematch_scope,
                     state_file: state_file.as_ref(),
                 },
             )

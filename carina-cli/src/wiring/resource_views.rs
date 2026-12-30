@@ -430,14 +430,15 @@ impl<E> CanonicalResourcePair<E> {
         &mut self,
         find_state_names_by_type: &dyn Fn(&str, &str) -> Vec<String>,
         claims: &carina_core::identifier::StateBlockClaims,
-    ) where
+    ) -> carina_core::module_resolver::ModuleRematchScope
+    where
         E: carina_core::parser::ExportParamLike<NoPlaceholder, AbsoluteBindingAddress>,
     {
         carina_core::module_resolver::reconcile_anonymous_module_instances(
             &mut self.parsed,
             find_state_names_by_type,
             claims,
-        );
+        )
     }
 
     /// Partition and materialize this pair's own deferred-for templates as one

@@ -6,6 +6,7 @@ use crate::output_style::Colorize;
 use carina_core::effect::{Effect, EffectGeneration};
 use carina_core::hint::ProjectCommand;
 use carina_core::identifier::{DesiredCreateOnlyValues, StateCreateOnlyValues};
+use carina_core::module_resolver::ModuleRematchScope;
 use carina_core::parser::DeferredForExpression;
 use carina_core::plan::Plan;
 use carina_core::provider::{ComparisonResolutionError, ProviderRouter};
@@ -23,6 +24,7 @@ pub enum HintAddressSource<'a, R = ResolvedResource, S = ModuleSource> {
         plan: &'a Plan<ModuleSource>,
         resources: &'a [R],
         residual_deferred_for: &'a [DeferredForExpression],
+        rematch_scope: &'a ModuleRematchScope,
         state_file: Option<&'a carina_state::StateFile>,
         source_dir: &'a Path,
     },
@@ -470,6 +472,7 @@ pub fn detect_moved_block_hints<S, P: ValueKind, D>(
             plan,
             resources,
             residual_deferred_for,
+            rematch_scope,
             state_file,
             source_dir: _,
         } => {
@@ -483,6 +486,7 @@ pub fn detect_moved_block_hints<S, P: ValueKind, D>(
                     .into_iter()
                     .flat_map(|state| state.resources())
                     .map(|row| row.id()),
+                rematch_scope,
             )
             .into_parts();
             (
@@ -840,6 +844,11 @@ mod tests {
     #[test]
     fn address_sources_preserve_project_paths_in_replan_commands() {
         let plan = Plan::new();
+        let rematch_scope = carina_core::module_resolver::reconcile_anonymous_module_instances(
+            &mut carina_core::parser::ExpandedParsedFile::default(),
+            &|_, _| Vec::new(),
+            &carina_core::identifier::StateBlockClaims::empty(),
+        );
         for (directory, expected) in [
             (".", "carina plan"),
             ("infra/foo", "carina plan infra/foo"),
@@ -855,6 +864,7 @@ mod tests {
                     plan: &plan,
                     resources: &[],
                     residual_deferred_for: &[],
+                    rematch_scope: &rematch_scope,
                     state_file: None,
                     source_dir,
                 },

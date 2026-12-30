@@ -2925,7 +2925,7 @@ impl<E> ValidatedConfig<CanonicalResourcePair<E>> {
     pub(crate) fn reconcile_identities_with_state(
         &mut self,
         state_file: &Option<StateFile>,
-    ) -> Result<StateBlockResolution, AppError>
+    ) -> Result<(StateBlockResolution, module_resolver::ModuleRematchScope), AppError>
     where
         E: carina_core::parser::ExportParamLike<NoPlaceholder, AbsoluteBindingAddress>,
     {
@@ -2952,7 +2952,7 @@ impl<E> ValidatedConfig<CanonicalResourcePair<E>> {
 fn reconcile_canonical_identities<E>(
     resources: &mut CanonicalResourcePair<E>,
     state_file: &Option<StateFile>,
-) -> Result<StateBlockResolution, AppError>
+) -> Result<(StateBlockResolution, module_resolver::ModuleRematchScope), AppError>
 where
     E: carina_core::parser::ExportParamLike<NoPlaceholder, AbsoluteBindingAddress>,
 {
@@ -2964,19 +2964,17 @@ where
         &parsed.resources,
         parsed.deferred_for_expressions(),
     );
-    if let Some(state) = state_file.as_ref() {
-        resources.reconcile_anonymous_module_instances(
-            &|provider, resource_type| {
-                state
-                    .resources_by_type(provider, resource_type)
-                    .into_iter()
-                    .map(|resource| resource.identity().to_string())
-                    .collect()
-            },
-            &state_blocks.claims,
-        );
-    }
-    Ok(state_blocks)
+    let rematch_scope = resources.reconcile_anonymous_module_instances(
+        &|provider, resource_type| {
+            state_file
+                .iter()
+                .flat_map(|state| state.resources_by_type(provider, resource_type))
+                .map(|resource| resource.identity().to_string())
+                .collect()
+        },
+        &state_blocks.claims,
+    );
+    Ok((state_blocks, rematch_scope))
 }
 
 impl ValidatedConfig<ExpandedInferredFile> {
@@ -3021,7 +3019,7 @@ impl ValidatedConfig<ExpandedInferredFile> {
             resources.deferred_for_expressions(),
         );
         if reconcile_modules && let Some(state) = state_file.as_ref() {
-            module_resolver::reconcile_anonymous_module_instances(
+            let _ = module_resolver::reconcile_anonymous_module_instances(
                 resources,
                 &|provider, resource_type| {
                     state
@@ -7575,7 +7573,7 @@ pub(crate) async fn prepare_refreshed_desired(
         saved_dependencies,
     } = input;
     let mut source = source.inner;
-    let state_blocks = reconcile_canonical_identities(&mut source, state_file)?;
+    let (state_blocks, _) = reconcile_canonical_identities(&mut source, state_file)?;
     let configs = settle_type_checks_with_warning_policy(
         carina_core::validation::deferred_types::TypeCheckSession::run_async(
             context.provider_context(),

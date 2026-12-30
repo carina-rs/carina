@@ -903,6 +903,171 @@ fn certain_companions_preserve_replacements_as_replacements() {
     apply_moves(&scenario, "certain replacement companion");
 }
 
+fn check_invisible_module_claim_moves(
+    number: u8,
+    label: &str,
+    single: bool,
+    moved_out: bool,
+    rename_free: bool,
+    summary: Option<&str>,
+) {
+    let calls = |single: bool, after: bool| {
+        let values = if single {
+            vec![("web", if after { "y" } else { "x" })]
+        } else {
+            vec![
+                ("dev", if after { "v3" } else { "v1" }),
+                ("prod", if after { "y" } else { "x" }),
+            ]
+        };
+        "let m = use { source = './mod' }\n".to_owned()
+            + &values
+                .into_iter()
+                .map(|(n, c)| format!("m {{ n = '{n}' c = '{c}' l = ['g1', 'g2'] }}\n"))
+                .collect::<String>()
+    };
+    let body = |binding, free| {
+        format!(
+            "let {binding} = for (_, x) in l {{ mock.test.resource {{ name = \"${{n}}-o-${{x}}\" comment = c }} }}\nlet {free} = mock.example.thing {{ name = c }}\n"
+        )
+    };
+    let config = |main, body| Config {
+        main,
+        files: vec![
+            ("mod/main.crn", body),
+            (
+                "mod/arguments.crn",
+                "arguments { n: String c: String l: list(String) }\n".into(),
+            ),
+        ],
+    };
+    let before_body = if moved_out {
+        resource("mo", "n") + "let free = mock.example.thing { name = c }\n"
+    } else {
+        body("os", if rename_free { "fa" } else { "free" })
+    };
+    let after_body = if moved_out {
+        "let free = mock.example.thing { name = c }\n".into()
+    } else {
+        body("ot", if rename_free { "fb" } else { "free" })
+    };
+    let mut after_main = calls(single, true);
+    if moved_out {
+        after_main += "let dev = mock.test.resource { name = 'dev' comment = 'v3' }\nlet prod = mock.test.resource { name = 'prod' comment = 'y' }\n";
+    }
+    let scenario = prepare(&Case {
+        number,
+        before: config(calls(single, false), before_body),
+        after: config(after_main, after_body),
+        counts: None,
+    });
+    let before = scenario.state();
+    let label = format!("case {number}: {label}");
+    let plan = iterate_printed_moves(&scenario, &label, |round, _, printed, blocks| {
+        if round == 0 {
+            assert_eq!(
+                blocks.len(),
+                if moved_out || single { 2 } else { 4 },
+                "{label}:\n{printed}"
+            );
+            assert!(
+                !printed.contains("more than one call")
+                    && !printed.contains("other resources to state automatically"),
+                "{label}: rematching stays enabled:\n{printed}"
+            );
+            if !moved_out {
+                assert!(
+                    blocks.iter().all(|block| block
+                        .lines()
+                        .any(|line| line.starts_with("  from = ") && line.contains(".os["))),
+                    "{label}: only renamed loop children:\n{printed}"
+                );
+            }
+            assert_eq!(
+                warning(&scenario.carina(&["apply", "."])),
+                printed,
+                "{label}: live apply warning"
+            );
+            assert_eq!(
+                scenario.state(),
+                before,
+                "{label}: cancelled apply changed state"
+            );
+        }
+    });
+    if let Some(expected) = summary {
+        assert_eq!(
+            plan.lines().find(|line| line.starts_with("Plan:")),
+            Some(expected),
+            "{label}:\n{plan}"
+        );
+    } else {
+        assert_eq!(
+            plan.lines()
+                .filter(|line| line.contains("~ mock.example.thing") && line.contains(".free"))
+                .count(),
+            1,
+            "{label}: one free resource remains matched:\n{plan}"
+        );
+    }
+    let after = apply_moves(&scenario, &label);
+    assert_identifiers_kept(
+        rows(&before)
+            .iter()
+            .filter(|row| row["resource_type"] == "test.resource" || (single && !rename_free)),
+        &after,
+        &label,
+    );
+}
+
+#[test]
+fn invisible_loop_moves_with_renamed_free_resource() {
+    check_invisible_module_claim_moves(
+        29,
+        "one call, both bindings renamed",
+        true,
+        false,
+        true,
+        Some("Plan: 1 to add, 2 to change, 1 to destroy, 2 to move."),
+    );
+}
+
+#[test]
+fn invisible_loop_moves_in_two_edited_calls() {
+    check_invisible_module_claim_moves(
+        30,
+        "two calls, loop renamed",
+        false,
+        false,
+        false,
+        Some("Plan: 1 to add, 5 to change, 1 to destroy, 4 to move."),
+    );
+}
+
+#[test]
+fn root_only_type_moves_keep_module_resources_matched() {
+    check_invisible_module_claim_moves(
+        31,
+        "module resource moved to root",
+        false,
+        true,
+        false,
+        None,
+    );
+}
+
+#[test]
+fn invisible_loop_moves_keep_untouched_free_resource() {
+    check_invisible_module_claim_moves(
+        32,
+        "one call, untouched free resource",
+        true,
+        false,
+        false,
+        Some("Plan: 0 to add, 3 to change, 0 to destroy, 2 to move."),
+    );
+}
+
 #[test]
 fn deferred_module_children_get_companion_blocks_from_state() {
     let scenario = Scenario::new();

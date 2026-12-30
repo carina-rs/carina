@@ -5822,10 +5822,13 @@ pub(crate) async fn run_plan_using(
         print_state_bucket_bootstrap_plan(&storage, color_mode, progress_sink);
     }
 
-    let crate::wiring::StateBlockResolution {
-        claims: state_block_claims,
-        targets: resolved_state_block_targets,
-    } = validated_config.reconcile_identities_with_state(&state_file)?;
+    let (
+        crate::wiring::StateBlockResolution {
+            claims: state_block_claims,
+            targets: resolved_state_block_targets,
+        },
+        rematch_scope,
+    ) = validated_config.reconcile_identities_with_state(&state_file)?;
     let catalog = validated_config
         .context()
         .provider_context()
@@ -5972,6 +5975,7 @@ pub(crate) async fn run_plan_using(
             source_dir: path,
             resources: &ctx.sorted_resources,
             residual_deferred_for: &ctx.residual_deferred_for,
+            rematch_scope: &rematch_scope,
             state_file: state_file.as_ref(),
         },
     )?;
@@ -6187,7 +6191,7 @@ pub(crate) async fn prepare_plan_identity_and_provider_inputs(
     base_dir: &ResolvedPath,
     provider_context: &ProviderContext,
 ) -> Result<PreparedPlanIdentityData, AppError> {
-    let state_blocks = validated_config.reconcile_identities_with_state(state_file)?;
+    let (state_blocks, _) = validated_config.reconcile_identities_with_state(state_file)?;
 
     let provider_inputs = load_and_resolve_provider_configs(
         validated_config.context().runtime(),

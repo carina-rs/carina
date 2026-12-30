@@ -2010,10 +2010,13 @@ async fn run_apply_locked_owned(
         lock,
         cancel,
         async |cancel, mid_run_writer| {
-            let crate::wiring::StateBlockResolution {
-                claims: state_block_claims,
-                targets: resolved_state_block_targets,
-            } = validated_config.reconcile_identities_with_state(&state_file)?;
+            let (
+                crate::wiring::StateBlockResolution {
+                    claims: state_block_claims,
+                    targets: resolved_state_block_targets,
+                },
+                rematch_scope,
+            ) = validated_config.reconcile_identities_with_state(&state_file)?;
             let provider_inputs = {
                 let (_, canonical_resources) = validated_config.context_and_resources();
                 load_apply_provider_inputs(
@@ -2440,6 +2443,7 @@ async fn run_apply_locked_owned(
                     source_dir: project_display,
                     resources: &resolved_resources,
                     residual_deferred_for: &residual_deferred_for,
+                    rematch_scope: &rematch_scope,
                     state_file: state_file.as_ref(),
                 },
             )?;

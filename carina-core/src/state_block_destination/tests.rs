@@ -983,6 +983,12 @@ fn rematched_template(
 
 #[test]
 fn live_moves_require_one_missing_and_one_added_instance_per_module() {
+    let scope = module_rematch_scope(vec![module_resource(
+        CURRENT_MODULE,
+        "visible",
+        false,
+        false,
+    )]);
     let old2 = "m_3333333333333333";
     let current2 = "m_4444444444444444";
     for (label, other, nested, deferred_only, claimed, certain) in [
@@ -1100,7 +1106,7 @@ fn live_moves_require_one_missing_and_one_added_instance_per_module() {
                 .iter()
                 .map(DeferredDestinationTemplate::from)
                 .collect::<Vec<_>>();
-            let suggestions = suggest_live_moves(&pairs, &resources, &views, rows.clone());
+            let suggestions = suggest_live_moves(&pairs, &resources, &views, rows.clone(), &scope);
             assert_eq!(
                 suggestions
                     .pairs
@@ -1161,7 +1167,7 @@ fn live_moves_require_one_missing_and_one_added_instance_per_module() {
             rows.reverse();
             assert_eq!(
                 suggestions,
-                suggest_live_moves(&pairs, &resources, &views, rows),
+                suggest_live_moves(&pairs, &resources, &views, rows, &scope),
                 "{label}: deterministic rows"
             );
             let only_pairs = suggest_live_moves(
@@ -1169,6 +1175,7 @@ fn live_moves_require_one_missing_and_one_added_instance_per_module() {
                 &resources,
                 &views,
                 pairs.iter().map(|(from, _)| from.clone()),
+                &scope,
             );
             assert!(
                 only_pairs.companions.is_empty() && only_pairs.rematch_uncertain.is_empty(),
@@ -1180,6 +1187,12 @@ fn live_moves_require_one_missing_and_one_added_instance_per_module() {
 
 #[test]
 fn pair_destinations_use_concrete_declarations_beside_deferred_templates() {
+    let scope = module_rematch_scope(vec![module_resource(
+        CURRENT_MODULE,
+        "visible",
+        false,
+        false,
+    )]);
     let current2 = "m_3333333333333333";
     for reversed in [false, true] {
         let mut wrong_route = rematched_resource(current2, PREVIOUS_MODULE, "rs[0]", false);
@@ -1201,6 +1214,7 @@ fn pair_destinations_use_concrete_declarations_beside_deferred_templates() {
                 .map(DeferredDestinationTemplate::from)
                 .collect::<Vec<_>>(),
             [id("first"), id("rs[1]")],
+            &scope,
         );
         assert_eq!(
             suggestions.pairs[0].to(),
@@ -1208,6 +1222,61 @@ fn pair_destinations_use_concrete_declarations_beside_deferred_templates() {
         );
         assert!(suggestions.companions.is_empty());
         assert_eq!(suggestions.rematch_uncertain, [PREVIOUS_MODULE]);
+    }
+}
+
+fn module_rematch_scope(resources: Vec<Resource>) -> crate::module_resolver::ModuleRematchScope {
+    let mut file = ExpandedParsedFile {
+        resources,
+        ..Default::default()
+    };
+    crate::module_resolver::reconcile_anonymous_module_instances(
+        &mut file,
+        &|_, _| Vec::new(),
+        &crate::identifier::StateBlockClaims::empty(),
+    )
+}
+
+#[test]
+fn invisible_pair_sources_leave_module_rematching_enabled() {
+    let scope = module_rematch_scope(vec![Resource::with_provider(
+        "mock",
+        "example.thing",
+        ResourceIdentity::new(format!("{CURRENT_MODULE}.free")),
+        None,
+    )]);
+    for two_calls in [false, true] {
+        let mut resources = Vec::new();
+        let mut pairs = Vec::new();
+        let mut rows = Vec::new();
+        for (recorded, current) in [
+            (PREVIOUS_MODULE, CURRENT_MODULE),
+            ("m_3333333333333333", "m_4444444444444444"),
+        ]
+        .into_iter()
+        .take(if two_calls { 2 } else { 1 })
+        {
+            let id = |local| suggestion_id(&format!("{recorded}.{local}"), "second");
+            resources.extend(
+                ["second", "stay"].map(|local| rematched_resource(current, recorded, local, false)),
+            );
+            pairs.push((id("first"), id("second")));
+            rows.extend([id("first"), id("stay")]);
+        }
+        let suggestions = suggest_live_moves(&pairs, &resources, &[], rows, &scope);
+        assert_eq!(
+            suggestions
+                .pairs
+                .iter()
+                .map(|movement| movement.to().name_str())
+                .collect::<Vec<_>>(),
+            pairs
+                .iter()
+                .map(|(_, created)| created.identity_str())
+                .collect::<Vec<_>>()
+        );
+        assert!(suggestions.companions.is_empty());
+        assert!(suggestions.rematch_uncertain.is_empty());
     }
 }
 

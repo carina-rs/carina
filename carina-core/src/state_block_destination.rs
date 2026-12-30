@@ -5,6 +5,7 @@ use std::fmt;
 use std::path::Path;
 
 use crate::effect::{Effect, MoveEdge, ResolvedMoveMismatch, ResolvedMovePairs};
+use crate::module_resolver::ModuleRematchScope;
 use crate::module_resolver::expander::{parse_synthetic_instance_prefix, split_instance_prefix};
 use crate::parser::{
     DeclarationLocation, DeferredForExpression, DeferredForTarget, StateBlock, StateBlockAddress,
@@ -336,16 +337,18 @@ fn certain_rematches<'a>(
     certain
 }
 
-/// Resolve all pairs together: claiming one old instance disables its entire rematch.
+/// Resolve all pairs together: a claim-visible source disables its instance's rematch.
 pub fn suggest_live_moves<P: ValueKind, D>(
     pairs: &[(ResolvedResourceId, ResolvedResourceId)],
     resources: &[impl AsRef<Resource<ModuleSource, P, AbsoluteBindingAddress, D>>],
     deferred_for: &[DeferredDestinationTemplate<'_>],
     state_rows: impl IntoIterator<Item = ResolvedResourceId>,
+    rematch_scope: &ModuleRematchScope,
 ) -> SuggestedMoves {
     let sources = pairs.iter().map(|(from, _)| from).collect::<HashSet<_>>();
-    let source_instances = pairs
+    let ended_rematches = pairs
         .iter()
+        .filter(|(from, _)| rematch_scope.claim_from_ends_rematch(from))
         .filter_map(|(from, _)| {
             split_instance_prefix(from.identity_str()).map(|(prefix, _)| prefix)
         })
@@ -356,7 +359,7 @@ pub fn suggest_live_moves<P: ValueKind, D>(
             let address = state_block_address(created);
             let to = split_instance_prefix(created.identity_str())
                 .and_then(|(prefix, rest)| {
-                    if !source_instances.contains(prefix) {
+                    if !ended_rematches.contains(prefix) {
                         return None;
                     }
                     let resource = resources
@@ -398,7 +401,7 @@ pub fn suggest_live_moves<P: ValueKind, D>(
         let Some((recorded, rest)) = split_instance_prefix(row.identity_str()) else {
             continue;
         };
-        if !source_instances.contains(recorded) {
+        if !ended_rematches.contains(recorded) {
             continue;
         }
         let address = state_block_address(&row);
