@@ -36,6 +36,7 @@ const UPDATED_ATTRIBUTES: &str = "comment=(secret), computed=b, identifier=r2-id
 
 struct Case {
     name: &'static str,
+    providers: Option<&'static str>,
     setup: Option<String>,
     main: String,
     target: &'static str,
@@ -49,6 +50,7 @@ impl Default for Case {
     fn default() -> Self {
         Self {
             name: "",
+            providers: None,
             setup: None,
             main: String::new(),
             target: "r2",
@@ -86,7 +88,10 @@ fn run_cases(cases: &[Case]) {
                             fs::read_to_string(dir.path().join(name))
                                 .unwrap_or_else(|e| panic!("{label}: read {name}: {e}"))
                         };
-                        write("providers.crn", "provider mock {}\n");
+                        write(
+                            "providers.crn",
+                            case.providers.unwrap_or("provider mock {}\n"),
+                        );
                         write(
                             "backend.crn",
                             "backend local { path = 'carina.state.json' }\n",
@@ -281,6 +286,37 @@ fn wait_redacts_fresh_secret_leaves() {
 }
 
 #[test]
+fn wait_redacts_secrets_on_named_provider_instances() {
+    let providers = Some("provider mock {}\nlet second = provider mock {}\n");
+    let resource = RESOURCE.replace(
+        "comment = secret('EXAMPLE')",
+        "comment = secret('EXAMPLE')\ndirectives {\n  provider = second\n}",
+    );
+    let ignored = resource.replace("secret('EXAMPLE')", "'n'").replace(
+        "provider = second",
+        "provider = second\n  ignore_changes = [comment]",
+    );
+    let wait = WAIT.replace("r2.computed", "r2.parent");
+    run_cases(&[
+        Case {
+            name: "scalar secret on a named provider instance",
+            providers,
+            main: format!("{resource}{wait}"),
+            also_saved: true,
+            ..Case::default()
+        },
+        Case {
+            name: "ignored secret on a named provider instance",
+            providers,
+            setup: Some(resource),
+            main: format!("{ignored}{wait}"),
+            also_saved: true,
+            ..Case::default()
+        },
+    ]);
+}
+
+#[test]
 fn wait_redacts_secrets_retained_in_state() {
     let wait = WAIT.replace("r2.computed", "r2.parent");
     let seed = RESOURCE.replace("name =", "computed = 'a'\nname =");
@@ -312,12 +348,20 @@ fn wait_redacts_secrets_retained_in_state() {
             ..Case::default()
         },
         Case {
+            name: "ignored secret on an anonymous target renamed to r2",
+            setup: Some(RESOURCE.replace("let r2 = ", "")),
+            main: format!("{ignored}{wait}"),
+            also_saved: true,
+            ..Case::default()
+        },
+        Case {
             name: "ignored secret moved from r1 to r2",
             setup: Some(seed.replace("let r2", "let r1")),
             main: format!(
                 "moved {{\n  from = mock.test.resource 'r1'\n  to = mock.test.resource 'r2'\n}}\n{updated}{wait}",
             ),
             expected: &[("comment=(secret)", UPDATED_ATTRIBUTES)],
+            also_saved: true,
             ..Case::default()
         },
         Case {
@@ -369,6 +413,7 @@ fn wait_redacts_secrets_in_expanded_resource_paths() {
             ),
             target: "r",
             expected: &[("comment=(secret)", "comment=(secret), identifier=one-id, name=one")],
+            also_saved: true,
             ..Case::default()
         },
         Case {
@@ -376,6 +421,7 @@ fn wait_redacts_secrets_in_expanded_resource_paths() {
             main: "let mod = use { source = './mod' }\nlet m = mod {\n  n = 'one'\n}\n".into(),
             target: "m.r",
             expected: &[("comment=(secret)", "comment=(secret), identifier=m-one-id, name=m-one")],
+            also_saved: true,
             module: true,
             ..Case::default()
         },
@@ -384,6 +430,7 @@ fn wait_redacts_secrets_in_expanded_resource_paths() {
             main: module_for.into(),
             target: "ms.a.r",
             expected: &[("comment=(secret)", "comment=(secret), identifier=m-a-id, name=m-a")],
+            also_saved: true,
             module: true,
             ..Case::default()
         },
@@ -395,6 +442,7 @@ fn wait_redacts_secrets_in_expanded_resource_paths() {
             ),
             target: "ms.a.r",
             expected: &[("comment=(secret)", "comment=(secret), identifier=m-a-id, name=m-a")],
+            also_saved: true,
             module: true,
             ..Case::default()
         },
