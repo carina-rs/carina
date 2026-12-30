@@ -23,8 +23,9 @@ use crate::resource::{
     AbsoluteBindingAddress, AccessMissPolicy, AuthoredDataSource as DataSource,
     AuthoredDeferredValue as DeferredValue, AuthoredResource as Resource, AuthoredValue as Value,
     BindingAddress, ConcreteValue, LegacyLoopAddress, LoopSlot, ModuleInstanceScope, ModuleSource,
-    ParserPlaceholder, PathSegment, PlaceholderKind, ResourceId, ResourceIdentity,
-    ResourceIdentityState, StructuralOperandRef, ValuePathSegmentResult, apply_value_path_segment,
+    ParserPlaceholder, PathSegment, PlaceholderKind, ResolvedResourceId, ResourceId,
+    ResourceIdentity, ResourceIdentityState, StructuralOperandRef, ValuePathSegmentResult,
+    apply_value_path_segment,
 };
 
 use super::error::ModuleError;
@@ -4536,6 +4537,22 @@ pub(crate) fn split_instance_prefix(name: &str) -> Option<(&str, &str)> {
     name.split_once('.')
 }
 
+/// Resource types whose state-block claims were visible to the reconciler.
+/// Created only by the reconciler. Callers need this scope because loops over
+/// module arguments are still unexpanded, so claims on types found only in
+/// those loops do not end the rematch.
+#[derive(Debug)]
+pub struct ModuleRematchScope {
+    claim_visible_types: HashSet<(String, String)>,
+}
+
+impl ModuleRematchScope {
+    pub(crate) fn claim_from_ends_rematch(&self, row: &ResolvedResourceId) -> bool {
+        self.claim_visible_types
+            .contains(&(row.provider().to_owned(), row.resource_type().to_owned()))
+    }
+}
+
 /// Reconcile anonymous module-instance prefixes with existing state.
 ///
 /// When a user edits an argument of an anonymous module call, its SimHash
@@ -4562,7 +4579,8 @@ pub fn reconcile_anonymous_module_instances<E, P, T>(
     >,
     find_state_names_by_type: &dyn Fn(&str, &str) -> Vec<String>,
     claims: &crate::identifier::StateBlockClaims,
-) where
+) -> ModuleRematchScope
+where
     P: PlaceholderKind,
     T: PlaceholderKind,
     E: crate::parser::ExportParamLike<P, AbsoluteBindingAddress>,
@@ -4571,7 +4589,9 @@ pub fn reconcile_anonymous_module_instances<E, P, T>(
 
     // Collect current (provider, resource_type) pairs that appear in the
     // expanded DSL — we'll query state for matching entries.
-    let mut touched_types: HashSet<(String, String)> = HashSet::new();
+    let mut scope = ModuleRematchScope {
+        claim_visible_types: HashSet::new(),
+    };
     for r in &file.resources {
         let Some(identity) = r.id.identity_str() else {
             continue;
@@ -4579,11 +4599,13 @@ pub fn reconcile_anonymous_module_instances<E, P, T>(
         if split_instance_prefix(identity).is_none() {
             continue;
         }
-        touched_types.insert((r.id.provider.clone(), r.id.resource_type.clone()));
+        scope
+            .claim_visible_types
+            .insert((r.id.provider.clone(), r.id.resource_type.clone()));
     }
 
-    if touched_types.is_empty() {
-        return;
+    if scope.claim_visible_types.is_empty() {
+        return scope;
     }
 
     // Current DSL synthetic prefixes per module — only one entry per
@@ -4624,7 +4646,7 @@ pub fn reconcile_anonymous_module_instances<E, P, T>(
 
     #[allow(clippy::iter_over_hash_type)]
     // keyed rebuild: state prefixes are unioned into keyed sets
-    for (provider, resource_type) in &touched_types {
+    for (provider, resource_type) in &scope.claim_visible_types {
         let state_names = claims.screen_entries(
             provider,
             resource_type,
@@ -4705,7 +4727,7 @@ pub fn reconcile_anonymous_module_instances<E, P, T>(
     }
 
     if prefix_remap.is_empty() {
-        return;
+        return scope;
     }
 
     // State-row identities retain their existing provenance transition.
@@ -4777,6 +4799,7 @@ pub fn reconcile_anonymous_module_instances<E, P, T>(
         rewrite_binding_prefix(binding, &prefix_remap).unwrap_or_else(|| binding.clone())
     };
     file.map_absolute_bindings(&mut remap_binding);
+    scope
 }
 
 fn rewrite_binding_prefix(

@@ -4347,6 +4347,9 @@ thing { name = 'after-edit' }
         "binding should be remapped too",
     );
     let expanded = format!("{:?}", (&parsed.resources, &parsed.compositions));
+    let configured_prefix = format!("configured_unbound_outer_instance: Some({new_prefix:?})");
+    assert!(expanded.contains(&configured_prefix), "{expanded}");
+    let expanded = expanded.replace(&configured_prefix, "");
     assert!(
         !expanded.contains(&new_prefix),
         "the superseded synthetic prefix must not leak from expanded output: {expanded}",

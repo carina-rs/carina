@@ -5822,10 +5822,13 @@ pub(crate) async fn run_plan_using(
         print_state_bucket_bootstrap_plan(&storage, color_mode, progress_sink);
     }
 
-    let crate::wiring::StateBlockResolution {
-        claims: state_block_claims,
-        targets: resolved_state_block_targets,
-    } = validated_config.reconcile_identities_with_state(&state_file)?;
+    let (
+        crate::wiring::StateBlockResolution {
+            claims: state_block_claims,
+            targets: resolved_state_block_targets,
+        },
+        rematch_scope,
+    ) = validated_config.reconcile_identities_with_state(&state_file)?;
     let catalog = validated_config
         .context()
         .provider_context()
@@ -5964,10 +5967,17 @@ pub(crate) async fn run_plan_using(
     // displayable work such as reads, waits, exports, or deferred loops.
     let has_changes = ctx.plan.mutation_count() > 0;
     let moved_hints = crate::moved_hint::detect_moved_block_hints(
-        ctx.plan.as_plan(),
         &ctx.managed_current,
         ctx_wiring.schemas(),
         &ctx.provider,
+        crate::moved_hint::HintAddressSource::<_>::LiveConfiguration {
+            plan: ctx.plan.as_plan(),
+            source_dir: path,
+            resources: &ctx.sorted_resources,
+            residual_deferred_for: &ctx.residual_deferred_for,
+            rematch_scope: &rematch_scope,
+            state_file: state_file.as_ref(),
+        },
     )?;
 
     let json_plan_file = if let PlanOutput::Saveable {
@@ -6181,7 +6191,7 @@ pub(crate) async fn prepare_plan_identity_and_provider_inputs(
     base_dir: &ResolvedPath,
     provider_context: &ProviderContext,
 ) -> Result<PreparedPlanIdentityData, AppError> {
-    let state_blocks = validated_config.reconcile_identities_with_state(state_file)?;
+    let (state_blocks, _) = validated_config.reconcile_identities_with_state(state_file)?;
 
     let provider_inputs = load_and_resolve_provider_configs(
         validated_config.context().runtime(),

@@ -8828,7 +8828,7 @@ impl From<PersistedDirectives> for Directives<AbsoluteBindingAddress, SnapshotLe
 pub struct ModuleInstanceScope {
     key: String,
     display: ModuleInstanceScopeDisplay,
-    outermost_call_is_unbound: bool,
+    configured_unbound_outer_instance: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -8850,7 +8850,9 @@ impl ModuleInstanceScope {
         Self {
             key: instance_prefix.to_string(),
             display,
-            outermost_call_is_unbound: binding.is_none(),
+            configured_unbound_outer_instance: binding
+                .is_none()
+                .then(|| instance_prefix.to_owned()),
         }
     }
 
@@ -8865,7 +8867,7 @@ impl ModuleInstanceScope {
         Self {
             key: format!("{}.{}", self.key, child.key),
             display,
-            outermost_call_is_unbound: self.outermost_call_is_unbound,
+            configured_unbound_outer_instance: self.configured_unbound_outer_instance.clone(),
         }
     }
 
@@ -8889,7 +8891,7 @@ impl ModuleInstanceScope {
         Self {
             key,
             display: self.display.clone(),
-            outermost_call_is_unbound: self.outermost_call_is_unbound,
+            configured_unbound_outer_instance: self.configured_unbound_outer_instance.clone(),
         }
     }
 
@@ -8954,8 +8956,13 @@ impl ModuleCallSource {
     pub(crate) fn unbound_outer_instance(&self) -> Option<(&str, &str)> {
         let root = self.module_call_path().root();
         self.scope
-            .outermost_call_is_unbound
+            .configured_unbound_outer_instance
+            .is_some()
             .then_some((root.module_name.as_str(), root.instance.as_str()))
+    }
+
+    pub(crate) fn configured_unbound_outer_instance(&self) -> Option<&str> {
+        self.scope.configured_unbound_outer_instance.as_deref()
     }
 
     /// Return the complete call path for this live module source.
@@ -9958,7 +9965,11 @@ impl<P: ValueKind, B: BindingAddress> Resource<ModuleSource, P, B> {
     }
 }
 
-impl<S, P: ValueKind, B: BindingAddress, D> Resource<S, P, B, D> {}
+impl<S, P: ValueKind, B: BindingAddress, D> AsRef<Self> for Resource<S, P, B, D> {
+    fn as_ref(&self) -> &Self {
+        self
+    }
+}
 
 impl<S: Clone, P: ValueKind, B: BindingAddress, D: Clone> Resource<S, P, B, D> {
     pub(crate) fn instantiate(&self) -> Self {
