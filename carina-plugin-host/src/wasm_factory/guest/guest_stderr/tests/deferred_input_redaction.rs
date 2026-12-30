@@ -139,6 +139,9 @@ async fn guest_stderr_round5_deferred_ref_grows_during_and_after_create() {
         .check_inputs(&schemas, &Default::default())
         .unwrap();
     let input = LiveExecutionInput {
+        observation_state: std::sync::Arc::new(
+            carina_core::value::ObservationState::empty_for_test(),
+        ),
         plan: &plan,
         provider_check_inputs: ProviderCheckInputs::Authored,
         compositions: &[],

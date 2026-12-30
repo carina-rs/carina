@@ -949,6 +949,8 @@ pub(super) async fn execute_effects_sequential<
             let normalizer = input.normalizer;
             let provider_configs = input.provider_configs;
             let schemas = input.schemas;
+            let observation_plan = input.plan;
+            let observation_state = &input.observation_state;
             let preparation_write = preparation_nodes.write(idx);
             let basic = ready.and_then(|ready| ready.into_basic());
             let authorized_delete = match &basic {
@@ -1233,6 +1235,8 @@ pub(super) async fn execute_effects_sequential<
                                 &cleanup_loop,
                                 provider,
                                 wait,
+                                observation_plan,
+                                observation_state,
                                 &identifier_resolver,
                                 wait_cancel_rx.expect("wait dispatch must have a cancel receiver"),
                                 observer,
@@ -2173,6 +2177,9 @@ mod tests {
                 let checked_plan = crate::executor::tests::checked_fixture_plan(&plan);
                 let provider_configs = crate::test_utils::resolved_provider_configs(&[]);
                 let mut input: RuntimeExecutionInput = ExecutionInput {
+                    observation_state: std::sync::Arc::new(
+                        crate::value::ObservationState::empty_for_test(),
+                    ),
                     provider_context: crate::parser::ProviderContext::clone(
                         &crate::parser::LoadedProviderContext::empty_for_test(),
                     ),
@@ -2345,6 +2352,9 @@ mod tests {
                 let checked_plan = crate::executor::tests::checked_fixture_plan(&plan);
                 let provider_configs = crate::test_utils::resolved_provider_configs(&[]);
                 let mut input: RuntimeExecutionInput = ExecutionInput {
+                    observation_state: std::sync::Arc::new(
+                        crate::value::ObservationState::empty_for_test(),
+                    ),
                     provider_context: crate::parser::ProviderContext::clone(
                         &crate::parser::LoadedProviderContext::empty_for_test(),
                     ),

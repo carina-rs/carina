@@ -529,6 +529,7 @@ pub enum Applied {
 /// ```
 pub struct LiveExecutionInput<'a> {
     pub plan: &'a crate::input_rules::InputCheckedPlan,
+    pub observation_state: Arc<crate::value::ObservationState>,
     /// Explicitly identifies whether provider-bound effects contain authored
     /// values or plan-normalized values paired with their authored origins.
     /// The executor never infers this from a missing map entry.
@@ -587,6 +588,7 @@ pub struct LiveExecutionInput<'a> {
 /// ```
 pub struct SavedExecutionInput<'a> {
     pub plan: &'a crate::input_rules::InputCheckedPlan<SavedModuleSource>,
+    pub observation_state: Arc<crate::value::ObservationState>,
     pub provider_check_inputs: ProviderCheckInputs<'a, SavedModuleSource>,
     pub compositions: &'a [crate::resource::SavedComposition<crate::resource::NoPlaceholder>],
     pub bindings: ResolvedBindings,
@@ -622,6 +624,7 @@ impl RuntimeCompositions<'_> {
 pub(super) struct RuntimeExecutionInput<'a, S = ModuleSource> {
     input_checks: Vec<crate::input_rules::PendingInputObligation>,
     pub(super) plan: &'a crate::plan::AdmittedPlan<S>,
+    pub(super) observation_state: Arc<crate::value::ObservationState>,
     pub(super) provider_check_inputs: ProviderCheckInputs<'a, S>,
     pub(super) compositions: RuntimeCompositions<'a>,
     pub(super) bindings: ResolvedBindings,
@@ -647,6 +650,7 @@ impl<'a> LiveExecutionInput<'a> {
     {
         let LiveExecutionInput {
             plan,
+            observation_state,
             provider_check_inputs,
             compositions,
             bindings,
@@ -664,6 +668,7 @@ impl<'a> LiveExecutionInput<'a> {
         RuntimeExecutionInput {
             input_checks: plan.execution_input_checks(),
             plan,
+            observation_state,
             provider_check_inputs,
             compositions: RuntimeCompositions::Live(compositions),
             bindings,
@@ -691,6 +696,7 @@ impl<'a> SavedExecutionInput<'a> {
     {
         let SavedExecutionInput {
             plan,
+            observation_state,
             provider_check_inputs,
             compositions,
             bindings,
@@ -708,6 +714,7 @@ impl<'a> SavedExecutionInput<'a> {
         RuntimeExecutionInput {
             input_checks: plan.execution_input_checks(),
             plan,
+            observation_state,
             provider_check_inputs,
             compositions: RuntimeCompositions::Saved(compositions),
             bindings,

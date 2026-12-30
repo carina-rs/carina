@@ -3894,6 +3894,11 @@ pub struct ObservationStateAuthority {
     state: std::sync::Arc<carina_core::value::ObservationState>,
 }
 impl ObservationStateAuthority {
+    /// Share the immutable authority captured by the backend load.
+    pub fn observation_state(&self) -> std::sync::Arc<carina_core::value::ObservationState> {
+        std::sync::Arc::clone(&self.state)
+    }
+
     pub async fn load(
         backend: &dyn crate::backend::StateBackend,
     ) -> crate::backend::BackendResult<(Option<StateFile>, Self)> {

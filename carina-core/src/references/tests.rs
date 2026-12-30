@@ -2321,6 +2321,9 @@ async fn apply_concrete_plan_reference_reresolves_without_widening_equivalent_pa
         let outcome = crate::executor::execute_live_plan(
             &fixture.router,
             LiveExecutionInput {
+                observation_state: std::sync::Arc::new(
+                    crate::value::ObservationState::empty_for_test(),
+                ),
                 provider_context: crate::parser::ProviderContext::clone(
                     &crate::parser::LoadedProviderContext::empty_for_test(),
                 ),

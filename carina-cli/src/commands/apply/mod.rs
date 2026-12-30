@@ -488,6 +488,7 @@ fn saved_plan_replan_command(plan_path: &Path, source_path: &Path) -> String {
 }
 
 struct ApplyExecutionContext<'a, S = ModuleSource> {
+    observation_state: Arc<carina_core::value::ObservationState>,
     provider: &'a ProviderRouter,
     normalizer: &'a dyn HostNormalizer,
     provider_configs: &'a ResolvedProviderConfigs,
@@ -525,6 +526,7 @@ async fn execute_effects_with_observer(
     state: ApplyExecutionState<'_>,
 ) -> ExecutionOutcome {
     let ApplyExecutionContext {
+        observation_state,
         provider,
         normalizer,
         provider_configs,
@@ -550,6 +552,7 @@ async fn execute_effects_with_observer(
         .map(|source| source.into_value_snapshot())
         .collect::<Vec<_>>();
     let input = LiveExecutionInput {
+        observation_state,
         provider_context: carina_core::parser::ProviderContext::clone(provider_context),
         plan,
         provider_check_inputs: ProviderCheckInputs::PlanNormalized {
@@ -590,6 +593,7 @@ async fn execute_rehydrated_saved_plan(
     state: ApplyExecutionState<'_, SavedModuleSource, ()>,
 ) -> ExecutionOutcome<SavedModuleSource> {
     let ApplyExecutionContext {
+        observation_state,
         provider,
         normalizer,
         provider_configs,
@@ -610,6 +614,7 @@ async fn execute_rehydrated_saved_plan(
         checkpoint_sink,
     } = state;
     let input = SavedExecutionInput {
+        observation_state,
         provider_context: carina_core::parser::ProviderContext::clone(provider_context),
         plan: plan_file.plan(),
         provider_check_inputs: ProviderCheckInputs::PlanNormalized {
@@ -2491,6 +2496,7 @@ async fn run_apply_locked_owned(
                     &cancel,
                 )
                 .await?;
+            let observation_state = state_file.authority().observation_state();
             let scoped = with_apply_state_saver(
                 state_file.into_file(),
                 mid_run_writer,
@@ -2501,6 +2507,7 @@ async fn run_apply_locked_owned(
                         plan.checked(),
                         &pre_resolve_compositions,
                         ApplyExecutionContext {
+                            observation_state,
                             provider: provider.as_ref(),
                             normalizer: provider.as_ref(),
                             provider_configs,
@@ -4045,6 +4052,7 @@ async fn run_apply_from_plan_locked_owned(
                 &checked_plan_file,
                 plan_compositions,
                 ApplyExecutionContext {
+                    observation_state: observation_authority.observation_state(),
                     provider: provider.as_ref(),
                     normalizer: provider.as_ref(),
                     provider_configs: resolved_provider_configs,

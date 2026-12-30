@@ -2600,6 +2600,7 @@ async fn unsettled_loaded_type_check_blocks_create_dispatch() {
                 ),
             );
             let input = ExecutionInput {
+                observation_state: Arc::new(crate::value::ObservationState::empty_for_test()),
                 provider_context: catalog.as_provider_context().clone(),
                 plan: &checked_fixture_plan(&plan),
                 provider_check_inputs: ProviderCheckInputs::Authored,
@@ -2651,6 +2652,7 @@ async fn execute_plan_returns_completed_when_not_cancelled() {
     provider.push_create(Ok(ok_state(&rid)));
 
     let input = ExecutionInput {
+        observation_state: Arc::new(crate::value::ObservationState::empty_for_test()),
         provider_context: crate::parser::ProviderContext::clone(
             &crate::parser::LoadedProviderContext::empty_for_test(),
         ),
@@ -2713,6 +2715,7 @@ async fn checkpoint_sink_receives_each_completed_effect_before_execution_ends() 
             .expect("checkpoint receiver must remain alive");
     });
     let input = ExecutionInput {
+        observation_state: Arc::new(crate::value::ObservationState::empty_for_test()),
         provider_context: crate::parser::ProviderContext::clone(
             &crate::parser::LoadedProviderContext::empty_for_test(),
         ),
@@ -2776,6 +2779,7 @@ async fn precompleted_state_only_result_is_checkpointed_before_provider_completi
     let (checkpoint_tx, mut checkpoint_rx) = tokio::sync::mpsc::unbounded_channel();
     let last_success = AtomicUsize::new(0);
     let input = ExecutionInput {
+        observation_state: Arc::new(crate::value::ObservationState::empty_for_test()),
         provider_context: crate::parser::ProviderContext::clone(
             &crate::parser::LoadedProviderContext::empty_for_test(),
         ),
@@ -2868,6 +2872,7 @@ async fn execute_lifecycle_fixture_with_observer(
     observer: &MockObserver,
 ) -> ExecutionResult {
     let input = ExecutionInput {
+        observation_state: Arc::new(crate::value::ObservationState::empty_for_test()),
         provider_context: crate::parser::ProviderContext::clone(
             &crate::parser::LoadedProviderContext::empty_for_test(),
         ),
@@ -3188,6 +3193,7 @@ async fn resume_create_publishes_no_create_record_and_never_waits_for_a_record_w
     let checkpoints: Arc<Mutex<Vec<Arc<ExecutionCheckpoint>>>> = Arc::new(Mutex::new(Vec::new()));
     let captured = Arc::clone(&checkpoints);
     let input = ExecutionInput {
+        observation_state: Arc::new(crate::value::ObservationState::empty_for_test()),
         provider_context: crate::parser::ProviderContext::clone(
             &crate::parser::LoadedProviderContext::empty_for_test(),
         ),
@@ -3339,6 +3345,7 @@ async fn identifierless_conflicting_resume_deletes_old_generation_before_resend(
         .check_inputs(&schemas, &HashMap::new())
         .unwrap();
     let input = ExecutionInput {
+        observation_state: Arc::new(crate::value::ObservationState::empty_for_test()),
         provider_context: crate::parser::ProviderContext::clone(
             &crate::parser::LoadedProviderContext::empty_for_test(),
         ),
@@ -4379,6 +4386,7 @@ async fn invalid_resolved_create_value_never_reaches_provider() {
     provider.push_create(Ok(ok_state(&id)));
     let schemas = provider_boundary_constraint_schemas();
     let input = ExecutionInput {
+        observation_state: Arc::new(crate::value::ObservationState::empty_for_test()),
         provider_context: crate::parser::ProviderContext::clone(
             &crate::parser::LoadedProviderContext::empty_for_test(),
         ),
@@ -4447,6 +4455,7 @@ async fn invalid_secret_create_value_is_masked_and_never_reaches_provider() {
     let schemas = provider_boundary_constraint_schemas();
     let observer = MockObserver::new();
     let input = ExecutionInput {
+        observation_state: Arc::new(crate::value::ObservationState::empty_for_test()),
         provider_context: crate::parser::ProviderContext::clone(
             &crate::parser::LoadedProviderContext::empty_for_test(),
         ),
@@ -4520,6 +4529,7 @@ async fn invalid_resolved_value_is_rejected_before_provider_normalization() {
     plan.add(create_effect(resource));
     let schemas = provider_boundary_constraint_schemas();
     let input = ExecutionInput {
+        observation_state: Arc::new(crate::value::ObservationState::empty_for_test()),
         provider_context: crate::parser::ProviderContext::clone(
             &crate::parser::LoadedProviderContext::empty_for_test(),
         ),
@@ -4618,6 +4628,7 @@ async fn runtime_integer_arithmetic_failures_abort_before_dependent_provider_cal
         );
         let observer = MockObserver::new();
         let input = ExecutionInput {
+            observation_state: Arc::new(crate::value::ObservationState::empty_for_test()),
             provider_context: crate::parser::ProviderContext::clone(
                 &crate::parser::LoadedProviderContext::empty_for_test(),
             ),
@@ -4685,6 +4696,7 @@ async fn invalid_resolved_update_value_never_reaches_provider() {
     provider.push_update(Ok(ok_state(&id)));
     let schemas = provider_boundary_constraint_schemas();
     let input = ExecutionInput {
+        observation_state: Arc::new(crate::value::ObservationState::empty_for_test()),
         provider_context: crate::parser::ProviderContext::clone(
             &crate::parser::LoadedProviderContext::empty_for_test(),
         ),
@@ -4749,6 +4761,7 @@ async fn execute_plan_missing_update_schema_fails_before_provider_update() {
             provider.push_update(Ok(ok_state(&id)));
             let schemas = SchemaRegistry::new();
             let input = ExecutionInput {
+                observation_state: Arc::new(crate::value::ObservationState::empty_for_test()),
                 provider_context: crate::parser::ProviderContext::clone(
                     &crate::parser::LoadedProviderContext::empty_for_test(),
                 ),
@@ -4881,6 +4894,7 @@ async fn valid_checked_values_preserve_create_payload_and_update_patch() {
     provider.push_create(Ok(ok_state(&create_id)));
     provider.push_update(Ok(ok_state(&update_id)));
     let input = ExecutionInput {
+        observation_state: Arc::new(crate::value::ObservationState::empty_for_test()),
         provider_context: crate::parser::ProviderContext::clone(
             &crate::parser::LoadedProviderContext::empty_for_test(),
         ),
@@ -5123,6 +5137,7 @@ async fn absent_entirely_write_only_struct_stays_reassert_during_apply_augmentat
         .expect("schema fixture must be valid"),
     );
     let input = ExecutionInput {
+        observation_state: Arc::new(crate::value::ObservationState::empty_for_test()),
         provider_context: crate::parser::ProviderContext::clone(
             &crate::parser::LoadedProviderContext::empty_for_test(),
         ),
@@ -5214,6 +5229,7 @@ async fn invalid_value_published_by_upstream_create_blocks_dependent_create() {
     });
     let schemas = provider_boundary_constraint_schemas();
     let input = ExecutionInput {
+        observation_state: Arc::new(crate::value::ObservationState::empty_for_test()),
         provider_context: crate::parser::ProviderContext::clone(
             &crate::parser::LoadedProviderContext::empty_for_test(),
         ),
@@ -5325,6 +5341,7 @@ async fn invalid_value_published_by_upstream_create_blocks_dependent_update() {
     });
     let schemas = provider_boundary_constraint_schemas();
     let input = ExecutionInput {
+        observation_state: Arc::new(crate::value::ObservationState::empty_for_test()),
         provider_context: crate::parser::ProviderContext::clone(
             &crate::parser::LoadedProviderContext::empty_for_test(),
         ),
@@ -5400,6 +5417,7 @@ async fn invalid_apply_time_value_blocks_deferred_dispatch_child() {
     )));
     let schemas = deferred_child_constraint_schemas();
     let input = ExecutionInput {
+        observation_state: Arc::new(crate::value::ObservationState::empty_for_test()),
         provider_context: crate::parser::ProviderContext::clone(
             &crate::parser::LoadedProviderContext::empty_for_test(),
         ),
@@ -5485,6 +5503,7 @@ async fn invalid_deferred_data_source_input_never_reaches_provider() {
     });
     let schemas = deferred_data_source_constraint_schemas();
     let input = ExecutionInput {
+        observation_state: Arc::new(crate::value::ObservationState::empty_for_test()),
         provider_context: crate::parser::ProviderContext::clone(
             &crate::parser::LoadedProviderContext::empty_for_test(),
         ),
@@ -5574,6 +5593,7 @@ async fn plan_normalized_apply_resolved_data_source_schema_violation_blocks_read
     let schemas = deferred_data_source_constraint_schemas();
     let data_source_origin = data_source.clone().into_value_snapshot();
     let input = ExecutionInput {
+        observation_state: Arc::new(crate::value::ObservationState::empty_for_test()),
         provider_context: crate::parser::ProviderContext::clone(
             &crate::parser::LoadedProviderContext::empty_for_test(),
         ),
@@ -5780,6 +5800,7 @@ async fn plan_normalized_apply_resolved_data_source_module_violation_blocks_read
     let schemas = SchemaRegistry::new();
     let data_source_origin = data_source.clone().into_value_snapshot();
     let input = ExecutionInput {
+        observation_state: Arc::new(crate::value::ObservationState::empty_for_test()),
         provider_context: crate::parser::ProviderContext::clone(
             &crate::parser::LoadedProviderContext::empty_for_test(),
         ),
@@ -5893,6 +5914,7 @@ async fn pending_module_validation_and_require_block_first_consuming_effect() {
     let plan = create_plan_from_fixture_resources(vec![producer, consumer]);
     let observer = MockObserver::new();
     let input = ExecutionInput {
+        observation_state: Arc::new(crate::value::ObservationState::empty_for_test()),
         provider_context: crate::parser::ProviderContext::clone(
             &crate::parser::LoadedProviderContext::empty_for_test(),
         ),
@@ -5966,6 +5988,7 @@ async fn nested_forwarded_module_constraint_blocks_provider_dispatch() {
     plan.add(create_effect(resource));
     let observer = MockObserver::new();
     let input = ExecutionInput {
+        observation_state: Arc::new(crate::value::ObservationState::empty_for_test()),
         provider_context: crate::parser::ProviderContext::clone(
             &crate::parser::LoadedProviderContext::empty_for_test(),
         ),
@@ -6035,6 +6058,7 @@ async fn outer_module_constraint_blocks_nested_inner_consumer_provider_dispatch(
     let mut plan = Plan::new();
     plan.add(create_effect(inner_resource));
     let input = ExecutionInput {
+        observation_state: Arc::new(crate::value::ObservationState::empty_for_test()),
         provider_context: crate::parser::ProviderContext::clone(
             &crate::parser::LoadedProviderContext::empty_for_test(),
         ),
@@ -6113,6 +6137,7 @@ async fn module_export_constraint_blocks_top_level_consumer_provider_dispatch() 
     let mut plan = Plan::new();
     plan.add(create_effect(top_level));
     let input = ExecutionInput {
+        observation_state: Arc::new(crate::value::ObservationState::empty_for_test()),
         provider_context: crate::parser::ProviderContext::clone(
             &crate::parser::LoadedProviderContext::empty_for_test(),
         ),
@@ -6170,6 +6195,7 @@ async fn repeated_module_violation_blocks_every_dispatch_but_reports_once() {
     plan.add(create_effect(second));
     let observer = MockObserver::new();
     let input = ExecutionInput {
+        observation_state: Arc::new(crate::value::ObservationState::empty_for_test()),
         provider_context: crate::parser::ProviderContext::clone(
             &crate::parser::LoadedProviderContext::empty_for_test(),
         ),
@@ -6248,6 +6274,7 @@ async fn module_constraint_rechecks_after_binding_changes_in_same_apply() {
 
     let plan = create_plan_from_fixture_resources(vec![first, updater, second]);
     let input = ExecutionInput {
+        observation_state: Arc::new(crate::value::ObservationState::empty_for_test()),
         provider_context: crate::parser::ProviderContext::clone(
             &crate::parser::LoadedProviderContext::empty_for_test(),
         ),
@@ -6306,6 +6333,7 @@ async fn unresolved_instance_constraint_waits_for_terminal_sweep() {
     provider.push_create(Ok(ok_state(&resource_id)));
     let observer = MockObserver::new();
     let input = ExecutionInput {
+        observation_state: Arc::new(crate::value::ObservationState::empty_for_test()),
         provider_context: crate::parser::ProviderContext::clone(
             &crate::parser::LoadedProviderContext::empty_for_test(),
         ),
@@ -6372,6 +6400,7 @@ async fn unapplied_module_argument_reference_stays_pending_at_early_gate() {
     plan.add(create_effect(producer));
     let observer = MockObserver::new();
     let input = ExecutionInput {
+        observation_state: Arc::new(crate::value::ObservationState::empty_for_test()),
         provider_context: crate::parser::ProviderContext::clone(
             &crate::parser::LoadedProviderContext::empty_for_test(),
         ),
@@ -6434,6 +6463,7 @@ async fn terminal_module_constraint_sweep_rejects_unconsumed_violation() {
     let plan = Plan::new();
     let observer = MockObserver::new();
     let input = ExecutionInput {
+        observation_state: Arc::new(crate::value::ObservationState::empty_for_test()),
         provider_context: crate::parser::ProviderContext::clone(
             &crate::parser::LoadedProviderContext::empty_for_test(),
         ),
@@ -6482,6 +6512,7 @@ async fn terminal_module_constraint_sweep_rejects_still_pending_input() {
     let plan = Plan::new();
     let observer = MockObserver::new();
     let input = ExecutionInput {
+        observation_state: Arc::new(crate::value::ObservationState::empty_for_test()),
         provider_context: crate::parser::ProviderContext::clone(
             &crate::parser::LoadedProviderContext::empty_for_test(),
         ),
@@ -6534,6 +6565,7 @@ async fn terminal_pending_constraint_is_silent_after_failed_and_skipped_effects(
     let plan = create_plan_from_fixture_resources(vec![failed, skipped]);
     let observer = MockObserver::new();
     let input = ExecutionInput {
+        observation_state: Arc::new(crate::value::ObservationState::empty_for_test()),
         provider_context: crate::parser::ProviderContext::clone(
             &crate::parser::LoadedProviderContext::empty_for_test(),
         ),
@@ -6589,6 +6621,7 @@ async fn terminal_pending_constraint_is_silent_after_failure_without_skips() {
     plan.add(create_effect(failed));
     let observer = MockObserver::new();
     let input = ExecutionInput {
+        observation_state: Arc::new(crate::value::ObservationState::empty_for_test()),
         provider_context: crate::parser::ProviderContext::clone(
             &crate::parser::LoadedProviderContext::empty_for_test(),
         ),
@@ -6674,6 +6707,7 @@ async fn terminal_pending_constraint_is_silent_after_skip_without_failure() {
     });
     let observer = MockObserver::new();
     let input = ExecutionInput {
+        observation_state: Arc::new(crate::value::ObservationState::empty_for_test()),
         provider_context: crate::parser::ProviderContext::clone(
             &crate::parser::LoadedProviderContext::empty_for_test(),
         ),
@@ -6825,6 +6859,7 @@ async fn execute_plan_with_pre_cancelled_token_returns_cancelled_at_t4_or_later(
     plan.add(create_effect(resource));
 
     let input = ExecutionInput {
+        observation_state: Arc::new(crate::value::ObservationState::empty_for_test()),
         provider_context: crate::parser::ProviderContext::clone(
             &crate::parser::LoadedProviderContext::empty_for_test(),
         ),
@@ -6867,6 +6902,7 @@ async fn cancelled_skip_batch_publishes_one_cumulative_checkpoint() {
     let published_skip_counts = Arc::new(Mutex::new(Vec::new()));
     let recorded = Arc::clone(&published_skip_counts);
     let input = ExecutionInput {
+        observation_state: Arc::new(crate::value::ObservationState::empty_for_test()),
         provider_context: crate::parser::ProviderContext::clone(
             &crate::parser::LoadedProviderContext::empty_for_test(),
         ),
@@ -6911,6 +6947,7 @@ async fn execute_plan_with_empty_plan_and_pre_cancelled_token_returns_completed(
     let provider = MockProvider::new();
     let plan = Plan::new();
     let input = ExecutionInput {
+        observation_state: Arc::new(crate::value::ObservationState::empty_for_test()),
         provider_context: crate::parser::ProviderContext::clone(
             &crate::parser::LoadedProviderContext::empty_for_test(),
         ),
@@ -6951,6 +6988,7 @@ async fn execute_plan_cancelled_after_three_completed_keeps_in_flight_and_drops_
     let cancel = observer.token();
     let plan = create_independent_create_plan(["r1", "r2", "r3", "r4", "r5"]);
     let input = ExecutionInput {
+        observation_state: Arc::new(crate::value::ObservationState::empty_for_test()),
         provider_context: crate::parser::ProviderContext::clone(
             &crate::parser::LoadedProviderContext::empty_for_test(),
         ),
@@ -7016,6 +7054,7 @@ async fn execute_plan_cancels_in_flight_wait_effect_promptly() {
     plan.add(create_effect(dist));
 
     let input = ExecutionInput {
+        observation_state: Arc::new(crate::value::ObservationState::empty_for_test()),
         provider_context: crate::parser::ProviderContext::clone(
             &crate::parser::LoadedProviderContext::empty_for_test(),
         ),
@@ -7089,6 +7128,7 @@ async fn execute_plan_cancelled_wait_emits_cancelled_skip_not_unsatisfiable() {
     plan.add(create_effect(dist));
 
     let input = ExecutionInput {
+        observation_state: Arc::new(crate::value::ObservationState::empty_for_test()),
         provider_context: crate::parser::ProviderContext::clone(
             &crate::parser::LoadedProviderContext::empty_for_test(),
         ),
@@ -7153,6 +7193,7 @@ async fn execute_plan_cancelled_while_effect_in_flight_records_that_effect() {
     let cancel = observer.token();
     let plan = create_independent_create_plan(["r1", "r2", "r3"]);
     let input = ExecutionInput {
+        observation_state: Arc::new(crate::value::ObservationState::empty_for_test()),
         provider_context: crate::parser::ProviderContext::clone(
             &crate::parser::LoadedProviderContext::empty_for_test(),
         ),
@@ -7194,6 +7235,7 @@ async fn execute_plan_cleanup_priority_abandons_in_flight_and_keeps_completed_ef
     let shutdown = observer.token();
     let plan = create_independent_create_plan(["r1", "r2", "r3"]);
     let input = ExecutionInput {
+        observation_state: Arc::new(crate::value::ObservationState::empty_for_test()),
         provider_context: crate::parser::ProviderContext::clone(
             &crate::parser::LoadedProviderContext::empty_for_test(),
         ),
@@ -7264,6 +7306,7 @@ async fn cleanup_abandonment_checkpoints_unknown_outcome_after_guest_egress() {
     let shutdown = observer.token();
     let plan = create_independent_create_plan(["unknown"]);
     let input = ExecutionInput {
+        observation_state: Arc::new(crate::value::ObservationState::empty_for_test()),
         provider_context: crate::parser::ProviderContext::clone(
             &crate::parser::LoadedProviderContext::empty_for_test(),
         ),
@@ -7304,6 +7347,7 @@ async fn execute_plan_harvests_ready_effect_before_cleanup_priority() {
     plan.add(create_effect(resource));
     let observer = MockObserver::new();
     let input = ExecutionInput {
+        observation_state: Arc::new(crate::value::ObservationState::empty_for_test()),
         provider_context: crate::parser::ProviderContext::clone(
             &crate::parser::LoadedProviderContext::empty_for_test(),
         ),
@@ -7368,6 +7412,7 @@ async fn execute_plan_cleanup_priority_abandons_a_pending_failure_refresh() {
     let (trigger, shutdown) = shutdown_channel();
     let observer = PrioritizeCleanupOnRefresh { trigger };
     let input = ExecutionInput {
+        observation_state: Arc::new(crate::value::ObservationState::empty_for_test()),
         provider_context: crate::parser::ProviderContext::clone(
             &crate::parser::LoadedProviderContext::empty_for_test(),
         ),
@@ -7408,6 +7453,7 @@ async fn test_simple_create() {
     provider.push_create(Ok(ok_state(&rid)));
 
     let input = ExecutionInput {
+        observation_state: Arc::new(crate::value::ObservationState::empty_for_test()),
         provider_context: crate::parser::ProviderContext::clone(
             &crate::parser::LoadedProviderContext::empty_for_test(),
         ),
@@ -7464,6 +7510,7 @@ async fn partial_create_records_state_and_diagnostic() {
     )));
 
     let input = ExecutionInput {
+        observation_state: Arc::new(crate::value::ObservationState::empty_for_test()),
         provider_context: crate::parser::ProviderContext::clone(
             &crate::parser::LoadedProviderContext::empty_for_test(),
         ),
@@ -7521,6 +7568,7 @@ async fn test_apply_renormalizes_after_resolution() {
     provider.push_create(Ok(ok_state(&rid)));
 
     let input = ExecutionInput {
+        observation_state: Arc::new(crate::value::ObservationState::empty_for_test()),
         provider_context: crate::parser::ProviderContext::clone(
             &crate::parser::LoadedProviderContext::empty_for_test(),
         ),
@@ -7622,6 +7670,7 @@ async fn apply_gate_revalidates_plan_normalized_literal() {
         BindingValueSource::Managed,
     );
     let input = ExecutionInput {
+        observation_state: Arc::new(crate::value::ObservationState::empty_for_test()),
         provider_context: crate::parser::ProviderContext::clone(
             &crate::parser::LoadedProviderContext::empty_for_test(),
         ),
@@ -7698,6 +7747,7 @@ async fn plan_normalized_resource_without_authored_origin_is_an_invariant_error(
     );
     let resource_origins = HashMap::new();
     let input = ExecutionInput {
+        observation_state: Arc::new(crate::value::ObservationState::empty_for_test()),
         provider_context: crate::parser::ProviderContext::clone(
             &crate::parser::LoadedProviderContext::empty_for_test(),
         ),
@@ -7828,6 +7878,7 @@ async fn apply_gate_revalidates_plan_normalized_data_source_literal() {
         .expect("schema fixture must be valid"),
     );
     let input = ExecutionInput {
+        observation_state: Arc::new(crate::value::ObservationState::empty_for_test()),
         provider_context: crate::parser::ProviderContext::clone(
             &crate::parser::LoadedProviderContext::empty_for_test(),
         ),
@@ -7892,6 +7943,7 @@ async fn test_apply_reapplies_host_enum_canonicalization() {
 
     let factories: Vec<Box<dyn ProviderFactory>> = vec![Box::new(AliasFactory)];
     let input = ExecutionInput {
+        observation_state: Arc::new(crate::value::ObservationState::empty_for_test()),
         provider_context: crate::parser::ProviderContext::clone(
             &crate::parser::LoadedProviderContext::empty_for_test(),
         ),
@@ -7966,6 +8018,7 @@ async fn test_apply_reapplies_host_enum_canonicalization_update_path() {
 
     let factories: Vec<Box<dyn ProviderFactory>> = vec![Box::new(AliasFactory)];
     let input = ExecutionInput {
+        observation_state: Arc::new(crate::value::ObservationState::empty_for_test()),
         provider_context: crate::parser::ProviderContext::clone(
             &crate::parser::LoadedProviderContext::empty_for_test(),
         ),
@@ -8030,6 +8083,7 @@ async fn test_apply_reapplies_canonicalize_stage() {
     provider.push_create(Ok(ok_state(&rid)));
 
     let input = ExecutionInput {
+        observation_state: Arc::new(crate::value::ObservationState::empty_for_test()),
         provider_context: crate::parser::ProviderContext::clone(
             &crate::parser::LoadedProviderContext::empty_for_test(),
         ),
@@ -8101,6 +8155,7 @@ async fn test_apply_renormalizes_update_path() {
     provider.push_update(Ok(ok_state(&rid)));
 
     let input = ExecutionInput {
+        observation_state: Arc::new(crate::value::ObservationState::empty_for_test()),
         provider_context: crate::parser::ProviderContext::clone(
             &crate::parser::LoadedProviderContext::empty_for_test(),
         ),
@@ -8196,6 +8251,7 @@ async fn test_apply_update_patch_preserves_provider_default_tags() {
     provider.push_update(Ok(ok_state(&rid)));
 
     let input = ExecutionInput {
+        observation_state: Arc::new(crate::value::ObservationState::empty_for_test()),
         provider_context: crate::parser::ProviderContext::clone(
             &crate::parser::LoadedProviderContext::empty_for_test(),
         ),
@@ -8300,6 +8356,7 @@ async fn wire_boundary_executor_never_dispatches_non_wire_desired_values() {
             _ => unreachable!(),
         }
         let input = ExecutionInput {
+            observation_state: Arc::new(crate::value::ObservationState::empty_for_test()),
             provider_context: crate::parser::ProviderContext::clone(
                 &crate::parser::LoadedProviderContext::empty_for_test(),
             ),
@@ -8423,6 +8480,7 @@ async fn test_apply_effective_changed_uses_plan_time_comparison_semantics() {
     provider.push_update(Ok(ok_state(&rid)));
 
     let input = ExecutionInput {
+        observation_state: Arc::new(crate::value::ObservationState::empty_for_test()),
         provider_context: crate::parser::ProviderContext::clone(
             &crate::parser::LoadedProviderContext::empty_for_test(),
         ),
@@ -8500,6 +8558,7 @@ async fn test_apply_effective_changed_includes_resource_ref_changed_during_resol
         BindingValueSource::Managed,
     );
     let input = ExecutionInput {
+        observation_state: Arc::new(crate::value::ObservationState::empty_for_test()),
         provider_context: crate::parser::ProviderContext::clone(
             &crate::parser::LoadedProviderContext::empty_for_test(),
         ),
@@ -8582,6 +8641,7 @@ async fn test_apply_effective_changed_includes_updatable_and_skips_create_only_w
     provider.push_update(Ok(ok_state(&rid)));
 
     let input = ExecutionInput {
+        observation_state: Arc::new(crate::value::ObservationState::empty_for_test()),
         provider_context: crate::parser::ProviderContext::clone(
             &crate::parser::LoadedProviderContext::empty_for_test(),
         ),
@@ -8653,6 +8713,7 @@ async fn test_apply_effective_changed_skips_matching_unwrapped_secret_hash() {
     provider.push_update(Ok(ok_state(&rid)));
 
     let input = ExecutionInput {
+        observation_state: Arc::new(crate::value::ObservationState::empty_for_test()),
         provider_context: crate::parser::ProviderContext::clone(
             &crate::parser::LoadedProviderContext::empty_for_test(),
         ),
@@ -8721,6 +8782,7 @@ async fn test_apply_effective_changed_skips_secret_shape_divergence() {
     provider.push_update(Ok(ok_state(&rid)));
 
     let input = ExecutionInput {
+        observation_state: Arc::new(crate::value::ObservationState::empty_for_test()),
         provider_context: crate::parser::ProviderContext::clone(
             &crate::parser::LoadedProviderContext::empty_for_test(),
         ),
@@ -8782,6 +8844,7 @@ async fn test_apply_renormalizes_nested_value_under_ref_bearing_resource() {
     provider.push_create(Ok(ok_state(&rb_id)));
 
     let input = ExecutionInput {
+        observation_state: Arc::new(crate::value::ObservationState::empty_for_test()),
         provider_context: crate::parser::ProviderContext::clone(
             &crate::parser::LoadedProviderContext::empty_for_test(),
         ),
@@ -8917,6 +8980,7 @@ async fn apply_resolves_field_access_through_aliased_for_expanded_address() {
 
     let plan = create_plan_from_fixture_resources(vec![role, consumer.clone()]);
     let input = ExecutionInput {
+        observation_state: Arc::new(crate::value::ObservationState::empty_for_test()),
         provider_context: crate::parser::ProviderContext::clone(
             &crate::parser::LoadedProviderContext::empty_for_test(),
         ),
@@ -9053,6 +9117,7 @@ async fn test_async_normalizer_does_not_self_deadlock_on_apply_path() {
         )]),
     );
     let input = ExecutionInput {
+        observation_state: Arc::new(crate::value::ObservationState::empty_for_test()),
         provider_context: crate::parser::ProviderContext::clone(
             &crate::parser::LoadedProviderContext::empty_for_test(),
         ),
@@ -9128,6 +9193,7 @@ async fn test_simple_delete() {
     provider.push_delete(Ok(()));
 
     let input = ExecutionInput {
+        observation_state: Arc::new(crate::value::ObservationState::empty_for_test()),
         provider_context: crate::parser::ProviderContext::clone(
             &crate::parser::LoadedProviderContext::empty_for_test(),
         ),
@@ -9171,6 +9237,7 @@ async fn test_failed_effect_propagates_to_dependent() {
     provider.push_create(Err(ProviderError::api_error("create failed")));
 
     let input = ExecutionInput {
+        observation_state: Arc::new(crate::value::ObservationState::empty_for_test()),
         provider_context: crate::parser::ProviderContext::clone(
             &crate::parser::LoadedProviderContext::empty_for_test(),
         ),
@@ -9216,6 +9283,7 @@ async fn test_observer_events_emitted_correctly() {
     provider.push_create(Ok(ok_state(&rid)));
 
     let input = ExecutionInput {
+        observation_state: Arc::new(crate::value::ObservationState::empty_for_test()),
         provider_context: crate::parser::ProviderContext::clone(
             &crate::parser::LoadedProviderContext::empty_for_test(),
         ),
@@ -9255,6 +9323,7 @@ async fn test_read_effect_is_no_op() {
     });
 
     let input = ExecutionInput {
+        observation_state: Arc::new(crate::value::ObservationState::empty_for_test()),
         provider_context: crate::parser::ProviderContext::clone(
             &crate::parser::LoadedProviderContext::empty_for_test(),
         ),
@@ -9325,6 +9394,7 @@ async fn release_list_keys_never_reaches_provider_executor() {
     });
 
     let input = ExecutionInput {
+        observation_state: Arc::new(crate::value::ObservationState::empty_for_test()),
         provider_context: crate::parser::ProviderContext::clone(
             &crate::parser::LoadedProviderContext::empty_for_test(),
         ),
@@ -9378,6 +9448,7 @@ async fn test_independent_effects_run_in_parallel() {
     provider.push_create(Ok(ok_state(&subnet_b_id)));
 
     let input = ExecutionInput {
+        observation_state: Arc::new(crate::value::ObservationState::empty_for_test()),
         provider_context: crate::parser::ProviderContext::clone(
             &crate::parser::LoadedProviderContext::empty_for_test(),
         ),
@@ -9434,6 +9505,7 @@ async fn test_parallel_failure_skips_dependents() {
     provider.push_create(Ok(ok_state(&subnet_b_id)));
 
     let input = ExecutionInput {
+        observation_state: Arc::new(crate::value::ObservationState::empty_for_test()),
         provider_context: crate::parser::ProviderContext::clone(
             &crate::parser::LoadedProviderContext::empty_for_test(),
         ),
@@ -9488,6 +9560,7 @@ async fn test_dependency_levels_sequential_chain() {
     provider.push_create(Ok(ok_state(&c_id)));
 
     let input = ExecutionInput {
+        observation_state: Arc::new(crate::value::ObservationState::empty_for_test()),
         provider_context: crate::parser::ProviderContext::clone(
             &crate::parser::LoadedProviderContext::empty_for_test(),
         ),
@@ -9711,6 +9784,7 @@ async fn test_fine_grained_scheduling_starts_dependent_before_slow_peer_complete
     let plan = create_plan_from_fixture_resources(vec![a, b, c]);
 
     let input = ExecutionInput {
+        observation_state: Arc::new(crate::value::ObservationState::empty_for_test()),
         provider_context: crate::parser::ProviderContext::clone(
             &crate::parser::LoadedProviderContext::empty_for_test(),
         ),
@@ -9940,6 +10014,7 @@ async fn run_tag_sweep(parallelism: NonZeroUsize) -> usize {
 
     let provider = YieldingUpdateProvider::new();
     let input = ExecutionInput {
+        observation_state: Arc::new(crate::value::ObservationState::empty_for_test()),
         provider_context: crate::parser::ProviderContext::clone(
             &crate::parser::LoadedProviderContext::empty_for_test(),
         ),
@@ -10026,6 +10101,7 @@ async fn run_provider_contract_case(unknown_read: bool) -> usize {
 
     let provider = YieldingUpdateProvider::violates_unrelated_id();
     let input = ExecutionInput {
+        observation_state: Arc::new(crate::value::ObservationState::empty_for_test()),
         provider_context: crate::parser::ProviderContext::clone(
             &crate::parser::LoadedProviderContext::empty_for_test(),
         ),
@@ -10102,6 +10178,7 @@ async fn test_waiting_events_emitted_for_dependent_effects() {
     let plan = create_plan_from_fixture_resources(vec![a, c]);
 
     let input = ExecutionInput {
+        observation_state: Arc::new(crate::value::ObservationState::empty_for_test()),
         provider_context: crate::parser::ProviderContext::clone(
             &crate::parser::LoadedProviderContext::empty_for_test(),
         ),
@@ -10391,6 +10468,7 @@ async fn test_update_effect_binding_map_propagation() {
     provider.push_update(Ok(updated_state));
 
     let input = ExecutionInput {
+        observation_state: Arc::new(crate::value::ObservationState::empty_for_test()),
         provider_context: crate::parser::ProviderContext::clone(
             &crate::parser::LoadedProviderContext::empty_for_test(),
         ),
@@ -10447,6 +10525,7 @@ async fn update_protocol_violation_preserves_identifier_for_recovery_refresh() {
     )));
 
     let input = ExecutionInput {
+        observation_state: Arc::new(crate::value::ObservationState::empty_for_test()),
         provider_context: crate::parser::ProviderContext::clone(
             &crate::parser::LoadedProviderContext::empty_for_test(),
         ),
@@ -10706,6 +10785,7 @@ async fn test_resource_ref_resolved_from_predecessor_state() {
     provider.push_create(Ok(subnet_state));
 
     let input = ExecutionInput {
+        observation_state: Arc::new(crate::value::ObservationState::empty_for_test()),
         provider_context: crate::parser::ProviderContext::clone(
             &crate::parser::LoadedProviderContext::empty_for_test(),
         ),
@@ -11153,6 +11233,7 @@ async fn cascading_replacement_child_create_uses_new_parent_binding() {
     });
     let provider = CascadeReplaceProvider::new();
     let input = ExecutionInput {
+        observation_state: Arc::new(crate::value::ObservationState::empty_for_test()),
         provider_context: crate::parser::ProviderContext::clone(
             &crate::parser::LoadedProviderContext::empty_for_test(),
         ),
@@ -11283,6 +11364,7 @@ async fn test_wait_effect_polls_then_unblocks_downstream() {
     provider.push_create(Ok(ok_state(&dist_id)));
 
     let input = ExecutionInput {
+        observation_state: Arc::new(crate::value::ObservationState::empty_for_test()),
         provider_context: crate::parser::ProviderContext::clone(
             &crate::parser::LoadedProviderContext::empty_for_test(),
         ),
@@ -11460,6 +11542,7 @@ async fn test_wait_downstream_nested_map_ref_resolves_at_apply() {
     provider.push_create(Ok(ok_state(&dist_id)));
 
     let input = ExecutionInput {
+        observation_state: Arc::new(crate::value::ObservationState::empty_for_test()),
         provider_context: crate::parser::ProviderContext::clone(
             &crate::parser::LoadedProviderContext::empty_for_test(),
         ),
@@ -11556,6 +11639,7 @@ async fn test_wait_state_writeback_skips_synthetic_wait_id() {
     )));
 
     let input = ExecutionInput {
+        observation_state: Arc::new(crate::value::ObservationState::empty_for_test()),
         provider_context: crate::parser::ProviderContext::clone(
             &crate::parser::LoadedProviderContext::empty_for_test(),
         ),
@@ -11679,6 +11763,7 @@ async fn test_chained_index_then_field_missing_after_create_reports_absence_with
     ));
 
     let input = ExecutionInput {
+        observation_state: Arc::new(crate::value::ObservationState::empty_for_test()),
         provider_context: crate::parser::ProviderContext::clone(
             &crate::parser::LoadedProviderContext::empty_for_test(),
         ),
@@ -11794,6 +11879,7 @@ async fn test_apply_rejects_wrong_shape_access_without_wait_guidance() {
     );
 
     let input = ExecutionInput {
+        observation_state: Arc::new(crate::value::ObservationState::empty_for_test()),
         provider_context: crate::parser::ProviderContext::clone(
             &crate::parser::LoadedProviderContext::empty_for_test(),
         ),
@@ -11962,6 +12048,7 @@ async fn test_chained_index_then_nested_field_resolves_from_post_create_state() 
     provider.push_create(Ok(record_state));
 
     let input = ExecutionInput {
+        observation_state: Arc::new(crate::value::ObservationState::empty_for_test()),
         provider_context: crate::parser::ProviderContext::clone(
             &crate::parser::LoadedProviderContext::empty_for_test(),
         ),
@@ -12190,6 +12277,7 @@ async fn wait_resolves_target_identifier_from_just_created_state() {
     });
 
     let input = ExecutionInput {
+        observation_state: Arc::new(crate::value::ObservationState::empty_for_test()),
         provider_context: crate::parser::ProviderContext::clone(
             &crate::parser::LoadedProviderContext::empty_for_test(),
         ),
@@ -12245,6 +12333,7 @@ async fn deferred_materialization_failure_retains_reason_in_result_and_event() {
         UnresolvedResource::from_pre_resolve(cert),
     )]);
     let input = ExecutionInput {
+        observation_state: Arc::new(crate::value::ObservationState::empty_for_test()),
         provider_context: crate::parser::ProviderContext::clone(
             &crate::parser::LoadedProviderContext::empty_for_test(),
         ),
@@ -12321,6 +12410,7 @@ async fn apply_time_unbound_child_collision_with_another_desired_id_is_typed_err
         Box::new(template),
     )));
     let input = ExecutionInput {
+        observation_state: Arc::new(crate::value::ObservationState::empty_for_test()),
         provider_context: crate::parser::ProviderContext::clone(
             &crate::parser::LoadedProviderContext::empty_for_test(),
         ),
@@ -12371,6 +12461,7 @@ async fn apply_time_unbound_child_collision_with_unabsorbed_state_row_is_typed_e
         State::existing(collision_id.clone(), HashMap::new()).with_identifier("existing"),
     );
     let input = ExecutionInput {
+        observation_state: Arc::new(crate::value::ObservationState::empty_for_test()),
         provider_context: crate::parser::ProviderContext::clone(
             &crate::parser::LoadedProviderContext::empty_for_test(),
         ),
@@ -12443,6 +12534,7 @@ async fn unbound_deferred_replace_deletes_conflicting_legacy_rows_before_creatin
         State::existing(legacy_id.clone(), HashMap::new()).with_identifier("existing"),
     );
     let input = ExecutionInput {
+        observation_state: Arc::new(crate::value::ObservationState::empty_for_test()),
         provider_context: crate::parser::ProviderContext::clone(
             &crate::parser::LoadedProviderContext::empty_for_test(),
         ),
@@ -12485,6 +12577,7 @@ async fn unbound_deferred_replace_keeps_legacy_rows_when_gate_fails() {
         State::existing(legacy_id.clone(), HashMap::new()).with_identifier("existing"),
     );
     let input = ExecutionInput {
+        observation_state: Arc::new(crate::value::ObservationState::empty_for_test()),
         provider_context: crate::parser::ProviderContext::clone(
             &crate::parser::LoadedProviderContext::empty_for_test(),
         ),
@@ -12551,6 +12644,7 @@ async fn completed_plain_anonymous_delete_releases_id_for_unbound_deferred_child
         State::existing(child_id.clone(), HashMap::new()).with_identifier("existing"),
     );
     let input = ExecutionInput {
+        observation_state: Arc::new(crate::value::ObservationState::empty_for_test()),
         provider_context: crate::parser::ProviderContext::clone(
             &crate::parser::LoadedProviderContext::empty_for_test(),
         ),
@@ -12604,6 +12698,7 @@ async fn deferred_create_returns_error_when_iterable_attr_missing() {
     ));
 
     let input = ExecutionInput {
+        observation_state: Arc::new(crate::value::ObservationState::empty_for_test()),
         provider_context: crate::parser::ProviderContext::clone(
             &crate::parser::LoadedProviderContext::empty_for_test(),
         ),
@@ -12659,6 +12754,7 @@ async fn apply_time_deferred_create_emits_failed_on_shape_mismatch() {
     ));
 
     let input = ExecutionInput {
+        observation_state: Arc::new(crate::value::ObservationState::empty_for_test()),
         provider_context: crate::parser::ProviderContext::clone(
             &crate::parser::LoadedProviderContext::empty_for_test(),
         ),
@@ -12764,6 +12860,7 @@ async fn dispatch_deferred_replace_orders_matching_delete_after_materialized_cre
     )));
 
     let input = ExecutionInput {
+        observation_state: Arc::new(crate::value::ObservationState::empty_for_test()),
         provider_context: crate::parser::ProviderContext::clone(
             &crate::parser::LoadedProviderContext::empty_for_test(),
         ),
@@ -12863,6 +12960,7 @@ async fn dispatch_deferred_replace_skips_delete_when_materialized_create_fails()
     )));
 
     let input = ExecutionInput {
+        observation_state: Arc::new(crate::value::ObservationState::empty_for_test()),
         provider_context: crate::parser::ProviderContext::clone(
             &crate::parser::LoadedProviderContext::empty_for_test(),
         ),
@@ -13130,6 +13228,7 @@ async fn deferred_replace_delete_runs_in_flight_after_completed_sibling_wakes_no
         ),
     ]);
     let input = ExecutionInput {
+        observation_state: Arc::new(crate::value::ObservationState::empty_for_test()),
         provider_context: crate::parser::ProviderContext::clone(
             &crate::parser::LoadedProviderContext::empty_for_test(),
         ),
@@ -13337,6 +13436,7 @@ async fn test_data_source_read_state_resolves_for_downstream_resource() {
             .unwrap(),
     );
     let input = ExecutionInput {
+        observation_state: Arc::new(crate::value::ObservationState::empty_for_test()),
         provider_context: crate::parser::ProviderContext::clone(
             &crate::parser::LoadedProviderContext::empty_for_test(),
         ),
@@ -13491,6 +13591,7 @@ async fn test_apply_time_data_source_read_publishes_for_downstream_resource() {
     });
 
     let input = ExecutionInput {
+        observation_state: Arc::new(crate::value::ObservationState::empty_for_test()),
         provider_context: crate::parser::ProviderContext::clone(
             &crate::parser::LoadedProviderContext::empty_for_test(),
         ),
@@ -13646,6 +13747,7 @@ async fn test_apply_time_data_source_read_failure_skips_downstream_resource() {
 
     let initial_values = executable_data_source_values.to_values();
     let input = ExecutionInput {
+        observation_state: Arc::new(crate::value::ObservationState::empty_for_test()),
         provider_context: crate::parser::ProviderContext::clone(
             &crate::parser::LoadedProviderContext::empty_for_test(),
         ),
@@ -13739,6 +13841,7 @@ async fn test_apply_time_data_source_read_retries_transient_errors() {
     });
 
     let input = ExecutionInput {
+        observation_state: Arc::new(crate::value::ObservationState::empty_for_test()),
         provider_context: crate::parser::ProviderContext::clone(
             &crate::parser::LoadedProviderContext::empty_for_test(),
         ),
@@ -13853,6 +13956,7 @@ async fn test_pre_apply_data_source_read_remains_noop_in_executor() {
     });
 
     let input = ExecutionInput {
+        observation_state: Arc::new(crate::value::ObservationState::empty_for_test()),
         provider_context: crate::parser::ProviderContext::clone(
             &crate::parser::LoadedProviderContext::empty_for_test(),
         ),
@@ -13907,6 +14011,7 @@ async fn deferred_create_reports_iterable_reference_when_binding_missing() {
         UnresolvedResource::from_pre_resolve(producer),
     )]);
     let input = ExecutionInput {
+        observation_state: Arc::new(crate::value::ObservationState::empty_for_test()),
         provider_context: crate::parser::ProviderContext::clone(
             &crate::parser::LoadedProviderContext::empty_for_test(),
         ),
@@ -14110,6 +14215,7 @@ async fn conflicting_deferred_case(
             .unwrap(),
     );
     let input = ExecutionInput {
+        observation_state: Arc::new(crate::value::ObservationState::empty_for_test()),
         provider_context: crate::parser::ProviderContext::clone(
             &crate::parser::LoadedProviderContext::empty_for_test(),
         ),
@@ -14344,6 +14450,7 @@ async fn fresh_conflicting_deferred_children_allow_cbd_with_unrelated_anonymous_
             State::existing(child.id.clone(), HashMap::new()).with_identifier("fresh-child")
         ));
         let input = ExecutionInput {
+            observation_state: Arc::new(crate::value::ObservationState::empty_for_test()),
             provider_context: crate::parser::LoadedProviderContext::empty_for_test()
                 .as_provider_context()
                 .clone(),
@@ -14418,6 +14525,7 @@ async fn forbidden_anonymous_deferred_admission(deposed: bool) {
     provider.push_delete(Ok(()));
     provider.push_delete(Ok(()));
     let input = ExecutionInput {
+        observation_state: Arc::new(crate::value::ObservationState::empty_for_test()),
         provider_context: crate::parser::LoadedProviderContext::empty_for_test()
             .as_provider_context()
             .clone(),
@@ -14534,6 +14642,7 @@ async fn review5_4283_unbound_loop_after_read_does_not_block_unrelated_replaceme
         State::existing(child.id.clone(), HashMap::new()).with_identifier("child")
     ));
     let input = ExecutionInput {
+        observation_state: Arc::new(crate::value::ObservationState::empty_for_test()),
         provider_context: crate::parser::LoadedProviderContext::empty_for_test()
             .as_provider_context()
             .clone(),
@@ -14731,6 +14840,7 @@ async fn deposed_deferred_admission(coexisting: bool, absorbed: bool, bound: boo
         State::existing(child_id.clone(), HashMap::new()).with_identifier("new-child")
     ));
     let input = ExecutionInput {
+        observation_state: Arc::new(crate::value::ObservationState::empty_for_test()),
         provider_context: crate::parser::ProviderContext::clone(
             &crate::parser::LoadedProviderContext::empty_for_test(),
         ),
@@ -15010,6 +15120,7 @@ async fn review_4283_runtime_authored_name_reaches_checkpoints() {
     )
     .with_identifier("old-child");
     let input = ExecutionInput {
+        observation_state: Arc::new(crate::value::ObservationState::empty_for_test()),
         provider_context: crate::parser::ProviderContext::clone(
             &crate::parser::LoadedProviderContext::empty_for_test(),
         ),
@@ -15210,6 +15321,7 @@ async fn deferred_reversed_history(coexisting_child: bool) {
     provider.push_delete(Ok(()));
     provider.push_delete(Ok(()));
     let input = ExecutionInput {
+        observation_state: Arc::new(crate::value::ObservationState::empty_for_test()),
         provider_context: crate::parser::ProviderContext::clone(
             &crate::parser::LoadedProviderContext::empty_for_test(),
         ),
@@ -15459,6 +15571,7 @@ async fn plan_normalized_secret_reference_keeps_apply_constraint_checks() {
     let schemas = provider_boundary_constraint_schemas();
     let observer = MockObserver::new();
     let input = ExecutionInput {
+        observation_state: Arc::new(crate::value::ObservationState::empty_for_test()),
         provider_context: crate::parser::ProviderContext::clone(
             &crate::parser::LoadedProviderContext::empty_for_test(),
         ),

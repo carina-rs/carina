@@ -1,50 +1,41 @@
 use std::collections::BTreeMap;
 
-use crate::resource::{ResourceId, SnapshotValue as Value};
+use crate::resource::{
+    ConcreteValue, DeferredValue, ResourceId, SnapshotValue as Value, ValueKind,
+};
+use crate::value::{ProtectedObservation, format_attribute_user_facing};
 use crate::wait::predicate::{AttrPath, WaitPredicate};
 
-/// Snapshot of what a Wait effect is observing during a single poll
-/// iteration. The CLI heartbeat formatter consumes this to render the
-/// attribute the wait is actually polling (instead of an arbitrary
-/// HashMap entry).
+/// A protected provider read and the paths watched by one wait poll.
+/// Progress formatting can read only the protected observation; evaluation and
+/// wait bindings retain the separate raw read in the executor.
 ///
-/// `watched_attrs` is the set of attributes referenced by the wait's
-/// predicate, in evaluation order. Today's predicate AST only contains
-/// `Equals { attr, value }` so this is always a single-element list,
-/// but the field exists so future predicate variants (`And`, `Or`,
-/// `NotEquals`, ...) can grow without breaking consumers.
+/// `watched_attrs` comes from the predicate, in evaluation order.
 ///
-/// `last_attrs` is the raw provider read result; `primary()` projects
-/// it through `watched_attrs` for the common heartbeat case.
-///
-/// Construct via [`WaitObservation::new`] so `watched_attrs` is
-/// derived from the predicate. The fields are private to make
-/// "watched_attrs that doesn't match any predicate" unrepresentable -
-/// see [`WaitObservation::new`].
+/// ```compile_fail,E0599
+/// use carina_core::wait::WaitObservation;
+/// fn raw(observation: &WaitObservation<'_>) {
+///     let _ = observation.last_attrs();
+/// }
+/// ```
 #[derive(Debug)]
 pub struct WaitObservation<'a> {
     binding: &'a str,
-    target_id: &'a ResourceId,
     watched_attrs: Vec<&'a AttrPath>,
-    last_attrs: &'a BTreeMap<String, Value>,
+    protected_observation: &'a ProtectedObservation,
 }
 
 impl<'a> WaitObservation<'a> {
-    /// Build an observation snapshot. `watched_attrs` is derived from
-    /// `predicate.watched_attrs()` so consumers cannot pass a set that
-    /// disagrees with the predicate. This is the only way to construct
-    /// a `WaitObservation` outside the wait module's own tests.
+    /// Borrow a protected read and derive watched paths from the predicate.
     pub fn new(
         binding: &'a str,
-        target_id: &'a ResourceId,
         predicate: &'a WaitPredicate,
-        last_attrs: &'a BTreeMap<String, Value>,
+        protected_observation: &'a ProtectedObservation,
     ) -> Self {
         Self {
             binding,
-            target_id,
             watched_attrs: predicate.watched_attrs(),
-            last_attrs,
+            protected_observation,
         }
     }
 
@@ -53,27 +44,64 @@ impl<'a> WaitObservation<'a> {
     }
 
     pub fn target_id(&self) -> &ResourceId {
-        self.target_id
+        self.protected_observation.id()
     }
 
     pub fn watched_attrs(&self) -> &[&AttrPath] {
         &self.watched_attrs
     }
 
-    pub fn last_attrs(&self) -> &BTreeMap<String, Value> {
-        self.last_attrs
-    }
-
-    /// First (path, value) pair where `path` is a watched attribute that
-    /// actually appears in the provider's last read result. Returns
-    /// `None` when the watched set is empty or none of its keys are
-    /// present in `last_attrs` - heartbeat consumers should fall back
-    /// to a deterministic display in that case.
-    pub fn primary(&self) -> Option<(&AttrPath, &Value)> {
+    /// Format the first present watched path, falling back to the first
+    /// attribute in raw key order. A wholly protected ancestor masks the
+    /// watched path even though its children cannot be traversed for display.
+    pub fn format_progress_attribute(&self) -> String {
+        let protected_attributes = self.protected_observation.display_attributes();
         self.watched_attrs
             .iter()
-            .find_map(|&attr| attr.resolve(self.last_attrs).map(|value| (attr, value)))
+            .find_map(|path| {
+                let (root, rest) = path.segments().split_first()?;
+                let value =
+                    rest.iter()
+                        .try_fold(
+                            protected_attributes.get(root)?,
+                            |value, segment| match value {
+                                Value::Deferred(DeferredValue::Secret(_)) => Some(value),
+                                Value::Deferred(DeferredValue::Placeholder(leaf))
+                                    if leaf.redacted_secret_hash().is_some() =>
+                                {
+                                    Some(value)
+                                }
+                                Value::Concrete(ConcreteValue::Map(map)) => map.get(segment),
+                                _ => None,
+                            },
+                        )?;
+                Some(format_attribute_user_facing(
+                    &path.segments().join("."),
+                    value,
+                ))
+            })
+            .or_else(|| {
+                protected_attributes
+                    .first_key_value()
+                    .map(|(key, value)| format_attribute_user_facing(key, value))
+            })
+            .unwrap_or_else(|| "no observed attributes".to_string())
     }
+}
+
+/// Format every protected attribute in raw key order for a wait timeout.
+pub(crate) fn format_wait_protected_attributes(
+    protected_observation: &ProtectedObservation,
+) -> String {
+    let protected_attributes = protected_observation.display_attributes();
+    if protected_attributes.is_empty() {
+        return "no observed attributes".to_string();
+    }
+    protected_attributes
+        .iter()
+        .map(|(key, value)| format_attribute_user_facing(key, value))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// Project just the watched historical paths into live evaluation input.
@@ -139,7 +167,7 @@ mod tests {
     }
 
     #[test]
-    fn primary_returns_first_watched_attr_present_in_last_attrs() {
+    fn progress_uses_first_present_watched_attribute() {
         let target_id = ResourceId::with_identity("aws.test.Resource", "demo");
         let status = AttrPath::single("status");
         let predicate = equals_predicate(status.clone(), "pending");
@@ -148,17 +176,16 @@ mod tests {
             ("status".to_string(), string_value("pending")),
         ]);
 
-        let observation = WaitObservation::new("demo_ready", &target_id, &predicate, &last_attrs);
+        let protected_observation = crate::value::ProtectedObservation::classified(
+            &crate::resource::SnapshotState::existing(target_id, last_attrs),
+        );
+        let observation = WaitObservation::new("demo_ready", &predicate, &protected_observation);
 
-        let Some((attr, value)) = observation.primary() else {
-            panic!("expected primary watched attr");
-        };
-        assert_eq!(attr, &status);
-        crate::assert_differ_eq!(value, last_attrs.get("status").unwrap());
+        assert_eq!(observation.format_progress_attribute(), "status=pending");
     }
 
     #[test]
-    fn primary_walks_multi_segment_path() {
+    fn progress_walks_multi_segment_path() {
         let target_id = ResourceId::with_identity("aws.test.Resource", "demo");
         let renewal_status =
             AttrPath::try_new(vec!["renewal_summary".into(), "renewal_status".into()]).unwrap();
@@ -172,24 +199,29 @@ mod tests {
             )]))),
         )]);
 
-        let observation = WaitObservation::new("demo_ready", &target_id, &predicate, &last_attrs);
+        let protected_observation = crate::value::ProtectedObservation::classified(
+            &crate::resource::SnapshotState::existing(target_id, last_attrs),
+        );
+        let observation = WaitObservation::new("demo_ready", &predicate, &protected_observation);
 
-        let Some((attr, value)) = observation.primary() else {
-            panic!("expected nested watched attr");
-        };
-        assert_eq!(attr, &renewal_status);
-        crate::assert_differ_eq!(value, &leaf);
+        assert_eq!(
+            observation.format_progress_attribute(),
+            "renewal_summary.renewal_status=PENDING"
+        );
     }
 
     #[test]
-    fn primary_returns_none_when_no_watched_attr_present() {
+    fn progress_falls_back_when_no_watched_attribute_is_present() {
         let target_id = ResourceId::with_identity("aws.test.Resource", "demo");
         let xyz = AttrPath::single("xyz");
         let predicate = equals_predicate(xyz, "present");
         let last_attrs = BTreeMap::from([("arn".to_string(), string_value("arn:demo"))]);
 
-        let observation = WaitObservation::new("demo_ready", &target_id, &predicate, &last_attrs);
+        let protected_observation = crate::value::ProtectedObservation::classified(
+            &crate::resource::SnapshotState::existing(target_id, last_attrs),
+        );
+        let observation = WaitObservation::new("demo_ready", &predicate, &protected_observation);
 
-        assert!(observation.primary().is_none());
+        assert_eq!(observation.format_progress_attribute(), "arn=arn:demo");
     }
 }

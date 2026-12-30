@@ -119,6 +119,40 @@ impl ObservationState {
     ) -> Result<ProtectedObservations, SerializationError> {
         ProtectedObservations::build(inputs, self)
     }
+
+    /// Protect one managed read without making display a fallible apply step.
+    pub(crate) fn protect_managed_read<S, V: crate::resource::PlanValueKind>(
+        &self,
+        plan: &Plan<S, V>,
+        state: &SnapshotState,
+    ) -> ProtectedObservation {
+        match plan.observation_desired.get(&state.id) {
+            Some(desired) => self.protect_observation(plan, state, Some(desired)),
+            None => {
+                let desired = state
+                    .attributes
+                    .keys()
+                    .map(|key| (key.clone(), SecretProtection::whole()))
+                    .collect();
+                self.protect_observation(plan, state, Some(&desired))
+            }
+        }
+    }
+
+    fn protect_observation<S, V: crate::resource::PlanValueKind>(
+        &self,
+        plan: &Plan<S, V>,
+        state: &SnapshotState,
+        desired: Option<&indexmap::IndexMap<String, SecretProtection>>,
+    ) -> ProtectedObservation {
+        let previous = self.row(observation_origin_for_plan(plan, &state.id));
+        ProtectedObservation::from_authority(
+            state,
+            desired,
+            previous.map(|(attributes, _)| attributes),
+        )
+        .with_nested_write_only(previous.map(|(_, nested)| nested))
+    }
 }
 
 /// Complete inputs at the two output boundaries. Saved-apply comparisons have
@@ -217,15 +251,11 @@ impl ProtectedObservations {
             } => {
                 let protect = |id: &ResourceId, state: &SnapshotState| {
                     check_identity(id, &state.id)?;
-                    let previous = persisted.row(observation_origin_for_plan(plan, id));
-                    Ok::<_, SerializationError>(
-                        ProtectedObservation::from_authority(
-                            state,
-                            plan.observation_desired.get(id),
-                            previous.map(|(attributes, _)| attributes),
-                        )
-                        .with_nested_write_only(previous.map(|(_, nested)| nested)),
-                    )
+                    Ok::<_, SerializationError>(persisted.protect_observation(
+                        plan,
+                        state,
+                        plan.observation_desired.get(id),
+                    ))
                 };
                 let protect_deleted =
                     |key: &crate::effect::DeletedInstanceKey, state: &SnapshotState| {

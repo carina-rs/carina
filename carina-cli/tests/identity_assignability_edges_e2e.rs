@@ -517,6 +517,9 @@ fn identity_edges_apply_checks_unknown_value_before_consumer_create() {
     };
     let provider = std::sync::Arc::new(provider);
     let input = LiveExecutionInput {
+        observation_state: std::sync::Arc::new(
+            carina_core::value::ObservationState::empty_for_test(),
+        ),
         plan: &creation_fixture::checked(fixture.plan.clone(), &fixture.schemas),
         provider_check_inputs: ProviderCheckInputs::PlanNormalized {
             resource_origins: &origins,

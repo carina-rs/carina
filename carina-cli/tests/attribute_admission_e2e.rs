@@ -451,6 +451,9 @@ fn executor_timing_matrix(name: &str) {
             .block_on(execute_live_plan_for_test(
                 &carina_cli::test_support::boundary(Box::new(provider)),
                 LiveExecutionInput {
+                    observation_state: std::sync::Arc::new(
+                        carina_core::value::ObservationState::empty_for_test(),
+                    ),
                     plan: fixture
                         .checked
                         .as_ref()

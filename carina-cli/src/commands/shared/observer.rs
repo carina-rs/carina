@@ -8,7 +8,6 @@ use carina_core::executor::{ExecutionEvent, ExecutionObserver};
 use carina_core::plan::Plan;
 use carina_core::provider::HostPartialReadDiagnostic;
 use carina_core::resource::ModuleSource;
-use carina_core::value::format_attribute_user_facing;
 use carina_core::wait::WaitObservation;
 
 use crate::commands::shared::progress::{
@@ -236,27 +235,13 @@ fn handle_event<S>(
 }
 
 fn format_wait_polling_line(observation: &WaitObservation, elapsed: Duration) -> String {
-    let observed = format_wait_observed_attr(observation);
+    let observed = observation.format_progress_attribute();
     format!(
         "~ {}: waited {}, {}",
         observation.binding(),
         format_duration(elapsed),
         observed
     )
-}
-
-fn format_wait_observed_attr(observation: &WaitObservation) -> String {
-    if let Some((attr, value)) = observation.primary() {
-        let key = attr.segments().join(".");
-        return format_attribute_user_facing(&key, value);
-    }
-
-    let mut observed: Vec<_> = observation.last_attrs().iter().collect();
-    observed.sort_by_key(|(key, _)| *key);
-    let Some((key, value)) = observed.first() else {
-        return "no observed attributes".to_string();
-    };
-    format_attribute_user_facing(key, value)
 }
 
 #[cfg(test)]
@@ -446,11 +431,10 @@ mod tests {
     }
 
     fn wait_observation<'a>(
-        target_id: &'a ResourceId,
         predicate: &'a WaitPredicate,
-        last_attrs: &'a std::collections::BTreeMap<String, carina_core::resource::SnapshotValue>,
+        protected_observation: &'a carina_core::value::ProtectedObservation,
     ) -> WaitObservation<'a> {
-        WaitObservation::new("demo_ready", target_id, predicate, last_attrs)
+        WaitObservation::new("demo_ready", predicate, protected_observation)
     }
 
     fn equals_predicate(attr: AttrPath, value: &str) -> WaitPredicate {
@@ -478,9 +462,12 @@ mod tests {
             ),
         ]);
         let predicate = equals_predicate(AttrPath::single("missing"), "present");
-        let observation = wait_observation(&target_id, &predicate, &attrs);
+        let protected_observation = crate::test_support::protected_observation(
+            &carina_core::resource::SnapshotState::existing(target_id, attrs),
+        );
+        let observation = wait_observation(&predicate, &protected_observation);
 
-        assert_eq!(format_wait_observed_attr(&observation), "arn=arn:demo");
+        assert_eq!(observation.format_progress_attribute(), "arn=arn:demo");
     }
 
     #[test]
@@ -498,9 +485,12 @@ mod tests {
                 Value::Concrete(ConcreteValue::String("pending".into())),
             ),
         ]);
-        let observation = wait_observation(&target_id, &predicate, &attrs);
+        let protected_observation = crate::test_support::protected_observation(
+            &carina_core::resource::SnapshotState::existing(target_id, attrs),
+        );
+        let observation = wait_observation(&predicate, &protected_observation);
 
-        assert_eq!(format_wait_observed_attr(&observation), "status=pending");
+        assert_eq!(observation.format_progress_attribute(), "status=pending");
     }
 
     #[test]
@@ -516,10 +506,13 @@ mod tests {
                 Value::Concrete(ConcreteValue::String("PENDING".into())),
             )]))),
         )]);
-        let observation = wait_observation(&target_id, &predicate, &attrs);
+        let protected_observation = crate::test_support::protected_observation(
+            &carina_core::resource::SnapshotState::existing(target_id, attrs),
+        );
+        let observation = wait_observation(&predicate, &protected_observation);
 
         assert_eq!(
-            format_wait_observed_attr(&observation),
+            observation.format_progress_attribute(),
             "renewal_summary.renewal_status=PENDING"
         );
     }
@@ -539,9 +532,12 @@ mod tests {
                 Value::Concrete(ConcreteValue::String("arn:demo".into())),
             ),
         ]);
-        let observation = wait_observation(&target_id, &predicate, &attrs);
+        let protected_observation = crate::test_support::protected_observation(
+            &carina_core::resource::SnapshotState::existing(target_id, attrs),
+        );
+        let observation = wait_observation(&predicate, &protected_observation);
 
-        assert_eq!(format_wait_observed_attr(&observation), "arn=arn:demo");
+        assert_eq!(observation.format_progress_attribute(), "arn=arn:demo");
     }
 
     #[test]
@@ -554,10 +550,13 @@ mod tests {
             )),
         )]);
         let predicate = equals_predicate(AttrPath::single("missing"), "present");
-        let observation = wait_observation(&target_id, &predicate, &attrs);
+        let protected_observation = crate::test_support::protected_observation(
+            &carina_core::resource::SnapshotState::existing(target_id, attrs),
+        );
+        let observation = wait_observation(&predicate, &protected_observation);
 
         assert_eq!(
-            format_wait_observed_attr(&observation),
+            observation.format_progress_attribute(),
             "arn=arn:aws:acm:1:certificate/abc"
         );
     }
@@ -572,10 +571,13 @@ mod tests {
             ))),
         )]);
         let predicate = equals_predicate(AttrPath::single("missing"), "present");
-        let observation = wait_observation(&target_id, &predicate, &attrs);
+        let protected_observation = crate::test_support::protected_observation(
+            &carina_core::resource::SnapshotState::existing(target_id, attrs),
+        );
+        let observation = wait_observation(&predicate, &protected_observation);
 
         assert_eq!(
-            format_wait_observed_attr(&observation),
+            observation.format_progress_attribute(),
             "status=(unknown until next refresh: resource was not found during read after apply)"
         );
     }
@@ -699,7 +701,10 @@ mod tests {
             equals_predicate(AttrPath::single(raw), "issued"),
             equals_predicate(AttrPath::single("missing"), "issued"),
         ] {
-            let observation = wait_observation(&target, &predicate, &attrs);
+            let protected_observation = crate::test_support::protected_observation(
+                &carina_core::resource::SnapshotState::existing(target.clone(), attrs.clone()),
+            );
+            let observation = wait_observation(&predicate, &protected_observation);
             let line = format_wait_polling_line(&observation, Duration::from_secs(5));
             assert!(!line.contains(['\x1b', '\x07']));
             assert!(line.ends_with("\\u{1b}]52;c;ZXZpbA==\\u{7}\\u{1b}[2J=observed"));
@@ -719,7 +724,10 @@ mod tests {
             equals_predicate(AttrPath::single("status"), "issued"),
             equals_predicate(AttrPath::single("missing"), "issued"),
         ] {
-            let observation = wait_observation(&target, &predicate, &attrs);
+            let protected_observation = crate::test_support::protected_observation(
+                &carina_core::resource::SnapshotState::existing(target.clone(), attrs.clone()),
+            );
+            let observation = wait_observation(&predicate, &protected_observation);
             let line = format_wait_polling_line(&observation, Duration::from_secs(5));
             assert!(!line.contains(['\x1b', '\x07']));
             assert!(line.contains("status=\\u{1b}]52;c;ZXZpbA==\\u{7}\\u{1b}[2J"));
@@ -740,7 +748,10 @@ mod tests {
             "status".to_string(),
             Value::Concrete(ConcreteValue::String("pending".into())),
         )]);
-        let observation = wait_observation(&target_id, &predicate, &attrs);
+        let protected_observation = crate::test_support::protected_observation(
+            &carina_core::resource::SnapshotState::existing(target_id, attrs),
+        );
+        let observation = wait_observation(&predicate, &protected_observation);
 
         handle_event(
             color_mode,
